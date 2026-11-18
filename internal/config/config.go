@@ -1,0 +1,350 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"gopkg.in/yaml.v3"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"unicode"
+)
+
+type Project struct {
+	Name string `yaml:"name"`
+	Dir  string `yaml:"dir"`
+}
+type Server struct {
+	Host     string    `yaml:"host"`
+	Group    string    `yaml:"group,omitempty"`
+	Color    string    `yaml:"color"`
+	Dir      string    `yaml:"dir,omitempty"`
+	Projects []Project `yaml:"projects,omitempty"`
+	Pinned   []string  `yaml:"pinned_dirs,omitempty"`
+	Hidden   []string  `yaml:"hidden_dirs,omitempty"`
+	Roots    []string  `yaml:"scan_roots,omitempty"`
+	Ports    []int     `yaml:"ports,omitempty"`
+}
+type Preset struct {
+	Name    string   `yaml:"name"`
+	Command []string `yaml:"command,omitempty"`
+	Dir     string   `yaml:"dir,omitempty"`
+}
+type Config struct {
+	Theme      string   `yaml:"theme,omitempty"`
+	Persistent bool     `yaml:"persistent,omitempty"`
+	Servers    []Server `yaml:"servers"`
+	Presets    []Preset `yaml:"presets"`
+}
+
+var Alias = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$`)
+var rgb = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+var Themes = []string{"catppuccin-mocha", "tokyo-night", "rose-pine", "gruvbox"}
+
+func Valid(s string) bool { return strings.IndexFunc(s, unicode.IsControl) < 0 }
+
+// Relative remote paths start at HOME. Keep ".." intact because a preceding
+// component can be a symlink on the remote filesystem.
+func DirKey(dir string) string {
+	base := "~"
+	if strings.HasPrefix(dir, "/") {
+		base = "/"
+	} else if dir == "~" {
+		return "~"
+	} else {
+		dir = strings.TrimPrefix(dir, "~/")
+	}
+	var parts []string
+	for _, part := range strings.Split(dir, "/") {
+		if part != "" && part != "." {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == 0 {
+		return base
+	}
+	return strings.TrimSuffix(base, "/") + "/" + strings.Join(parts, "/")
+}
+func (h Server) IsPinned(dir string) bool {
+	return slices.ContainsFunc(h.Pinned, func(p string) bool { return DirKey(p) == DirKey(dir) })
+}
+
+// RemoteHomeKey also identifies absolute paths inside the scanned user's HOME.
+func RemoteHomeKey(dir, home string) string {
+	key := DirKey(dir)
+	if home != "" && filepath.IsAbs(home) {
+		if key == home {
+			return "~"
+		}
+		if rel, ok := strings.CutPrefix(key, strings.TrimSuffix(home, "/")+"/"); ok {
+			return "~/" + rel
+		}
+	}
+	return key
+}
+func DefaultPath() string {
+	d := os.Getenv("XDG_CONFIG_HOME")
+	if d == "" {
+		home, _ := os.UserHomeDir()
+		d = filepath.Join(home, ".config")
+	}
+	return filepath.Join(d, "srv", "config.yaml")
+}
+func (h Server) Repos() []Project {
+	if len(h.Projects) > 0 {
+		return h.Projects
+	}
+	dir := h.Dir
+	if dir == "" {
+		dir = "~"
+	}
+	return []Project{{Name: filepath.Base(dir), Dir: dir}}
+}
+func (c Config) Host(alias string) (Server, bool) {
+	for _, h := range c.Servers {
+		if h.Host == alias {
+			return h, true
+		}
+	}
+	return Server{}, false
+}
+func decode(b []byte) (Config, error) {
+	var c Config
+	d := yaml.NewDecoder(bytes.NewReader(b))
+	d.KnownFields(true)
+	if e := d.Decode(&c); e != nil {
+		return c, e
+	}
+	if e := d.Decode(new(any)); e != io.EOF {
+		return c, errors.New("нужен один документ YAML")
+	}
+	if len(c.Servers) == 0 || len(c.Presets) == 0 {
+		return c, errors.New("нужны servers и presets")
+	}
+	if c.Theme == "" {
+		c.Theme = Themes[0]
+	}
+	ok := false
+	for _, v := range Themes {
+		ok = ok || v == c.Theme
+	}
+	if !ok {
+		return c, fmt.Errorf("неизвестная тема %q", c.Theme)
+	}
+	seen := map[string]bool{}
+	for i := range c.Servers {
+		h := &c.Servers[i]
+		if !Alias.MatchString(h.Host) || seen[strings.ToLower(h.Host)] || !rgb.MatchString(h.Color) || !Valid(h.Dir) || !Valid(h.Group) {
+			return c, fmt.Errorf("проверьте алиас, цвет, группу и уникальность %q", h.Host)
+		}
+		seen[strings.ToLower(h.Host)] = true
+		if h.Group == "" {
+			h.Group = "FLEET"
+		}
+		if h.Ports == nil {
+			h.Ports = []int{3000, 8080, 5173}
+		}
+		if h.Roots == nil {
+			h.Roots = []string{"~/projects", "~/src"}
+		}
+		ports := map[int]bool{}
+		for _, port := range h.Ports {
+			if port < 1 || port > 65535 || ports[port] {
+				return c, fmt.Errorf("порт %d у %s", port, h.Host)
+			}
+			ports[port] = true
+		}
+		dirs := map[string]bool{}
+		for _, group := range [][]string{h.Pinned, h.Hidden} {
+			for _, dir := range group {
+				if dir == "" || !Valid(dir) {
+					return c, fmt.Errorf("недопустимый путь у %s", h.Host)
+				}
+			}
+		}
+		for _, p := range h.Projects {
+			if p.Dir == "" || p.Name == "" || !Valid(p.Dir) || !Valid(p.Name) || dirs[p.Dir] {
+				return c, fmt.Errorf("проект %q", p.Dir)
+			}
+			dirs[p.Dir] = true
+		}
+		for _, p := range h.Roots {
+			if p == "" || !Valid(p) {
+				return c, errors.New("пустой или ошибочный scan_root")
+			}
+		}
+	}
+	seen = map[string]bool{}
+	for _, p := range c.Presets {
+		if p.Name == "" || !Valid(p.Name) || seen[p.Name] || !Valid(p.Dir) {
+			return c, errors.New("проверьте имя и путь пресета")
+		}
+		seen[p.Name] = true
+		for i, a := range p.Command {
+			if !Valid(a) || (i == 0 && (a == "" || strings.HasPrefix(a, "-"))) {
+				return c, errors.New("неверный argv")
+			}
+		}
+	}
+	// Keep paths from legacy presets available in the folder picker. The
+	// folder confirmed in the wizard is authoritative for every launch.
+	for i := range c.Servers {
+		h := &c.Servers[i]
+		projects := h.Repos()
+		seenDirs := make(map[string]bool, len(projects))
+		for _, p := range projects {
+			seenDirs[p.Dir] = true
+		}
+		for _, preset := range c.Presets {
+			if preset.Dir != "" && !seenDirs[preset.Dir] {
+				projects = append(projects, Project{Name: filepath.Base(preset.Dir), Dir: preset.Dir})
+				seenDirs[preset.Dir] = true
+			}
+		}
+		h.Projects = projects
+	}
+	return c, nil
+}
+func Load(path string) (Config, error) {
+	b, e := os.ReadFile(path)
+	if e != nil {
+		return Config{}, e
+	}
+	return decode(b)
+}
+
+// Mutate the latest syntax tree under a lock so parallel cockpit windows preserve
+// each other's additions, unrelated fields and hand-written YAML comments.
+func Edit(path string, server *Server, theme string) (Config, error) {
+	return mutate(path, func(root *yaml.Node) error {
+		if server != nil {
+			var n yaml.Node
+			if e := n.Encode(server); e != nil {
+				return e
+			}
+			list := field(root, "servers")
+			list.Content = append(list.Content, &n)
+		}
+		if theme != "" {
+			return field(root, "theme").Encode(theme)
+		}
+		return nil
+	})
+}
+
+func field(parent *yaml.Node, key string) *yaml.Node {
+	for i := 0; i < len(parent.Content); i += 2 {
+		if parent.Content[i].Value == key {
+			return parent.Content[i+1]
+		}
+	}
+	v := &yaml.Node{}
+	parent.Content = append(parent.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: key}, v)
+	return v
+}
+
+// SetFolder records a user selection for just this alias. The most recently
+// entered folder comes first. Typing a hidden folder again restores it.
+func SetFolder(path, host, dir, home string, hide bool) (Config, error) {
+	if dir == "" || !Valid(dir) {
+		return Config{}, errors.New("Введите путь без управляющих символов")
+	}
+	return mutate(path, func(root *yaml.Node) error {
+		for _, node := range field(root, "servers").Content {
+			if node.Kind != yaml.MappingNode || field(node, "host").Value != host {
+				continue
+			}
+			for _, key := range []string{"pinned_dirs", "hidden_dirs"} {
+				list := field(node, key)
+				var dirs []string
+				if list.Kind != 0 {
+					if e := list.Decode(&dirs); e != nil {
+						return e
+					}
+				}
+				target := RemoteHomeKey(dir, home)
+				dirs = slices.DeleteFunc(dirs, func(v string) bool { return RemoteHomeKey(v, home) == target })
+				if (key == "hidden_dirs") == hide {
+					dirs = append([]string{dir}, dirs...)
+				}
+				if e := list.Encode(dirs); e != nil {
+					return e
+				}
+			}
+			return nil
+		}
+		return fmt.Errorf("сервер %s отсутствует в конфиге", host)
+	})
+}
+
+func WithLock(path string, fn func() error) error {
+	lock, e := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); e != nil {
+		return e
+	}
+	return fn()
+}
+
+func mutate(path string, change func(*yaml.Node) error) (Config, error) {
+	var next Config
+	err := WithLock(path, func() error { var e error; next, e = updateLocked(path, change); return e })
+	return next, err
+}
+func updateLocked(path string, change func(*yaml.Node) error) (Config, error) {
+	b, e := os.ReadFile(path)
+	if e != nil {
+		return Config{}, e
+	}
+	if _, e = decode(b); e != nil {
+		return Config{}, e
+	}
+	var doc yaml.Node
+	if e = yaml.Unmarshal(b, &doc); e != nil {
+		return Config{}, e
+	}
+	if e = change(doc.Content[0]); e != nil {
+		return Config{}, e
+	}
+	b, e = yaml.Marshal(&doc)
+	if e != nil {
+		return Config{}, e
+	}
+	next, e := decode(b)
+	if e != nil {
+		return Config{}, e
+	}
+	if e = Atomic(path, b); e != nil {
+		return Config{}, e
+	}
+	return next, nil
+}
+func Atomic(path string, b []byte) error {
+	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+		return e
+	}
+	f, e := os.CreateTemp(filepath.Dir(path), ".srv-*")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	if _, e = f.Write(b); e == nil {
+		e = f.Sync()
+	}
+	ce := f.Close()
+	if e != nil {
+		return e
+	}
+	if ce != nil {
+		return ce
+	}
+	return os.Rename(f.Name(), path)
+}

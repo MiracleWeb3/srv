@@ -1,0 +1,25 @@
+theme: catppuccin-mocha
+persistent: false
+
+servers:
+  - host: srv1
+    group: PROD
+    color: "#b4befe"
+    projects:
+      - {name: Home, dir: "~"}
+    scan_roots: ["~/projects", "~/src"]
+    ports: [3000, 8080, 5173]
+  - host: srv2
+    group: STAGING
+    color: "#94b5aa"
+    projects:
+      - {name: App, dir: "~/projects/app"}
+    scan_roots: ["~/projects"]
+    ports: [3000, 8080, 5173]
+
+presets:
+  - {name: Claude Code, command: [claude]}
+  - {name: OpenCode, command: [opencode]}
+  - {name: JCode, command: [jcode]}
+  - {name: Agy, command: [agy]}
+  - {name: Clean Shell}

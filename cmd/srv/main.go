@@ -1,0 +1,144 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"srv.local/launcher/internal/config"
+	"srv.local/launcher/internal/diagnostic"
+	"srv.local/launcher/internal/kitty"
+	"srv.local/launcher/internal/launcher"
+	"srv.local/launcher/internal/setup"
+	"srv.local/launcher/internal/ssh"
+	"srv.local/launcher/internal/terminal"
+	"srv.local/launcher/internal/ui"
+	"srv.local/launcher/internal/workspace"
+	"strconv"
+	"time"
+)
+
+func run(args []string) (int, error) {
+	mode := "start"
+	if len(args) > 0 {
+		mode = args[0]
+		args = args[1:]
+	}
+	switch mode {
+	case "pick":
+		return ui.Run(config.Config{}, "", true)
+	case "window-menu":
+		if len(args) == 2 {
+			return 0, ui.WindowMenu(args[0], args[1])
+		}
+	case "menu":
+		if terminal.Socket() != "" {
+			_, e := terminal.Call(terminal.Request{Op: "menu", ID: terminal.PaneID()})
+			return 0, e
+		}
+		id := os.Getenv("KITTY_WINDOW_ID")
+		if len(args) == 1 {
+			id = args[0]
+		}
+		return 0, kitty.Menu(id)
+	case "hosts":
+		c, e := config.Load(config.DefaultPath())
+		if e != nil {
+			return 1, e
+		}
+		for _, h := range c.Servers {
+			fmt.Println(h.Host)
+		}
+		return 0, nil
+	case "doctor":
+		return 0, diagnostic.Run()
+	case "setup":
+		if len(args) == 1 {
+			return 0, setup.Run(args[0])
+		}
+	case "start", "--mux":
+		if len(args) == 0 {
+			return 0, workspace.Run(nil)
+		}
+		if args[0] == "--" && len(args) > 1 {
+			return 0, workspace.Run(args[1:])
+		}
+	case "ls":
+		tabs, e := (terminal.BuiltinMuxDriver{}).ListTabs()
+		if e != nil {
+			return 1, e
+		}
+		return 0, json.NewEncoder(os.Stdout).Encode(tabs)
+	case "tab", "split":
+		if len(args) > 0 {
+			if args[0] == "--" {
+				args = args[1:]
+			}
+			if len(args) > 0 {
+				_, e := terminal.Call(terminal.Request{Op: "launch", Split: mode == "split", Specs: []terminal.Spec{{Title: args[0], Args: args}}})
+				return 0, e
+			}
+		}
+	case "link-panel":
+		if len(args) == 1 {
+			return 0, ssh.LinkPanel(args[0])
+		}
+	case "run":
+		var j ssh.Job
+		f := flag.NewFlagSet("run", flag.ContinueOnError)
+		f.StringVar(&j.Host, "host", "", "SSH alias")
+		f.StringVar(&j.Dir, "dir", "~", "remote directory")
+		f.StringVar(&j.Name, "name", "Shell", "preset")
+		f.BoolVar(&j.Persistent, "persistent", false, "dtach")
+		f.BoolVar(&j.CreateDir, "mkdir", false, "create the selected project directory")
+		f.StringVar(&j.Attach, "attach", "", "socket")
+		if e := f.Parse(args); e != nil {
+			return 1, e
+		}
+		j.Args = f.Args()
+		return 0, j.Run()
+	case "wizard", "--kitty", "paste-img", "paste-image":
+		path := config.DefaultPath()
+		c, e := config.Load(path)
+		if e != nil {
+			return 1, e
+		}
+		if mode == "paste-img" || mode == "paste-image" {
+			id := os.Getenv("KITTY_WINDOW_ID")
+			if terminal.Socket() != "" {
+				id = strconv.Itoa(terminal.PaneID())
+			}
+			if len(args) == 1 {
+				id = args[0]
+			}
+			return 0, launcher.PasteImage(id, c)
+		}
+		if mode == "--kitty" {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, err := kitty.Version(ctx)
+			if err == nil {
+				err = kitty.ProbeSocket(ctx)
+			}
+			if err != nil {
+				kitty.Warn(err)
+				return 0, workspace.Run(nil)
+			}
+		}
+		return ui.Run(c, path, false)
+	case "--help", "-h":
+		fmt.Println("srv [start | --mux] [-- command ...] · doctor · setup alacritty|ghostty · menu · paste-img · ls · tab|split -- command ... · --kitty")
+		return 0, nil
+	}
+	return 1, errors.New("использование: srv [start]")
+}
+func main() {
+	code, e := run(os.Args[1:])
+	if e != nil {
+		fmt.Fprintln(os.Stderr, "srv:", e)
+		code = 1
+	}
+	os.Exit(code)
+}
