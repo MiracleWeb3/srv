@@ -27,13 +27,21 @@ import (
 )
 
 type settings struct {
-	Domain  string `yaml:"domain"`
-	Path    string `yaml:"path"`
-	Key     string `yaml:"key"`
-	Signing string `yaml:"signing_secret"`
-	Listen  string `yaml:"listen"`
+	DomainEntry bool   `yaml:"domain_entry,omitempty"`
+	Domain      string `yaml:"domain"`
+	Path        string `yaml:"path"`
+	Key         string `yaml:"key"`
+	Signing     string `yaml:"signing_secret"`
+	Listen      string `yaml:"listen"`
 }
 
+func (c settings) address() string {
+	root := "https://" + c.Domain + "/"
+	if c.DomainEntry {
+		return root
+	}
+	return root + c.Path + "/"
+}
 func settingsPath() string { return filepath.Join(filepath.Dir(config.DefaultPath()), "web.yaml") }
 func socketPath() string {
 	home, _ := os.UserHomeDir()
@@ -117,6 +125,7 @@ func block(domain, listen string) string {
 }
 func setup(args []string) error {
 	f := flag.NewFlagSet("srv web setup", flag.ContinueOnError)
+	entry := f.Bool("domain-entry", false, "открывать пульт по корневому адресу сайта")
 	domain := f.String("domain", "", "имя сайта")
 	key := f.String("key", "", "ключ от 16 символов")
 	listen := f.String("listen", "", "loopback-адрес")
@@ -153,6 +162,9 @@ func setup(args []string) error {
 		c = settings{Path: secret(16), Key: secret(32), Signing: secret(32), Listen: "127.0.0.1:8787"}
 	} else if e != nil {
 		return e
+	}
+	if *entry {
+		c.DomainEntry = true
 	}
 	if *domain != "" {
 		c.Domain = *domain
@@ -226,7 +238,7 @@ func setup(args []string) error {
 			return e
 		}
 	}
-	link := "https://" + c.Domain + "/" + c.Path + "/"
+	link := c.address()
 	qr, e := qrcode.New(link, qrcode.Medium)
 	if e != nil {
 		return e
@@ -318,6 +330,7 @@ func Deploy(args []string) error {
 	host := args[0]
 	f := flag.NewFlagSet("srv deploy-web", flag.ContinueOnError)
 	binary := f.String("binary", "", "готовая сборка для Linux-сервера")
+	entry := f.Bool("domain-entry", false, "открывать пульт по корневому адресу сайта")
 	domain := f.String("domain", "", "имя сайта")
 	listen := f.String("listen", "", "локальный адрес")
 	apply := f.Bool("apply-caddy", false, "обновить Caddy")
@@ -340,6 +353,9 @@ func Deploy(args []string) error {
 		return errors.New("--config-only и --apply-caddy несовместимы")
 	}
 	var options []string
+	if *entry {
+		options = append(options, "--domain-entry")
+	}
 	if *domain != "" {
 		options = append(options, "--domain", *domain)
 	}

@@ -13,8 +13,8 @@ async function main(){
  const launch=(name,args)=>{const p=spawn(name,args,{env,stdio:['ignore','ignore','pipe']});p.stderr.on('data',()=>{});services.push(p);return p};
  try{
   const srvPort=await port(),tlsPort=await port(),site='srv.localhost:'+tlsPort;
-  const output=execFileSync(bin,['web','setup','--config-only','--domain',site,'--listen','127.0.0.1:'+srvPort],{env,encoding:'utf8'});
-  const address=output.match(/https:\/\/[^\s]+/)[0],key=output.match(/Ключ: (\S+)/)[1];
+  const output=execFileSync(bin,['web','setup','--config-only','--domain-entry','--domain',site,'--listen','127.0.0.1:'+srvPort],{env,encoding:'utf8'});
+  const address=output.match(/https:\/\/[^\s]+/)[0];
   const folder=path.join(qa,'project'),program=path.join(qa,'probe');
   await fs.writeFile(program,"#!/bin/sh\nstty raw -echo\nprintf '\\033[?1049h\\033[?2004hПроект открыт\\r\\nPTY · READY\\r\\n'\ncat > captured\n",{mode:0o700});
   await fs.writeFile(path.join(env.XDG_CONFIG_HOME,'srv','config.yaml'),'servers:\n  - {host: local, color: "#cba6f7", projects: [{name: Demo, dir: "'+folder+'"}]}\npresets:\n  - {name: Probe, command: ["'+program+'"]}\n');
@@ -24,9 +24,13 @@ async function main(){
   const ctx=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,ignoreHTTPSErrors:true,deviceScaleFactor:1});
   const page=await ctx.newPage();page.setDefaultTimeout(7000);
   const errors=[],outside=[];page.on('pageerror',e=>errors.push(e.message));page.on('request',r=>{if(!r.url().startsWith('https://'+site+'/'))outside.push(r.url())});
-  for(let i=0;;i++){try{await page.goto(address);break}catch(e){if(i>15)throw e;await delay(180)}}
-  assert.equal((await ctx.request.get('https://'+site+'/')).status(),404);
-  await page.getByLabel('Ключ доступа').fill(key);await page.locator('#login button').click();
+  const invitation=execFileSync(bin,['web','pair'],{env,encoding:'utf8'}).trim();
+  for(let i=0;;i++){try{await page.goto(invitation);break}catch(e){if(i>15)throw e;await delay(180)}}
+  await page.getByRole('button',{name:'Запустить агента',exact:true}).waitFor();
+  await page.goto(address);
+  const guest=await browser.newContext({ignoreHTTPSErrors:true});const replay=await guest.newPage();
+  await replay.goto(invitation);await replay.getByText('Ссылка использована или истекла.',{exact:false}).waitFor();
+  await guest.close();
   await page.getByRole('button',{name:'Запустить агента',exact:true}).click();
   await page.getByRole('button',{name:'Этот сервер',exact:true}).click();
   await page.getByRole('button',{name:folder,exact:true}).click();

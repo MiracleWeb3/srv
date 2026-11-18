@@ -47,6 +47,8 @@ type server struct {
 	mu        sync.Mutex
 	failures  map[string]attempt
 	retire    chan struct{}
+	pairHash  [32]byte
+	pairUntil time.Time
 	nextSweep time.Time
 }
 
@@ -77,9 +79,20 @@ func clientIP(r *http.Request) string {
 	}
 	return host
 }
+
+// A pairing link is issued only through the service owner's Unix socket.
+func (s *server) pair() string {
+	token := secret(32)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pairHash = sha256.Sum256([]byte(token))
+	s.pairUntil = time.Now().Add(time.Hour)
+	return s.cfg.address() + "#pair=" + token
+}
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	var v struct {
-		Key string `json:"key"`
+		Key  string `json:"key"`
+		Pair string `json:"pair"`
 	}
 	if !decode(w, r, &v) {
 		return
@@ -109,7 +122,16 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	got, want := sha256.Sum256([]byte(v.Key)), sha256.Sum256([]byte(s.cfg.Key))
-	if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+	valid := subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	if v.Pair != "" {
+		supplied := sha256.Sum256([]byte(v.Pair))
+		valid = now.Before(s.pairUntil) && subtle.ConstantTimeCompare(supplied[:], s.pairHash[:]) == 1
+		if valid {
+			s.pairUntil = time.Time{}
+			s.pairHash = [32]byte{}
+		}
+	}
+	if !valid {
 		a.count++
 		a.until = now.Add(15 * time.Minute)
 		s.failures[ip] = a
@@ -151,6 +173,14 @@ func (s *server) handler(private bool) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:")
 		prefix := "/" + s.cfg.Path + "/"
+		if private && r.Method == "POST" && r.URL.Path == "/api/pair" {
+			jsonOut(w, s.pair())
+			return
+		}
+		if !private && s.cfg.DomainEntry && strings.EqualFold(r.Host, s.cfg.Domain) && r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			http.Redirect(w, r, prefix, http.StatusFound)
+			return
+		}
 		if private {
 			prefix = "/"
 		}

@@ -134,7 +134,7 @@ func run(args []string) (int, error) {
 		}
 		return ui.Run(c, path, false)
 	case "--help", "-h":
-		fmt.Println("srv [start | --mux] [-- command ...] · web [setup|ls|new|attach|close] · deploy-web HOST · doctor · setup alacritty|ghostty · menu · paste-img · ls · tab|split -- command ... · --kitty")
+		fmt.Println("srv [start | --mux] [-- command ...] · web [setup|pair|ls|new|attach|close] · deploy-web HOST · doctor · setup alacritty|ghostty · menu · paste-img · ls · tab|split -- command ... · --kitty")
 		return 0, nil
 	}
 	return 1, errors.New("использование: srv [start]")

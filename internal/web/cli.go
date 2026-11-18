@@ -68,6 +68,16 @@ func Run(args []string) error {
 				return applyProxy(args[1], args[2])
 			}
 			return errors.New("укажите домен и loopback-адрес")
+		case "pair":
+			if len(args) != 1 {
+				return errors.New("srv web pair")
+			}
+			var address string
+			if err := localCall("POST", "pair", nil, &address); err != nil {
+				return err
+			}
+			fmt.Println(address)
+			return nil
 		case "ls":
 			var rows []Info
 			if e := localCall("GET", "sessions", nil, &rows); e != nil {
