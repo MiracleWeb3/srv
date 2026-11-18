@@ -96,6 +96,15 @@ func (m *engine) bar(f frame) {
 	}
 }
 func (p *pane) cell(x, y int) *uv.Cell {
+	if f := p.syncFrame; f != nil {
+		if x >= f.width || y >= f.height {
+			return nil
+		}
+		return &f.cells[y*f.width+x]
+	}
+	return p.liveCell(x, y)
+}
+func (p *pane) liveCell(x, y int) *uv.Cell {
 	if y < p.scroll {
 		return p.vt.ScrollbackCellAt(x, p.vt.ScrollbackLen()-p.scroll+y)
 	}
@@ -125,9 +134,59 @@ func (m *engine) paint(f frame, p *pane) {
 			f[y+a.y][x+a.x] = v
 		}
 	}
-	if p.echo != "" && p.scroll == 0 {
+	if p.echo != "" && p.scroll == 0 && p.syncFrame == nil {
 		pos := p.vt.CursorPosition()
 		f.put(a.x+pos.X, a.y+pos.Y, ansi.Truncate(p.echo, max(0, a.w-pos.X), ""), lavender, surface)
+	}
+}
+
+// Composite the wizard last. Empty modal cells are opaque; dimming only
+// touches the composed frame, never a child's terminal or scrollback.
+func (m *engine) paintWizard(f frame) {
+	a := m.wizard.area
+	for y := 1; y < len(f); y++ {
+		for x := range f[y] {
+			if f[y][x].Width > 0 {
+				cell := &f[y][x]
+				cell.Style.Attrs |= uv.AttrFaint
+				if bg := cell.Style.Bg; bg != nil {
+					r, g, b, _ := bg.RGBA()
+					cell.Style.Bg = color.RGBA{uint8((r>>8 + uint32(base.R)) / 2), uint8((g>>8 + uint32(base.G)) / 2), uint8((b>>8 + uint32(base.B)) / 2), 255}
+				}
+			}
+		}
+	}
+	left, right := a.x-1, a.x+a.w
+	for y := max(1, a.y-1); y < min(len(f), a.y+a.h+1); y++ {
+		// A wide glyph crossing the modal boundary must be erased as a unit.
+		if left > 0 && f[y][left].Width == 0 {
+			f[y][left-1] = uv.EmptyCell
+		}
+		if right+1 < len(f[y]) && f[y][right].Width > 1 {
+			f[y][right+1] = uv.EmptyCell
+		}
+		if y == a.y-1 {
+			f.put(left, y, "╭"+strings.Repeat("─", a.w)+"╮", lavender, base)
+			continue
+		}
+		if y == a.y+a.h {
+			f.put(left, y, "╰"+strings.Repeat("─", a.w)+"╯", lavender, base)
+			continue
+		}
+		f.put(left, y, "│", lavender, base)
+		f.put(right, y, "│", lavender, base)
+		for x := a.x; x < a.x+a.w && x < len(f[y]); x++ {
+			f[y][x] = uv.EmptyCell
+		}
+	}
+	m.paint(f, m.wizard)
+	for y := a.y; y < a.y+a.h && y < len(f); y++ {
+		for x := a.x; x < a.x+a.w && x < len(f[y]); x++ {
+			cell := &f[y][x]
+			if cell.Width > 0 && cell.Style.Bg == nil {
+				cell.Style.Bg = base
+			}
+		}
 	}
 }
 func (m *engine) draw() {
@@ -143,9 +202,7 @@ func (m *engine) draw() {
 	}
 	m.bar(f)
 	p := m.visible()
-	if m.showWizard && p != nil {
-		m.paint(f, p)
-	} else if t := m.activeTab(); t != nil {
+	if t := m.activeTab(); t != nil {
 		for _, v := range t.panes {
 			if t.zoom && v != t.active() {
 				continue
@@ -169,8 +226,11 @@ func (m *engine) draw() {
 				m.paint(f, v)
 			}
 		}
-	} else {
+	} else if !m.showWizard {
 		f.put(max(0, (m.width-25)/2), m.height/2, "◆ SRV   Alt+S · Проекты", lavender, nil)
+	}
+	if m.showWizard && m.wizard != nil {
+		m.paintWizard(f)
 	}
 	if m.menu != nil {
 		m.menu.paint(f)
@@ -184,7 +244,7 @@ func (m *engine) draw() {
 		fmt.Fprintf(&b, "\x1b]2;%s\x07", title)
 		m.title = title
 	}
-	b.WriteString("\x1b[?25l")
+	b.WriteString(ansi.SetModeSynchronizedOutput + "\x1b[?25l")
 	if len(m.previous) != len(f) {
 		m.previous = make([]string, len(f))
 		b.WriteString("\x1b[2J")
@@ -204,9 +264,12 @@ func (m *engine) draw() {
 		m.outerFlags = flags
 		fmt.Fprintf(&b, "\x1b[=%du", flags)
 	}
-	if p != nil && m.menu == nil && p.scroll == 0 && !p.vt.CursorHidden() {
-		pt := p.vt.CursorPosition()
-		fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", p.area.y+pt.Y+1, p.area.x+pt.X+1)
+	if p != nil && m.menu == nil {
+		pt, hidden := p.cursor()
+		if !hidden && pt.X < p.area.w && pt.Y < p.area.h {
+			fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", p.area.y+pt.Y+1, p.area.x+pt.X+1)
+		}
 	}
+	b.WriteString(ansi.ResetModeSynchronizedOutput)
 	os.Stdout.WriteString(b.String())
 }

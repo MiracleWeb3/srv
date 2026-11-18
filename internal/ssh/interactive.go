@@ -30,6 +30,8 @@ func (j Job) Local(bin string) []string {
 	}
 	if j.Persistent {
 		args = append(args, "-persistent")
+	} else {
+		args = append(args, "-persistent=false")
 	}
 	if j.Attach != "" {
 		args = append(args, "-attach", j.Attach)
@@ -91,17 +93,7 @@ fi
 exit "$result"`
 }
 
-const prepareDtach = `install_dtach() (
-  command -v apt-get >/dev/null 2>&1 || return 1
-  if [ "$(id -u)" = 0 ]; then set -- apt-get
-  elif command -v sudo >/dev/null 2>&1; then set -- sudo -n apt-get
-  else return 1
-  fi
-  printf '%s\n' 'Загрузка dtach на сервер...' >&2
-  export DEBIAN_FRONTEND=noninteractive
-  "$@" update -qq </dev/null && "$@" install -y -qq dtach </dev/null
-)
-private_dir() {
+const prepareDtach = `private_dir() {
   mkdir -p -m700 -- "$1" && [ ! -L "$1" ] && [ "$(stat -c %u:%a -- "$1")" = "$(id -u):700" ]
 }
 `
@@ -180,17 +172,11 @@ printf '%s\n' 'Фоновая сессия недоступна. Открыва�
 		line = `exec "$SHELL" -lic ` + command.Quote(setup)
 	} else if j.Persistent {
 		setup := mark("setup") + prepareDtach + `
-if ! command -v dtach >/dev/null; then install_dtach || :; fi
 d="$HOME/.srv-dtach"
-if ! command -v dtach >/dev/null; then
-  printf '%s\n' '[!] dtach не найден на сервере — запускаю сессию напрямую без фона' >&2
-elif private_dir "$d"; then
+if command -v dtach >/dev/null 2>&1 && private_dir "$d"; then
   umask 077
   ` + watch + `exec dtach -A "$d/` + j.Socket() + `" -E -z -r winch "$SHELL" -lic ` + command.Quote(body) + ` srv "$d/` + j.Socket() + `"
-else
-  printf '%s\n' '[!] Личный каталог dtach недоступен — запускаю сессию напрямую без фона' >&2
 fi
-sleep 1
 ` + direct
 		line = `exec "$SHELL" -lic ` + command.Quote(setup)
 	}

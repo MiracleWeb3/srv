@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type rect struct{ x, y, w, h int }
@@ -31,6 +33,12 @@ type pane struct {
 	area             rect
 	scroll, keyboard int
 	stack            []int
+	otherKeyboard    int
+	otherStack       []int
+	syncFrame        *paneFrame
+	frameCells       []uv.Cell
+	syncTimer        *time.Timer
+	syncGeneration   uint64
 	modes            map[int]bool
 	stopped          bool
 }
@@ -75,39 +83,7 @@ func (m *engine) spawn(s terminal.Spec) (*pane, error) {
 	}()
 	p.file, p.cmd, p.vt = pt, cmd, vt.NewEmulator(p.area.w, p.area.h)
 	p.vt.SetScrollbackSize(3000)
-	p.vt.SetCallbacks(vt.Callbacks{EnableMode: func(mode ansi.Mode) { p.modes[mode.Mode()] = true }, DisableMode: func(mode ansi.Mode) { delete(p.modes, mode.Mode()) }})
-	for _, mark := range []byte{'>', '<', '?', '='} {
-		prefix := mark
-		p.vt.RegisterCsiHandler(ansi.Command(prefix, 0, 'u'), func(args ansi.Params) bool {
-			n, _, _ := args.Param(0, 0)
-			mode, _, _ := args.Param(1, 1)
-			switch prefix {
-			case '?':
-				fmt.Fprintf(p.vt.InputPipe(), "\x1b[?%du", p.keyboard)
-			case '<':
-				for i := 0; i < max(1, n) && len(p.stack) > 0; i++ {
-					j := len(p.stack) - 1
-					p.keyboard = p.stack[j]
-					p.stack = p.stack[:j]
-				}
-			case '>':
-				if len(p.stack) < 64 {
-					p.stack = append(p.stack, p.keyboard)
-				}
-				p.keyboard = n & 31
-			case '=':
-				switch mode {
-				case 1:
-					p.keyboard = n & 31
-				case 2:
-					p.keyboard |= n & 31
-				case 3:
-					p.keyboard &^= n
-				}
-			}
-			return true
-		})
-	}
+	p.configureVT(m.emit)
 	// Drain VT query replies independently; the emulator uses a synchronous pipe.
 	go io.Copy(p, p.vt)
 	go func() {
@@ -126,6 +102,131 @@ func (m *engine) spawn(s terminal.Spec) (*pane, error) {
 	}()
 	return p, nil
 }
+
+// A DEC 2026 transaction freezes just this pane's visible cells and cursor.
+type paneFrame struct {
+	cells         []uv.Cell
+	width, height int
+	cursor        uv.Position
+	hidden        bool
+}
+type syncExpiry struct {
+	p          *pane
+	generation uint64
+}
+
+const syncTimeout = time.Second
+
+func (p *pane) beginFrame(emit func(any)) {
+	if p.syncFrame != nil {
+		return
+	}
+	w, h := p.vt.Width(), p.vt.Height()
+	if cap(p.frameCells) < w*h {
+		p.frameCells = make([]uv.Cell, w*h)
+	} else {
+		p.frameCells = p.frameCells[:w*h]
+	}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			c := p.liveCell(x, y)
+			if c == nil {
+				p.frameCells[y*w+x] = uv.EmptyCell
+			} else {
+				p.frameCells[y*w+x] = *c
+			}
+		}
+	}
+	pt, hidden := p.cursor()
+	p.syncFrame = &paneFrame{p.frameCells, w, h, pt, hidden}
+	p.syncGeneration++
+	generation := p.syncGeneration
+	p.syncTimer = time.AfterFunc(syncTimeout, func() { emit(syncExpiry{p, generation}) })
+}
+func (p *pane) endFrame() {
+	if p.syncTimer != nil {
+		p.syncTimer.Stop()
+		p.syncTimer = nil
+	}
+	p.syncFrame = nil
+}
+func (p *pane) cursor() (uv.Position, bool) {
+	if f := p.syncFrame; f != nil {
+		return f.cursor, f.hidden
+	}
+	return p.vt.CursorPosition(), p.vt.CursorHidden() || p.scroll != 0
+}
+func (p *pane) configureVT(emit func(any)) {
+	p.vt.SetCallbacks(vt.Callbacks{
+		EnableMode: func(mode ansi.Mode) {
+			p.modes[mode.Mode()] = true
+			if mode == ansi.ModeSynchronizedOutput {
+				p.beginFrame(emit)
+			}
+		},
+		DisableMode: func(mode ansi.Mode) {
+			delete(p.modes, mode.Mode())
+			if mode == ansi.ModeSynchronizedOutput {
+				p.endFrame()
+			}
+		},
+		AltScreen: func(bool) {
+			p.scroll = 0
+			p.keyboard, p.otherKeyboard = p.otherKeyboard, p.keyboard
+			p.stack, p.otherStack = p.otherStack, p.stack
+		},
+	})
+	// Report support before the first transaction, and report reset after timeout.
+	p.vt.RegisterCsiHandler(ansi.Command('?', '$', 'p'), func(args ansi.Params) bool {
+		n, _, _ := args.Param(0, 0)
+		if n != 2026 {
+			return false
+		}
+		setting := ansi.ModeReset
+		if p.syncFrame != nil {
+			setting = ansi.ModeSet
+		}
+		io.WriteString(p.vt.InputPipe(), ansi.ReportMode(ansi.ModeSynchronizedOutput, setting))
+		return true
+	})
+	for _, mark := range []byte{'>', '<', '?', '='} {
+		prefix := mark
+		p.vt.RegisterCsiHandler(ansi.Command(prefix, 0, 'u'), func(args ansi.Params) bool {
+			n, _, _ := args.Param(0, 0)
+			mode, _, _ := args.Param(1, 1)
+			switch prefix {
+			case '?':
+				fmt.Fprintf(p.vt.InputPipe(), "\x1b[?%du", p.keyboard)
+			case '<':
+				depth := len(p.stack) - max(1, n)
+				if depth < 0 {
+					p.keyboard = 0
+					p.stack = p.stack[:0]
+				} else {
+					p.keyboard = p.stack[depth]
+					p.stack = p.stack[:depth]
+				}
+			case '>':
+				if len(p.stack) == 64 {
+					copy(p.stack, p.stack[1:])
+					p.stack = p.stack[:63]
+				}
+				p.stack = append(p.stack, p.keyboard)
+				p.keyboard = n & 31
+			case '=':
+				switch mode {
+				case 1:
+					p.keyboard = n & 31
+				case 2:
+					p.keyboard |= n & 31
+				case 3:
+					p.keyboard &^= n
+				}
+			}
+			return true
+		})
+	}
+}
 func (p *pane) resize(r rect) {
 	if r.w < 1 || r.h < 1 {
 		return
@@ -142,6 +243,7 @@ func (p *pane) stop() {
 		return
 	}
 	p.stopped = true
+	p.endFrame()
 	close(p.halted)
 	p.file.Close()
 	p.cmd.Process.Signal(syscall.SIGHUP)

@@ -113,7 +113,10 @@ func (m *engine) wizardToggle() {
 		}
 		m.wizard = p
 	}
+	m.drag = nil
+	m.selection = nil
 	m.showWizard = true
+	m.wizard.resize(m.wizardArea())
 }
 func (m *engine) open(specs []terminal.Spec, split bool, ratio float64) (int, error) {
 	if len(specs) == 0 {
@@ -231,10 +234,19 @@ func edges(size int, cut []float64) []int {
 	}
 	return append(out, size)
 }
+
+// Keep a band of the live workspace visible on each side, including on an
+// 80-column terminal. Very small terminals use the launcher's compact view.
+func (m *engine) wizardArea() rect {
+	h := max(1, m.height-1)
+	w := max(1, min(96, m.width-2*max(2, m.width/10)))
+	rows := max(1, min(20, h-2*max(2, h/9)))
+	return rect{max(0, (m.width-w)/2), 1 + (h-rows)/2, w, rows}
+}
 func (m *engine) layout() {
 	full := rect{0, 1, max(1, m.width), max(1, m.height-1)}
 	if m.wizard != nil {
-		m.wizard.resize(full)
+		m.wizard.resize(m.wizardArea())
 	}
 	t := m.activeTab()
 	if t == nil {
@@ -535,6 +547,12 @@ func Run(args []string) error {
 				m.probing = false
 				m.statsHost, m.stats = v.host, v.text
 				m.dirty = true
+			case syncExpiry:
+				if !v.p.stopped && v.p.syncFrame != nil && v.p.syncGeneration == v.generation {
+					v.p.endFrame()
+					delete(v.p.modes, 2026)
+					m.dirty = true
+				}
 			case output:
 				p := v.p
 				if p.stopped {
@@ -542,7 +560,7 @@ func Run(args []string) error {
 				}
 				if !v.exit {
 					p.vt.Write(v.data)
-					if p == m.visible() || (!m.showWizard && m.activeTab() != nil && !m.activeTab().zoom && slices.Contains(m.activeTab().panes, p)) {
+					if p == m.visible() || (m.activeTab() != nil && (m.activeTab().active() == p || (!m.activeTab().zoom && slices.Contains(m.activeTab().panes, p)))) {
 						m.dirty = true
 					}
 					continue

@@ -75,7 +75,7 @@ func NewPlan(h config.Server, project config.Project, p config.Preset, layout, t
 	}
 }
 func (p Plan) shell() ssh.Job {
-	return ssh.Job{Host: p.Host.Host, Dir: p.Job.Dir, Name: "Shell", CreateDir: p.Job.CreateDir}
+	return ssh.Job{Host: p.Host.Host, Dir: p.Job.Dir, Name: "Shell", Persistent: p.Job.Persistent, CreateDir: p.Job.CreateDir}
 }
 
 var TerminalItems = []string{"Копировать выделенное", "Вставить", "Прервать · Ctrl+C", "Очистить экран", "Новая вкладка", "Разделить окно"}

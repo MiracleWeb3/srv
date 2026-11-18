@@ -39,7 +39,7 @@ func peerAlias(a []string, c config.Config) string {
 					return h.Host
 				}
 				return ""
-			case "-persistent", "-mkdir":
+			case "-persistent", "-persistent=false", "-persistent=true", "-mkdir":
 			case "-host", "-dir", "-name", "-attach":
 				if i+1 >= len(a) {
 					return ""

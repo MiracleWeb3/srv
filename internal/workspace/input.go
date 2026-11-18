@@ -273,6 +273,9 @@ func (m *engine) key(raw []byte, pasted bool) {
 		}
 		return
 	}
+	if m.showWizard && (alt == 'v' || alt == 'z' || alt >= '1' && alt <= '9') {
+		return
+	}
 	switch {
 	case alt == 's':
 		m.add = false
@@ -364,6 +367,9 @@ func (m *engine) mouse(b, x, y int, release bool) {
 		if press && left {
 			for _, h := range m.hit {
 				if x >= h.x && x < h.end {
+					if m.showWizard && h.action != "wizard" {
+						return
+					}
 					switch h.action {
 					case "wizard":
 						m.add = false
@@ -387,6 +393,9 @@ func (m *engine) mouse(b, x, y int, release bool) {
 	}
 	t := m.activeTab()
 	p := m.visible()
+	if m.showWizard && (p == nil || !p.area.contains(x, y)) {
+		return
+	}
 	if !m.showWizard && t != nil {
 		if !t.zoom && press && left {
 			for i, edge := range edges(m.width, t.xcuts)[1 : len(t.xcuts)+1] {

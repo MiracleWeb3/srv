@@ -35,11 +35,41 @@ type Preset struct {
 	Command []string `yaml:"command,omitempty"`
 	Dir     string   `yaml:"dir,omitempty"`
 }
+
+// Persistence accepts the original YAML booleans as well as the displayed modes.
+type Persistence bool
+
+func (p *Persistence) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		switch strings.ToLower(n.Value) {
+		case "auto", "true", "on":
+			*p = true
+			return nil
+		case "off", "false":
+			*p = false
+			return nil
+		}
+	}
+	return fmt.Errorf("persistent: ожидается auto или off, получено %q", n.Value)
+}
+func (p Persistence) String() string {
+	if p {
+		return "Auto"
+	}
+	return "ВЫКЛ"
+}
+func (p Persistence) MarshalYAML() (any, error) {
+	if p {
+		return "auto", nil
+	}
+	return "off", nil
+}
+
 type Config struct {
-	Theme      string   `yaml:"theme,omitempty"`
-	Persistent bool     `yaml:"persistent,omitempty"`
-	Servers    []Server `yaml:"servers"`
-	Presets    []Preset `yaml:"presets"`
+	Theme      string      `yaml:"theme,omitempty"`
+	Persistent Persistence `yaml:"persistent"`
+	Servers    []Server    `yaml:"servers"`
+	Presets    []Preset    `yaml:"presets"`
 }
 
 var Alias = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$`)
@@ -114,7 +144,7 @@ func (c Config) Host(alias string) (Server, bool) {
 	return Server{}, false
 }
 func decode(b []byte) (Config, error) {
-	var c Config
+	c := Config{Persistent: true}
 	d := yaml.NewDecoder(bytes.NewReader(b))
 	d.KnownFields(true)
 	if e := d.Decode(&c); e != nil {

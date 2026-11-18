@@ -79,7 +79,7 @@ type Model struct {
 }
 
 func New(c config.Config, path string) Model {
-	m := Model{cfg: c, path: path, host: c.Servers[0].Host, project: "~", layout: "Single", token: launcher.Token(), persist: c.Persistent, nodes: map[string]snap{}, catalog: map[string][]config.Project{}}
+	m := Model{cfg: c, path: path, host: c.Servers[0].Host, project: "~", layout: "Single", token: launcher.Token(), persist: bool(c.Persistent), nodes: map[string]snap{}, catalog: map[string][]config.Project{}}
 	for _, h := range c.Servers {
 		m.catalog[h.Host] = ssh.Projects(h)
 	}
@@ -273,7 +273,6 @@ func (m *Model) openLive(ref Ref) tea.Cmd {
 	p.Layout = "Single"
 	p.Placement = "tab"
 	p.Job.Dir = item.Remote.Dir
-	p.Job.Persistent = false
 	p.Job.CreateDir = false
 	if item.Remote.Kind == "dtach" {
 		p.Job.Attach = item.Remote.ID

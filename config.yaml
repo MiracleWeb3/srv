@@ -1,5 +1,5 @@
 theme: catppuccin-mocha
-persistent: false
+persistent: auto
 
 servers:
   - host: srv1

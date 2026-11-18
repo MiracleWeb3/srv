@@ -91,7 +91,7 @@ func run(args []string) (int, error) {
 		f.StringVar(&j.Host, "host", "", "SSH alias")
 		f.StringVar(&j.Dir, "dir", "~", "remote directory")
 		f.StringVar(&j.Name, "name", "Shell", "preset")
-		f.BoolVar(&j.Persistent, "persistent", false, "dtach")
+		f.BoolVar(&j.Persistent, "persistent", true, "use dtach when available (false: direct SSH)")
 		f.BoolVar(&j.CreateDir, "mkdir", false, "create the selected project directory")
 		f.StringVar(&j.Attach, "attach", "", "socket")
 		if e := f.Parse(args); e != nil {

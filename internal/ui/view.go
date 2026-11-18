@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"srv.local/launcher/internal/command"
+	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/terminal"
 	"srv.local/launcher/internal/ui/theme"
 	"strconv"
@@ -210,7 +211,7 @@ func (m Model) steps(c *canvas, x, y, width int) {
 
 func (m Model) drawOptions(c *canvas, r rect) {
 	x, y, end := r.x, r.y, r.x+r.w
-	next := c.button(x, y, end, "[D] Фон (dtach): "+onOff(m.persist), Ref{Area: "persist"})
+	next := c.button(x, y, end, "[D] Фон (dtach): "+config.Persistence(m.persist).String(), Ref{Area: "persist"})
 	if r.w >= 67 {
 		next += 5
 	} else {
@@ -490,7 +491,7 @@ func (m Model) compactScene(c *canvas) {
 			mode = fmt.Sprintf("Сетка · %d окон", len(m.marked))
 		}
 		c.button(1, y, c.w, "[S] "+mode, Ref{Area: "cycle-layout"})
-		n := c.button(1, y+1, c.w, "D Фон "+onOff(m.persist), Ref{Area: "persist"}) + 1
+		n := c.button(1, y+1, c.w, "D Фон "+config.Persistence(m.persist).String(), Ref{Area: "persist"}) + 1
 		n = c.button(n, y+1, c.w, "W Git "+onOff(m.tree), Ref{Area: "tree"}) + 1
 		c.button(n, y+1, c.w, "P Порты", Ref{Area: "ports"})
 		label := "Enter Далее"
