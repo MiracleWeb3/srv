@@ -46,6 +46,7 @@ func slug(s string) string {
 var Layouts = []string{"Single", "Current", "Split 65/35"}
 
 type Plan struct {
+	WebID                                string
 	Extra                                []Plan
 	Host                                 config.Server
 	Job                                  ssh.Job
@@ -71,7 +72,7 @@ func NewPlan(h config.Server, project config.Project, p config.Preset, layout, t
 	}
 	return Plan{
 		Host: h, Repo: repo, Branch: branch, Layout: layout, Bin: bin, Placement: placement,
-		Job: ssh.Job{Host: h.Host, Name: p.Name, Dir: dir, Persistent: persist, CreateDir: !tree && h.IsPinned(repo), Args: p.Command},
+		Job: ssh.Job{Host: h.Host, Name: p.Name, Dir: dir, Persistent: persist, CreateDir: !tree && (len(p.Command) > 0 || h.IsPinned(repo)), Args: p.Command},
 	}
 }
 func (p Plan) shell() ssh.Job {
@@ -105,7 +106,7 @@ func Copy(s string) error {
 func (p Plan) execute(preview bool) (string, error) {
 	var specs []terminal.Spec
 	var lines []string
-	appendJob := func(j ssh.Job) {
+	appendJob := func(plan Plan, j ssh.Job) {
 		title := filepath.Base(j.Dir)
 		if title == "~" || title == "/" {
 			title = j.Host
@@ -113,6 +114,10 @@ func (p Plan) execute(preview bool) (string, error) {
 		s := terminal.Spec{Color: p.Host.Color, Placement: p.Placement, Host: j.Host, Dir: j.Dir, Agent: j.Name, Title: title + " · " + j.Name, Args: j.Local(p.Bin)}
 		if j.Persistent || j.Attach != "" {
 			s.Socket = j.Socket()
+		}
+		if plan.webJob(j) {
+			s.Args = plan.jobArgs(j)
+			s.Socket = ""
 		}
 		specs = append(specs, s)
 		lines = append(lines, command.Line(s.Args...))
@@ -126,10 +131,10 @@ func (p Plan) execute(preview bool) (string, error) {
 				return "", e
 			}
 		}
-		appendJob(plan.Job)
+		appendJob(plan, plan.Job)
 	}
 	if len(p.Extra) == 0 && p.Layout == "Split 65/35" {
-		appendJob(p.shell())
+		appendJob(p, p.shell())
 		ratio = .65
 	}
 	if preview {
@@ -146,7 +151,20 @@ func (p Plan) execute(preview bool) (string, error) {
 	return "", e
 }
 
-func (p Plan) First() []string { return p.Job.Local(p.Bin) }
+func (p Plan) webJob(j ssh.Job) bool {
+	return p.Host.WebSessions && (p.WebID != "" || len(j.Args) > 0 && j.Attach == "")
+}
+func (p Plan) jobArgs(j ssh.Job) []string {
+	if !p.webJob(j) {
+		return j.Local(p.Bin)
+	}
+	remote := "new --attach --host local --dir " + command.Quote(j.Dir) + " --agent " + command.Quote(j.Name)
+	if p.WebID != "" {
+		remote = "attach " + command.Quote(p.WebID)
+	}
+	return []string{"ssh", "-tt", "-oEscapeChar=none", j.Host, `exec "$HOME/.local/bin/srv" web ` + remote}
+}
+func (p Plan) First() []string { return p.jobArgs(p.Job) }
 func (p Plan) Preview() string { s, _ := p.execute(true); return s }
 func (p Plan) Run() error      { _, e := p.execute(false); return e }
 func driver(c config.Config) terminal.Driver {

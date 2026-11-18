@@ -112,7 +112,7 @@ func snapshot(c config.Config) tea.Cmd {
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				n := snap{meta: ssh.Probe(h)}
-				if n.meta.PID > 0 {
+				if n.meta.PID > 0 || h.WebSessions {
 					var e error
 					n.inv, e = ssh.Inspect(h)
 					if e != nil {
@@ -274,7 +274,10 @@ func (m *Model) openLive(ref Ref) tea.Cmd {
 	p.Placement = "tab"
 	p.Job.Dir = item.Remote.Dir
 	p.Job.CreateDir = false
-	if item.Remote.Kind == "dtach" {
+	if item.Remote.Kind == "web" {
+		p.WebID = item.Remote.ID
+		p.Job.Name = item.Remote.Name
+	} else if item.Remote.Kind == "dtach" {
 		p.Job.Attach = item.Remote.ID
 		p.Job.Name = item.Remote.Name
 	} else {

@@ -15,6 +15,7 @@ import (
 	"srv.local/launcher/internal/ssh"
 	"srv.local/launcher/internal/terminal"
 	"srv.local/launcher/internal/ui"
+	"srv.local/launcher/internal/web"
 	"srv.local/launcher/internal/workspace"
 	"strconv"
 	"time"
@@ -27,6 +28,10 @@ func run(args []string) (int, error) {
 		args = args[1:]
 	}
 	switch mode {
+	case "web":
+		return 0, web.Run(args)
+	case "deploy-web":
+		return 0, web.Deploy(args)
 	case "pick":
 		return ui.Run(config.Config{}, "", true)
 	case "window-menu":
@@ -129,7 +134,7 @@ func run(args []string) (int, error) {
 		}
 		return ui.Run(c, path, false)
 	case "--help", "-h":
-		fmt.Println("srv [start | --mux] [-- command ...] · doctor · setup alacritty|ghostty · menu · paste-img · ls · tab|split -- command ... · --kitty")
+		fmt.Println("srv [start | --mux] [-- command ...] · web [setup|ls|new|attach|close] · deploy-web HOST · doctor · setup alacritty|ghostty · menu · paste-img · ls · tab|split -- command ... · --kitty")
 		return 0, nil
 	}
 	return 1, errors.New("использование: srv [start]")

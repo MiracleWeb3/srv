@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"srv.local/launcher/internal/agents"
 	"strings"
 	"syscall"
 	"unicode"
@@ -20,17 +21,19 @@ type Project struct {
 	Dir  string `yaml:"dir"`
 }
 type Server struct {
-	Host     string    `yaml:"host"`
-	Group    string    `yaml:"group,omitempty"`
-	Color    string    `yaml:"color"`
-	Dir      string    `yaml:"dir,omitempty"`
-	Projects []Project `yaml:"projects,omitempty"`
-	Pinned   []string  `yaml:"pinned_dirs,omitempty"`
-	Hidden   []string  `yaml:"hidden_dirs,omitempty"`
-	Roots    []string  `yaml:"scan_roots,omitempty"`
-	Ports    []int     `yaml:"ports,omitempty"`
+	WebSessions bool      `yaml:"web_sessions,omitempty"`
+	Host        string    `yaml:"host"`
+	Group       string    `yaml:"group,omitempty"`
+	Color       string    `yaml:"color"`
+	Dir         string    `yaml:"dir,omitempty"`
+	Projects    []Project `yaml:"projects,omitempty"`
+	Pinned      []string  `yaml:"pinned_dirs,omitempty"`
+	Hidden      []string  `yaml:"hidden_dirs,omitempty"`
+	Roots       []string  `yaml:"scan_roots,omitempty"`
+	Ports       []int     `yaml:"ports,omitempty"`
 }
 type Preset struct {
+	Agent   string   `yaml:"agent,omitempty"`
 	Name    string   `yaml:"name"`
 	Command []string `yaml:"command,omitempty"`
 	Dir     string   `yaml:"dir,omitempty"`
@@ -152,6 +155,26 @@ func decode(b []byte) (Config, error) {
 	}
 	if e := d.Decode(new(any)); e != io.EOF {
 		return c, errors.New("нужен один документ YAML")
+	}
+	if len(c.Presets) == 0 {
+		for _, a := range agents.Defaults() {
+			c.Presets = append(c.Presets, Preset{Name: a.Name, Command: a.Command})
+		}
+	}
+	for i := range c.Presets {
+		p := &c.Presets[i]
+		if p.Agent != "" {
+			a, ok := agents.Lookup(p.Agent)
+			if !ok {
+				return c, fmt.Errorf("неизвестный агент %s", p.Agent)
+			}
+			if p.Name == "" {
+				p.Name = a.Name
+			}
+			if len(p.Command) == 0 {
+				p.Command = a.Command
+			}
+		}
 	}
 	if len(c.Servers) == 0 || len(c.Presets) == 0 {
 		return c, errors.New("нужны servers и presets")
@@ -310,6 +333,30 @@ func SetFolder(path, host, dir, home string, hide bool) (Config, error) {
 		}
 		return fmt.Errorf("сервер %s отсутствует в конфиге", host)
 	})
+}
+
+// EnableWebSessions opts an existing desktop alias into its newly deployed service.
+func EnableWebSessions(path, host string) error {
+	c, e := Load(path)
+	if os.IsNotExist(e) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	h, ok := c.Host(host)
+	if !ok || h.WebSessions {
+		return nil
+	}
+	_, e = mutate(path, func(root *yaml.Node) error {
+		for _, node := range field(root, "servers").Content {
+			if field(node, "host").Value == host {
+				return field(node, "web_sessions").Encode(true)
+			}
+		}
+		return nil
+	})
+	return e
 }
 
 func WithLock(path string, fn func() error) error {

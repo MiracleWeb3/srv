@@ -27,6 +27,7 @@ type Inventory struct {
 	Done     []Receipt
 }
 
+var webID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var SocketID = regexp.MustCompile(`^s-[a-f0-9]{20}$`)
 var WTPath = regexp.MustCompile(`^/tmp/wt-[A-Za-z0-9_.-]+$`)
 var receiptID = regexp.MustCompile(`^done-[A-Za-z0-9.-]+$`)
@@ -214,6 +215,24 @@ fi`
 
 func Inspect(h config.Server) (Inventory, error) {
 	var r Inventory
+	if h.WebSessions {
+		var sessions []struct {
+			ID, Agent, Dir string
+			Exited         bool
+		}
+		raw, err := Script(h.Host, `exec "$HOME/.local/bin/srv" web ls`)
+		if err != nil {
+			return r, err
+		}
+		if err = json.Unmarshal([]byte(raw), &sessions); err != nil {
+			return r, err
+		}
+		for _, s := range sessions {
+			if !s.Exited && webID.MatchString(s.ID) {
+				r.Sessions = append(r.Sessions, Session{Kind: "web", ID: s.ID, Name: s.Agent, Dir: s.Dir})
+			}
+		}
+	}
 	paths := Projects(h)
 	names := map[string]string{}
 	args := []string{}
@@ -277,6 +296,9 @@ if ! git -C "$base" worktree add -b "$3" "$2" HEAD; then rmdir -- "$2" 2>/dev/nu
 	return e
 }
 func Delete(h string, s Session) (string, error) {
+	if s.Kind == "web" && webID.MatchString(s.ID) {
+		return Script(h, `exec "$HOME/.local/bin/srv" web close "$1"`, s.ID)
+	}
 	if s.Kind == "worktree" && WTPath.MatchString(s.ID) {
 		return Script(h, resolve+`set -eu
 base=$(resolve "$1"); target=$2; branch=$3
