@@ -18,34 +18,49 @@ var alacritty []byte
 //go:embed ghostty.conf
 var ghostty []byte
 
+// A generated profile can be refreshed atomically. A hand-written primary
+// profile is preserved and the desktop entry points to the companion profile.
 func profile(path string, data []byte) (string, error) {
-	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
-		return "", e
+	const header = "# Managed by srv setup\n"
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
 	}
-	existing, e := os.ReadFile(path)
-	if e == nil {
-		if bytes.Equal(existing, data) {
-			return path, nil
+	payload := append([]byte(header), data...)
+	for _, candidate := range []string{path, filepath.Join(dir, "srv"+filepath.Ext(path))} {
+		existing, err := os.ReadFile(candidate)
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
 		}
-		ext := filepath.Ext(path)
-		path = filepath.Join(filepath.Dir(path), "srv"+ext)
-		existing, e = os.ReadFile(path)
-		if e == nil && bytes.Equal(existing, data) {
-			return path, nil
+		if bytes.Equal(existing, payload) {
+			return candidate, nil
 		}
+		if err == nil && !bytes.HasPrefix(existing, []byte(header)) && !bytes.Equal(bytes.TrimSpace(existing), bytes.TrimSpace(data)) {
+			continue
+		}
+		tmp, err := os.CreateTemp(dir, ".srv-profile-*")
+		if err != nil {
+			return "", err
+		}
+		defer os.Remove(tmp.Name())
+		if _, err = tmp.Write(payload); err != nil {
+			tmp.Close()
+			return "", err
+		}
+		if err = tmp.Close(); err != nil {
+			return "", err
+		}
+		if existing == nil {
+			err = os.Link(tmp.Name(), candidate)
+		} else {
+			err = os.Rename(tmp.Name(), candidate)
+		}
+		if err != nil {
+			return "", err
+		}
+		return candidate, nil
 	}
-	if e != nil && !os.IsNotExist(e) {
-		return "", e
-	}
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return "", e
-	}
-	_, e = f.Write(data)
-	if err := f.Close(); e == nil {
-		e = err
-	}
-	return path, e
+	return "", fmt.Errorf("оба пути заняты пользовательскими профилями в %s", dir)
 }
 func Run(name string) error {
 	home, e := os.UserHomeDir()

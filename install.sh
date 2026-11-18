@@ -51,4 +51,3 @@ fi
 "$dest" setup alacritty
 printf '\n◆ SRV   %s\n\n' "$dest"
 "$dest" doctor
-

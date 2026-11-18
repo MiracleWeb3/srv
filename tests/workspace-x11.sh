@@ -67,4 +67,3 @@ for n in 5 6; do "$srv" split -- "$root/probe"; done
 check 'length==1 and (.[0].Panes | length)==6 and ([.[0].Panes[].X]|unique|length)==3 and ([.[0].Panes[].Y]|unique|length)==2'
 if [[ $host == kitty ]]; then grep -F '[✓] Kitty socket / JSON' "$root/doctor"; fi
 echo "$host · 2×2 · drag X/Y · Alt+Z · CSI 13;2u · SGR mouse · detach/hover/merge · 3×2 · child PIDs $ids"
-

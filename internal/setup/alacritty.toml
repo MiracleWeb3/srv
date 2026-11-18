@@ -37,4 +37,3 @@ osc52 = "CopyPaste"
 key = "Return"
 mods = "Shift"
 chars = "\u001b[13;2u"
-
