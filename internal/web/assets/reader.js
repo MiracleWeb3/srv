@@ -82,7 +82,7 @@ function scheduleReader() {
     const view=$('reader');
     if (view.hidden || !term || nativeSelectionIn(view)) return;
     const follow=view.scrollHeight-view.clientHeight-view.scrollTop<35;
-    const blocks=readerBlocks(bufferLines(term)), body=view.firstElementChild;
+    const blocks=readerBlocks(historyLines.concat(bufferLines(term))), body=view.firstElementChild;
     for (let i=0;i<blocks.length;i++) {
       const a=blocks[i], b=previousBlocks[i];
       if (b && a.text===b.text && a.kind===b.kind && a.language===b.language) continue;

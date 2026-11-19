@@ -120,11 +120,20 @@ func Run(args []string) error {
 	}
 	f := flag.NewFlagSet("srv web", flag.ContinueOnError)
 	listen := f.String("listen", "", "loopback-адрес")
+	var zone zones
+	f.StringVar(&zone.workerSocket, "worker-socket", "", "Unix-сокет общих PTY для шлюза")
+	f.StringVar(&zone.deviceListen, "device-listen", "", "порт HTTPS с обязательным клиентским сертификатом")
+	f.StringVar(&zone.deviceCredentials, "device-credentials", "", "каталог TLS-ключей шлюза")
+	f.StringVar(&zone.upstream, "upstream", "", "Unix-сокет исполнителя общих PTY")
+	f.StringVar(&zone.inviteSocket, "team-invites", "", "сокет управления общим шлюзом")
 	if e := f.Parse(args); e != nil {
 		return e
 	}
 	if f.NArg() != 0 {
 		return errors.New("srv web [setup | new | ls | attach | close]")
+	}
+	if zone.upstream == "" {
+		loadLoginPaths()
 	}
 	cfg, e := loadSettings()
 	if e != nil {
@@ -142,14 +151,38 @@ func Run(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serve(ctx, cfg, newHub(projects))
+	return serveZone(ctx, cfg, newHub(projects), zone)
 }
 
 func serve(ctx context.Context, c settings, h *hub) error {
+	return serveZone(ctx, c, h, zones{})
+}
+func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
+	modes := 0
+	for _, v := range []string{z.upstream, z.workerSocket} {
+		if v != "" {
+			modes++
+		}
+	}
+	if modes > 1 || z.inviteSocket != "" && z.workerSocket == "" {
+		return errors.New("несовместимые режимы рабочих пространств")
+	}
+	if (z.deviceListen != "") != (z.deviceCredentials != "") || z.deviceListen != "" && z.upstream == "" {
+		return errors.New("TLS-шлюзу нужны сокет исполнителя и сертификаты")
+	}
 	if e := loopback(c.Listen); e != nil {
 		return e
 	}
-	ln, e := net.Listen("tcp", c.Listen)
+	var ln net.Listener
+	var e error
+	switch {
+	case z.deviceListen != "":
+		ln, e = deviceListener(z.deviceListen, z.deviceCredentials)
+	case z.workerSocket != "":
+		ln, e = openUnixEndpoint(z.workerSocket, 0660)
+	default:
+		ln, e = net.Listen("tcp", c.Listen)
+	}
 	if e != nil {
 		return e
 	}
@@ -191,7 +224,11 @@ func serve(ctx context.Context, c settings, h *hub) error {
 	}
 	var current atomic.Pointer[server]
 	makeServer := func(c settings) *server {
-		return &server{cfg: c, h: h, failures: map[string]attempt{}, retire: make(chan struct{})}
+		s := &server{cfg: c, h: h, failures: map[string]attempt{}, retire: make(chan struct{}), device: z.deviceListen != "", inviteSocket: z.inviteSocket}
+		if z.upstream != "" {
+			s.proxy = workerProxy(z.upstream)
+		}
+		return s
 	}
 	current.Store(makeServer(c))
 	reload := make(chan chan error)
@@ -212,6 +249,14 @@ func serve(ctx context.Context, c settings, h *hub) error {
 						w.WriteHeader(204)
 					}
 				case <-ctx.Done():
+				}
+				return
+			}
+			if !private && z.workerSocket != "" {
+				if z.inviteSocket != "" && r.URL.Path == "/api/team-invite" || r.URL.Path == "/api/catalog" || r.URL.Path == "/api/sessions" || strings.HasPrefix(r.URL.Path, "/api/sessions/") {
+					current.Load().handler(true).ServeHTTP(w, r)
+				} else {
+					missing(w)
 				}
 				return
 			}
@@ -241,7 +286,7 @@ run:
 		case reply := <-reload:
 			next, err := loadSettings()
 			if err == nil && next != current.Load().cfg {
-				if next.Listen != current.Load().cfg.Listen {
+				if z.deviceListen == "" && z.workerSocket == "" && next.Listen != current.Load().cfg.Listen {
 					var listener net.Listener
 					if listener, err = net.Listen("tcp", next.Listen); err == nil {
 						old := public

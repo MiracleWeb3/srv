@@ -79,11 +79,10 @@ async function submit(){
   sending.add(id);composeState();
   try{
     const text=file?[draft,file.path].filter(Boolean).join(' '):draft;
-    await api(target('input',id),{type:'prompt',text});
-    if(prefs('draft:'+id,'')===draft){
-      save('draft:'+id,'');if(active===id)$('draft').value='';
-    }
-    if(file && prefs('attachment:'+id,null)?.path===file.path)save('attachment:'+id,null);
+    enqueue(id,text);
+    save('draft:'+id,'');if(active===id)$('draft').value='';
+    if(file)save('attachment:'+id,null);
+    await drainQueue();
   }finally{sending.delete(id);composeState()}
 }
 function installComposer(){

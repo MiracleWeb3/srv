@@ -42,8 +42,16 @@ func (c settings) address() string {
 	}
 	return root + c.Path + "/"
 }
-func settingsPath() string { return filepath.Join(filepath.Dir(config.DefaultPath()), "web.yaml") }
+func settingsPath() string {
+	if p := os.Getenv("SRV_WEB_SETTINGS"); filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(filepath.Dir(config.DefaultPath()), "web.yaml")
+}
 func socketPath() string {
+	if p := os.Getenv("SRV_WEB_CONTROL"); filepath.IsAbs(p) {
+		return p
+	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".srv-web", "sessions.sock")
 }
@@ -203,7 +211,7 @@ func setup(args []string) error {
 		unitPath := filepath.Join(filepath.Dir(filepath.Dir(config.DefaultPath())), "systemd", "user", "srv-web.service")
 		// DefaultPath ends in srv/config.yaml. Unit files live under the XDG config root.
 		escaped := strings.NewReplacer("%", "%%", "$", "$$", "\\", "\\\\", "\"", "\\\"").Replace(bin)
-		unit := "[Unit]\nDescription=SRV mobile workspace\nAfter=network.target\n\n[Service]\nExecStart=\"" + escaped + "\" web\nRestart=always\nRestartSec=3\nUMask=0077\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n"
+		unit := "[Unit]\nDescription=SRV mobile workspace\nAfter=network.target\n\n[Service]\nUser=%u\nWorkingDirectory=%h\nExecStart=\"" + escaped + "\" web\nRestart=always\nRestartSec=3\nUMask=0077\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n"
 		if e = os.MkdirAll(filepath.Dir(unitPath), 0700); e != nil {
 			return e
 		}

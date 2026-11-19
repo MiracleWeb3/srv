@@ -5,7 +5,7 @@ const prefs=(name,fallback)=>{try{return JSON.parse(localStorage.getItem(store(n
 const save=(name,value)=>localStorage.setItem(store(name),JSON.stringify(value));
 const dialog=$('dialog'), content=$('content');
 let sessions=[], catalog, active='', socket, term, retry, backoff=250, toastTimer, wakeLock, refreshSeq=0;
-let view=prefs('view','terminal'), font=Math.min(18,Math.max(10,Number(prefs('font',13))||13)), autoFit=prefs('autoFit',true);
+let view=prefs('view','terminal'), linkReady=false, heartbeat,waitingNonce='',historyLines=[];
 let recentStatus=new Map();
 let liveEnded=false, sheetKind='', rowSignature='', touching=false, deferred=[], deferredSize=0, needSnapshot=false;
 const target=(op,id=active)=>'sessions/'+id+'/'+op;
@@ -20,11 +20,11 @@ function button(text,action){
   el.onclick=async()=>{try{await action()}catch(e){notice(e.message)}};
   return el;
 }
-async function api(route,body,png=false){
-  const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':png?'image/png':'application/json'},body:png?body:JSON.stringify(body)};
+async function api(route,body,png=false,headers={},signal){
+  const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':png?'image/png':'application/json',...headers},signal,body:png?body:JSON.stringify(body)};
   const response=await fetch(new URL('api/'+route,base),options);
   if(response.status===401){location.reload();throw Error('Войдите снова')}
-  if(!response.ok)throw Error((await response.text()).trim()||'Сессия недоступна');
+  if(!response.ok)throw Object.assign(Error((await response.text()).trim()||'Сессия недоступна'),{status:response.status});
   if(response.status!==204)return response.json();
 }
 function title(s){return (s.dir.split('/').filter(Boolean).pop()||s.dir)+' · '+(catalog?.agents.find(a=>a.id===s.agent)?.name||s.agent)}
@@ -32,7 +32,7 @@ function status(s){return s.exited?'Завершён':Date.now()-s.updated<4000?
 function dotClass(label){return 'dot '+(label==='Работает'?'busy':label==='Готово'?'ready':'')}
 function renderStatus(){
   const s=current(), label=s?status(s):'';
-  $('signal').className=dotClass(label);$('session-name').textContent=s?title(s):'Сессии';
+  $('signal').className=dotClass(label);$('session-name').textContent=s?title(s):catalog?.personal?'Личное':'Общее';
   $('sessions').title=s?title(s)+' · '+label:'Сессии';
   $('sessions').setAttribute('aria-description',label);
   if(dialog.open && sheetKind==='sessions')fillSessionSheet();
@@ -44,34 +44,24 @@ async function refresh(){
   if(prefs('vibrate',false) && rows.some(s=>recentStatus.get(s.id)==='Работает' && nextStatus.get(s.id)==='Готово'))navigator.vibrate?.(45);
   recentStatus=nextStatus;sessions=rows;
   if(!active || !rows.some(s=>s.id===active))select(rows.find(s=>s.id===prefs('last',''))?.id || rows[0]?.id || '');
-  renderStatus();
+  renderStatus();drainQueue();
 }
-function net(text){$('connection').textContent=text;$('connection').hidden=!text}
-function disconnect(){clearTimeout(retry);if(socket){socket.onclose=null;socket.onmessage=null;socket.close();socket=null}}
-const measure=document.createElement('canvas').getContext('2d');
-function cellWidth(size){measure.font=size+'px monospace';return measure.measureText('W').width}
-function fitFont(){
-  if(!term || $('terminal-view').hidden)return;
-  let size=font;
-  if(autoFit){size=18;const width=$('terminal-view').clientWidth-16;
-    while(size>10 && Math.ceil(cellWidth(size)*term.cols)>width)size--;
-  }
-  if(term.options.fontSize!==size)term.options.fontSize=size;
-}
+function net(text){$('network').hidden=!active || !text || ended();$('connection').textContent=text;$('connection').hidden=!text}
+function disconnect(){linkReady=false;clearTimeout(heartbeat);waitingNonce='';clearTimeout(retry);if(socket){socket.onclose=null;socket.onmessage=null;socket.close();socket=null}}
 function setView(value,remember=true){
   view=value;if(remember)save('view',value);
   $('terminal-view').hidden=!active || value==='reader';$('reader').hidden=!active || value!=='reader';
   $('mode-terminal').setAttribute('aria-pressed',String(value==='terminal'));
   $('mode-reader').setAttribute('aria-pressed',String(value==='reader'));
-  if(value==='reader')scheduleReader();else fitFont();
+  if(value==='reader')scheduleReader();else scheduleSize();
 }
 $('mode-reader').onclick=()=>setView('reader');$('mode-terminal').onclick=()=>setView('terminal');
-new ResizeObserver(fitFont).observe($('stage'));
+
 function select(id){
   if(id===active&&term)return;
   cancelPadTap();clearPress();disconnect();term?.dispose();term=null;$('terminal').replaceChildren();
   touching=false;deferred=[];deferredSize=0;needSnapshot=false;liveEnded=false;
-  active=id;backoff=250;save('last',id);resetReader();
+  active=id;historyLines=[];backoff=250;save('last',id);resetReader();
   $('empty').hidden=!!id;$('composer').hidden=!id;loadComposer();renderStatus();net('');
   if(!id){setView(view,false);return}
   $('terminal-view').hidden=false;
@@ -84,13 +74,16 @@ function select(id){
     try{const u=new URL(uri);if(['http:','https:'].includes(u.protocol))window.open(u.href,'_blank','noopener,noreferrer')}catch{}
   }));
   term.open($('terminal'));fitFont();setView(view,false);
+  term.textarea.setAttribute('autocapitalize','off');term.textarea.setAttribute('autocorrect','off');term.textarea.spellcheck=false;
   if(matchMedia('(pointer:coarse)').matches)term.textarea.inputMode='none';
   term.onData(text=>{if(socket?.readyState===WebSocket.OPEN)socket.send(JSON.stringify({type:'raw',text}))});
   connect(id);
 }
 function writeFrame(f){
   if(term.cols!==f.cols || term.rows!==f.rows){term.resize(f.cols,f.rows);fitFont()}
-  term.write(f.data,scheduleReader);
+  if(f.snapshot)historyLines=[];
+  if(f.history){historyLines=historyLines.concat(f.history).slice(-6000)}
+  term.write(f.data,()=>{fitFont();scheduleReader()});
 }
 function flushSelection(){
   if(!term || touching || nativeSelectionIn($('terminal')))return;
@@ -138,31 +131,45 @@ $('terminal').addEventListener('mousedown',e=>{
 document.addEventListener('selectionchange',flushSelection);
 function connect(id){
   if(!id || id!==active)return;
-  disconnect();net('Подключение…');
-  const url=new URL('api/'+target('stream',id),base);url.protocol=location.protocol==='https:'?'wss:':'ws:';
+  disconnect();net('↻ Сеть…');
+  const url=new URL('api/'+target('stream',id),base);url.searchParams.set('v','2');url.protocol=location.protocol==='https:'?'wss:':'ws:';
   const ws=new WebSocket(url);socket=ws;
-  ws.onopen=()=>{if(ws===socket){backoff=250;net('')}};
+  function timeout(ms){
+    clearTimeout(heartbeat);heartbeat=setTimeout(()=>{
+      if(socket===ws && !ended()){net('↻ Сеть…');connect(id)}
+    },ms);
+  }
+  function probe(){
+    waitingNonce=crypto.randomUUID();ws.send(JSON.stringify({type:'ping',text:waitingNonce}));timeout(5000);
+  }
+  timeout(5000);
+  ws.onopen=()=>{if(ws===socket)probe()};
   ws.onmessage=e=>{
     if(ws!==socket || id!==active)return;
     const f=JSON.parse(e.data);
+    if(f.type==='ping'){if(!waitingNonce)probe();return}
+    if(f.type==='pong'){
+      if(f.text!==waitingNonce)return;waitingNonce='';linkReady=true;backoff=250;net('');timeout(20000);
+      drainQueue();scheduleSize();return;
+    }
     if(touching || nativeSelectionIn($('terminal'))){
       if(!needSnapshot){deferredSize+=f.data.length;
         if(deferredSize<=512*1024)deferred.push(f);else{deferred=[];needSnapshot=true}
       }
     }else{flushSelection();if(socket===ws)writeFrame(f)}
-    if(f.exited){liveEnded=true;net('Сессия завершена');composeState()}
+    if(f.exited){clearTimeout(heartbeat);linkReady=false;liveEnded=true;net('Сессия завершена');composeState()}
   };
   ws.onclose=()=>{
     if(ws!==socket || id!==active || liveEnded)return;
-    net('Восстановление связи…');retry=setTimeout(()=>connect(id),backoff);backoff=Math.min(5000,backoff*2);
+    linkReady=false;clearTimeout(heartbeat);net('↻ Сеть…');retry=setTimeout(()=>connect(id),backoff);backoff=Math.min(5000,backoff*2);
   };ws.onerror=()=>ws.close();
 }
 function resume(){
   if(document.hidden)return;
-  if(active && !ended() && socket?.readyState!==WebSocket.OPEN)connect(active);
+  if(active && !ended())connect(active);
   refresh().catch(()=>{});updateWake();
 }
-document.addEventListener('visibilitychange',resume);window.addEventListener('online',resume);
+document.addEventListener('visibilitychange',resume);window.addEventListener('online',resume);window.addEventListener('offline',()=>{if(active && !ended()){disconnect();net('↻ Сеть…')}});
 async function updateWake(){
   if(!prefs('wake',false) || document.hidden){await wakeLock?.release().catch(()=>{});wakeLock=null;return}
   if(wakeLock && !wakeLock.released)return;
@@ -189,7 +196,7 @@ function fillSessionSheet(){
   content.replaceChildren(...items);
   if(focused)items.find(b=>b.dataset.id===focused)?.focus({preventScroll:true});
 }
-$('sessions').onclick=()=>{rowSignature='';pane('Сессии',[],'sessions');fillSessionSheet()};
+$('sessions').onclick=()=>{rowSignature='';pane(catalog?.personal?'Личные сессии':'Общие сессии',[],'sessions');fillSessionSheet()};
 $('dismiss').onclick=()=>dialog.close();
 dialog.onclick=e=>{if(e.target===dialog)dialog.close()};
 const sheet=dialog.querySelector('.sheet'),head=dialog.querySelector('.sheet-head');
@@ -217,8 +224,7 @@ function pickAgent(host,dir){
   pane('3 · Агент',catalog.agents.map(a=>button(a.name,async()=>{
     if(starting)return;starting=true;
     try{
-      const cols=Math.max(32,Math.min(180,Math.floor(($('stage').clientWidth-16)/cellWidth(font))));
-      const rows=Math.max(12,Math.min(60,Math.floor(($('stage').clientHeight-(active?20:115))/(font*1.25))));
+      const {cols,rows}=geometry();
       const s=await api('sessions',{host,dir,agent:a.id,cols,rows});
       ++refreshSeq;sessions.push(s);select(s.id);dialog.close();await refresh();
     }finally{starting=false}
@@ -233,24 +239,26 @@ function confirmAction(op){
   }),button('Отмена',()=>dialog.close())]);
 }
 function settings(){
-  const row=document.createElement('div'),label=document.createElement('span'),size=document.createElement('output');
-  row.className='setting-row';label.textContent='Размер шрифта';
-  const update=()=>{fitFont();size.textContent=(term?.options.fontSize||font)+' px'};
-  function change(delta){font=Math.max(10,Math.min(18,(term?.options.fontSize||font)+delta));autoFit=false;save('font',font);save('autoFit',false);if(term)term.options.fontSize=font;update()}
-  row.append(label,button('A−',()=>change(-1)),size,button('A+',()=>change(1)));update();
-  const fit=button('По ширине',()=>{autoFit=true;save('autoFit',true);update()});
+  const row=fontRow();
   const wake=button('',async()=>{save('wake',!prefs('wake',false));await updateWake();wakeLabel()});
   const wakeLabel=()=>wake.textContent='Не гасить экран · '+(prefs('wake',false)?'вкл':'выкл');wakeLabel();
   const buzz=button('',()=>{save('vibrate',!prefs('vibrate',false));buzzLabel()});
   const buzzLabel=()=>buzz.textContent='Вибрация при готовности · '+(prefs('vibrate',false)?'вкл':'выкл');buzzLabel();
-  const items=[row,fit,wake,buzz,button('Быстрые промпты…',editSnippets)];
-  if(active)items.push(button('Копировать весь экран',()=>copyText(bufferLines(term,true).join('\n'))),
+  const items=[row,wake,buzz,button('Быстрые промпты…',editSnippets)];
+  if(catalog?.canInvite)items.unshift(button('Пригласить в общее пространство',async()=>{
+    const link=await api('team-invite',{});
+    const field=document.createElement('input');field.readOnly=true;field.value=link;field.setAttribute('aria-label','Одноразовая ссылка для сотрудника');
+    const key=new URLSearchParams(new URL(link).hash.slice(1)).get('pair');
+    pane('Приглашение на один час',[field,button('Копировать ссылку',()=>copyText(link)),
+      button('Копировать ключ',()=>copyText(key)),button('Открыть общее пространство',()=>location.assign(link))]);
+  }));
+  if(active)items.push(button('↻ Перерисовать экран',async()=>{await api(target('redraw'),{});dialog.close()}),button('Копировать весь экран',()=>copyText(bufferLines(term,true).join('\n'))),
     button('Перезапустить агента',()=>confirmAction('restart')),button('Закрыть сессию',()=>confirmAction('close')));
   pane('Действия',items);
 }
 $('menu').onclick=settings;
 async function init(){
-  installControls();installComposer();catalog=await api('catalog');await refresh();
+  $('queue').onclick=showQueue;queueLabel();installGeometry();installControls();installComposer();catalog=await api('catalog');await refresh();
   setInterval(()=>{if(!document.hidden)refresh().catch(()=>{})},2000);
   updateWake();navigator.serviceWorker?.register('sw.js').catch(()=>{});
 }

@@ -47,7 +47,7 @@ async function main(viewport){
   assert.equal(fromPC()[0].exited,false);
   await page.getByLabel('Промпт',{exact:true}).fill('строка один\nстрока два');
   await page.getByRole('button',{name:'Отправить',exact:true}).click();
-  await page.waitForFunction(()=>document.querySelector('#draft').value==='');
+  await page.waitForFunction(()=>document.querySelector('#draft').value==='' && !queued().length);
   assert.equal(await fs.readFile(path.join(folder,'captured'),'utf8'),'\x1b[200~строка один\nстрока два\x1b[201~\r');
   await ctx.setOffline(true);await page.getByLabel('Промпт',{exact:true}).fill('Черновик с телефона');await ctx.setOffline(false);
   await page.reload();await page.waitForFunction(hasScreen);
@@ -75,6 +75,7 @@ async function main(viewport){
   await page.reload();await page.waitForFunction(hasScreen);await page.locator('#attachment').waitFor();
   await page.locator('#send').tap();await page.locator('#attachment').waitFor({state:'hidden'});
   assert.ok((await fs.readFile(path.join(folder,'captured'),'utf8')).includes('Черновик с телефона '+uploaded+'\x1b[201~\r'));
+  await require('./mobile-resilience.cjs')(page,ctx,path.join(folder,'captured'),viewport.width===375);
   await require('./mobile-controls.cjs')(page,ctx,viewport,path.join(folder,'captured'));
   await page.getByRole('button',{name:'Действия сессии'}).click();await page.getByRole('button',{name:'Перезапустить агента',exact:true}).click();await page.getByRole('button',{name:'Перезапустить',exact:true}).click();
   await page.waitForFunction(id=>active!==id&&!!active,initial.id);await page.waitForFunction(hasScreen);

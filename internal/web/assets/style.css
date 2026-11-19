@@ -101,3 +101,11 @@ html[data-compact] #composer:has(#pad:not([hidden])) #draft{max-height:64px}
 html[data-compact] #attachment{margin-block:1px;padding-bottom:2px}html[data-compact] #thumb{height:28px}
 @media(min-width:700px){#composer{padding-inline:max(12px,calc((100% - 780px)/2))}.top-inner{padding-inline:18px}}
 @media(prefers-reduced-motion:reduce){*,*::after{animation-duration:.001s!important;transition:none!important}}
+
+#width-mode{flex:none;max-width:78px;min-height:32px;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--text);font:inherit;font-size:12px}
+#network{color:var(--accent);white-space:nowrap}#network:not([hidden])+#session-name{display:none}
+#queue{align-self:flex-start;padding:4px 12px;color:var(--accent);font-size:12px}
+#terminal{transform-origin:top left}#terminal-view.fixed-cols{overflow-x:clip}
+#reader p,#reader pre,#reader code,#reader .code-block{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;text-overflow:clip}
+#reader pre{overflow:visible}#draft{font-size:16px}
+.setting-row input[type=range]{flex-basis:100%;accent-color:var(--accent);padding:4px}

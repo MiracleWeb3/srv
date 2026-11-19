@@ -97,25 +97,29 @@ exec "$@"`
 	args := append([]string{"-lic", program, "srv", l.Dir}, argv...)
 	var cmd *exec.Cmd
 	if l.Host == "local" {
-		sh := os.Getenv("SHELL")
-		if sh == "" {
-			sh = "/bin/bash"
-		}
-		cmd = exec.Command(sh, args...)
+		cmd = exec.Command(loginShell(), args...)
 	} else {
 		cmd = exec.Command("ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=8", "-tt", l.Host, `exec "$SHELL" `+command.Line(args...))
 	}
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Dir = home
+	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor", "SSH_AUTH_SOCK="+agentSocket())
 	return cmd, nil
 }
 func (h *hub) start(l Launch) (*session, error) {
+	if l.Dir == "" {
+		l.Dir = "~"
+	}
 	if l.Cols == 0 {
 		l.Cols = 90
 	}
 	if l.Rows == 0 {
 		l.Rows = 26
 	}
-	if l.Cols < 20 || l.Cols > 240 || l.Rows < 6 || l.Rows > 80 {
+	if l.Cols < 20 || l.Cols > 240 || l.Rows < 6 || l.Rows > 240 {
 		return nil, errors.New("неверный размер PTY")
 	}
 	cmd, e := h.command(l)

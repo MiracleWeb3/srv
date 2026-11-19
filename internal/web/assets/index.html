@@ -5,11 +5,12 @@
 <link rel="icon" href="icon.svg"><link rel="apple-touch-icon" href="icon-192.png"><link rel="manifest" href="manifest.json">
 <link rel="stylesheet" href="vendor/xterm.css"><link rel="stylesheet" href="style.css"><script defer src="viewport.js"></script><title>SRV · Рабочее пространство</title>
 <script defer src="vendor/xterm.js"></script><script defer src="vendor/addon-web-links.js"></script>
-<script defer src="reader.js"></script><script defer src="controls.js"></script><script defer src="composer.js"></script><script defer src="app.js"></script>
+<script defer src="reader.js"></script><script defer src="controls.js"></script><script defer src="composer.js"></script><script defer src="outbox.js"></script><script defer src="geometry.js"></script><script defer src="app.js"></script>
 </head><body class="workspace">
 <div id="app">
 <header class="top"><div class="top-inner">
-<button id="sessions" class="session-pill" aria-label="Открыть список сессий" aria-haspopup="dialog"><i id="signal" class="dot"></i><span id="session-name">Сессии</span><span aria-hidden="true" class="chevron">⌄</span></button>
+<button id="sessions" class="session-pill" aria-label="Открыть список сессий" aria-haspopup="dialog"><i id="signal" class="dot"></i><span id="network" hidden>↻ Сеть…</span><span id="session-name">Сессии</span><span aria-hidden="true" class="chevron">⌄</span></button>
+<select id="width-mode" aria-label="Ширина терминала"><option value="0">Авто</option><option value="80">80 кол.</option><option value="100">100 кол.</option></select>
 <div class="modes" aria-label="Режим просмотра"><button id="mode-terminal" aria-pressed="true">Терминал</button><button id="mode-reader" aria-pressed="false">Поток</button></div>
 <button id="menu" class="icon" aria-label="Действия сессии" aria-haspopup="dialog">⋮</button></div></header>
 <main id="stage">
@@ -18,7 +19,7 @@
 <article id="reader" aria-label="Поток вывода" hidden></article>
 <div id="empty" hidden><img src="icon.svg" width="50" height="50" alt=""><h1>Сессий пока нет</h1><button class="primary" id="first" aria-label="Запустить агента">＋ Запустить агента</button></div>
 </main>
-<footer id="composer" hidden>
+<button id="queue" hidden></button><footer id="composer" hidden>
 <div id="snippets" class="popup" aria-label="Быстрые промпты" hidden></div>
 <div id="pad" hidden>
 <button id="trackpad" aria-label="Трекпад: свайп — стрелка, тап — Enter, двойной тап — Esc"><span class="pad-cross" aria-hidden="true">✥</span><span class="pad-gesture" aria-hidden="true">Трекпад</span></button>

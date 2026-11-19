@@ -16,6 +16,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"path"
 	"strconv"
@@ -42,14 +43,16 @@ type attempt struct {
 	until time.Time
 }
 type server struct {
-	cfg       settings
-	h         *hub
-	mu        sync.Mutex
-	failures  map[string]attempt
-	retire    chan struct{}
-	pairHash  [32]byte
-	pairUntil time.Time
-	nextSweep time.Time
+	device       bool
+	cfg          settings
+	h            *hub
+	mu           sync.Mutex
+	failures     map[string]attempt
+	retire       chan struct{}
+	pairs        map[[32]byte]time.Time
+	proxy        *httputil.ReverseProxy
+	inviteSocket string
+	nextSweep    time.Time
 }
 
 func (s *server) cookieValue(payload string) string {
@@ -58,6 +61,9 @@ func (s *server) cookieValue(payload string) string {
 	return payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 func (s *server) auth(r *http.Request) bool {
+	if s.device {
+		return r.TLS != nil && len(r.TLS.VerifiedChains) > 0
+	}
 	c, e := r.Cookie("__Secure-srv")
 	if e != nil {
 		return false
@@ -85,8 +91,16 @@ func (s *server) pair() string {
 	token := secret(32)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pairHash = sha256.Sum256([]byte(token))
-	s.pairUntil = time.Now().Add(time.Hour)
+	if s.pairs == nil {
+		s.pairs = make(map[[32]byte]time.Time)
+	}
+	now := time.Now()
+	for key, end := range s.pairs {
+		if !now.Before(end) {
+			delete(s.pairs, key)
+		}
+	}
+	s.pairs[sha256.Sum256([]byte(token))] = now.Add(time.Hour)
 	return s.cfg.address() + "#pair=" + token
 }
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
@@ -123,12 +137,14 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	got, want := sha256.Sum256([]byte(v.Key)), sha256.Sum256([]byte(s.cfg.Key))
 	valid := subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	if v.Pair == "" && !valid {
+		v.Pair = v.Key
+	}
 	if v.Pair != "" {
 		supplied := sha256.Sum256([]byte(v.Pair))
-		valid = now.Before(s.pairUntil) && subtle.ConstantTimeCompare(supplied[:], s.pairHash[:]) == 1
+		valid = now.Before(s.pairs[supplied])
 		if valid {
-			s.pairUntil = time.Time{}
-			s.pairHash = [32]byte{}
+			delete(s.pairs, supplied)
 		}
 	}
 	if !valid {
@@ -177,6 +193,10 @@ func (s *server) handler(private bool) http.Handler {
 			jsonOut(w, s.pair())
 			return
 		}
+		if !private && s.device && !s.auth(r) {
+			http.Error(w, "Требуется сертификат владельца", 403)
+			return
+		}
 		if !private && s.cfg.DomainEntry && strings.EqualFold(r.Host, s.cfg.Domain) && r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			http.Redirect(w, r, prefix, http.StatusFound)
 			return
@@ -210,7 +230,7 @@ func (s *server) handler(private bool) http.Handler {
 				case "login.js", "viewport.js", "style.css", "icon.svg", "icon-192.png", "icon-512.png", "manifest.json", "sw.js":
 					asset(w, route)
 					return
-				case "app.js", "reader.js", "controls.js", "composer.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
+				case "app.js", "reader.js", "controls.js", "composer.js", "outbox.js", "geometry.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
 					if s.auth(r) {
 						asset(w, route)
 					} else {
@@ -231,9 +251,12 @@ func (s *server) handler(private bool) http.Handler {
 			switch parts[2] {
 			case "stream":
 				known = r.Method == "GET"
-			case "input", "png", "close", "restart":
+			case "input", "png", "close", "restart", "resize", "redraw":
 				known = r.Method == "POST"
 			}
+		}
+		if route == "team-invite" && (s.device || s.inviteSocket != "") && r.Method == "POST" {
+			known = true
 		}
 		if !known {
 			missing(w)
@@ -247,8 +270,23 @@ func (s *server) handler(private bool) http.Handler {
 			http.Error(w, "Войдите снова", 401)
 			return
 		}
+		if route == "team-invite" && s.proxy == nil {
+			link, err := issueTeamInvite(r.Context(), s.inviteSocket)
+			if err != nil {
+				http.Error(w, "Не удалось выдать приглашение", 502)
+				return
+			}
+			jsonOut(w, link)
+			return
+		}
+		if s.proxy != nil {
+			r.URL.Path = "/api/" + route
+			r.URL.RawPath = ""
+			s.proxy.ServeHTTP(w, r)
+			return
+		}
 		if route == "catalog" && r.Method == "GET" {
-			jsonOut(w, map[string]any{"hosts": s.h.hosts, "agents": s.h.agents})
+			jsonOut(w, map[string]any{"hosts": s.h.hosts, "agents": s.h.agents, "personal": s.inviteSocket != "", "canInvite": s.inviteSocket != ""})
 			return
 		}
 		if route == "sessions" {
@@ -293,8 +331,24 @@ func (s *server) handler(private bool) http.Handler {
 			if !decode(w, r, &in) {
 				return
 			}
-			if e := sess.write(in); e != nil {
+			if e := sess.writeOnce(in, r.Header.Get("Idempotency-Key")); e != nil {
 				http.Error(w, e.Error(), 409)
+				return
+			}
+			w.WriteHeader(204)
+		case "resize":
+			var size struct{ Cols, Rows int }
+			if !decode(w, r, &size) {
+				return
+			}
+			if err := sess.resize(size.Cols, size.Rows); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			w.WriteHeader(204)
+		case "redraw":
+			if err := sess.redraw(); err != nil {
+				http.Error(w, err.Error(), 409)
 				return
 			}
 			w.WriteHeader(204)
@@ -356,6 +410,12 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	defer conn.Close()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	mobile := r.URL.Query().Get("v") == "2"
+	replies := make(chan string, 1)
+	var screen *mobileScreen
+	if mobile {
+		screen = &mobileScreen{}
+	}
 	conn.SetReadLimit(160 << 10)
 	conn.SetReadDeadline(time.Now().Add(70 * time.Second))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(70 * time.Second)) })
@@ -372,17 +432,28 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 			} else if json.Unmarshal(b, &v) != nil {
 				return
 			}
+			if mobile && v.Type == "ping" {
+				if len(v.Text) > 64 {
+					return
+				}
+				select {
+				case replies <- v.Text:
+				case <-ctx.Done():
+					return
+				}
+				continue
+			}
 			if p.write(v) != nil {
 				return
 			}
 		}
 	}()
-	ticker := time.NewTicker(25 * time.Second)
+	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	var seq uint64
 	first := true
 	for {
-		f, next, change := p.frame(seq, first)
+		f, next, change := p.screenFrame(seq, first, screen)
 		first = false
 		seq = next
 		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
@@ -398,7 +469,18 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				break wait
 			case <-ctx.Done():
 				return
+			case nonce := <-replies:
+				conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if conn.WriteJSON(map[string]string{"type": "pong", "text": nonce}) != nil {
+					return
+				}
 			case <-ticker.C:
+				if mobile {
+					conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					if conn.WriteJSON(map[string]string{"type": "ping"}) != nil {
+						return
+					}
+				}
 				if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(4*time.Second)) != nil {
 					return
 				}

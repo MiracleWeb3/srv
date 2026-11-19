@@ -1,8 +1,10 @@
 package web
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"io"
 	"os"
 	"os/exec"
@@ -30,6 +32,11 @@ type session struct {
 	count      uint64
 	changed    chan struct{}
 	done       chan struct{}
+	procMu     sync.Mutex
+	finished   bool
+	waited     chan error
+	receipts   map[string][32]byte
+	mouse      map[int]bool
 	bracket    bool
 	keyboard   int
 	stack      []int
@@ -41,7 +48,7 @@ func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
 		return nil, e
 	}
 	now := time.Now().UnixMilli()
-	s := &session{info: Info{Launch: l, ID: secret(16), Started: now, Updated: now}, cmd: cmd, file: pt, vt: vt.NewEmulator(l.Cols, l.Rows), changed: make(chan struct{}), done: make(chan struct{})}
+	s := &session{info: Info{Launch: l, ID: secret(16), Started: now, Updated: now}, cmd: cmd, file: pt, vt: vt.NewEmulator(l.Cols, l.Rows), changed: make(chan struct{}), mouse: make(map[int]bool), waited: make(chan error, 1), receipts: make(map[string][32]byte), done: make(chan struct{})}
 	// The display follows alternate-screen semantics. A second VT records lines
 	// that scroll off either screen, even while a full-screen agent is active.
 	s.transcript = vt.NewEmulator(l.Cols, l.Rows)
@@ -76,15 +83,16 @@ func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
 	})
 	go io.Copy(io.Discard, s.transcript)
 	s.vt.SetScrollbackSize(1)
-	s.vt.SetCallbacks(vt.Callbacks{EnableMode: func(m ansi.Mode) {
-		if m == ansi.ModeBracketedPaste {
-			s.bracket = true
+	track := func(m ansi.Mode, on bool) {
+		switch m {
+		case ansi.ModeBracketedPaste:
+			s.bracket = on
+		case ansi.DECMode(1000), ansi.DECMode(1002), ansi.DECMode(1003), ansi.DECMode(1006):
+			s.mouse[m.Mode()] = on
 		}
-	}, DisableMode: func(m ansi.Mode) {
-		if m == ansi.ModeBracketedPaste {
-			s.bracket = false
-		}
-	}})
+	}
+	s.vt.SetCallbacks(vt.Callbacks{EnableMode: func(m ansi.Mode) { track(m, true) }, DisableMode: func(m ansi.Mode) { track(m, false) }})
+
 	for _, mark := range []byte{'?', '>', '<', '='} {
 		s.vt.RegisterCsiHandler(ansi.Command(mark, 0, 'u'), func(p ansi.Params) bool {
 			n, _, _ := p.Param(0, 0)
@@ -121,6 +129,14 @@ func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
 		})
 	}
 	go io.Copy(pt, s.vt)
+	go func() {
+		err := cmd.Wait()
+		s.procMu.Lock()
+		killPTYJobs(cmd.Process.Pid)
+		s.finished = true
+		s.procMu.Unlock()
+		s.waited <- err
+	}()
 	go s.read()
 	return s, nil
 }
@@ -146,13 +162,15 @@ func (s *session) read() {
 			break
 		}
 	}
-	err := s.cmd.Wait()
-	s.transcript.Close()
+	err := <-s.waited
+	if pipe, ok := s.transcript.InputPipe().(io.Closer); ok {
+		pipe.Close()
+	}
 	if pipe, ok := s.vt.InputPipe().(io.Closer); ok {
 		pipe.Close()
 	}
-	s.file.Close()
 	s.mu.Lock()
+	s.file.Close()
 	if err != nil {
 		s.vt.WriteString("\r\n[srv] " + err.Error() + "\r\n")
 	}
@@ -163,19 +181,53 @@ func (s *session) read() {
 }
 func (s *session) status() Info { s.mu.Lock(); defer s.mu.Unlock(); return s.info }
 func (s *session) terminate() {
-	select {
-	case <-s.done:
-		return
-	default:
+	// StartWithSize calls setsid and installs the controlling tty. The
+	// leader is already its own PGID (combining setsid and setpgid is invalid).
+	s.procMu.Lock()
+	if !s.finished {
+		_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+		killPTYJobs(s.cmd.Process.Pid)
 	}
-	syscall.Kill(-s.cmd.Process.Pid, syscall.SIGHUP)
-	s.file.Close()
-	select {
-	case <-s.done:
-	case <-time.After(time.Second):
-		syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
-		<-s.done
+	s.procMu.Unlock()
+	<-s.done
+}
+
+func (s *session) resize(cols, rows int) error {
+	if cols < 20 || cols > 240 || rows < 6 || rows > 240 {
+		return errors.New("неверный размер PTY")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.info.Exited {
+		return errors.New("сессия завершена")
+	}
+	if cols == s.info.Cols && rows == s.info.Rows {
+		return nil
+	}
+	if err := pty.Setsize(s.file, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)}); err != nil {
+		return err
+	}
+	s.vt.Resize(cols, rows)
+	s.transcript.Resize(cols, rows)
+	s.info.Cols = cols
+	s.info.Rows = rows
+	s.signal()
+	return nil
+}
+func (s *session) redraw() error {
+	if err := s.write(input{"raw", "\x0c"}); err != nil {
+		return err
+	}
+	s.procMu.Lock()
+	defer s.procMu.Unlock()
+	if s.finished {
+		return errors.New("сессия завершена")
+	}
+	pg, err := unix.IoctlGetInt(int(s.file.Fd()), unix.TIOCGPGRP)
+	if err != nil || pg <= 0 {
+		return errors.New("нет активной группы PTY")
+	}
+	return syscall.Kill(-pg, syscall.SIGWINCH)
 }
 
 type input struct {
@@ -189,11 +241,27 @@ var quickKeys = map[string]string{
 }
 
 func (s *session) write(in input) error {
+	return s.writeOnce(in, "")
+}
+func (s *session) writeOnce(in input, key string) error {
 	if len(in.Text) > 128<<10 {
 		return errors.New("слишком длинный ввод")
 	}
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
+	var digest [32]byte
+	if key != "" {
+		if !sessionID.MatchString(key) || in.Type != "prompt" {
+			return errors.New("неверный ID промпта")
+		}
+		digest = sha256.Sum256([]byte(in.Text))
+		if prev, ok := s.receipts[key]; ok {
+			if prev != digest {
+				return errors.New("ID промпта уже используется")
+			}
+			return nil
+		}
+	}
 	if s.status().Exited {
 		return errors.New("процесс завершён")
 	}
@@ -226,30 +294,69 @@ func (s *session) write(in input) error {
 		case <-time.After(50 * time.Millisecond):
 		}
 		_, e := io.WriteString(s.file, "\r")
+		if e == nil && key != "" {
+			s.receipts[key] = digest
+		}
 		return e
 	}
 	return nil
 }
 
+type mobileScreen struct {
+	alt        bool
+	cols, rows int
+}
 type frame struct {
-	Data   string `json:"data"`
-	Cols   int    `json:"cols"`
-	Rows   int    `json:"rows"`
-	Exited bool   `json:"exited"`
+	Snapshot bool     `json:"snapshot,omitempty"`
+	History  []string `json:"history,omitempty"`
+	Data     string   `json:"data"`
+	Cols     int      `json:"cols"`
+	Rows     int      `json:"rows"`
+	Exited   bool     `json:"exited"`
 }
 
 func (s *session) frame(from uint64, first bool) (frame, uint64, <-chan struct{}) {
+	return s.screenFrame(from, first, nil)
+}
+func (s *session) screenFrame(from uint64, first bool, client *mobileScreen) (frame, uint64, <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := frame{Cols: s.info.Cols, Rows: s.info.Rows, Exited: s.info.Exited}
 	var b strings.Builder
+	alt := s.vt.IsAltScreen()
+	if client != nil {
+		current := mobileScreen{alt, s.info.Cols, s.info.Rows}
+		first = first || *client != current
+		*client = current
+	}
 	if first || s.count-from > historyLines {
 		from = s.count - min(uint64(historyLines), s.count)
-		b.WriteString("\x1b[H\x1b[2J\x1b[3J")
+		if client != nil {
+			b.WriteString("\x1bc")
+			f.Snapshot = true
+			if alt {
+				b.WriteString("\x1b[?1049h")
+			}
+		} else {
+			b.WriteString("\x1b[H\x1b[2J\x1b[3J")
+		}
 		first = true
 	}
+	if client != nil {
+		for _, m := range []int{1000, 1002, 1003, 1006, 2004} {
+			flag := 'l'
+			if s.mouse[m] || m == 2004 && s.bracket {
+				flag = 'h'
+			}
+			fmt.Fprintf(&b, "\x1b[?%d%c", m, flag)
+		}
+	}
 	b.WriteString("\x1b[?2026h\x1b[?25l\x1b[?7l")
-	if first || from < s.count {
+	if client != nil && alt {
+		for ; from < s.count; from++ {
+			f.History = append(f.History, ansi.Strip(s.lines[from%historyLines]))
+		}
+	} else if first || from < s.count {
 		b.WriteString("\x1b[H")
 		for ; from < s.count; from++ {
 			b.WriteString("\x1b[2K")
