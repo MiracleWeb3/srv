@@ -5,7 +5,7 @@ set -eu
 umask 077
 domain=${1:?HTTPS host}
 ca=${2:?public client CA PEM}
-cert=${3:?public site's ACME certificate}
+cert=${3:?public ACME certificate}
 key=${4:?matching ACME server key}
 case "$domain" in ''|*[!a-zA-Z0-9.-]*) exit 2;; esac
 for file in "$ca" "$cert" "$key"; do case "$file" in /*) ;; *) exit 2;; esac; test -s "$file"; done
