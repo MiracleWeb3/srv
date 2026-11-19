@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -43,8 +44,29 @@ type session struct {
 }
 
 func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
+	var socketDir string
+	if l.Host == "local" && strings.EqualFold(l.Agent, "jcode") && cmd.Args[len(cmd.Args)-1] == "jcode" && os.Getenv("SRV_PTY_CGROUP") == "1" {
+		var err error
+		socketDir, err = os.MkdirTemp("", "srv-jcode-")
+		if err != nil {
+			return nil, err
+		}
+		cmd.Env = append(cmd.Env, "SRV_JCODE_SOCKET="+filepath.Join(socketDir, "agent.sock"))
+	}
+	cleanSockets := func() {
+		if socketDir != "" {
+			os.RemoveAll(socketDir)
+		}
+	}
+	cleanup, err := prepareSessionGroup(cmd)
+	if err != nil {
+		cleanSockets()
+		return nil, err
+	}
 	pt, e := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(l.Cols), Rows: uint16(l.Rows)})
 	if e != nil {
+		cleanup()
+		cleanSockets()
 		return nil, e
 	}
 	now := time.Now().UnixMilli()
@@ -132,6 +154,8 @@ func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
 	go func() {
 		err := cmd.Wait()
 		s.procMu.Lock()
+		cleanup()
+		cleanSockets()
 		killPTYJobs(cmd.Process.Pid)
 		s.finished = true
 		s.procMu.Unlock()

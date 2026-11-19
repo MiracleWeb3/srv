@@ -93,6 +93,18 @@ func (h *hub) command(l Launch) (*exec.Cmd, error) {
 shift
 mkdir -p -- "$dir" && cd -- "$dir" || exit 1
 if ! command -v "$1" >/dev/null 2>&1; then printf 'Команда %s не найдена в PATH\n' "$1" >&2; exit 127; fi
+if [ -n "${SRV_JCODE_SOCKET:-}" ] && [ "$#" = 1 ] && [ "$1" = jcode ]; then
+  jcode --socket "$SRV_JCODE_SOCKET" serve </dev/null >/dev/null 2>&1 &
+  server_pid=$!
+  i=0
+  while [ ! -S "$SRV_JCODE_SOCKET" ]; do
+    if ! kill -0 "$server_pid" 2>/dev/null || [ "$i" -ge 160 ]; then
+      printf 'Сервер jcode не открыл сокет своей сессии\n' >&2; exit 1
+    fi
+    i=$((i+1)); sleep .05
+  done
+  exec jcode --socket "$SRV_JCODE_SOCKET" --remote-working-dir "$PWD"
+fi
 exec "$@"`
 	args := append([]string{"-lic", program, "srv", l.Dir}, argv...)
 	var cmd *exec.Cmd

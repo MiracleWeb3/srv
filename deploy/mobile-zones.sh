@@ -44,6 +44,8 @@ After=srv-team-net.service
 User=srv-web
 Group=srv-web
 WorkingDirectory=/var/lib/srv-web
+Delegate=yes
+Environment=SRV_PTY_CGROUP=1
 ProtectProc=invisible
 InaccessiblePaths=-/root -/var/lib/srv-gate -/var/lib/srv-owner-gate
 NoNewPrivileges=yes
@@ -59,6 +61,8 @@ After=network.target
 User=root
 Group=root
 WorkingDirectory=/root
+Delegate=yes
+Environment=SRV_PTY_CGROUP=1
 Environment=HOME=/root SHELL=/bin/bash SRV_WEB_SETTINGS=/var/lib/srv-personal-settings/srv/web.yaml
 Environment=SRV_WEB_CONTROL=/root/.srv-personal/control.sock
 ExecStartPre=/usr/bin/install -d -o root -g srv-owner-gate -m 2750 /run/srv-personal-ipc
