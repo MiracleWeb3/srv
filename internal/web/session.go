@@ -46,15 +46,34 @@ func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
 	// that scroll off either screen, even while a full-screen agent is active.
 	s.transcript = vt.NewEmulator(l.Cols, l.Rows)
 	s.transcript.SetScrollbackSize(historyLines)
+	inAlternate := false
 	for _, final := range []byte{'h', 'l'} {
 		s.transcript.RegisterCsiHandler(ansi.Command('?', 0, final), func(params ansi.Params) bool {
 			if len(params) != 1 {
 				return false
 			}
 			n, _, _ := params.Param(0, 0)
-			return n == 47 || n == 1047 || n == 1049
+			if n != 47 && n != 1047 && n != 1049 {
+				return false
+			}
+			inAlternate = final == 'h'
+			return true
 		})
 	}
+	// Full-screen TUIs erase and redraw the same menu repeatedly. Preserve
+	// real scrollback, but do not append the old screen for every ED 2.
+	s.transcript.RegisterCsiHandler('J', func(params ansi.Params) bool {
+		mode, _, _ := params.Param(0, 0)
+		if !inAlternate || mode != 2 {
+			return false
+		}
+		for y := range s.transcript.Height() {
+			for x := range s.transcript.Width() {
+				s.transcript.SetCell(x, y, nil)
+			}
+		}
+		return true
+	})
 	go io.Copy(io.Discard, s.transcript)
 	s.vt.SetScrollbackSize(1)
 	s.vt.SetCallbacks(vt.Callbacks{EnableMode: func(m ansi.Mode) {
@@ -164,7 +183,10 @@ type input struct {
 	Text string `json:"text"`
 }
 
-var quickKeys = map[string]string{"Enter": "\r", "Esc": "\x1b", "Ctrl+C": "\x03", "Tab": "\t", "↑": "\x1b[A", "↓": "\x1b[B"}
+var quickKeys = map[string]string{
+	"Enter": "\r", "Esc": "\x1b", "Ctrl+C": "\x03", "Tab": "\t", "⇧Tab": "\x1b[Z", "Backspace": "\x7f",
+	"↑": "\x1b[A", "↓": "\x1b[B", "→": "\x1b[C", "←": "\x1b[D", "y": "y", "n": "n",
+}
 
 func (s *session) write(in input) error {
 	if len(in.Text) > 128<<10 {

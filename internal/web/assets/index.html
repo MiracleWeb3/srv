@@ -1,8 +1,38 @@
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#181825"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="icon" href="icon.svg"><link rel="apple-touch-icon" href="icon-192.png"><link rel="manifest" href="manifest.json"><link rel="stylesheet" href="style.css"><title>SRV · Рабочее пространство</title><link rel="stylesheet" href="vendor/xterm.css"><script defer src="vendor/xterm.js"></script><script defer src="vendor/addon-web-links.js"></script><script defer src="app.js"></script></head>
-<body class="workspace"><header><img src="icon.svg" width="29" height="29" alt=""><b>SRV</b><span class="divider"></span><span id="connection" role="status">Подключение</span><div class="stretch"></div><button id="wake" aria-pressed="false" title="Оставить экран включённым">Экран</button><button id="menu" aria-label="Действия сессии">•••</button></header>
-<nav aria-label="Сессии"><div id="tabs"></div><button class="add" id="new" aria-label="Новая сессия">＋</button></nav>
-<main id="stage"><div id="terminal"></div><div id="empty"><h1>Сессий пока нет</h1><button class="primary" id="first">Запустить агента</button></div></main>
-<footer id="composer"><div id="keys" class="strip" aria-label="Клавиши терминала"></div><div id="snippets" class="strip" aria-label="Сниппеты"></div>
-<div class="compose"><button id="upload" aria-label="Прикрепить изображение">📎</button><input id="file" type="file" hidden accept="image/*"><textarea id="draft" rows="1" aria-label="Промпт" placeholder="Сообщение агенту…" autocapitalize="sentences"></textarea><button id="send" class="primary" aria-label="Отправить">➤</button></div></footer>
-<p id="notice" role="status"></p>
-<dialog id="dialog"><div class="dialog-head"><h2 id="title"></h2><button id="dismiss" aria-label="Закрыть">×</button></div><div id="content"></div></dialog></body></html>
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090a0f"><meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="icon" href="icon.svg"><link rel="apple-touch-icon" href="icon-192.png"><link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="vendor/xterm.css"><link rel="stylesheet" href="style.css"><script defer src="viewport.js"></script><title>SRV · Рабочее пространство</title>
+<script defer src="vendor/xterm.js"></script><script defer src="vendor/addon-web-links.js"></script>
+<script defer src="reader.js"></script><script defer src="controls.js"></script><script defer src="composer.js"></script><script defer src="app.js"></script>
+</head><body class="workspace">
+<div id="app">
+<header class="top"><div class="top-inner">
+<button id="sessions" class="session-pill" aria-label="Открыть список сессий" aria-haspopup="dialog"><i id="signal" class="dot"></i><span id="session-name">Сессии</span><span aria-hidden="true" class="chevron">⌄</span></button>
+<div class="modes" aria-label="Режим просмотра"><button id="mode-terminal" aria-pressed="true">Терминал</button><button id="mode-reader" aria-pressed="false">Поток</button></div>
+<button id="menu" class="icon" aria-label="Действия сессии" aria-haspopup="dialog">⋮</button></div></header>
+<main id="stage">
+<div id="terminal-view"><div id="terminal"></div></div>
+<span id="connection" role="status" class="net-state">Подключение</span>
+<article id="reader" aria-label="Поток вывода" hidden></article>
+<div id="empty" hidden><img src="icon.svg" width="50" height="50" alt=""><h1>Сессий пока нет</h1><button class="primary" id="first" aria-label="Запустить агента">＋ Запустить агента</button></div>
+</main>
+<footer id="composer" hidden>
+<div id="snippets" class="popup" aria-label="Быстрые промпты" hidden></div>
+<div id="pad" hidden>
+<button id="trackpad" aria-label="Трекпад: свайп — стрелка, тап — Enter, двойной тап — Esc"><span class="pad-cross" aria-hidden="true">✥</span><span class="pad-gesture" aria-hidden="true">Трекпад</span></button>
+<div id="pad-keys"></div></div>
+<div class="rail"><div class="rail-mask"><div id="keys" aria-label="Быстрые клавиши"></div></div><button id="keyboard" class="tool" aria-label="Показать клавиатуру" aria-pressed="false">⌨</button></div>
+<div class="compose-card">
+<div id="attachment" hidden><img id="thumb" alt="Прикреплённое изображение"><span id="filename"></span><button id="remove-file" class="icon" aria-label="Убрать изображение">×</button></div>
+<div class="compose-line">
+<button id="upload" class="tool" aria-label="Прикрепить изображение"><svg viewBox="0 0 24 24"><path d="m8 13 7-7a3 3 0 0 1 4 4l-9 9a5 5 0 0 1-7-7l9-9m-5 12 8-8"/></svg></button>
+<textarea id="draft" rows="1" aria-label="Промпт" placeholder="Сообщение…" autocapitalize="sentences"></textarea>
+<button id="snip-toggle" class="tool" aria-expanded="false" aria-controls="snippets" aria-label="Быстрые промпты"><svg viewBox="0 0 24 24"><path d="M14 2 5 14h6l-1 8 9-13h-6z"/></svg></button>
+<button id="pad-toggle" class="tool" aria-expanded="false" aria-controls="pad" aria-label="Сенсорный пульт"><svg viewBox="0 0 24 24"><path d="M7 6h10c2 0 3 2 4 6l1 4c0 3-3 4-5 2l-2-2H9l-2 2c-2 2-5 1-5-2l1-4c1-4 2-6 4-6Z"/><path d="M6 11h5m-2.5-2.5v5M16 11h.1m2 2h.1"/></svg></button>
+<button id="send" class="send" aria-label="Enter">⏎</button></div></div>
+<input id="file" type="file" hidden accept="image/*">
+</footer><p id="notice" role="status"></p></div>
+<dialog id="dialog" aria-labelledby="sheet-title"><section class="sheet"><div class="sheet-head"><div class="grip" aria-hidden="true"></div><div class="sheet-title"><h2 id="sheet-title"></h2><button id="dismiss" class="icon" aria-label="Закрыть шторку">×</button></div></div><div id="content"></div></section></dialog>
+</body></html>

@@ -207,10 +207,10 @@ func (s *server) handler(private bool) http.Handler {
 					}
 					asset(w, name)
 					return
-				case "login.js", "style.css", "icon.svg", "icon-192.png", "icon-512.png", "manifest.json", "sw.js":
+				case "login.js", "viewport.js", "style.css", "icon.svg", "icon-192.png", "icon-512.png", "manifest.json", "sw.js":
 					asset(w, route)
 					return
-				case "app.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
+				case "app.js", "reader.js", "controls.js", "composer.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
 					if s.auth(r) {
 						asset(w, route)
 					} else {
