@@ -705,9 +705,13 @@ func run(spec *terminal.Spec) error {
 				if !v.exit {
 					selected := m.selection != nil && m.selection.pane == p.id
 					frozen := p.syncFrame
-					p.writeOutput(v.data, selected && m.selection.dragging)
-					if selected && p.historyCleared {
-						m.selection = nil
+					shift := p.writeOutput(v.data, selected && m.selection.dragging)
+					if selected && shift != 0 {
+						// The child cleared scrollback (Claude Code does it on every
+						// repaint): keep the drag, move its endpoints with the text.
+						s := m.selection
+						s.start.Y += shift
+						s.end.Y += shift
 						m.dirty = true
 					}
 					tab := m.activeTab()

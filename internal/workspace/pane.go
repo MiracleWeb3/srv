@@ -298,7 +298,9 @@ func (p *pane) configureVT(emit func(any)) {
 	}
 }
 
-func (p *pane) writeOutput(data []byte, selecting bool) {
+// writeOutput returns how far the screen origin moved when the child cleared
+// scrollback (ED 3), so a live selection can follow it.
+func (p *pane) writeOutput(data []byte, selecting bool) (shift int) {
 	history := p.vt.Scrollback()
 	before := history.Len()
 	// Count appended lines even when the retained ring was already full.
@@ -309,12 +311,14 @@ func (p *pane) writeOutput(data []byte, selecting bool) {
 	overflow := max(0, after-scrollbackLines)
 	history.SetMaxLines(scrollbackLines)
 	if p.historyCleared {
-		p.historyBase += before + p.vt.Height()
+		shift = before + p.vt.Height()
+		p.historyBase += shift
 	} else if p.scroll > 0 || selecting {
 		p.scroll += max(0, after-before)
 	}
 	p.historyBase += overflow
 	p.scroll = min(p.scroll, history.Len())
+	return shift
 }
 func (p *pane) resize(r rect) {
 	if r.w < 1 || r.h < 1 {

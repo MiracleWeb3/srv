@@ -397,7 +397,7 @@ func Deploy(args []string) error {
 	defer cancel()
 	probe := "uname -sm"
 	if !*only {
-		probe = `test "$(id -u)" != 0 && command -v systemctl >/dev/null && uname -sm`
+		probe = `test "$(id -u)" = 0 && command -v systemctl >/dev/null && uname -sm`
 	}
 	out, e := exec.CommandContext(ctx, "ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", host, probe).Output()
 	if e != nil {

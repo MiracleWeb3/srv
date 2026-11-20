@@ -12,6 +12,7 @@ func mousePane(t *testing.T) (*engine, *pane) {
 	t.Helper()
 	const w, h = 60, 12
 	p := &pane{id: 1, area: rect{0, 1, w, h}, vt: vt.NewEmulator(w, h), modes: map[int]bool{1002: true, 1006: true}, input: make(chan []byte, 64)}
+	p.configureVT(func(any) {})
 	var sb strings.Builder
 	for i := 0; i < 40; i++ {
 		fmt.Fprintf(&sb, "row %03d\r\n", i)
@@ -66,5 +67,26 @@ func collect(p *pane) []byte {
 		default:
 			return out
 		}
+	}
+}
+
+// Claude Code clears scrollback (ED 3) on repaint. A drag in progress must
+// survive it and still copy the text under the pointer.
+func TestDragSurvivesScrollbackClear(t *testing.T) {
+	m, p := mousePane(t)
+	draw := func() {
+		p.writeOutput([]byte("\x1b[?2026h\x1b[H\x1b[2J\x1b[3JSelectThis line\r\nSecond line here\r\n\x1b[?2026l"), m.selection != nil && m.selection.dragging)
+	}
+	draw()
+	m.mouse(0, 1, 3, false)
+	draw()
+	m.mouse(32, 30, 6, false)
+	if m.selection == nil {
+		t.Fatal("clear dropped the drag")
+	}
+	draw()
+	m.mouse(0, 30, 6, true)
+	if got := m.selected(); !strings.Contains(got, "Second line here") {
+		t.Fatalf("selected %q, want the dragged text", got)
 	}
 }

@@ -431,6 +431,7 @@ func (m *engine) scrollToInput(p *pane) {
 	}
 }
 func (m *engine) mouse(b, x, y int, release bool) {
+	DEBUG("mouse b=%d x=%d y=%d rel=%v sel=%v", b, x, y, release, m.selection != nil)
 	const wheel, ctrl = 64, 16
 	if b&wheel != 0 && b&ctrl != 0 || m.showWizard && b&32 != 0 {
 		return
@@ -488,7 +489,9 @@ func (m *engine) mouse(b, x, y int, release bool) {
 		}
 		return
 	}
-	if sel := m.selection; sel != nil && sel.dragging && left && (release || b&32 != 0) {
+	// A mirrored drag must keep feeding the agent, so it falls through to the
+	// forwarding block below instead of returning here.
+	if sel := m.selection; sel != nil && sel.dragging && left && (release || b&32 != 0) && !m.agentMouse(b, x, y) {
 		m.dragSelection(x, y, release)
 		return
 	}
@@ -633,6 +636,17 @@ func (m *engine) pasteClipboard(p *pane) {
 	}
 }
 
+// agentMouse reports whether the drag belongs to a child that reads the mouse.
+// Shift keeps it local, which is the escape hatch for the caller's own copy.
+func (m *engine) agentMouse(b, x, y int) bool {
+	sel := m.selection
+	if sel == nil || y == 0 || b&4 != 0 {
+		return false
+	}
+	p := m.visible()
+	return p != nil && p.id == sel.pane && p.scroll == 0 && (p.modes[1000] || p.modes[1002] || p.modes[1003])
+}
+
 // dragSelection moves a running local selection to x,y; release finishes it
 // and copies.
 func (m *engine) dragSelection(x, y int, release bool) {
@@ -650,6 +664,7 @@ func (m *engine) dragSelection(x, y int, release bool) {
 		sel.dragging = false
 		sel.nextScroll = time.Time{}
 		sel.text = m.selected()
+		DEBUG("release start=%v end=%v text=%q", sel.start, sel.end, sel.text)
 		if m.copyOnSelect && sel.end != sel.start {
 			m.copySelection()
 		}
@@ -664,6 +679,7 @@ func (m *engine) dragSelection(x, y int, release bool) {
 // agent, so srv's own copy still has the range.
 func (m *engine) mirror(p *pane, x, y int, press, release bool) {
 	sel := m.selection
+	DEBUG("mirror press=%v release=%v sel=%v", press, release, sel != nil)
 	if sel != nil && sel.dragging && sel.pane == p.id {
 		m.dragSelection(x, y, release)
 		return
@@ -757,3 +773,5 @@ func (m *engine) probe() {
 	m.probing = true
 	go func(host string) { m.emit(network{host, networkStatus(host)}) }(p.spec.Host)
 }
+
+var DEBUG = func(string, ...any) {}
