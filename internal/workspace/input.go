@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"io"
 	"math"
@@ -9,9 +10,11 @@ import (
 	"os/exec"
 	"slices"
 	"srv.local/launcher/internal/clipboard"
+	"srv.local/launcher/internal/ssh"
 	"srv.local/launcher/internal/terminal"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type divider struct {
@@ -39,7 +42,15 @@ func (m *engine) showMenu(x, y int) {
 			a = append(a, item{"⊞ Перенести в другую вкладку…", "move", 0})
 		}
 	}
-	a = append(a, item{"＋ Добавить проект в сплит", "add", 0})
+	a = append(a, item{"＋ Добавить проект в сплит", "add", 0}, item{"Отсоединить клиент · Ctrl+Q", "quit-client", 0})
+	if p := m.activeTab().active(); p != nil {
+		a = append(a, item{"✕ Закрыть панель", "close-pane", 0})
+	}
+	if p := m.activeTab().active(); p != nil && p.spec.SessionID != "" {
+		a = append(a, item{"↩ Выйти в шелл", "shell", 0}, item{"↻ Перезапустить агента", "restart", 0},
+			item{"⏻ Завершить сессию на сервере", "kill", 0},
+			item{"🔒 Только я", "unshare", 0}, item{"👥 Доступна команде", "share", 0})
+	}
 	m.popup(x, y, a, false)
 }
 func (m *engine) popup(x, y int, a []item, targets bool) {
@@ -55,6 +66,7 @@ func (m *engine) hover(i int) {
 	if q == nil || i < 0 || i >= len(q.items) {
 		return
 	}
+	m.dirty = m.dirty || q.index != i
 	q.index = i
 	q.offset = max(0, min(q.offset, i))
 	q.offset = max(q.offset, i-max(1, q.h-2)+1)
@@ -62,38 +74,57 @@ func (m *engine) hover(i int) {
 		m.highlight = q.items[i].tab
 	}
 }
-func (q *popup) paint(f frame) {
+func (q *popup) paint(f frame, p palette) {
 	if q.w < 3 || q.h < 2 {
 		return
 	}
 	w := q.w - 2
 	for y := 1; y <= q.h; y++ {
-		f.put(q.x+2, q.y+y, strings.Repeat(" ", q.w), nil, base)
+		f.put(q.x+2, q.y+y, strings.Repeat(" ", q.w), nil, nil)
 	}
-	f.put(q.x, q.y, "╭"+strings.Repeat("─", w)+"╮", lavender, surface)
+	surface := p.shade(.06)
+	f.put(q.x, q.y, "╭"+strings.Repeat("─", w)+"╮", p.fg, surface)
 	for row := 0; row < q.h-2; row++ {
 		i := q.offset + row
 		if i >= len(q.items) {
 			break
 		}
 		label := ansi.Truncate(" "+clean(q.items[i].label), w, "…")
-		fg, bg := text, surface
+		style := uv.Style{Fg: p.fg, Bg: surface}
 		if q.index == i {
-			fg, bg = base, lavender
+			style.Bg = p.shade(.12)
+			style.Attrs |= uv.AttrBold
+			if style.Bg == nil {
+				style.Attrs |= uv.AttrReverse
+			}
 		}
-		f.put(q.x, q.y+row+1, "│", lavender, surface)
-		f.put(q.x+1, q.y+row+1, label+strings.Repeat(" ", max(0, w-ansi.StringWidth(label))), fg, bg)
-		f.put(q.x+q.w-1, q.y+row+1, "│", lavender, surface)
+		f.put(q.x, q.y+row+1, "│", p.fg, surface)
+		f.styled(q.x+1, q.y+row+1, label+strings.Repeat(" ", max(0, w-ansi.StringWidth(label))), style)
+		f.put(q.x+q.w-1, q.y+row+1, "│", p.fg, surface)
 	}
-	f.put(q.x, q.y+q.h-1, "╰"+strings.Repeat("─", w)+"╯", lavender, surface)
+	f.put(q.x, q.y+q.h-1, "╰"+strings.Repeat("─", w)+"╯", p.fg, surface)
 }
 func (m *engine) choose() {
 	q := m.menu
 	choice := q.items[q.index]
 	m.menu = nil
 	m.highlight = 0
+	m.dirty = true
 	p := m.activeTab().active()
 	switch choice.op {
+	case "shell", "restart", "share", "unshare", "kill":
+		if p != nil && p.spec.SessionID != "" && !p.sessionAction {
+			p.sessionAction = choice.op != "share" && choice.op != "unshare"
+			go m.changeSession(p.id, p.spec.Host, p.spec.SessionID, choice.op)
+		}
+	case "close-pane":
+		if p != nil {
+			m.dismissPane(p)
+			m.focusAfterExit()
+			m.layout()
+		}
+	case "quit-client":
+		m.quit = true
 	case "move":
 		var items []item
 		for _, t := range m.tabs {
@@ -111,22 +142,9 @@ func (m *engine) choose() {
 	case "zoom":
 		m.zoom()
 	case "copy":
-		if s := m.selected(); s != "" {
-			m.copyText(s)
-		} else {
-			m.notice("Сначала выделите текст мышью")
-		}
+		m.copySelection()
 	case "paste":
-		if p != nil {
-			go func(id int) {
-				s, e := clipboard.Text()
-				if e != nil {
-					m.emit(note(e.Error()))
-					return
-				}
-				m.emit(pasteEvent{id, s})
-			}(p.id)
-		}
+		m.pasteClipboard(p)
 	case "image":
 		m.image()
 	case "add":
@@ -136,9 +154,48 @@ func (m *engine) choose() {
 	}
 }
 
+type sessionActionDone struct {
+	id  int
+	op  string
+	err error
+}
+
+func (m *engine) changeSession(pane int, host, id, op string) {
+	m.emit(sessionActionDone{pane, op, ssh.ChangeSession(host, id, op)})
+}
+
+func (m *engine) finishSessionAction(result sessionActionDone) {
+	_, p := m.find(result.id)
+	if p == nil {
+		return
+	}
+	p.sessionAction = false
+	if result.err != nil {
+		if p.stopped {
+			m.paneExited(output{p: p, exit: true, err: result.err})
+		} else {
+			m.notice(result.err.Error())
+		}
+		return
+	}
+	switch result.op {
+	case "shell", "restart":
+		m.reconnect(p.id)
+	case "kill":
+		m.dismissPane(p)
+		m.focusAfterExit()
+		m.layout()
+	case "share":
+		m.notice("👥 Доступна команде")
+	case "unshare":
+		m.notice("🔒 Только я")
+	}
+}
+
 type pasteEvent struct {
 	id   int
 	text string
+	err  error
 }
 
 func (m *engine) image() {
@@ -164,31 +221,6 @@ func (m *engine) zoom() {
 		m.layout()
 	}
 }
-func (m *engine) selected() string {
-	sel := m.selection
-	if sel == nil || sel.start == sel.end {
-		return ""
-	}
-	_, p := m.find(sel.pane)
-	if p == nil {
-		return ""
-	}
-	a, b := min(sel.start, sel.end), max(sel.start, sel.end)
-	var lines []string
-	var line strings.Builder
-	for i := a; i <= b; i++ {
-		if i > a && i%p.area.w == 0 {
-			lines = append(lines, strings.TrimRight(line.String(), " "))
-			line.Reset()
-		}
-		if c := p.cell(i%p.area.w, i/p.area.w); c != nil {
-			line.WriteString(c.Content)
-		} else {
-			line.WriteByte(' ')
-		}
-	}
-	return strings.Join(append(lines, strings.TrimRight(line.String(), " ")), "\n")
-}
 func (m *engine) closeTab(i int) {
 	if i < 0 || i >= len(m.tabs) {
 		return
@@ -210,16 +242,23 @@ func (m *engine) closeTab(i int) {
 func (m *engine) key(raw []byte, pasted bool) {
 	s := string(raw)
 	p := m.visible()
-	m.dirty = true
 	if pasted {
 		if p != nil && (p.modes[2004] || s != "\x1b[200~" && s != "\x1b[201~") {
 			p.Write(raw)
 		}
 		return
 	}
+	if m.palette.report(s) {
+		m.dirty = true
+		return
+	}
 	if strings.HasPrefix(s, "\x1b[<") && len(s) > 5 {
-		var b, x, y int
-		if _, e := fmt.Sscanf(s[3:len(s)-1], "%d;%d;%d", &b, &x, &y); e == nil {
+		button, coordinates, _ := strings.Cut(s[3:len(s)-1], ";")
+		col, row, _ := strings.Cut(coordinates, ";")
+		b, errB := strconv.Atoi(button)
+		x, errX := strconv.Atoi(col)
+		y, errY := strconv.Atoi(row)
+		if errB == nil && errX == nil && errY == nil {
 			m.mouse(b, x-1, y-1, s[len(s)-1] == 'm')
 		}
 		return
@@ -228,45 +267,91 @@ func (m *engine) key(raw []byte, pasted bool) {
 	if len(s) == 2 && s[0] == 27 {
 		alt = s[1]
 	}
-	if strings.HasPrefix(s, "\x1b[") && strings.HasSuffix(s, "u") {
-		parts := strings.Split(s[2:len(s)-1], ";")
-		n, _ := strconv.Atoi(strings.Split(parts[0], ":")[0])
-		mod := 1
-		kind := ""
-		if len(parts) > 1 {
-			v := strings.Split(parts[1], ":")
-			mod, _ = strconv.Atoi(v[0])
-			if len(v) > 1 {
-				kind = v[1]
+	if code, mod, event, ok := modifiedKey(s); ok {
+		switch {
+		case (code == 'q' || code == 'Q') && mod == 5:
+			if event != 3 {
+				m.quit = true
 			}
-		}
-		if mod == 3 && n > 0 && n < 128 {
-			if kind == "3" && strings.ContainsRune("szwv123456789", rune(n)) {
+			return
+		case isCopyKey(code) && mod == 6:
+			if event == 1 && !m.showWizard {
+				m.copySelection()
+			}
+			return
+		case isCopyKey(code) && mod == 3:
+			if event == 1 {
+				m.copyOutput()
+			}
+			return
+		case isPasteKey(code) && (mod == 5 || mod == 6) && !m.showWizard && m.menu == nil:
+			if event == 1 {
+				m.pasteClipboard(p)
+			}
+			return
+		case (code == 'c' || code == 'C') && mod == 5:
+			if event == 3 {
 				return
 			}
-			alt = byte(n)
-		}
-		if mod == 1 && (p == nil || p.keyboard == 0 || m.menu != nil) {
-			switch n {
-			case 27:
-				s = "\x1b"
-			case 13:
-				s = "\r"
-			case 9:
-				s = "\t"
-			case 127:
-				s = "\x7f"
+			s = "\x03"
+		case code == 13 && (mod == 2 || mod == 5) && p != nil && !p.stopped && m.menu == nil && !m.showWizard:
+			if event != 3 {
+				m.scrollToInput(p)
+				io.WriteString(p, p.newline())
+			}
+			return
+		case mod == 3 && code > 0 && code < 128:
+			if event == 3 && strings.ContainsRune("dghlmrsvwxz123456789DGHLMRSVWXZ", rune(code)) {
+				return
+			}
+			alt = byte(code)
+		case mod == 1 && (p == nil || p.stopped || p.keyboard == 0 || m.menu != nil):
+			switch code {
+			case 27, 13, 9, 127:
+				if event == 3 {
+					return
+				}
+				s = string(rune(code))
 			}
 		}
+	}
+	if alt >= 'A' && alt <= 'Z' {
+		alt += 'a' - 'A'
+	}
+	if s == "\x11" || alt == 'd' {
+		m.quit = true
+		return
+	}
+	if s == "\x16" && !m.showWizard && m.menu == nil {
+		m.pasteClipboard(p)
+		return
+	}
+	if alt == 'c' {
+		m.copyOutput()
+		return
+	}
+	if alt == 'm' && !m.showWizard {
+		if m.menu != nil {
+			m.menu, m.highlight = nil, 0
+			m.dirty = true
+		} else if p != nil {
+			m.showMenu(p.area.x+2, p.area.y+1)
+		}
+		return
+	}
+	if m.menu != nil && alt != 0 && strings.ContainsRune("ghlrswx123456789", rune(alt)) {
+		m.menu, m.highlight = nil, 0
+		m.dirty = true
 	}
 	if q := m.menu; q != nil {
 		switch s {
 		case "\x1b", "\x03":
 			m.menu = nil
 			m.highlight = 0
-		case "\x1b[A", "k":
+			m.dirty = true
+		case "\x1b[A", "\x1bOA", "k":
 			m.hover(max(0, q.index-1))
-		case "\x1b[B", "j":
+		case "\x1b[B", "\x1bOB", "j":
 			m.hover(min(len(q.items)-1, q.index+1))
 		case "\r", "\n":
 			m.choose()
@@ -277,6 +362,21 @@ func (m *engine) key(raw []byte, pasted bool) {
 		return
 	}
 	switch {
+	case alt == 'h':
+		m.cyclePane(-1)
+		return
+	case alt == 'l':
+		m.cyclePane(1)
+		return
+	case alt == 'x' && !m.showWizard && p != nil:
+		m.dismissPane(p)
+		m.focusAfterExit()
+		m.layout()
+		return
+	case alt == 'g':
+		m.add = false
+		m.toggleWizard(true)
+		return
 	case alt == 's':
 		m.add = false
 		m.wizardToggle()
@@ -306,14 +406,35 @@ func (m *engine) key(raw []byte, pasted bool) {
 		}
 		return
 	}
+	if p != nil && p.stopped {
+		if s == "\x1b" {
+			m.wizardToggle()
+		}
+		return
+	}
 	if p != nil {
-		p.scroll = 0
+		m.scrollToInput(p)
 		io.WriteString(p, s)
 	} else if s == "\x1b" || s == "q" || s == "\x03" {
 		m.quit = true
 	}
 }
+
+func (m *engine) scrollToInput(p *pane) {
+	if p.scroll != 0 {
+		p.scroll = 0
+		m.dirty = true
+	}
+	if m.selection != nil && m.selection.pane == p.id {
+		m.selection = nil
+		m.dirty = true
+	}
+}
 func (m *engine) mouse(b, x, y int, release bool) {
+	const wheel, ctrl = 64, 16
+	if b&wheel != 0 && b&ctrl != 0 || m.showWizard && b&32 != 0 {
+		return
+	}
 	press := !release && b&32 == 0 && b&64 == 0
 	left := b&3 == 0
 	if q := m.menu; q != nil {
@@ -327,6 +448,7 @@ func (m *engine) mouse(b, x, y int, release bool) {
 		} else if press {
 			m.menu = nil
 			m.highlight = 0
+			m.dirty = true
 		}
 		return
 	}
@@ -359,21 +481,51 @@ func (m *engine) mouse(b, x, y int, release bool) {
 			hi = cuts[d.index+1]
 		}
 		margin := math.Min(4/float64(size), (hi-lo)/3)
-		cuts[d.index] = max(lo+margin, min(hi-margin, frac))
-		m.layout()
+		next := max(lo+margin, min(hi-margin, frac))
+		if cuts[d.index] != next {
+			cuts[d.index] = next
+			m.layout()
+		}
+		return
+	}
+	if sel := m.selection; sel != nil && sel.dragging && left && (release || b&32 != 0) {
+		p := m.visible()
+		if p == nil || p.id != sel.pane {
+			m.selection = nil
+			return
+		}
+		end := p.selectionPoint(x, y)
+		m.dirty = m.dirty || sel.end != end
+		sel.end = end
+		sel.x, sel.y = x, y
+		if release {
+			sel.dragging = false
+			sel.nextScroll = time.Time{}
+			sel.text = m.selected()
+			if m.copyOnSelect && sel.end != sel.start {
+				m.copySelection()
+			}
+		} else if sel.scrollStep(p) == 0 {
+			sel.nextScroll = time.Time{}
+		} else if sel.nextScroll.IsZero() {
+			sel.nextScroll = time.Now().Add(selectionScrollGap)
+		}
 		return
 	}
 	if y == 0 {
 		if press && left {
 			for _, h := range m.hit {
 				if x >= h.x && x < h.end {
-					if m.showWizard && h.action != "wizard" {
+					if m.showWizard && h.action != "wizard" && h.action != "grid" {
 						return
 					}
 					switch h.action {
 					case "wizard":
 						m.add = false
 						m.wizardToggle()
+					case "grid":
+						m.add = false
+						m.toggleWizard(true)
 					case "new":
 						m.hideWizard()
 						m.add = false
@@ -384,6 +536,8 @@ func (m *engine) mouse(b, x, y int, release bool) {
 						m.layout()
 					case "close":
 						m.closeTab(h.index)
+					case "copy-selection":
+						m.copySelection()
 					}
 					break
 				}
@@ -414,8 +568,9 @@ func (m *engine) mouse(b, x, y int, release bool) {
 		if !t.zoom {
 			for i, v := range t.panes {
 				if v.area.contains(x, y) {
-					if press {
+					if press && t.selected != i {
 						t.selected = i
+						m.dirty = true
 					}
 					p = v
 					if m.overlay != nil && p.id == m.overlayOwner {
@@ -435,7 +590,7 @@ func (m *engine) mouse(b, x, y int, release bool) {
 	}
 	a := p.area
 	xx, yy := max(0, min(a.w-1, x-a.x)), max(0, min(a.h-1, y-a.y))
-	if b&4 == 0 && (p.modes[1000] || p.modes[1002] || p.modes[1003]) {
+	if p.scroll == 0 && b&4 == 0 && (p.modes[1000] || p.modes[1002] || p.modes[1003]) {
 		if b&32 != 0 && !p.modes[1003] && (!p.modes[1002] || b&3 == 3) {
 			return
 		}
@@ -454,34 +609,115 @@ func (m *engine) mouse(b, x, y int, release bool) {
 		return
 	}
 	if b&64 != 0 {
-		if b&1 == 0 {
-			p.scroll = min(p.vt.ScrollbackLen(), p.scroll+3)
-		} else {
-			p.scroll = max(0, p.scroll-3)
-		}
+		changed := p.scrollBy(3 * (1 - 2*(b&1)))
+		m.dirty = m.dirty || changed
 		return
 	}
-	pos := xx + yy*a.w
 	if press && left {
-		m.selection = &selection{p.id, pos, pos, true}
-	} else if s := m.selection; s != nil && s.dragging && s.pane == p.id {
-		s.end = pos
-		if release {
-			s.dragging = false
+		m.dirty = m.dirty || m.selection != nil
+		pos := p.selectionPoint(x, y)
+		m.selection = &selection{pane: p.id, start: pos, end: pos, dragging: true, x: x, y: y}
+	}
+}
+func (m *engine) copyOutput() {
+	if m.showWizard {
+		return
+	}
+	if p := m.activeTab().active(); p != nil {
+		if text := p.outputText(); text != "" {
+			m.copyText(text)
+			return
+		}
+		m.notice("Нет вывода для копирования")
+	}
+}
+func isCopyKey(code int) bool {
+	return code == 'c' || code == 'C' || code == 'с' || code == 'С'
+}
+func isPasteKey(code int) bool {
+	return code == 'v' || code == 'V' || code == 'м' || code == 'М'
+}
+
+func (m *engine) pasteClipboard(p *pane) {
+	if p == nil || p.stopped {
+		return
+	}
+	select {
+	case m.clipRequests <- clipRequest{pane: p.id}:
+	default:
+		m.notice("Буфер занят")
+	}
+}
+
+func (m *engine) copySelection() {
+	text := m.selected()
+	if text == "" {
+		m.notice("Сначала выделите текст мышью")
+		return
+	}
+	m.copyText(text)
+}
+func (m *engine) copyText(text string) {
+	if text == "" {
+		return
+	}
+	request := clipRequest{id: m.copySequence + 1, text: text}
+	select {
+	case m.clipRequests <- request:
+		m.copySequence = request.id
+		m.notice("Копирую…")
+	default:
+		m.notice("Буфер занят")
+	}
+}
+
+type clipRequest struct {
+	id   uint64
+	text string
+	pane int
+}
+type clipResult struct {
+	clipRequest
+	err error
+}
+
+func (m *engine) runClipboard() {
+	for {
+		select {
+		case <-m.done:
+			return
+		case request := <-m.clipRequests:
+			// Serialize requests to preserve ordering when Ctrl+V immediately
+			// follows a copy from the same workspace.
+			if request.pane != 0 {
+				text, err := clipboard.PasteText()
+				m.emit(pasteEvent{request.pane, text, err})
+			} else {
+				m.emit(clipResult{request, clipboard.Copy(request.text)})
+			}
 		}
 	}
 }
-func (m *engine) copyText(s string) { fmt.Print(clipboard.OSC52(s)); go clipboard.Copy(s) }
+func (m *engine) clipboardResult(result clipResult) {
+	if result.id != m.copySequence {
+		return
+	}
+	if result.err != nil {
+		m.terminalControl(clipboard.OSC52(result.text))
+		m.notice("Запрос отправлен терминалу · буфер не подтверждён")
+		return
+	}
+	m.notice("✓ Скопировано")
+	m.messageUntil = time.Now().Add(2 * time.Second)
+}
 func (m *engine) notify(s string) {
 	s = clean(s)
 	m.notice(s)
 	switch terminal.Host() {
-	case "Kitty":
-		fmt.Printf("\x1b]99;i=srv;%s\x1b\\", s)
 	case "Foot", "VTE":
-		fmt.Printf("\x1b]777;notify;srv;%s\x07", s)
+		m.terminalControl("\x1b]777;notify;srv;" + s + "\x07")
 	default:
-		fmt.Printf("\x1b]9;%s\x07", s)
+		m.terminalControl("\x1b]9;" + s + "\x07")
 	}
 }
 

@@ -6,23 +6,19 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/rivo/uniseg"
 	"image/color"
-	"os"
 	"srv.local/launcher/internal/command"
+	"srv.local/launcher/internal/terminal"
 	"strings"
 )
 
-var (
-	base     = color.RGBA{30, 30, 46, 255}
-	surface  = color.RGBA{49, 50, 68, 255}
-	border   = color.RGBA{69, 71, 90, 255}
-	text     = color.RGBA{205, 214, 244, 255}
-	lavender = color.RGBA{203, 166, 247, 255}
-	gold     = color.RGBA{249, 226, 175, 255}
-)
+const topBarHeight = 1
 
 type frame []uv.Line
 
 func (f frame) put(x, y int, s string, fg, bg color.Color) {
+	f.styled(x, y, s, uv.Style{Fg: fg, Bg: bg})
+}
+func (f frame) styled(x, y int, s string, style uv.Style) {
 	if y < 0 || y >= len(f) {
 		return
 	}
@@ -36,7 +32,7 @@ func (f frame) put(x, y int, s string, fg, bg color.Color) {
 			return
 		}
 		if x >= 0 {
-			f[y][x] = uv.Cell{Content: g.Str(), Width: w, Style: uv.Style{Fg: fg, Bg: bg}}
+			f[y][x] = uv.Cell{Content: g.Str(), Width: w, Style: style}
 			for j := 1; j < w; j++ {
 				f[y][x+j] = uv.Cell{}
 			}
@@ -52,17 +48,33 @@ type target struct {
 }
 
 func clean(s string) string { return strings.Join(strings.Fields(command.Clean(s)), " ") }
+
+// hostColor is the server colour an agent pane was launched with.
+func hostColor(p *pane) color.Color { return ansi.XParseColor(p.spec.Color) }
 func (m *engine) bar(f frame) {
 	width := m.width
-	m.hit = nil
-	f.put(0, 0, strings.Repeat(" ", width), text, base)
-	button := func(x int, s, act string, i int, fg, bg color.Color) int {
-		f.put(x, 0, s, fg, bg)
+	m.hit = m.hit[:0]
+	chrome := m.palette
+	normal := uv.Style{}
+	control := uv.Style{Fg: chrome.fg, Bg: chrome.shade(.06), Attrs: uv.AttrBold}
+	selected := uv.Style{Fg: chrome.fg, Bg: chrome.shade(.12), Attrs: uv.AttrBold}
+	if selected.Bg == nil {
+		selected.Underline = uv.UnderlineSingle
+	}
+	button := func(x int, s, act string, i int, style uv.Style) int {
+		f.styled(x, 0, s, style)
 		end := x + ansi.StringWidth(s)
 		m.hit = append(m.hit, target{x, end, act, i})
 		return end
 	}
-	x := button(0, " ◆ SRV ", "wizard", 0, base, lavender) + 1
+	x := button(0, " ◆ SRV ", "wizard", 0, control) + 1
+	if width >= 34 {
+		label := " ⊞ "
+		if width >= 68 {
+			label = " ⊞ Сетка "
+		}
+		x = button(x, label, "grid", 0, control) + 1
+	}
 	status := m.stats
 	if m.statsHost != "" && (m.activeTab().active() == nil || m.activeTab().active().spec.Host != m.statsHost) {
 		status = ""
@@ -70,73 +82,93 @@ func (m *engine) bar(f frame) {
 	if m.message != "" {
 		status = m.message
 	}
-	status = ansi.Truncate(clean(status), max(0, width/3), "…")
-	end := width - ansi.StringWidth(status)
-	f.put(end, 0, status, lavender, base)
+	end := width
+	if m.activeTab().active() != nil && !m.showWizard {
+		label := " [📋 Копировать] "
+		if end-x < ansi.StringWidth(label)+14 {
+			label = " [📋] "
+		}
+		if w := ansi.StringWidth(label); end-x >= w+12 {
+			end -= w + 1
+			button(end+1, label, "copy-selection", 0, control)
+		}
+	}
+	status = ansi.Truncate(clean(status), max(0, min(width/3, end-x)), "…")
+	end -= ansi.StringWidth(status)
+	f.styled(end, 0, status, uv.Style{Fg: chrome.fg})
 	start := max(0, m.current-(max(1, (end-x-4)/15)-1))
 	for i := start; i < len(m.tabs); i++ {
 		t := m.tabs[i]
-		bg, fg := surface, text
+		style := normal
 		if t == m.activeTab() && !m.showWizard {
-			bg, fg = lavender, base
+			style = selected
 		}
 		if t.id == m.highlight {
-			bg, fg = gold, base
+			style = selected
+			style.Underline = uv.UnderlineSingle
 		}
 		avail := min(25, end-x-6)
 		if avail < 4 {
 			break
 		}
 		label := ansi.Truncate(fmt.Sprintf(" %d %s", i+1, clean(t.title())), avail, "…")
-		x = button(x, label, "tab", i, fg, bg)
-		x = button(x, " × ", "close", i, fg, bg) + 1
+		x = button(x, label, "tab", i, style)
+		x = button(x, " × ", "close", i, style) + 1
 	}
 	if x+3 <= end {
-		button(x, " + ", "new", 0, text, surface)
+		button(x, " + ", "new", 0, control)
 	}
 }
-func (p *pane) cell(x, y int) *uv.Cell {
-	if f := p.syncFrame; f != nil {
-		if x >= f.width || y >= f.height {
-			return nil
-		}
-		return &f.cells[y*f.width+x]
-	}
-	return p.liveCell(x, y)
-}
-func (p *pane) liveCell(x, y int) *uv.Cell {
-	if y < p.scroll {
-		return p.vt.ScrollbackCellAt(x, p.vt.ScrollbackLen()-p.scroll+y)
-	}
-	return p.vt.CellAt(x, y-p.scroll)
-}
-
-type selection struct {
-	pane       int
-	start, end int
-	dragging   bool
-}
-
 func (m *engine) paint(f frame, p *pane) {
 	a := p.area
+	top := p.viewportStart()
+	screenStart := p.screenStart()
+	history := p.vt.Scrollback()
+	var first, last uv.Position
+	selected := m.selection != nil && m.selection.pane == p.id && m.selection.start != m.selection.end
+	if selected {
+		first, last = m.selection.bounds()
+	}
 	for y := 0; y < a.h && y+a.y < len(f); y++ {
-		for x := 0; x < a.w && x+a.x < len(f[0]); x++ {
-			c := p.cell(x, y)
-			if c == nil {
-				continue
+		row := top + y
+		line := f[y+a.y][min(a.x, m.width):min(a.x+a.w, m.width)]
+		read := 0
+		if snap := p.syncFrame; snap != nil && row >= snap.top && row < snap.top+snap.height {
+			read = copy(line, snap.cells[(row-snap.top)*snap.width:][:snap.width])
+		}
+		if read < len(line) {
+			if row < screenStart {
+				source := history.Line(row - p.historyBase)
+				copy(line[read:], source[min(read, len(source)):])
+			} else {
+				for x := read; x < len(line); x++ {
+					if cell := p.vt.CellAt(x, row-screenStart); cell != nil {
+						line[x] = *cell
+					}
+				}
 			}
-			v := *c
-			v.Link = uv.Link{}
-			if sel := m.selection; sel != nil && sel.pane == p.id && sel.start != sel.end && x+y*a.w >= min(sel.start, sel.end) && x+y*a.w <= max(sel.start, sel.end) {
-				v.Style.Bg = surface
-				v.Style.Fg = gold
+		}
+		for x := range line {
+			line[x].Link = uv.Link{}
+		}
+		if selected && row >= first.Y && row <= last.Y {
+			from, to := 0, len(line)
+			if row == first.Y {
+				from = min(first.X, to)
 			}
-			f[y+a.y][x+a.x] = v
+			if row == last.Y {
+				to = min(to, last.X+1)
+			}
+			for x := from; x < to; x++ {
+				if line[x].Width > 0 {
+					line[x].Style.Attrs ^= uv.AttrReverse
+				}
+			}
 		}
 	}
 	if p.echo != "" && p.scroll == 0 && p.syncFrame == nil {
 		pos := p.vt.CursorPosition()
-		f.put(a.x+pos.X, a.y+pos.Y, ansi.Truncate(p.echo, max(0, a.w-pos.X), ""), lavender, surface)
+		f.put(a.x+pos.X, a.y+pos.Y, ansi.Truncate(p.echo, max(0, a.w-pos.X), ""), m.palette.fg, m.palette.shade(.12))
 	}
 }
 
@@ -149,9 +181,13 @@ func (m *engine) paintWizard(f frame) {
 			if f[y][x].Width > 0 {
 				cell := &f[y][x]
 				cell.Style.Attrs |= uv.AttrFaint
-				if bg := cell.Style.Bg; bg != nil {
+				if bg, base := cell.Style.Bg, m.palette.bg; bg != nil {
 					r, g, b, _ := bg.RGBA()
-					cell.Style.Bg = color.RGBA{uint8((r>>8 + uint32(base.R)) / 2), uint8((g>>8 + uint32(base.G)) / 2), uint8((b>>8 + uint32(base.B)) / 2), 255}
+					var br, bg, bb uint32
+					if base != nil {
+						br, bg, bb, _ = base.RGBA()
+					}
+					cell.Style.Bg = color.RGBA{uint8((r + br) >> 9), uint8((g + bg) >> 9), uint8((b + bb) >> 9), 255}
 				}
 			}
 		}
@@ -166,15 +202,15 @@ func (m *engine) paintWizard(f frame) {
 			f[y][right+1] = uv.EmptyCell
 		}
 		if y == a.y-1 {
-			f.put(left, y, "╭"+strings.Repeat("─", a.w)+"╮", lavender, base)
+			f.put(left, y, "╭"+strings.Repeat("─", a.w)+"╮", m.palette.fg, m.palette.shade(.06))
 			continue
 		}
 		if y == a.y+a.h {
-			f.put(left, y, "╰"+strings.Repeat("─", a.w)+"╯", lavender, base)
+			f.put(left, y, "╰"+strings.Repeat("─", a.w)+"╯", m.palette.fg, m.palette.shade(.06))
 			continue
 		}
-		f.put(left, y, "│", lavender, base)
-		f.put(right, y, "│", lavender, base)
+		f.put(left, y, "│", m.palette.fg, m.palette.shade(.06))
+		f.put(right, y, "│", m.palette.fg, m.palette.shade(.06))
 		for x := a.x; x < a.x+a.w && x < len(f[y]); x++ {
 			f[y][x] = uv.EmptyCell
 		}
@@ -184,41 +220,55 @@ func (m *engine) paintWizard(f frame) {
 		for x := a.x; x < a.x+a.w && x < len(f[y]); x++ {
 			cell := &f[y][x]
 			if cell.Width > 0 && cell.Style.Bg == nil {
-				cell.Style.Bg = base
+				cell.Style.Bg = m.palette.shade(.06)
 			}
 		}
 	}
 }
-func (m *engine) draw() {
-	if m.width < 1 || m.height < 2 {
-		return
-	}
-	f := make(frame, m.height)
-	for y := range f {
-		f[y] = make(uv.Line, m.width)
-		for x := range f[y] {
-			f[y][x] = uv.EmptyCell
+func (m *engine) resetFrame(f frame) frame {
+	if len(m.blank) != m.width {
+		m.blank = make(uv.Line, m.width)
+		for x := range m.blank {
+			m.blank[x] = uv.EmptyCell
 		}
 	}
+	if len(f) != m.height || len(f[0]) != m.width {
+		f = make(frame, m.height)
+		cells := make(uv.Line, m.width*m.height)
+		for y := range f {
+			f[y] = cells[y*m.width:][:m.width:m.width]
+		}
+	}
+	for y := range f {
+		copy(f[y], m.blank)
+	}
+	return f
+}
+
+func (m *engine) compose(f frame) {
 	m.bar(f)
-	p := m.visible()
 	if t := m.activeTab(); t != nil {
 		for _, v := range t.panes {
 			if t.zoom && v != t.active() {
 				continue
 			}
 			a := v.area
-			fg := border
+			// The active pane keeps its host colour on the divider; inactive
+			// panes fade out, so a split always shows which pane has focus.
+			style := uv.Style{Attrs: uv.AttrFaint}
 			if v == t.active() {
-				fg = lavender
+				style = uv.Style{Fg: hostColor(v), Attrs: uv.AttrBold}
+				if style.Fg == nil {
+					style.Fg = m.palette.fg
+				}
 			}
 			if a.x+a.w < m.width {
 				for y := a.y; y < a.y+a.h; y++ {
-					f.put(a.x+a.w, y, "│", fg, nil)
+					f.styled(a.x+a.w, y, "│", style)
 				}
 			}
 			if a.y+a.h < m.height {
-				f.put(a.x, a.y+a.h, strings.Repeat("─", a.w), fg, nil)
+				f.styled(a.x, a.y+a.h, strings.Repeat("─", a.w), style)
 			}
 			if m.overlay != nil && v.id == m.overlayOwner {
 				m.paint(f, m.overlay)
@@ -226,15 +276,33 @@ func (m *engine) draw() {
 				m.paint(f, v)
 			}
 		}
-	} else if !m.showWizard {
-		f.put(max(0, (m.width-25)/2), m.height/2, "◆ SRV   Alt+S · Проекты", lavender, nil)
+	} else if !m.showWizard && m.height > topBarHeight {
+		f.put(max(0, (m.width-25)/2), max(topBarHeight, m.height/2), "◆ SRV   Alt+S · Проекты", nil, nil)
 	}
 	if m.showWizard && m.wizard != nil {
 		m.paintWizard(f)
 	}
 	if m.menu != nil {
-		m.menu.paint(f)
+		m.menu.paint(f, m.palette)
 	}
+}
+
+func (m *engine) View() string {
+	if m.width < 1 || m.height < 1 {
+		return ""
+	}
+	f := m.resetFrame(nil)
+	m.compose(f)
+	return terminal.FrameView(strings.Split(uv.Lines(f).Render(), "\n"), m.width, m.height)
+}
+
+func (m *engine) renderFrame() string {
+	if m.width < 1 || m.height < 1 {
+		return ""
+	}
+	m.back = m.resetFrame(m.back)
+	m.compose(m.back)
+	p := m.visible()
 	var b strings.Builder
 	title := "SRV"
 	if t := m.activeTab(); t != nil && !m.showWizard {
@@ -244,32 +312,70 @@ func (m *engine) draw() {
 		fmt.Fprintf(&b, "\x1b]2;%s\x07", title)
 		m.title = title
 	}
-	b.WriteString(ansi.SetModeSynchronizedOutput + "\x1b[?25l")
-	if len(m.previous) != len(f) {
-		m.previous = make([]string, len(f))
-		b.WriteString("\x1b[2J")
+	if m.clearScreen || len(m.front) != m.height || len(m.front[0]) != m.width {
+		m.front = m.resetFrame(m.front)
+		m.clearScreen = false
+		b.WriteString("\x1b[H\x1b[2J")
 	}
-	for y, l := range f {
-		s := l.Render()
-		if m.previous[y] != s {
-			fmt.Fprintf(&b, "\x1b[%d;1H\x1b[0m\x1b[2K%s", y+1, s)
-			m.previous[y] = s
-		}
+	for y, line := range m.back {
+		writeChangedCells(&b, y, line, m.front[y])
 	}
+	m.front, m.back = m.back, m.front
 	flags := 1
-	if p != nil && m.menu == nil {
+	if p != nil && !p.stopped && m.menu == nil {
 		flags |= p.keyboard
 	}
 	if m.outerFlags != flags {
 		m.outerFlags = flags
 		fmt.Fprintf(&b, "\x1b[=%du", flags)
 	}
+	var cursor uv.Position
 	if p != nil && m.menu == nil {
 		pt, hidden := p.cursor()
-		if !hidden && pt.X < p.area.w && pt.Y < p.area.h {
-			fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", p.area.y+pt.Y+1, p.area.x+pt.X+1)
+		x, y := p.area.x+pt.X, p.area.y+pt.Y
+		if !hidden && p.area.contains(x, y) && x >= 0 && x < m.width && y >= topBarHeight && y < m.height {
+			cursor = uv.Pos(x+1, y+1)
 		}
 	}
-	b.WriteString(ansi.ResetModeSynchronizedOutput)
-	os.Stdout.WriteString(b.String())
+	if b.Len() == 0 && cursor == m.cursorOnScreen {
+		return ""
+	}
+	m.cursorOnScreen = cursor
+	if cursor.Y != 0 {
+		fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", cursor.Y, cursor.X)
+	}
+	return ansi.SetModeSynchronizedOutput + "\x1b[?25l" + b.String() + ansi.ResetModeSynchronizedOutput
+}
+
+func writeChangedCells(b *strings.Builder, y int, line, previous uv.Line) {
+	start := 0
+	for start < len(line) && line[start].Equal(&previous[start]) {
+		start++
+	}
+	if start == len(line) {
+		return
+	}
+	end := len(line)
+	for end > start && line[end-1].Equal(&previous[end-1]) {
+		end--
+	}
+	// Both sides of a wide glyph must be refreshed when either width changes.
+	for start > 0 && (line[start].Width == 0 || previous[start].Width == 0) {
+		start--
+	}
+	for end < len(line) && (line[end].Width == 0 || previous[end].Width == 0) {
+		end++
+	}
+	fmt.Fprintf(b, "\x1b[%d;%dH\x1b[0m", y+1, start+1)
+	for i := end - 1; i >= start; i-- {
+		if c := &line[i]; c.Width > 0 && !c.Equal(&uv.EmptyCell) {
+			used := min(end, i+c.Width)
+			b.WriteString(line[start:used].Render())
+			if used < end {
+				b.WriteString(ansi.EraseCharacter(end - used))
+			}
+			return
+		}
+	}
+	b.WriteString(ansi.EraseCharacter(end - start))
 }

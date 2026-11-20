@@ -5,14 +5,16 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
-	"github.com/creack/pty"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"srv.local/launcher/internal/agents"
+	"srv.local/launcher/internal/ptyio"
+	"srv.local/launcher/internal/ssh"
 	"srv.local/launcher/internal/terminal"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -27,11 +29,12 @@ type pane struct {
 	echo             string
 	id               int
 	spec             terminal.Spec
-	cmd              *exec.Cmd
-	file             *os.File
+	file             paneProcess
 	vt               *vt.Emulator
 	area             rect
 	scroll, keyboard int
+	historyBase      int
+	historyCleared   bool
 	stack            []int
 	otherKeyboard    int
 	otherStack       []int
@@ -41,6 +44,13 @@ type pane struct {
 	syncGeneration   uint64
 	modes            map[int]bool
 	stopped          bool
+	sessionAction    bool
+}
+type paneProcess interface {
+	io.ReadWriteCloser
+	Wait() error
+	PID() int
+	Resize(ptyio.Size) error
 }
 type output struct {
 	p    *pane
@@ -49,15 +59,25 @@ type output struct {
 	err  error
 }
 
+// osc52 is a clipboard write from the child, forwarded to the host terminal.
+type osc52 string
+
 func (m *engine) spawn(s terminal.Spec) (*pane, error) {
-	if len(s.Args) == 0 {
+	if len(s.Args) == 0 && s.SessionID == "" {
 		return nil, fmt.Errorf("пустая команда")
 	}
 	m.seq++
 	p := &pane{id: m.seq, spec: s, modes: map[int]bool{}, area: rect{0, 1, max(1, m.width), max(1, m.height-1)}}
-	cmd := exec.Command(s.Args[0], s.Args[1:]...)
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor", "SRV_WORKSPACE_SOCKET="+m.socket, "SRV_PANE_ID="+strconv.Itoa(p.id))
-	pt, e := pty.StartWithSize(cmd, &pty.Winsize{Rows: uint16(p.area.h), Cols: uint16(p.area.w)})
+	var pt paneProcess
+	var e error
+	size := ptyio.Size{Rows: p.area.h, Cols: p.area.w}
+	if s.SessionID != "" {
+		pt, e = ssh.AttachSession(s.Host, s.SessionID, size)
+	} else {
+		cmd := exec.Command(s.Args[0], s.Args[1:]...)
+		cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor", "SRV_WORKSPACE_SOCKET="+m.socket, "SRV_PANE_ID="+strconv.Itoa(p.id))
+		pt, e = ptyio.Start(cmd, size)
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -81,32 +101,66 @@ func (m *engine) spawn(s terminal.Spec) (*pane, error) {
 			}
 		}
 	}()
-	p.file, p.cmd, p.vt = pt, cmd, vt.NewEmulator(p.area.w, p.area.h)
-	p.vt.SetScrollbackSize(3000)
+	p.file, p.vt = pt, vt.NewEmulator(p.area.w, p.area.h)
+	p.vt.SetScrollbackSize(scrollbackLines)
 	p.configureVT(m.emit)
-	// Drain VT query replies independently; the emulator uses a synchronous pipe.
-	go io.Copy(p, p.vt)
+	go p.drainReplies()
+	p.watchProcess(m.emit)
+	return p, nil
+}
+
+func (p *pane) drainReplies() {
+	// x/vt writes replies synchronously. A full PTY input queue must not
+	// stop draining the pipe and block the next query on the UI thread.
+	b := make([]byte, 4096)
+	for {
+		n, err := p.vt.Read(b)
+		if n > 0 {
+			_, _ = p.Write(b[:n])
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (p *pane) watchProcess(emit func(any)) {
+	drained := make(chan struct{})
 	go func() {
-		buf := make([]byte, 32768)
+		defer close(drained)
+		// Small reads: the emulator costs ~1µs/byte, so a 32 KiB read stalls
+		// keyboard and mouse input for ~30ms. Throughput is unchanged.
+		buf := make([]byte, 4096)
 		for {
-			n, readErr := pt.Read(buf)
+			n, readErr := p.file.Read(buf)
 			if n > 0 {
-				m.emit(output{p: p, data: append([]byte(nil), buf[:n]...)})
+				emit(output{p: p, data: append([]byte(nil), buf[:n]...)})
 			}
 			if readErr != nil {
 				break
 			}
 		}
-		err := cmd.Wait()
-		m.emit(output{p: p, exit: true, err: err})
 	}()
-	return p, nil
+	go func() {
+		err := p.file.Wait()
+		// A helper can keep the slave open after the foreground process exits.
+		// Allow final output to arrive, then restore focus without waiting for it.
+		timer := time.NewTimer(200 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-drained:
+		case <-timer.C:
+		}
+		emit(output{p: p, exit: true, err: err})
+	}()
 }
 
 // A DEC 2026 transaction freezes just this pane's visible cells and cursor.
 type paneFrame struct {
 	cells         []uv.Cell
 	width, height int
+	top           int
+	live          bool
 	cursor        uv.Position
 	hidden        bool
 }
@@ -127,9 +181,10 @@ func (p *pane) beginFrame(emit func(any)) {
 	} else {
 		p.frameCells = p.frameCells[:w*h]
 	}
+	top := p.screenStart() - p.scroll
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
-			c := p.liveCell(x, y)
+			c := p.outputCell(x, top+y)
 			if c == nil {
 				p.frameCells[y*w+x] = uv.EmptyCell
 			} else {
@@ -138,7 +193,7 @@ func (p *pane) beginFrame(emit func(any)) {
 		}
 	}
 	pt, hidden := p.cursor()
-	p.syncFrame = &paneFrame{p.frameCells, w, h, pt, hidden}
+	p.syncFrame = &paneFrame{p.frameCells, w, h, top, p.scroll == 0, pt, hidden}
 	p.syncGeneration++
 	generation := p.syncGeneration
 	p.syncTimer = time.AfterFunc(syncTimeout, func() { emit(syncExpiry{p, generation}) })
@@ -151,8 +206,11 @@ func (p *pane) endFrame() {
 	p.syncFrame = nil
 }
 func (p *pane) cursor() (uv.Position, bool) {
+	if p.stopped {
+		return uv.Position{}, true
+	}
 	if f := p.syncFrame; f != nil {
-		return f.cursor, f.hidden
+		return f.cursor, f.hidden || p.scroll != 0
 	}
 	return p.vt.CursorPosition(), p.vt.CursorHidden() || p.scroll != 0
 }
@@ -171,10 +229,22 @@ func (p *pane) configureVT(emit func(any)) {
 			}
 		},
 		AltScreen: func(bool) {
-			p.scroll = 0
 			p.keyboard, p.otherKeyboard = p.otherKeyboard, p.keyboard
 			p.stack, p.otherStack = p.otherStack, p.stack
 		},
+	})
+	p.vt.RegisterCsiHandler('J', func(args ansi.Params) bool {
+		mode, _, _ := args.Param(0, 0)
+		if mode == 3 && !p.vt.IsAltScreen() {
+			p.historyCleared = true
+		}
+		return false // let the VT apply ED3
+	})
+	// The VT consumes unknown OSC sequences instead of replaying them, so an
+	// agent's own OSC 52 copy never reaches the host terminal on its own.
+	p.vt.RegisterOscHandler(52, func(data []byte) bool {
+		emit(osc52("\x1b]" + string(data) + "\x07"))
+		return true
 	})
 	// Report support before the first transaction, and report reset after timeout.
 	p.vt.RegisterCsiHandler(ansi.Command('?', '$', 'p'), func(args ansi.Params) bool {
@@ -227,6 +297,25 @@ func (p *pane) configureVT(emit func(any)) {
 		})
 	}
 }
+
+func (p *pane) writeOutput(data []byte, selecting bool) {
+	history := p.vt.Scrollback()
+	before := history.Len()
+	// Count appended lines even when the retained ring was already full.
+	history.SetMaxLines(2 * scrollbackLines)
+	p.historyCleared = false
+	p.vt.Write(data)
+	after := history.Len()
+	overflow := max(0, after-scrollbackLines)
+	history.SetMaxLines(scrollbackLines)
+	if p.historyCleared {
+		p.historyBase += before + p.vt.Height()
+	} else if p.scroll > 0 || selecting {
+		p.scroll += max(0, after-before)
+	}
+	p.historyBase += overflow
+	p.scroll = min(p.scroll, history.Len())
+}
 func (p *pane) resize(r rect) {
 	if r.w < 1 || r.h < 1 {
 		return
@@ -235,7 +324,9 @@ func (p *pane) resize(r rect) {
 	p.area = r
 	if old.w != r.w || old.h != r.h {
 		p.vt.Resize(r.w, r.h)
-		pty.Setsize(p.file, &pty.Winsize{Rows: uint16(r.h), Cols: uint16(r.w)})
+		if !p.stopped {
+			p.file.Resize(ptyio.Size{Rows: r.h, Cols: r.w})
+		}
 	}
 }
 func (p *pane) stop() {
@@ -245,22 +336,39 @@ func (p *pane) stop() {
 	p.stopped = true
 	p.endFrame()
 	close(p.halted)
-	p.file.Close()
-	p.cmd.Process.Signal(syscall.SIGHUP)
 	if c, ok := p.vt.InputPipe().(io.Closer); ok {
 		c.Close()
 	}
+	go p.file.Close()
 }
 func (p *pane) Write(b []byte) (int, error) {
+	select {
+	case <-p.halted:
+		return 0, os.ErrClosed
+	default:
+	}
 	select {
 	case <-p.halted:
 		return 0, os.ErrClosed
 	case p.input <- append([]byte(nil), b...):
 		return len(b), nil
 	default:
-		p.warn()
+		if p.warn != nil {
+			p.warn()
+		}
 		return 0, fmt.Errorf("очередь PTY заполнена")
 	}
+}
+func (p *pane) newline() string {
+	if a, ok := agents.Lookup(p.spec.Agent); ok && a.NewlineSeq != "" {
+		return a.NewlineSeq
+	}
+	if len(p.spec.Args) > 0 {
+		if a, ok := agents.Lookup(filepath.Base(p.spec.Args[0])); ok && a.NewlineSeq != "" {
+			return a.NewlineSeq
+		}
+	}
+	return "\x1b\r"
 }
 func (p *pane) bracket(text string) error {
 	text = strings.ReplaceAll(text, "\x1b", "")

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/charmbracelet/x/term"
 	"io"
 	"math"
 	"net"
@@ -12,12 +11,16 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/keyseq"
+	"srv.local/launcher/internal/localipc"
+	"srv.local/launcher/internal/ptyio"
 	"srv.local/launcher/internal/terminal"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	uv "github.com/charmbracelet/ultraviolet"
 )
 
 type tab struct {
@@ -41,7 +44,6 @@ type request struct {
 	reply chan terminal.Reply
 }
 type note string
-type keyInput []byte
 type engine struct {
 	title                        string
 	events                       chan any
@@ -50,6 +52,7 @@ type engine struct {
 	tabs                         []*tab
 	current, seq, width, height  int
 	wizard, overlay              *pane
+	gridWizard                   bool
 	overlayOwner                 int
 	showWizard, add, quit, dirty bool
 	menu                         *popup
@@ -62,8 +65,16 @@ type engine struct {
 	message, stats, statsHost    string
 	messageUntil                 time.Time
 	probing                      bool
-	previous                     []string
+	front, back                  frame
+	blank                        uv.Line
+	control                      strings.Builder
+	cursorOnScreen               uv.Position
+	clearScreen                  bool
 	outerFlags                   int
+	copyOnSelect                 bool
+	clipRequests                 chan clipRequest
+	copySequence                 uint64
+	palette                      palette
 }
 
 func (m *engine) emit(ev any) {
@@ -93,20 +104,36 @@ func (m *engine) notice(s string) {
 	m.messageUntil = time.Now().Add(5 * time.Second)
 	m.dirty = true
 }
+func (m *engine) terminalControl(sequence string) {
+	m.control.WriteString(sequence)
+	m.dirty = true
+}
 func (m *engine) hideWizard() {
+	m.dirty = m.dirty || m.showWizard
 	m.showWizard = false
+	m.gridWizard = false
 	if m.wizard != nil {
 		m.wizard.stop()
 		m.wizard = nil
 	}
 }
 func (m *engine) wizardToggle() {
+	m.toggleWizard(false)
+}
+func (m *engine) toggleWizard(grid bool) {
 	if m.showWizard {
+		same := grid == m.gridWizard
 		m.hideWizard()
-		return
+		if same || !grid {
+			return
+		}
 	}
 	if m.wizard == nil {
-		p, e := m.spawn(terminal.Spec{Title: "SRV", Args: []string{m.bin, "wizard"}})
+		args := []string{m.bin, "wizard"}
+		if grid {
+			args = append(args, "--grid")
+		}
+		p, e := m.spawn(terminal.Spec{Title: "SRV", Args: args})
 		if e != nil {
 			m.notice(e.Error())
 			return
@@ -116,16 +143,29 @@ func (m *engine) wizardToggle() {
 	m.drag = nil
 	m.selection = nil
 	m.showWizard = true
+	m.gridWizard = grid
 	m.wizard.resize(m.wizardArea())
+	m.dirty = true
 }
-func (m *engine) open(specs []terminal.Spec, split bool, ratio float64) (int, error) {
+func (m *engine) open(specs []terminal.Spec, split, replace bool, ratio float64) (int, error) {
 	if len(specs) == 0 {
 		return 0, errors.New("пустой список проектов")
 	}
 	t := m.activeTab()
-	if !split || t == nil {
+	if (!split && !replace) || t == nil {
 		m.seq++
 		t = &tab{id: m.seq}
+	}
+	if replace && t.selected < len(t.panes) {
+		for _, s := range specs {
+			if p := t.panes[t.selected]; s.SessionID != "" && p.spec.SessionID == s.SessionID {
+				// Replacing a pane with the session it already shows is a no-op
+				// that would otherwise attach the same session twice.
+				m.hideWizard()
+				m.add = false
+				return p.id, nil
+			}
+		}
 	}
 	var added []*pane
 	for _, s := range specs {
@@ -142,8 +182,13 @@ func (m *engine) open(specs []terminal.Spec, split bool, ratio float64) (int, er
 		m.tabs = append(m.tabs, t)
 		m.current = len(m.tabs) - 1
 	}
-	t.selected = len(t.panes)
-	t.panes = append(t.panes, added...)
+	if replace && len(t.panes) > 0 && t.active().spec.SessionID != "" {
+		t.active().stop()
+		t.panes = slices.Replace(t.panes, t.selected, t.selected+1, added...)
+	} else {
+		t.selected = len(t.panes)
+		t.panes = append(t.panes, added...)
+	}
 	t.zoom = false
 	if ratio > 0 && ratio < 1 && len(t.panes) == 2 {
 		t.xcuts = []float64{ratio}
@@ -238,13 +283,30 @@ func edges(size int, cut []float64) []int {
 // Keep a band of the live workspace visible on each side, including on an
 // 80-column terminal. Very small terminals use the launcher's compact view.
 func (m *engine) wizardArea() rect {
-	h := max(1, m.height-1)
+	if m.gridWizard {
+		return rect{1, 1, max(1, m.width-2), max(1, m.height-2)}
+	}
+	h := max(1, m.height-topBarHeight)
 	w := max(1, min(96, m.width-2*max(2, m.width/10)))
 	rows := max(1, min(20, h-2*max(2, h/9)))
-	return rect{max(0, (m.width-w)/2), 1 + (h-rows)/2, w, rows}
+	return rect{max(0, (m.width-w)/2), topBarHeight + (h-rows)/2, w, rows}
 }
+func (m *engine) resizeViewport(size ptyio.Size) {
+	if size.Cols < 1 || size.Rows < 1 || (size.Cols == m.width && size.Rows == m.height) {
+		return
+	}
+	m.width, m.height = size.Cols, size.Rows
+	m.layout()
+	m.clearScreen = true
+}
+
 func (m *engine) layout() {
-	full := rect{0, 1, max(1, m.width), max(1, m.height-1)}
+	m.dirty = true
+	contentHeight := m.height - topBarHeight
+	if contentHeight <= 0 {
+		return
+	}
+	full := rect{0, topBarHeight, max(1, m.width), contentHeight}
 	if m.wizard != nil {
 		m.wizard.resize(m.wizardArea())
 	}
@@ -270,7 +332,7 @@ func (m *engine) layout() {
 			if r < rows-1 {
 				h--
 			}
-			p.resize(rect{xs[c], ys[r] + 1, max(w, 1), max(h, 1)})
+			p.resize(rect{xs[c], ys[r] + topBarHeight, max(w, 1), max(h, 1)})
 		}
 	}
 	if m.overlay != nil {
@@ -289,12 +351,12 @@ func (m *engine) handle(r terminal.Request) (out terminal.Reply) {
 			v := terminal.Tab{ID: t.id, Title: t.title(), Active: t == m.activeTab(), Highlight: t.id == m.highlight, Zoom: t.zoom}
 			for _, p := range t.panes {
 				s, a := p.spec, p.area
-				v.Panes = append(v.Panes, terminal.Pane{ID: p.id, PID: p.cmd.Process.Pid, X: a.x, Y: a.y, Width: a.w, Height: a.h, Title: s.Title, Host: s.Host, Peer: s.Host, Dir: s.Dir, Agent: s.Agent, Socket: s.Socket})
+				v.Panes = append(v.Panes, terminal.Pane{ID: p.id, PID: p.file.PID(), X: a.x, Y: a.y, Width: a.w, Height: a.h, Title: s.Title, Host: s.Host, Peer: s.Host, Dir: s.Dir, Agent: s.Agent, Socket: s.Socket})
 			}
 			out.Tabs = append(out.Tabs, v)
 		}
 	case "launch":
-		out.ID, e = m.open(r.Specs, r.Split || m.add, r.Ratio)
+		out.ID, e = m.open(r.Specs, r.Split || m.add, r.Replace && !m.add, r.Ratio)
 	case "focus":
 		if t == nil {
 			t = dest
@@ -405,8 +467,16 @@ func (m *engine) listen(ln net.Listener) {
 	}
 }
 func Run(args []string) error {
-	fd := os.Stdin.Fd()
-	w, h, e := term.GetSize(fd)
+	if len(args) == 0 {
+		return run(nil)
+	}
+	return RunSpec(terminal.Spec{Title: filepath.Base(args[0]), Args: args})
+}
+
+func RunSpec(spec terminal.Spec) error { return run(&spec) }
+
+func run(spec *terminal.Spec) error {
+	size, e := ptyio.ScreenSize()
 	if e != nil {
 		return fmt.Errorf("srv требует интерактивный терминал: %w", e)
 	}
@@ -419,20 +489,39 @@ func Run(args []string) error {
 		return e
 	}
 	defer os.RemoveAll(dir)
-	m := &engine{width: w, height: h, events: make(chan any, 128), done: make(chan struct{}), bin: bin, socket: filepath.Join(dir, "control"), dirty: true}
-	ln, e := net.Listen("unix", m.socket)
+	m := &engine{width: size.Cols, height: size.Rows, events: make(chan any, 128), done: make(chan struct{}), bin: bin, dirty: true, copyOnSelect: true}
+	if cfg, err := config.Load(config.DefaultPath()); err == nil {
+		m.copyOnSelect = cfg.CopyOnSelect
+	}
+	ln, socket, e := localipc.Listen(dir, "control")
 	if e != nil {
 		return e
 	}
+	m.socket = socket
 	defer ln.Close()
 	defer close(m.done)
-	st, e := term.MakeRaw(fd)
+	restore, e := ptyio.Raw()
 	if e != nil {
 		return e
 	}
-	defer term.Restore(fd, st)
-	fmt.Print("\x1b[?1049h\x1b[?7l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[>1u")
-	defer fmt.Print("\x1b[0m\x1b[<u\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l")
+	defer restore()
+	fmt.Print("\x1b[?1049h\x1b[?7l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[>1u\x1b]11;?\x07\x1b]10;?\x07")
+	terminalFrames := make(chan string, 1)
+	written := make(chan error, 1)
+	writing := false
+	go func() {
+		for data := range terminalFrames {
+			_, err := os.Stdout.WriteString(data)
+			written <- err
+		}
+	}()
+	defer func() {
+		close(terminalFrames)
+		if writing {
+			<-written
+		}
+		fmt.Print("\x1b[0m\x1b[<u\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l")
+	}()
 	defer func() {
 		m.wizard.stop()
 		m.overlay.stop()
@@ -443,29 +532,42 @@ func Run(args []string) error {
 		}
 	}()
 	go m.listen(ln)
-	if len(args) > 0 {
-		if _, e = m.open([]terminal.Spec{{Title: filepath.Base(args[0]), Args: args}}, false, 0); e != nil {
+	m.clipRequests = make(chan clipRequest, 16)
+	go m.runClipboard()
+	if spec != nil {
+		if _, e = m.open([]terminal.Spec{*spec}, false, false, 0); e != nil {
 			return e
 		}
 	} else {
 		m.wizardToggle()
 	}
+	input := make(chan []byte, 16)
 	go func() {
+		defer close(input)
 		b := make([]byte, 32768)
 		for {
 			n, err := os.Stdin.Read(b)
 			if n > 0 {
-				m.emit(keyInput(append([]byte(nil), b[:n]...)))
+				select {
+				case input <- slices.Clone(b[:n]):
+				case <-m.done:
+					return
+				}
 			}
 			if err != nil {
-				m.emit(io.EOF)
 				return
 			}
 		}
 	}()
+	readInput := func(data []byte) {
+		m.lastKey = time.Now()
+		m.keys.Feed(data, m.key)
+	}
 	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, syscall.SIGWINCH, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(signals, ptyio.ExitSignals()...)
 	defer signal.Stop(signals)
+	resize, stopResize := ptyio.WatchResize()
+	defer stopResize()
 	frame := time.NewTimer(time.Hour)
 	frame.Stop()
 	defer frame.Stop()
@@ -474,8 +576,21 @@ func Run(args []string) error {
 	probe := time.NewTicker(5 * time.Second)
 	defer probe.Stop()
 	for !m.quit {
+		// Keep keyboard and mouse responsive even when multiple PTYs have
+		// queued output. Process at most one input read before the main select.
+		select {
+		case data, open := <-input:
+			if !open {
+				return nil
+			}
+			readInput(data)
+			if m.quit {
+				return nil
+			}
+		default:
+		}
 		var next time.Time
-		if m.dirty {
+		if m.dirty && !writing {
 			next = lastFrame.Add(time.Second / 60)
 		}
 		earliest := func(t time.Time) {
@@ -489,6 +604,9 @@ func Run(args []string) error {
 		if m.message != "" {
 			earliest(m.messageUntil)
 		}
+		if s := m.selection; s != nil && !s.nextScroll.IsZero() {
+			earliest(s.nextScroll)
+		}
 		if !next.Equal(scheduled) {
 			frame.Stop()
 			frames = nil
@@ -500,49 +618,75 @@ func Run(args []string) error {
 		}
 
 		select {
-		case sig := <-signals:
-			if sig != syscall.SIGWINCH {
+		case <-signals:
+			return nil
+		case data, open := <-input:
+			if !open {
 				return nil
 			}
-			w, h, err := term.GetSize(fd)
-			if err == nil && w > 0 && h > 1 {
-				m.width, m.height = w, h
-				m.layout()
-				m.previous = nil
-				m.dirty = true
-			}
+			readInput(data)
+		case size := <-resize:
+			m.resizeViewport(size)
 		case <-probe.C:
 			m.probe()
+		case err := <-written:
+			writing = false
+			if err != nil {
+				return nil
+			}
 		case <-frames:
 			scheduled = time.Time{}
 			frames = nil
-			lastFrame = time.Now()
-			if time.Since(m.lastKey) > 35*time.Millisecond {
+			now := time.Now()
+			m.scrollSelection(now)
+			if now.Sub(m.lastKey) > 35*time.Millisecond {
 				m.keys.FlushEscape(m.key)
 			}
-			if m.message != "" && time.Now().After(m.messageUntil) {
+			if m.message != "" && !now.Before(m.messageUntil) {
 				m.message = ""
 				m.dirty = true
 			}
-			if m.dirty {
-				m.draw()
+			if m.dirty && !writing {
+				// A slow terminal can hold one write. Coalesce newer changes
+				// in the model until it drains, without blocking PTY input.
+				output := m.control.String() + m.renderFrame()
+				m.control.Reset()
+				if output != "" {
+					terminalFrames <- output
+					writing = true
+					lastFrame = now
+				}
 				m.dirty = false
 			}
 		case ev := <-m.events:
 			switch v := ev.(type) {
 			case request:
 				v.reply <- m.handle(v.r)
-			case keyInput:
-				m.lastKey = time.Now()
-				m.keys.Feed(v, m.key)
-			case error:
-				return nil
 			case pasteEvent:
-				if _, p := m.find(v.id); p != nil {
-					p.bracket(v.text)
+				_, p := m.find(v.id)
+				if m.overlay != nil && m.overlay.id == v.id {
+					p = m.overlay
 				}
+				if p != nil && !p.stopped {
+					if v.err != nil {
+						m.notice(v.err.Error())
+						break
+					}
+					p.scroll = 0
+					m.selection = nil
+					if err := p.bracket(v.text); err != nil {
+						m.notice(err.Error())
+					}
+					m.dirty = true
+				}
+			case sessionActionDone:
+				m.finishSessionAction(v)
 			case note:
 				m.notice(string(v))
+			case osc52:
+				m.terminalControl(string(v))
+			case clipResult:
+				m.clipboardResult(v)
 			case network:
 				m.probing = false
 				m.statsHost, m.stats = v.host, v.text
@@ -559,41 +703,21 @@ func Run(args []string) error {
 					continue
 				}
 				if !v.exit {
-					p.vt.Write(v.data)
-					if p == m.visible() || (m.activeTab() != nil && (m.activeTab().active() == p || (!m.activeTab().zoom && slices.Contains(m.activeTab().panes, p)))) {
+					selected := m.selection != nil && m.selection.pane == p.id
+					frozen := p.syncFrame
+					p.writeOutput(v.data, selected && m.selection.dragging)
+					if selected && p.historyCleared {
+						m.selection = nil
+						m.dirty = true
+					}
+					tab := m.activeTab()
+					if (frozen == nil || p.syncFrame != frozen) &&
+						(p == m.visible() || tab != nil && (tab.active() == p || !tab.zoom && slices.Contains(tab.panes, p))) {
 						m.dirty = true
 					}
 					continue
 				}
-				p.stop()
-				switch p {
-				case m.wizard:
-					m.wizard = nil
-					m.showWizard = false
-					if len(m.tabs) == 0 {
-						m.quit = true
-					}
-				case m.overlay:
-					m.overlay = nil
-				default:
-					if t, _ := m.find(p.id); t != nil {
-						m.remove(t, p)
-					}
-					if m.overlayOwner == p.id {
-						m.overlay.stop()
-						m.overlay = nil
-					}
-					if v.err != nil {
-						m.notice(v.err.Error())
-					}
-					if len(m.tabs) == 0 && !m.showWizard {
-						m.wizardToggle()
-					}
-				}
-				m.menu = nil
-				m.highlight = 0
-				m.layout()
-				m.dirty = true
+				m.paneExited(v)
 			}
 		}
 	}
