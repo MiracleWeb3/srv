@@ -22,18 +22,23 @@ func mousePane(t *testing.T) (*engine, *pane) {
 	return m, p
 }
 
-// An agent that reads the mouse (Claude Code) gets the drag, so its own copy
-// runs; Shift forces a local selection instead.
-func TestDragGoesToAgentThatReadsTheMouse(t *testing.T) {
+// An agent that reads the mouse (Claude Code) keeps its drag, and srv copies
+// the same range so its own copy button and selection work.
+func TestDragIsForwardedAndCopiedLocally(t *testing.T) {
 	m, p := mousePane(t)
 	m.mouse(0, 1, 3, false)
 	m.mouse(32, 30, 6, false)
 	m.mouse(0, 30, 6, true)
-	if m.selection != nil {
-		t.Fatal("srv also selected instead of leaving the drag to the agent")
-	}
 	if got := string(collect(p)); !strings.Contains(got, "\x1b[<0;2;3M") {
 		t.Fatalf("drag was not forwarded: %q", got)
+	}
+	select {
+	case r := <-m.clipRequests:
+		if r.text == "" {
+			t.Fatal("copied empty text")
+		}
+	default:
+		t.Fatalf("nothing copied; sel=%+v", m.selection)
 	}
 }
 

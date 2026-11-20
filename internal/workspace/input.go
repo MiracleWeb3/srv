@@ -489,27 +489,7 @@ func (m *engine) mouse(b, x, y int, release bool) {
 		return
 	}
 	if sel := m.selection; sel != nil && sel.dragging && left && (release || b&32 != 0) {
-		p := m.visible()
-		if p == nil || p.id != sel.pane {
-			m.selection = nil
-			return
-		}
-		end := p.selectionPoint(x, y)
-		m.dirty = m.dirty || sel.end != end
-		sel.end = end
-		sel.x, sel.y = x, y
-		if release {
-			sel.dragging = false
-			sel.nextScroll = time.Time{}
-			sel.text = m.selected()
-			if m.copyOnSelect && sel.end != sel.start {
-				m.copySelection()
-			}
-		} else if sel.scrollStep(p) == 0 {
-			sel.nextScroll = time.Time{}
-		} else if sel.nextScroll.IsZero() {
-			sel.nextScroll = time.Now().Add(selectionScrollGap)
-		}
+		m.dragSelection(x, y, release)
 		return
 	}
 	if y == 0 {
@@ -592,6 +572,7 @@ func (m *engine) mouse(b, x, y int, release bool) {
 	xx, yy := max(0, min(a.w-1, x-a.x)), max(0, min(a.h-1, y-a.y))
 	if p.scroll == 0 && b&4 == 0 && (p.modes[1000] || p.modes[1002] || p.modes[1003]) {
 		if b&32 != 0 && !p.modes[1003] && (!p.modes[1002] || b&3 == 3) {
+			m.mirror(p, x, y, press, release)
 			return
 		}
 		if p.modes[1006] {
@@ -606,6 +587,9 @@ func (m *engine) mouse(b, x, y int, release bool) {
 			}
 			p.Write([]byte{27, '[', 'M', byte(b + 32), byte(xx + 33), byte(yy + 33)})
 		}
+		// The agent gets the drag and draws its own highlight; mirror it locally
+		// so Shift+drag can still leave a selection for srv to copy.
+		m.mirror(p, x, y, press, release)
 		return
 	}
 	if b&64 != 0 {
@@ -646,6 +630,48 @@ func (m *engine) pasteClipboard(p *pane) {
 	case m.clipRequests <- clipRequest{pane: p.id}:
 	default:
 		m.notice("Буфер занят")
+	}
+}
+
+// dragSelection moves a running local selection to x,y; release finishes it
+// and copies.
+func (m *engine) dragSelection(x, y int, release bool) {
+	sel := m.selection
+	p := m.visible()
+	if p == nil || p.id != sel.pane {
+		m.selection = nil
+		return
+	}
+	end := p.selectionPoint(x, y)
+	m.dirty = m.dirty || sel.end != end
+	sel.end = end
+	sel.x, sel.y = x, y
+	if release {
+		sel.dragging = false
+		sel.nextScroll = time.Time{}
+		sel.text = m.selected()
+		if m.copyOnSelect && sel.end != sel.start {
+			m.copySelection()
+		}
+	} else if sel.scrollStep(p) == 0 {
+		sel.nextScroll = time.Time{}
+	} else if sel.nextScroll.IsZero() {
+		sel.nextScroll = time.Now().Add(selectionScrollGap)
+	}
+}
+
+// mirror runs a local selection alongside a drag that is forwarded to the
+// agent, so srv's own copy still has the range.
+func (m *engine) mirror(p *pane, x, y int, press, release bool) {
+	sel := m.selection
+	if sel != nil && sel.dragging && sel.pane == p.id {
+		m.dragSelection(x, y, release)
+		return
+	}
+	if press {
+		m.dirty = m.dirty || sel != nil
+		pos := p.selectionPoint(x, y)
+		m.selection = &selection{pane: p.id, start: pos, end: pos, dragging: true, x: x, y: y}
 	}
 }
 
