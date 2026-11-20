@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -40,7 +41,7 @@ func cachePath(host string) string {
 var ignoredDirs = []string{"Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos", "Public", "Templates", "snap", ".cache", ".local", "node_modules", "vendor"}
 
 func discoverable(dir string) bool {
-	if !(filepath.IsAbs(dir) || strings.HasPrefix(dir, "~/")) || !config.Valid(dir) {
+	if !(path.IsAbs(dir) || strings.HasPrefix(dir, "~/")) || !config.Valid(dir) {
 		return false
 	}
 	for _, part := range strings.Split(dir, "/") {
@@ -90,14 +91,14 @@ func Projects(h config.Server) []config.Project {
 	}
 	add(config.Project{Name: "Домашняя папка", Dir: "~"})
 	for _, dir := range h.Pinned {
-		add(config.Project{Name: filepath.Base(dir), Dir: dir})
+		add(config.Project{Name: path.Base(dir), Dir: dir})
 	}
 	for _, p := range h.Repos() {
 		add(p)
 	}
 	for _, dir := range cache.Dirs {
 		if discoverable(dir) {
-			add(config.Project{Name: filepath.Base(dir), Dir: dir})
+			add(config.Project{Name: path.Base(dir), Dir: dir})
 		}
 	}
 	return result
@@ -173,12 +174,12 @@ done`, args...)
 		return e
 	}
 	home, paths, ok := strings.Cut(s, "\x00")
-	if !ok || !filepath.IsAbs(home) || !config.Valid(home) {
+	if !ok || !path.IsAbs(home) || !config.Valid(home) {
 		return errors.New("неверный ответ поиска папок")
 	}
 	var dirs []string
 	for _, d := range strings.Split(paths, "\x00") {
-		if (filepath.IsAbs(d) || strings.HasPrefix(d, "~/")) && config.Valid(d) {
+		if (path.IsAbs(d) || strings.HasPrefix(d, "~/")) && config.Valid(d) {
 			dirs = append(dirs, d)
 		}
 	}

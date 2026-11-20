@@ -1,0 +1,96 @@
+package ui
+
+import (
+	"fmt"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"srv.local/launcher/internal/command"
+	"srv.local/launcher/internal/ui/theme"
+)
+
+type boardTick struct{}
+
+func boardClock() tea.Cmd {
+	return tea.Tick(1400*time.Millisecond, func(time.Time) tea.Msg { return boardTick{} })
+}
+
+func (m Model) gridColumns(count int) int { return max(1, min(count, 4, m.w/27)) }
+func (m Model) boardIndex(rows []Option) int {
+	for i, o := range rows {
+		if o.Target == m.serverSelection {
+			return i
+		}
+	}
+	return 0
+}
+func (m Model) drawBoard(c *canvas) {
+	rows := m.activeOptions()
+	c.put(1, 0, theme.Bold("⊞ Сетка сессий", c.p.Accent))
+	if len(rows) == 0 {
+		label := m.sessionNote()
+		if label == "" {
+			label = "Активных сессий пока нет"
+		}
+		c.put(1, 2, label)
+		return
+	}
+	cols := m.gridColumns(len(rows))
+	height := min(12, max(4, c.h-2))
+	visible := cols * max(1, (c.h-2)/height)
+	selected := m.boardIndex(rows)
+	page := selected / visible * visible
+	width := max(1, min(66, (c.w-cols+1)/cols))
+	startX := max(0, (c.w-cols*width-(cols-1))/2)
+	for i := page; i < min(page+visible, len(rows)); i++ {
+		o := rows[i]
+		s, _ := m.session(o.Target)
+		x, y := startX+(i-page)%cols*(width+1), 1+(i-page)/cols*height
+		r := rect{x, y, width, height}
+		name := command.Clean(projectName(s.Dir) + " · " + s.Agent)
+		c.frame(r, "", i == selected)
+		c.target(r, o.Target)
+		label := fmt.Sprintf("%d  %s", i+1, name)
+		if i == selected {
+			c.put(x+1, y+1, ansi.NewStyle().Bold().Reverse(true).Styled(fit("▸ "+label, width-2)))
+		} else {
+			c.small(r, y+1, label)
+		}
+		c.small(r, y+2, o.Hint+" · "+o.Target.Host)
+		for j, line := range s.Preview[max(0, len(s.Preview)-min(8, max(0, height-4))):] {
+			c.small(r, y+j+3, command.Clean(line))
+		}
+	}
+	target := rows[selected].Target
+	session, _ := m.session(target)
+	c.put(1, c.h-1, fmt.Sprintf("▸ %d/%d  %s · %s   ↑↓←→ Выбор   Enter Открыть   Esc Назад", selected+1, len(rows), target.Host, compactPath(command.Clean(session.Dir), max(8, c.w-62))))
+}
+
+func (m *Model) boardKey(e tea.KeyMsg) tea.Cmd {
+	rows := m.activeOptions()
+	k := e.String()
+	if k == "esc" || k == "q" || k == "ctrl+c" {
+		return tea.Quit
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	i := m.boardIndex(rows)
+	switch k {
+	case "enter":
+		return m.openSessions(rows[i].Target, "tab")
+	case "up", "k":
+		i -= m.gridColumns(len(rows))
+	case "down", "j":
+		i += m.gridColumns(len(rows))
+	case "left", "h":
+		i--
+	case "right", "l":
+		i++
+	default:
+		return nil
+	}
+	m.serverSelection = rows[max(0, min(len(rows)-1, i))].Target
+	return nil
+}

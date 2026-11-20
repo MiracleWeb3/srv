@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"srv.local/launcher/internal/command"
 	"srv.local/launcher/internal/config"
 	"strconv"
@@ -24,7 +25,20 @@ type Meta struct {
 
 var pidPattern = regexp.MustCompile(`pid=([0-9]+)`)
 
+func SupportsControlMaster() bool { return runtime.GOOS != "windows" }
+
+// ClientArgs builds an OpenSSH invocation for a new connection.
+func ClientArgs() []string {
+	if !SupportsControlMaster() {
+		return []string{"ssh.exe", "-oServerAliveInterval=3", "-oServerAliveCountMax=3"}
+	}
+	return []string{"ssh"}
+}
+
 func Master(host string) int {
+	if !SupportsControlMaster() {
+		return 0
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	b, e := exec.CommandContext(ctx, "ssh", "-O", "check", host).CombinedOutput()
@@ -40,7 +54,7 @@ func Master(host string) int {
 }
 func Probe(h config.Server) Meta {
 	m := Meta{Mark: "?", Ports: map[int]bool{}}
-	s, e := command.Run(3*time.Second, nil, "ssh", "-G", h.Host)
+	s, e := command.Run(3*time.Second, nil, append(ClientArgs(), "-G", h.Host)...)
 	if e != nil {
 		return m
 	}
@@ -98,6 +112,10 @@ func forwarded(pid int) map[int]bool {
 	return out
 }
 func Ensure(host string) error {
+	if !SupportsControlMaster() {
+		_, err := command.Run(9*time.Second, nil, append(ClientArgs(), "-nT", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=4", host, "true")...)
+		return err
+	}
 	if Master(host) > 0 {
 		return nil
 	}
@@ -124,6 +142,9 @@ func Ensure(host string) error {
 	return e
 }
 func Tunnel(host string, port int) error {
+	if !SupportsControlMaster() {
+		return fmt.Errorf("на Windows для перенаправления порта используйте отдельное подключение ssh.exe -N -L")
+	}
 	if e := Ensure(host); e != nil {
 		return e
 	}
@@ -136,7 +157,7 @@ func Tunnel(host string, port int) error {
 	return e
 }
 func Script(h, script string, argv ...string) (string, error) {
-	c := []string{"ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=4", h, command.Line(append([]string{"bash", "-s", "--"}, argv...)...)}
+	c := append(ClientArgs(), "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=4", h, command.Line(append([]string{"bash", "-s", "--"}, argv...)...))
 	return command.Run(25*time.Second, strings.NewReader(script), c...)
 }
 

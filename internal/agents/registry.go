@@ -3,9 +3,10 @@ package agents
 import "strings"
 
 type Agent struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Command []string `json:"-"`
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Command    []string `json:"-"`
+	NewlineSeq string   `json:"-" yaml:"newline_seq,omitempty"`
 }
 
 func Defaults() []Agent {
@@ -15,7 +16,7 @@ func Defaults() []Agent {
 		{"codex", "Codex", "codex"}, {"gemini", "Gemini", "gemini"}, {"cursor", "Cursor", "agent"}, {"aider", "Aider", "aider"},
 		{"copilot", "Copilot", "copilot"}, {"cline", "Cline", "cline"}, {"kiro", "Kiro", "kiro"}, {"pi", "Pi", "pi"}, {"vibe", "Vibe", "vibe"}, {"junie", "Junie", "junie"},
 	} {
-		result = append(result, Agent{item[0], item[1], []string{item[2]}})
+		result = append(result, Agent{ID: item[0], Name: item[1], Command: []string{item[2]}, NewlineSeq: "\x1b\r"})
 	}
 	return result
 }

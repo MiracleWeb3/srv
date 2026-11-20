@@ -1,3 +1,5 @@
+//go:build !windows
+
 package web
 
 import (
@@ -26,6 +28,34 @@ import (
 func dialLocal(ctx context.Context, _, _ string) (net.Conn, error) {
 	return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", socketPath())
 }
+
+// CheckLocal checks the private control socket without reading terminal output.
+func CheckLocal(ctx context.Context) error {
+	transport := &http.Transport{DialContext: dialLocal}
+	defer transport.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/api/sessions", nil)
+	if err != nil {
+		return err
+	}
+	res, err := (&http.Client{Transport: transport}).Do(req)
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("srv web: HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
+type localHTTPError struct {
+	code   int
+	status string
+	body   string
+}
+
+func (e *localHTTPError) Error() string { return e.status + ": " + e.body }
+
 func localCall(method, path string, body any, out any) error {
 	var b bytes.Buffer
 	if body != nil {
@@ -48,7 +78,7 @@ func localCall(method, path string, body any, out any) error {
 	defer res.Body.Close()
 	if res.StatusCode >= 300 {
 		data, _ := io.ReadAll(io.LimitReader(res.Body, 512))
-		return fmt.Errorf("%s: %s", res.Status, strings.TrimSpace(string(data)))
+		return &localHTTPError{res.StatusCode, res.Status, strings.TrimSpace(string(data))}
 	}
 	if out != nil {
 		return json.NewDecoder(res.Body).Decode(out)
@@ -61,6 +91,12 @@ var sessionID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 func Run(args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "qr":
+			cfg, err := loadSettings()
+			if err != nil {
+				return err
+			}
+			return printAccessQR(cfg)
 		case "setup":
 			return setup(args[1:])
 		case "apply-proxy":
@@ -122,10 +158,10 @@ func Run(args []string) error {
 	listen := f.String("listen", "", "loopback-адрес")
 	var zone zones
 	f.StringVar(&zone.workerSocket, "worker-socket", "", "Unix-сокет общих PTY для шлюза")
-	f.StringVar(&zone.deviceListen, "device-listen", "", "порт HTTPS с обязательным клиентским сертификатом")
-	f.StringVar(&zone.deviceCredentials, "device-credentials", "", "каталог TLS-ключей шлюза")
 	f.StringVar(&zone.upstream, "upstream", "", "Unix-сокет исполнителя общих PTY")
-	f.StringVar(&zone.inviteSocket, "team-invites", "", "сокет управления общим шлюзом")
+	f.StringVar(&zone.ownerUpstream, "owner-upstream", "", "Unix-сокет личных PTY")
+	f.BoolVar(&zone.personal, "personal", false, "личный исполнитель")
+
 	if e := f.Parse(args); e != nil {
 		return e
 	}
@@ -151,6 +187,12 @@ func Run(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if zone == (zones{}) {
+		var daemon bool
+		if localCall(http.MethodGet, "session-daemon", nil, &daemon) == nil && daemon {
+			zone.sessionUpstream = socketPath()
+		}
+	}
 	return serveZone(ctx, cfg, newHub(projects), zone)
 }
 
@@ -164,30 +206,34 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 			modes++
 		}
 	}
-	if modes > 1 || z.inviteSocket != "" && z.workerSocket == "" {
+	if modes > 1 || z.personal && z.workerSocket == "" {
 		return errors.New("несовместимые режимы рабочих пространств")
 	}
-	if (z.deviceListen != "") != (z.deviceCredentials != "") || z.deviceListen != "" && z.upstream == "" {
-		return errors.New("TLS-шлюзу нужны сокет исполнителя и сертификаты")
-	}
-	if e := loopback(c.Listen); e != nil {
-		return e
+	if (c.TeamKey != "") != (z.ownerUpstream != "") || z.ownerUpstream != "" && (z.upstream == "" || z.upstream == z.ownerUpstream) {
+		return errors.New("нужны общий сокет и team_key")
 	}
 	var ln net.Listener
 	var e error
-	switch {
-	case z.deviceListen != "":
-		ln, e = deviceListener(z.deviceListen, z.deviceCredentials)
-	case z.workerSocket != "":
-		ln, e = openUnixEndpoint(z.workerSocket, 0660)
-	default:
-		ln, e = net.Listen("tcp", c.Listen)
+	if !z.localOnly {
+		if e := loopback(c.Listen); e != nil {
+			return e
+		}
+		if z.workerSocket != "" {
+			ln, e = openUnixEndpoint(z.workerSocket, 0660)
+		} else {
+			ln, e = net.Listen("tcp", c.Listen)
+		}
+		if e != nil {
+			return e
+		}
+		defer ln.Close()
 	}
-	if e != nil {
-		return e
-	}
-	defer ln.Close()
 	p := socketPath()
+	lockName := "service.lock"
+	if z.sessionUpstream != "" {
+		p = filepath.Join(filepath.Dir(p), "web.sock")
+		lockName = "web.lock"
+	}
 	dir := filepath.Dir(p)
 	if e = os.MkdirAll(dir, 0700); e != nil {
 		return e
@@ -196,7 +242,7 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 	if e != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
 		return fmt.Errorf("%s требует права 0700", dir)
 	}
-	lock, e := os.OpenFile(filepath.Join(dir, "service.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, e := os.OpenFile(filepath.Join(dir, lockName), os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
 		return e
 	}
@@ -224,9 +270,14 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 	}
 	var current atomic.Pointer[server]
 	makeServer := func(c settings) *server {
-		s := &server{cfg: c, h: h, failures: map[string]attempt{}, retire: make(chan struct{}), device: z.deviceListen != "", inviteSocket: z.inviteSocket}
+		s := &server{cfg: c, h: h, failures: map[string]attempt{}, retire: make(chan struct{}), personal: z.personal, worker: z.workerSocket != ""}
 		if z.upstream != "" {
 			s.proxy = workerProxy(z.upstream)
+		} else if z.sessionUpstream != "" {
+			s.proxy = workerProxy(z.sessionUpstream)
+		}
+		if z.ownerUpstream != "" {
+			s.ownerProxy = workerProxy(z.ownerUpstream)
 		}
 		return s
 	}
@@ -234,6 +285,24 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 	reload := make(chan chan error)
 	api := func(private bool) *http.Server {
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if private && r.URL.Path == "/api/desktop-session" && r.Method == http.MethodPost &&
+				z.upstream == "" && z.sessionUpstream == "" {
+				var request desktopLaunch
+				if !decode(w, r, &request) {
+					return
+				}
+				sess, err := h.startSession(request.Launch, &request)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				jsonOut(w, sess.status())
+				return
+			}
+			if private && z.localOnly && r.URL.Path == "/api/session-daemon" && r.Method == http.MethodGet {
+				jsonOut(w, true)
+				return
+			}
 			if private && r.URL.Path == "/api/reload" && r.Method == "POST" {
 				done := make(chan error, 1)
 				select {
@@ -253,7 +322,12 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 				return
 			}
 			if !private && z.workerSocket != "" {
-				if z.inviteSocket != "" && r.URL.Path == "/api/team-invite" || r.URL.Path == "/api/catalog" || r.URL.Path == "/api/sessions" || strings.HasPrefix(r.URL.Path, "/api/sessions/") {
+				if r.URL.Path == "/api/catalog" || r.URL.Path == "/api/dirs" || r.URL.Path == "/api/sessions" || r.URL.Path == "/api/visible-sessions" || strings.HasPrefix(r.URL.Path, "/api/sessions/") || strings.HasPrefix(r.URL.Path, "/api/session-access/") {
+					v := workerViewer(r)
+					r = withViewer(r, v)
+					if !z.personal && v.role == "owner" && r.Header.Get("X-Srv-Share") == "1" {
+						r = r.WithContext(context.WithValue(r.Context(), releaseToTeamKey{}, true))
+					}
 					current.Load().handler(true).ServeHTTP(w, r)
 				} else {
 					missing(w)
@@ -273,9 +347,11 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 		}()
 	}
 	public, local := api(false), api(true)
-	start(public, ln)
+	if ln != nil {
+		start(public, ln)
+		fmt.Fprintf(os.Stderr, "srv web · %s\n", ln.Addr())
+	}
 	start(local, sock)
-	fmt.Fprintf(os.Stderr, "srv web · %s\n", ln.Addr())
 run:
 	for {
 		select {
@@ -284,9 +360,16 @@ run:
 		case e = <-errc:
 			break run
 		case reply := <-reload:
+			if z.localOnly {
+				reply <- errors.New("перезагрузите веб-шлюз для применения настроек")
+				continue
+			}
 			next, err := loadSettings()
+			if err == nil && (next.TeamKey != "") != (z.ownerUpstream != "") {
+				err = errors.New("режим доступа изменён: нужен перезапуск шлюза")
+			}
 			if err == nil && next != current.Load().cfg {
-				if z.deviceListen == "" && z.workerSocket == "" && next.Listen != current.Load().cfg.Listen {
+				if z.workerSocket == "" && next.Listen != current.Load().cfg.Listen {
 					var listener net.Listener
 					if listener, err = net.Listen("tcp", next.Listen); err == nil {
 						old := public

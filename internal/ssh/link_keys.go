@@ -56,7 +56,7 @@ func (e *editor) key(b []byte, pasted bool) (submit, cancel bool) {
 		return true, false
 	case "\x1b", "\x03", "\x1b[27u", "\x1b[99;5u":
 		return false, true
-	case "\x1b[13;2u", "\x1b[13;2:1u", "\x1b[27;2;13~":
+	case "\x1b[13;2u", "\x1b[13;2:1u", "\x1b[27;2;13~", "\x1b[13;5u", "\x1b[13;5:1u", "\x1b[27;5;13~", "\x1b\r":
 		e.insert("\n")
 	case "\x7f", "\x08":
 		if e.cursor > 0 {

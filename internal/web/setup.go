@@ -1,3 +1,5 @@
+//go:build !windows
+
 package web
 
 import (
@@ -10,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +34,7 @@ type settings struct {
 	Domain      string `yaml:"domain"`
 	Path        string `yaml:"path"`
 	Key         string `yaml:"key"`
+	TeamKey     string `yaml:"team_key,omitempty"`
 	Signing     string `yaml:"signing_secret"`
 	Listen      string `yaml:"listen"`
 }
@@ -77,6 +81,9 @@ func (c settings) validate() error {
 	}
 	if !regexp.MustCompile(`^[a-z0-9]{12,96}$`).MatchString(c.Path) || len(c.Key) < 16 || len(c.Key) > 1024 || !config.Valid(c.Key) || len(c.Signing) < 32 {
 		return errors.New("проверьте секреты web.yaml (ключ от 16 символов)")
+	}
+	if c.TeamKey != "" && (len(c.TeamKey) < 16 || c.TeamKey == c.Key || !config.Valid(c.TeamKey)) {
+		return errors.New("нужен отдельный team_key от 16 символов")
 	}
 	return loopback(c.Listen)
 }
@@ -133,6 +140,7 @@ func block(domain, listen string) string {
 }
 func setup(args []string) error {
 	f := flag.NewFlagSet("srv web setup", flag.ContinueOnError)
+	teamAccess := f.Bool("team-access", false, "создать отдельные ключи владельца и команды")
 	entry := f.Bool("domain-entry", false, "открывать пульт по корневому адресу сайта")
 	domain := f.String("domain", "", "имя сайта")
 	key := f.String("key", "", "ключ от 16 символов")
@@ -170,6 +178,11 @@ func setup(args []string) error {
 		c = settings{Path: secret(16), Key: secret(32), Signing: secret(32), Listen: "127.0.0.1:8787"}
 	} else if e != nil {
 		return e
+	}
+	if *teamAccess && c.TeamKey == "" {
+		c.TeamKey = secret(12)
+		c.Key = secret(12)
+		c.Signing = secret(32)
 	}
 	if *entry {
 		c.DomainEntry = true
@@ -246,12 +259,16 @@ func setup(args []string) error {
 			return e
 		}
 	}
-	link := c.address()
-	qr, e := qrcode.New(link, qrcode.Medium)
-	if e != nil {
-		return e
+	fmt.Println(block(c.Domain, c.Listen))
+	return printAccessQR(c)
+}
+func printAccessQR(c settings) error {
+	link := c.address() + "?key=" + url.QueryEscape(c.Key)
+	qr, err := qrcode.New(link, qrcode.Medium)
+	if err != nil {
+		return err
 	}
-	fmt.Printf("\n%s\n%s\nКлюч: %s\n%s", block(c.Domain, c.Listen), link, c.Key, qr.ToSmallString(false))
+	fmt.Printf("%s\n%s", link, qr.ToSmallString(false))
 	return nil
 }
 func applyProxy(domain, listen string) error {

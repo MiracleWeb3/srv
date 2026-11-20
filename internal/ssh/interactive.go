@@ -85,7 +85,7 @@ fi
 result=$?
 title=` + command.Quote(j.Host+" · "+j.Name) + `
 if [ -z "$srv_socket" ] || [ -x "$srv_socket" ]; then
-  printf '\033]99;f=c3J2;%s · exit %s\033\\' "$title" "$result"
+  printf '\033]9;%s · exit %s\007' "$title" "$result"
 else
   d=$HOME/.srv-dtach
   f=$(mktemp "$d/.event.XXXXXXXX") && { printf '%s · exit %s\n' "$title" "$result" > "$f"; mv -- "$f" "$d/done-${f##*.}"; }
@@ -100,7 +100,7 @@ const prepareDtach = `private_dir() {
 
 func (j Job) SSH() ([]string, error) { return j.transport("", "") }
 
-var interactiveOptions = []string{"-oIPQoS=lowdelay", "-oTCPKeepAlive=yes", "-oServerAliveInterval=3", "-oServerAliveCountMax=2", "-oCompression=no", "-oConnectTimeout=6", "-oEscapeChar=none"}
+var interactiveOptions = []string{"-oTCPKeepAlive=yes", "-oCompression=no", "-oConnectTimeout=6", "-oEscapeChar=none"}
 
 func (j Job) transport(nonce, resume string) ([]string, error) {
 	if !config.Alias.MatchString(j.Host) || !config.Valid(j.Name) || !config.Valid(j.Dir) || j.Attach != "" && !SocketID.MatchString(j.Attach) {
@@ -111,8 +111,10 @@ func (j Job) transport(nonce, resume string) ([]string, error) {
 			return nil, errors.New("некорректный argv")
 		}
 	}
-	args := []string{"ssh"}
-	args = append(args, interactiveOptions...)
+	args := append(ClientArgs(), interactiveOptions...)
+	if SupportsControlMaster() {
+		args = append(args, "-oIPQoS=lowdelay", "-oServerAliveInterval=3", "-oServerAliveCountMax=2")
+	}
 	mark := func(value string) string {
 		if nonce == "" {
 			return ""
@@ -149,7 +151,7 @@ if [ ! -S "$sock" ] || [ "${id%% *}" != ` + command.Quote(resume) + ` ]; then
   ` + mark("gone") + `exit 42
 fi
 ` + watch + `exec dtach -a "$sock" -E -z -r winch`
-		a := append([]string{"ssh"}, interactiveOptions...)
+		a := append([]string(nil), args...)
 		return append(a, "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-tt", j.Host, "sh -c "+command.Quote(line)), nil
 	}
 	if nonce == "" && j.Attach == "" && len(j.Args) == 0 && !j.Persistent && !j.CreateDir && (j.Dir == "~" || j.Dir == "") {
@@ -167,8 +169,9 @@ fi
 if [ -S "$socket" ] && command -v dtach >/dev/null; then
 ` + watch + `exec dtach -a "$socket" -E -z -r winch
 fi
-printf '%s\n' 'Фоновая сессия недоступна. Открываю обычный терминал.' >&2
-` + direct
+printf '%s\n' 'Фоновая сессия недоступна.' >&2
+exit 42
+`
 		line = `exec "$SHELL" -lic ` + command.Quote(setup)
 	} else if j.Persistent {
 		setup := mark("setup") + prepareDtach + `

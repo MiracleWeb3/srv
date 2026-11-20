@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ru"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#090a0f"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1c1c28"><meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="icon" href="icon.svg"><link rel="apple-touch-icon" href="icon-192.png"><link rel="manifest" href="manifest.json">
 <link rel="stylesheet" href="vendor/xterm.css"><link rel="stylesheet" href="style.css"><script defer src="viewport.js"></script><title>SRV · Рабочее пространство</title>
 <script defer src="vendor/xterm.js"></script><script defer src="vendor/addon-web-links.js"></script>
@@ -9,31 +9,51 @@
 </head><body class="workspace">
 <div id="app">
 <header class="top"><div class="top-inner">
-<button id="sessions" class="session-pill" aria-label="Открыть список сессий" aria-haspopup="dialog"><i id="signal" class="dot"></i><span id="network" hidden>↻ Сеть…</span><span id="session-name">Сессии</span><span aria-hidden="true" class="chevron">⌄</span></button>
-<select id="width-mode" aria-label="Ширина терминала"><option value="0">Авто</option><option value="80">80 кол.</option><option value="100">100 кол.</option></select>
-<div class="modes" aria-label="Режим просмотра"><button id="mode-terminal" aria-pressed="true">Терминал</button><button id="mode-reader" aria-pressed="false">Поток</button></div>
-<button id="menu" class="icon" aria-label="Действия сессии" aria-haspopup="dialog">⋮</button></div></header>
+<button id="sessions" class="session-pill" aria-label="Открыть список сессий" aria-haspopup="dialog">
+  <i id="signal" class="dot"></i><span id="session-name">Сессии</span><span id="network" role="status" hidden></span>
+  <span id="latency" hidden title="Задержка соединения"><svg aria-hidden="true" viewBox="0 0 12 16"><path d="M7.8 0 1.1 9.1h4.3L4.1 16l7-9.5H6.8z"/></svg><span></span></span>
+  <svg class="chevron" aria-hidden="true" viewBox="0 0 12 8"><path d="m2 2 4 4 4-4"/></svg>
+</button>
+<button id="grid-toggle" class="header-action grid-toggle" aria-label="Сетка сессий" aria-pressed="false">⊞ <span>Сетка</span></button>
+<button id="new-session" class="header-action" aria-label="Новая сессия" aria-haspopup="dialog" disabled><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+<button id="menu" class="header-action" aria-label="Действия сессии" aria-haspopup="dialog"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg></button></div></header>
 <main id="stage">
+<section id="session-grid" aria-label="Сетка сессий" hidden></section>
 <div id="terminal-view"><div id="terminal"></div></div>
 <span id="connection" role="status" class="net-state">Подключение</span>
 <article id="reader" aria-label="Поток вывода" hidden></article>
 <div id="empty" hidden><img src="icon.svg" width="50" height="50" alt=""><h1>Сессий пока нет</h1><button class="primary" id="first" aria-label="Запустить агента">＋ Запустить агента</button></div>
+<div id="pad" hidden><button id="trackpad" aria-label="Трекпад: свайп — стрелка, тап — Enter, двойной тап — Esc">
+  <svg class="pad-gesture" viewBox="0 0 144 96" aria-hidden="true"><defs><linearGradient id="trail" x2="1" y2=".7" gradientUnits="objectBoundingBox"><stop stop-color="#e2dcfc" stop-opacity=".55"/><stop offset="1" stop-color="#89839d" stop-opacity=".05"/></linearGradient></defs>
+    <path d="M12 67C40 41 63 28 100 31" fill="none" stroke="url(#trail)" stroke-width="2" stroke-linecap="round"/>
+    <path d="m117 93-25-12-20-18q-5-5-1-9 3-4 9-1l11 7-25-35q-4-6 1-9 5-4 9 2l24 28-6-11q-2-5 2-7 4-2 7 3l8 13-4-9q-2-5 2-7 4-1 7 4l6 11q-1-6 3-7 3-1 6 5l9 20 2 13" fill="url(#trail)"/>
+  </svg><span class="pad-cross" aria-hidden="true"></span>
+</button></div>
 </main>
 <button id="queue" hidden></button><footer id="composer" hidden>
 <div id="snippets" class="popup" aria-label="Быстрые промпты" hidden></div>
-<div id="pad" hidden>
-<button id="trackpad" aria-label="Трекпад: свайп — стрелка, тап — Enter, двойной тап — Esc"><span class="pad-cross" aria-hidden="true">✥</span><span class="pad-gesture" aria-hidden="true">Трекпад</span></button>
-<div id="pad-keys"></div></div>
-<div class="rail"><div class="rail-mask"><div id="keys" aria-label="Быстрые клавиши"></div></div><button id="keyboard" class="tool" aria-label="Показать клавиатуру" aria-pressed="false">⌨</button></div>
-<div class="compose-card">
+<div class="rail">
+  <div id="mods" role="group" aria-label="Модификаторы следующей клавиши"></div>
+  <div id="keys" role="group" aria-label="Дополнительные клавиши" hidden></div>
+  <button id="interrupt" class="tool" aria-label="Прервать (Ctrl+C)" title="Прервать (Ctrl+C)">^C</button>
+  <button id="copy-output" class="tool" aria-label="Копировать вывод" title="Копировать выделение или экран (Ctrl+Shift+C)"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
+  <button id="keyboard" class="tool" aria-label="Показать клавиатуру" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="2" y="5.5" width="20" height="13" rx="3"/><path d="M5.5 9h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M6 12h.2m3 0h.2m3 0h.2m3 0h.2m-7 3h7"/></svg></button>
+</div>
+<div id="nav" hidden><div id="pad-keys" role="group" aria-label="Клавиши пульта"></div>
+  <button id="pad-close" class="tool" aria-label="Вернуться к сообщению"><svg viewBox="0 0 24 24"><rect x="2" y="5.5" width="20" height="13" rx="3"/><path d="M6 10h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M7 14h10"/></svg></button>
+</div>
+<div id="compose-card" class="compose-card">
+<div id="slash-menu" role="group" aria-label="Команды агента" hidden></div>
 <div id="attachment" hidden><img id="thumb" alt="Прикреплённое изображение"><span id="filename"></span><button id="remove-file" class="icon" aria-label="Убрать изображение">×</button></div>
 <div class="compose-line">
 <button id="upload" class="tool" aria-label="Прикрепить изображение"><svg viewBox="0 0 24 24"><path d="m8 13 7-7a3 3 0 0 1 4 4l-9 9a5 5 0 0 1-7-7l9-9m-5 12 8-8"/></svg></button>
-<textarea id="draft" rows="1" aria-label="Промпт" placeholder="Сообщение…" autocapitalize="sentences"></textarea>
 <button id="snip-toggle" class="tool" aria-expanded="false" aria-controls="snippets" aria-label="Быстрые промпты"><svg viewBox="0 0 24 24"><path d="M14 2 5 14h6l-1 8 9-13h-6z"/></svg></button>
-<button id="pad-toggle" class="tool" aria-expanded="false" aria-controls="pad" aria-label="Сенсорный пульт"><svg viewBox="0 0 24 24"><path d="M7 6h10c2 0 3 2 4 6l1 4c0 3-3 4-5 2l-2-2H9l-2 2c-2 2-5 1-5-2l1-4c1-4 2-6 4-6Z"/><path d="M6 11h5m-2.5-2.5v5M16 11h.1m2 2h.1"/></svg></button>
-<button id="send" class="send" aria-label="Enter">⏎</button></div></div>
+<button id="slash-toggle" class="tool" aria-label="Команды агента" title="Команды агента">/</button>
+<textarea id="draft" rows="1" aria-label="Промпт" placeholder="Сообщение агенту…" autocorrect="off" autocapitalize="off" spellcheck="false" autocomplete="off"></textarea>
+<button id="live-toggle" class="tool" aria-label="Прямой ввод (Live)" aria-pressed="false" title="Live / Черновик">Live</button>
+<button id="pad-toggle" class="tool" aria-expanded="false" aria-controls="pad nav" aria-label="Сенсорный пульт"><svg viewBox="0 0 24 24"><path d="M7 6h10c2 0 3 2 4 6l1 4c0 3-3 4-5 2l-2-2H9l-2 2c-2 2-5 1-5-2l1-4c1-4 2-6 4-6Z"/><path d="M6 11h5m-2.5-2.5v5M16 11h.1m2 2h.1"/></svg></button>
+<button id="send" class="send" aria-label="Enter"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 17 8-17 8 3-7 7-1-7-1z"/></svg></button></div></div>
 <input id="file" type="file" hidden accept="image/*">
 </footer><p id="notice" role="status"></p></div>
-<dialog id="dialog" aria-labelledby="sheet-title"><section class="sheet"><div class="sheet-head"><div class="grip" aria-hidden="true"></div><div class="sheet-title"><h2 id="sheet-title"></h2><button id="dismiss" class="icon" aria-label="Закрыть шторку">×</button></div></div><div id="content"></div></section></dialog>
+<dialog id="dialog" aria-labelledby="sheet-title"><section class="sheet"><div class="sheet-head"><div class="grip" aria-hidden="true"></div><div class="sheet-title"><h2 id="sheet-title"></h2><button id="dismiss" class="icon" aria-label="Закрыть шторку">×</button></div></div><div id="view-options" hidden><div class="modes" role="group" aria-label="Режим просмотра"><button id="mode-terminal" aria-pressed="true">Терминал</button><button id="mode-reader" aria-pressed="false">Поток</button></div><select id="width-mode" aria-label="Ширина терминала"><option value="0">Авто</option><option value="80">80 кол.</option><option value="100">100 кол.</option></select></div><div id="content"></div></section></dialog>
 </body></html>

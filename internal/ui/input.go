@@ -42,6 +42,8 @@ func (m Model) items() []Option {
 	var list []Option
 	switch m.step {
 	case serverStep:
+		list = m.activeOptions()
+		list = append(list, Option{"＋ Новая сессия", "+", Ref{Area: "new-session-row"}})
 		for _, h := range m.cfg.Servers {
 			meta := m.nodes[h.Host].meta
 			hint := h.Group
@@ -97,7 +99,15 @@ func (m Model) cursor(list []Option) int {
 	switch m.step {
 	case serverStep:
 		for i, v := range list {
-			if v.Target.Host == m.host {
+			if v.Target == m.serverSelection {
+				return i
+			}
+		}
+		if len(list) > 0 && list[0].Target.Area == "managed" {
+			return 0
+		}
+		for i, v := range list {
+			if v.Target.Area == "fleet" && v.Target.Host == m.host {
 				return i
 			}
 		}
@@ -123,7 +133,9 @@ func (m Model) selected() Ref {
 
 func (m *Model) move(d int) {
 	list := m.items()
-	m.action(list[cycle(m.cursor(list), d, len(list))].Target)
+	if len(list) > 0 {
+		m.action(list[cycle(m.cursor(list), d, len(list))].Target)
+	}
 }
 
 func (m *Model) back() tea.Cmd {
@@ -140,9 +152,13 @@ func (m *Model) advance() tea.Cmd {
 	case "fleet":
 		m.step = folderStep
 		host := m.host
-		if m.nodes[host].meta.PID == 0 {
+		if ssh.SupportsControlMaster() && m.nodes[host].meta.PID == 0 {
 			return func() tea.Msg { return foldersConnected{host, ssh.Ensure(host)} }
 		}
+	case "managed":
+		return m.openSessions(r, "current")
+	case "new-session-row":
+		return m.newSession()
 	case "project":
 		m.project = r.Key
 		if len(m.marked) > 0 {
@@ -177,7 +193,7 @@ func (m *Model) context(r Ref, x, y int) {
 		m.selectHost(r.Host)
 	}
 	switch r.Area {
-	case "agent", "project", "live-select", "fleet", "scan-row", "manual-row":
+	case "agent", "project", "live-select", "fleet", "scan-row", "manual-row", "managed":
 		m.action(r)
 	}
 	p := &modal{kind: "context", title: m.host, x: x, y: y}
@@ -185,6 +201,12 @@ func (m *Model) context(r Ref, x, y int) {
 		p.options = append(p.options, Option{Label: label, Target: Ref{area, m.host, key}})
 	}
 	switch r.Area {
+	case "managed":
+		add("Подключиться в текущей вкладке", "attach-current", r.Key)
+		add("Подключиться в сплите", "attach-split", r.Key)
+		add("Завершить серверную сессию", "delete", r.Key)
+	case "new-session-row":
+		add("Новая сессия", "new-session", "")
 	case "manual-row":
 		add("Ввести путь", "type-path", "")
 	case "live-select":
@@ -231,6 +253,12 @@ func (m *Model) mouse(e tea.MouseMsg) tea.Cmd {
 	}
 	s := m.scene()
 	r, ok := s.at(e.X, e.Y)
+	if m.board {
+		if ok && r.Area == "managed" && e.Button == tea.MouseButtonLeft {
+			return m.openSessions(r, "tab")
+		}
+		return nil
+	}
 	if m.pathInput != nil && m.modal == nil {
 		if ok && e.Button == tea.MouseButtonLeft {
 			switch r.Area {
@@ -254,7 +282,7 @@ func (m *Model) mouse(e tea.MouseMsg) tea.Cmd {
 			m.modal.index = max(0, min(m.modal.index+d, len(m.options())-1))
 			return nil
 		}
-		if ok && (r.Area == "mark-folder" || r.Area == "list" || r.Area == "fleet" || r.Area == "project" || r.Area == "agent" || r.Area == "live-select" || r.Area == "scan-row" || r.Area == "manual-row") {
+		if ok && (r.Area == "mark-folder" || r.Area == "list" || r.Area == "fleet" || r.Area == "project" || r.Area == "agent" || r.Area == "live-select" || r.Area == "scan-row" || r.Area == "manual-row" || r.Area == "managed" || r.Area == "new-session-row") {
 			m.move(d)
 		}
 		return nil
@@ -310,7 +338,9 @@ func (m *Model) mouse(e tea.MouseMsg) tea.Cmd {
 	case "scan-row":
 		m.action(r)
 		return m.action(Ref{Area: "scan"})
-	case "project", "live-select", "fleet":
+	case "new-session-row":
+		return m.newSession()
+	case "project", "live-select", "fleet", "managed":
 		m.action(r)
 		if double {
 			m.lastClick = time.Time{}
@@ -436,6 +466,9 @@ func projectName(dir string) string {
 	return s
 }
 func (m *Model) key(e tea.KeyMsg) tea.Cmd {
+	if m.board {
+		return m.boardKey(e)
+	}
 	k := e.String()
 	if k == "ctrl+c" {
 		return tea.Quit
@@ -453,6 +486,16 @@ func (m *Model) key(e tea.KeyMsg) tea.Cmd {
 	case " ":
 		if r := m.selected(); m.step == folderStep && r.Area == "project" {
 			m.toggleFolder(r.Key)
+		} else if r.Area == "managed" {
+			if m.sessionMarks[r] {
+				delete(m.sessionMarks, r)
+			} else {
+				m.sessionMarks[r] = true
+			}
+		}
+	case "+":
+		if m.step == serverStep {
+			return m.newSession()
 		}
 	case "q":
 		return tea.Quit
@@ -470,6 +513,9 @@ func (m *Model) key(e tea.KeyMsg) tea.Cmd {
 	case "d":
 		return m.action(Ref{Area: "persist"})
 	case "s":
+		if r := m.selected(); r.Area == "managed" {
+			return m.openSessions(r, "split")
+		}
 		return m.action(Ref{Area: "cycle-layout"})
 	case "ctrl+p":
 		return m.action(Ref{Area: "palette"})
@@ -499,6 +545,10 @@ func (m *Model) key(e tea.KeyMsg) tea.Cmd {
 		return m.action(Ref{Area: "preview"})
 	case "x", "delete":
 		r := m.selected()
+		if r.Area == "managed" {
+			r.Area = "delete"
+			return m.action(r)
+		}
 		if r.Area == "project" {
 			return m.storeFolder(r.Key, true)
 		}

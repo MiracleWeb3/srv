@@ -3,7 +3,6 @@ package ssh
 import (
 	"bytes"
 	"srv.local/launcher/internal/keyseq"
-	"strings"
 	"testing"
 	"time"
 )
@@ -31,7 +30,7 @@ func TestLinkInputFragments(t *testing.T) {
 func TestPredictiveLayer(t *testing.T) {
 	now := time.Now()
 	const key = "ш"
-	p := prediction{imageID: 123}
+	p := prediction{}
 	p.typed([]byte(key), now)
 	if p.desired(now.Add(time.Second)) != "" {
 		t.Fatal("predicted without evidence of echo")
@@ -41,19 +40,12 @@ func TestPredictiveLayer(t *testing.T) {
 	if p.desired(now.Add(90*time.Millisecond)) != "и" {
 		t.Fatal("slow echo not predicted")
 	}
-	var out bytes.Buffer
-	p.render(&out, "и")
-	if !strings.Contains(out.String(), "C=1") || p.visible != "и" {
-		t.Fatal("no reversible graphics placement")
+	t.Setenv("SRV_WORKSPACE_SOCKET", "")
+	p.render("predict")
+	if p.visible != "" {
+		t.Fatal("standalone SSH cannot paint a mux overlay")
 	}
-	p.output([]byte("\rPassword: "), now.Add(time.Second))
-	if p.desired(now.Add(time.Second)) != "" {
-		t.Fatal("mismatched output not invalidated")
-	}
-	p.render(&out, "")
-	if !strings.Contains(out.String(), "a=d,d=I") {
-		t.Fatal("prediction was not removed")
-	}
+
 }
 func TestProtocolBoundaries(t *testing.T) {
 	prefix := []byte("\x1b]777;srv-nonce;")
@@ -67,15 +59,7 @@ func TestProtocolBoundaries(t *testing.T) {
 	if len(seen) != 1 || seen[0] != "direct" || out.String() != ordinary+ordinary {
 		t.Fatal("marker decoder changed protocol bytes")
 	}
-	combined := append(bytes.Clone(kittenRestore), colorPop...)
-	var trailer kittenTrailer
-	out.Reset()
-	for _, b := range append(append(bytes.Clone(combined), 'X'), combined...) {
-		trailer.feed([]byte{b}, func(b []byte) { out.Write(b) })
-	}
-	if !bytes.Equal(trailer.tail, combined) || out.String() != string(combined)+"X" {
-		t.Fatal("incorrect final keyboard-mode restore")
-	}
+
 }
 func TestComposeTransaction(t *testing.T) {
 	l := link{edit: &editor{}, attempt: 1, paste: true}

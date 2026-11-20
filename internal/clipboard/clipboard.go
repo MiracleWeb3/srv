@@ -4,17 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"image/png"
-	"io"
 	"os"
 	"os/exec"
 	"runtime"
 	"srv.local/launcher/internal/command"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 func OSC52(s string) string {
@@ -49,19 +50,20 @@ return p`}}
 		case "png":
 			a = append(a, "-t", "image/png", "-o")
 		case "read":
-			a = append(a, "-o")
+			a = append(a, "-t", "UTF8_STRING", "-o")
 		case "write":
-			a = append(a, "-i")
+			a = append(a, "-t", "UTF8_STRING", "-i")
 		}
 		result = append(result, a)
 	}
-	if os.Getenv("WSL_DISTRO_NAME") != "" || os.Getenv("WSL_INTEROP") != "" {
+	if runtime.GOOS == "windows" || os.Getenv("WSL_DISTRO_NAME") != "" || os.Getenv("WSL_INTEROP") != "" {
 		switch kind {
 		case "png":
 			result = append(result, []string{"powershell.exe", "-STA", "-NoProfile", "-Command", `Add-Type -AssemblyName System.Windows.Forms; $im=[Windows.Forms.Clipboard]::GetImage(); if (!$im) {exit 1}; $ms=New-Object IO.MemoryStream; $im.Save($ms,[Drawing.Imaging.ImageFormat]::Png); [Console]::Write([Convert]::ToBase64String($ms.ToArray()))`})
 		case "read":
 			result = append(result, []string{"powershell.exe", "-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::Write((Get-Clipboard -Raw))"})
 		case "write":
+			result = append(result, []string{"clip.exe"})
 			result = append(result, []string{"powershell.exe", "-NoProfile", "-Command", "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())"})
 		}
 	}
@@ -113,16 +115,96 @@ func read(kind string) ([]byte, error) {
 }
 func PNG() ([]byte, error)  { return read("png") }
 func Text() (string, error) { b, e := read("read"); return string(b), e }
+func PasteText() (string, error) {
+	text, err := Text()
+	if err == nil && text != "" {
+		return text, nil
+	}
+	if os.Getenv("DISPLAY") != "" {
+		if primary, e := command.Run(2*time.Second, nil, "xclip", "-selection", "primary", "-t", "UTF8_STRING", "-o"); e == nil && primary != "" {
+			return primary, nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return "", errors.New("Буфер обмена пуст")
+}
+
+func readClipboardBack(ctx context.Context, args []string, text string, windows bool) error {
+	if _, err := exec.LookPath(args[0]); err != nil {
+		return err
+	}
+	// X11 helpers may return before their background process owns CLIPBOARD.
+	timeout := 450 * time.Millisecond
+	if windows {
+		timeout = 1800 * time.Millisecond
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		attempt, cancel := context.WithDeadline(ctx, deadline)
+		cmd := exec.CommandContext(attempt, args[0], args[1:]...)
+		sink := &command.Sink{Limit: max(256, len(text)*2+16)}
+		cmd.Stdout = sink
+		cmd.WaitDelay = 100 * time.Millisecond
+		err := cmd.Run()
+		cancel()
+		if err == nil && !sink.Truncated {
+			got := sink.String()
+			if windows {
+				got = strings.ReplaceAll(got, "\r\n", "\n")
+			}
+			if got == text {
+				return nil
+			}
+		}
+		if time.Now().Add(25*time.Millisecond).After(deadline) || ctx.Err() != nil {
+			return errors.New("запись в буфер не подтверждена")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func Copy(s string) error {
 	for _, a := range platformArgs("write") {
+		if _, err := exec.LookPath(a[0]); err != nil {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		cmd := exec.CommandContext(ctx, a[0], a[1:]...)
 		cmd.Stdin = strings.NewReader(s)
-		cmd.Stdout = io.Discard
+		if a[0] == "clip.exe" {
+			// clip.exe detects UTF-16 with a BOM on redirected stdin.
+			units := utf16.Encode([]rune(s))
+			b := make([]byte, 2*(len(units)+1))
+			binary.LittleEndian.PutUint16(b, 0xfeff)
+			for i, unit := range units {
+				binary.LittleEndian.PutUint16(b[2*(i+1):], unit)
+			}
+			cmd.Stdin = bytes.NewReader(b)
+		}
 		cmd.WaitDelay = 250 * time.Millisecond
-		e := cmd.Run()
+		err := cmd.Run()
+		if err == nil {
+			var reader []string
+			expected := s
+			win := false
+			switch a[0] {
+			case "pbcopy":
+				reader = []string{"pbpaste"}
+			case "wl-copy":
+				reader = []string{"wl-paste", "-n", "--type", "text"}
+			case "xclip":
+				reader = []string{"xclip", "-selection", "clipboard", "-t", "UTF8_STRING", "-o"}
+			case "clip.exe", "powershell.exe":
+				reader = []string{"powershell.exe", "-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::Write((Get-Clipboard -Raw))"}
+				expected = strings.ReplaceAll(expected, "\r\n", "\n")
+				win = true
+			}
+			err = readClipboardBack(ctx, reader, expected, win)
+		}
 		cancel()
-		if e == nil {
+		if err == nil {
 			return nil
 		}
 	}

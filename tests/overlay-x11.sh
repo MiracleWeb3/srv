@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run under an isolated X server: xvfb-run -a tests/overlay-x11.sh kitty|alacritty.
+# Run under an isolated X server: xvfb-run -a tests/overlay-x11.sh alacritty.
 set -euo pipefail
-host=${1:?specify kitty or alacritty}
+host=${1:?specify alacritty}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 root=$(mktemp -d)
 pid=; clip=
@@ -16,7 +16,7 @@ export QA_DIR=$root SRV_BIN=${SRV_BIN:-$HOME/.local/bin/srv}
 alacritty_conf=${XDG_CONFIG_HOME:-$HOME/.config}/alacritty/alacritty.toml
 export XDG_CONFIG_HOME=$root/config XDG_RUNTIME_DIR=$root/runtime
 mkdir -p -m700 "$XDG_CONFIG_HOME/srv" "$XDG_RUNTIME_DIR"
-unset SRV_WORKSPACE_SOCKET KITTY_LISTEN_ON WAYLAND_DISPLAY
+unset SRV_WORKSPACE_SOCKET WAYLAND_DISPLAY
 cat > "$XDG_CONFIG_HOME/srv/config.yaml" <<'CONF'
 servers:
   - {host: 127.0.0.99, color: "#cba6f7"}
@@ -26,14 +26,12 @@ CONF
 (cd "$repo" && go build -o "$root/editor" ./tests/testdata/editor)
 cat > "$root/start" <<'START'
 #!/bin/sh
-unset KITTY_LISTEN_ON
 stty size > "$QA_DIR/size"
 exec "$SRV_BIN" start -- "$QA_DIR/editor" Alpha
 START
 chmod +x "$root/start"
 case $host in
- kitty) kitty --config "$repo/srv-ux.conf" -o remember_window_size=no -o initial_window_width=120c -o initial_window_height=42c -o window_padding_width=0 -o tab_bar_min_tabs=2 "$root/start" >"$root/log" 2>&1 &;;
- alacritty) alacritty --config-file "$alacritty_conf" -o window.dimensions.columns=120 -o window.dimensions.lines=42 -o window.padding.x=0 -o window.padding.y=0 -o window.opacity=1.0 -e "$root/start" >"$root/log" 2>&1 &;;
+ alacritty) alacritty --config-file "$alacritty_conf" -o window.dimensions.columns=120 -o window.dimensions.lines=42 -o window.padding.x=0 -o window.padding.y=0 -o window.opacity=1.0 -o 'colors.primary.background="#302010"' -e "$root/start" >"$root/log" 2>&1 &;;
  *) exit 2;;
 esac
 pid=$!
@@ -64,7 +62,7 @@ verify_strips(){
 }
 verify_strips 5484AC
 xdotool key alt+s
-verify_strips 39516D
+verify_strips 42525E
 # A running editor in the bottom left continues ticking behind the modal.
 footer_hash(){ convert "$root/view.png" -crop "$((25*WIDTH/cols))x$((HEIGHT/rows))+$((5*WIDTH/cols))+$(((rows-1)*HEIGHT/rows))" +repage -format '%#' info:; }
 before=$(footer_hash); sleep .55; capture; test "$before" != "$(footer_hash)"
@@ -72,7 +70,7 @@ if [[ -n ${SRV_OVERLAY_PNG:-} ]]; then cp "$root/view.png" "$SRV_OVERLAY_PNG"; f
 # Both the keyboard and the SRV button toggle the same modal.
 xdotool key alt+s; verify_strips 5484AC
 xdotool mousemove --window "$wid" "$((3*WIDTH/cols))" "$((HEIGHT/(2*rows)))" click 1
-verify_strips 39516D
+verify_strips 42525E
 xdotool key Escape; verify_strips 5484AC
 test "$state" = "$("$SRV_BIN" ls)"
 printf 'line one\nline two' >"$root/expected"

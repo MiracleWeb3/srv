@@ -33,7 +33,7 @@ cat > captured`
 	defer s.terminate()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		f, _, _ := s.screenFrame(0, true, &mobileScreen{})
+		f, _, _ := s.screenFrame(0, true, &streamScreen{})
 		if strings.Contains(f.Data, "MOBILE READY") {
 			for _, mode := range []string{"\x1bc", "\x1b[?1049h", "\x1b[?1000h", "\x1b[?1006h", "\x1b[?2004h"} {
 				if !strings.Contains(f.Data[:strings.Index(f.Data, "MOBILE READY")], mode) {
@@ -53,7 +53,7 @@ cat > captured`
 	if e := s.resize(100, 40); e != nil {
 		t.Fatal(e)
 	}
-	f, _, _ := s.screenFrame(0, true, &mobileScreen{})
+	f, _, _ := s.screenFrame(0, true, &streamScreen{})
 	if f.Cols != 100 || f.Rows != 40 {
 		t.Fatal("resize not propagated")
 	}
@@ -108,11 +108,7 @@ func TestLocalLoginHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.remove(sess.status().ID)
-	select {
-	case <-sess.done:
-	case <-time.After(4 * time.Second):
-		t.Fatal("login timed out")
-	}
+	waitForShell(t, sess)
 	b, err := os.ReadFile(filepath.Join(home, "proof"))
 	if err != nil || string(b) != home+"\nfrom-login" {
 		t.Fatalf("wrong HOME, cwd or login profile: %v", err)

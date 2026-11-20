@@ -1,16 +1,18 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path"
+
+	"github.com/charmbracelet/x/term"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/diagnostic"
-	"srv.local/launcher/internal/kitty"
 	"srv.local/launcher/internal/launcher"
+	"srv.local/launcher/internal/ptyio"
 	"srv.local/launcher/internal/setup"
 	"srv.local/launcher/internal/ssh"
 	"srv.local/launcher/internal/terminal"
@@ -18,7 +20,6 @@ import (
 	"srv.local/launcher/internal/web"
 	"srv.local/launcher/internal/workspace"
 	"strconv"
-	"time"
 )
 
 func run(args []string) (int, error) {
@@ -28,26 +29,17 @@ func run(args []string) (int, error) {
 		args = args[1:]
 	}
 	switch mode {
+	case "session":
+		return 0, web.Session(args)
 	case "web":
 		return 0, web.Run(args)
 	case "deploy-web":
 		return 0, web.Deploy(args)
 	case "pick":
 		return ui.Run(config.Config{}, "", true)
-	case "window-menu":
-		if len(args) == 2 {
-			return 0, ui.WindowMenu(args[0], args[1])
-		}
 	case "menu":
-		if terminal.Socket() != "" {
-			_, e := terminal.Call(terminal.Request{Op: "menu", ID: terminal.PaneID()})
-			return 0, e
-		}
-		id := os.Getenv("KITTY_WINDOW_ID")
-		if len(args) == 1 {
-			id = args[0]
-		}
-		return 0, kitty.Menu(id)
+		_, e := terminal.Call(terminal.Request{Op: "menu", ID: terminal.PaneID()})
+		return 0, e
 	case "hosts":
 		c, e := config.Load(config.DefaultPath())
 		if e != nil {
@@ -59,12 +51,26 @@ func run(args []string) (int, error) {
 		return 0, nil
 	case "doctor":
 		return 0, diagnostic.Run()
+	case "init":
+		if len(args) == 0 {
+			return 0, setup.Init(os.Stdin, os.Stdout)
+		}
 	case "setup":
 		if len(args) == 1 {
 			return 0, setup.Run(args[0])
 		}
-	case "start", "--mux":
+	case "start":
 		if len(args) == 0 {
+			if _, err := os.Lstat(config.DefaultPath()); errors.Is(err, os.ErrNotExist) {
+				if !term.IsTerminal(os.Stdin.Fd()) {
+					return 1, errors.New("откройте терминал и выполните srv init")
+				}
+				if err := setup.Init(os.Stdin, os.Stdout); err != nil {
+					return 1, err
+				}
+			} else if err != nil {
+				return 1, err
+			}
 			return 0, workspace.Run(nil)
 		}
 		if args[0] == "--" && len(args) > 1 {
@@ -96,45 +102,59 @@ func run(args []string) (int, error) {
 		f.StringVar(&j.Host, "host", "", "SSH alias")
 		f.StringVar(&j.Dir, "dir", "~", "remote directory")
 		f.StringVar(&j.Name, "name", "Shell", "preset")
-		f.BoolVar(&j.Persistent, "persistent", true, "use dtach when available (false: direct SSH)")
+		f.BoolVar(&j.Persistent, "persistent", true, "compatibility flag; new remote sessions are always persistent")
 		f.BoolVar(&j.CreateDir, "mkdir", false, "create the selected project directory")
 		f.StringVar(&j.Attach, "attach", "", "socket")
 		if e := f.Parse(args); e != nil {
 			return 1, e
 		}
 		j.Args = f.Args()
-		return 0, j.Run()
-	case "wizard", "--kitty", "paste-img", "paste-image":
+		if j.Attach != "" {
+			return 0, j.Run()
+		}
+		if !config.Alias.MatchString(j.Host) {
+			return 1, errors.New("srv run: требуется SSH-алиас (-host)")
+		}
+		if j.Name == "Shell" && len(j.Args) > 0 {
+			j.Name = path.Base(j.Args[0])
+		}
+		var size ptyio.Size
+		if terminal.Socket() == "" {
+			var err error
+			size, err = ptyio.ScreenSize()
+			if err != nil {
+				return 1, err
+			}
+		}
+		row, err := j.CreateSession(size)
+		if err != nil {
+			return 1, err
+		}
+		spec := terminal.Spec{Title: j.Host + " · " + j.Name, Host: j.Host, Dir: j.Dir, Agent: j.Name, SessionID: row.ID}
+		if terminal.Socket() != "" {
+			_, err = (terminal.BuiltinMuxDriver{}).LaunchCurrent(spec)
+			return 0, err
+		}
+		return 0, workspace.RunSpec(spec)
+	case "wizard", "paste-img", "paste-image":
 		path := config.DefaultPath()
 		c, e := config.Load(path)
 		if e != nil {
 			return 1, e
 		}
 		if mode == "paste-img" || mode == "paste-image" {
-			id := os.Getenv("KITTY_WINDOW_ID")
-			if terminal.Socket() != "" {
-				id = strconv.Itoa(terminal.PaneID())
-			}
+			id := strconv.Itoa(terminal.PaneID())
 			if len(args) == 1 {
 				id = args[0]
 			}
 			return 0, launcher.PasteImage(id, c)
 		}
-		if mode == "--kitty" {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
-			_, err := kitty.Version(ctx)
-			if err == nil {
-				err = kitty.ProbeSocket(ctx)
-			}
-			if err != nil {
-				kitty.Warn(err)
-				return 0, workspace.Run(nil)
-			}
+		if len(args) == 1 && args[0] == "--grid" {
+			return ui.RunBoard(c, path)
 		}
 		return ui.Run(c, path, false)
 	case "--help", "-h":
-		fmt.Println("srv [start | --mux] [-- command ...] · web [setup|pair|ls|new|attach|close] · deploy-web HOST · doctor · setup alacritty|ghostty · menu · paste-img · ls · tab|split -- command ... · --kitty")
+		fmt.Println("srv [start] [-- command ...] · init · session list|create|attach|kill · web [setup|pair|ls|new|attach|close] · deploy-web HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
 		return 0, nil
 	}
 	return 1, errors.New("использование: srv [start]")

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package web
 
 import (
@@ -43,16 +45,17 @@ type attempt struct {
 	until time.Time
 }
 type server struct {
-	device       bool
-	cfg          settings
-	h            *hub
-	mu           sync.Mutex
-	failures     map[string]attempt
-	retire       chan struct{}
-	pairs        map[[32]byte]time.Time
-	proxy        *httputil.ReverseProxy
-	inviteSocket string
-	nextSweep    time.Time
+	personal   bool
+	worker     bool
+	ownerProxy *httputil.ReverseProxy
+	cfg        settings
+	h          *hub
+	mu         sync.Mutex
+	failures   map[string]attempt
+	retire     chan struct{}
+	pairs      map[[32]byte]time.Time
+	proxy      *httputil.ReverseProxy
+	nextSweep  time.Time
 }
 
 func (s *server) cookieValue(payload string) string {
@@ -60,20 +63,72 @@ func (s *server) cookieValue(payload string) string {
 	mac.Write([]byte(payload))
 	return payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
-func (s *server) auth(r *http.Request) bool {
-	if s.device {
-		return r.TLS != nil && len(r.TLS.VerifiedChains) > 0
+func (s *server) cookieName() string {
+	if s.cfg.TeamKey != "" {
+		return "__Host-srv-access"
 	}
-	c, e := r.Cookie("__Secure-srv")
-	if e != nil {
-		return false
+	return "__Secure-srv"
+}
+func (s *server) role(r *http.Request) string {
+	c, err := r.Cookie(s.cookieName())
+	if err != nil {
+		return ""
 	}
-	stamp, _, ok := strings.Cut(c.Value, ".")
-	if !ok {
-		return false
+	payload, _, ok := strings.Cut(c.Value, ".")
+	if !ok || !hmac.Equal([]byte(c.Value), []byte(s.cookieValue(payload))) {
+		return ""
 	}
-	end, e := strconv.ParseInt(stamp, 10, 64)
-	return e == nil && end > time.Now().Unix() && hmac.Equal([]byte(c.Value), []byte(s.cookieValue(stamp)))
+	role, stamp, tagged := strings.Cut(payload, ":")
+	if !tagged {
+		if s.cfg.TeamKey != "" {
+			return ""
+		}
+		role, stamp = "owner", payload
+	}
+	if role != "owner" && (role != "team" || s.cfg.TeamKey == "") {
+		return ""
+	}
+	stamp, _, _ = strings.Cut(stamp, ":")
+	end, err := strconv.ParseInt(stamp, 10, 64)
+	if err != nil || end <= time.Now().Unix() {
+		return ""
+	}
+	return role
+}
+func (s *server) browserViewer(r *http.Request, role string) viewer {
+	v := viewer{role: role}
+	if role == "team" {
+		if c, err := r.Cookie(s.cookieName()); err == nil {
+			payload, _, _ := strings.Cut(c.Value, ".")
+			fields := strings.Split(payload, ":")
+			if len(fields) == 3 && sessionID.MatchString(fields[2]) {
+				v.id = fields[2]
+			}
+		}
+	}
+	return v
+}
+func (s *server) setBrowserCookie(w http.ResponseWriter, r *http.Request, role string, expiry time.Time) {
+	path := s.prefix(role)
+	if s.cfg.TeamKey != "" {
+		path = "/"
+	}
+	payload := role + ":" + strconv.FormatInt(expiry.Unix(), 10)
+	if role == "team" {
+		id := s.browserViewer(r, s.role(r)).id
+		if id == "" {
+			id = secret(16)
+		}
+		payload += ":" + id
+	}
+	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: s.cookieValue(payload), Path: path, Expires: expiry, MaxAge: int((time.Until(expiry) + time.Second - 1) / time.Second), Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+}
+func (s *server) auth(r *http.Request) bool { return s.role(r) != "" }
+func (s *server) prefix(role string) string {
+	if s.cfg.TeamKey != "" && role == "team" {
+		return "/team/"
+	}
+	return "/" + s.cfg.Path + "/"
 }
 func clientIP(r *http.Request) string {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -111,6 +166,9 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &v) {
 		return
 	}
+	s.authenticate(w, r, v.Key, v.Pair, false)
+}
+func (s *server) authenticate(w http.ResponseWriter, r *http.Request, key, pair string, redirect bool) {
 	ip := clientIP(r)
 	now := time.Now()
 	s.mu.Lock()
@@ -135,16 +193,24 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
-	got, want := sha256.Sum256([]byte(v.Key)), sha256.Sum256([]byte(s.cfg.Key))
-	valid := subtle.ConstantTimeCompare(got[:], want[:]) == 1
-	if v.Pair == "" && !valid {
-		v.Pair = v.Key
+	got, want, team := sha256.Sum256([]byte(key)), sha256.Sum256([]byte(s.cfg.Key)), sha256.Sum256([]byte(s.cfg.TeamKey))
+	valid := key != "" && subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	role := "owner"
+	if s.cfg.TeamKey != "" && subtle.ConstantTimeCompare(got[:], team[:]) == 1 {
+		role = "team"
+		valid = true
 	}
-	if v.Pair != "" {
-		supplied := sha256.Sum256([]byte(v.Pair))
+	if !valid && pair == "" {
+		pair = key
+	}
+	if pair != "" {
+		supplied := sha256.Sum256([]byte(pair))
 		valid = now.Before(s.pairs[supplied])
 		if valid {
 			delete(s.pairs, supplied)
+			if s.cfg.TeamKey != "" {
+				role = "team"
+			}
 		}
 	}
 	if !valid {
@@ -159,8 +225,13 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delete(s.failures, ip)
-	expiry := now.Add(30 * 24 * time.Hour)
-	http.SetCookie(w, &http.Cookie{Name: "__Secure-srv", Value: s.cookieValue(strconv.FormatInt(expiry.Unix(), 10)), Path: "/" + s.cfg.Path + "/", Expires: expiry, MaxAge: 30 * 86400, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	expiry := now.Add(365 * 24 * time.Hour)
+	s.setBrowserCookie(w, r, role, expiry)
+	w.Header().Set("Location", s.prefix(role))
+	if redirect {
+		http.Redirect(w, r, s.prefix(role), http.StatusSeeOther)
+		return
+	}
 	w.WriteHeader(204)
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -193,13 +264,27 @@ func (s *server) handler(private bool) http.Handler {
 			jsonOut(w, s.pair())
 			return
 		}
-		if !private && s.device && !s.auth(r) {
-			http.Error(w, "Требуется сертификат владельца", 403)
-			return
+		role := s.role(r)
+		v := s.browserViewer(r, role)
+		if private {
+			v = viewer{role: "owner"}
+			if forwarded, ok := r.Context().Value(viewerKey{}).(viewer); ok {
+				v = forwarded
+			}
 		}
-		if !private && s.cfg.DomainEntry && strings.EqualFold(r.Host, s.cfg.Domain) && r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			http.Redirect(w, r, prefix, http.StatusFound)
-			return
+		if !private && strings.EqualFold(r.Host, s.cfg.Domain) {
+			if r.Method == http.MethodGet && r.URL.Query().Has("key") && (r.URL.Path == "/" || r.URL.Path == prefix) {
+				s.authenticate(w, r, r.URL.Query().Get("key"), "", true)
+				return
+			}
+			if r.URL.Path == "/" && s.cfg.DomainEntry && (r.Method == "GET" || r.Method == "HEAD") {
+				http.Redirect(w, r, s.prefix(role), http.StatusFound)
+				return
+			}
+			prefix = s.prefix(role)
+			if role == "" && s.cfg.TeamKey != "" && strings.HasPrefix(r.URL.Path, "/team/") {
+				prefix = "/team/"
+			}
 		}
 		if private {
 			prefix = "/"
@@ -224,6 +309,9 @@ func (s *server) handler(private bool) http.Handler {
 					name := "login.html"
 					if s.auth(r) {
 						name = "index.html"
+						if role == "team" && v.id == "" {
+							s.setBrowserCookie(w, r, role, time.Now().Add(365*24*time.Hour))
+						}
 					}
 					asset(w, name)
 					return
@@ -246,16 +334,31 @@ func (s *server) handler(private bool) http.Handler {
 		}
 		route = strings.TrimPrefix(route, "api/")
 		parts := strings.Split(route, "/")
-		known := (route == "catalog" && r.Method == "GET") || (route == "sessions" && (r.Method == "POST" || r.Method == "GET"))
+		known := ((route == "catalog" || route == "dirs") && r.Method == "GET") || (route == "sessions" && (r.Method == "POST" || r.Method == "GET"))
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream":
 				known = r.Method == "GET"
-			case "input", "png", "close", "restart", "resize", "redraw":
+			case "input", "png", "close", "restart", "resize", "redraw", "shell", "visibility":
 				known = r.Method == "POST"
 			}
 		}
-		if route == "team-invite" && (s.device || s.inviteSocket != "") && r.Method == "POST" {
+		if private && r.Method == http.MethodGet {
+			if route == "visible-sessions" && s.worker {
+				jsonOut(w, s.visibleSessions(v, r.URL.Query().Get("preview") == "1"))
+				return
+			}
+			if len(parts) == 2 && parts[0] == "session-access" && s.worker {
+				p := s.h.get(parts[1])
+				if p == nil || !s.visible(p, v) {
+					missing(w)
+					return
+				}
+				jsonOut(w, s.sessionInfo(p, v, false))
+				return
+			}
+		}
+		if route == "team-invite" && role == "owner" && s.ownerProxy != nil && r.Method == "POST" {
 			known = true
 		}
 		if !known {
@@ -266,44 +369,44 @@ func (s *server) handler(private bool) http.Handler {
 			http.Error(w, "Недопустимый источник", 403)
 			return
 		}
-		if !private && !s.auth(r) {
+		if !private && (!s.auth(r) || role == "team" && v.id == "") {
 			http.Error(w, "Войдите снова", 401)
 			return
 		}
-		if route == "team-invite" && s.proxy == nil {
-			link, err := issueTeamInvite(r.Context(), s.inviteSocket)
-			if err != nil {
-				http.Error(w, "Не удалось выдать приглашение", 502)
-				return
-			}
-			jsonOut(w, link)
+		if route == "team-invite" {
+			jsonOut(w, s.cfg.address()+"?key="+url.QueryEscape(s.cfg.TeamKey))
 			return
 		}
 		if s.proxy != nil {
-			r.URL.Path = "/api/" + route
-			r.URL.RawPath = ""
-			s.proxy.ServeHTTP(w, r)
+			s.gateway(w, r, route, parts, v)
 			return
 		}
 		if route == "catalog" && r.Method == "GET" {
-			jsonOut(w, map[string]any{"hosts": s.h.hosts, "agents": s.h.agents, "personal": s.inviteSocket != "", "canInvite": s.inviteSocket != ""})
+			jsonOut(w, map[string]any{"hosts": s.h.hosts, "agents": s.h.agents, "personal": s.personal, "canInvite": s.personal})
+			return
+		}
+		if route == "dirs" {
+			s.h.folders(w, r)
 			return
 		}
 		if route == "sessions" {
 			switch r.Method {
 			case "GET":
-				jsonOut(w, s.h.list())
+				jsonOut(w, s.visibleSessions(v, r.URL.Query().Get("preview") == "1"))
 				return
 			case "POST":
 				var l Launch
 				if !decode(w, r, &l) {
 					return
 				}
-				sess, e := s.h.start(l)
+				sess, e := s.h.startOwned(l, nil, v.id)
 				if e != nil {
 					http.Error(w, e.Error(), 400)
 				} else {
-					jsonOut(w, sess.status())
+					if r.Context().Value(releaseToTeamKey{}) == true {
+						s.h.setVisibility(sess, true)
+					}
+					jsonOut(w, s.sessionInfo(sess, v, false))
 				}
 				return
 			}
@@ -313,23 +416,53 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		sess := s.h.get(parts[1])
-		if sess == nil {
+		if sess == nil || !s.visible(sess, v) {
 			missing(w)
 			return
 		}
 		if parts[2] == "stream" && r.Method == "GET" {
-			s.stream(w, r, sess, private)
+			s.stream(w, r, sess, private, v)
 			return
 		}
-		if r.Method != "POST" {
+		if r.Method != "POST" || !s.writable(sess, v) {
 			missing(w)
 			return
 		}
 		switch parts[2] {
+		case "visibility":
+			if !s.canShare(sess, v) {
+				missing(w)
+				return
+			}
+			var visibility struct {
+				Shared bool `json:"shared"`
+			}
+			if !decode(w, r, &visibility) {
+				return
+			}
+			if !s.h.setVisibility(sess, visibility.Shared) {
+				http.Error(w, "сессия уже изменилась", 409)
+				return
+			}
+			jsonOut(w, s.sessionInfo(sess, v, false))
+		case "shell", "restart":
+			next, err := s.h.changeAgent(sess, parts[2] == "shell")
+			if err != nil {
+				http.Error(w, err.Error(), 409)
+				return
+			}
+			jsonOut(w, s.sessionInfo(next, v, false))
 		case "input":
 			var in input
 			if !decode(w, r, &in) {
 				return
+			}
+			if revision := r.Header.Get("X-Srv-Revision"); in.Type == "prompt" && revision != "" {
+				info := sess.status()
+				if revision != info.Revision || (r.Header.Get("X-Srv-Shell") == "1") != info.Shell {
+					http.Error(w, "Терминал изменился. Промпт оставлен в очереди.", 409)
+					return
+				}
 			}
 			if e := sess.writeOnce(in, r.Header.Get("Idempotency-Key")); e != nil {
 				http.Error(w, e.Error(), 409)
@@ -362,18 +495,6 @@ func (s *server) handler(private bool) http.Handler {
 		case "close":
 			s.h.remove(parts[1])
 			w.WriteHeader(204)
-		case "restart":
-			old := s.h.remove(parts[1])
-			if old == nil {
-				missing(w)
-				return
-			}
-			next, e := s.h.start(old.status().Launch)
-			if e != nil {
-				http.Error(w, e.Error(), 409)
-				return
-			}
-			jsonOut(w, next.status())
 		default:
 			missing(w)
 		}
@@ -396,7 +517,7 @@ func asset(w http.ResponseWriter, name string) {
 	w.Header().Set("Content-Type", typ)
 	w.Write(b)
 }
-func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, private bool) {
+func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, private bool, vScope viewer) {
 	retire := s.retire
 	if private {
 		retire = nil
@@ -411,10 +532,11 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	mobile := r.URL.Query().Get("v") == "2"
+	desktop := private && mobile && r.URL.Query().Get("client") == "desktop"
 	replies := make(chan string, 1)
-	var screen *mobileScreen
+	var screen *streamScreen
 	if mobile {
-		screen = &mobileScreen{}
+		screen = &streamScreen{desktop: desktop}
 	}
 	conn.SetReadLimit(160 << 10)
 	conn.SetReadDeadline(time.Now().Add(70 * time.Second))
@@ -443,7 +565,7 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				}
 				continue
 			}
-			if p.write(v) != nil {
+			if !s.writable(p, vScope) || p.write(v) != nil {
 				return
 			}
 		}
@@ -452,10 +574,18 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	defer ticker.Stop()
 	var seq uint64
 	first := true
+	interval := 40 * time.Millisecond
+	if desktop {
+		interval = time.Second / 60
+	}
 	for {
+		if !s.visible(p, vScope) {
+			return
+		}
 		f, next, change := p.screenFrame(seq, first, screen)
 		first = false
 		seq = next
+		nextFrame := time.Now().Add(interval)
 		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if conn.WriteJSON(f) != nil || f.Exited {
 			return
@@ -486,10 +616,18 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				}
 			}
 		}
-		select {
-		case <-time.After(40 * time.Millisecond):
-		case <-ctx.Done():
-			return
+		delay := interval
+		if desktop {
+			delay = time.Until(nextFrame)
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
 		}
 	}
 }

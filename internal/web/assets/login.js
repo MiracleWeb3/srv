@@ -7,7 +7,7 @@ async function login(credentials) {
     const response = await fetch('login', {
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(credentials)
     });
-    if (response.ok) { location.reload(); return; }
+    if (response.ok) { location.replace(response.headers.get("Location") || location.pathname); return; }
     message.textContent = credentials.pair && response.status === 401
       ? 'Ссылка использована или истекла. Введите ключ доступа.' : await response.text();
   } catch { message.textContent = 'Нет связи с сервером'; }

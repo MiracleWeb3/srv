@@ -7,7 +7,6 @@ import (
 	"math"
 	"slices"
 	"srv.local/launcher/internal/command"
-	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/terminal"
 	"srv.local/launcher/internal/ui/theme"
 	"strconv"
@@ -24,6 +23,7 @@ type hit struct {
 	ref Ref
 }
 type canvas struct {
+	auto   bool
 	motion motion
 	w, h   int
 	lines  []string
@@ -44,6 +44,12 @@ func compactPath(s string, width int) string {
 	}
 	head := width / 3
 	return ansi.Cut(s, 0, head) + "…" + ansi.Cut(s, n-(width-head-1), n)
+}
+func (c *canvas) wave(phase float64) string {
+	if c.auto {
+		return c.p.Accent
+	}
+	return c.motion.wave(phase)
 }
 func (c *canvas) put(x, y int, s string) {
 	if y < 0 || y >= c.h || x < 0 || x >= c.w {
@@ -72,7 +78,7 @@ func (c *canvas) frame(r rect, title string, active bool) {
 	if active {
 		color = c.p.Accent
 		if !c.motion.now.IsZero() {
-			color = c.motion.wave(0)
+			color = c.wave(0)
 		}
 	}
 	top := "╭─ " + ansi.Truncate(title, r.w-6, "…") + " "
@@ -83,7 +89,7 @@ func (c *canvas) frame(r rect, title string, active bool) {
 		}
 		var b strings.Builder
 		for x := 0; x < r.w; x += 12 {
-			b.WriteString(theme.Paint(ansi.Cut(edge, x, x+12), c.motion.wave(phase+float64(x)/float64(r.w))))
+			b.WriteString(theme.Paint(ansi.Cut(edge, x, x+12), c.wave(phase+float64(x)/float64(r.w))))
 		}
 		return b.String()
 	}
@@ -148,7 +154,7 @@ func onOff(v bool) string {
 func (c *canvas) button(x, y, limit int, label string, r Ref) int {
 	color := c.p.Secondary
 	if r.Area == c.motion.button && !c.motion.flash.IsZero() && c.motion.now.Sub(c.motion.flash) < 200*time.Millisecond {
-		color = c.motion.wave(2)
+		color = c.wave(2)
 		phase := max(0, min(3, int(c.motion.now.Sub(c.motion.flash)/(50*time.Millisecond))))
 		if strings.HasSuffix(label, "ВЫКЛ") {
 			phase = 3 - phase
@@ -186,7 +192,7 @@ func (m Model) steps(c *canvas, x, y, width int) {
 			}
 			arrow := theme.Paint(" ━━› ", c.p.Line)
 			if !c.motion.transition.IsZero() && i == crossed {
-				arrow = theme.Paint(" ━━▸ ", c.motion.wave(c.motion.pos))
+				arrow = theme.Paint(" ━━▸ ", c.wave(c.motion.pos))
 			}
 			chain.WriteString(arrow)
 		}
@@ -211,7 +217,11 @@ func (m Model) steps(c *canvas, x, y, width int) {
 
 func (m Model) drawOptions(c *canvas, r rect) {
 	x, y, end := r.x, r.y, r.x+r.w
-	next := c.button(x, y, end, "[D] Фон (dtach): "+config.Persistence(m.persist).String(), Ref{Area: "persist"})
+	if m.step == serverStep {
+		c.button(x, y, end, "[+] Новая сессия", Ref{Area: "new-session"})
+		return
+	}
+	next := c.button(x, y, end, "Фон · на сервере", Ref{Area: "persist"})
 	if r.w >= 67 {
 		next += 5
 	} else {
@@ -247,12 +257,16 @@ func (m Model) drawOptions(c *canvas, r rect) {
 }
 
 func (m Model) scene() *canvas {
-	c := &canvas{motion: m.motion, w: m.w, h: m.h, lines: make([]string, m.h), p: theme.All[m.cfg.Theme]}
+	c := &canvas{auto: m.cfg.Theme == "auto", motion: m.motion, w: m.w, h: m.h, lines: make([]string, m.h), p: theme.All[m.cfg.Theme]}
 	if m.w == 0 || m.h == 0 {
 		return c
 	}
 	if m.picker {
 		m.dialog(c)
+		return c
+	}
+	if m.board {
+		m.drawBoard(c)
 		return c
 	}
 	if m.w < 40 || m.h < 16 {
@@ -265,6 +279,9 @@ func (m Model) scene() *canvas {
 	optRows := 3
 	if inner < 67 {
 		optRows++
+	}
+	if m.step == serverStep {
+		optRows = 1
 	}
 	footerRows := 2
 	if inner < 57 {
@@ -293,9 +310,6 @@ func (m Model) scene() *canvas {
 		mark = "●"
 	}
 	engine := terminal.Label()
-	if terminal.Socket() == "" {
-		engine = "Kitty IPC"
-	}
 	status := fmt.Sprintf("Engine: %s %s  ·  SSH %d", engine, mark, len(masters))
 	c.put(x+width-2-ansi.StringWidth(status), y, theme.Paint(status, c.p.Muted))
 	m.steps(c, left, y+1, inner)
@@ -310,7 +324,10 @@ func (m Model) scene() *canvas {
 	if m.pathInput != nil && rows == 0 {
 		box.h++
 	}
-	title := []string{"Выберите сервер", "Выберите папку или активную сессию", "Выберите агента"}[m.step]
+	title := []string{"Активные сессии", "Выберите папку или активную сессию", "Выберите агента"}[m.step]
+	if m.step == serverStep {
+		title += fmt.Sprintf(" · %d", len(m.activeOptions()))
+	}
 	if m.step == folderStep && m.pathInput == nil {
 		title = "Папки и сессии · Space отметить"
 		if len(m.marked) > 0 {
@@ -346,6 +363,8 @@ func (m Model) scene() *canvas {
 			col := min(width*2/3, width-ansi.StringWidth(v.Hint)-6)
 			if col >= ansi.StringWidth(label)+2 {
 				label = fit(label, col) + v.Hint
+			} else if v.Target.Area == "managed" && col > 5 {
+				label = fit(ansi.Truncate(label, col-2, "…"), col) + v.Hint
 			}
 		}
 		c.row(box, box.y+1+editRows+i, label, i+start == sel && m.modal == nil && m.pathInput == nil, v.Target)
@@ -367,14 +386,18 @@ func (m Model) scene() *canvas {
 	row += optRows
 	note := strings.Join(strings.Fields(m.status), " ")
 	if note == "" && m.step == serverStep {
+		note = m.sessionNote()
 		n := m.nodes[m.host].meta
-		if n.Address != "" {
+		if note == "" && n.Address != "" {
 			note = n.User + " @ " + n.Address
 		}
 	}
 	c.put(left, row, theme.Paint(ansi.Truncate(note, inner, "…"), c.p.Muted))
 	row++
 	enter := []string{"Enter Далее", "Enter Далее", "Enter Запуск"}[m.step]
+	if m.selected().Area == "managed" {
+		enter = "Enter Подключиться"
+	}
 	if m.step == folderStep {
 		switch m.selected().Area {
 		case "manual-row":
@@ -405,13 +428,18 @@ func (m Model) scene() *canvas {
 		c.button(left, row, x+width, back, Ref{Area: "previous"})
 	}
 	row++
-	help := "D Фон   S Сплит   W Worktree   P Порты"
+	help := "S Сплит   W Worktree   P Порты"
+	if m.step == serverStep {
+		help = "Space Отметить   S Сплит   X/Del Завершить   + Новая"
+	}
 	if m.step == agentStep {
 		help = fmt.Sprintf("1–%d Быстрый старт агента   ", min(9, len(m.cfg.Presets))) + help
 	}
 	if ansi.StringWidth(help) > inner {
-		help = "D Фон  S Сплит  W Git  P Порты"
-		if m.step == agentStep {
+		help = "S Сплит  W Git  P Порты"
+		if m.step == serverStep {
+			help = "Space Выбор  S Сплит  X Стоп  + Новая"
+		} else if m.step == agentStep {
 			help = "1–" + strconv.Itoa(min(9, len(m.cfg.Presets))) + " Старт  " + help
 		}
 	}
@@ -458,7 +486,7 @@ func (m Model) compactScene(c *canvas) {
 	}
 	c.put(1, 0, theme.Bold(header, c.p.Accent))
 	box := rect{0, 1, c.w, c.h - 5}
-	c.frame(box, []string{"Сервер", "Папки", "Агент"}[m.step], m.modal == nil)
+	c.frame(box, []string{"Активные сессии", "Папки", "Агент"}[m.step], m.modal == nil)
 	c.target(box, Ref{Area: "list"})
 	list := m.items()
 	first := box.y + 1
@@ -475,6 +503,9 @@ func (m Model) compactScene(c *canvas) {
 		if mark {
 			o.Label = m.folderMarker(o.Target.Key) + o.Label
 		}
+		if o.Target.Area == "managed" && c.w > 37 {
+			o.Label = ansi.Truncate(o.Label, c.w-ansi.StringWidth(o.Hint)-7, "…") + " " + o.Hint
+		}
 		y := first + i - start
 		c.row(box, y, o.Label, i == index && m.pathInput == nil && m.modal == nil, o.Target)
 		if mark {
@@ -490,15 +521,26 @@ func (m Model) compactScene(c *canvas) {
 		if len(m.marked) > 1 {
 			mode = fmt.Sprintf("Сетка · %d окон", len(m.marked))
 		}
-		c.button(1, y, c.w, "[S] "+mode, Ref{Area: "cycle-layout"})
-		n := c.button(1, y+1, c.w, "D Фон "+config.Persistence(m.persist).String(), Ref{Area: "persist"}) + 1
-		n = c.button(n, y+1, c.w, "W Git "+onOff(m.tree), Ref{Area: "tree"}) + 1
-		c.button(n, y+1, c.w, "P Порты", Ref{Area: "ports"})
+		if r := m.selected(); r.Area == "managed" {
+			r.Area = "attach-split"
+			n := c.button(1, y, c.w, "S Сплит", r)
+			r.Area = "delete"
+			c.button(n+2, y, c.w, "X Завершить", r)
+		} else if m.step == serverStep {
+			c.button(1, y, c.w, "+ Новая сессия", Ref{Area: "new-session"})
+		} else {
+			c.button(1, y, c.w, "[S] "+mode, Ref{Area: "cycle-layout"})
+		}
+		if m.step != serverStep {
+			n := c.button(1, y+1, c.w, "Фон на сервере", Ref{Area: "persist"}) + 1
+			n = c.button(n, y+1, c.w, "W Git "+onOff(m.tree), Ref{Area: "tree"}) + 1
+			c.button(n, y+1, c.w, "P Порты", Ref{Area: "ports"})
+		}
 		label := "Enter Далее"
 		if m.step == agentStep {
 			label = "Enter Запуск"
 		}
-		n = c.button(1, y+2, c.w, label, Ref{Area: "next"}) + 2
+		n := c.button(1, y+2, c.w, label, Ref{Area: "next"}) + 2
 		if m.step == folderStep {
 			c.put(n, y+2, theme.Paint("Space Отметить", c.p.Secondary))
 		} else {
@@ -510,7 +552,7 @@ func (m Model) compactScene(c *canvas) {
 		m.dialog(c)
 	}
 }
-func (m Model) View() string { return strings.Join(m.scene().lines, "\n") }
+func (m Model) View() string { return terminal.FrameView(m.scene().lines, m.w, m.h) }
 func wrap(s string, n int) []string {
 	v := lipgloss.NewStyle().Width(max(1, n)).Render(s)
 	return strings.Split(v, "\n")

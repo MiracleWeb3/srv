@@ -1,4 +1,5 @@
-theme: catppuccin-mocha
+theme: auto
+copy_on_select: true
 persistent: auto
 
 servers:

@@ -1,10 +1,8 @@
 package ssh
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,13 +12,12 @@ import (
 	"regexp"
 	"srv.local/launcher/internal/keyseq"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/ansi/parser"
 	"github.com/charmbracelet/x/term"
-	"github.com/creack/pty"
+	"srv.local/launcher/internal/ptyio"
 )
 
 const frameInterval = time.Second / 60
@@ -34,8 +31,7 @@ type childEvent struct {
 type localInput []byte
 type inputEnd struct{}
 type connection struct {
-	file   *os.File
-	cmd    *exec.Cmd
+	file   *ptyio.PTY
 	write  chan []byte
 	cancel context.CancelFunc
 }
@@ -43,17 +39,16 @@ type connection struct {
 func (c *connection) stop() {
 	c.cancel()
 	// A blocked writer must not retain this PTY or its children after hangup.
-	syscall.Kill(-c.cmd.Process.Pid, syscall.SIGHUP)
 	c.file.Close()
 }
-func connect(ctx context.Context, args []string, ws *pty.Winsize, events chan<- any) (*connection, error) {
+func connect(ctx context.Context, args []string, ws ptyio.Size, events chan<- any) (*connection, error) {
 	cmd := exec.Command(args[0], args[1:]...)
-	f, err := pty.StartWithSize(cmd, ws)
+	f, err := ptyio.Start(cmd, ws)
 	if err != nil {
 		return nil, err
 	}
 	childCtx, cancel := context.WithCancel(ctx)
-	c := &connection{f, cmd, make(chan []byte), cancel}
+	c := &connection{f, make(chan []byte), cancel}
 	send := func(v childEvent) {
 		select {
 		case events <- v:
@@ -71,7 +66,7 @@ func connect(ctx context.Context, args []string, ws *pty.Winsize, events chan<- 
 				break
 			}
 		}
-		e := cmd.Wait()
+		e := f.Wait()
 		send(childEvent{c: c, done: true, err: e})
 	}()
 	go func() {
@@ -82,7 +77,7 @@ func connect(ctx context.Context, args []string, ws *pty.Winsize, events chan<- 
 			case b := <-c.write:
 				if _, e := f.Write(b); e != nil {
 					// The prefix accepted by SSH may already have crossed the network.
-					syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+					f.Close()
 					return
 				}
 			}
@@ -98,15 +93,11 @@ type inputPacket struct {
 type link struct {
 	lastDraft, recoverDraft        string
 	submitted, started             time.Time
-	startup                        []byte
-	trailer                        kittenTrailer
-	restore                        []byte
 	readyAt                        time.Time
-	bootstrap                      bool
 	job                            Job
 	ctx                            context.Context
 	events                         chan any
-	ws                             *pty.Winsize
+	ws                             ptyio.Size
 	child                          *connection
 	keys, panelKeys                keyseq.Stream
 	esc, panelEsc                  time.Time
@@ -129,7 +120,6 @@ func (l *link) start() error {
 	if e != nil {
 		return e
 	}
-	l.bootstrap = l.identity == ""
 	l.markers.tail = nil
 	l.parser.Reset()
 	l.child, e = connect(l.ctx, args, l.ws, l.events)
@@ -156,7 +146,7 @@ func (l *link) showPanel() {
 }
 func (l *link) drawPanel() {
 	if l.panel != nil {
-		l.panel.draw(panelFrame(int(l.ws.Cols), int(l.ws.Rows), l.attempt, l.queued, l.gone, l.notice, l.edit, l.panel.backdrop, time.Now()))
+		l.panel.draw(panelFrame(l.ws.Cols, l.ws.Rows, l.attempt, l.queued, l.gone, l.notice, l.edit, l.panel.backdrop, time.Now()))
 		l.lastUI = time.Now()
 	}
 }
@@ -170,42 +160,8 @@ func (l *link) output(data []byte) {
 	if len(data) == 0 {
 		return
 	}
-	if l.loading {
-		data = append(l.startup, data...)
-		l.startup = nil
-		save := []byte("\x1b[?s\x1b[>u\x1b[?19997h")
-		request := []byte("\x1bP@kitty-ssh|")
-		for len(data) > 0 {
-			var n int
-			switch {
-			case bytes.HasPrefix(data, save):
-				n = len(save)
-			case bytes.HasPrefix(data, request):
-				end := bytes.Index(data, []byte("\x1b\\"))
-				if end < 0 && len(data) < 8192 {
-					l.startup = bytesCopy(data)
-					return
-				}
-				if end >= 0 {
-					n = end + 2
-					l.stage = "Передача окружения Kitty"
-				}
-			case bytes.HasPrefix(save, data) || bytes.HasPrefix(request, data):
-				l.startup = bytesCopy(data)
-				return
-			}
-			if n == 0 {
-				l.stopLoader()
-				break
-			}
-			os.Stdout.Write(data[:n])
-			data = data[n:]
-		}
-		if len(data) == 0 {
-			return
-		}
-	}
-	l.prediction.clear(os.Stdout)
+	l.stopLoader()
+	l.prediction.clear()
 	l.prediction.output(data, time.Now())
 	for _, b := range data {
 		l.parser.Advance(b)
@@ -284,10 +240,6 @@ func (l *link) key(b []byte, pasted bool) {
 		l.attempt = 0
 		l.gone = false
 		l.identity = ""
-		if len(l.restore) > 0 {
-			os.Stdout.Write(l.restore)
-			l.restore = nil
-		}
 		l.closePanel()
 		l.paste = false
 		l.notice = ""
@@ -339,7 +291,7 @@ func (l *link) key(b []byte, pasted bool) {
 			l.edit = &editor{}
 		}
 		l.prediction.reset()
-		l.prediction.clear(os.Stdout)
+		l.prediction.clear()
 		l.showPanel()
 		if l.panel == nil {
 			l.edit = nil
@@ -355,8 +307,7 @@ func (l *link) key(b []byte, pasted bool) {
 }
 func (l *link) input(b []byte, fromPanel bool) {
 	if l.attempt == 0 && !l.ready {
-		// This path also carries host verification, authentication and the SSH
-		// kitten's binary bootstrap replies. Never inspect or predict their contents.
+		// Keep host verification and authentication input byte for byte.
 		l.enqueue(b, "")
 		return
 	}
@@ -382,20 +333,16 @@ func (l *link) refresh(now time.Time) {
 	}
 	if l.loading && l.ready && now.Sub(l.readyAt) > 250*time.Millisecond {
 		l.stopLoader()
-		if len(l.startup) > 0 {
-			os.Stdout.Write(l.startup)
-			l.startup = nil
-		}
 	}
 	if l.loading && l.parser.State() == parser.GroundState {
-		fmt.Print(loader(int(l.ws.Cols), int(l.ws.Rows), l.job.Host, l.stage, l.frame, now.Sub(l.started)))
+		fmt.Print(loader(l.ws.Cols, l.ws.Rows, l.job.Host, l.stage, l.frame, now.Sub(l.started)))
 		l.frame++
 	}
 	if len(l.prediction.pending) > 0 && now.Sub(l.prediction.first) > 2*time.Second {
 		l.prediction.reset()
 	}
 	if l.ready && l.parser.State() == parser.GroundState && l.edit == nil {
-		l.prediction.render(os.Stdout, l.prediction.desired(now))
+		l.prediction.render(l.prediction.desired(now))
 	}
 	if l.attempt > 0 && now.Sub(l.lastUI) >= 100*time.Millisecond {
 		l.drawPanel()
@@ -404,7 +351,7 @@ func (l *link) refresh(now time.Time) {
 func (l *link) disconnected(err error) error {
 	wasReady := l.ready
 	l.ready = false
-	l.prediction.clear(os.Stdout)
+	l.prediction.clear()
 	l.prediction.reset()
 	if wasReady && time.Since(l.submitted) < 30*time.Second {
 		l.recoverDraft = l.lastDraft
@@ -445,19 +392,16 @@ func (l *link) disconnected(err error) error {
 }
 func (l *link) loop() error {
 	sig := make(chan os.Signal, 4)
-	signal.Notify(sig, syscall.SIGWINCH, syscall.SIGHUP, syscall.SIGTERM, os.Interrupt)
+	signal.Notify(sig, ptyio.ExitSignals()...)
 	defer signal.Stop(sig)
+	resize, stopResize := ptyio.WatchResize()
+	defer stopResize()
 	start := time.Now()
 	l.started = start
 	fmt.Print("\x1b[?25l\x1b[H\x1b[2J")
 	l.loading = true
 	l.refresh(start)
 	defer l.stopLoader()
-	defer func() {
-		if len(l.restore) > 0 {
-			os.Stdout.Write(l.restore)
-		}
-	}()
 	if e := l.start(); e != nil {
 		return e
 	}
@@ -466,7 +410,7 @@ func (l *link) loop() error {
 			l.child.stop()
 		}
 		l.closePanel()
-		l.prediction.clear(os.Stdout)
+		l.prediction.clear()
 	}()
 	tick := time.NewTicker(frameInterval)
 	defer tick.Stop()
@@ -498,17 +442,14 @@ func (l *link) loop() error {
 					l.disconnected(e)
 				}
 			}
-		case s := <-sig:
-			if s != syscall.SIGWINCH {
-				return nil
+		case <-sig:
+			return nil
+		case size := <-resize:
+			l.ws = size
+			if l.child != nil {
+				l.child.file.Resize(size)
 			}
-			if size, e := pty.GetsizeFull(os.Stdin); e == nil {
-				l.ws = size
-				if l.child != nil {
-					pty.Setsize(l.child.file, size)
-				}
-				l.drawPanel()
-			}
+			l.drawPanel()
 		case v := <-l.events:
 			switch e := v.(type) {
 			case inputEnd:
@@ -543,20 +484,8 @@ func (l *link) loop() error {
 					continue
 				}
 				if !e.done {
-					if l.bootstrap && (l.job.Persistent || l.job.Attach != "") {
-						l.trailer.feed(e.data, func(b []byte) { l.markers.feed(b, l.output, l.mark) })
-					} else {
-						l.markers.feed(e.data, l.output, l.mark)
-					}
+					l.markers.feed(e.data, l.output, l.mark)
 					break
-				}
-				if tail := l.trailer.tail; len(tail) > 0 {
-					if l.identity != "" && e.err != nil && strings.HasPrefix(string(tail), string(kittenRestore)) {
-						l.restore = bytesCopy(tail)
-					} else {
-						l.markers.feed(tail, l.output, l.mark)
-					}
-					l.trailer.tail = nil
 				}
 				if len(l.markers.tail) > 0 {
 					l.output(l.markers.tail)
@@ -571,7 +500,7 @@ func (l *link) loop() error {
 			}
 		}
 		if l.ready && l.edit == nil && l.parser.State() == parser.GroundState {
-			l.prediction.render(os.Stdout, l.prediction.desired(time.Now()))
+			l.prediction.render(l.prediction.desired(time.Now()))
 		}
 	}
 	return nil
@@ -585,9 +514,9 @@ func (j Job) Run() error {
 		return err
 	}
 	if !term.IsTerminal(os.Stdin.Fd()) || !term.IsTerminal(os.Stdout.Fd()) {
-		return errors.New("srv run требует интерактивный терминал Kitty")
+		return errors.New("srv run требует интерактивный терминал")
 	}
-	ws, e := pty.GetsizeFull(os.Stdin)
+	ws, e := ptyio.ScreenSize()
 	if e != nil {
 		return e
 	}
@@ -599,7 +528,6 @@ func (j Job) Run() error {
 	defer cancel()
 	l := &link{job: j, ctx: ctx, events: make(chan any, 48), ws: ws, nonce: hex.EncodeToString(secret[:]), stage: "SSH · соединение и аутентификация"}
 	l.markers.prefix = []byte("\x1b]777;srv-" + l.nonce + ";")
-	l.prediction.imageID = binary.BigEndian.Uint32(secret[:4]) | 1
 	l.parser = ansi.NewParser()
 	l.parser.SetDataSize(256)
 	l.parser.SetHandler(ansi.Handler{HandleCsi: func(cmd ansi.Cmd, ps ansi.Params) {
@@ -611,11 +539,11 @@ func (j Job) Run() error {
 			}
 		}
 	}})
-	saved, e := term.MakeRaw(os.Stdin.Fd())
+	restore, e := ptyio.Raw()
 	if e != nil {
 		return e
 	}
-	defer term.Restore(os.Stdin.Fd(), saved)
+	defer restore()
 	go func() {
 		buf := make([]byte, 16384)
 		for {

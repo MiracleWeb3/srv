@@ -2,16 +2,70 @@
 
 const keyBytes = {Enter:'\r',Esc:'\x1b',Tab:'\t','⇧Tab':'\x1b[Z','←':'\x1b[D','↓':'\x1b[B','↑':'\x1b[A','→':'\x1b[C','^C':'\x03',Backspace:'\x7f',y:'y',n:'n'};
 let cancelPadTap = () => {};
-function sendKey(key) {
-  if (!socket || socket.readyState!==WebSocket.OPEN || !active || ended()) { notice('Сессия недоступна для ввода'); return; }
-  socket.send(JSON.stringify({type:'raw',text:keyBytes[key]}));
+const modifiers=new Set();
+function paintModifiers(){
+  for(const el of $('mods').children)el.setAttribute('aria-pressed',String(modifiers.has(el.dataset.mod)));
+}
+function clearModifiers(){modifiers.clear();paintModifiers()}
+function shortcutBytes(key){
+  const shift=modifiers.has('Shift'),alt=modifiers.has('Alt'),ctrl=modifiers.has('Ctrl');
+  const mod=1+Number(shift)+2*Number(alt)+4*Number(ctrl);
+  const raw=keyBytes[key]??key;
+  if(mod===1)return raw;
+  if(['←','↓','↑','→'].includes(key))return '\x1b[1;'+mod+raw.at(-1);
+  if(key==='Tab' && mod===2)return keyBytes['⇧Tab'];
+  if(['Tab','Enter','Backspace','Esc'].includes(key))return '\x1b['+raw.charCodeAt(0)+';'+mod+'u';
+  if(key.length!==1)return raw;
+  const upper=key.toUpperCase();
+  let ch=shift?upper:key;
+  if(ctrl){
+    if(/^[A-Z@\[\\\]\^_]$/.test(upper))ch=String.fromCharCode(upper.charCodeAt(0)&31);
+    else if(key===' ')ch='\x00';
+    else return '\x1b['+key.codePointAt(0)+';'+mod+'u';
+  }
+  return (alt?'\x1b':'')+ch;
+}
+function sendKey(key){
+  if(!linkReady || !socket || socket.readyState!==WebSocket.OPEN || !active || ended() || current()?.read_only){
+    notice('Сессия недоступна для ввода');return false;
+  }
+  socket.send(JSON.stringify({type:'raw',text:shortcutBytes(key)}));clearModifiers();
   if(prefs('haptics',true))navigator.vibrate?.(6);
+  return true;
+}
+function interrupt(){
+  if(!sendKey('^C'))return;
+  if(nativeSelectionIn($('stage')))window.getSelection().removeAllRanges();
+  term?.clearSelection();
+}
+function cShortcut(copyOnly){
+  const draft=$('draft');
+  const draftSelection=document.activeElement===draft && draft.value.slice(draft.selectionStart,draft.selectionEnd);
+  const selected=draftSelection || outputSelection();
+  if(selected || copyOnly)copyOutput(selected);
+  else interrupt();
+}
+function handleCShortcut(e){
+  if(!active || dialog.open || e.isComposing || e.keyCode===229 || e.altKey || modifiers.has('Alt'))return;
+  if(e.code!=='KeyC' && e.key.toLowerCase()!=='c')return;
+  const ctrl=e.ctrlKey || modifiers.has('Ctrl');
+  const shift=e.shiftKey || modifiers.has('Shift');
+  if(!ctrl && !(e.metaKey && outputSelection()))return;
+  const draft=$('draft');
+  if(!shift && !modifiers.size){
+    if(e.target===draft && draft.selectionStart!==draft.selectionEnd)return;
+    const selection=window.getSelection();
+    if(!selection.isCollapsed && !$('stage').contains(selection.anchorNode))return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+  cShortcut(shift);
 }
 
 // Touch scrolling the horizontal rail must not type the key underneath the finger.
 function keyButton(key,label=key) {
   const el=document.createElement('button'); el.textContent=label;
-  el.setAttribute('aria-label',key==='^C'?'Ctrl+C':key);
+  el.setAttribute('aria-label',key);
   let pointer=null, timeout, repeat, x, y, held=false, owner;
   function clear() {
     pointer=null;clearTimeout(timeout);clearInterval(repeat);el.classList.remove('pressed');
@@ -38,8 +92,18 @@ function keyButton(key,label=key) {
 }
 
 function installControls(){
-  $('keys').replaceChildren(...['Esc','Tab','⇧Tab','←','↓','↑','→','^C','y','n'].map(k=>keyButton(k)));
-  $('pad-keys').replaceChildren(...[['Enter','⏎  Enter'],['Esc','Esc'],['Tab','Tab'],['^C','Ctrl+C'],['Backspace','⌫']].map(([k,v])=>keyButton(k,v)));
+  document.addEventListener('keydown',handleCShortcut,true);
+  $('interrupt').onclick=interrupt;
+  $('copy-output').onclick=()=>copyOutput(outputSelection());
+  for(const [name,label] of [['Ctrl','Ctrl'],['Shift','⇧'],['Alt','Alt']]){
+    const el=document.createElement('button');el.dataset.mod=name;el.textContent=label;
+    el.setAttribute('aria-label',name);el.setAttribute('aria-pressed','false');
+    el.title=name+' · следующая клавиша';
+    el.onclick=()=>{if(modifiers.has(name))modifiers.delete(name);else modifiers.add(name);paintModifiers()};
+    $('mods').append(el);
+  }
+  $('keys').replaceChildren(...[['Esc','Esc'],['Tab','Tab'],['⇧Tab','⇧Tab'],['y','y'],['n','n']].map(([key,label])=>keyButton(key,label)));
+  $('pad-keys').replaceChildren(...[['←','◀'],['↓','▼'],['↑','▲'],['→','▶'],['Backspace','⌫'],['Enter','↵']].map(([key,label])=>keyButton(key,label)));
   const surface=$('trackpad'), glyph=surface.querySelector('.pad-cross');
   let touch, tap, lastPoint, flash;
   function cancelTap(){clearTimeout(tap);tap=null}
@@ -49,7 +113,7 @@ function installControls(){
     surface.style.setProperty('--x',x-box.left+'px');surface.style.setProperty('--y',y-box.top+'px');
     surface.classList.remove('feedback');void surface.offsetWidth;surface.classList.add('feedback');
     glyph.textContent=label;clearTimeout(flash);
-    flash=setTimeout(()=>{surface.classList.remove('feedback');glyph.textContent='✥'},320);
+    flash=setTimeout(()=>{surface.classList.remove('feedback');glyph.textContent=''},320);
   }
   surface.onpointerdown=e=>{
     e.preventDefault();if(!e.isPrimary || e.button!==0)return;

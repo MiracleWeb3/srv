@@ -3,15 +3,16 @@ package launcher
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"srv.local/launcher/internal/kitty"
 
 	"fmt"
 	"os"
-	"path/filepath"
+	"path"
 	"regexp"
+	"runtime"
 	"srv.local/launcher/internal/clipboard"
 	"srv.local/launcher/internal/command"
 	"srv.local/launcher/internal/config"
+	"srv.local/launcher/internal/ptyio"
 	"srv.local/launcher/internal/ssh"
 	"srv.local/launcher/internal/terminal"
 
@@ -46,7 +47,7 @@ func slug(s string) string {
 var Layouts = []string{"Single", "Current", "Split 65/35"}
 
 type Plan struct {
-	WebID                                string
+	SessionID                            string
 	Extra                                []Plan
 	Host                                 config.Server
 	Job                                  ssh.Job
@@ -59,7 +60,7 @@ func NewPlan(h config.Server, project config.Project, p config.Preset, layout, t
 	branch := ""
 	if tree {
 		branch = "wt-" + slug(p.Name) + "-" + token
-		repoName := filepath.Base(repo)
+		repoName := path.Base(repo)
 		if repoName == "~" || repoName == "." || repoName == "/" {
 			repoName = project.Name
 		}
@@ -86,12 +87,16 @@ func Notify(msg string) error {
 		_, e := terminal.Call(terminal.Request{Op: "notify", Text: msg})
 		return e
 	}
-	f, e := os.OpenFile("/dev/tty", os.O_WRONLY, 0)
+	tty := "/dev/tty"
+	if runtime.GOOS == "windows" {
+		tty = "CONOUT$"
+	}
+	f, e := os.OpenFile(tty, os.O_WRONLY, 0)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
-	_, e = fmt.Fprintf(f, "\x1b]99;f=c3J2;%s\x1b\\", strings.Join(strings.Fields(command.Clean(msg)), " "))
+	_, e = fmt.Fprintf(f, "\x1b]9;%s\x07", strings.Join(strings.Fields(command.Clean(msg)), " "))
 	return e
 }
 func Copy(s string) error {
@@ -99,28 +104,41 @@ func Copy(s string) error {
 		_, e := terminal.Call(terminal.Request{Op: "copy", Text: s})
 		return e
 	}
-	fmt.Print(clipboard.OSC52(s))
-	_ = clipboard.Copy(s)
+	if err := clipboard.Copy(s); err != nil {
+		fmt.Print(clipboard.OSC52(s))
+		return fmt.Errorf("запрос отправлен терминалу, буфер не подтверждён: %w", err)
+	}
 	return nil
 }
 func (p Plan) execute(preview bool) (string, error) {
 	var specs []terminal.Spec
 	var lines []string
-	appendJob := func(plan Plan, j ssh.Job) {
-		title := filepath.Base(j.Dir)
+	appendJob := func(plan Plan, j ssh.Job) error {
+		title := path.Base(j.Dir)
 		if title == "~" || title == "/" {
 			title = j.Host
 		}
-		s := terminal.Spec{Color: p.Host.Color, Placement: p.Placement, Host: j.Host, Dir: j.Dir, Agent: j.Name, Title: title + " · " + j.Name, Args: j.Local(p.Bin)}
-		if j.Persistent || j.Attach != "" {
-			s.Socket = j.Socket()
-		}
-		if plan.webJob(j) {
-			s.Args = plan.jobArgs(j)
-			s.Socket = ""
+		s := terminal.Spec{Color: plan.Host.Color, Placement: p.Placement, Host: j.Host, Dir: j.Dir, Agent: j.Name, Title: title + " · " + j.Name}
+		if plan.managed(j) {
+			s.SessionID = plan.SessionID
+			if !preview && s.SessionID == "" {
+				row, err := j.CreateSession(ptyio.Size{})
+				if err != nil {
+					return err
+				}
+				s.SessionID = row.ID
+			}
+		} else {
+			s.Args = j.Local(p.Bin)
+			if j.Persistent || j.Attach != "" {
+				s.Socket = j.Socket()
+			}
 		}
 		specs = append(specs, s)
-		lines = append(lines, command.Line(s.Args...))
+		if preview {
+			lines = append(lines, command.Line(plan.jobArgs(j)...))
+		}
+		return nil
 	}
 	ratio := 0.
 	for _, plan := range append([]Plan{p}, p.Extra...) {
@@ -131,50 +149,52 @@ func (p Plan) execute(preview bool) (string, error) {
 				return "", e
 			}
 		}
-		appendJob(plan, plan.Job)
+		if e := appendJob(plan, plan.Job); e != nil {
+			return "", e
+		}
 	}
 	if len(p.Extra) == 0 && p.Layout == "Split 65/35" {
-		appendJob(p, p.shell())
+		shellPlan := p
+		shellPlan.SessionID = ""
+		if e := appendJob(shellPlan, p.shell()); e != nil {
+			return "", e
+		}
 		ratio = .65
 	}
 	if preview {
 		return strings.Join(lines, "\n"), nil
 	}
 	specs[0].Ratio = ratio
-	d := driver(config.Config{})
+	d := (terminal.BuiltinMuxDriver{})
 	var e error
-	if p.Placement == "tab" {
+	switch p.Placement {
+	case "tab":
 		_, e = d.LaunchTab(specs...)
-	} else {
+	case "current":
+		_, e = d.LaunchCurrent(specs...)
+	default:
 		_, e = d.LaunchSplit(specs...)
 	}
 	return "", e
 }
 
-func (p Plan) webJob(j ssh.Job) bool {
-	return p.Host.WebSessions && (p.WebID != "" || len(j.Args) > 0 && j.Attach == "")
+func (p Plan) managed(j ssh.Job) bool {
+	return p.SessionID != "" || j.Attach == ""
 }
 func (p Plan) jobArgs(j ssh.Job) []string {
-	if !p.webJob(j) {
+	if !p.managed(j) {
 		return j.Local(p.Bin)
 	}
-	remote := "new --attach --host local --dir " + command.Quote(j.Dir) + " --agent " + command.Quote(j.Name)
-	if p.WebID != "" {
-		remote = "attach " + command.Quote(p.WebID)
+	if p.SessionID != "" {
+		return ssh.SessionCommand(j.Host, "attach", p.SessionID)
 	}
-	return []string{"ssh", "-tt", "-oEscapeChar=none", j.Host, `exec "$HOME/.local/bin/srv" web ` + remote}
+	return j.SessionPreview()
 }
 func (p Plan) First() []string { return p.jobArgs(p.Job) }
 func (p Plan) Preview() string { s, _ := p.execute(true); return s }
 func (p Plan) Run() error      { _, e := p.execute(false); return e }
-func driver(c config.Config) terminal.Driver {
-	if terminal.Socket() != "" {
-		return terminal.BuiltinMuxDriver{}
-	}
-	return &kitty.KittyDriver{Config: c}
-}
 func Windows(c config.Config) ([]Window, error) {
-	tabs, e := driver(c).ListTabs()
+	tabs, e := (terminal.BuiltinMuxDriver{}).ListTabs()
 	var out []Window
 	for _, t := range tabs {
 		for _, p := range t.Panes {
@@ -185,5 +205,5 @@ func Windows(c config.Config) ([]Window, error) {
 	}
 	return out, e
 }
-func Focus(w Window) error    { return driver(config.Config{}).FocusPane(w.ID) }
-func CloseWindow(i int) error { return driver(config.Config{}).ClosePane(i) }
+func Focus(w Window) error    { return (terminal.BuiltinMuxDriver{}).FocusPane(w.ID) }
+func CloseWindow(i int) error { return (terminal.BuiltinMuxDriver{}).ClosePane(i) }

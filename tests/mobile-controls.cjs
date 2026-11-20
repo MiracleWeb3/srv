@@ -19,7 +19,7 @@ module.exports=async function checkMobile(page,ctx,viewport,capture){
   async function layout(open){
     const data=await page.evaluate(()=>{
       const rect=sel=>{const r=document.querySelector(sel).getBoundingClientRect();return [r.top,r.bottom,r.left,r.right]};
-      return {boxes:['.top','#composer','#draft','#send','#keyboard'].map(rect),stage:rect('#stage'),
+      return {boxes:['.top','#composer',...(document.querySelector('#nav').hidden?['#draft','#send','#keyboard']:['#nav','#pad-close','#trackpad'])].map(rect),stage:rect('#stage'),
         top:visualViewport.offsetTop,h:visualViewport.height,w:visualViewport.width,font:getComputedStyle(document.querySelector('#draft')).fontSize,scroll:window.scrollY};
     });
     assert.equal(data.font,'16px');assert.equal(data.scroll,0);assert.equal(data.h,viewport.height-(open?300:0));
@@ -30,13 +30,31 @@ module.exports=async function checkMobile(page,ctx,viewport,capture){
   const focused=()=>page.evaluate(()=>document.activeElement.id==='draft');
   await layout(false);await page.locator('#keyboard').tap();assert.ok(await focused());
   await simulateKeyboard(true);await layout(true);
-  await page.locator('#keys').getByRole('button',{name:'Tab',exact:true}).tap();assert.ok(await focused());
-  await page.locator('#pad-toggle').tap();await layout(true);assert.ok(await focused());
-  await page.locator('#keyboard').tap();assert.equal(await focused(),false);
-  await simulateKeyboard(false);await layout(false);await swipe(pad,32,0);
+  const captured=()=>fs.readFile(capture,'utf8');
+  await draft.fill('сохранённый текст');await page.getByRole('button',{name:'Ctrl',exact:true}).tap();
+  assert.ok(await focused());
+  const beforeInterrupts=(await captured()).length;
+  await page.keyboard.press('c');
+  await page.keyboard.press('Control+c');
+  await page.locator('#interrupt').tap();
+  assert.ok(await focused());assert.equal(await draft.inputValue(),'сохранённый текст');
+  await page.waitForTimeout(100);assert.equal((await captured()).slice(beforeInterrupts),'\x03'.repeat(3));
+  await page.locator('#keyboard').tap();assert.equal(await focused(),false);await simulateKeyboard(false);
+  await draft.fill('');await draft.blur();await layout(false);
+  const height=async()=>Math.round((await page.locator('#stage').boundingBox()).height);
+  const startHeight=await height();
+  const shot=async state=>{if(process.env.SRV_MOBILE_PNG)await page.screenshot({path:process.env.SRV_MOBILE_PNG.replace('.png','-'+viewport.width+'-'+state+'.png')})};
+  await page.waitForFunction(()=>linkReady && term.rows===geometry().rows && document.querySelector('.xterm-rows')?.innerText.includes('проверка окружения'));
+  await shot('compose');await draft.fill('сохранённый текст');await page.locator('#pad-toggle').tap();
+  assert.ok(await draft.isHidden());assert.equal(await focused(),false);assert.ok(Math.abs(await height()-startHeight)<=2);
+  await layout(false);
+  await page.locator('#keys').getByRole('button',{name:'Tab',exact:true}).tap();
+  await page.getByRole('button',{name:'Shift',exact:true}).tap();
+  await page.locator('#pad-keys').getByRole('button',{name:'←',exact:true}).tap();
+  await page.waitForTimeout(100);assert.ok((await captured()).endsWith('\t\x1b[1;2D'));
+  await swipe(pad,32,0);
   await page.waitForFunction(()=>bufferLines(term).join('\n').includes('Выбор: No'));await pad.tap();
   await page.waitForFunction(()=>bufferLines(term).join('\n').includes('Подтверждено: No'));assert.equal(await focused(),false);
-  const captured=()=>fs.readFile(capture,'utf8');
   const first=await captured();assert.ok(first.endsWith('\x1b[C\r'));
   await pad.tap();await pad.tap();await page.waitForTimeout(310);
   assert.equal((await captured()).slice(first.length),'\x1b');
@@ -44,15 +62,17 @@ module.exports=async function checkMobile(page,ctx,viewport,capture){
   await event('touchStart',[{x:Math.round(box.x+box.width/2),y:Math.round(box.y+box.height/2)}]);
   await page.waitForTimeout(610);await event('touchEnd',[]);
   assert.ok((await captured()).endsWith('\x7f'.repeat(3)),'D-pad repeats held key');
-  if(process.env.SRV_MOBILE_PNG)await page.screenshot({path:process.env.SRV_MOBILE_PNG.replace('.png','-'+viewport.width+'.png')});
-  await page.locator('#pad-toggle').tap();await page.locator('#mode-reader').tap();
+  await shot('pad');const beforeReturn=await captured();
+  assert.equal(await draft.inputValue(),'сохранённый текст');await page.locator('#pad-close').tap();
+  assert.ok(await focused());assert.equal(await draft.inputValue(),'сохранённый текст');assert.equal(await captured(),beforeReturn);await draft.fill('');await draft.blur();
+  await page.locator('#menu').tap();await page.locator('#mode-reader').tap();
   await page.locator('#reader code .tok-key').waitFor();
   assert.equal(await page.locator('#reader code').textContent(),'const port = 3000;');
   assert.ok(!(await page.locator('#reader').textContent()).includes('╰─'));
   await ctx.grantPermissions(['clipboard-read','clipboard-write']);
   await page.locator('#reader').getByRole('button',{name:'Копировать'}).tap();
   assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'const port = 3000;');
-  await page.locator('#mode-terminal').tap();
+  await page.locator('#menu').tap();await page.locator('#mode-terminal').tap();
   await page.waitForFunction(()=>document.querySelector('.xterm-rows')?.innerText.includes('READY'));
   const word=await page.evaluate(()=>{
     const root=document.querySelector('.xterm-rows'),walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
@@ -64,7 +84,24 @@ module.exports=async function checkMobile(page,ctx,viewport,capture){
   });
   await event('touchStart',[word]);await page.waitForTimeout(800);await event('touchEnd',[]);
   assert.equal(await page.evaluate(()=>getSelection().toString().trim()),'READY');
+  const beforeCopy=await captured();
+  await page.keyboard.press('Control+c');
+  assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'READY');
+  await page.evaluate(()=>navigator.clipboard.writeText(''));
+  await page.keyboard.press('Control+Shift+c');
+  assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'READY');
+  await page.evaluate(()=>navigator.clipboard.writeText(''));
+  await page.locator('#copy-output').tap();
+  assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'READY');
+  assert.equal(await captured(),beforeCopy,'copy does not send input to the PTY');
   await page.evaluate(()=>getSelection().removeAllRanges());
+  await page.keyboard.press('Control+Shift+c');
+  assert.match(await page.evaluate(()=>navigator.clipboard.readText()),/проверка окружения/);
+  await page.evaluate(()=>term.focus());
+  await page.keyboard.press('Control+c');
+  await page.waitForTimeout(100);
+  assert.equal(await captured(),beforeCopy+'\x03','xterm focus sends exactly one interrupt');
+  await page.evaluate(()=>term.blur());
   // A tap immediately after dismissing a sheet by swipe must still activate.
   for(let attempt=0;attempt<3;attempt++){
     await page.locator('#sessions').tap();await page.locator('#dialog[open] .session-row').waitFor();

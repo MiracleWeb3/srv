@@ -1,3 +1,5 @@
+//go:build !windows
+
 package web
 
 import (
@@ -22,6 +24,8 @@ import (
 const historyLines = 6000
 
 type session struct {
+	owner      string
+	desktop    *desktopLaunch
 	mu         sync.Mutex
 	inputMu    sync.Mutex
 	info       Info
@@ -44,6 +48,10 @@ type session struct {
 }
 
 func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
+	return spawnWithID(l, cmd, secret(16))
+}
+
+func spawnWithID(l Launch, cmd *exec.Cmd, id string) (*session, error) {
 	var socketDir string
 	if l.Host == "local" && strings.EqualFold(l.Agent, "jcode") && cmd.Args[len(cmd.Args)-1] == "jcode" && os.Getenv("SRV_PTY_CGROUP") == "1" {
 		var err error
@@ -70,7 +78,14 @@ func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
 		return nil, e
 	}
 	now := time.Now().UnixMilli()
-	s := &session{info: Info{Launch: l, ID: secret(16), Started: now, Updated: now}, cmd: cmd, file: pt, vt: vt.NewEmulator(l.Cols, l.Rows), changed: make(chan struct{}), mouse: make(map[int]bool), waited: make(chan error, 1), receipts: make(map[string][32]byte), done: make(chan struct{})}
+	s := &session{info: Info{Launch: l, ID: id, Started: now, Updated: now, Revision: secret(8)}, cmd: cmd, file: pt, vt: vt.NewEmulator(l.Cols, l.Rows), changed: make(chan struct{}), mouse: make(map[int]bool), waited: make(chan error, 1), receipts: make(map[string][32]byte), done: make(chan struct{})}
+	s.vt.RegisterOscHandler(777, func(data []byte) bool {
+		if string(data) == "777;srv-shell" {
+			s.info.Shell = true
+			return true
+		}
+		return false
+	})
 	// The display follows alternate-screen semantics. A second VT records lines
 	// that scroll off either screen, even while a full-screen agent is active.
 	s.transcript = vt.NewEmulator(l.Cols, l.Rows)
@@ -199,6 +214,7 @@ func (s *session) read() {
 		s.vt.WriteString("\r\n[srv] " + err.Error() + "\r\n")
 	}
 	s.info.Exited = true
+	s.info.Updated = time.Now().UnixMilli()
 	s.signal()
 	s.mu.Unlock()
 	close(s.done)
@@ -326,9 +342,10 @@ func (s *session) writeOnce(in input, key string) error {
 	return nil
 }
 
-type mobileScreen struct {
-	alt        bool
-	cols, rows int
+type streamScreen struct {
+	alt, desktop bool
+	cols, rows   int
+	lines        []string
 }
 type frame struct {
 	Snapshot bool     `json:"snapshot,omitempty"`
@@ -342,16 +359,15 @@ type frame struct {
 func (s *session) frame(from uint64, first bool) (frame, uint64, <-chan struct{}) {
 	return s.screenFrame(from, first, nil)
 }
-func (s *session) screenFrame(from uint64, first bool, client *mobileScreen) (frame, uint64, <-chan struct{}) {
+func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (frame, uint64, <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := frame{Cols: s.info.Cols, Rows: s.info.Rows, Exited: s.info.Exited}
 	var b strings.Builder
 	alt := s.vt.IsAltScreen()
 	if client != nil {
-		current := mobileScreen{alt, s.info.Cols, s.info.Rows}
-		first = first || *client != current
-		*client = current
+		first = first || alt != client.alt || f.Cols != client.cols || f.Rows != client.rows
+		client.alt, client.cols, client.rows = alt, f.Cols, f.Rows
 	}
 	if first || s.count-from > historyLines {
 		from = s.count - min(uint64(historyLines), s.count)
@@ -376,6 +392,7 @@ func (s *session) screenFrame(from uint64, first bool, client *mobileScreen) (fr
 		}
 	}
 	b.WriteString("\x1b[?2026h\x1b[?25l\x1b[?7l")
+	repaint := first || from < s.count
 	if client != nil && alt {
 		for ; from < s.count; from++ {
 			f.History = append(f.History, ansi.Strip(s.lines[from%historyLines]))
@@ -391,8 +408,15 @@ func (s *session) screenFrame(from uint64, first bool, client *mobileScreen) (fr
 	}
 	// Repaint in place. ED2 on every frame would duplicate visible lines in
 	// the scrollback of desktop emulators that save the screen on erase.
-	for row, line := range strings.Split(s.vt.Render(), "\n") {
+	lines := strings.Split(s.vt.Render(), "\n")
+	for row, line := range lines {
+		if client != nil && client.desktop && !repaint && row < len(client.lines) && client.lines[row] == line {
+			continue
+		}
 		fmt.Fprintf(&b, "\x1b[%d;1H\x1b[2K%s", row+1, line)
+	}
+	if client != nil && client.desktop {
+		client.lines = lines
 	}
 	p := s.vt.CursorPosition()
 	fmt.Fprintf(&b, "\x1b[%d;%dH", p.Y+1, p.X+1)

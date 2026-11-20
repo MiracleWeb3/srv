@@ -24,7 +24,7 @@ function scheduleSize(){
   fitFont();clearTimeout(sizeTimer);sizeTimer=setTimeout(sendSize,150);
 }
 async function sendSize(){
-  if(!linkReady || !active || ended() || document.hidden || $('terminal-view').hidden)return;
+  if(!linkReady || !active || ended() || current()?.read_only || document.hidden || $('terminal-view').hidden)return;
   if(resizeFlight){sizeDirty=true;return}
   const {cols,rows}=geometry();
   if(cols===term.cols && rows===term.rows)return;
@@ -46,6 +46,7 @@ function fontRow(){
   slider.setAttribute('aria-label','Размер шрифта терминала');
   row.className='setting-row';label.textContent='Размер шрифта';
   function update(){const px=widthMode?geometry().pixels:font;size.textContent=px+' px';slider.value=px}
+  $('width-mode').onchange=e=>{selectWidth(Number(e.target.value));update()};
   const set=value=>{manualFont(value);update()};
   slider.oninput=()=>set(Number(slider.value));update();
   row.append(label,button('A−',()=>set(Number(slider.value)-.5)),size,button('A+',()=>set(Number(slider.value)+.5)),slider);
@@ -54,7 +55,7 @@ function fontRow(){
 function installGeometry(){
   widthMode=[80,100].includes(prefs('widthMode',0))?prefs('widthMode',0):0;
   font=clamp(Number(prefs('font',13))||13,5,20);
-  const select=$('width-mode');select.value=String(widthMode);select.onchange=()=>selectWidth(Number(select.value));
+  $('width-mode').value=String(widthMode);
   new ResizeObserver(scheduleSize).observe($('stage'));
   const el=$('terminal-view');let pinch=null;
   const distance=ts=>Math.hypot(ts[1].clientX-ts[0].clientX,ts[1].clientY-ts[0].clientY);

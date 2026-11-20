@@ -1,23 +1,30 @@
+//go:build !windows
+
 package web
 
 import (
 	"context"
-	"encoding/json"
+
 	"errors"
-	"io"
+
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
+
 	"os"
 	"path/filepath"
-	"strings"
+
 	"time"
 )
 
 // Only user-facing session operations cross the gateway. Its signing key,
 // invitation endpoint and management socket belong to a different OS user.
-type zones struct{ upstream, workerSocket, inviteSocket, deviceListen, deviceCredentials string }
+type zones struct {
+	upstream, workerSocket, ownerUpstream string
+	sessionUpstream                       string
+	personal                              bool
+	localOnly                             bool
+}
 
 func unixTransport(path string) *http.Transport {
 	return &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -69,24 +76,4 @@ func openUnixEndpoint(path string, mode os.FileMode) (net.Listener, error) {
 		return nil, err
 	}
 	return l, nil
-}
-
-func issueTeamInvite(ctx context.Context, socket string) (string, error) {
-	tr := unixTransport(socket)
-	defer tr.CloseIdleConnections()
-	req, _ := http.NewRequestWithContext(ctx, "POST", "http://unix/api/pair", nil)
-	resp, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	var link string
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&link) != nil {
-		return "", errors.New("общий сервис не выдал приглашение")
-	}
-	u, err := url.Parse(link)
-	if err != nil || u.Scheme != "https" || u.Host == "" || !strings.HasPrefix(u.Fragment, "pair=") {
-		return "", errors.New("неожиданный адрес приглашения")
-	}
-	return link, nil
 }

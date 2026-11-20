@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"srv.local/launcher/internal/command"
 	"srv.local/launcher/internal/terminal"
 
@@ -14,7 +13,8 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
-	"github.com/charmbracelet/x/term"
+	"srv.local/launcher/internal/localipc"
+	"srv.local/launcher/internal/ptyio"
 )
 
 type overlayEvent struct {
@@ -41,8 +41,7 @@ func newPanel(ctx context.Context, events chan<- any) (*localPanel, error) {
 	if e != nil {
 		return nil, e
 	}
-	addr := filepath.Join(dir, "ui")
-	ln, e := net.Listen("unix", addr)
+	ln, addr, e := localipc.Listen(dir, "ui")
 	if e != nil {
 		os.RemoveAll(dir)
 		return nil, e
@@ -121,17 +120,16 @@ func (p *localPanel) draw(frame string) {
 // The overlay has its own screen and input modes. The remote TUI beneath it
 // keeps rendering, including while the editor is open.
 func LinkPanel(addr string) error {
-	c, e := net.DialTimeout("unix", addr, 2*time.Second)
+	c, e := localipc.Dial(addr, 2*time.Second)
 	if e != nil {
 		return e
 	}
 	defer c.Close()
-	fd := os.Stdin.Fd()
-	st, e := term.MakeRaw(fd)
+	restore, e := ptyio.Raw()
 	if e != nil {
 		return e
 	}
-	defer term.Restore(fd, st)
+	defer restore()
 	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[>1u")
 	defer fmt.Print("\x1b[<u\x1b[?2004l\x1b[?25h\x1b[?1049l")
 	go io.Copy(c, os.Stdin)

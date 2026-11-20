@@ -168,7 +168,11 @@ func TestWizardMouseAndGeometry(t *testing.T) {
 				}
 				areas[h.ref.Area] = h
 			}
-			for _, a := range []string{"persist", "cycle-layout", "tree", "ports", "tunnel"} {
+			required := []string{"persist", "cycle-layout", "tree", "ports", "tunnel"}
+			if step == serverStep {
+				required = []string{"new-session"}
+			}
+			for _, a := range required {
 				if _, ok := areas[a]; !ok {
 					t.Fatalf("%v missing option %s", size, a)
 				}

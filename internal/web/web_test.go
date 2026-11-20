@@ -1,3 +1,5 @@
+//go:build !windows
+
 package web
 
 import (
@@ -215,7 +217,7 @@ func TestRegisteredCommands(t *testing.T) {
 		t.Fatal(len(h.agents))
 	}
 	for _, a := range h.agents {
-		cmd, e := h.command(Launch{Host: "local", Dir: "~/space ' test", Agent: a.ID})
+		cmd, e := h.command(Launch{Host: "local", Dir: "~/space ' test", Agent: a.ID}, nil)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -223,7 +225,7 @@ func TestRegisteredCommands(t *testing.T) {
 			t.Fatal(a.ID, cmd.Args)
 		}
 	}
-	if _, e := h.command(Launch{Host: "unknown", Dir: "~", Agent: "claude"}); e == nil {
+	if _, e := h.command(Launch{Host: "unknown", Dir: "~", Agent: "claude"}, nil); e == nil {
 		t.Fatal("unconfigured host")
 	}
 	for _, bad := range []string{"0.0.0.0:8787", "[::]:8787", "localhost:8787", "127.0.0.1:0"} {
@@ -243,5 +245,72 @@ func TestRegisteredCommands(t *testing.T) {
 	r.RemoteAddr = "192.0.2.3:80"
 	if clientIP(r) != "192.0.2.3" {
 		t.Fatal("trusted non-proxy")
+	}
+}
+
+func TestMagicLinkWorkspaces(t *testing.T) {
+	proxy := func(label string) *httputil.ReverseProxy {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/visible-sessions" {
+				missing(w)
+				return
+			}
+			if label == "owner" && r.Header.Get("X-Srv-Role") != "owner" {
+				jsonOut(w, []Info{})
+				return
+			}
+			jsonOut(w, []Info{{ID: label}})
+		}))
+		t.Cleanup(backend.Close)
+		u, _ := url.Parse(backend.URL)
+		return httputil.NewSingleHostReverseProxy(u)
+	}
+	s := &server{cfg: settings{Domain: "example.test", DomainEntry: true, Path: "workspacepath", Key: "private-test-key", TeamKey: "shared-test-key", Signing: "test signature"}, failures: map[string]attempt{}, proxy: proxy("team"), ownerProxy: proxy("owner")}
+	call := func(path string, c *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "https://example.test"+path, nil)
+		if c != nil {
+			req.AddCookie(c)
+		}
+		w := httptest.NewRecorder()
+		s.handler(false).ServeHTTP(w, req)
+		return w
+	}
+	for _, role := range []string{"owner", "team"} {
+		key, other := s.cfg.Key, "team"
+		if role == "team" {
+			key, other = s.cfg.TeamKey, "owner"
+		}
+		w := call("/?key="+key, nil)
+		if w.Code != 303 || w.Header().Get("Location") != s.prefix(role) {
+			t.Fatalf("redirect for %s", role)
+		}
+		cookie := w.Result().Cookies()[0]
+		if !cookie.HttpOnly || !cookie.Secure || cookie.MaxAge != 365*86400 || cookie.Path != "/" {
+			t.Fatal("cookie attributes")
+		}
+		w = call(s.prefix(role)+"api/sessions", cookie)
+		var rows []Info
+		expected := 1
+		if role == "owner" {
+			expected = 2
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &rows) != nil || len(rows) != expected || rows[0].ID != role {
+			t.Fatalf("wrong backend for %s", role)
+		}
+		if w = call(s.prefix(other)+"api/sessions", cookie); w.Code != 404 {
+			t.Fatal("cross-role path")
+		}
+	}
+	for i := 1; i <= 5; i++ {
+		want := 401
+		if i == 5 {
+			want = 429
+		}
+		if w := call("/?key=wrong", nil); w.Code != want {
+			t.Fatal("rate limit", i, w.Code)
+		}
+	}
+	if w := call("/?key="+s.cfg.Key, nil); w.Code != 429 || w.Header().Get("Retry-After") == "" {
+		t.Fatal("blocked address")
 	}
 }

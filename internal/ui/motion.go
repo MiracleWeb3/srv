@@ -28,7 +28,7 @@ var stepSpring = harmonica.NewSpring(harmonica.FPS(60), 8.0, 0.75)
 
 type motion struct {
 	generation                            uint64
-	paused                                bool
+	paused, pending                       bool
 	now, start, transition, cursor, flash time.Time
 	pos, vel                              float64
 	direction                             int
@@ -36,19 +36,35 @@ type motion struct {
 	button                                string
 }
 
+func (a *motion) schedule() tea.Cmd {
+	if a.paused || a.pending || (a.transition.IsZero() && a.cursor.IsZero() && a.flash.IsZero()) {
+		return nil
+	}
+	a.pending = true
+	return nextFrame(a.generation)
+}
+
 func (a *motion) frame(t time.Time) {
 	if a.start.IsZero() {
 		a.start = t
 	}
 	a.now = t
+	if !a.cursor.IsZero() && t.Sub(a.cursor) >= 125*time.Millisecond {
+		a.cursor = time.Time{}
+	}
+	if !a.flash.IsZero() && t.Sub(a.flash) >= 200*time.Millisecond {
+		a.flash = time.Time{}
+	}
+	if !a.transition.IsZero() && t.Sub(a.transition) >= 150*time.Millisecond {
+		a.skip()
+	}
 	if a.transition.IsZero() {
+		if a.cursor.IsZero() && a.flash.IsZero() {
+			a.now = time.Time{}
+		}
 		return
 	}
 	age := t.Sub(a.transition)
-	if age >= 150*time.Millisecond {
-		a.skip()
-		return
-	}
 	// Sample a spring on a compressed timeline so it settles in a nine-frame gesture.
 	a.pos, a.vel = 0, 0
 	for n := 0; n < int(age/frameTime)*4; n++ {
@@ -73,7 +89,7 @@ func blend(a, b uint32, t float64) string {
 	return fmt.Sprintf("#%02x%02x%02x", mix(16), mix(8), mix(0))
 }
 func (a motion) header(p theme.Palette) string {
-	if a.now.IsZero() {
+	if a.now.IsZero() || p.Accent == "" {
 		return theme.Bold("SRV", p.Accent)
 	}
 	var s strings.Builder

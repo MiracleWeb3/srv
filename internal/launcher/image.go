@@ -2,7 +2,7 @@ package launcher
 
 import (
 	"srv.local/launcher/internal/clipboard"
-	"srv.local/launcher/internal/kitty"
+	"srv.local/launcher/internal/terminal"
 
 	"errors"
 	"fmt"
@@ -21,7 +21,8 @@ import (
 var clipPath = regexp.MustCompile(`^/tmp/clip_[0-9]+_[A-Za-z0-9]+\.png$`)
 
 func PasteImage(id string, c config.Config) error {
-	if !kitty.ID.MatchString(id) {
+	n, err := strconv.Atoi(id)
+	if err != nil || n <= 0 {
 		return errors.New("неверный ID окна")
 	}
 	destination := func() (string, error) {
@@ -67,15 +68,16 @@ func PasteImage(id string, c config.Config) error {
 	if !clipPath.MatchString(path) {
 		return fmt.Errorf("неожиданный ответ mktemp на %s", host)
 	}
-	if _, e = command.Run(time.Minute, nil, "scp", "-q", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", f.Name(), host+":"+path); e != nil {
+	scp := append([]string{"scp"}, ssh.ClientArgs()[1:]...)
+	scp = append(scp, "-q", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", f.Name(), host+":"+path)
+	if _, e = command.Run(time.Minute, nil, scp...); e != nil {
 		_, _ = ssh.Script(host, `rm -f -- "$1"`, path)
 		return e
 	}
 	if current, err := destination(); err != nil || current != host {
 		return fmt.Errorf("окно сменило SSH-хост; PNG сохранён на %s в %s", host, path)
 	}
-	n, _ := strconv.Atoi(id)
-	e = driver(c).SendText(n, path)
+	e = (terminal.BuiltinMuxDriver{}).SendText(n, path)
 	if e != nil {
 		return fmt.Errorf("PNG сохранён на %s в %s: %w", host, path, e)
 	}

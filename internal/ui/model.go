@@ -3,7 +3,7 @@ package ui
 import (
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
-	"path/filepath"
+	"path"
 	"slices"
 	"sort"
 	"srv.local/launcher/internal/command"
@@ -55,6 +55,7 @@ type result struct {
 	scannedHost string
 }
 type Model struct {
+	board                                       bool
 	motion                                      motion
 	cfg                                         config.Config
 	path                                        string
@@ -62,6 +63,9 @@ type Model struct {
 	host, project, layout, token                string
 	step                                        wizardStep
 	folder                                      Ref
+	serverSelection                             Ref
+	sessions                                    map[string]serverSessions
+	sessionMarks                                map[Ref]bool
 	marked                                      []string
 	pathInput                                   *pathEditor
 	savingFolder                                bool
@@ -79,7 +83,7 @@ type Model struct {
 }
 
 func New(c config.Config, path string) Model {
-	m := Model{cfg: c, path: path, host: c.Servers[0].Host, project: "~", layout: "Single", token: launcher.Token(), persist: bool(c.Persistent), nodes: map[string]snap{}, catalog: map[string][]config.Project{}}
+	m := Model{cfg: c, path: path, host: c.Servers[0].Host, project: "~", layout: "Single", token: launcher.Token(), persist: bool(c.Persistent), nodes: map[string]snap{}, catalog: map[string][]config.Project{}, sessions: map[string]serverSessions{}, sessionMarks: map[Ref]bool{}}
 	for _, h := range c.Servers {
 		m.catalog[h.Host] = ssh.Projects(h)
 	}
@@ -112,7 +116,7 @@ func snapshot(c config.Config) tea.Cmd {
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				n := snap{meta: ssh.Probe(h)}
-				if n.meta.PID > 0 || h.WebSessions {
+				if n.meta.PID > 0 || h.WebSessions || (!ssh.SupportsControlMaster() && n.meta.Mark == "●") {
 					var e error
 					n.inv, e = ssh.Inspect(h)
 					if e != nil {
@@ -141,7 +145,10 @@ func (m Model) Init() tea.Cmd {
 	if m.picker {
 		return nil
 	}
-	return tea.Batch(snapshot(m.cfg), clock(), nextFrame(m.motion.generation))
+	if m.board {
+		return tea.Batch(func() tea.Msg { return requestSessions{} }, boardClock())
+	}
+	return tea.Batch(snapshot(m.cfg), func() tea.Msg { return requestSessions{} }, clock())
 }
 func (m *Model) refresh() tea.Cmd {
 	if m.polling {
@@ -185,13 +192,16 @@ func (m Model) lives(host string) []Live {
 	for _, v := range m.nodes[host].inv.Sessions {
 		n := v.Name
 		if v.Kind == "worktree" {
-			n = filepath.Base(v.ID)
+			n = path.Base(v.ID)
 		}
 		r = append(r, Live{v.Kind + ":" + v.ID, n, v.Kind, launcher.Window{}, v})
 	}
 	return r
 }
 func (m Model) lookup(r Ref) (Live, bool) {
+	if row, ok := m.session(r); ok {
+		return Live{Key: row.ID, Name: row.Agent, Detail: r.Host + " · " + row.Dir, Remote: ssh.Session{Kind: "managed", ID: row.ID, Name: row.Agent, Dir: row.Dir}}, true
+	}
 	for _, v := range m.lives(r.Host) {
 		if v.Key == r.Key {
 			return v, true
@@ -275,20 +285,23 @@ func (m *Model) openLive(ref Ref) tea.Cmd {
 	p.Job.Dir = item.Remote.Dir
 	p.Job.CreateDir = false
 	if item.Remote.Kind == "web" {
-		p.WebID = item.Remote.ID
+		p.SessionID = item.Remote.ID
 		p.Job.Name = item.Remote.Name
 	} else if item.Remote.Kind == "dtach" {
 		p.Job.Attach = item.Remote.ID
 		p.Job.Name = item.Remote.Name
 	} else {
 		p.Job.Args = nil
-		p.Job.Name = filepath.Base(item.Remote.Dir)
+		p.Job.Name = path.Base(item.Remote.Dir)
 	}
 	return m.job("Open · "+item.Name, false, func() (string, error) { return "", p.Run() })
 }
 func (m *Model) remove(item Live, host string) tea.Cmd {
 	cfg := m.cfg
 	return m.job("Close · "+item.Name, false, func() (string, error) {
+		if item.Remote.Kind == "managed" {
+			return "", ssh.KillSession(host, item.Remote.ID)
+		}
 		if item.Window.ID != 0 {
 			e := launcher.CloseWindow(item.Window.ID)
 			return "", e
@@ -319,6 +332,16 @@ func (m *Model) action(r Ref) tea.Cmd {
 	switch r.Area {
 	case "fleet":
 		m.step = serverStep
+		m.serverSelection = r
+	case "managed", "new-session-row":
+		m.step = serverStep
+		m.serverSelection = r
+	case "new-session":
+		return m.newSession()
+	case "attach-split":
+		return m.openSessions(r, "split")
+	case "attach-current":
+		return m.openSessions(r, "current")
 	case "project":
 		m.step = folderStep
 		m.folder = r
@@ -359,7 +382,7 @@ func (m *Model) action(r Ref) tea.Cmd {
 			}
 		}
 	case "persist":
-		m.persist = !m.persist
+		m.status = "Новые сессии продолжают работать на сервере после отсоединения"
 	case "tree":
 		m.tree = !m.tree
 	case "launch":
@@ -387,7 +410,9 @@ func (m *Model) action(r Ref) tea.Cmd {
 		if item.Remote.Kind == "worktree" {
 			verb = "Удалить worktree"
 		}
-		if item.Remote.Kind == "dtach" {
+		if item.Remote.Kind == "managed" {
+			verb = "Завершить серверную сессию"
+		} else if item.Remote.Kind == "dtach" {
 			verb = "Завершить dtach"
 		}
 		m.modal = &modal{kind: "confirm", title: verb + " · " + item.Name, body: item.Detail, target: r, frozen: item, x: -1, options: []Option{{Label: "Отмена", Target: Ref{Area: "cancel"}}, {Label: "Подтвердить", Target: Ref{Area: "confirmed", Host: r.Host}}}}
@@ -414,6 +439,9 @@ func (m *Model) action(r Ref) tea.Cmd {
 			return v
 		}
 	case "refresh":
+		if m.step == serverStep {
+			return tea.Batch(m.refresh(), m.refreshSessions(true))
+		}
 		host := m.host
 		return m.job("SSH Mux · "+host, false, func() (string, error) { return "", ssh.Ensure(host) })
 	case "preview":
@@ -477,7 +505,7 @@ func (m Model) palette() []Option {
 	for i, v := range m.cfg.Presets {
 		add("Launch "+v.Name, m.host, "launch-agent", m.host, strconv.Itoa(i))
 	}
-	for _, v := range []struct{ s, k string }{{"Launch selected", "launch"}, {"Scan repositories", "scan"}, {"Quick Add", "add"}, {"Quick Exec", "exec"}, {"Refresh fleet", "refresh"}, {"Copy command", "copy"}, {"Full command preview", "preview"}, {"Persistent · toggle", "persist"}, {"Isolated worktree · toggle", "tree"}} {
+	for _, v := range []struct{ s, k string }{{"Launch selected", "launch"}, {"Scan repositories", "scan"}, {"Quick Add", "add"}, {"Quick Exec", "exec"}, {"Refresh fleet", "refresh"}, {"Copy command", "copy"}, {"Full command preview", "preview"}, {"Isolated worktree · toggle", "tree"}} {
 		add(v.s, "action", v.k, m.host, "")
 	}
 	for _, l := range launcher.Layouts {
@@ -538,30 +566,32 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.motion.paused || m.motion.generation != f.generation {
 			return m, nil
 		}
+		m.motion.pending = false
 		m.motion.frame(f.at)
-		return m, nextFrame(m.motion.generation)
+		return m, m.motion.schedule()
 	}
 	before := m.step
 	var old Ref
 	input := false
 	switch msg.(type) {
-	case tea.KeyMsg, tea.MouseMsg:
+	case tea.KeyMsg:
 		input = !m.picker
-		if input {
-			old = m.selected()
-		}
+	case tea.MouseMsg:
+		input = !m.picker && msg.(tea.MouseMsg).Action == tea.MouseActionPress
+	}
+	if input {
+		old = m.selected()
 	}
 	switch v := msg.(type) {
 	case tea.BlurMsg:
 		m.motion.paused = true
+		m.motion.pending = false
 		m.motion.generation++
 	case tea.FocusMsg:
-		if m.motion.paused && !m.picker {
-			m.motion.paused = false
-			cmd = nextFrame(m.motion.generation)
-		}
+		m.motion.paused = false
 	case tea.WindowSizeMsg:
-		m.w, m.h = v.Width, v.Height
+		m.w, m.h = max(0, v.Width), max(0, v.Height)
+		cmd = tea.ClearScreen
 	case tea.MouseMsg:
 		cmd = m.mouse(v)
 	case tea.KeyMsg:
@@ -587,8 +617,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.again = false
 			cmd = m.refresh()
 		}
+	case requestSessions:
+		cmd = m.refreshSessions(false)
+	case boardTick:
+		cmd = tea.Batch(boardClock(), m.refreshSessions(false))
+	case sessionResults:
+		m.receiveSessions(v)
 	case tick:
-		cmd = tea.Batch(clock(), m.refresh())
+		cmd = tea.Batch(clock(), m.refresh(), m.refreshSessions(false))
 	case result:
 		v.body = command.Clean(v.body)
 		m.busy = false
@@ -634,7 +670,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		cmd = m.refresh()
+		cmd = tea.Batch(m.refresh(), m.refreshSessions(true))
 	}
 	if !m.picker {
 		now := time.Now()
@@ -655,7 +691,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.motion.now = now
 		}
 	}
-	return m, cmd
+	return m, tea.Batch(cmd, m.motion.schedule())
 }
 func Run(c config.Config, path string, pick bool) (int, error) {
 	var m Model
@@ -665,6 +701,14 @@ func Run(c config.Config, path string, pick bool) (int, error) {
 		m = New(c, path)
 		m.polling = true
 	}
+	return runModel(m)
+}
+func RunBoard(c config.Config, path string) (int, error) {
+	m := New(c, path)
+	m.board = true
+	return runModel(m)
+}
+func runModel(m Model) (int, error) {
 	p := tea.NewProgram(&m, tea.WithAltScreen(), tea.WithFPS(60), tea.WithReportFocus(), tea.WithMouseCellMotion())
 	last, e := p.Run()
 	if e != nil {

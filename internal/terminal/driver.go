@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
+	"srv.local/launcher/internal/localipc"
 	"strconv"
 	"time"
 )
@@ -27,6 +27,7 @@ type Spec struct {
 	Color, Placement                string
 	Ratio                           float64
 	Title, Host, Dir, Agent, Socket string
+	SessionID                       string
 	Args                            []string
 }
 type Request struct {
@@ -35,6 +36,7 @@ type Request struct {
 	Text    string
 	Specs   []Spec
 	Split   bool
+	Replace bool
 	Ratio   float64
 }
 type Reply struct {
@@ -42,25 +44,7 @@ type Reply struct {
 	ID          int
 	Text, Error string
 }
-type Features struct{ Tabs, Splits, Move, Mouse, Keyboard, Clipboard bool }
-type Driver interface {
-	Name() string
-	Capabilities() Features
-	ListTabs() ([]Tab, error)
-	LaunchTab(...Spec) (int, error)
-	LaunchSplit(...Spec) (int, error)
-	FocusTab(int) error
-	FocusPane(int) error
-	ClosePane(int) error
-	DetachToNewTab(int) error
-	MergeIntoTab(int, int) error
-	HighlightTab(int) error
-	SendText(int, string) error
-	SetTabTitle(int, string) error
-}
 type BuiltinMuxDriver struct{}
-
-var _ Driver = BuiltinMuxDriver{}
 
 func Socket() string { return os.Getenv("SRV_WORKSPACE_SOCKET") }
 func PaneID() int    { n, _ := strconv.Atoi(os.Getenv("SRV_PANE_ID")); return n }
@@ -69,7 +53,7 @@ func Call(r Request) (Reply, error) {
 	if Socket() == "" {
 		return reply, errors.New("команда доступна внутри рабочего пространства srv")
 	}
-	conn, e := net.DialTimeout("unix", Socket(), time.Second)
+	conn, e := localipc.Dial(Socket(), time.Second)
 	if e != nil {
 		return reply, e
 	}
@@ -87,8 +71,6 @@ func action(op string, id, tab int, text string) error {
 	_, e := Call(Request{Op: op, ID: id, Tab: tab, Text: text})
 	return e
 }
-func (BuiltinMuxDriver) Name() string           { return "Built-in Mux" }
-func (BuiltinMuxDriver) Capabilities() Features { return Features{true, true, true, true, true, true} }
 func (BuiltinMuxDriver) ListTabs() ([]Tab, error) {
 	r, e := Call(Request{Op: "list"})
 	return r.Tabs, e
@@ -105,6 +87,10 @@ func (BuiltinMuxDriver) LaunchSplit(s ...Spec) (int, error) {
 	r, e := Call(Request{Op: "launch", Specs: s, Split: true})
 	return r.ID, e
 }
+func (BuiltinMuxDriver) LaunchCurrent(s ...Spec) (int, error) {
+	r, e := Call(Request{Op: "launch", Specs: s, Replace: true})
+	return r.ID, e
+}
 func (BuiltinMuxDriver) FocusTab(t int) error              { return action("focus", 0, t, "") }
 func (BuiltinMuxDriver) DetachToNewTab(i int) error        { return action("detach", i, 0, "") }
 func (BuiltinMuxDriver) MergeIntoTab(i, t int) error       { return action("merge", i, t, "") }
@@ -112,7 +98,7 @@ func (BuiltinMuxDriver) HighlightTab(t int) error          { return action("high
 func (BuiltinMuxDriver) SendText(i int, s string) error    { return action("paste", i, 0, s) }
 func (BuiltinMuxDriver) SetTabTitle(t int, s string) error { return action("title", 0, t, s) }
 func Host() string {
-	for _, v := range [][2]string{{"KITTY_PID", "Kitty"}, {"KITTY_WINDOW_ID", "Kitty"}, {"WEZTERM_PANE", "WezTerm"}, {"WT_SESSION", "Windows Terminal"}, {"GHOSTTY_RESOURCES_DIR", "Ghostty"}, {"ITERM_SESSION_ID", "iTerm2"}, {"ALACRITTY_WINDOW_ID", "Alacritty"}, {"KONSOLE_VERSION", "Konsole"}, {"VTE_VERSION", "VTE"}, {"FOOT_CLIENT_PID", "Foot"}} {
+	for _, v := range [][2]string{{"WEZTERM_PANE", "WezTerm"}, {"WT_SESSION", "Windows Terminal"}, {"GHOSTTY_RESOURCES_DIR", "Ghostty"}, {"ITERM_SESSION_ID", "iTerm2"}, {"ALACRITTY_WINDOW_ID", "Alacritty"}, {"KONSOLE_VERSION", "Konsole"}, {"VTE_VERSION", "VTE"}, {"FOOT_CLIENT_PID", "Foot"}} {
 		if os.Getenv(v[0]) != "" {
 			return v[1]
 		}

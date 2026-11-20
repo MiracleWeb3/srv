@@ -1,53 +1,100 @@
 #!/bin/sh
 set -eu
-case "$(uname -s)/$(uname -m)" in Linux/*|Darwin/*) ;; *) echo "srv supports Linux, WSL and macOS" >&2; exit 1;; esac
-case "$(uname -m)" in x86_64|aarch64|arm64|i?86|armv*|riscv64|ppc64le|s390x) ;; *) echo "Unknown CPU: $(uname -m)" >&2; exit 1;; esac
-if [ -f "./cmd/srv/main.go" ]; then src=$(pwd)
-elif [ -f "$(dirname "$0")/cmd/srv/main.go" ]; then src=$(CDPATH= cd "$(dirname "$0")" && pwd)
-else
- : "${SRV_REPO_URL:?For streamed installation set SRV_REPO_URL to the srv git repository URL}"
- scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT HUP INT TERM
- git clone -q --depth 1 "$SRV_REPO_URL" "$scratch/srv"; src=$scratch/srv
-fi
-command -v go >/dev/null || { echo "Install Go with toolchain auto-download enabled" >&2; exit 1; }
+
+release=https://get.95.133.236.222.sslip.io
+case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=darwin ;;
+    *) printf 'srv: поддерживаются Linux и macOS.\n' >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    arm64|aarch64) arch=arm64 ;;
+    *) printf 'srv: поддерживаются x86-64 и ARM64.\n' >&2; exit 1 ;;
+esac
+asset=srv-$os-$arch
+
+fetch() {
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 "$@"
+}
+
 umask 077
-dest=$HOME/.local/bin/srv
-"$src/build.sh" "$dest"
-case "${SHELL##*/}" in zsh) rc=$HOME/.zshrc;; *) rc=$HOME/.bashrc;; esac
-if ! sh -c 'case ":$PATH:" in *":$HOME/.local/bin:"*) exit 0;; *) exit 1;; esac' || ! grep -F '.local/bin' "$rc" >/dev/null 2>&1; then
- line='export PATH="$HOME/.local/bin:$PATH"'
- grep -Fx "$line" "$rc" >/dev/null 2>&1 || printf '\n%s\n' "$line" >>"$rc"
+bin=$HOME/.local/bin
+dest=$bin/srv
+mkdir -p "$bin"
+download=$(mktemp "$bin/.srv-install.XXXXXXXX")
+trap 'rm -f "$download"' EXIT
+trap 'exit 1' HUP INT TERM
+
+printf 'Загрузка %s…\n' "$asset"
+manifest=$(fetch "$release/SHA256SUMS")
+expected=$(printf '%s\n' "$manifest" | awk -v asset="$asset" '$2 == asset {print $1}')
+case "$expected" in
+    ''|*[!0-9a-f]*) printf 'srv: для пакета нет корректной контрольной суммы.\n' >&2; exit 1 ;;
+esac
+if [ "${#expected}" -ne 64 ]; then
+    printf 'srv: неверная длина SHA-256.\n' >&2
+    exit 1
 fi
-export PATH="$HOME/.local/bin:$PATH"
-conf=${XDG_CONFIG_HOME:-$HOME/.config}
-mkdir -p "$conf/srv" "$HOME/.ssh" "$HOME/.ssh/srv-control"
-chmod 700 "$HOME/.ssh/srv-control"
-[ -e "$conf/srv/config.yaml" ] || cp "$src/config.yaml" "$conf/srv/config.yaml"
-if [ ! -e "$HOME/.ssh/srv-hosts.conf" ]; then
- hosts=$("$dest" hosts | tr '\n' ' ')
- { printf 'Host %s\n' "$hosts"; cat <<'SSH_OPTIONS'
-    ControlMaster auto
-    ControlPersist 30m
-    ControlPath ~/.ssh/srv-control/%C
-    IPQoS lowdelay
-    TCPKeepAlive yes
-    ServerAliveInterval 3
-    ServerAliveCountMax 3
-Host *
-SSH_OPTIONS
- } > "$HOME/.ssh/srv-hosts.conf"
+fetch "$release/$asset" -o "$download"
+if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$download")
+else
+    actual=$(shasum -a 256 "$download")
 fi
-ssh_conf=$HOME/.ssh/config
-if ! grep -Ei '^[[:space:]]*Include[[:space:]].*srv-hosts[.]conf' "$ssh_conf" >/dev/null 2>&1; then
- tmp=$(mktemp "$HOME/.ssh/config.XXXXXX")
- { echo 'Include ~/.ssh/srv-hosts.conf'; echo 'Host *'; [ ! -f "$ssh_conf" ] || cat "$ssh_conf"; } >"$tmp"
- if [ -L "$ssh_conf" ]; then cat "$tmp" >"$ssh_conf"; rm "$tmp"; else mv "$tmp" "$ssh_conf"; fi
+if [ "${actual%% *}" != "$expected" ]; then
+    printf 'srv: контрольная сумма скачанного файла не совпала.\n' >&2
+    exit 1
 fi
-if command -v kitty >/dev/null || [ -d "$conf/kitty" ]; then
- mkdir -p "$conf/kitty"
- cp "$src/srv-ux.conf" "$conf/kitty/srv-ux.conf"
- grep -Fx 'include srv-ux.conf' "$conf/kitty/kitty.conf" >/dev/null 2>&1 || printf '\ninclude srv-ux.conf\n' >>"$conf/kitty/kitty.conf"
+chmod 755 "$download"
+mv -f "$download" "$dest"
+trap - EXIT
+
+# shellcheck disable=SC2016
+path_line='export PATH="$HOME/.local/bin:$PATH"'
+for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+    if ! grep -Fqx "$path_line" "$rc" 2>/dev/null; then
+        printf '\n%s\n' "$path_line" >> "$rc"
+    fi
+done
+
+interactive=false
+if ( : </dev/tty ) 2>/dev/null; then
+    interactive=true
 fi
-"$dest" setup alacritty
-printf '\n◆ SRV   %s\n\n' "$dest"
-"$dest" doctor
+key=$HOME/.ssh/id_ed25519
+if [ ! -e "$key" ] && [ ! -L "$key" ]; then
+    if "$interactive" && command -v ssh-keygen >/dev/null 2>&1 && [ ! -e "$key.pub" ] && [ ! -L "$key.pub" ]; then
+        printf 'Создать SSH-ключ Ed25519? [y/N] ' >/dev/tty
+        if IFS= read -r answer </dev/tty; then
+            case "$answer" in
+                [Yy]|[Yy][Ee][Ss]|[Дд]|[Дд][Аа])
+                    mkdir -p "$HOME/.ssh"
+                    if ssh-keygen -t ed25519 -f "$key" </dev/tty >/dev/tty 2>&1; then
+                        printf 'Публичный ключ: %s.pub\n' "$key"
+                    else
+                        printf 'SSH-ключ не создан. Можно продолжить с уже настроенным доступом.\n' >&2
+                    fi
+                    ;;
+            esac
+        fi
+    else
+        printf 'Ключ %s отсутствует. При необходимости создайте его командой ssh-keygen -t ed25519.\n' "$key"
+    fi
+fi
+
+cfg=${XDG_CONFIG_HOME:-$HOME/.config}/srv/config.yaml
+first=false
+if "$interactive" && [ ! -e "$cfg" ] && [ ! -L "$cfg" ]; then
+    "$dest" init </dev/tty >/dev/tty
+    first=true
+fi
+
+printf '\n◆ srv установлен в %s\n' "$dest"
+if ! "$dest" doctor; then
+    printf 'srv doctor сообщил о проблеме в настройках.\n' >&2
+fi
+if "$first"; then
+    exec "$dest" </dev/tty >/dev/tty
+fi
+printf 'Запуск: %s или команда srv в новом терминале.\n' "$dest"

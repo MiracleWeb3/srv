@@ -7,12 +7,13 @@ import (
 	"gopkg.in/yaml.v3"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"srv.local/launcher/internal/agents"
 	"strings"
-	"syscall"
 	"unicode"
 )
 
@@ -69,15 +70,17 @@ func (p Persistence) MarshalYAML() (any, error) {
 }
 
 type Config struct {
-	Theme      string      `yaml:"theme,omitempty"`
-	Persistent Persistence `yaml:"persistent"`
-	Servers    []Server    `yaml:"servers"`
-	Presets    []Preset    `yaml:"presets"`
+	CopyOnSelect bool        `yaml:"copy_on_select"`
+	FullAccess   bool        `yaml:"full_access,omitempty"`
+	Theme        string      `yaml:"theme,omitempty"`
+	Persistent   Persistence `yaml:"persistent"`
+	Servers      []Server    `yaml:"servers"`
+	Presets      []Preset    `yaml:"presets"`
 }
 
 var Alias = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$`)
 var rgb = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
-var Themes = []string{"catppuccin-mocha", "tokyo-night", "rose-pine", "gruvbox"}
+var Themes = []string{"auto", "catppuccin-mocha", "tokyo-night", "rose-pine", "gruvbox"}
 
 func Valid(s string) bool { return strings.IndexFunc(s, unicode.IsControl) < 0 }
 
@@ -110,7 +113,7 @@ func (h Server) IsPinned(dir string) bool {
 // RemoteHomeKey also identifies absolute paths inside the scanned user's HOME.
 func RemoteHomeKey(dir, home string) string {
 	key := DirKey(dir)
-	if home != "" && filepath.IsAbs(home) {
+	if home != "" && path.IsAbs(home) {
 		if key == home {
 			return "~"
 		}
@@ -122,6 +125,9 @@ func RemoteHomeKey(dir, home string) string {
 }
 func DefaultPath() string {
 	d := os.Getenv("XDG_CONFIG_HOME")
+	if d == "" && runtime.GOOS == "windows" {
+		d, _ = os.UserConfigDir()
+	}
 	if d == "" {
 		home, _ := os.UserHomeDir()
 		d = filepath.Join(home, ".config")
@@ -136,7 +142,7 @@ func (h Server) Repos() []Project {
 	if dir == "" {
 		dir = "~"
 	}
-	return []Project{{Name: filepath.Base(dir), Dir: dir}}
+	return []Project{{Name: path.Base(dir), Dir: dir}}
 }
 func (c Config) Host(alias string) (Server, bool) {
 	for _, h := range c.Servers {
@@ -147,7 +153,7 @@ func (c Config) Host(alias string) (Server, bool) {
 	return Server{}, false
 }
 func decode(b []byte) (Config, error) {
-	c := Config{Persistent: true}
+	c := Config{Persistent: true, CopyOnSelect: true}
 	d := yaml.NewDecoder(bytes.NewReader(b))
 	d.KnownFields(true)
 	if e := d.Decode(&c); e != nil {
@@ -255,7 +261,7 @@ func decode(b []byte) (Config, error) {
 		}
 		for _, preset := range c.Presets {
 			if preset.Dir != "" && !seenDirs[preset.Dir] {
-				projects = append(projects, Project{Name: filepath.Base(preset.Dir), Dir: preset.Dir})
+				projects = append(projects, Project{Name: path.Base(preset.Dir), Dir: preset.Dir})
 				seenDirs[preset.Dir] = true
 			}
 		}
@@ -365,7 +371,7 @@ func WithLock(path string, fn func() error) error {
 		return e
 	}
 	defer lock.Close()
-	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); e != nil {
+	if e = lockFile(lock); e != nil {
 		return e
 	}
 	return fn()
