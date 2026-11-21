@@ -18,7 +18,7 @@ func TestActivePaneDividerFollowsFocus(t *testing.T) {
 	divider := func() (fg any, faint bool) {
 		m.layout()
 		m.renderFrame()
-		c := m.front[1][20]
+		c := m.front[topBarHeight][20]
 		if c.Content != "│" {
 			t.Fatalf("no divider at 20: %q", c.Content)
 		}

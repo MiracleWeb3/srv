@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const topBarHeight = 1
+const topBarHeight = 3 // controls, tabs, then a blank gap above the panes
 
 type frame []uv.Line
 
@@ -42,9 +42,9 @@ func (f frame) styled(x, y int, s string, style uv.Style) {
 }
 
 type target struct {
-	x, end int
-	action string
-	index  int
+	x, end, y int
+	action    string
+	index     int
 }
 
 func clean(s string) string { return strings.Join(strings.Fields(command.Clean(s)), " ") }
@@ -64,7 +64,15 @@ func (m *engine) bar(f frame) {
 	button := func(x int, s, act string, i int, style uv.Style) int {
 		f.styled(x, 0, s, style)
 		end := x + ansi.StringWidth(s)
-		m.hit = append(m.hit, target{x, end, act, i})
+		m.hit = append(m.hit, target{x, end, 0, act, i})
+		return end
+	}
+	// One row for the global controls, a second for the tabs: tabs squeeze
+	// against the bar otherwise, and a two-row strip stays clickable.
+	barButton := func(x int, s, act string, i int, style uv.Style) int {
+		f.styled(x, 1, s, style)
+		end := x + ansi.StringWidth(s)
+		m.hit = append(m.hit, target{x, end, 1, act, i})
 		return end
 	}
 	x := button(0, " ◆ SRV ", "wizard", 0, control) + 1
@@ -96,7 +104,11 @@ func (m *engine) bar(f frame) {
 	status = ansi.Truncate(clean(status), max(0, min(width/3, end-x)), "…")
 	end -= ansi.StringWidth(status)
 	f.styled(end, 0, status, uv.Style{Fg: chrome.fg})
-	start := max(0, m.current-(max(1, (end-x-4)/15)-1))
+	// Tabs get their own row, from the left edge, over a filled strip so the
+	// row reads as a bar instead of trailing off into blank space.
+	tabEnd, x := width, 0
+	f.styled(0, 1, strings.Repeat(" ", max(0, width-1)), uv.Style{Bg: chrome.shade(.03)})
+	start := max(0, m.current-(max(1, (tabEnd-4)/16)-1))
 	for i := start; i < len(m.tabs); i++ {
 		t := m.tabs[i]
 		style := normal
@@ -107,16 +119,19 @@ func (m *engine) bar(f frame) {
 			style = selected
 			style.Underline = uv.UnderlineSingle
 		}
-		avail := min(25, end-x-6)
+		avail := min(26, tabEnd-x-6)
 		if avail < 4 {
 			break
 		}
-		label := ansi.Truncate(fmt.Sprintf(" %d %s", i+1, clean(t.title())), avail, "…")
-		x = button(x, label, "tab", i, style)
-		x = button(x, " × ", "close", i, style) + 1
+		label := ansi.Truncate(fmt.Sprintf(" %d %s ", i+1, clean(t.title())), avail-1, "…")
+		x = barButton(x, label, "tab", i, style)
+		x = barButton(x, "× ", "close", i, style)
+		if x < tabEnd {
+			x = barButton(x, "│", "none", 0, uv.Style{Fg: chrome.shade(.12)}) + 1
+		}
 	}
-	if x+3 <= end {
-		button(x, " + ", "new", 0, control)
+	if x+3 <= tabEnd {
+		barButton(x, "＋", "new", 0, control)
 	}
 }
 func (m *engine) paint(f frame, p *pane) {

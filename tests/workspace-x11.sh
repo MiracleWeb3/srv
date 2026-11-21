@@ -49,11 +49,12 @@ check 'length==1 and (.[0].Panes|length)==4'
 before=$(state); ids=$(jq -c '[.[].Panes[].PID]|sort' <<<"$before")
 w=$(jq '.[0].Panes[0].Width' <<<"$before")
 h=$(jq '.[0].Panes[0].Height' <<<"$before")
+by=$(jq '.[0].Panes[0].Y + .[0].Panes[0].Height' <<<"$before")
 mouse "$w" 5; xdotool mousedown 1; mouse "$((w+9))" 5; xdotool mouseup 1
 check ".[0].Panes[0].Width >= $((w+5))"
-mouse 6 "$((h+1))"; xdotool mousedown 1; mouse 6 "$((h+4))"; xdotool mouseup 1
+mouse 6 "$by"; xdotool mousedown 1; mouse 6 "$((by+3))"; xdotool mouseup 1
 check ".[0].Panes[0].Height >= $((h+2))"
-mouse 6 4; xdotool click 1
+mouse 6 5; xdotool click 1
 xdotool key alt+z; check '.[0].Zoom'; xdotool key alt+z; check '.[0].Zoom==false'
 xdotool key shift+Return ctrl+Return ctrl+c
 first=$(jq '.[0].Panes[0].ID' <<<"$before")
@@ -63,12 +64,12 @@ import pathlib,sys
 data=pathlib.Path(sys.argv[1]).read_bytes()
 assert b'\x1b\r\x1b\r\x03' in data, repr(data)
 PY_CHECK
-LC_ALL=C grep -aFq $'\033[<0;7;4M' "$root/input-$first"
-mouse 6 4; xdotool click 3; mouse 10 9; xdotool click 1
+LC_ALL=C grep -aFq $'\033[<0;7;3M' "$root/input-$first"
+mouse 6 5; xdotool click 3; xdotool key j j j j Return
 check 'length==2 and (.[1].Panes|length)==1'
-mouse 6 4; xdotool click 3; mouse 10 9; xdotool click 1
-mouse 10 5; check '.[0].Highlight==true'
-xdotool click 1; check 'length==1 and (.[0].Panes|length)==4 and .[0].Highlight==false'
+mouse 6 5; xdotool click 3; xdotool key j j j j Return
+check '.[0].Highlight==true'
+xdotool key Return; check 'length==1 and (.[0].Panes|length)==4 and .[0].Highlight==false'
 test "$ids" = "$(state | jq -c '[.[].Panes[].PID]|sort')"
 for n in 5 6; do "$srv" split -- "$root/probe"; done
 check 'length==1 and (.[0].Panes | length)==6 and ([.[0].Panes[].X]|unique|length)==3 and ([.[0].Panes[].Y]|unique|length)==2'
@@ -83,7 +84,7 @@ chmod +x "$root/selection"
 "$srv" tab -- "$root/selection"
 check 'length==2'
 sleep .25
-mouse 0 1; xdotool mousedown 1; mouse 9 1; xdotool mouseup 1
+mouse 0 3; xdotool mousedown 1; mouse 9 3; xdotool mouseup 1
 if [[ ${SRV_COPY_MODE:-auto} == key ]]; then xdotool key ctrl+shift+c; fi
 for ((i=0;i<30;i++)); do
   if [[ $(timeout 0.3 xclip -selection clipboard -o 2>/dev/null || :) == SelectThis ]]; then break; fi

@@ -34,19 +34,25 @@ func (m Model) drawBoard(c *canvas) {
 			label = "Активных сессий пока нет"
 		}
 		c.put(1, 2, label)
+		c.put(1, c.h-1, "N Новая сессия   Alt+S Полный выбор   Esc Назад")
+		c.target(rect{0, c.h - 1, 16, 1}, Ref{Area: "new-session-row"})
 		return
 	}
 	cols := m.gridColumns(len(rows))
-	height := min(12, max(4, c.h-2))
+	height := min(16, max(4, c.h-4))
 	visible := cols * max(1, (c.h-2)/height)
 	selected := m.boardIndex(rows)
 	page := selected / visible * visible
 	width := max(1, min(66, (c.w-cols+1)/cols))
 	startX := max(0, (c.w-cols*width-(cols-1))/2)
+	// Cards sit in the middle of the screen instead of hugging the title and
+	// leaving a dead band above the footer.
+	count := min(visible, len(rows)-page)
+	top := max(1, 1+(c.h-2-(count+cols-1)/cols*height)/2)
 	for i := page; i < min(page+visible, len(rows)); i++ {
 		o := rows[i]
 		s, _ := m.session(o.Target)
-		x, y := startX+(i-page)%cols*(width+1), 1+(i-page)/cols*height
+		x, y := startX+(i-page)%cols*(width+1), top+(i-page)/cols*height
 		r := rect{x, y, width, height}
 		name := command.Clean(projectName(s.Dir) + " · " + s.Agent)
 		c.frame(r, "", i == selected)
@@ -64,7 +70,7 @@ func (m Model) drawBoard(c *canvas) {
 	}
 	target := rows[selected].Target
 	session, _ := m.session(target)
-	c.put(1, c.h-1, fmt.Sprintf("▸ %d/%d  %s · %s   ↑↓←→ Выбор   Enter Открыть   Esc Назад", selected+1, len(rows), target.Host, compactPath(command.Clean(session.Dir), max(8, c.w-62))))
+	c.put(1, c.h-1, fmt.Sprintf("▸ %d/%d  %s · %s   1–9 Открыть   ↑↓←→ Выбор   Enter   Esc Назад", selected+1, len(rows), target.Host, compactPath(command.Clean(session.Dir), max(8, c.w-62))))
 }
 
 func (m *Model) boardKey(e tea.KeyMsg) tea.Cmd {
@@ -74,9 +80,25 @@ func (m *Model) boardKey(e tea.KeyMsg) tea.Cmd {
 		return tea.Quit
 	}
 	if len(rows) == 0 {
+		switch k {
+		case "n", "enter":
+			m.board, m.step = false, serverStep
+			return m.newSession()
+		case "s":
+			m.board, m.step = false, serverStep
+			return nil
+		case "r":
+			return m.refreshSessions(true)
+		}
 		return nil
 	}
 	i := m.boardIndex(rows)
+	if len(k) == 1 && k[0] >= '1' && k[0] <= '9' && int(k[0]-'1') < len(rows) {
+		// The digit opens straight away: from the grid the number is the
+		// quickest way into window 1, not just a cursor move.
+		m.serverSelection = rows[k[0]-'1'].Target
+		return m.openSessions(m.serverSelection, "tab")
+	}
 	switch k {
 	case "enter":
 		return m.openSessions(rows[i].Target, "tab")

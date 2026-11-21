@@ -289,6 +289,17 @@ func (m *engine) key(raw []byte, pasted bool) {
 				m.pasteClipboard(p)
 			}
 			return
+		case (code == 'w' || code == 'W') && (mod == 5 || mod == 6) && !m.showWizard && m.menu == nil:
+			if event == 3 {
+				return
+			}
+			if p != nil {
+				m.dismissPane(p)
+				m.focusAfterExit()
+				m.layout()
+				m.notice("✕ Панель закрыта")
+			}
+			return
 		case (code == 'c' || code == 'C') && mod == 5:
 			if event == 3 {
 				return
@@ -431,7 +442,6 @@ func (m *engine) scrollToInput(p *pane) {
 	}
 }
 func (m *engine) mouse(b, x, y int, release bool) {
-	DEBUG("mouse b=%d x=%d y=%d rel=%v sel=%v", b, x, y, release, m.selection != nil)
 	const wheel, ctrl = 64, 16
 	if b&wheel != 0 && b&ctrl != 0 || m.showWizard && b&32 != 0 {
 		return
@@ -466,9 +476,9 @@ func (m *engine) mouse(b, x, y int, release bool) {
 		cuts := t.xcuts
 		size := m.width
 		if d.horizontal {
-			frac = float64(y) / float64(max(1, m.height-1))
+			frac = float64(y-topBarHeight) / float64(max(1, m.height-topBarHeight))
 			cuts = t.ycuts
-			size = m.height - 1
+			size = m.height - topBarHeight
 		}
 		if d.index >= len(cuts) {
 			m.drag = nil
@@ -495,36 +505,38 @@ func (m *engine) mouse(b, x, y int, release bool) {
 		m.dragSelection(x, y, release)
 		return
 	}
-	if y == 0 {
-		if press && left {
-			for _, h := range m.hit {
-				if x >= h.x && x < h.end {
-					if m.showWizard && h.action != "wizard" && h.action != "grid" {
-						return
-					}
-					switch h.action {
-					case "wizard":
-						m.add = false
-						m.wizardToggle()
-					case "grid":
-						m.add = false
-						m.toggleWizard(true)
-					case "new":
-						m.hideWizard()
-						m.add = false
-						m.wizardToggle()
-					case "tab":
-						m.current = h.index
-						m.hideWizard()
-						m.layout()
-					case "close":
-						m.closeTab(h.index)
-					case "copy-selection":
-						m.copySelection()
-					}
-					break
-				}
+	if y < topBarHeight {
+		if !press || !left {
+			return
+		}
+		for _, h := range m.hit {
+			if y != h.y || x < h.x || x >= h.end {
+				continue
 			}
+			if m.showWizard && h.action != "wizard" && h.action != "grid" {
+				return
+			}
+			switch h.action {
+			case "wizard":
+				m.add = false
+				m.wizardToggle()
+			case "grid":
+				m.add = false
+				m.toggleWizard(true)
+			case "new":
+				m.hideWizard()
+				m.add = false
+				m.wizardToggle()
+			case "tab":
+				m.current = h.index
+				m.hideWizard()
+				m.layout()
+			case "close":
+				m.closeTab(h.index)
+			case "copy-selection":
+				m.copySelection()
+			}
+			return
 		}
 		return
 	}
@@ -541,8 +553,8 @@ func (m *engine) mouse(b, x, y int, release bool) {
 					return
 				}
 			}
-			for i, edge := range edges(m.height-1, t.ycuts)[1 : len(t.ycuts)+1] {
-				if y == edge {
+			for i, edge := range edges(m.height-topBarHeight, t.ycuts)[1 : len(t.ycuts)+1] {
+				if y == edge+topBarHeight-1 {
 					m.drag = &divider{true, i}
 					return
 				}
@@ -664,7 +676,6 @@ func (m *engine) dragSelection(x, y int, release bool) {
 		sel.dragging = false
 		sel.nextScroll = time.Time{}
 		sel.text = m.selected()
-		DEBUG("release start=%v end=%v text=%q", sel.start, sel.end, sel.text)
 		if m.copyOnSelect && sel.end != sel.start {
 			m.copySelection()
 		}
@@ -679,7 +690,6 @@ func (m *engine) dragSelection(x, y int, release bool) {
 // agent, so srv's own copy still has the range.
 func (m *engine) mirror(p *pane, x, y int, press, release bool) {
 	sel := m.selection
-	DEBUG("mirror press=%v release=%v sel=%v", press, release, sel != nil)
 	if sel != nil && sel.dragging && sel.pane == p.id {
 		m.dragSelection(x, y, release)
 		return

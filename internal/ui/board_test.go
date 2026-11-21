@@ -51,3 +51,30 @@ func TestBoardFocusIsVisibleWithAutoTheme(t *testing.T) {
 		t.Fatal("focus did not visibly move to the second same-named session")
 	}
 }
+
+func TestBoardDigitOpens(t *testing.T) {
+	m := fixture(t)
+	m.board, m.w, m.h = true, 100, 25
+	m.sessions[m.host] = serverSessions{rows: []sessionwire.Info{
+		{ID: strings.Repeat("a", 32), Agent: "claude", Dir: "/opt/one", Started: time.Now().UnixMilli()},
+		{ID: strings.Repeat("b", 32), Agent: "claude", Dir: "/opt/two", Started: time.Now().UnixMilli()},
+	}}
+	if cmd := m.boardKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")}); cmd == nil || !m.busy {
+		t.Fatal("digit did not open the second card")
+	}
+	if m.serverSelection.Key != strings.Repeat("b", 32) {
+		t.Fatalf("opened %q", m.serverSelection.Key)
+	}
+}
+
+func TestEmptyBoardOffersNewSession(t *testing.T) {
+	m := fixture(t)
+	m.board, m.w, m.h = true, 80, 20
+	if !strings.Contains(ansi.Strip(m.View()), "N Новая сессия") {
+		t.Fatal("empty board offers no way out")
+	}
+	m.boardKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})
+	if m.board || m.step != serverStep {
+		t.Fatal("N did not leave the board")
+	}
+}

@@ -123,19 +123,19 @@ func TestScrolledViewportWhenHistoryIsFull(t *testing.T) {
 }
 
 func TestCtrlWheelIsNotSentToPTYOrUsedForHistory(t *testing.T) {
-	p := &pane{area: rect{0, 1, 20, 3}, vt: vt.NewEmulator(20, 3), input: make(chan []byte, 2), modes: map[int]bool{1000: true, 1006: true}}
+	p := &pane{area: rect{0, topBarHeight, 20, 3}, vt: vt.NewEmulator(20, 3), input: make(chan []byte, 2), modes: map[int]bool{1000: true, 1006: true}}
 	m := &engine{tabs: []*tab{{panes: []*pane{p}}}}
 	p.writeOutput([]byte("1\r\n2\r\n3\r\n"), false)
-	m.key([]byte("\x1b[<80;2;2M"), false)
+	m.key([]byte("\x1b[<80;2;4M"), false)
 	if len(p.input) != 0 {
 		t.Fatal("Ctrl+wheel reached the child")
 	}
 	p.modes = nil
-	m.key([]byte("\x1b[<80;2;2M"), false)
+	m.key([]byte("\x1b[<80;2;4M"), false)
 	if p.scroll != 0 {
 		t.Fatal("Ctrl+wheel scrolled the mux")
 	}
-	m.key([]byte("\x1b[<64;2;2M"), false)
+	m.key([]byte("\x1b[<64;2;4M"), false)
 	if p.scroll == 0 {
 		t.Fatal("ordinary wheel was ignored")
 	}

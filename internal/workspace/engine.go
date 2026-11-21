@@ -284,7 +284,7 @@ func edges(size int, cut []float64) []int {
 // 80-column terminal. Very small terminals use the launcher's compact view.
 func (m *engine) wizardArea() rect {
 	if m.gridWizard {
-		return rect{1, 1, max(1, m.width-2), max(1, m.height-2)}
+		return rect{1, topBarHeight, max(1, m.width-2), max(1, m.height-topBarHeight)}
 	}
 	h := max(1, m.height-topBarHeight)
 	w := max(1, min(96, m.width-2*max(2, m.width/10)))
