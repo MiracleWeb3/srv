@@ -27,6 +27,18 @@ func (p *palette) report(s string) bool {
 	return true
 }
 
+// dim pulls a colour towards the background, so a text cell can be faded
+// without relying on the faint attribute, which some terminals ignore.
+func (p palette) dim(c color.Color) color.Color {
+	if c == nil || p.bg == nil {
+		return c
+	}
+	r, g, b, _ := c.RGBA()
+	br, bg, bb, _ := p.bg.RGBA()
+	mix := func(v, back uint32) uint8 { return uint8((float64(v>>8)*.35 + float64(back>>8)*.65)) }
+	return color.RGBA{R: mix(r, br), G: mix(g, bg), B: mix(b, bb), A: 255}
+}
+
 func (p palette) shade(amount float64) color.Color {
 	if p.bg == nil {
 		return nil

@@ -269,16 +269,11 @@ func (m *engine) compose(f frame) {
 			if t.zoom && v != t.active() {
 				continue
 			}
-			a := v.area
-			// The active pane keeps its host colour on the divider; inactive
-			// panes fade out, so a split always shows which pane has focus.
-			style := uv.Style{Attrs: uv.AttrFaint}
-			if v == t.active() {
-				style = uv.Style{Fg: hostColor(v), Attrs: uv.AttrBold}
-				if style.Fg == nil {
-					style.Fg = m.palette.fg
-				}
-			}
+			a, active := v.area, v == t.active()
+			// Every divider is a faint single rule first; the active pane then
+			// gets its own bright edge drawn over them, so focus is visible on
+			// both sides of a split and does not depend on the host colour.
+			style := uv.Style{Fg: m.palette.dim(m.palette.fg)}
 			if a.x+a.w < m.width {
 				for y := a.y; y < a.y+a.h; y++ {
 					f.styled(a.x+a.w, y, "│", style)
@@ -291,6 +286,38 @@ func (m *engine) compose(f frame) {
 				m.paint(f, m.overlay)
 			} else {
 				m.paint(f, v)
+			}
+			if !active {
+				for y := a.y; y < a.y+a.h && y < len(f); y++ {
+					for x := a.x; x < a.x+a.w && x < len(f[y]); x++ {
+						if f[y][x].Width > 0 {
+							f[y][x].Style.Fg = m.palette.dim(f[y][x].Style.Fg)
+							f[y][x].Style.Attrs |= uv.AttrFaint
+						}
+					}
+				}
+			}
+		}
+		if v := t.active(); v != nil {
+			a := v.area
+			style := uv.Style{Fg: hostColor(v), Attrs: uv.AttrBold}
+			if style.Fg == nil {
+				style.Fg = m.palette.fg
+			}
+			for x := max(0, a.x-1); x <= min(m.width-1, a.x+a.w); x++ {
+				for _, y := range []int{a.y - 1, a.y + a.h} {
+					if y >= topBarHeight && y < m.height {
+						f.styled(x, y, "─", style)
+					}
+				}
+			}
+			for y := a.y; y < a.y+a.h; y++ {
+				if a.x > 0 {
+					f.styled(a.x-1, y, "│", style)
+				}
+				if a.x+a.w < m.width {
+					f.styled(a.x+a.w, y, "│", style)
+				}
 			}
 		}
 	} else if !m.showWizard && m.height > topBarHeight {
