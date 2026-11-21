@@ -57,9 +57,9 @@ func (m *engine) bar(f frame) {
 	chrome := m.palette
 	normal := uv.Style{}
 	control := uv.Style{Fg: chrome.fg, Bg: chrome.shade(.06), Attrs: uv.AttrBold}
-	selected := uv.Style{Fg: chrome.fg, Bg: chrome.shade(.12), Attrs: uv.AttrBold}
+	selected := uv.Style{Fg: chrome.fg, Bg: chrome.shade(.20), Attrs: uv.AttrBold}
 	if selected.Bg == nil {
-		selected.Underline = uv.UnderlineSingle
+		selected.Attrs |= uv.AttrReverse
 	}
 	button := func(x int, s, act string, i int, style uv.Style) int {
 		f.styled(x, 0, s, style)
@@ -111,9 +111,11 @@ func (m *engine) bar(f frame) {
 	start := max(0, m.current-(max(1, (tabEnd-4)/16)-1))
 	for i := start; i < len(m.tabs); i++ {
 		t := m.tabs[i]
-		style := normal
-		if t == m.activeTab() && !m.showWizard {
-			style = selected
+		style, marker := normal, " "
+		// The current tab keeps its marker even while the wizard covers the
+		// panes, so the bar always says which one is active.
+		if t == m.activeTab() {
+			style, marker = selected, "▌"
 		}
 		if t.id == m.highlight {
 			style = selected
@@ -123,7 +125,7 @@ func (m *engine) bar(f frame) {
 		if avail < 4 {
 			break
 		}
-		label := ansi.Truncate(fmt.Sprintf(" %d %s ", i+1, clean(t.title())), avail-1, "…")
+		label := ansi.Truncate(fmt.Sprintf("%s%d %s ", marker, i+1, clean(t.title())), avail-1, "…")
 		x = barButton(x, label, "tab", i, style)
 		x = barButton(x, "× ", "close", i, style)
 		if x < tabEnd {
