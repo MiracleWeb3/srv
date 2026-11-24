@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"gopkg.in/yaml.v3"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -24,6 +25,8 @@ type Project struct {
 type Server struct {
 	WebSessions bool      `yaml:"web_sessions,omitempty"`
 	Host        string    `yaml:"host"`
+	URL         string    `yaml:"url,omitempty"`
+	Token       string    `yaml:"token,omitempty"`
 	Group       string    `yaml:"group,omitempty"`
 	Color       string    `yaml:"color"`
 	Dir         string    `yaml:"dir,omitempty"`
@@ -32,6 +35,21 @@ type Server struct {
 	Hidden      []string  `yaml:"hidden_dirs,omitempty"`
 	Roots       []string  `yaml:"scan_roots,omitempty"`
 	Ports       []int     `yaml:"ports,omitempty"`
+}
+
+func (h Server) IsNode() bool {
+	return strings.TrimSpace(h.URL) != "" && strings.TrimSpace(h.Token) != ""
+}
+
+func validNodeURL(raw string) bool {
+	if !Valid(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
 }
 type Preset struct {
 	Agent   string   `yaml:"agent,omitempty"`
@@ -201,6 +219,12 @@ func decode(b []byte) (Config, error) {
 		if !Alias.MatchString(h.Host) || seen[strings.ToLower(h.Host)] || !rgb.MatchString(h.Color) || !Valid(h.Dir) || !Valid(h.Group) {
 			return c, fmt.Errorf("проверьте алиас, цвет, группу и уникальность %q", h.Host)
 		}
+		if h.URL != "" && !validNodeURL(h.URL) {
+			return c, fmt.Errorf("некорректный URL узла %q", h.Host)
+		}
+		if h.Token != "" && !Valid(h.Token) {
+			return c, fmt.Errorf("некорректный токен узла %q", h.Host)
+		}
 		seen[strings.ToLower(h.Host)] = true
 		if h.Group == "" {
 			h.Group = "FLEET"
@@ -365,7 +389,130 @@ func EnableWebSessions(path, host string) error {
 	return e
 }
 
+func lookupField(parent *yaml.Node, key string) *yaml.Node {
+	for i := 0; i < len(parent.Content); i += 2 {
+		if parent.Content[i].Value == key {
+			return parent.Content[i+1]
+		}
+	}
+	return nil
+}
+
+var nodePalette = []string{"#89b4fa", "#a6e3a1", "#cba6f7", "#f9e2af", "#f38ba8", "#94e2d5"}
+
+// UpsertNode adds or updates an HTTPS/WS node entry in config.yaml, preserving
+// existing servers, presets, and unrelated YAML fields, and writes mode 0600.
+func UpsertNode(path string, srv Server) error {
+	srv.Host = strings.TrimSpace(srv.Host)
+	srv.URL = strings.TrimRight(strings.TrimSpace(srv.URL), "/")
+	srv.Token = strings.TrimSpace(srv.Token)
+	if !Alias.MatchString(srv.Host) {
+		return fmt.Errorf("некорректный алиас %q", srv.Host)
+	}
+	if !srv.IsNode() || !validNodeURL(srv.URL) || !Valid(srv.Token) {
+		return fmt.Errorf("для узла %q требуются корректные url и token", srv.Host)
+	}
+	if srv.Color != "" && !rgb.MatchString(srv.Color) {
+		return fmt.Errorf("некорректный цвет %q", srv.Color)
+	}
+	return WithLock(path, func() error {
+		b, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			if srv.Color == "" {
+				srv.Color = nodePalette[0]
+			}
+			fresh := Config{
+				CopyOnSelect: true,
+				Persistent:   true,
+				Theme:        Themes[0],
+				Servers:      []Server{srv},
+			}
+			for _, a := range agents.Defaults() {
+				fresh.Presets = append(fresh.Presets, Preset{Name: a.Name, Command: a.Command})
+			}
+			out, err := yaml.Marshal(&fresh)
+			if err != nil {
+				return err
+			}
+			if _, err := decode(out); err != nil {
+				return err
+			}
+			return Atomic(path, out)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := decode(b); err != nil {
+			return err
+		}
+		var doc yaml.Node
+		if err := yaml.Unmarshal(b, &doc); err != nil {
+			return err
+		}
+		if len(doc.Content) == 0 {
+			return errors.New("пустой конфиг")
+		}
+		list := field(doc.Content[0], "servers")
+		updated := false
+		for _, node := range list.Content {
+			if node.Kind != yaml.MappingNode {
+				continue
+			}
+			hostNode := lookupField(node, "host")
+			if hostNode == nil || !strings.EqualFold(hostNode.Value, srv.Host) {
+				continue
+			}
+			if err := field(node, "host").Encode(srv.Host); err != nil {
+				return err
+			}
+			if err := field(node, "url").Encode(srv.URL); err != nil {
+				return err
+			}
+			if err := field(node, "token").Encode(srv.Token); err != nil {
+				return err
+			}
+			if srv.Color != "" {
+				if err := field(node, "color").Encode(srv.Color); err != nil {
+					return err
+				}
+			} else if lookupField(node, "color") == nil {
+				if err := field(node, "color").Encode(nodePalette[0]); err != nil {
+					return err
+				}
+			}
+			if srv.Group != "" {
+				if err := field(node, "group").Encode(srv.Group); err != nil {
+					return err
+				}
+			}
+			updated = true
+			break
+		}
+		if !updated {
+			if srv.Color == "" {
+				srv.Color = nodePalette[len(list.Content)%len(nodePalette)]
+			}
+			var n yaml.Node
+			if err := n.Encode(srv); err != nil {
+				return err
+			}
+			list.Content = append(list.Content, &n)
+		}
+		out, err := yaml.Marshal(&doc)
+		if err != nil {
+			return err
+		}
+		if _, err := decode(out); err != nil {
+			return err
+		}
+		return Atomic(path, out)
+	})
+}
+
 func WithLock(path string, fn func() error) error {
+	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+		return e
+	}
 	lock, e := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
 		return e
@@ -419,8 +566,10 @@ func Atomic(path string, b []byte) error {
 		return e
 	}
 	defer os.Remove(f.Name())
-	if _, e = f.Write(b); e == nil {
-		e = f.Sync()
+	if e = f.Chmod(0600); e == nil {
+		if _, e = f.Write(b); e == nil {
+			e = f.Sync()
+		}
 	}
 	ce := f.Close()
 	if e != nil {

@@ -12,6 +12,7 @@ import (
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/diagnostic"
 	"srv.local/launcher/internal/launcher"
+	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/ptyio"
 	"srv.local/launcher/internal/setup"
 	"srv.local/launcher/internal/ssh"
@@ -35,6 +36,10 @@ func run(args []string) (int, error) {
 		return 0, web.Run(args)
 	case "deploy-web":
 		return 0, web.Deploy(args)
+	case "join":
+		return 0, nodeclient.Join(args, config.DefaultPath(), os.Stdout)
+	case "access":
+		return 0, nodeclient.AccessCLI(args, config.DefaultPath(), os.Stdout)
 	case "pick":
 		return ui.Run(config.Config{}, "", true)
 	case "menu":
@@ -154,7 +159,7 @@ func run(args []string) (int, error) {
 		}
 		return ui.Run(c, path, false)
 	case "--help", "-h":
-		fmt.Println("srv [start] [-- command ...] · init · session list|create|attach|kill · web [setup|pair|ls|new|attach|close] · deploy-web HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
+		fmt.Println("srv [start] [-- command ...] · init · join <link> [--alias name] · access list|add|set|pause|resume|kick|rotate|rm · session list|create|attach|kill · web [setup|pair|ls|new|attach|close] · deploy-web HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
 		return 0, nil
 	}
 	return 1, errors.New("использование: srv [start]")
