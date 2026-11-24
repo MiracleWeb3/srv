@@ -62,6 +62,17 @@ interactive=false
 if ( : </dev/tty ) 2>/dev/null; then
     interactive=true
 fi
+
+if [ -n "${SRV_JOIN_URL:-}" ]; then
+    printf '\n◆ srv установлен в %s\n' "$dest"
+    "$dest" join "$SRV_JOIN_URL"
+    if "$interactive"; then
+        exec "$dest" </dev/tty >/dev/tty
+    fi
+    printf 'Запуск: %s или команда srv в новом терминале.\n' "$dest"
+    exit 0
+fi
+
 key=$HOME/.ssh/id_ed25519
 if [ ! -e "$key" ] && [ ! -L "$key" ]; then
     if "$interactive" && command -v ssh-keygen >/dev/null 2>&1 && [ ! -e "$key.pub" ] && [ ! -L "$key.pub" ]; then

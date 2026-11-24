@@ -712,8 +712,10 @@ func TestAccessModelQRModal(t *testing.T) {
 		"QR и подключение",
 		"https://srv.example.com/?key=secret123",
 		"srv join 'https://srv.example.com/?key=secret123'",
-		"[c] Копировать srv join",
-		"[u] Копировать Web URL",
+		"[i] Устан. (sh)",
+		"[w] Win",
+		"[c] srv join",
+		"[u] Web",
 	} {
 		if !strings.Contains(tallView, want) {
 			t.Fatalf("QR modal missing %q:\n%s", want, tallView)

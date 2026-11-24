@@ -855,11 +855,7 @@ func (a *AccessModel) handleMsg(msg tea.Msg) tea.Cmd {
 		a.status = "✓ Скопировано: " + v.text
 		a.setToast("✓ Скопировано ("+v.label+")", false)
 		if a.mode == accessModeInvite || a.mode == accessModeQR {
-			if v.label == "Web URL" {
-				a.inviteCopyNote = "✓ Web URL скопирован в буфер"
-			} else {
-				a.inviteCopyNote = "✓ Команда srv join скопирована в буфер"
-			}
+			a.inviteCopyNote = "✓ " + v.label + " скопировано в буфер"
 		}
 	}
 	return nil
@@ -880,6 +876,10 @@ func (a *AccessModel) handleKey(e tea.KeyMsg) (closeModal bool, cmd tea.Cmd) {
 			return false, a.copyGrantCmd(a.invite)
 		case "u", "U":
 			return false, a.copyGrantWebURL(a.invite)
+		case "i", "I":
+			return false, a.copyTextCmd(grantInstallCmd(a.invite), "Установка (Linux/macOS)")
+		case "w", "W":
+			return false, a.copyTextCmd(grantInstallWinCmd(a.invite), "Установка (Windows)")
 		}
 		return false, nil
 	case accessModeConfirmDelete:
@@ -1112,6 +1112,10 @@ func (a *AccessModel) handleMouse(r Ref) (closeModal bool, cmd tea.Cmd) {
 		return false, a.copyGrantCmd(a.invite)
 	case "access-invite-url":
 		return false, a.copyGrantWebURL(a.invite)
+	case "access-invite-install":
+		return false, a.copyTextCmd(grantInstallCmd(a.invite), "Установка (Linux/macOS)")
+	case "access-invite-win":
+		return false, a.copyTextCmd(grantInstallWinCmd(a.invite), "Установка (Windows)")
 	case "access-invite-done":
 		a.mode = accessModeList
 	case "access-purge":
@@ -1947,6 +1951,8 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 			}
 			dy++
 		}
+		drawKV("Уст.: ", grantInstallCmd(a.invite))
+		drawKV("Win:  ", grantInstallWinCmd(a.invite))
 		drawKV("Веб:  ", a.invite.WebURL)
 		drawKV("ПК:   ", grantJoinCmd(a.invite))
 		if a.inviteCopyNote != "" && dy < bottom-1 {
@@ -1983,9 +1989,45 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 	}
 
 	fy := bottom - 1
-	nx := c.button(left, fy, end, "[c] Копировать srv join", Ref{Area: "access-invite-copy"}) + 2
-	nx = c.button(nx, fy, end, "[u] Копировать Web URL", Ref{Area: "access-invite-url"}) + 2
-	c.button(nx, fy, end, "[Enter / Esc] Готово", Ref{Area: "access-invite-done"})
+	nx := c.button(left, fy, end, "[i] Устан. (sh)", Ref{Area: "access-invite-install"}) + 2
+	nx = c.button(nx, fy, end, "[w] Win", Ref{Area: "access-invite-win"}) + 2
+	nx = c.button(nx, fy, end, "[c] srv join", Ref{Area: "access-invite-copy"}) + 2
+	nx = c.button(nx, fy, end, "[u] Web", Ref{Area: "access-invite-url"}) + 2
+	c.button(nx, fy, end, "[Esc] Готово", Ref{Area: "access-invite-done"})
+}
+
+func grantInstallCmd(g nodeclient.GrantView) string {
+	if g.InstallCmd != "" {
+		return g.InstallCmd
+	}
+	if g.WebURL == "" {
+		return ""
+	}
+	return "curl -fsSL https://get.95.133.236.222.sslip.io/install.sh | SRV_JOIN_URL='" + g.WebURL + "' sh"
+}
+
+func grantInstallWinCmd(g nodeclient.GrantView) string {
+	if g.InstallWinCmd != "" {
+		return g.InstallWinCmd
+	}
+	if g.WebURL == "" {
+		return ""
+	}
+	return "$env:SRV_JOIN_URL='" + g.WebURL + "'; irm https://get.95.133.236.222.sslip.io/install.ps1 | iex"
+}
+
+func (a *AccessModel) copyTextCmd(text, label string) tea.Cmd {
+	if text == "" {
+		return nil
+	}
+	copyFn := a.copyFn
+	if copyFn == nil {
+		copyFn = launcher.Copy
+	}
+	return func() tea.Msg {
+		err := copyFn(text)
+		return accessCopiedMsg{text: text, label: label, err: err}
+	}
 }
 
 func (a *AccessModel) drawConfirmDelete(c *canvas, box rect, top, bottom int) {

@@ -3,6 +3,7 @@ package nodeclient
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -102,7 +103,15 @@ func (c *Client) wsDialer() *websocket.Dialer {
 	}
 	if c.httpClient != nil {
 		if tr, ok := c.httpClient.Transport.(*http.Transport); ok && tr != nil {
-			d.TLSClientConfig = tr.TLSClientConfig
+			// Never share net/http's tls.Config directly: HTTP/2 mutates NextProtos to include "h2",
+			// which gorilla/websocket rejects on TLS handshake.
+			if tr.TLSClientConfig != nil {
+				tlsCfg := tr.TLSClientConfig.Clone()
+				tlsCfg.NextProtos = []string{"http/1.1"}
+				d.TLSClientConfig = tlsCfg
+			} else {
+				d.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+			}
 			d.NetDialContext = tr.DialContext
 			d.Proxy = tr.Proxy
 		}

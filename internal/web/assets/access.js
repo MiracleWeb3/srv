@@ -237,7 +237,31 @@ function openInviteModal(g) {
 
   const webUrl = g.web_url || '';
   const joinCmd = g.join_cmd || (webUrl ? `srv join '${webUrl}'` : '');
+  const installCmd = g.install_cmd || (webUrl ? `curl -fsSL https://get.95.133.236.222.sslip.io/install.sh | SRV_JOIN_URL='${webUrl}' sh` : '');
+  const installWinCmd = g.install_win_cmd || (webUrl ? `$env:SRV_JOIN_URL='${webUrl}'; irm https://get.95.133.236.222.sslip.io/install.ps1 | iex` : '');
 
+  if (installCmd) {
+    const instInput = el('input', { type: 'text', readonly: true, 'aria-label': 'Установка и вход (Linux/macOS)' });
+    instInput.value = installCmd;
+    instInput.onclick = () => instInput.select();
+    const copyInstBtn = button('Копировать', () => copyText(installCmd));
+    copyInstBtn.className = 'primary';
+    box.append(el('div', { className: 'copy-block' },
+      el('label', { text: 'Установка + вход (Linux / macOS — 1 команда)' }),
+      el('div', { className: 'copy-row' }, instInput, copyInstBtn)
+    ));
+  }
+  if (installWinCmd) {
+    const winInput = el('input', { type: 'text', readonly: true, 'aria-label': 'Установка и вход (Windows PowerShell)' });
+    winInput.value = installWinCmd;
+    winInput.onclick = () => winInput.select();
+    const copyWinBtn = button('Копировать', () => copyText(installWinCmd));
+    copyWinBtn.className = 'secondary';
+    box.append(el('div', { className: 'copy-block' },
+      el('label', { text: 'Установка + вход (Windows PowerShell)' }),
+      el('div', { className: 'copy-row' }, winInput, copyWinBtn)
+    ));
+  }
   if (webUrl) {
     const urlInput = el('input', { type: 'text', readonly: true, 'aria-label': 'Ссылка для телефона' });
     urlInput.value = webUrl;

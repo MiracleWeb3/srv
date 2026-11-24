@@ -1,0 +1,31 @@
+name: Release srv
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build cross-platform release binaries
+        run: ./scripts/build-release.sh dist
+      - name: Publish latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f latest HEAD
+          git push -f origin latest
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dist/srv-* dist/SHA256SUMS install.sh install.ps1 --clobber
+          else
+            gh release create latest dist/srv-* dist/SHA256SUMS install.sh install.ps1 --title "latest" --notes "Automated release from main (${GITHUB_SHA::7})"
+          fi

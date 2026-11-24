@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -151,10 +152,12 @@ func (c *adminClient) stats(ctx context.Context) (map[string]adminWorkerStats, e
 
 type GrantView struct {
 	Grant
-	WebURL   string            `json:"web_url"`
-	JoinCmd  string            `json:"join_cmd"`
-	Sessions int               `json:"sessions"`
-	Stats    *adminWorkerStats `json:"stats,omitempty"`
+	WebURL        string            `json:"web_url"`
+	JoinCmd       string            `json:"join_cmd"`
+	InstallCmd    string            `json:"install_cmd"`
+	InstallWinCmd string            `json:"install_win_cmd"`
+	Sessions      int               `json:"sessions"`
+	Stats         *adminWorkerStats `json:"stats,omitempty"`
 }
 
 type optionalStringSlice struct {
@@ -236,13 +239,26 @@ func (s *server) grantWebURL(token string) string {
 	return "https://" + s.cfg.Domain + "/?key=" + url.QueryEscape(token)
 }
 
+func (s *server) releaseBaseURL() string {
+	if custom := strings.TrimSpace(os.Getenv("SRV_RELEASE_URL")); custom != "" {
+		return strings.TrimRight(custom, "/")
+	}
+	if rest, ok := strings.CutPrefix(s.cfg.Domain, "srv."); ok && rest != "" {
+		return "https://get." + rest
+	}
+	return "https://get.95.133.236.222.sslip.io"
+}
+
 func (s *server) makeGrantView(gr Grant, sessions int, stats map[string]adminWorkerStats) GrantView {
 	webURL := s.grantWebURL(gr.Token)
+	rel := s.releaseBaseURL()
 	v := GrantView{
-		Grant:    gr,
-		WebURL:   webURL,
-		JoinCmd:  "srv join '" + webURL + "'",
-		Sessions: sessions,
+		Grant:         gr,
+		WebURL:        webURL,
+		JoinCmd:       "srv join '" + webURL + "'",
+		InstallCmd:    fmt.Sprintf("curl -fsSL %s/install.sh | SRV_JOIN_URL='%s' sh", rel, webURL),
+		InstallWinCmd: fmt.Sprintf("$env:SRV_JOIN_URL='%s'; irm %s/install.ps1 | iex", webURL, rel),
+		Sessions:      sessions,
 	}
 	if stats != nil {
 		if st, ok := stats[gr.ID]; ok {

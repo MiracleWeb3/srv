@@ -78,6 +78,8 @@ type GrantView struct {
 	ExpiresAt     int64        `json:"expires_at,omitempty"`
 	WebURL        string       `json:"web_url,omitempty"`
 	JoinCmd       string       `json:"join_cmd,omitempty"`
+	InstallCmd    string       `json:"install_cmd,omitempty"`
+	InstallWinCmd string       `json:"install_win_cmd,omitempty"`
 	Sessions      int          `json:"sessions"`
 	Stats         *WorkerStats `json:"stats,omitempty"`
 }

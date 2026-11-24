@@ -62,6 +62,17 @@
         $env:Path = $directory + ';' + $env:Path
     }
 
+    if ($env:SRV_JOIN_URL) {
+        Write-Host "srv installed at $destination"
+        & $destination join $env:SRV_JOIN_URL
+        if ($LASTEXITCODE -ne 0) {
+            throw "srv join failed with exit code $LASTEXITCODE."
+        }
+        $completion = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('0JPQvtGC0L7QstC+ISDQl9Cw0L/Rg9GB0YLQuNGC0LU6IHNydg=='))
+        Write-Host $completion
+        return
+    }
+
     $key = Join-Path $HOME '.ssh\id_ed25519'
     if (-not (Test-Path -LiteralPath $key)) {
         $keygen = Get-Command ssh-keygen.exe -CommandType Application -ErrorAction SilentlyContinue

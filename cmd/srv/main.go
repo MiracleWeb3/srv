@@ -18,6 +18,7 @@ import (
 	"srv.local/launcher/internal/ssh"
 	"srv.local/launcher/internal/terminal"
 	"srv.local/launcher/internal/ui"
+	"srv.local/launcher/internal/updater"
 	"srv.local/launcher/internal/web"
 	"srv.local/launcher/internal/workspace"
 	"strconv"
@@ -38,6 +39,8 @@ func run(args []string) (int, error) {
 		return 0, web.Deploy(args)
 	case "deploy-node":
 		return 0, web.DeployNode(args)
+	case "update":
+		return 0, updater.RunManual(os.Stdout)
 	case "join":
 		return 0, nodeclient.Join(args, config.DefaultPath(), os.Stdout)
 	case "access":
@@ -216,6 +219,7 @@ func parseAccessTUI(args []string) (host string, explicitUI, ok bool) {
 	return "", false, false
 }
 func main() {
+	updater.MaybeSelfUpdate(os.Args[1:])
 	code, e := run(os.Args[1:])
 	if e != nil {
 		fmt.Fprintln(os.Stderr, "srv:", e)
