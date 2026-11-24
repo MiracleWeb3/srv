@@ -279,9 +279,10 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 	if e = os.Chmod(p, 0700); e != nil {
 		return e
 	}
+	events := newEventHub()
 	var current atomic.Pointer[server]
 	makeServer := func(c settings) *server {
-		s := &server{cfg: c, h: h, grants: grants, failures: map[string]attempt{}, retire: make(chan struct{}), personal: z.personal, worker: z.workerSocket != ""}
+		s := &server{cfg: c, h: h, grants: grants, events: events, failures: map[string]attempt{}, retire: make(chan struct{}), personal: z.personal, worker: z.workerSocket != ""}
 		if z.upstream != "" {
 			s.proxy = workerProxy(z.upstream)
 		} else if z.sessionUpstream != "" {
@@ -289,6 +290,9 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 		}
 		if z.ownerUpstream != "" {
 			s.ownerProxy = workerProxy(z.ownerUpstream)
+		}
+		if z.adminUpstream != "" {
+			s.adminClient = newAdminClient(z.adminUpstream)
 		}
 		return s
 	}

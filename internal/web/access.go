@@ -108,7 +108,12 @@ func (p *session) preview() Info {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	info := p.info
-	lines := strings.Split(strings.TrimSpace(p.vt.String()), "\n")
+	var lines []string
+	if p.vt != nil {
+		if screen := strings.TrimSpace(p.vt.String()); screen != "" {
+			lines = strings.Split(screen, "\n")
+		}
+	}
 	if len(lines) < 8 {
 		need := min(p.count, uint64(8-len(lines)))
 		before := make([]string, 0, int(need))
@@ -123,8 +128,8 @@ func (p *session) preview() Info {
 	return info
 }
 
-func workerRequest(r *http.Request, method, path string, v viewer) *http.Request {
-	out, _ := http.NewRequestWithContext(r.Context(), method, "http://worker"+path, nil)
+func workerRequestCtx(ctx context.Context, method, path string, v viewer) *http.Request {
+	out, _ := http.NewRequestWithContext(ctx, method, "http://worker"+path, nil)
 	out.Header.Set("X-Srv-Role", v.role)
 	out.Header.Set("X-Srv-Viewer", v.id)
 	if v.policy != nil {
@@ -134,13 +139,19 @@ func workerRequest(r *http.Request, method, path string, v viewer) *http.Request
 	}
 	return out
 }
+func workerRequest(r *http.Request, method, path string, v viewer) *http.Request {
+	return workerRequestCtx(r.Context(), method, path, v)
+}
 func workerJSON(r *http.Request, proxy *httputil.ReverseProxy, path string, v viewer, out any) bool {
+	return workerJSONCtx(r.Context(), proxy, path, v, out)
+}
+func workerJSONCtx(ctx context.Context, proxy *httputil.ReverseProxy, path string, v viewer, out any) bool {
 	if proxy == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	req := workerRequest(r.WithContext(ctx), http.MethodGet, path, v)
+	req := workerRequestCtx(ctx, http.MethodGet, path, v)
 	if proxy.Director != nil {
 		proxy.Director(req)
 	}
@@ -154,6 +165,129 @@ func workerJSON(r *http.Request, proxy *httputil.ReverseProxy, path string, v vi
 	}
 	defer res.Body.Close()
 	return res.StatusCode == 200 && json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(out) == nil
+}
+func workerPostCtx(ctx context.Context, proxy *httputil.ReverseProxy, path string, v viewer) bool {
+	if proxy == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req := workerRequestCtx(ctx, http.MethodPost, path, v)
+	if proxy.Director != nil {
+		proxy.Director(req)
+	}
+	transport := proxy.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	res, err := transport.RoundTrip(req)
+	if err != nil {
+		return false
+	}
+	defer res.Body.Close()
+	return res.StatusCode >= 200 && res.StatusCode < 300
+}
+func (s *server) dropWorkerProxy(id string) {
+	s.mu.Lock()
+	delete(s.workerProxies, id)
+	s.mu.Unlock()
+}
+func (s *server) collectSessions(ctx context.Context, v viewer, preview bool) []Info {
+	if s.proxy == nil && s.ownerProxy == nil {
+		return s.visibleSessions(v, preview)
+	}
+	path := "/api/visible-sessions"
+	if preview {
+		path += "?preview=1"
+	}
+	if v.role == "owner" {
+		all := []Info{}
+		seen := map[string]bool{}
+		addRows := func(rows []Info, workerTag string, forceTag bool) {
+			for i := range rows {
+				if seen[rows[i].ID] {
+					continue
+				}
+				seen[rows[i].ID] = true
+				if forceTag || (workerTag != "" && rows[i].Worker == "") {
+					rows[i].Worker = workerTag
+				}
+				rows[i].ReadOnly = false
+				all = append(all, rows[i])
+			}
+		}
+		if s.ownerProxy != nil {
+			var rows []Info
+			ok := workerJSONCtx(ctx, s.ownerProxy, path, v, &rows)
+			if !ok {
+				ok = workerJSONCtx(ctx, s.ownerProxy, "/api/sessions", v, &rows)
+			}
+			if ok {
+				addRows(rows, "", true)
+			}
+			if s.proxy != nil {
+				var teamRows []Info
+				if workerJSONCtx(ctx, s.proxy, path, v, &teamRows) {
+					addRows(teamRows, "team", false)
+				}
+			}
+		} else if s.proxy != nil {
+			var rows []Info
+			ok := workerJSONCtx(ctx, s.proxy, path, v, &rows)
+			if !ok {
+				ok = workerJSONCtx(ctx, s.proxy, "/api/sessions", v, &rows)
+			}
+			if ok {
+				addRows(rows, "", false)
+			}
+		}
+		for _, nw := range s.allWorkerProxies() {
+			var rows []Info
+			if workerJSONCtx(ctx, nw.proxy, path, v, &rows) {
+				addRows(rows, nw.id, false)
+			}
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
+		return all
+	}
+	if v.policy != nil {
+		var workerSocket string
+		if s.grants != nil {
+			if gr, ok := s.grants.Get(v.id); ok {
+				workerSocket = gr.Socket
+			}
+		}
+		primary := s.workerProxyFor(v.id, workerSocket)
+		all := []Info{}
+		if primary != nil {
+			var ownRows []Info
+			if workerJSONCtx(ctx, primary, path, v, &ownRows) {
+				all = append(all, ownRows...)
+			}
+		}
+		if s.ownerProxy != nil {
+			var sharedRows []Info
+			if workerJSONCtx(ctx, s.ownerProxy, path, v, &sharedRows) {
+				for _, row := range sharedRows {
+					if row.Shared {
+						row.ReadOnly = true
+						all = append(all, row)
+					}
+				}
+			}
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
+		return all
+	}
+	all := []Info{}
+	for _, worker := range []*httputil.ReverseProxy{s.proxy, s.ownerProxy} {
+		var rows []Info
+		if workerJSONCtx(ctx, worker, path, v, &rows) {
+			all = append(all, rows...)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
+	return all
 }
 func (s *server) workerProxyFor(id, socket string) *httputil.ReverseProxy {
 	if socket == "" {
@@ -428,6 +562,9 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 	r.URL.Path = "/api/" + route
 	r.URL.RawPath = ""
 	primary.ServeHTTP(w, r)
+	if r.Method == http.MethodPost && (route == "sessions" || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "close" || parts[2] == "restart" || parts[2] == "shell" || parts[2] == "visibility"))) {
+		s.notifyEvents()
+	}
 }
 func cloneURL(u *url.URL) *url.URL {
 	if u == nil {
