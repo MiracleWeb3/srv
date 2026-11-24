@@ -499,6 +499,10 @@ func TestAccessCLILifecycle(t *testing.T) {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
 				}
+				var allowedAgents []string
+				if req.AllowedAgents != nil {
+					allowedAgents = *req.AllowedAgents
+				}
 				gv := GrantView{
 					ID:            req.ID,
 					Label:         req.Label,
@@ -507,7 +511,7 @@ func TestAccessCLILifecycle(t *testing.T) {
 					Status:        "active",
 					AllowDesktop:  true,
 					AllowWeb:      true,
-					AllowedAgents: req.AllowedAgents,
+					AllowedAgents: allowedAgents,
 					AllowedDirs:   req.AllowedDirs,
 					MaxSessions:   req.MaxSessions,
 					MemoryMB:      req.MemoryMB,
@@ -560,6 +564,12 @@ func TestAccessCLILifecycle(t *testing.T) {
 				}
 				if req.AllowShell != nil {
 					gv.AllowShell = *req.AllowShell
+				}
+				if req.AllowDesktop != nil {
+					gv.AllowDesktop = *req.AllowDesktop
+				}
+				if req.AllowWeb != nil {
+					gv.AllowWeb = *req.AllowWeb
 				}
 				if req.MemoryMB != nil {
 					gv.MemoryMB = *req.MemoryMB
@@ -696,6 +706,80 @@ func TestAccessCLILifecycle(t *testing.T) {
 		t.Fatalf("expected vasya deleted with purge=true; exists=%v purged=%v", exists, purged)
 	}
 	mu.Unlock()
+}
+
+func TestAccessCLIEmptyAgentsAndNoChannelFlags(t *testing.T) {
+	const ownerTok = "owner-admin-token"
+	var (
+		mu       sync.Mutex
+		rawPosts []string
+		patches  []UpdateGrantRequest
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+ownerTok {
+			http.NotFound(w, r)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/grants":
+			rawPosts = append(rawPosts, string(b))
+			_ = json.NewEncoder(w).Encode(GrantView{
+				ID:            "noagents",
+				Status:        "active",
+				AllowedAgents: []string{},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/admin/grants":
+			_ = json.NewEncoder(w).Encode([]GrantView{{
+				ID:            "noagents",
+				Status:        "active",
+				AllowedAgents: []string{},
+			}})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/admin/grants/noagents":
+			var req UpdateGrantRequest
+			_ = json.Unmarshal(b, &req)
+			patches = append(patches, req)
+			_ = json.NewEncoder(w).Encode(GrantView{
+				ID:            "noagents",
+				Status:        "active",
+				AllowedAgents: []string{},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.UpsertNode(cfgPath, config.Server{Host: "srv1", URL: ts.URL, Token: ownerTok}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := AccessCLI([]string{"add", "noagents", "--agents", ""}, cfgPath, &out); err != nil {
+		t.Fatalf("access add --agents '': %v", err)
+	}
+	if len(rawPosts) != 1 || !strings.Contains(rawPosts[0], `"allowed_agents":[]`) {
+		t.Fatalf("expected JSON to contain \"allowed_agents\":[], got %v", rawPosts)
+	}
+
+	out.Reset()
+	if err := AccessCLI([]string{"list"}, cfgPath, &out); err != nil {
+		t.Fatalf("access list: %v", err)
+	}
+	if !strings.Contains(out.String(), "\tnone\t") && !strings.Contains(out.String(), " none ") {
+		t.Fatalf("expected list output to print none for empty AllowedAgents, got %q", out.String())
+	}
+
+	out.Reset()
+	if err := AccessCLI([]string{"set", "noagents", "--no-desktop", "--no-web"}, cfgPath, &out); err != nil {
+		t.Fatalf("access set --no-desktop --no-web: %v", err)
+	}
+	if len(patches) != 1 || patches[0].AllowDesktop == nil || *patches[0].AllowDesktop || patches[0].AllowWeb == nil || *patches[0].AllowWeb {
+		t.Fatalf("expected AllowDesktop=false and AllowWeb=false, got %+v", patches)
+	}
 }
 
 func TestAttachExitsCleanlyOnExitedFrameAndAltHistory(t *testing.T) {

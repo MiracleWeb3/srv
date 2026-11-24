@@ -65,8 +65,11 @@ type server struct {
 	nextSweep     time.Time
 }
 
-func (s *server) teamEnabled() bool {
+func (s *server) hasTeamScope() bool {
 	return s.cfg.TeamKey != "" || s.grants != nil
+}
+func (s *server) teamEnabled() bool {
+	return s.cfg.TeamKey != "" || (s.grants != nil && len(s.grants.List()) > 0)
 }
 func (s *server) cookieValue(payload string) string {
 	mac := hmac.New(sha256.New, []byte(s.cfg.Signing))
@@ -74,7 +77,7 @@ func (s *server) cookieValue(payload string) string {
 	return payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 func (s *server) cookieName() string {
-	if s.teamEnabled() {
+	if s.hasTeamScope() {
 		return "__Host-srv-access"
 	}
 	return "__Secure-srv"
@@ -178,7 +181,7 @@ func (s *server) role(r *http.Request) string {
 }
 func (s *server) writeAuthCookie(w http.ResponseWriter, payload, role string, expiry time.Time) {
 	path := s.prefix(role)
-	if s.teamEnabled() {
+	if s.hasTeamScope() {
 		path = "/"
 	}
 	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: s.cookieValue(payload), Path: path, Expires: expiry, MaxAge: int((time.Until(expiry) + time.Second - 1) / time.Second), Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
@@ -590,9 +593,18 @@ func (s *server) handler(private bool) http.Handler {
 					desktop = &desktopLaunch{Launch: l, Args: l.Args, CreateDir: l.CreateDir}
 				}
 				ownerID := v.id
+				noShell := false
+				strictDir := false
 				if private && !s.personal && role == "owner" {
 					if target := r.Header.Get("X-Srv-Share-For"); ValidWorkerID(target) {
 						ownerID = target
+						strictDir = true
+						if raw := r.Header.Get("X-Srv-Policy"); raw != "" {
+							var p GrantPolicy
+							if json.Unmarshal([]byte(raw), &p) == nil {
+								noShell = !p.AllowShell
+							}
+						}
 					}
 				} else if !private && role == "owner" && s.grants != nil {
 					if target := r.URL.Query().Get("worker"); target != "" {
@@ -602,9 +614,11 @@ func (s *server) handler(private bool) http.Handler {
 							return
 						}
 						ownerID = gr.ID
+						noShell = !gr.AllowShell
+						strictDir = true
 					}
 				}
-				sess, e := s.h.startOwned(l, desktop, ownerID)
+				sess, e := s.h.startPolicy(l, desktop, ownerID, noShell, strictDir, 0)
 				if e != nil {
 					http.Error(w, e.Error(), 400)
 				} else {
@@ -655,6 +669,15 @@ func (s *server) handler(private bool) http.Handler {
 		case "shell", "restart":
 			if v.policy != nil {
 				info := sess.status()
+				home, err := os.UserHomeDir()
+				if err != nil {
+					http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+					return
+				}
+				if _, ok := resolveAllowedPath(home, info.Dir, v.policy.AllowedDirs); !ok {
+					http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+					return
+				}
 				agentName := info.Agent
 				var launchArgs []string
 				if parts[2] == "shell" || info.Shell {
@@ -750,13 +773,46 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 		retire = nil
 	}
 	var grantRetire <-chan struct{}
-	if !private && s.grants != nil && vScope.role == "team" && vScope.policy != nil && vScope.id != "" {
-		grantRetire = s.grants.RetireChan(vScope.id)
+	var expireTimer *time.Timer
+	var expireCh <-chan time.Time
+	grantAllowed := func() (Grant, bool) {
+		if private || s.grants == nil || vScope.role != "team" || vScope.policy == nil || vScope.id == "" {
+			return Grant{}, true
+		}
 		gr, ok := s.grants.Get(vScope.id)
 		if !ok || !gr.Active(time.Now()) || (vScope.channel == "desktop" && !gr.AllowDesktop) || (vScope.channel == "web" && !gr.AllowWeb) {
+			return Grant{}, false
+		}
+		return gr, true
+	}
+	armExpire := func(gr Grant) {
+		if expireTimer != nil {
+			expireTimer.Stop()
+			expireTimer = nil
+			expireCh = nil
+		}
+		if gr.ExpiresAt > 0 {
+			d := time.Until(time.Unix(gr.ExpiresAt, 0))
+			if d < 0 {
+				d = 0
+			}
+			expireTimer = time.NewTimer(d)
+			expireCh = expireTimer.C
+		}
+	}
+	if !private && s.grants != nil && vScope.role == "team" && vScope.policy != nil && vScope.id != "" {
+		grantRetire = s.grants.RetireChan(vScope.id)
+		gr, ok := grantAllowed()
+		if !ok {
 			http.Error(w, "Войдите снова", 401)
 			return
 		}
+		armExpire(gr)
+		defer func() {
+			if expireTimer != nil {
+				expireTimer.Stop()
+			}
+		}()
 	}
 	// Public Origin and session cookie were checked before the upgrade.
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }, HandshakeTimeout: 5 * time.Second}
@@ -843,7 +899,18 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				if conn.WriteJSON(map[string]string{"type": "pong", "text": nonce}) != nil {
 					return
 				}
+			case <-expireCh:
+				gr, ok := grantAllowed()
+				if !ok {
+					return
+				}
+				armExpire(gr)
 			case <-ticker.C:
+				gr, ok := grantAllowed()
+				if !ok {
+					return
+				}
+				armExpire(gr)
 				if mobile {
 					conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 					if conn.WriteJSON(map[string]string{"type": "ping"}) != nil {
@@ -869,6 +936,13 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 			case <-grantRetire:
 				timer.Stop()
 				return
+			case <-expireCh:
+				timer.Stop()
+				gr, ok := grantAllowed()
+				if !ok {
+					return
+				}
+				armExpire(gr)
 			case <-ctx.Done():
 				timer.Stop()
 				return

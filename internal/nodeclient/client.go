@@ -83,18 +83,18 @@ type GrantView struct {
 }
 
 type CreateGrantRequest struct {
-	ID            string   `json:"id"`
-	Label         string   `json:"label,omitempty"`
-	ReadOnly      *bool    `json:"read_only,omitempty"`
-	AllowDesktop  *bool    `json:"allow_desktop,omitempty"`
-	AllowWeb      *bool    `json:"allow_web,omitempty"`
-	AllowShell    *bool    `json:"allow_shell,omitempty"`
-	AllowedAgents []string `json:"allowed_agents,omitempty"`
-	AllowedDirs   []string `json:"allowed_dirs,omitempty"`
-	MaxSessions   int      `json:"max_sessions,omitempty"`
-	MemoryMB      int      `json:"memory_mb,omitempty"`
-	CPUPercent    int      `json:"cpu_percent,omitempty"`
-	ExpiresAt     int64    `json:"expires_at,omitempty"`
+	ID            string    `json:"id"`
+	Label         string    `json:"label,omitempty"`
+	ReadOnly      *bool     `json:"read_only,omitempty"`
+	AllowDesktop  *bool     `json:"allow_desktop,omitempty"`
+	AllowWeb      *bool     `json:"allow_web,omitempty"`
+	AllowShell    *bool     `json:"allow_shell,omitempty"`
+	AllowedAgents *[]string `json:"allowed_agents,omitempty"`
+	AllowedDirs   []string  `json:"allowed_dirs,omitempty"`
+	MaxSessions   int       `json:"max_sessions,omitempty"`
+	MemoryMB      int       `json:"memory_mb,omitempty"`
+	CPUPercent    int       `json:"cpu_percent,omitempty"`
+	ExpiresAt     int64     `json:"expires_at,omitempty"`
 }
 
 type UpdateGrantRequest struct {

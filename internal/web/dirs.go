@@ -158,9 +158,15 @@ func rawAbsoluteFolder(home, path string) string {
 	}
 }
 
-func resolveWalk(abs string, depth int) (string, bool) {
+const maxResolveSteps = 512
+
+func resolveWalk(abs string, depth int, steps *int) (string, bool) {
 	if depth > 40 || !filepath.IsAbs(abs) {
 		return "", false
+	}
+	if steps == nil {
+		n := 0
+		steps = &n
 	}
 	cur := "/"
 	for _, part := range strings.Split(abs, "/") {
@@ -170,6 +176,10 @@ func resolveWalk(abs string, depth int) (string, bool) {
 		case "..":
 			cur = filepath.Dir(cur)
 			continue
+		}
+		*steps++
+		if *steps > maxResolveSteps {
+			return "", false
 		}
 		next := filepath.Join(cur, part)
 		fi, err := os.Lstat(next)
@@ -192,7 +202,7 @@ func resolveWalk(abs string, depth int) (string, bool) {
 					link = cur + "/" + link
 				}
 			}
-			resolved, ok := resolveWalk(link, depth+1)
+			resolved, ok := resolveWalk(link, depth+1, steps)
 			if !ok {
 				return "", false
 			}
@@ -218,7 +228,7 @@ func resolveAllowedPath(home, target string, allowed []string) (string, bool) {
 	if target == "" || len(target) > 4096 || !config.Valid(target) || !filepath.IsAbs(home) {
 		return "", false
 	}
-	resolvedTarget, ok := resolveWalk(rawAbsoluteFolder(home, target), 0)
+	resolvedTarget, ok := resolveWalk(rawAbsoluteFolder(home, target), 0, nil)
 	if !ok {
 		return "", false
 	}
@@ -230,7 +240,7 @@ func resolveAllowedPath(home, target string, allowed []string) (string, bool) {
 		if root == "" || !config.Valid(root) {
 			continue
 		}
-		resolvedRoot, ok := resolveWalk(rawAbsoluteFolder(home, root), 0)
+		resolvedRoot, ok := resolveWalk(rawAbsoluteFolder(home, root), 0, nil)
 		if ok && isWithin(resolvedTarget, resolvedRoot) {
 			return resolvedTarget, true
 		}

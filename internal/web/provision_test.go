@@ -126,7 +126,10 @@ func TestAdminHandlerValidation(t *testing.T) {
 
 	badPaths := []string{
 		"relative/path",
-		"~/work",
+		"~other",
+		"~other/work",
+		"~/../etc",
+		"~/work/../etc",
 		"/tmp/has\x00nul",
 		"/tmp/has\nnewline",
 		"/tmp/../etc/passwd",
@@ -138,6 +141,12 @@ func TestAdminHandlerValidation(t *testing.T) {
 		"/var/lib/srv-gate",
 		"/var/lib/srv-gate/grants.json",
 		"/var/lib/srv-owner-gate",
+		"/var/lib/srv-personal-settings",
+		"/var/lib/srv-personal-settings/srv/web.yaml",
+		"/opt",
+		"/opt/app",
+		"/srv/project-archives",
+		"/srv/project-archives/repo",
 		"/proc",
 		"/proc/1/environ",
 		"/sys",
@@ -213,12 +222,12 @@ func TestAdminHandlerLifecycle(t *testing.T) {
 	}
 	h := adminHandler(fb)
 
-	// 1. ensure
+	// 1. ensure (including ~ and ~/work normalization against /home/srv-u-<id>)
 	rec := adminReq(t, h, http.MethodPost, "/admin/workers/ensure", ProvisionRequest{
 		ID:          "vasya",
 		MemoryMB:    2048,
 		CPUPercent:  200,
-		AllowedDirs: []string{"/srv/projects/app/"},
+		AllowedDirs: []string{"~", "~/work/", "/srv/projects/app/"},
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("ensure: got %d, want 200 (%s)", rec.Code, rec.Body.String())
@@ -230,7 +239,8 @@ func TestAdminHandlerLifecycle(t *testing.T) {
 	if ensureResp.Socket != "/run/srv-workers/vasya/pty.sock" || ensureResp.UID != 1050 || ensureResp.Home != "/home/srv-u-vasya" {
 		t.Fatalf("unexpected ensureResp: %+v", ensureResp)
 	}
-	if len(fb.ensureCalls) != 1 || !reflect.DeepEqual(fb.ensureCalls[0].AllowedDirs, []string{"/srv/projects/app"}) {
+	wantEnsureDirs := []string{"/home/srv-u-vasya", "/home/srv-u-vasya/work", "/srv/projects/app"}
+	if len(fb.ensureCalls) != 1 || !reflect.DeepEqual(fb.ensureCalls[0].AllowedDirs, wantEnsureDirs) {
 		t.Fatalf("unexpected ensureCalls: %+v", fb.ensureCalls)
 	}
 
@@ -390,7 +400,10 @@ func TestDeployNodeScriptSyntax(t *testing.T) {
 		"RestrictSUIDSGID=yes",
 		"Delegate=yes",
 		"SRV_PTY_CGROUP=1",
-		"InaccessiblePaths=-/root -/var/lib/srv-gate -/var/lib/srv-owner-gate -/opt -/srv/project-archives",
+		"Requires=srv-team-net.service",
+		"After=srv-team-net.service",
+		"InaccessiblePaths=-/root -/var/lib/srv-gate -/var/lib/srv-owner-gate -/var/lib/srv-personal-settings -/opt -/srv/project-archives",
+		`ExecStartPre=+/bin/sh -c 'uid=\$(id -u srv-u-%i); /usr/sbin/nft add element inet srv_team_local blocked_uids { "\$uid" } 2>/dev/null || true'`,
 		"set blocked_uids",
 		"type uid",
 		"--admin-socket /run/srv-personal-ipc/admin.sock",

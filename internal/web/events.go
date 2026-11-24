@@ -141,7 +141,7 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 		}
 
 		if v.role == "owner" {
-			grants := s.listGrantViews(ctx)
+			grants := s.listGrantViewsWithSessions(ctx, sessions)
 			rawGrants, err := json.Marshal(grantsEvent{Type: "grants", Grants: grants})
 			if err != nil {
 				return err
@@ -184,6 +184,13 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 			closeRetired()
 			return
 		case <-updates:
+			if !private && s.grants != nil && v.role == "team" && v.policy != nil && v.id != "" {
+				gr, ok := s.grants.Get(v.id)
+				if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) {
+					closeRetired()
+					return
+				}
+			}
 			if err := send(false); err != nil {
 				return
 			}

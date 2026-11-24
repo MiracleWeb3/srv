@@ -73,7 +73,7 @@ func TestLinuxProvisionerCommands(t *testing.T) {
 	ctx := context.Background()
 
 	// Protected paths must be rejected directly by linuxProvisioner too.
-	for _, bad := range []string{"/root", "/etc", "/var/lib/srv-gate", "/var/lib/srv-owner-gate", "/proc", "/sys", "/dev", "/boot", "/usr", "/bin", "/sbin", "/lib"} {
+	for _, bad := range []string{"/root", "/etc", "/var/lib/srv-gate", "/var/lib/srv-owner-gate", "/var/lib/srv-personal-settings", "/opt", "/srv/project-archives", "/proc", "/sys", "/dev", "/boot", "/usr", "/bin", "/sbin", "/lib"} {
 		if _, err := p.EnsureWorker(ctx, ProvisionRequest{ID: "vasya", AllowedDirs: []string{bad}}); err == nil {
 			t.Fatalf("EnsureWorker accepted protected path %q", bad)
 		}
@@ -138,8 +138,13 @@ func TestLinuxProvisionerCommands(t *testing.T) {
 		t.Fatalf("missing setfacl grant: %+v", calls)
 	}
 
-	// Freeze / Unfreeze / Kick
+	// Freeze / Unfreeze / Kick (Kick waits for worker socket readiness)
 	calls = nil
+	var waitedSock string
+	p.waitSocketFn = func(_ context.Context, sock string) error {
+		waitedSock = sock
+		return nil
+	}
 	if err := p.FreezeWorker(ctx, "vasya"); err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +153,9 @@ func TestLinuxProvisionerCommands(t *testing.T) {
 	}
 	if err := p.KickWorker(ctx, "vasya"); err != nil {
 		t.Fatal(err)
+	}
+	if waitedSock != "/run/srv-workers/vasya/pty.sock" {
+		t.Fatalf("KickWorker waited on %q, want /run/srv-workers/vasya/pty.sock", waitedSock)
 	}
 	if !hasCall("systemctl", "freeze srv-worker@vasya.service") ||
 		!hasCall("systemctl", "thaw srv-worker@vasya.service") ||

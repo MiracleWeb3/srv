@@ -30,6 +30,8 @@ var protectedProvisionPrefixes = []string{
 	"/var/lib/srv-owner-gate",
 	"/var/lib/srv-personal-settings",
 	"/var/lib/srv-web",
+	"/opt",
+	"/srv/project-archives",
 	"/proc",
 	"/sys",
 	"/dev",
@@ -112,37 +114,79 @@ func isProtectedProvisionPath(p string) bool {
 	return false
 }
 
-func validateProvisionPath(raw string) (string, error) {
+func workerHome(id string) string { return "/home/srv-u-" + id }
+
+func expandWorkerPath(workerID, raw string) (string, error) {
 	if raw == "" || len(raw) > 4096 || !config.Valid(raw) {
 		return "", fmt.Errorf("%w: недопустимый путь %q", errInvalidProvision, raw)
-	}
-	if !filepath.IsAbs(raw) {
-		return "", fmt.Errorf("%w: требуется абсолютный путь %q", errInvalidProvision, raw)
 	}
 	for _, part := range strings.Split(raw, "/") {
 		if part == ".." {
 			return "", fmt.Errorf("%w: запрещён переход .. в %q", errInvalidProvision, raw)
 		}
 	}
-	clean := filepath.Clean(raw)
-	if isProtectedProvisionPath(clean) {
-		return "", fmt.Errorf("%w: защищённый путь %q", errInvalidProvision, clean)
+	if strings.HasPrefix(raw, "~") {
+		if !ValidWorkerID(workerID) {
+			return "", fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision)
+		}
+		home := workerHome(workerID)
+		switch {
+		case raw == "~":
+			raw = home
+		case strings.HasPrefix(raw, "~/"):
+			raw = home + raw[1:]
+		default:
+			return "", fmt.Errorf("%w: недопустимый путь %q", errInvalidProvision, raw)
+		}
 	}
-	resolved, ok := resolveWalk(clean, 0)
-	if !ok || isProtectedProvisionPath(resolved) {
-		return "", fmt.Errorf("%w: путь ведёт в защищённый каталог %q", errInvalidProvision, raw)
+	if !filepath.IsAbs(raw) {
+		return "", fmt.Errorf("%w: требуется абсолютный путь %q", errInvalidProvision, raw)
 	}
-	return clean, nil
+	return filepath.Clean(raw), nil
 }
 
-func validateProvisionDirs(dirs []string) ([]string, error) {
+func expandWorkerDirs(workerID string, dirs []string) ([]string, error) {
 	if len(dirs) == 0 {
 		return nil, nil
 	}
 	out := make([]string, 0, len(dirs))
 	seen := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
-		clean, err := validateProvisionPath(d)
+		clean, err := expandWorkerPath(workerID, d)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+		}
+	}
+	return out, nil
+}
+
+func validateProvisionPath(workerID, raw string) (string, error) {
+	clean, err := expandWorkerPath(workerID, raw)
+	if err != nil {
+		return "", err
+	}
+	if isProtectedProvisionPath(clean) {
+		return "", fmt.Errorf("%w: защищённый путь %q", errInvalidProvision, clean)
+	}
+	resolved, ok := resolveWalk(clean, 0, nil)
+	if !ok || isProtectedProvisionPath(resolved) {
+		return "", fmt.Errorf("%w: путь ведёт в защищённый каталог %q", errInvalidProvision, raw)
+	}
+	return clean, nil
+}
+
+func validateProvisionDirs(workerID string, dirs []string) ([]string, error) {
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(dirs))
+	seen := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		clean, err := validateProvisionPath(workerID, d)
 		if err != nil {
 			return nil, err
 		}
@@ -171,7 +215,7 @@ func validateProvisionRequest(req ProvisionRequest) (ProvisionRequest, error) {
 	if err := validateWorkerLimits(req.MemoryMB, req.CPUPercent); err != nil {
 		return ProvisionRequest{}, err
 	}
-	dirs, err := validateProvisionDirs(req.AllowedDirs)
+	dirs, err := validateProvisionDirs(req.ID, req.AllowedDirs)
 	if err != nil {
 		return ProvisionRequest{}, err
 	}
@@ -186,11 +230,11 @@ func validateUpdateRequest(req UpdateLimitsRequest) (UpdateLimitsRequest, error)
 	if err := validateWorkerLimits(req.MemoryMB, req.CPUPercent); err != nil {
 		return UpdateLimitsRequest{}, err
 	}
-	allowed, err := validateProvisionDirs(req.AllowedDirs)
+	allowed, err := validateProvisionDirs(req.ID, req.AllowedDirs)
 	if err != nil {
 		return UpdateLimitsRequest{}, err
 	}
-	prev, err := validateProvisionDirs(req.PreviousDirs)
+	prev, err := validateProvisionDirs(req.ID, req.PreviousDirs)
 	if err != nil {
 		return UpdateLimitsRequest{}, err
 	}
@@ -203,7 +247,7 @@ func validateDeleteRequest(req DeleteWorkerRequest) (DeleteWorkerRequest, error)
 	if !ValidWorkerID(req.ID) {
 		return DeleteWorkerRequest{}, fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision)
 	}
-	prev, err := validateProvisionDirs(req.PreviousDirs)
+	prev, err := validateProvisionDirs(req.ID, req.PreviousDirs)
 	if err != nil {
 		return DeleteWorkerRequest{}, err
 	}

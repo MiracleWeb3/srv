@@ -61,6 +61,9 @@ func (p GrantPolicy) allowsAgentName(name string) bool {
 }
 
 func (p GrantPolicy) allowsLaunch(agentsList []agents.Agent, agentName string, args []string) (isShell bool, errMsg string) {
+	if strings.EqualFold(agentName, "shell") && !p.AllowShell {
+		return false, "Шелл запрещён политикой доступа"
+	}
 	if len(args) > 0 {
 		for _, a := range agentsList {
 			if p.allowsAgent(a) && slices.Equal(args, a.Command) {
@@ -70,9 +73,6 @@ func (p GrantPolicy) allowsLaunch(agentsList []agents.Agent, agentName string, a
 		return false, "Команда запрещена политикой доступа"
 	}
 	if strings.EqualFold(agentName, "shell") {
-		if !p.AllowShell {
-			return false, "Шелл запрещён политикой доступа"
-		}
 		return true, ""
 	}
 	for _, a := range agentsList {

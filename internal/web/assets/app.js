@@ -20,7 +20,6 @@ let liveEnded = false, sheetKind = '', rowSignature = '', touching = false;
 
 // Real-time /api/events WebSocket state
 let eventsSocket = null, eventsConnected = false, eventsRetry = null, eventsBackoff = 500;
-let previewRefreshAt = 0;
 
 const target = (op, id = active) => 'sessions/' + id + '/' + op;
 const current = () => sessions.find(s => s.id === active);
@@ -160,7 +159,6 @@ async function refresh() {
   const seq = ++refreshSeq;
   const rows = await api(board ? 'sessions?preview=1' : 'sessions');
   if (seq !== refreshSeq) return;
-  if (board) previewRefreshAt = Date.now();
   applySessions(rows);
 }
 
@@ -209,9 +207,6 @@ function connectEvents() {
     try { msg = JSON.parse(e.data); } catch { return; }
     if (msg.type === 'sessions' && Array.isArray(msg.sessions)) {
       applySessions(msg.sessions);
-      if (board && Date.now() - previewRefreshAt > 1500) {
-        refresh().catch(() => {});
-      }
     } else if (msg.type === 'grants' && Array.isArray(msg.grants) && isOwner()) {
       onGrantsUpdate(msg.grants);
     }
@@ -456,7 +451,7 @@ function renderSidebar() {
             slug.textContent = workerId;
             wHead.append(slug);
           }
-          const wAdd = button('＋', () => newSession(workerId));
+          const wAdd = button('＋', () => newSession(!g && workerId === 'team' ? true : workerId));
           wAdd.className = 'sb-mini-add';
           wAdd.setAttribute('aria-label', 'Запустить для ' + workerId);
           wAdd.title = 'Запустить сессию для ' + (g?.label || workerId);
@@ -498,6 +493,7 @@ function disconnectEntry(entry) {
   if (!entry) return;
   entry.linkReady = false;
   entry.waitingNonce = '';
+  entry.probe = null;
   clearTimeout(entry.heartbeat);
   clearTimeout(entry.retry);
   entry.heartbeat = null;
@@ -666,6 +662,14 @@ function select(id, force = false) {
   if (active && active !== id) {
     const prev = termPool.get(active);
     if (prev) {
+      clearTimeout(prev.heartbeat);
+      clearTimeout(prev.retry);
+      prev.heartbeat = null;
+      prev.retry = null;
+      if (!prev.liveEnded && (!prev.socket || prev.socket.readyState !== WebSocket.OPEN)) {
+        disconnectEntry(prev);
+        prev.needsReconnect = true;
+      }
       saveActiveScroll(prev);
       $('term-park').append(prev.container);
     }
@@ -732,6 +736,7 @@ function select(id, force = false) {
       entry.needsReconnect = false;
       connectEntry(entry);
     } else if (entry.linkReady) {
+      entry.probe?.();
       drainQueue();
     }
   } else {
@@ -839,29 +844,33 @@ function connectEntry(entry) {
 
   function timeout(ms) {
     clearTimeout(entry.heartbeat);
+    entry.heartbeat = null;
+    if (entry.id !== active) return;
     entry.heartbeat = setTimeout(() => {
       const sess = sessions.find(x => x.id === entry.id);
-      if (entry.socket === ws && !entry.liveEnded && !sess?.exited) {
+      if (entry.socket === ws && !entry.liveEnded && !sess?.exited && entry.id === active) {
         entry.netText = '↻ Сеть…';
-        if (entry.id === active) net(entry.netText);
+        net(entry.netText);
         connectEntry(entry);
       }
     }, ms);
   }
 
   function probe() {
+    if (entry.id !== active || ws !== entry.socket || ws.readyState !== WebSocket.OPEN) return;
     entry.probeAt = performance.now();
     entry.waitingNonce = crypto.randomUUID();
     ws.send(JSON.stringify({ type: 'ping', text: entry.waitingNonce }));
     timeout(5000);
   }
+  entry.probe = probe;
 
   timeout(5000);
   ws.onopen = () => { if (ws === entry.socket) probe(); };
   ws.onmessage = e => {
     if (ws !== entry.socket || !termPool.has(entry.id)) return;
     const f = JSON.parse(e.data);
-    if (f.type === 'ping') { if (!entry.waitingNonce) probe(); return; }
+    if (f.type === 'ping') { if (entry.id === active && !entry.waitingNonce) probe(); return; }
     if (f.type === 'pong') {
       if (f.text !== entry.waitingNonce) return;
       entry.waitingNonce = '';
@@ -869,8 +878,8 @@ function connectEntry(entry) {
       entry.backoff = 250;
       entry.netText = '';
       entry.latencyMs = Math.max(1, Math.round(performance.now() - entry.probeAt));
-      timeout(20000);
       if (entry.id === active) {
+        timeout(20000);
         linkReady = true;
         net('');
         if (!ended()) {
@@ -951,11 +960,14 @@ window.addEventListener('online', () => {
 });
 window.addEventListener('offline', () => {
   disconnectEvents();
-  const entry = termPool.get(active);
-  if (entry && !ended()) {
+  for (const entry of termPool.values()) {
     disconnectEntry(entry);
-    entry.netText = '↻ Сеть…';
-    net(entry.netText);
+    if (entry.id === active && !ended()) {
+      entry.netText = '↻ Сеть…';
+      net(entry.netText);
+    } else if (!entry.liveEnded) {
+      entry.needsReconnect = true;
+    }
   }
 });
 
@@ -1137,6 +1149,7 @@ function startWithDefault(host, dir) {
   const id = prefs('agent:' + launchKey(host), '');
   if (id && launchCatalog.agents.some(a => a.id === id)) return startSession(host, dir, id);
   if (launchCatalog.agents.length) return startSession(host, dir, launchCatalog.agents[0].id);
+  notice('Нет доступных агентов');
 }
 function pickAgent(host, dir) {
   pane('3 · Агент', launchCatalog.agents.map(a => button(a.name, () => startSession(host, dir, a.id))).concat(button('← Папки', () => pickDir(host, dir))));

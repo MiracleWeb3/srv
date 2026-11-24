@@ -254,6 +254,9 @@ func (s *server) collectSessions(ctx context.Context, v viewer, preview bool) []
 		var workerSocket string
 		if s.grants != nil {
 			if gr, ok := s.grants.Get(v.id); ok {
+				if !gr.Active(time.Now()) {
+					return []Info{}
+				}
 				workerSocket = gr.Socket
 			}
 		}
@@ -309,10 +312,11 @@ func (s *server) allWorkerProxies() []namedWorker {
 	if s.grants == nil {
 		return nil
 	}
+	now := time.Now()
 	grants := s.grants.List()
 	out := make([]namedWorker, 0, len(grants))
 	for _, gr := range grants {
-		if gr.Socket == "" {
+		if gr.Socket == "" || !gr.Active(now) {
 			continue
 		}
 		if p := s.workerProxyFor(gr.ID, gr.Socket); p != nil {
@@ -324,6 +328,7 @@ func (s *server) allWorkerProxies() []namedWorker {
 func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, parts []string, v viewer) {
 	var retireCh <-chan struct{}
 	var workerSocket string
+	var workerExpiresAt int64
 	if s.grants != nil && v.role == "team" && v.policy != nil && v.id != "" {
 		retireCh = s.grants.RetireChan(v.id)
 		gr, ok := s.grants.Get(v.id)
@@ -332,11 +337,13 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			return
 		}
 		workerSocket = gr.Socket
+		workerExpiresAt = gr.ExpiresAt
 	}
 
 	var primary *httputil.ReverseProxy
 	launchForTeam := false
 	shareForWorker := ""
+	var sharePolicy *GrantPolicy
 	if v.role == "owner" {
 		primary = s.ownerProxy
 		if primary == nil {
@@ -361,6 +368,8 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			}
 			if route == "sessions" {
 				shareForWorker = gr.ID
+				p := gr.Policy()
+				sharePolicy = &p
 			}
 		} else if s.ownerProxy != nil && r.URL.Query().Get("execution") == "team" && canTarget {
 			primary = s.proxy
@@ -529,10 +538,44 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		go func() {
-			select {
-			case <-retireCh:
-				cancel()
-			case <-ctx.Done():
+			var timer *time.Timer
+			var expireCh <-chan time.Time
+			resetExpire := func(exp int64) {
+				if timer != nil {
+					timer.Stop()
+					timer = nil
+					expireCh = nil
+				}
+				if exp > 0 {
+					d := time.Until(time.Unix(exp, 0))
+					if d < 0 {
+						d = 0
+					}
+					timer = time.NewTimer(d)
+					expireCh = timer.C
+				}
+			}
+			resetExpire(workerExpiresAt)
+			defer func() {
+				if timer != nil {
+					timer.Stop()
+				}
+			}()
+			for {
+				select {
+				case <-retireCh:
+					cancel()
+					return
+				case <-expireCh:
+					if gr, ok := s.grants.Get(v.id); !ok || !gr.Active(time.Now()) {
+						cancel()
+						return
+					} else {
+						resetExpire(gr.ExpiresAt)
+					}
+				case <-ctx.Done():
+					return
+				}
 			}
 		}()
 		r = r.WithContext(ctx)
@@ -557,6 +600,11 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 	}
 	if shareForWorker != "" && route == "sessions" {
 		r.Header.Set("X-Srv-Share-For", shareForWorker)
+		if sharePolicy != nil {
+			if b, err := json.Marshal(sharePolicy); err == nil {
+				r.Header.Set("X-Srv-Policy", string(b))
+			}
+		}
 	}
 	r.URL = cloneURL(r.URL)
 	r.URL.Path = "/api/" + route

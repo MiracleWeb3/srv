@@ -5,6 +5,7 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -644,6 +645,7 @@ func TestWorkerPolicyEnforcement(t *testing.T) {
 		{Host: "local", Dir: projA, Agent: "codex"},
 		{Host: "local", Dir: projA, Agent: "shell"},
 		{Host: "local", Dir: projA, Agent: "Shell"},
+		{Host: "local", Dir: projA, Agent: "shell", Args: []string{stayScript}},
 		{Host: "local", Dir: projA, Agent: "claude", Args: []string{stayScript, "--evil"}},
 		{Host: "local", Dir: projA, Agent: "claude", Args: []string{"/bin/sh"}},
 		{Host: "local", Dir: projA, Agent: "codex", Args: []string{exitScript}},
@@ -1071,5 +1073,305 @@ func TestWorkerPolicyEnforcement(t *testing.T) {
 	}
 	if !foundA {
 		t.Fatal("owner missing shared_a session")
+	}
+
+	// Owner ?worker=noshell_w applies AllowShell=false and strictDir=true so fast-exit agent does not drop into finish_shell
+	r = call("POST", "/api/sessions?worker=noshell_w", gate.cfg.Key, Launch{Host: "local", Dir: "~", Agent: "codex"})
+	var ownerNoShell Info
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&ownerNoShell) != nil {
+		t.Fatalf("owner ?worker=noshell_w launch = %d", r.StatusCode)
+	}
+	r.Body.Close()
+	defer petyaHub.remove(ownerNoShell.ID)
+	deadline = time.Now().Add(3 * time.Second)
+	for petyaHub.get(ownerNoShell.ID) != nil && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if petyaHub.get(ownerNoShell.ID) != nil {
+		t.Fatal("owner ?worker=noshell_w session fell back to finish_shell")
+	}
+
+	// Restart / shell re-check AllowedDirs when grant AllowedDirs is narrowed
+	narrowGrant := Grant{
+		ID:            "narrow_w",
+		Token:         "narrow-worker-token-1234",
+		TokenVersion:  1,
+		Status:        "active",
+		AllowDesktop:  true,
+		AllowWeb:      true,
+		AllowShell:    true,
+		AllowedAgents: []string{"waiter"},
+		AllowedDirs:   []string{projA, workDir},
+		Socket:        petyaSock,
+	}
+	if err := store.Upsert(narrowGrant); err != nil {
+		t.Fatal(err)
+	}
+	r = call("POST", "/api/sessions", narrowGrant.Token, Launch{Host: "local", Dir: projA, Agent: "waiter"})
+	var narrowSess Info
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&narrowSess) != nil {
+		t.Fatalf("narrow_w launch waiter = %d", r.StatusCode)
+	}
+	r.Body.Close()
+	defer petyaHub.remove(narrowSess.ID)
+
+	narrowGrant.AllowedDirs = []string{workDir}
+	if err := store.Upsert(narrowGrant); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"restart", "shell"} {
+		r = call("POST", "/api/sessions/"+narrowSess.ID+"/"+op, narrowGrant.Token, struct{}{})
+		r.Body.Close()
+		if r.StatusCode != 403 {
+			t.Fatalf("narrowed AllowedDirs POST .../%s = %d, want 403", op, r.StatusCode)
+		}
+	}
+}
+
+func TestResolveWalkBranchingDoS(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "s0"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 20; i++ {
+		prev := fmt.Sprintf("s%d", i-1)
+		target := prev + "/../" + prev
+		if err := os.Symlink(target, filepath.Join(dir, fmt.Sprintf("s%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	if _, ok := resolveWalk(filepath.Join(dir, "s20"), 0, nil); ok {
+		t.Fatal("expected branching symlink traversal to hit step limit and return false")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("resolveWalk took too long on branching symlinks: %v", elapsed)
+	}
+}
+
+func TestStreamFutureExpiryClosesWS(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv("SRV_PTY_CGROUP", "")
+
+	probe := filepath.Join(home, "probe")
+	if err := os.WriteFile(probe, []byte("#!/bin/sh\nstty raw -echo\nprintf 'READY\\r\\n'\ncat\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	h := newHub(config.Config{Presets: []config.Preset{{Name: "claude", Command: []string{probe}}}})
+	store, err := NewGrantStore(filepath.Join(home, "grants.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gr := Grant{
+		ID:           "timed",
+		Token:        "timed-worker-token-123456",
+		TokenVersion: 1,
+		Status:       "active",
+		AllowDesktop: true,
+		AllowWeb:     true,
+		ExpiresAt:    time.Now().Unix() + 2,
+	}
+	if err := store.Upsert(gr); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{
+		cfg: settings{
+			Domain:  "example.test",
+			Path:    "ownerpath123456",
+			Key:     "owner-secret-key-123456",
+			Signing: "signing-secret-at-least-32-chars!!",
+		},
+		h:        h,
+		grants:   store,
+		failures: map[string]attempt{},
+		retire:   make(chan struct{}),
+	}
+	tlsSrv := httptest.NewTLSServer(s.handler(false))
+	defer tlsSrv.Close()
+	s.cfg.Domain = strings.TrimPrefix(tlsSrv.URL, "https://")
+	client := tlsSrv.Client()
+
+	req, _ := http.NewRequest(http.MethodPost, tlsSrv.URL+"/api/sessions", strings.NewReader(`{"host":"local","dir":"~","agent":"claude"}`))
+	req.Header.Set("Authorization", "Bearer "+gr.Token)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess Info
+	if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&sess) != nil {
+		t.Fatalf("create timed session = %d", res.StatusCode)
+	}
+	res.Body.Close()
+	defer h.remove(sess.ID)
+
+	dialer := websocket.Dialer{TLSClientConfig: client.Transport.(*http.Transport).TLSClientConfig}
+	wsURL := "wss" + strings.TrimPrefix(tlsSrv.URL, "https") + "/api/sessions/" + sess.ID + "/stream?v=2&client=desktop"
+	conn, _, err := dialer.Dial(wsURL, http.Header{"Authorization": {"Bearer " + gr.Token}})
+	if err != nil {
+		t.Fatalf("dial timed WS: %v", err)
+	}
+	defer conn.Close()
+	var snap frame
+	if err := conn.ReadJSON(&snap); err != nil || !snap.Snapshot {
+		t.Fatalf("expected snapshot frame, got %+v err=%v", snap, err)
+	}
+
+	closed := make(chan error, 1)
+	go func() {
+		var tmp frame
+		for {
+			if err := conn.ReadJSON(&tmp); err != nil {
+				closed <- err
+				return
+			}
+		}
+	}()
+	select {
+	case <-closed:
+	case <-time.After(3500 * time.Millisecond):
+		t.Fatal("live terminal WebSocket stayed open after ExpiresAt")
+	}
+}
+
+func TestPrivateServerHidesTeamRouteWhenNoTeamAccess(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewGrantStore(filepath.Join(dir, "grants.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := settings{
+		Domain:      "example.test",
+		DomainEntry: true,
+		Path:        "ownerpath123456",
+		Key:         "owner-secret-key-123456",
+		Signing:     "signing-secret-at-least-32-chars!!",
+	}
+	s := &server{
+		cfg:      cfg,
+		h:        newHub(config.Config{}),
+		grants:   store,
+		failures: map[string]attempt{},
+		retire:   make(chan struct{}),
+	}
+	call := func(method, path string, cookie *http.Cookie, body string) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, "https://"+cfg.Domain+path, rdr)
+		req.Header.Set("Origin", "https://"+cfg.Domain)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		s.handler(false).ServeHTTP(w, req)
+		return w
+	}
+
+	// With TeamKey == "" and 0 grants, /team/ must return 404
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/team/", ""},
+		{http.MethodGet, "/team/?key=anything", ""},
+		{http.MethodPost, "/team/login", `{"key":"anything"}`},
+	} {
+		if w := call(tc.method, tc.path, nil, tc.body); w.Code != http.StatusNotFound {
+			t.Fatalf("%s %s with no team access = %d, want 404", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// Owner logs in and gets stable cookie
+	login := call(http.MethodPost, "/"+cfg.Path+"/login", nil, `{"key":"`+cfg.Key+`"}`)
+	if login.Code != http.StatusNoContent || len(login.Result().Cookies()) == 0 {
+		t.Fatalf("owner login failed: %d", login.Code)
+	}
+	ownerCookie := login.Result().Cookies()[0]
+
+	// Adding a grant enables /team/, while owner's existing cookie stays valid
+	if err := store.Upsert(Grant{ID: "vasya", Token: "vasya-tok-1234567890", Status: "active", AllowWeb: true}); err != nil {
+		t.Fatal(err)
+	}
+	if w := call(http.MethodGet, "/team/", nil, ""); w.Code != http.StatusOK {
+		t.Fatalf("GET /team/ with grant present = %d, want 200", w.Code)
+	}
+	if w := call(http.MethodGet, "/"+cfg.Path+"/api/sessions", ownerCookie, ""); w.Code != http.StatusOK {
+		t.Fatalf("owner existing cookie after adding grant = %d, want 200", w.Code)
+	}
+
+	// Deleting the grant hides /team/ again, while owner's existing cookie stays valid
+	if _, _, err := store.Delete("vasya"); err != nil {
+		t.Fatal(err)
+	}
+	if w := call(http.MethodGet, "/team/", nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("GET /team/ after deleting last grant = %d, want 404", w.Code)
+	}
+	if w := call(http.MethodGet, "/"+cfg.Path+"/api/sessions", ownerCookie, ""); w.Code != http.StatusOK {
+		t.Fatalf("owner existing cookie after deleting grant = %d, want 200", w.Code)
+	}
+}
+
+func TestOwnerSingleServerWorkerLaunchEnforcesNoShell(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv("SRV_PTY_CGROUP", "")
+
+	exitScript := filepath.Join(home, "quick")
+	if err := os.WriteFile(exitScript, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	h := newHub(config.Config{Presets: []config.Preset{{Name: "codex", Command: []string{exitScript}}}})
+	store, err := NewGrantStore(filepath.Join(home, "grants.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Upsert(Grant{
+		ID:         "noshell",
+		Token:      "noshell-single-token-123",
+		Status:     "active",
+		AllowShell: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{
+		cfg: settings{
+			Domain:  "example.test",
+			Path:    "ownerpath123456",
+			Key:     "owner-secret-key-123456",
+			Signing: "signing-secret-at-least-32-chars!!",
+		},
+		h:        h,
+		grants:   store,
+		failures: map[string]attempt{},
+		retire:   make(chan struct{}),
+	}
+	req := httptest.NewRequest(http.MethodPost, "https://"+s.cfg.Domain+"/api/sessions?worker=noshell", strings.NewReader(`{"host":"local","dir":"~","agent":"codex"}`))
+	req.Header.Set("Authorization", "Bearer "+s.cfg.Key)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.handler(false).ServeHTTP(w, req)
+	var sess Info
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &sess) != nil {
+		t.Fatalf("POST ?worker=noshell = %d body=%s", w.Code, w.Body.String())
+	}
+	if obj := h.get(sess.ID); obj != nil {
+		if !obj.noShell || !obj.strictDir {
+			t.Fatalf("expected noShell=true and strictDir=true, got noShell=%v strictDir=%v", obj.noShell, obj.strictDir)
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for h.get(sess.ID) != nil && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if h.get(sess.ID) != nil {
+		h.remove(sess.ID)
+		t.Fatal("owner ?worker=noshell fell back to finish_shell")
 	}
 }

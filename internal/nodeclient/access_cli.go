@@ -174,12 +174,14 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		fs.BoolVar(&readOnly, "read-only", false, "read-only")
 		fs.BoolVar(&desktop, "desktop", true, "allow desktop")
 		fs.BoolVar(&web, "web", true, "allow web")
+		fs.BoolVar(&noDesktop, "no-desktop", false, "disable desktop")
+		fs.BoolVar(&noWeb, "no-web", false, "disable web")
 		fs.IntVar(&maxSessions, "max-sessions", 0, "max sessions")
 		fs.IntVar(&memoryMB, "memory", 0, "memory MB")
 		fs.IntVar(&ramMB, "ram", 0, "memory MB")
 		fs.IntVar(&cpuPct, "cpu", 0, "CPU percent")
 		fs.DurationVar(&expiresIn, "expires-in", 0, "expiry duration")
-		for _, k := range []string{"shell", "read-only", "desktop", "web"} {
+		for _, k := range []string{"shell", "read-only", "desktop", "web", "no-desktop", "no-web"} {
 			boolFlags[k] = true
 		}
 	case "pause", "resume", "kick":
@@ -242,7 +244,11 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		for _, g := range grants {
 			agentsStr := "*"
 			if g.AllowedAgents != nil {
-				agentsStr = strings.Join(g.AllowedAgents, ",")
+				if len(g.AllowedAgents) == 0 {
+					agentsStr = "none"
+				} else {
+					agentsStr = strings.Join(g.AllowedAgents, ",")
+				}
 			}
 			dirsStr := "~"
 			if len(g.AllowedDirs) > 0 {
@@ -283,7 +289,8 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 			CPUPercent:   cpuPct,
 		}
 		if visited["agents"] {
-			req.AllowedAgents = splitCSV(agentsCSV)
+			list := splitCSV(agentsCSV)
+			req.AllowedAgents = &list
 		}
 		if visited["dirs"] {
 			req.AllowedDirs = splitCSV(dirsCSV)
@@ -319,10 +326,16 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if visited["shell"] {
 			req.AllowShell = &shellFlag
 		}
-		if visited["desktop"] {
+		if visited["no-desktop"] && noDesktop {
+			v := false
+			req.AllowDesktop = &v
+		} else if visited["desktop"] {
 			req.AllowDesktop = &desktop
 		}
-		if visited["web"] {
+		if visited["no-web"] && noWeb {
+			v := false
+			req.AllowWeb = &v
+		} else if visited["web"] {
 			req.AllowWeb = &web
 		}
 		if visited["agents"] {

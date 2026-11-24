@@ -410,7 +410,7 @@ run:
 				continue
 			}
 			next, err := loadSettings()
-			if err == nil && next.TeamKey != "" && z.ownerUpstream == "" {
+			if err == nil && next.TeamKey != "" && (z.ownerUpstream == "" || z.upstream == "") {
 				err = errors.New("режим доступа изменён: нужен перезапуск шлюза")
 			}
 			if err == nil && next != current.Load().cfg {

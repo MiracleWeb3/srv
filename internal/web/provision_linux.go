@@ -38,7 +38,6 @@ func newLinuxProvisioner() provisionBackend {
 }
 
 func workerUsername(id string) string   { return "srv-u-" + id }
-func workerHome(id string) string       { return "/home/srv-u-" + id }
 func workerSocketDir(id string) string  { return "/run/srv-workers/" + id }
 func workerSocketPath(id string) string { return "/run/srv-workers/" + id + "/pty.sock" }
 func workerUnit(id string) string       { return "srv-worker@" + id + ".service" }
@@ -262,7 +261,7 @@ func (p *linuxProvisioner) KickWorker(ctx context.Context, id string) error {
 	if out, err := p.run(ctx, "systemctl", "restart", unit); err != nil {
 		return fmt.Errorf("systemctl restart %s: %w (%s)", unit, err, strings.TrimSpace(string(out)))
 	}
-	return nil
+	return p.waitSocket(ctx, workerSocketPath(id))
 }
 
 func (p *linuxProvisioner) DeleteWorker(ctx context.Context, req DeleteWorkerRequest) error {

@@ -4,6 +4,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -498,9 +499,12 @@ func TestAdminGrantsCRUDWithProvisioner(t *testing.T) {
 		t.Fatal("expected vasya WS to close immediately after pause")
 	}
 
-	// Verify provisioner received update and freeze.
+	// Verify provisioner received normalized dirs, update, and freeze.
 	prov.mu.Lock()
-	if len(prov.updateReqs) != 1 || prov.updateReqs[0].MemoryMB != 4096 || !slices.Equal(prov.updateReqs[0].PreviousDirs, []string{"~/work"}) || !slices.Equal(prov.updateReqs[0].AllowedDirs, []string{"~/work", "~/proj"}) {
+	if len(prov.ensureReqs) != 1 || !slices.Equal(prov.ensureReqs[0].AllowedDirs, []string{"/home/srv-u-vasya/work"}) {
+		t.Fatalf("unexpected ensureReqs: %+v", prov.ensureReqs)
+	}
+	if len(prov.updateReqs) != 1 || prov.updateReqs[0].MemoryMB != 4096 || !slices.Equal(prov.updateReqs[0].PreviousDirs, []string{"/home/srv-u-vasya/work"}) || !slices.Equal(prov.updateReqs[0].AllowedDirs, []string{"/home/srv-u-vasya/work", "/home/srv-u-vasya/proj"}) {
 		t.Fatalf("unexpected updateReqs: %+v", prov.updateReqs)
 	}
 	if !slices.Equal(prov.frozen, []string{"vasya"}) {
@@ -584,7 +588,7 @@ func TestAdminGrantsCRUDWithProvisioner(t *testing.T) {
 		t.Fatalf("DELETE status = %d, want 204", delRes.StatusCode)
 	}
 	prov.mu.Lock()
-	if len(prov.deleteReqs) != 1 || prov.deleteReqs[0].ID != "vasya" || !prov.deleteReqs[0].PurgeFiles || !slices.Equal(prov.deleteReqs[0].PreviousDirs, []string{"~/work", "~/proj"}) {
+	if len(prov.deleteReqs) != 1 || prov.deleteReqs[0].ID != "vasya" || !prov.deleteReqs[0].PurgeFiles || !slices.Equal(prov.deleteReqs[0].PreviousDirs, []string{"/home/srv-u-vasya/work", "/home/srv-u-vasya/proj"}) {
 		t.Fatalf("unexpected deleteReqs: %+v", prov.deleteReqs)
 	}
 	prov.mu.Unlock()
@@ -755,5 +759,257 @@ func TestEventsWebSocketPush(t *testing.T) {
 	}
 	if _, _, err := readEvent(workerWS, 250*time.Millisecond); err == nil {
 		t.Fatal("expected worker WS to close immediately on pause")
+	}
+}
+
+func TestAdminGrantsWithRealAdminHandlerAndTildeDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+
+	workerSock, _ := startFakeWorkerUnixServer(t, "vasya")
+	ownerSock, _ := startFakeWorkerUnixServer(t, "")
+	teamSock, _ := startFakeWorkerUnixServer(t, "")
+
+	fb := &fakeProvisionBackend{
+		ensureResp: ProvisionResponse{
+			Socket: workerSock,
+			UID:    2002,
+			Home:   "/home/srv-u-vasya",
+		},
+	}
+	adminSock := filepath.Join(t.TempDir(), "admin.sock")
+	adminLn, err := net.Listen("unix", adminSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSrv := &http.Server{Handler: adminHandler(fb)}
+	go adminSrv.Serve(adminLn)
+	t.Cleanup(func() {
+		adminSrv.Close()
+		adminLn.Close()
+		_ = os.Remove(adminSock)
+	})
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listenAddr := l.Addr().String()
+	l.Close()
+
+	if err := setup([]string{"--config-only", "--domain", "srv.example.test", "--listen", listenAddr}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- serveZone(ctx, cfg, newHub(config.Config{}), zones{
+			upstream:      teamSock,
+			ownerUpstream: ownerSock,
+			adminUpstream: adminSock,
+		})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("serveZone exited with error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Errorf("serveZone did not exit")
+		}
+	}()
+
+	baseURL := "http://" + listenAddr
+	client := &http.Client{Timeout: 3 * time.Second}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/admin/grants", nil)
+		req.Host = cfg.Domain
+		req.Header.Set("Authorization", "Bearer "+cfg.Key)
+		res, err := client.Do(req)
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("gateway did not become ready: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	callGate := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rdr = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, baseURL+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = cfg.Domain
+		req.Header.Set("Authorization", "Bearer "+cfg.Key)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// Reject ~other and .. traversal
+	for _, badDir := range []string{"~other/work", "~/../etc"} {
+		res := callGate(http.MethodPost, "/api/admin/grants", map[string]any{
+			"id":           "badguy",
+			"allowed_dirs": []string{badDir},
+		})
+		res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST with %q status = %d, want 400", badDir, res.StatusCode)
+		}
+	}
+
+	// POST with ~/work -> real adminHandler normalizes and passes /home/srv-u-vasya/work to backend
+	postRes := callGate(http.MethodPost, "/api/admin/grants", map[string]any{
+		"id":           "vasya",
+		"allowed_dirs": []string{"~/work"},
+	})
+	postBody, _ := io.ReadAll(postRes.Body)
+	postRes.Body.Close()
+	if postRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST status = %d body=%s", postRes.StatusCode, string(postBody))
+	}
+	if len(fb.ensureCalls) != 1 || !slices.Equal(fb.ensureCalls[0].AllowedDirs, []string{"/home/srv-u-vasya/work"}) {
+		t.Fatalf("ensureCalls mismatch: %+v", fb.ensureCalls)
+	}
+
+	// PATCH with ~/work and ~/proj -> real adminHandler receives normalized PreviousDirs and AllowedDirs
+	patchRes := callGate(http.MethodPatch, "/api/admin/grants/vasya", map[string]any{
+		"allowed_dirs": []string{"~/work", "~/proj"},
+	})
+	patchBody, _ := io.ReadAll(patchRes.Body)
+	patchRes.Body.Close()
+	if patchRes.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH status = %d body=%s", patchRes.StatusCode, string(patchBody))
+	}
+	if len(fb.updateCalls) != 1 ||
+		!slices.Equal(fb.updateCalls[0].PreviousDirs, []string{"/home/srv-u-vasya/work"}) ||
+		!slices.Equal(fb.updateCalls[0].AllowedDirs, []string{"/home/srv-u-vasya/work", "/home/srv-u-vasya/proj"}) {
+		t.Fatalf("updateCalls mismatch: %+v", fb.updateCalls)
+	}
+
+	// DELETE ?purge=1 -> real adminHandler receives normalized PreviousDirs
+	delRes := callGate(http.MethodDelete, "/api/admin/grants/vasya?purge=1", nil)
+	delBody, _ := io.ReadAll(delRes.Body)
+	delRes.Body.Close()
+	if delRes.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE status = %d body=%s", delRes.StatusCode, string(delBody))
+	}
+	if len(fb.deleteCalls) != 1 ||
+		!fb.deleteCalls[0].PurgeFiles ||
+		!slices.Equal(fb.deleteCalls[0].PreviousDirs, []string{"/home/srv-u-vasya/work", "/home/srv-u-vasya/proj"}) {
+		t.Fatalf("deleteCalls mismatch: %+v", fb.deleteCalls)
+	}
+}
+
+func TestPausedWorkerStalledSocketDoesNotBlockGateway(t *testing.T) {
+	stalledSock := filepath.Join(t.TempDir(), "stalled.sock")
+	stalledLn, err := net.Listen("unix", stalledSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unblock := make(chan struct{})
+	var stalledDials atomic.Int64
+	stalledSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stalledDials.Add(1)
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	})}
+	go stalledSrv.Serve(stalledLn)
+	t.Cleanup(func() {
+		close(unblock)
+		stalledSrv.Close()
+		stalledLn.Close()
+		_ = os.Remove(stalledSock)
+	})
+
+	activeSock, activeHub := startFakeWorkerUnixServer(t, "active_w")
+	ownerSock, _ := startFakeWorkerUnixServer(t, "")
+	addFakeSession(activeHub, strings.Repeat("a", 32), "active_w")
+
+	s, ts, store := newTestGateway(t, "")
+	s.ownerProxy = workerProxy(ownerSock)
+	for _, gr := range []Grant{
+		{ID: "active_w", Token: "tok-active-1234567890", Status: "active", AllowDesktop: true, AllowWeb: true, Socket: activeSock},
+		{ID: "paused_w", Token: "tok-paused-1234567890", Status: "paused", AllowDesktop: true, AllowWeb: true, Socket: stalledSock},
+		{ID: "revoked_w", Token: "tok-revoked-123456789", Status: "revoked", AllowDesktop: true, AllowWeb: true, Socket: stalledSock},
+		{ID: "expired_w", Token: "tok-expired-123456789", Status: "active", ExpiresAt: time.Now().Add(-time.Minute).Unix(), AllowDesktop: true, AllowWeb: true, Socket: stalledSock},
+	} {
+		if err := store.Upsert(gr); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	start := time.Now()
+
+	sessRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/sessions", s.cfg.Key, nil, nil, "")
+	var sessions []Info
+	if err := json.NewDecoder(sessRes.Body).Decode(&sessions); err != nil {
+		sessRes.Body.Close()
+		t.Fatal(err)
+	}
+	sessRes.Body.Close()
+	if sessRes.StatusCode != http.StatusOK || len(sessions) != 1 || sessions[0].Worker != "active_w" {
+		t.Fatalf("GET /api/sessions = %d %+v", sessRes.StatusCode, sessions)
+	}
+
+	grantsRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/admin/grants", s.cfg.Key, nil, nil, "")
+	var grants []GrantView
+	if err := json.NewDecoder(grantsRes.Body).Decode(&grants); err != nil {
+		grantsRes.Body.Close()
+		t.Fatal(err)
+	}
+	grantsRes.Body.Close()
+	if grantsRes.StatusCode != http.StatusOK || len(grants) != 4 {
+		t.Fatalf("GET /api/admin/grants = %d len=%d", grantsRes.StatusCode, len(grants))
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/events"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer " + s.cfg.Key}})
+	if err != nil {
+		t.Fatalf("events WS dial failed: %v", err)
+	}
+	defer ws.Close()
+	for i := 0; i < 2; i++ {
+		ws.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, _, err := ws.ReadMessage(); err != nil {
+			t.Fatalf("events WS initial frame %d failed: %v", i, err)
+		}
+	}
+
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("gateway stalled on non-active worker sockets (%v)", elapsed)
+	}
+	if calls := stalledDials.Load(); calls != 0 {
+		t.Fatalf("stalled non-active worker sockets were dialed %d times, want 0", calls)
 	}
 }

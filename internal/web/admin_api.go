@@ -253,9 +253,9 @@ func (s *server) makeGrantView(gr Grant, sessions int, stats map[string]adminWor
 	return v
 }
 
-func (s *server) workerSessionCounts(ctx context.Context) map[string]int {
+func sessionCountsByWorker(sessions []Info) map[string]int {
 	counts := map[string]int{}
-	for _, info := range s.collectSessions(ctx, viewer{role: "owner"}, false) {
+	for _, info := range sessions {
 		if !info.Exited && info.Worker != "" {
 			counts[info.Worker]++
 		}
@@ -263,7 +263,11 @@ func (s *server) workerSessionCounts(ctx context.Context) map[string]int {
 	return counts
 }
 
-func (s *server) listGrantViews(ctx context.Context) []GrantView {
+func (s *server) workerSessionCounts(ctx context.Context) map[string]int {
+	return sessionCountsByWorker(s.collectSessions(ctx, viewer{role: "owner"}, false))
+}
+
+func (s *server) listGrantViewsWithSessions(ctx context.Context, sessions []Info) []GrantView {
 	if s.grants == nil {
 		return []GrantView{}
 	}
@@ -272,12 +276,19 @@ func (s *server) listGrantViews(ctx context.Context) []GrantView {
 	if s.adminClient != nil {
 		stats, _ = s.adminClient.stats(ctx)
 	}
-	counts := s.workerSessionCounts(ctx)
+	counts := sessionCountsByWorker(sessions)
 	views := make([]GrantView, 0, len(grants))
 	for _, gr := range grants {
 		views = append(views, s.makeGrantView(gr, counts[gr.ID], stats))
 	}
 	return views
+}
+
+func (s *server) listGrantViews(ctx context.Context) []GrantView {
+	if s.grants == nil {
+		return []GrantView{}
+	}
+	return s.listGrantViewsWithSessions(ctx, s.collectSessions(ctx, viewer{role: "owner"}, false))
 }
 
 func writeAdminUpstreamError(w http.ResponseWriter, err error) {
@@ -457,6 +468,11 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Некорректный список папок", http.StatusBadRequest)
 		return
 	}
+	provAllowedDirs, err := expandWorkerDirs(req.ID, allowedDirs)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if req.MaxSessions < 0 || req.MemoryMB < 0 || req.CPUPercent < 0 || req.ExpiresAt < 0 {
 		http.Error(w, "Некорректные лимиты доступа", http.StatusBadRequest)
 		return
@@ -502,7 +518,7 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 			ID:          gr.ID,
 			MemoryMB:    gr.MemoryMB,
 			CPUPercent:  gr.CPUPercent,
-			AllowedDirs: gr.AllowedDirs,
+			AllowedDirs: provAllowedDirs,
 		})
 		if err != nil {
 			writeAdminUpstreamError(w, err)
@@ -630,14 +646,25 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 	limitsOrDirsChanged := next.MemoryMB != prev.MemoryMB || next.CPUPercent != prev.CPUPercent || !slices.Equal(next.AllowedDirs, prev.AllowedDirs)
 	statusChanged := next.Status != prev.Status
 
+	provNextDirs, err := expandWorkerDirs(id, next.AllowedDirs)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	if s.adminClient != nil {
 		if limitsOrDirsChanged {
+			provPrevDirs, err := expandWorkerDirs(id, prev.AllowedDirs)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			if err := s.adminClient.update(r.Context(), adminUpdateReq{
 				ID:           id,
 				MemoryMB:     next.MemoryMB,
 				CPUPercent:   next.CPUPercent,
-				AllowedDirs:  next.AllowedDirs,
-				PreviousDirs: prev.AllowedDirs,
+				AllowedDirs:  provNextDirs,
+				PreviousDirs: provPrevDirs,
 			}); err != nil {
 				writeAdminUpstreamError(w, err)
 				return
@@ -772,10 +799,15 @@ func (s *server) handleDeleteGrant(w http.ResponseWriter, r *http.Request, id st
 	s.closeWorkerSessions(r.Context(), gr)
 	s.grants.Retire(id)
 	if s.adminClient != nil {
+		provPrevDirs, err := expandWorkerDirs(id, gr.AllowedDirs)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		if err := s.adminClient.delete(r.Context(), adminDeleteReq{
 			ID:           id,
 			PurgeFiles:   purge,
-			PreviousDirs: gr.AllowedDirs,
+			PreviousDirs: provPrevDirs,
 		}); err != nil {
 			writeAdminUpstreamError(w, err)
 			return
