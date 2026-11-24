@@ -306,9 +306,9 @@ function openGrantFormModal(existing = null) {
     all_agents: existing ? existing.allowed_agents == null : true,
     selected_agents: new Set(Array.isArray(existing?.allowed_agents) ? existing.allowed_agents : agents.map(a => a.id)),
     allowed_dirs: Array.isArray(existing?.allowed_dirs) ? [...existing.allowed_dirs] : [],
-    max_sessions: existing ? (existing.max_sessions || 0) : 4,
-    memory_mb: existing ? (existing.memory_mb || 0) : 2048,
-    cpu_percent: existing ? (existing.cpu_percent || 0) : 150,
+    max_sessions: existing ? (existing.max_sessions || 0) : 0,
+    memory_mb: existing ? (existing.memory_mb || 0) : 0,
+    cpu_percent: existing ? (existing.cpu_percent || 0) : 0,
     expiry_mode: existing?.expires_at ? 'keep' : 'never'
   };
 
@@ -368,9 +368,9 @@ function openGrantFormModal(existing = null) {
         state.allow_desktop = true;
         state.allow_web = true;
         state.all_agents = true;
-        state.max_sessions = 4;
-        state.memory_mb = 2048;
-        state.cpu_percent = 150;
+        state.max_sessions = 0;
+        state.memory_mb = 0;
+        state.cpu_percent = 0;
       }
     },
     {
@@ -382,9 +382,9 @@ function openGrantFormModal(existing = null) {
         state.allow_desktop = true;
         state.allow_web = true;
         state.all_agents = true;
-        state.max_sessions = 8;
-        state.memory_mb = 4096;
-        state.cpu_percent = 200;
+        state.max_sessions = 0;
+        state.memory_mb = 0;
+        state.cpu_percent = 0;
       }
     },
     {
@@ -407,9 +407,9 @@ function openGrantFormModal(existing = null) {
   const chkDesktop = el('input', { type: 'checkbox' });
   const chkShell = el('input', { type: 'checkbox' });
   const chkReadOnly = el('input', { type: 'checkbox' });
-  const memInput = el('input', { type: 'number', min: 0, max: 131072, step: 256, placeholder: '2048' });
-  const cpuInput = el('input', { type: 'number', min: 0, max: 3200, step: 25, placeholder: '150' });
-  const maxSessInput = el('input', { type: 'number', min: 0, max: 64, step: 1, placeholder: '4' });
+  const memInput = el('input', { type: 'number', min: 0, max: 131072, step: 256, placeholder: 'без лимита' });
+  const cpuInput = el('input', { type: 'number', min: 0, max: 3200, step: 25, placeholder: 'без лимита' });
+  const maxSessInput = el('input', { type: 'number', min: 0, max: 64, step: 1, placeholder: 'без лимита' });
   const agentPicker = el('div', { className: 'pill-picker' });
 
   function paintPresets() {

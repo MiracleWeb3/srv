@@ -363,11 +363,11 @@ func TestAccessModelLifecycle(t *testing.T) {
 	sendRunes("kolya")
 	sendKey(tea.KeyTab) // preset field
 	sendKey(tea.KeyRight)
-	if am.form.preset != 1 || am.form.ram != "4096" {
+	if am.form.preset != 1 || am.form.ram != "0" {
 		t.Fatalf("preset switch failed: preset=%d ram=%q", am.form.preset, am.form.ram)
 	}
 	sendKey(tea.KeyLeft) // back to Агенты (claude/codex)
-	if am.form.preset != 0 || am.form.ram != "2048" {
+	if am.form.preset != 0 || am.form.ram != "0" {
 		t.Fatalf("preset switch back failed: preset=%d ram=%q", am.form.preset, am.form.ram)
 	}
 	sendKey(tea.KeyTab) // dirs field

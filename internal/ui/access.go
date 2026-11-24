@@ -49,19 +49,19 @@ type accessPreset struct {
 var accessPresets = []accessPreset{
 	{
 		name:         "Агенты (claude/codex)",
-		summary:      "claude, codex · без shell · чтение и запись",
+		summary:      "claude, codex · без shell · без лимитов",
 		allAgents:    false,
 		agents:       []string{"claude", "codex"},
-		defaultRAMMB: 2048,
-		maxSessions:  4,
+		defaultRAMMB: 0,
+		maxSessions:  0,
 	},
 	{
 		name:         "Полный",
-		summary:      "все агенты · shell разрешён · чтение и запись",
+		summary:      "все агенты · shell разрешён · без лимитов",
 		allAgents:    true,
 		allowShell:   true,
-		defaultRAMMB: 4096,
-		maxSessions:  8,
+		defaultRAMMB: 0,
+		maxSessions:  0,
 	},
 	{
 		name:         "Просмотр",
