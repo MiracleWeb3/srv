@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"fmt"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"slices"
 	"srv.local/launcher/internal/clipboard"
+	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/ssh"
 	"srv.local/launcher/internal/terminal"
 	"strconv"
@@ -161,7 +163,19 @@ type sessionActionDone struct {
 }
 
 func (m *engine) changeSession(pane int, host, id, op string) {
-	m.emit(sessionActionDone{pane, op, ssh.ChangeSession(host, id, op)})
+	var err error
+	if h, ok := lookupNodeServer(host); ok {
+		nodeOp := op
+		if nodeOp == "kill" {
+			nodeOp = "close"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		err = nodeclient.For(h).ChangeSession(ctx, id, nodeOp)
+	} else {
+		err = ssh.ChangeSession(host, id, op)
+	}
+	m.emit(sessionActionDone{pane, op, err})
 }
 
 func (m *engine) finishSessionAction(result sessionActionDone) {
@@ -312,7 +326,7 @@ func (m *engine) key(raw []byte, pasted bool) {
 			}
 			return
 		case mod == 3 && code > 0 && code < 128:
-			if event == 3 && strings.ContainsRune("dghlmrsvwxz123456789DGHLMRSVWXZ", rune(code)) {
+			if event == 3 && strings.ContainsRune("dghlmprvwxz123456789DGHLMRPVWXZ", rune(code)) {
 				return
 			}
 			alt = byte(code)
@@ -350,7 +364,7 @@ func (m *engine) key(raw []byte, pasted bool) {
 		}
 		return
 	}
-	if m.menu != nil && alt != 0 && strings.ContainsRune("ghlrswx123456789", rune(alt)) {
+	if m.menu != nil && alt != 0 && strings.ContainsRune("ghlprwx123456789", rune(alt)) {
 		m.menu, m.highlight = nil, 0
 		m.dirty = true
 	}
@@ -388,7 +402,7 @@ func (m *engine) key(raw []byte, pasted bool) {
 		m.add = false
 		m.toggleWizard(true)
 		return
-	case alt == 's':
+	case alt == 'p':
 		m.add = false
 		m.wizardToggle()
 		return

@@ -139,6 +139,9 @@ func saveCache(configPath, host string, fresh *projectCache) error {
 }
 
 func PruneCache(configPath, host string) error { return saveCache(configPath, host, nil) }
+func SaveProjectCache(configPath, host, home string, dirs []string) error {
+	return saveCache(configPath, host, &projectCache{Home: home, Dirs: dirs})
+}
 func Scan(h config.Server, configPath string) error {
 	projects := h.Repos()
 	args := []string{strconv.Itoa(len(projects))}

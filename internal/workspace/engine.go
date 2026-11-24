@@ -351,7 +351,7 @@ func (m *engine) handle(r terminal.Request) (out terminal.Reply) {
 			v := terminal.Tab{ID: t.id, Title: t.title(), Active: t == m.activeTab(), Highlight: t.id == m.highlight, Zoom: t.zoom}
 			for _, p := range t.panes {
 				s, a := p.spec, p.area
-				v.Panes = append(v.Panes, terminal.Pane{ID: p.id, PID: p.file.PID(), X: a.x, Y: a.y, Width: a.w, Height: a.h, Title: s.Title, Host: s.Host, Peer: s.Host, Dir: s.Dir, Agent: s.Agent, Socket: s.Socket})
+				v.Panes = append(v.Panes, terminal.Pane{ID: p.id, PID: p.file.PID(), X: a.x, Y: a.y, Width: a.w, Height: a.h, Title: s.Title, Host: s.Host, Peer: s.Host, Dir: s.Dir, Agent: s.Agent, Socket: s.Socket, SessionID: s.SessionID})
 			}
 			out.Tabs = append(out.Tabs, v)
 		}

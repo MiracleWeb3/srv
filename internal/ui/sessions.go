@@ -1,13 +1,16 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"srv.local/launcher/internal/command"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/launcher"
+	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/sessionwire"
 	"srv.local/launcher/internal/ssh"
 )
@@ -36,14 +39,23 @@ func (m *Model) refreshSessions(force bool) tea.Cmd {
 		version := old.version + 1
 		old.version, old.pending = version, true
 		m.sessions[h.Host] = old
+		srv := h
 		host := h.Host
 		preview := m.board
 		cmds = append(cmds, func() tea.Msg {
-			list := ssh.ListSessions
-			if preview {
-				list = ssh.PreviewSessions
+			var rows []sessionwire.Info
+			var err error
+			if srv.IsNode() {
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancel()
+				rows, err = nodeclient.For(srv).ListSessions(ctx, preview)
+			} else {
+				list := ssh.ListSessions
+				if preview {
+					list = ssh.PreviewSessions
+				}
+				rows, err = list(host)
 			}
-			rows, err := list(host)
 			return sessionResults{host: host, version: version, rows: rows, err: err}
 		})
 	}
@@ -110,7 +122,11 @@ func (m Model) activeOptions() []Option {
 			if s.Host != "" && s.Host != "local" {
 				host += " → " + s.Host
 			}
-			label := mark + host + " · " + s.Agent + " · " + s.Dir
+			worker := ""
+			if w := command.Clean(strings.TrimSpace(s.Worker)); w != "" {
+				worker = " [" + w + "]"
+			}
+			label := mark + host + worker + " · " + s.Agent + " · " + s.Dir
 			list = append(list, Option{label, fmt.Sprintf("%s · %s", status, uptime), r})
 		}
 	}

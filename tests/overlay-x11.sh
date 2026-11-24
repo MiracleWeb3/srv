@@ -61,14 +61,14 @@ verify_strips(){
  return 1
 }
 verify_strips 5484AC
-xdotool key alt+s
+xdotool key alt+p
 verify_strips 42525E
 # A running editor in the bottom left continues ticking behind the modal.
 footer_hash(){ convert "$root/view.png" -crop "$((25*WIDTH/cols))x$((HEIGHT/rows))+$((5*WIDTH/cols))+$(((rows-1)*HEIGHT/rows))" +repage -format '%#' info:; }
 before=$(footer_hash); sleep .55; capture; test "$before" != "$(footer_hash)"
 if [[ -n ${SRV_OVERLAY_PNG:-} ]]; then cp "$root/view.png" "$SRV_OVERLAY_PNG"; fi
 # Both the keyboard and the SRV button toggle the same modal.
-xdotool key alt+s; verify_strips 5484AC
+xdotool key alt+p; verify_strips 5484AC
 xdotool mousemove --window "$wid" "$((3*WIDTH/cols))" "$((HEIGHT/(2*rows)))" click 1
 verify_strips 42525E
 xdotool key Escape; verify_strips 5484AC

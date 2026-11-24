@@ -16,6 +16,7 @@ type Pane struct {
 	Peer                            string
 	ID, PID, X, Y, Width, Height    int
 	Title, Host, Dir, Agent, Socket string
+	SessionID                       string `json:",omitempty"`
 }
 type Tab struct {
 	ID                      int

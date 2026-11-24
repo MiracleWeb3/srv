@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
 	"srv.local/launcher/internal/config"
@@ -152,6 +154,15 @@ func (m *Model) advance() tea.Cmd {
 	case "fleet":
 		m.step = folderStep
 		host := m.host
+		if h := m.server(); h.IsNode() {
+			cfgPath := m.path
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancel()
+				projects, err := scanNodeDirs(ctx, h, cfgPath)
+				return nodeDirsLoaded{host: h.Host, projects: projects, err: err}
+			}
+		}
 		if ssh.SupportsControlMaster() && m.nodes[host].meta.PID == 0 {
 			return func() tea.Msg { return foldersConnected{host, ssh.Ensure(host)} }
 		}
@@ -404,8 +415,14 @@ func (m *Model) modalKey(e tea.KeyMsg) tea.Cmd {
 		return nil
 	case "exec":
 		if k == "enter" && strings.TrimSpace(p.input) != "" {
+			srv := m.server()
 			h, dir, line := m.host, m.repo().Dir, p.input
 			m.modal = nil
+			if srv.IsNode() {
+				return m.job(h+"  $ "+line, true, func() (string, error) {
+					return "", errors.New("быстрая команда SSH недоступна для HTTPS-узла")
+				})
+			}
 			return m.job(h+"  $ "+line, true, func() (string, error) { return ssh.Exec(h, dir, line) })
 		}
 		edit(&p.input, e)

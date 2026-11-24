@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -34,7 +35,7 @@ func (m Model) drawBoard(c *canvas) {
 			label = "Активных сессий пока нет"
 		}
 		c.put(1, 2, label)
-		c.put(1, c.h-1, "N Новая сессия   Alt+S Полный выбор   Esc Назад")
+		c.put(1, c.h-1, "N Новая сессия   Alt+P Полный выбор   Esc Назад")
 		c.target(rect{0, c.h - 1, 16, 1}, Ref{Area: "new-session-row"})
 		return
 	}
@@ -63,7 +64,11 @@ func (m Model) drawBoard(c *canvas) {
 		} else {
 			c.small(r, y+1, label)
 		}
-		c.small(r, y+2, o.Hint+" · "+o.Target.Host)
+		meta := o.Hint + " · " + o.Target.Host
+		if w := command.Clean(strings.TrimSpace(s.Worker)); w != "" {
+			meta = "[" + w + "] · " + meta
+		}
+		c.small(r, y+2, meta)
 		for j, line := range s.Preview[max(0, len(s.Preview)-min(8, max(0, height-4))):] {
 			c.small(r, y+j+3, command.Clean(line))
 		}
@@ -84,7 +89,7 @@ func (m *Model) boardKey(e tea.KeyMsg) tea.Cmd {
 		case "n", "enter":
 			m.board, m.step = false, serverStep
 			return m.newSession()
-		case "s":
+		case "p", "s":
 			m.board, m.step = false, serverStep
 			return nil
 		case "r":

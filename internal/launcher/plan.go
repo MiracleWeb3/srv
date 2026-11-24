@@ -1,8 +1,10 @@
 package launcher
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 
 	"fmt"
 	"os"
@@ -12,7 +14,9 @@ import (
 	"srv.local/launcher/internal/clipboard"
 	"srv.local/launcher/internal/command"
 	"srv.local/launcher/internal/config"
+	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/ptyio"
+	"srv.local/launcher/internal/sessionwire"
 	"srv.local/launcher/internal/ssh"
 	"srv.local/launcher/internal/terminal"
 
@@ -24,6 +28,7 @@ type Window struct {
 	ID, Tab                         int
 	Host, Dir, Agent, Title, Socket string
 	Peer                            string
+	SessionID                       string
 }
 
 func Token() string {
@@ -110,6 +115,25 @@ func Copy(s string) error {
 	}
 	return nil
 }
+// CreateSession creates a managed remote session using nodeclient for HTTPS
+// node servers or legacy SSH for SSH-only aliases.
+func CreateSession(h config.Server, j ssh.Job, size ptyio.Size) (sessionwire.Info, error) {
+	if h.IsNode() {
+		ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+		defer cancel()
+		return nodeclient.For(h).CreateSession(ctx, nodeclient.CreateRequest{
+			Host:      "local",
+			Dir:       j.Dir,
+			Agent:     j.Name,
+			Cols:      size.Cols,
+			Rows:      size.Rows,
+			Args:      j.Args,
+			CreateDir: j.CreateDir,
+		})
+	}
+	return j.CreateSession(size)
+}
+
 func (p Plan) execute(preview bool) (string, error) {
 	var specs []terminal.Spec
 	var lines []string
@@ -122,7 +146,7 @@ func (p Plan) execute(preview bool) (string, error) {
 		if plan.managed(j) {
 			s.SessionID = plan.SessionID
 			if !preview && s.SessionID == "" {
-				row, err := j.CreateSession(ptyio.Size{})
+				row, err := CreateSession(plan.Host, j, ptyio.Size{})
 				if err != nil {
 					return err
 				}
@@ -145,6 +169,8 @@ func (p Plan) execute(preview bool) (string, error) {
 		if plan.Branch != "" {
 			if preview {
 				lines = append(lines, "Git worktree · "+plan.Job.Dir)
+			} else if plan.Host.IsNode() {
+				return "", errors.New("Git worktree через SSH недоступен для HTTPS-узла")
 			} else if e := ssh.CreateTree(plan.Job.Host, plan.Repo, plan.Job.Dir, plan.Branch, plan.Host.IsPinned(plan.Repo)); e != nil {
 				return "", e
 			}
@@ -179,9 +205,16 @@ func (p Plan) execute(preview bool) (string, error) {
 }
 
 func (p Plan) managed(j ssh.Job) bool {
-	return p.SessionID != "" || j.Attach == ""
+	return p.Host.IsNode() || p.SessionID != "" || j.Attach == ""
 }
 func (p Plan) jobArgs(j ssh.Job) []string {
+	if p.Host.IsNode() {
+		base := strings.TrimRight(p.Host.URL, "/")
+		if p.SessionID != "" {
+			return []string{"WS", base + "/api/sessions/" + p.SessionID + "/stream"}
+		}
+		return []string{"POST", base + "/api/sessions", j.Dir, j.Name}
+	}
 	if !p.managed(j) {
 		return j.Local(p.Bin)
 	}
@@ -199,7 +232,7 @@ func Windows(c config.Config) ([]Window, error) {
 	for _, t := range tabs {
 		for _, p := range t.Panes {
 			if _, ok := c.Host(p.Host); ok {
-				out = append(out, Window{ID: p.ID, Tab: t.ID, Host: p.Host, Peer: p.Peer, Dir: p.Dir, Agent: p.Agent, Title: p.Title, Socket: p.Socket})
+				out = append(out, Window{ID: p.ID, Tab: t.ID, Host: p.Host, Peer: p.Peer, Dir: p.Dir, Agent: p.Agent, Title: p.Title, Socket: p.Socket, SessionID: p.SessionID})
 			}
 		}
 	}

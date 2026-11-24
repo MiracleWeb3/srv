@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"srv.local/launcher/internal/agents"
+	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/ptyio"
 	"srv.local/launcher/internal/ssh"
 	"srv.local/launcher/internal/terminal"
@@ -72,7 +73,11 @@ func (m *engine) spawn(s terminal.Spec) (*pane, error) {
 	var e error
 	size := ptyio.Size{Rows: p.area.h, Cols: p.area.w}
 	if s.SessionID != "" {
-		pt, e = ssh.AttachSession(s.Host, s.SessionID, size)
+		if h, ok := lookupNodeServer(s.Host); ok {
+			pt, e = nodeclient.For(h).AttachSession(s.SessionID, size)
+		} else {
+			pt, e = ssh.AttachSession(s.Host, s.SessionID, size)
+		}
 	} else {
 		cmd := exec.Command(s.Args[0], s.Args[1:]...)
 		cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor", "SRV_WORKSPACE_SOCKET="+m.socket, "SRV_PANE_ID="+strconv.Itoa(p.id))
