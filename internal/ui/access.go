@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -332,6 +333,8 @@ type AccessModel struct {
 	editForm       accessEditForm
 	invite         nodeclient.GrantView
 	inviteCopyNote string
+	inviteShowQR   bool
+	printOnExit    string
 	confirmID      string
 	confirmLabel   string
 	confirmPurge   bool
@@ -394,8 +397,14 @@ func RunAccess(c config.Config, host string) error {
 		return err
 	}
 	p := tea.NewProgram(am, tea.WithAltScreen(), tea.WithFPS(60), tea.WithReportFocus(), tea.WithMouseCellMotion())
-	_, err = p.Run()
-	return err
+	final, err := p.Run()
+	if err != nil {
+		return err
+	}
+	if m, ok := final.(*AccessModel); ok && m.printOnExit != "" {
+		fmt.Fprint(os.Stdout, m.printOnExit)
+	}
+	return nil
 }
 
 func (a *AccessModel) currentServer() config.Server {
@@ -639,6 +648,7 @@ func (a *AccessModel) openQR() {
 	}
 	a.invite = a.grants[a.index]
 	a.inviteCopyNote = ""
+	a.inviteShowQR = true
 	a.mode = accessModeQR
 }
 
@@ -808,6 +818,7 @@ func (a *AccessModel) handleMsg(msg tea.Msg) tea.Cmd {
 		switch v.op {
 		case "create", "rotate":
 			a.invite = v.grant
+			a.inviteShowQR = false
 			a.mode = accessModeInvite
 			if v.copyAttempted && v.copyErr == nil {
 				a.inviteCopyNote = "✓ Команда srv join скопирована в буфер"
@@ -870,16 +881,29 @@ func (a *AccessModel) handleKey(e tea.KeyMsg) (closeModal bool, cmd tea.Cmd) {
 		return false, a.editKey(e)
 	case accessModeInvite, accessModeQR:
 		switch k {
-		case "esc", "enter", "q", "Q":
+		case "esc", "enter":
 			a.mode = accessModeList
-		case "c", "C":
-			return false, a.copyGrantCmd(a.invite)
-		case "u", "U":
-			return false, a.copyGrantWebURL(a.invite)
-		case "i", "I":
+		case "q", "Q":
+			if a.mode == accessModeQR && !a.inviteShowQR {
+				a.inviteShowQR = true
+			} else if a.mode == accessModeInvite {
+				a.inviteShowQR = !a.inviteShowQR
+			} else {
+				a.mode = accessModeList
+			}
+		case "1", "i", "I":
 			return false, a.copyTextCmd(grantInstallCmd(a.invite), "Установка (Linux/macOS)")
-		case "w", "W":
+		case "2", "w", "W":
 			return false, a.copyTextCmd(grantInstallWinCmd(a.invite), "Установка (Windows)")
+		case "3", "c", "C":
+			return false, a.copyGrantCmd(a.invite)
+		case "4", "u", "U":
+			return false, a.copyGrantWebURL(a.invite)
+		case "s", "S":
+			if a.standalone {
+				a.printOnExit = formatPlainInvite(a.invite)
+				return true, tea.Quit
+			}
 		}
 		return false, nil
 	case accessModeConfirmDelete:
@@ -1116,6 +1140,13 @@ func (a *AccessModel) handleMouse(r Ref) (closeModal bool, cmd tea.Cmd) {
 		return false, a.copyTextCmd(grantInstallCmd(a.invite), "Установка (Linux/macOS)")
 	case "access-invite-win":
 		return false, a.copyTextCmd(grantInstallWinCmd(a.invite), "Установка (Windows)")
+	case "access-invite-qr":
+		a.inviteShowQR = !a.inviteShowQR
+	case "access-invite-stdout":
+		if a.standalone {
+			a.printOnExit = formatPlainInvite(a.invite)
+			return true, tea.Quit
+		}
 	case "access-invite-done":
 		a.mode = accessModeList
 	case "access-purge":
@@ -1307,11 +1338,11 @@ func (a *AccessModel) frameTitle() string {
 }
 
 func (a *AccessModel) draw(c *canvas) {
-	width := min(c.w-2, 116)
-	height := min(c.h-2, 30)
+	width := min(c.w-2, 144)
+	height := min(c.h-2, 38)
 	if a.standalone {
-		width = min(c.w, 128)
-		height = min(c.h, 36)
+		width = min(c.w-2, 156)
+		height = min(c.h-2, 42)
 	}
 	if width < 24 || height < 8 {
 		c.put(0, 0, theme.Paint("Увеличьте окно для управления доступами", c.p.Muted))
@@ -1902,6 +1933,25 @@ func (a *AccessModel) drawEdit(c *canvas, box rect, top, bottom int) {
 	}
 }
 
+func formatPlainInvite(g nodeclient.GrantView) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n◆ Подключение: %s\n", grantDisplayName(g.ID, g.Label))
+	if s := grantInstallCmd(g); s != "" {
+		fmt.Fprintf(&b, "\n# Linux / macOS (установка + вход):\n%s\n", s)
+	}
+	if s := grantInstallWinCmd(g); s != "" {
+		fmt.Fprintf(&b, "\n# Windows PowerShell (установка + вход):\n%s\n", s)
+	}
+	if s := grantJoinCmd(g); s != "" {
+		fmt.Fprintf(&b, "\n# Если srv уже установлен:\n%s\n", s)
+	}
+	if g.WebURL != "" {
+		fmt.Fprintf(&b, "\n# Телефон / браузер:\n%s\n", g.WebURL)
+	}
+	b.WriteByte('\n')
+	return b.String()
+}
+
 func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 	left := box.x + 2
 	inner := box.w - 4
@@ -1909,7 +1959,7 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 
 	row := top
 	titlePrefix := "Подключение · "
-	if a.mode == accessModeQR {
+	if a.mode == accessModeQR || a.inviteShowQR {
 		titlePrefix = "QR и подключение · "
 	}
 	c.put(left, row, theme.Bold(ansi.Truncate(titlePrefix+grantDisplayName(a.invite.ID, a.invite.Label), inner, "…"), c.p.Accent))
@@ -1921,7 +1971,7 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 	}
 
 	var qrLines []string
-	if a.invite.WebURL != "" {
+	if a.invite.WebURL != "" && a.inviteShowQR {
 		qrLines = RenderHalfBlockQR(a.invite.WebURL)
 	}
 	qrH := len(qrLines)
@@ -1930,69 +1980,73 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 		qrW = ansi.StringWidth(qrLines[0])
 	}
 	// Gracefully omit QR if terminal height < QR height + 8 or doesn't fit cleanly.
-	showQR := qrH > 0 && c.h >= qrH+8 && (bottom-1-row) >= qrH
+	showQR := a.inviteShowQR && qrH > 0 && c.h >= qrH+8 && (bottom-3-row) >= qrH
 
-	drawDetails := func(dx, dy, dw int) int {
-		drawKV := func(k, v string) {
-			if v == "" || dy >= bottom-2 {
-				return
-			}
-			lines := wrap(v, max(12, dw-6))
-			for i, line := range lines {
-				if dy >= bottom-2 {
-					break
-				}
-				prefix := "      "
-				if i == 0 {
-					prefix = k
-				}
-				c.put(dx, dy, theme.Paint(prefix, c.p.Muted)+theme.Paint(line, c.p.Text))
-				dy++
-			}
-			dy++
+	drawCard := func(keyHint, title, value, area string) {
+		if value == "" || row >= bottom-2 {
+			return
 		}
-		drawKV("Уст.: ", grantInstallCmd(a.invite))
-		drawKV("Win:  ", grantInstallWinCmd(a.invite))
-		drawKV("Веб:  ", a.invite.WebURL)
-		drawKV("ПК:   ", grantJoinCmd(a.invite))
-		if a.inviteCopyNote != "" && dy < bottom-1 {
-			color := c.p.Good
-			if strings.Contains(a.inviteCopyNote, "недоступен") || strings.Contains(a.inviteCopyNote, "Нажмите") {
-				color = c.p.Muted
-			}
-			c.put(dx, dy, theme.Paint(ansi.Truncate(a.inviteCopyNote, dw, "…"), color))
-			dy++
+		startY := row
+		headLeft := theme.Bold("["+keyHint+"] ", c.p.Accent) + theme.Paint(title, c.p.Muted)
+		copyTag := "[Копировать]"
+		c.put(left, row, headLeft)
+		if inner >= ansi.StringWidth(title)+len(copyTag)+8 {
+			c.put(end-len(copyTag), row, theme.Paint(copyTag, c.p.Secondary))
 		}
-		return dy
-	}
-
-	if showQR && inner >= qrW+32 {
-		for i, line := range qrLines {
-			if row+i >= bottom-1 {
-				break
-			}
-			c.put(left, row+i, line)
-		}
-		drawDetails(left+qrW+3, row, inner-qrW-3)
-	} else if showQR && (bottom-1-row) >= qrH+5 {
-		for _, line := range qrLines {
+		row++
+		lines := wrap(value, max(20, inner-4))
+		for _, line := range lines {
 			if row >= bottom-2 {
 				break
 			}
-			c.put(left, row, line)
+			c.put(left+4, row, theme.Paint(line, c.p.Text))
 			row++
 		}
-		row++
-		drawDetails(left, row, inner)
+		c.target(rect{left, startY, inner, max(1, row-startY)}, Ref{Area: area})
+		if row < bottom-2 {
+			row++
+		}
+	}
+
+	if showQR {
+		qx := left + max(0, (inner-qrW)/2)
+		for i, line := range qrLines {
+			if row+i >= bottom-5 {
+				break
+			}
+			c.put(qx, row+i, line)
+		}
+		row += min(qrH, max(0, bottom-5-row)) + 1
+		drawCard("3 / c", "Команда srv join", grantJoinCmd(a.invite), "access-invite-copy")
+		drawCard("4 / u", "Телефон / браузер", a.invite.WebURL, "access-invite-url")
 	} else {
-		drawDetails(left, row, inner)
+		drawCard("1 / i", "Linux / macOS (установка + вход в 1 команду)", grantInstallCmd(a.invite), "access-invite-install")
+		drawCard("2 / w", "Windows PowerShell (установка + вход)", grantInstallWinCmd(a.invite), "access-invite-win")
+		drawCard("3 / c", "Уже есть srv", grantJoinCmd(a.invite), "access-invite-copy")
+		drawCard("4 / u", "Телефон / браузер", a.invite.WebURL, "access-invite-url")
+	}
+
+	if a.inviteCopyNote != "" && row < bottom-1 {
+		color := c.p.Good
+		if strings.Contains(a.inviteCopyNote, "недоступен") || strings.Contains(a.inviteCopyNote, "Нажмите") {
+			color = c.p.Muted
+		}
+		c.put(left, row, theme.Paint(ansi.Truncate(a.inviteCopyNote, inner, "…"), color))
 	}
 
 	fy := bottom - 1
-	nx := c.button(left, fy, end, "[i] Устан. (sh)", Ref{Area: "access-invite-install"}) + 2
-	nx = c.button(nx, fy, end, "[w] Win", Ref{Area: "access-invite-win"}) + 2
-	nx = c.button(nx, fy, end, "[c] srv join", Ref{Area: "access-invite-copy"}) + 2
-	nx = c.button(nx, fy, end, "[u] Web", Ref{Area: "access-invite-url"}) + 2
+	nx := c.button(left, fy, end, "[1] Linux", Ref{Area: "access-invite-install"}) + 2
+	nx = c.button(nx, fy, end, "[2] Win", Ref{Area: "access-invite-win"}) + 2
+	nx = c.button(nx, fy, end, "[3] srv join", Ref{Area: "access-invite-copy"}) + 2
+	nx = c.button(nx, fy, end, "[4] Web", Ref{Area: "access-invite-url"}) + 2
+	qrBtn := "[q] QR"
+	if a.inviteShowQR {
+		qrBtn = "[q] Команды"
+	}
+	nx = c.button(nx, fy, end, qrBtn, Ref{Area: "access-invite-qr"}) + 2
+	if a.standalone {
+		nx = c.button(nx, fy, end, "[s] В консоль", Ref{Area: "access-invite-stdout"}) + 2
+	}
 	c.button(nx, fy, end, "[Esc] Готово", Ref{Area: "access-invite-done"})
 }
 

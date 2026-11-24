@@ -104,12 +104,30 @@ func Notify(msg string) error {
 	_, e = fmt.Fprintf(f, "\x1b]9;%s\x07", strings.Join(strings.Fields(command.Clean(msg)), " "))
 	return e
 }
+func writeTTYOSC52(s string) bool {
+	tty := "/dev/tty"
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	f, err := os.OpenFile(tty, os.O_WRONLY, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	_, err = f.WriteString(clipboard.OSC52(s))
+	return err == nil
+}
+
 func Copy(s string) error {
 	if terminal.Socket() != "" {
 		_, e := terminal.Call(terminal.Request{Op: "copy", Text: s})
 		return e
 	}
+	oscOK := writeTTYOSC52(s)
 	if err := clipboard.Copy(s); err != nil {
+		if oscOK {
+			return nil
+		}
 		fmt.Print(clipboard.OSC52(s))
 		return fmt.Errorf("запрос отправлен терминалу, буфер не подтверждён: %w", err)
 	}

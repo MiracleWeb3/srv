@@ -712,10 +712,10 @@ func TestAccessModelQRModal(t *testing.T) {
 		"QR и подключение",
 		"https://srv.example.com/?key=secret123",
 		"srv join 'https://srv.example.com/?key=secret123'",
-		"[i] Устан. (sh)",
-		"[w] Win",
-		"[c] srv join",
-		"[u] Web",
+		"[1] Linux",
+		"[2] Win",
+		"[3] srv join",
+		"[4] Web",
 	} {
 		if !strings.Contains(tallView, want) {
 			t.Fatalf("QR modal missing %q:\n%s", want, tallView)
@@ -725,12 +725,14 @@ func TestAccessModelQRModal(t *testing.T) {
 		t.Fatalf("tall QR modal (h=36) should render half-block QR glyphs:\n%s", tallView)
 	}
 
-	// Copy web URL with 'u' and join cmd with 'c'.
+	// Copy web URL with 'u'/'4', join cmd with 'c'/'3', install cmd with '1'.
 	_, cmd = am.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")})
 	runAccessCmd(am, cmd)
 	_, cmd = am.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
 	runAccessCmd(am, cmd)
-	if len(copied) != 2 || copied[0] != "https://srv.example.com/?key=secret123" || copied[1] != "srv join 'https://srv.example.com/?key=secret123'" {
+	_, cmd = am.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1")})
+	runAccessCmd(am, cmd)
+	if len(copied) != 3 || copied[0] != "https://srv.example.com/?key=secret123" || copied[1] != "srv join 'https://srv.example.com/?key=secret123'" || !strings.Contains(copied[2], "SRV_JOIN_URL='https://srv.example.com/?key=secret123'") {
 		t.Fatalf("unexpected copies in QR modal: %v", copied)
 	}
 

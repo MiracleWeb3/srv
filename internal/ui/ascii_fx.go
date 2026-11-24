@@ -239,10 +239,11 @@ func RenderHalfBlockQR(content string) []string {
 		}
 		return bm[br][bc]
 	}
-	const (
+	fgBlackBgWhite := "\x1b[38;2;17;17;24;48;2;255;255;255m"
+	reset := "\x1b[0m"
+	if os.Getenv("NO_COLOR") != "" {
 		fgBlackBgWhite = "\x1b[30;47m"
-		reset          = "\x1b[0m"
-	)
+	}
 	lines := make([]string, 0, (size+1)/2)
 	for r := 0; r < size; r += 2 {
 		var b strings.Builder
