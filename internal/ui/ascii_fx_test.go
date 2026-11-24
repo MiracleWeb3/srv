@@ -258,6 +258,28 @@ func TestRenderHalfBlockQR(t *testing.T) {
 			t.Errorf("line %d missing half-block QR characters: %q", i, line)
 		}
 	}
+
+	url := "https://srv.95.133.236.222.sslip.io/?key=754a7917dadfa4f00847eb5776f0284441ea8d27d089f119"
+	normal := renderQRForAspect(url, 2.0, 0)
+	tall := renderQRForAspect(url, 2.86, 0)
+	extreme := renderQRForAspect(url, 3.6, 0)
+	narrow := renderQRForAspect(url, 2.86, ansi.StringWidth(normal[0]))
+
+	if len(normal) != len(tall) || len(normal) != len(extreme) {
+		t.Fatalf("QR row counts must stay identical across aspects: normal=%d tall=%d extreme=%d", len(normal), len(tall), len(extreme))
+	}
+	wNorm := ansi.StringWidth(normal[0])
+	wTall := ansi.StringWidth(tall[0])
+	wExt := ansi.StringWidth(extreme[0])
+	if want := (wNorm*3 + 1) / 2; wTall != want {
+		t.Errorf("tall aspect QR width = %d, want %d (1.5x of %d)", wTall, want, wNorm)
+	}
+	if want := wNorm * 2; wExt != want {
+		t.Errorf("extreme aspect QR width = %d, want %d (2x of %d)", wExt, want, wNorm)
+	}
+	if wNarrow := ansi.StringWidth(narrow[0]); wNarrow != wNorm {
+		t.Errorf("narrow maxWidth fallback width = %d, want %d", wNarrow, wNorm)
+	}
 }
 
 func TestToastBarFX(t *testing.T) {

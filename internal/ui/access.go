@@ -1972,7 +1972,7 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 
 	var qrLines []string
 	if a.invite.WebURL != "" && a.inviteShowQR {
-		qrLines = RenderHalfBlockQR(a.invite.WebURL)
+		qrLines = renderQRForAspect(a.invite.WebURL, terminalCellAspect(), inner)
 	}
 	qrH := len(qrLines)
 	qrW := 0

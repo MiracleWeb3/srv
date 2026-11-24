@@ -214,9 +214,20 @@ func BrailleSparkline(values []float64, width int, color string) string {
 	return theme.Paint(b.String(), color)
 }
 
-// RenderHalfBlockQR encodes content as a compact half-block QR code (1-module
-// quiet zone, Low ECC for crisp terminal readability) split into non-empty lines.
+var quadrantGlyphs = [16]rune{
+	' ', '▘', '▝', '▀',
+	'▖', '▌', '▞', '▛',
+	'▗', '▚', '▐', '▜',
+	'▄', '▙', '▟', '█',
+}
+
+// RenderHalfBlockQR encodes content as a compact terminal QR code (1-module
+// quiet zone, Low ECC) compensated for the terminal's cell aspect ratio.
 func RenderHalfBlockQR(content string) []string {
+	return renderQRForAspect(content, terminalCellAspect(), 0)
+}
+
+func renderQRForAspect(content string, cellAspect float64, maxWidth int) []string {
 	if strings.TrimSpace(content) == "" {
 		return nil
 	}
@@ -239,28 +250,56 @@ func RenderHalfBlockQR(content string) []string {
 		}
 		return bm[br][bc]
 	}
+
+	// Pick horizontal sub-cells per QR module (each terminal cell is 2x2 sub-cells,
+	// and each module is 1 sub-cell tall = 0.5 row):
+	//   sx=2 -> 1.0 col/module (best for cellAspect < 2.45)
+	//   sx=3 -> 1.5 col/module via quadrant blocks (best for 2.45..3.46, e.g. 125% line-height)
+	//   sx=4 -> 2.0 col/module (best for cellAspect >= 3.46)
+	sx := 2
+	switch {
+	case cellAspect >= 3.46:
+		sx = 4
+	case cellAspect >= 2.45:
+		sx = 3
+	}
+	if maxWidth > 0 {
+		for sx > 2 && (size*sx+1)/2 > maxWidth {
+			sx--
+		}
+	}
+
 	fgBlackBgWhite := "\x1b[38;2;17;17;24;48;2;255;255;255m"
 	reset := "\x1b[0m"
 	if os.Getenv("NO_COLOR") != "" {
 		fgBlackBgWhite = "\x1b[30;47m"
 	}
+
+	totalSubX := size * sx
+	cols := (totalSubX + 1) / 2
 	lines := make([]string, 0, (size+1)/2)
 	for r := 0; r < size; r += 2 {
 		var b strings.Builder
 		b.WriteString(fgBlackBgWhite)
-		for c := 0; c < size; c++ {
-			top := dark(r, c)
-			bot := r+1 < size && dark(r+1, c)
-			switch {
-			case top && bot:
-				b.WriteRune('█')
-			case top:
-				b.WriteRune('▀')
-			case bot:
-				b.WriteRune('▄')
-			default:
-				b.WriteRune(' ')
+		for col := 0; col < cols; col++ {
+			xL := col * 2
+			xR := xL + 1
+			cL := xL / sx
+			cR := xR / sx
+			mask := 0
+			if dark(r, cL) {
+				mask |= 1
 			}
+			if xR < totalSubX && dark(r, cR) {
+				mask |= 2
+			}
+			if r+1 < size && dark(r+1, cL) {
+				mask |= 4
+			}
+			if r+1 < size && xR < totalSubX && dark(r+1, cR) {
+				mask |= 8
+			}
+			b.WriteRune(quadrantGlyphs[mask])
 		}
 		b.WriteString(reset)
 		lines = append(lines, b.String())
