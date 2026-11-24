@@ -41,6 +41,19 @@ func run(args []string) (int, error) {
 	case "join":
 		return 0, nodeclient.Join(args, config.DefaultPath(), os.Stdout)
 	case "access":
+		if host, explicitUI, tui := parseAccessTUI(args); tui {
+			tty := term.IsTerminal(os.Stdin.Fd()) && term.IsTerminal(os.Stdout.Fd())
+			if tty {
+				c, e := config.Load(config.DefaultPath())
+				if e != nil {
+					return 1, e
+				}
+				return 0, ui.RunAccess(c, host)
+			}
+			if explicitUI {
+				return 1, errors.New("интерактивный режим srv access ui требует терминал")
+			}
+		}
 		return 0, nodeclient.AccessCLI(args, config.DefaultPath(), os.Stdout)
 	case "pick":
 		return ui.Run(config.Config{}, "", true)
@@ -167,10 +180,40 @@ func run(args []string) (int, error) {
 		}
 		return ui.Run(c, path, false)
 	case "--help", "-h":
-		fmt.Println("srv [start] [-- command ...] · init · join <link> [--alias name] · access list|add|set|pause|resume|kick|rotate|rm · session list|create|attach|kill · web [setup|pair|ls|new|attach|close] · deploy-web HOST · deploy-node HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
+		fmt.Println("srv [start] [-- command ...] · init · join <link> [--alias name] · access [ui|list|add|set|pause|resume|kick|rotate|rm] · session list|create|attach|kill · web [setup|pair|ls|new|attach|close] · deploy-web HOST · deploy-node HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
 		return 0, nil
 	}
 	return 1, errors.New("использование: srv [start]")
+}
+
+func parseAccessTUI(args []string) (host string, explicitUI, ok bool) {
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--host" || arg == "-host":
+			if i+1 >= len(args) {
+				return "", false, false
+			}
+			i++
+			host = args[i]
+		case len(arg) > 7 && arg[:7] == "--host=":
+			host = arg[7:]
+		case len(arg) > 6 && arg[:6] == "-host=":
+			host = arg[6:]
+		case len(arg) > 0 && arg[0] == '-':
+			return "", false, false
+		default:
+			pos = append(pos, arg)
+		}
+	}
+	if len(pos) == 0 {
+		return host, false, true
+	}
+	if len(pos) == 1 && pos[0] == "ui" {
+		return host, true, true
+	}
+	return "", false, false
 }
 func main() {
 	code, e := run(os.Args[1:])

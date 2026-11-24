@@ -2,14 +2,58 @@ package theme
 
 import "github.com/charmbracelet/lipgloss"
 
-type Palette struct{ Text, Muted, Line, Accent, Secondary, Good, Warn, Surface string }
+type Palette struct{ Text, Muted, Line, Accent, Secondary, Good, Warn, Danger, Surface, Dim string }
 
 var All = map[string]Palette{
-	"auto":             {},
-	"catppuccin-mocha": {"#cdd6f4", "#9399b2", "#585b70", "#cba6f7", "#89b4fa", "#a6e3a1", "#f9e2af", "#313244"},
-	"tokyo-night":      {"#c0caf5", "#8995b7", "#485578", "#7aa2f7", "#bb9af7", "#9ece6a", "#e0af68", "#24283b"},
-	"rose-pine":        {"#e0def4", "#a39fb7", "#524f67", "#ebbcba", "#c4a7e7", "#9ccfd8", "#f6c177", "#26233a"},
-	"gruvbox":          {"#ebdbb2", "#bdae93", "#665c54", "#fabd2f", "#83a598", "#b8bb26", "#fe8019", "#3c3836"},
+	"auto": {},
+	"catppuccin-mocha": {
+		Text:      "#cdd6f4",
+		Muted:     "#9399b2",
+		Line:      "#585b70",
+		Accent:    "#cba6f7",
+		Secondary: "#89b4fa",
+		Good:      "#a6e3a1",
+		Warn:      "#f9e2af",
+		Danger:    "#f38ba8",
+		Surface:   "#313244",
+		Dim:       "#1e1e2e",
+	},
+	"tokyo-night": {
+		Text:      "#c0caf5",
+		Muted:     "#8995b7",
+		Line:      "#485578",
+		Accent:    "#7aa2f7",
+		Secondary: "#bb9af7",
+		Good:      "#9ece6a",
+		Warn:      "#e0af68",
+		Danger:    "#f7768e",
+		Surface:   "#24283b",
+		Dim:       "#1a1b26",
+	},
+	"rose-pine": {
+		Text:      "#e0def4",
+		Muted:     "#a39fb7",
+		Line:      "#524f67",
+		Accent:    "#ebbcba",
+		Secondary: "#c4a7e7",
+		Good:      "#9ccfd8",
+		Warn:      "#f6c177",
+		Danger:    "#eb6f92",
+		Surface:   "#26233a",
+		Dim:       "#191724",
+	},
+	"gruvbox": {
+		Text:      "#ebdbb2",
+		Muted:     "#bdae93",
+		Line:      "#665c54",
+		Accent:    "#fabd2f",
+		Secondary: "#83a598",
+		Good:      "#b8bb26",
+		Warn:      "#fe8019",
+		Danger:    "#fb4934",
+		Surface:   "#3c3836",
+		Dim:       "#282828",
+	},
 }
 
 func terminalColor(s string) lipgloss.TerminalColor {
@@ -31,4 +75,16 @@ func Selected(s string, p Palette) string {
 		style = style.Underline(true)
 	}
 	return style.Render(s)
+}
+
+func Badge(label, fg, bg string) string {
+	if bg == "" {
+		return Paint("["+label+"]", fg)
+	}
+	return lipgloss.NewStyle().
+		Foreground(terminalColor(fg)).
+		Background(terminalColor(bg)).
+		Bold(true).
+		Padding(0, 1).
+		Render(label)
 }

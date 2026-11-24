@@ -37,6 +37,7 @@ type modal struct {
 	frozen                     Live
 	wrapped                    []string
 	wrapWidth                  int
+	access                     *AccessModel
 }
 type snap struct {
 	meta     ssh.Meta
@@ -89,6 +90,7 @@ type Model struct {
 	modal                                       *modal
 	lastHit                                     Ref
 	lastClick                                   time.Time
+	ambientPending                              bool
 }
 
 func New(c config.Config, path string) Model {
@@ -233,7 +235,11 @@ func (m Model) Init() tea.Cmd {
 		return nil
 	}
 	if m.board {
-		return tea.Batch(func() tea.Msg { return requestSessions{} }, boardClock())
+		cmds := []tea.Cmd{func() tea.Msg { return requestSessions{} }, boardClock()}
+		if !AnimDisabled() {
+			cmds = append(cmds, nextAmbientTick())
+		}
+		return tea.Batch(cmds...)
 	}
 	return tea.Batch(snapshot(m.cfg), func() tea.Msg { return requestSessions{} }, clock())
 }
@@ -574,6 +580,19 @@ func (m *Model) action(r Ref) tea.Cmd {
 		m.modal = &modal{kind: "add", title: "Quick Add", fields: [4]string{"", "PROD", "#a6adc8", "~"}, x: -1}
 	case "exec":
 		m.modal = &modal{kind: "exec", title: "Exec · " + m.host, body: m.repo().Dir, x: -1}
+	case "access":
+		host := r.Host
+		if host == "" {
+			host = m.accessHost(m.selected())
+		}
+		am, err := newAccessModel(m.cfg, host, false)
+		if err != nil {
+			m.status = err.Error()
+			return nil
+		}
+		m.motion.skip()
+		m.modal = &modal{kind: "access", title: "Доступы", access: am, x: -1}
+		return tea.Batch(am.Init(), m.ensureAmbient())
 	case "theme":
 		return m.save(nil, r.Key)
 	case "pick":
@@ -629,6 +648,9 @@ func (m Model) palette() []Option {
 	for _, v := range []struct{ s, k string }{{"Launch selected", "launch"}, {"Scan repositories", "scan"}, {"Quick Add", "add"}, {"Quick Exec", "exec"}, {"Refresh fleet", "refresh"}, {"Copy command", "copy"}, {"Full command preview", "preview"}, {"Isolated worktree · toggle", "tree"}} {
 		add(v.s, "action", v.k, m.host, "")
 	}
+	if m.hasNodeServer() {
+		add("Доступы (Access Control)", "access", "access", m.accessHost(m.selected()), "")
+	}
 	for _, l := range launcher.Layouts {
 		add(l, "layout", "layout", m.host, l)
 	}
@@ -681,8 +703,80 @@ func (m Model) options() []Option {
 	}
 	return r
 }
+func (m Model) hasNodeServer() bool {
+	return m.nodeServerCount() > 0
+}
+
+func (m Model) nodeServerCount() int {
+	n := 0
+	for _, h := range m.cfg.Servers {
+		if h.IsNode() {
+			n++
+		}
+	}
+	return n
+}
+
+func (m Model) hasBusySession() bool {
+	now := time.Now()
+	for _, h := range m.cfg.Servers {
+		for _, s := range m.sessions[h.Host].rows {
+			if s.Exited {
+				continue
+			}
+			if s.Waiting || (s.Updated > 0 && now.Sub(time.UnixMilli(s.Updated)) < 4*time.Second) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m Model) wantsAmbient() bool {
+	if AnimDisabled() || m.motion.paused {
+		return false
+	}
+	return (m.modal != nil && m.modal.access != nil) || m.board || m.hasBusySession()
+}
+
+func (m *Model) ensureAmbient() tea.Cmd {
+	if m.ambientPending || !m.wantsAmbient() {
+		return nil
+	}
+	m.ambientPending = true
+	return nextAmbientTick()
+}
+
+func (m Model) accessHost(r Ref) string {
+	if m.step == folderStep {
+		if m.server().IsNode() {
+			return m.host
+		}
+		return ""
+	}
+	if r.Host != "" {
+		if h, ok := m.cfg.Host(r.Host); ok && h.IsNode() {
+			return r.Host
+		}
+	}
+	if m.server().IsNode() {
+		return m.host
+	}
+	for _, h := range m.cfg.Servers {
+		if h.IsNode() {
+			return h.Host
+		}
+	}
+	return ""
+}
+
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
+	if a, ok := msg.(ambientTickMsg); ok {
+		m.ambientPending = false
+		m.motion.stepAmbient(a.at)
+		return m, m.ensureAmbient()
+	}
 	if f, ok := msg.(frameMsg); ok {
 		if m.motion.paused || m.motion.generation != f.generation {
 			return m, nil
@@ -710,6 +804,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.motion.generation++
 	case tea.FocusMsg:
 		m.motion.paused = false
+		cmd = m.ensureAmbient()
 	case tea.WindowSizeMsg:
 		m.w, m.h = max(0, v.Width), max(0, v.Height)
 		cmd = tea.ClearScreen
@@ -717,6 +812,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.mouse(v)
 	case tea.KeyMsg:
 		cmd = m.key(v)
+	case accessLoadedMsg, accessMutatedMsg, accessCopiedMsg:
+		if m.modal != nil && m.modal.access != nil {
+			cmd = m.modal.access.handleMsg(v)
+		}
 	case nodeDirsLoaded:
 		if v.err == nil && len(v.projects) > 0 {
 			m.catalog[v.host] = v.projects
@@ -755,6 +854,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = tea.Batch(boardClock(), m.refreshSessions(false))
 	case sessionResults:
 		m.receiveSessions(v)
+		cmd = m.ensureAmbient()
 	case tick:
 		cmd = tea.Batch(clock(), m.refresh(), m.refreshSessions(false))
 	case result:
@@ -840,6 +940,7 @@ func Run(c config.Config, path string, pick bool) (int, error) {
 func RunBoard(c config.Config, path string) (int, error) {
 	m := New(c, path)
 	m.board = true
+	m.ambientPending = !AnimDisabled()
 	return runModel(m)
 }
 func runModel(m Model) (int, error) {

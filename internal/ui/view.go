@@ -74,8 +74,13 @@ func (c *canvas) at(x, y int) (Ref, bool) {
 	return Ref{}, false
 }
 func (c *canvas) frame(r rect, title string, active bool) {
+	c.frameColor(r, title, "", active)
+}
+func (c *canvas) frameColor(r rect, title, override string, active bool) {
 	color := c.p.Line
-	if active {
+	if override != "" {
+		color = override
+	} else if active {
 		color = c.p.Accent
 		if !c.motion.now.IsZero() {
 			color = c.wave(0)
@@ -84,7 +89,7 @@ func (c *canvas) frame(r rect, title string, active bool) {
 	top := "╭─ " + ansi.Truncate(title, r.w-6, "…") + " "
 	top += strings.Repeat("─", max(0, r.w-1-ansi.StringWidth(top))) + "╮"
 	paintEdge := func(edge string, phase float64) string {
-		if !active || c.motion.now.IsZero() {
+		if !active || override != "" || c.motion.now.IsZero() {
 			return theme.Paint(edge, color)
 		}
 		var b strings.Builder
@@ -215,10 +220,33 @@ func (m Model) steps(c *canvas, x, y, width int) {
 	}
 }
 
+func (c *canvas) accentButton(x, y, limit int, label string, r Ref) int {
+	avail := max(0, limit-x)
+	if avail == 0 {
+		return x
+	}
+	var rendered string
+	if c.auto {
+		rendered = theme.Bold(ansi.Truncate(label, avail, "…"), c.p.Accent)
+	} else {
+		rendered = theme.Badge(ansi.Truncate(label, max(0, avail-2), "…"), c.p.Accent, c.p.Dim)
+		if ansi.StringWidth(rendered) > avail {
+			rendered = ansi.Truncate(rendered, avail, "…")
+		}
+	}
+	c.put(x, y, rendered)
+	n := ansi.StringWidth(rendered)
+	c.target(rect{x, y, n, 1}, r)
+	return x + n
+}
+
 func (m Model) drawOptions(c *canvas, r rect) {
 	x, y, end := r.x, r.y, r.x+r.w
 	if m.step == serverStep {
-		c.button(x, y, end, "[+] Новая сессия", Ref{Area: "new-session"})
+		next := c.button(x, y, end, "[+] Новая сессия", Ref{Area: "new-session"})
+		if m.hasNodeServer() && next+14 <= end {
+			c.accentButton(next+3, y, end, "[G] Доступы", Ref{Area: "access", Host: m.accessHost(m.selected())})
+		}
 		return
 	}
 	next := c.button(x, y, end, "Фон · на сервере", Ref{Area: "persist"})
@@ -234,7 +262,10 @@ func (m Model) drawOptions(c *canvas, r rect) {
 		c.button(next, y, end, "[S] Режим окна: "+layoutNames[m.layout], Ref{Area: "cycle-layout"})
 	}
 	y++
-	c.button(x, y, end, "[W] Изоляция Git Worktree: "+onOff(m.tree), Ref{Area: "tree"})
+	next = c.button(x, y, end, "[W] Изоляция Git Worktree: "+onOff(m.tree), Ref{Area: "tree"})
+	if m.step == folderStep && m.server().IsNode() && next+15 <= end {
+		c.accentButton(next+3, y, end, "[G] Доступы", Ref{Area: "access", Host: m.host})
+	}
 	y++
 	next = c.button(x, y, end, "[P] Порты:", Ref{Area: "ports"}) + 1
 	ports := m.portOptions()
@@ -267,6 +298,9 @@ func (m Model) scene() *canvas {
 	}
 	if m.board {
 		m.drawBoard(c)
+		if m.modal != nil {
+			m.dialog(c)
+		}
 		return c
 	}
 	if m.w < 40 || m.h < 16 {
@@ -298,7 +332,11 @@ func (m Model) scene() *canvas {
 	rows := min(maxRows-editRows, len(list))
 	x, y := (m.w-width)/2, (m.h-height)/2
 	left := x + 2
-	c.put(left, y, c.motion.header(c.p))
+	crest := AnimatedCrest("SRV", float64(m.motion.ambient)*0.18, c.p)
+	if c.auto {
+		crest = theme.Bold("SRV", c.p.Accent)
+	}
+	c.put(left, y, crest)
 	masters := map[int]bool{}
 	for _, n := range m.nodes {
 		if n.meta.PID > 0 {
@@ -311,7 +349,21 @@ func (m Model) scene() *canvas {
 	}
 	engine := terminal.Label()
 	status := fmt.Sprintf("Engine: %s %s  ·  SSH %d", engine, mark, len(masters))
-	c.put(x+width-2-ansi.StringWidth(status), y, theme.Paint(status, c.p.Muted))
+	statusX := x + width - 2 - ansi.StringWidth(status)
+	c.put(statusX, y, theme.Paint(status, c.p.Muted))
+	if m.hasNodeServer() && (m.step != folderStep || m.server().IsNode()) {
+		pillLabel := fmt.Sprintf("NODE %d", m.nodeServerCount())
+		pill := theme.Badge(pillLabel, c.p.Good, c.p.Dim)
+		if c.auto {
+			pill = theme.Paint("["+pillLabel+"]", c.p.Good)
+		}
+		pillX := left + ansi.StringWidth(crest) + 2
+		pillW := ansi.StringWidth(pill)
+		if pillX+pillW+2 <= statusX {
+			c.put(pillX, y, pill)
+			c.target(rect{pillX, y, pillW, 1}, Ref{Area: "access", Host: m.accessHost(m.selected())})
+		}
+	}
 	m.steps(c, left, y+1, inner)
 	box := rect{x, y + 3, width, rows + editRows + 2}
 	if !m.motion.transition.IsZero() {
@@ -445,19 +497,38 @@ func (m Model) scene() *canvas {
 	}
 	if m.step == folderStep {
 		end := x + width - 2
-		n := c.button(left, row, end, "/ Ввести путь", Ref{Area: "type-path"}) + 3
+		gap := 3
+		if m.server().IsNode() && inner < 75 {
+			gap = 2
+		}
+		n := c.button(left, row, end, "/ Ввести путь", Ref{Area: "type-path"}) + gap
 		cur := m.selected()
 		if cur.Area == "project" {
-			n = c.button(n, row, end, "X Скрыть папку", Ref{"hide-folder", m.host, cur.Key}) + 3
+			n = c.button(n, row, end, "X Скрыть папку", Ref{"hide-folder", m.host, cur.Key}) + gap
 		} else {
 			c.put(n, row, theme.Paint("X Скрыть папку", c.p.Muted))
-			n += ansi.StringWidth("X Скрыть папку") + 3
+			n += ansi.StringWidth("X Скрыть папку") + gap
 		}
 		if n+7 <= end {
-			n = c.button(n, row, end, "F Найти папки", Ref{Area: "scan"}) + 3
+			n = c.button(n, row, end, "F Найти папки", Ref{Area: "scan"}) + gap
+		}
+		if m.server().IsNode() && n+9 <= end {
+			n = c.button(n, row, end, "G Доступы", Ref{Area: "access", Host: m.host}) + gap
 		}
 		if n+12 <= end {
 			c.put(n, row, theme.Paint("Space Отметить", c.p.Secondary))
+		}
+	} else if m.step == serverStep && m.hasNodeServer() {
+		end := x + width - 2
+		base := "Space Отметить   S Сплит   X/Del Завершить   + Новая"
+		if ansi.StringWidth(base)+12 > inner {
+			base = "Space Выбор  S Сплит  X Стоп  + Новая"
+		}
+		if ansi.StringWidth(base)+11 <= inner {
+			c.put(left, row, theme.Paint(base, c.p.Muted))
+			c.button(left+ansi.StringWidth(base)+2, row, end, "G Доступы", Ref{Area: "access", Host: m.accessHost(m.selected())})
+		} else {
+			c.button(left, row, end, "G Доступы", Ref{Area: "access", Host: m.accessHost(m.selected())})
 		}
 	} else {
 		c.put(left, row, theme.Paint(ansi.Truncate(help, inner, "…"), c.p.Muted))
@@ -527,7 +598,10 @@ func (m Model) compactScene(c *canvas) {
 			r.Area = "delete"
 			c.button(n+2, y, c.w, "X Завершить", r)
 		} else if m.step == serverStep {
-			c.button(1, y, c.w, "+ Новая сессия", Ref{Area: "new-session"})
+			n := c.button(1, y, c.w, "+ Новая сессия", Ref{Area: "new-session"})
+			if m.hasNodeServer() && n+11 <= c.w {
+				c.button(n+2, y, c.w, "G Доступы", Ref{Area: "access", Host: m.accessHost(m.selected())})
+			}
 		} else {
 			c.button(1, y, c.w, "[S] "+mode, Ref{Area: "cycle-layout"})
 		}
@@ -542,7 +616,12 @@ func (m Model) compactScene(c *canvas) {
 		}
 		n := c.button(1, y+2, c.w, label, Ref{Area: "next"}) + 2
 		if m.step == folderStep {
-			c.put(n, y+2, theme.Paint("Space Отметить", c.p.Secondary))
+			if m.server().IsNode() && n+9 <= c.w {
+				n = c.button(n, y+2, c.w, "G Доступы", Ref{Area: "access", Host: m.host}) + 2
+			}
+			if n+14 <= c.w {
+				c.put(n, y+2, theme.Paint("Space Отметить", c.p.Secondary))
+			}
 		} else {
 			c.button(n, y+2, c.w, "Esc Назад", Ref{Area: "previous"})
 		}
@@ -563,6 +642,10 @@ func (m Model) dialog(c *canvas) {
 		return
 	}
 	c.hits = nil
+	if p.kind == "access" && p.access != nil {
+		p.access.draw(c)
+		return
+	}
 	opts := m.options()
 	width := min(c.w-2, 68)
 	height := min(c.h-2, max(5, min(14, len(opts)+5)))

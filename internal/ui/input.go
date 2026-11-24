@@ -264,9 +264,17 @@ func (m *Model) mouse(e tea.MouseMsg) tea.Cmd {
 	}
 	s := m.scene()
 	r, ok := s.at(e.X, e.Y)
-	if m.board {
-		if ok && r.Area == "managed" && e.Button == tea.MouseButtonLeft {
-			return m.openSessions(r, "tab")
+	if m.board && m.modal == nil {
+		if ok && e.Button == tea.MouseButtonLeft {
+			switch r.Area {
+			case "managed":
+				return m.openSessions(r, "tab")
+			case "access":
+				return m.action(r)
+			case "new-session-row":
+				m.board, m.step = false, serverStep
+				return m.newSession()
+			}
 		}
 		return nil
 	}
@@ -289,6 +297,10 @@ func (m *Model) mouse(e tea.MouseMsg) tea.Cmd {
 			d = -1
 		}
 		if m.modal != nil {
+			if m.modal.kind == "access" && m.modal.access != nil {
+				m.modal.access.move(d)
+				return nil
+			}
 			m.modal.scroll = max(0, m.modal.scroll+d*3)
 			m.modal.index = max(0, min(m.modal.index+d, len(m.options())-1))
 			return nil
@@ -306,8 +318,23 @@ func (m *Model) mouse(e tea.MouseMsg) tea.Cmd {
 			if m.picker {
 				return tea.Quit
 			}
+			mutated := m.modal.kind == "access" && m.modal.access != nil && m.modal.access.mutated
 			m.modal = nil
+			if mutated {
+				return m.refreshSessions(true)
+			}
 			return nil
+		}
+		if m.modal.kind == "access" && m.modal.access != nil {
+			closeModal, cmd := m.modal.access.handleMouse(r)
+			if closeModal {
+				mutated := m.modal.access.mutated
+				m.modal = nil
+				if mutated {
+					return tea.Batch(cmd, m.refreshSessions(true))
+				}
+			}
+			return cmd
 		}
 		if r.Area == "choose" {
 			n, _ := strconv.Atoi(r.Key)
@@ -387,6 +414,17 @@ func edit(s *string, k tea.KeyMsg) bool {
 }
 func (m *Model) modalKey(e tea.KeyMsg) tea.Cmd {
 	p := m.modal
+	if p.kind == "access" && p.access != nil {
+		closeModal, cmd := p.access.handleKey(e)
+		if closeModal {
+			mutated := p.access.mutated
+			m.modal = nil
+			if mutated {
+				return tea.Batch(cmd, m.refreshSessions(true))
+			}
+		}
+		return cmd
+	}
 	k := e.String()
 	if k == "esc" || ((k == "left" || k == "backspace") && p.kind == "ports") {
 		if m.picker {
@@ -483,9 +521,6 @@ func projectName(dir string) string {
 	return s
 }
 func (m *Model) key(e tea.KeyMsg) tea.Cmd {
-	if m.board {
-		return m.boardKey(e)
-	}
 	k := e.String()
 	if k == "ctrl+c" {
 		return tea.Quit
@@ -495,6 +530,9 @@ func (m *Model) key(e tea.KeyMsg) tea.Cmd {
 	}
 	if m.modal != nil {
 		return m.modalKey(e)
+	}
+	if m.board {
+		return m.boardKey(e)
 	}
 	if m.pathInput != nil {
 		return m.pathKey(e)
@@ -560,6 +598,16 @@ func (m *Model) key(e tea.KeyMsg) tea.Cmd {
 		return m.action(Ref{Area: "tree"})
 	case "v":
 		return m.action(Ref{Area: "preview"})
+	case "g":
+		if m.step == serverStep && m.hasNodeServer() {
+			return m.action(Ref{Area: "access", Host: m.accessHost(m.selected())})
+		}
+		if m.step == folderStep {
+			if m.server().IsNode() {
+				return m.action(Ref{Area: "access", Host: m.host})
+			}
+			m.status = "Доступы доступны только для HTTPS-узлов"
+		}
 	case "x", "delete":
 		r := m.selected()
 		if r.Area == "managed" {
