@@ -133,7 +133,13 @@ func run(args []string) (int, error) {
 				return 1, err
 			}
 		}
-		row, err := j.CreateSession(size)
+		var h config.Server
+		if cfg, err := config.Load(config.DefaultPath()); err == nil {
+			if found, ok := cfg.Host(j.Host); ok {
+				h = found
+			}
+		}
+		row, err := launcher.CreateSession(h, j, size)
 		if err != nil {
 			return 1, err
 		}

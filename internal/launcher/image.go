@@ -1,49 +1,71 @@
 package launcher
 
 import (
-	"srv.local/launcher/internal/clipboard"
-	"srv.local/launcher/internal/terminal"
-
+	"context"
 	"errors"
 	"fmt"
-
 	"os"
-
 	"regexp"
-	"srv.local/launcher/internal/command"
-	"srv.local/launcher/internal/config"
-	"srv.local/launcher/internal/ssh"
 	"strconv"
 	"strings"
 	"time"
+
+	"srv.local/launcher/internal/clipboard"
+	"srv.local/launcher/internal/command"
+	"srv.local/launcher/internal/config"
+	"srv.local/launcher/internal/nodeclient"
+	"srv.local/launcher/internal/ssh"
+	"srv.local/launcher/internal/terminal"
 )
 
-var clipPath = regexp.MustCompile(`^/tmp/clip_[0-9]+_[A-Za-z0-9]+\.png$`)
+var (
+	clipPath     = regexp.MustCompile(`^/tmp/clip_[0-9]+_[A-Za-z0-9]+\.png$`)
+	clipboardPNG = clipboard.PNG
+)
 
 func PasteImage(id string, c config.Config) error {
 	n, err := strconv.Atoi(id)
 	if err != nil || n <= 0 {
 		return errors.New("неверный ID окна")
 	}
-	destination := func() (string, error) {
+	destination := func() (Window, error) {
 		wins, e := Windows(c)
 		if e != nil {
-			return "", e
+			return Window{}, e
 		}
 		for _, w := range wins {
 			if strconv.Itoa(w.ID) == id && w.Peer != "" {
-				return w.Peer, nil
+				return w, nil
 			}
 		}
-		return "", errors.New("Alt+V требует SSH-окно с алиасом из конфига srv")
+		return Window{}, errors.New("Alt+V требует SSH-окно с алиасом из конфига srv")
 	}
-	host, e := destination()
+	win, e := destination()
 	if e != nil {
 		return e
 	}
-	data, e := clipboard.PNG()
+	host := win.Peer
+	data, e := clipboardPNG()
 	if e != nil {
 		return e
+	}
+	if srv, ok := c.Host(host); ok && srv.IsNode() {
+		if win.SessionID == "" {
+			return errors.New("Alt+V для HTTPS-узла требует активную сессию")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		remotePath, e := nodeclient.For(srv).UploadPNG(ctx, win.SessionID, data)
+		if e != nil {
+			return e
+		}
+		if current, err := destination(); err != nil || current.Peer != host || current.SessionID != win.SessionID {
+			return fmt.Errorf("окно сменило сессию; PNG сохранён на %s в %s", host, remotePath)
+		}
+		if e = (terminal.BuiltinMuxDriver{}).SendText(n, remotePath); e != nil {
+			return fmt.Errorf("PNG сохранён на %s в %s: %w", host, remotePath, e)
+		}
+		return nil
 	}
 	if e = ssh.Ensure(host); e != nil {
 		return e
@@ -74,7 +96,7 @@ func PasteImage(id string, c config.Config) error {
 		_, _ = ssh.Script(host, `rm -f -- "$1"`, path)
 		return e
 	}
-	if current, err := destination(); err != nil || current != host {
+	if current, err := destination(); err != nil || current.Peer != host {
 		return fmt.Errorf("окно сменило SSH-хост; PNG сохранён на %s в %s", host, path)
 	}
 	e = (terminal.BuiltinMuxDriver{}).SendText(n, path)
