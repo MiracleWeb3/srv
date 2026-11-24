@@ -214,28 +214,55 @@ func BrailleSparkline(values []float64, width int, color string) string {
 	return theme.Paint(b.String(), color)
 }
 
-// RenderHalfBlockQR encodes content as a compact half-block QR code split into
-// trimmed non-empty lines. Returns nil on empty input or encoding error.
+// RenderHalfBlockQR encodes content as a compact half-block QR code (1-module
+// quiet zone, Low ECC for crisp terminal readability) split into non-empty lines.
 func RenderHalfBlockQR(content string) []string {
 	if strings.TrimSpace(content) == "" {
 		return nil
 	}
-	q, err := qrcode.New(content, qrcode.Medium)
+	q, err := qrcode.New(content, qrcode.Low)
 	if err != nil {
 		return nil
 	}
-	raw := q.ToSmallString(false)
-	parts := strings.Split(raw, "\n")
-	lines := make([]string, 0, len(parts))
-	for _, line := range parts {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		lines = append(lines, trimmed)
-	}
-	if len(lines) == 0 {
+	q.DisableBorder = true
+	bm := q.Bitmap()
+	n := len(bm)
+	if n == 0 {
 		return nil
+	}
+	const quiet = 1
+	size := n + quiet*2
+	dark := func(r, c int) bool {
+		br, bc := r-quiet, c-quiet
+		if br < 0 || br >= n || bc < 0 || bc >= len(bm[br]) {
+			return false
+		}
+		return bm[br][bc]
+	}
+	const (
+		fgBlackBgWhite = "\x1b[30;47m"
+		reset          = "\x1b[0m"
+	)
+	lines := make([]string, 0, (size+1)/2)
+	for r := 0; r < size; r += 2 {
+		var b strings.Builder
+		b.WriteString(fgBlackBgWhite)
+		for c := 0; c < size; c++ {
+			top := dark(r, c)
+			bot := r+1 < size && dark(r+1, c)
+			switch {
+			case top && bot:
+				b.WriteRune('█')
+			case top:
+				b.WriteRune('▀')
+			case bot:
+				b.WriteRune('▄')
+			default:
+				b.WriteRune(' ')
+			}
+		}
+		b.WriteString(reset)
+		lines = append(lines, b.String())
 	}
 	return lines
 }
