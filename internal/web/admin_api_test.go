@@ -1,0 +1,759 @@
+//go:build !windows
+
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"srv.local/launcher/internal/config"
+)
+
+func newTestGateway(t *testing.T, adminSock string) (*server, *httptest.Server, *GrantStore) {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := NewGrantStore(filepath.Join(dir, "grants.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := settings{
+		Domain:  "srv.example.test",
+		Path:    "ownerpath123456",
+		Key:     "owner-secret-key-1234567890",
+		TeamKey: "team-secret-key-1234567890",
+		Signing: "signing-secret-123456789012345678901234",
+		Listen:  "127.0.0.1:8787",
+	}
+	h := newHub(config.Config{})
+	s := &server{
+		cfg:      cfg,
+		h:        h,
+		grants:   store,
+		events:   newEventHub(),
+		failures: map[string]attempt{},
+		retire:   make(chan struct{}),
+	}
+	if adminSock != "" {
+		s.adminClient = newAdminClient(adminSock)
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Host = cfg.Domain
+		s.handler(false).ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		close(s.retire)
+		ts.Close()
+	})
+	return s, ts, store
+}
+
+type fakeAdminProvisioner struct {
+	mu           sync.Mutex
+	calls        atomic.Int64
+	workerSocket string
+	stats        map[string]adminWorkerStats
+	ensureReqs   []adminEnsureReq
+	updateReqs   []adminUpdateReq
+	frozen       []string
+	unfrozen     []string
+	kicked       []string
+	deleteReqs   []adminDeleteReq
+}
+
+func startFakeAdminProvisioner(t *testing.T, workerSocket string) (string, *fakeAdminProvisioner) {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "admin.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &fakeAdminProvisioner{
+		workerSocket: workerSocket,
+		stats:        map[string]adminWorkerStats{},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /admin/workers/ensure", func(w http.ResponseWriter, r *http.Request) {
+		p.calls.Add(1)
+		var req adminEnsureReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		p.mu.Lock()
+		p.ensureReqs = append(p.ensureReqs, req)
+		p.stats[req.ID] = adminWorkerStats{MemoryBytes: 128 << 20, CPUUsec: 42000, Active: true, UID: 2001}
+		p.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(adminEnsureResp{
+			Socket: p.workerSocket,
+			UID:    2001,
+			Home:   "/home/srv-u-" + req.ID,
+		})
+	})
+	mux.HandleFunc("POST /admin/workers/update", func(w http.ResponseWriter, r *http.Request) {
+		p.calls.Add(1)
+		var req adminUpdateReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		p.mu.Lock()
+		p.updateReqs = append(p.updateReqs, req)
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /admin/workers/freeze", func(w http.ResponseWriter, r *http.Request) {
+		p.calls.Add(1)
+		var req adminIDReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		p.mu.Lock()
+		p.frozen = append(p.frozen, req.ID)
+		st := p.stats[req.ID]
+		st.Active = false
+		p.stats[req.ID] = st
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /admin/workers/unfreeze", func(w http.ResponseWriter, r *http.Request) {
+		p.calls.Add(1)
+		var req adminIDReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		p.mu.Lock()
+		p.unfrozen = append(p.unfrozen, req.ID)
+		st := p.stats[req.ID]
+		st.Active = true
+		p.stats[req.ID] = st
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /admin/workers/kick", func(w http.ResponseWriter, r *http.Request) {
+		p.calls.Add(1)
+		var req adminIDReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		p.mu.Lock()
+		p.kicked = append(p.kicked, req.ID)
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /admin/workers/delete", func(w http.ResponseWriter, r *http.Request) {
+		p.calls.Add(1)
+		var req adminDeleteReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		p.mu.Lock()
+		p.deleteReqs = append(p.deleteReqs, req)
+		delete(p.stats, req.ID)
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /admin/workers/stats", func(w http.ResponseWriter, r *http.Request) {
+		p.calls.Add(1)
+		p.mu.Lock()
+		cp := make(map[string]adminWorkerStats, len(p.stats))
+		for k, v := range p.stats {
+			cp[k] = v
+		}
+		p.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(cp)
+	})
+
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	t.Cleanup(func() {
+		srv.Close()
+		ln.Close()
+		_ = os.Remove(sock)
+	})
+	return sock, p
+}
+
+func startFakeWorkerUnixServer(t *testing.T, workerID string) (string, *hub) {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "pty.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHub(config.Config{})
+	ws := &server{
+		h:      h,
+		worker: true,
+		retire: make(chan struct{}),
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v := workerViewer(r)
+		ws.handler(true).ServeHTTP(w, withViewer(r, v))
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() {
+		close(ws.retire)
+		srv.Close()
+		ln.Close()
+		_ = os.Remove(sock)
+	})
+	return sock, h
+}
+
+func addFakeSession(h *hub, id, owner string) *session {
+	now := time.Now().UnixMilli()
+	s := &session{
+		owner: owner,
+		info: Info{
+			Launch:   Launch{Host: "local", Dir: "~", Agent: "claude"},
+			ID:       id,
+			Started:  now,
+			Updated:  now,
+			Revision: "rev-1",
+		},
+		changed:  make(chan struct{}),
+		done:     make(chan struct{}),
+		finished: true,
+	}
+	h.mu.Lock()
+	h.sessions[id] = s
+	h.mu.Unlock()
+	return s
+}
+
+func doJSON(t *testing.T, client *http.Client, method, rawURL, bearer string, cookie *http.Cookie, body any, origin string) *http.Response {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, rawURL, rdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func TestAdminGrantsAuthBoundary(t *testing.T) {
+	adminSock, prov := startFakeAdminProvisioner(t, "")
+	s, ts, store := newTestGateway(t, adminSock)
+
+	vasyaToken := "vasya-secret-token-1234567890"
+	if err := store.Upsert(Grant{
+		ID:           "vasya",
+		Label:        "Vasya",
+		Token:        vasyaToken,
+		TokenVersion: 1,
+		Status:       "active",
+		AllowDesktop: true,
+		AllowWeb:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	// Obtain worker browser cookie via /?key=<token>
+	loginRes, err := client.Get(ts.URL + "/?key=" + url.QueryEscape(vasyaToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginRes.Body.Close()
+	if loginRes.StatusCode != http.StatusSeeOther {
+		t.Fatalf("worker login status = %d, want 303", loginRes.StatusCode)
+	}
+	var workerCookie *http.Cookie
+	for _, c := range loginRes.Cookies() {
+		if c.Name == s.cookieName() {
+			workerCookie = c
+		}
+	}
+	if workerCookie == nil {
+		t.Fatal("missing worker auth cookie")
+	}
+
+	origin := "https://" + s.cfg.Domain
+	type probe struct {
+		name   string
+		method string
+		path   string
+		bearer string
+		cookie *http.Cookie
+		body   any
+	}
+	probes := []probe{
+		{"worker bearer GET grants", http.MethodGet, "/api/admin/grants", vasyaToken, nil, nil},
+		{"worker bearer POST grants", http.MethodPost, "/api/admin/grants", vasyaToken, nil, map[string]any{"id": "evil"}},
+		{"worker bearer PATCH grant", http.MethodPatch, "/api/admin/grants/vasya", vasyaToken, nil, map[string]any{"allow_shell": true}},
+		{"worker bearer DELETE grant", http.MethodDelete, "/api/admin/grants/vasya", vasyaToken, nil, nil},
+		{"worker bearer POST rotate", http.MethodPost, "/api/admin/grants/vasya/rotate", vasyaToken, nil, nil},
+		{"worker bearer POST kick", http.MethodPost, "/api/admin/grants/vasya/kick", vasyaToken, nil, nil},
+		{"worker bearer GET qr.svg", http.MethodGet, "/api/admin/grants/vasya/qr.svg", vasyaToken, nil, nil},
+		{"worker cookie /team/ GET grants", http.MethodGet, "/team/api/admin/grants", "", workerCookie, nil},
+		{"worker cookie /team/ POST grants", http.MethodPost, "/team/api/admin/grants", "", workerCookie, map[string]any{"id": "evil"}},
+		{"worker cookie /team/ PATCH grant", http.MethodPatch, "/team/api/admin/grants/vasya", "", workerCookie, map[string]any{"status": "active"}},
+		{"worker cookie /team/ DELETE grant", http.MethodDelete, "/team/api/admin/grants/vasya", "", workerCookie, nil},
+		{"worker cookie /team/ GET qr.svg", http.MethodGet, "/team/api/admin/grants/vasya/qr.svg", "", workerCookie, nil},
+		{"worker cookie root GET grants", http.MethodGet, "/api/admin/grants", "", workerCookie, nil},
+		{"worker cookie owner-prefix GET grants", http.MethodGet, "/" + s.cfg.Path + "/api/admin/grants", "", workerCookie, nil},
+		{"team key bearer GET grants", http.MethodGet, "/api/admin/grants", s.cfg.TeamKey, nil, nil},
+		{"invalid bearer GET grants", http.MethodGet, "/api/admin/grants", "wrong-token", nil, nil},
+		{"unauth GET grants", http.MethodGet, "/api/admin/grants", "", nil, nil},
+	}
+
+	for _, tc := range probes {
+		res := doJSON(t, client, tc.method, ts.URL+tc.path, tc.bearer, tc.cookie, tc.body, origin)
+		res.Body.Close()
+		if res.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: got status %d, want 404", tc.name, res.StatusCode)
+		}
+	}
+	if got := prov.calls.Load(); got != 0 {
+		t.Fatalf("admin upstream was called %d times by non-owner requests, want 0", got)
+	}
+
+	// Verify /api/catalog includes role and isAdmin for owner vs worker.
+	ownerCatRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/catalog", s.cfg.Key, nil, nil, "")
+	defer ownerCatRes.Body.Close()
+	if ownerCatRes.StatusCode != 200 {
+		t.Fatalf("owner catalog status = %d", ownerCatRes.StatusCode)
+	}
+	var ownerCat map[string]any
+	if err := json.NewDecoder(ownerCatRes.Body).Decode(&ownerCat); err != nil {
+		t.Fatal(err)
+	}
+	if ownerCat["role"] != "owner" || ownerCat["isAdmin"] != true {
+		t.Fatalf("owner catalog role/isAdmin mismatch: %+v", ownerCat)
+	}
+
+	workerCatRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/catalog", vasyaToken, nil, nil, "")
+	defer workerCatRes.Body.Close()
+	if workerCatRes.StatusCode != 200 {
+		t.Fatalf("worker catalog status = %d", workerCatRes.StatusCode)
+	}
+	var workerCat map[string]any
+	if err := json.NewDecoder(workerCatRes.Body).Decode(&workerCat); err != nil {
+		t.Fatal(err)
+	}
+	if workerCat["role"] != "team" || workerCat["isAdmin"] != false {
+		t.Fatalf("worker catalog role/isAdmin mismatch: %+v", workerCat)
+	}
+}
+
+func TestAdminGrantsCRUDWithProvisioner(t *testing.T) {
+	workerSock, workerHub := startFakeWorkerUnixServer(t, "vasya")
+	adminSock, prov := startFakeAdminProvisioner(t, workerSock)
+	ownerSock, _ := startFakeWorkerUnixServer(t, "")
+
+	s, ts, _ := newTestGateway(t, adminSock)
+	s.ownerProxy = workerProxy(ownerSock)
+	client := &http.Client{}
+	ownerKey := s.cfg.Key
+
+	// 1. Create vasya -> 201
+	createRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants", ownerKey, nil, map[string]any{
+		"id":             "vasya",
+		"label":          "Vasya Dev",
+		"allowed_agents": []string{"claude"},
+		"allowed_dirs":   []string{"~/work"},
+		"max_sessions":   3,
+		"memory_mb":      2048,
+		"cpu_percent":    150,
+	}, "")
+	defer createRes.Body.Close()
+	if createRes.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(createRes.Body)
+		t.Fatalf("POST /api/admin/grants status = %d body=%s, want 201", createRes.StatusCode, string(body))
+	}
+	var created GrantView
+	if err := json.NewDecoder(createRes.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ID != "vasya" || created.Label != "Vasya Dev" || created.Status != "active" || created.Token == "" || created.TokenVersion != 1 {
+		t.Fatalf("unexpected created GrantView: %+v", created)
+	}
+	if !created.AllowDesktop || !created.AllowWeb {
+		t.Fatalf("expected allow_desktop and allow_web to default true: %+v", created)
+	}
+	if created.Socket != workerSock {
+		t.Fatalf("created.Socket = %q, want %q", created.Socket, workerSock)
+	}
+	wantWebURL := "https://" + s.cfg.Domain + "/?key=" + url.QueryEscape(created.Token)
+	if created.WebURL != wantWebURL {
+		t.Fatalf("created.WebURL = %q, want %q", created.WebURL, wantWebURL)
+	}
+	wantJoinCmd := "srv join '" + wantWebURL + "'"
+	if created.JoinCmd != wantJoinCmd {
+		t.Fatalf("created.JoinCmd = %q, want %q", created.JoinCmd, wantJoinCmd)
+	}
+
+	// Duplicate create -> 409
+	dupRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants", ownerKey, nil, map[string]any{"id": "vasya"}, "")
+	dupRes.Body.Close()
+	if dupRes.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate POST status = %d, want 409", dupRes.StatusCode)
+	}
+
+	// Add an active session on vasya's worker hub.
+	vasyaSessID := strings.Repeat("b", 32)
+	addFakeSession(workerHub, vasyaSessID, "vasya")
+
+	// 2. List grants -> sees live stats and session count
+	listRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/admin/grants", ownerKey, nil, nil, "")
+	defer listRes.Body.Close()
+	if listRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/admin/grants status = %d", listRes.StatusCode)
+	}
+	var list []GrantView
+	if err := json.NewDecoder(listRes.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].ID != "vasya" {
+		t.Fatalf("unexpected list: %+v", list)
+	}
+	if list[0].Sessions != 1 {
+		t.Fatalf("list[0].Sessions = %d, want 1", list[0].Sessions)
+	}
+	if list[0].Stats == nil || list[0].Stats.MemoryBytes != 128<<20 || !list[0].Stats.Active || list[0].Stats.UID != 2001 {
+		t.Fatalf("unexpected stats: %+v", list[0].Stats)
+	}
+
+	// Open active WS for vasya before pausing.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/events"
+	hdr := http.Header{"Authorization": {"Bearer " + created.Token}}
+	vasyaWS, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("vasya ws dial failed: %v", err)
+	}
+	defer vasyaWS.Close()
+	// Drain initial sessions frame.
+	vasyaWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := vasyaWS.ReadMessage(); err != nil {
+		t.Fatalf("vasya initial frame read failed: %v", err)
+	}
+
+	// 3. PATCH vasya: update memory_mb, allowed_dirs, and pause -> calls update + freeze + retires WS!
+	patchRes := doJSON(t, client, http.MethodPatch, ts.URL+"/api/admin/grants/vasya", ownerKey, nil, map[string]any{
+		"memory_mb":    4096,
+		"allowed_dirs": []string{"~/work", "~/proj"},
+		"status":       "paused",
+	}, "")
+	defer patchRes.Body.Close()
+	if patchRes.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(patchRes.Body)
+		t.Fatalf("PATCH status = %d body=%s", patchRes.StatusCode, string(body))
+	}
+	var patched GrantView
+	if err := json.NewDecoder(patchRes.Body).Decode(&patched); err != nil {
+		t.Fatal(err)
+	}
+	if patched.MemoryMB != 4096 || patched.Status != "paused" || !slices.Equal(patched.AllowedDirs, []string{"~/work", "~/proj"}) {
+		t.Fatalf("unexpected patched grant: %+v", patched)
+	}
+
+	// Active WS must close immediately!
+	vasyaWS.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, _, err := vasyaWS.ReadMessage(); err == nil {
+		t.Fatal("expected vasya WS to close immediately after pause")
+	}
+
+	// Verify provisioner received update and freeze.
+	prov.mu.Lock()
+	if len(prov.updateReqs) != 1 || prov.updateReqs[0].MemoryMB != 4096 || !slices.Equal(prov.updateReqs[0].PreviousDirs, []string{"~/work"}) || !slices.Equal(prov.updateReqs[0].AllowedDirs, []string{"~/work", "~/proj"}) {
+		t.Fatalf("unexpected updateReqs: %+v", prov.updateReqs)
+	}
+	if !slices.Equal(prov.frozen, []string{"vasya"}) {
+		t.Fatalf("unexpected frozen calls: %+v", prov.frozen)
+	}
+	prov.mu.Unlock()
+
+	// Unpause vasya -> calls unfreeze
+	unpauseRes := doJSON(t, client, http.MethodPatch, ts.URL+"/api/admin/grants/vasya", ownerKey, nil, map[string]any{
+		"status": "active",
+	}, "")
+	unpauseRes.Body.Close()
+	if unpauseRes.StatusCode != http.StatusOK {
+		t.Fatalf("unpause status = %d", unpauseRes.StatusCode)
+	}
+	prov.mu.Lock()
+	if !slices.Equal(prov.unfrozen, []string{"vasya"}) {
+		t.Fatalf("unexpected unfrozen calls: %+v", prov.unfrozen)
+	}
+	prov.mu.Unlock()
+
+	// 4. Rotate token -> old fails, new works
+	oldToken := created.Token
+	rotRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants/vasya/rotate", ownerKey, nil, nil, "")
+	defer rotRes.Body.Close()
+	if rotRes.StatusCode != http.StatusOK {
+		t.Fatalf("rotate status = %d", rotRes.StatusCode)
+	}
+	var rotated GrantView
+	if err := json.NewDecoder(rotRes.Body).Decode(&rotated); err != nil {
+		t.Fatal(err)
+	}
+	if rotated.Token == "" || rotated.Token == oldToken || rotated.TokenVersion != 2 {
+		t.Fatalf("unexpected rotated grant: %+v", rotated)
+	}
+
+	oldCheck := doJSON(t, client, http.MethodGet, ts.URL+"/api/catalog", oldToken, nil, nil, "")
+	oldCheck.Body.Close()
+	if oldCheck.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old token status = %d, want 401", oldCheck.StatusCode)
+	}
+	newCheck := doJSON(t, client, http.MethodGet, ts.URL+"/api/catalog", rotated.Token, nil, nil, "")
+	newCheck.Body.Close()
+	if newCheck.StatusCode != http.StatusOK {
+		t.Fatalf("new token status = %d, want 200", newCheck.StatusCode)
+	}
+
+	// 5. Kick -> closes worker sessions, calls provisioner kick, returns 204
+	kickRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants/vasya/kick", ownerKey, nil, nil, "")
+	kickRes.Body.Close()
+	if kickRes.StatusCode != http.StatusNoContent {
+		t.Fatalf("kick status = %d, want 204", kickRes.StatusCode)
+	}
+	if workerHub.get(vasyaSessID) != nil {
+		t.Fatal("expected vasya session to be closed on kick")
+	}
+	prov.mu.Lock()
+	if !slices.Equal(prov.kicked, []string{"vasya"}) {
+		t.Fatalf("unexpected kicked calls: %+v", prov.kicked)
+	}
+	prov.mu.Unlock()
+
+	// 6. QR SVG -> 200, image/svg+xml, valid <svg
+	qrRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/admin/grants/vasya/qr.svg", ownerKey, nil, nil, "")
+	defer qrRes.Body.Close()
+	if qrRes.StatusCode != http.StatusOK {
+		t.Fatalf("qr.svg status = %d, want 200", qrRes.StatusCode)
+	}
+	if ct := qrRes.Header.Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+		t.Fatalf("qr.svg Content-Type = %q, want image/svg+xml", ct)
+	}
+	qrBody, _ := io.ReadAll(qrRes.Body)
+	if !strings.HasPrefix(string(qrBody), "<svg") || !strings.Contains(string(qrBody), "</svg>") || !strings.Contains(string(qrBody), "viewBox=") {
+		t.Fatalf("invalid SVG response: %q", string(qrBody))
+	}
+
+	// 7. Delete with ?purge=1 -> 204, calls provisioner delete with purge_files=true
+	delRes := doJSON(t, client, http.MethodDelete, ts.URL+"/api/admin/grants/vasya?purge=1", ownerKey, nil, nil, "")
+	delRes.Body.Close()
+	if delRes.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE status = %d, want 204", delRes.StatusCode)
+	}
+	prov.mu.Lock()
+	if len(prov.deleteReqs) != 1 || prov.deleteReqs[0].ID != "vasya" || !prov.deleteReqs[0].PurgeFiles || !slices.Equal(prov.deleteReqs[0].PreviousDirs, []string{"~/work", "~/proj"}) {
+		t.Fatalf("unexpected deleteReqs: %+v", prov.deleteReqs)
+	}
+	prov.mu.Unlock()
+
+	// Deleted grant is gone.
+	afterListRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/admin/grants", ownerKey, nil, nil, "")
+	defer afterListRes.Body.Close()
+	var afterList []GrantView
+	if err := json.NewDecoder(afterListRes.Body).Decode(&afterList); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterList) != 0 {
+		t.Fatalf("expected empty list after delete, got %+v", afterList)
+	}
+}
+
+func TestEventsWebSocketPush(t *testing.T) {
+	s, ts, store := newTestGateway(t, "")
+	ownerKey := s.cfg.Key
+	vasyaToken := "vasya-events-token-1234567890"
+	if err := store.Upsert(Grant{
+		ID:           "vasya",
+		Label:        "Vasya",
+		Token:        vasyaToken,
+		TokenVersion: 1,
+		Status:       "active",
+		AllowDesktop: true,
+		AllowWeb:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ownerSessID := strings.Repeat("1", 32)
+	vasyaSessID := strings.Repeat("2", 32)
+	addFakeSession(s.h, ownerSessID, "")
+	addFakeSession(s.h, vasyaSessID, "vasya")
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/events"
+
+	// Owner connects and receives initial sessions + grants frames.
+	ownerWS, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer " + ownerKey}})
+	if err != nil {
+		t.Fatalf("owner ws dial failed: %v", err)
+	}
+	defer ownerWS.Close()
+
+	readEvent := func(conn *websocket.Conn, timeout time.Duration) (string, json.RawMessage, error) {
+		conn.SetReadDeadline(time.Now().Add(timeout))
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return "", nil, err
+		}
+		var env struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(data, &env); err != nil {
+			return "", nil, err
+		}
+		return env.Type, data, nil
+	}
+
+	gotSessions := false
+	gotGrants := false
+	for i := 0; i < 2; i++ {
+		typ, raw, err := readEvent(ownerWS, time.Second)
+		if err != nil {
+			t.Fatalf("owner initial frame %d failed: %v", i, err)
+		}
+		switch typ {
+		case "sessions":
+			var msg struct {
+				Sessions []Info `json:"sessions"`
+			}
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				t.Fatal(err)
+			}
+			if len(msg.Sessions) != 2 {
+				t.Fatalf("owner expected 2 sessions, got %+v", msg.Sessions)
+			}
+			gotSessions = true
+		case "grants":
+			var msg struct {
+				Grants []GrantView `json:"grants"`
+			}
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				t.Fatal(err)
+			}
+			if len(msg.Grants) != 1 || msg.Grants[0].ID != "vasya" {
+				t.Fatalf("owner initial grants mismatch: %+v", msg.Grants)
+			}
+			gotGrants = true
+		default:
+			t.Fatalf("unexpected event type %q", typ)
+		}
+	}
+	if !gotSessions || !gotGrants {
+		t.Fatalf("owner missing initial frames: sessions=%v grants=%v", gotSessions, gotGrants)
+	}
+
+	// Owner creates a new grant via POST /api/admin/grants -> receives pushed grants update within 200ms!
+	client := &http.Client{}
+	start := time.Now()
+	createRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants", ownerKey, nil, map[string]any{
+		"id":    "petya",
+		"label": "Petya",
+	}, "")
+	createRes.Body.Close()
+	if createRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST petya status = %d", createRes.StatusCode)
+	}
+
+	typ, raw, err := readEvent(ownerWS, 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("owner did not receive pushed grants update within 200ms (elapsed %v): %v", time.Since(start), err)
+	}
+	if typ != "grants" {
+		t.Fatalf("expected pushed grants event, got %q", typ)
+	}
+	var pushedGrants struct {
+		Grants []GrantView `json:"grants"`
+	}
+	if err := json.Unmarshal(raw, &pushedGrants); err != nil {
+		t.Fatal(err)
+	}
+	if len(pushedGrants.Grants) != 2 {
+		t.Fatalf("expected 2 grants after create, got %+v", pushedGrants.Grants)
+	}
+
+	// Worker connects to /api/events -> receives ONLY their own sessions, NEVER grants or owner sessions.
+	workerWS, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer " + vasyaToken}})
+	if err != nil {
+		t.Fatalf("worker ws dial failed: %v", err)
+	}
+	defer workerWS.Close()
+
+	typ, raw, err = readEvent(workerWS, time.Second)
+	if err != nil {
+		t.Fatalf("worker initial frame failed: %v", err)
+	}
+	if typ != "sessions" {
+		t.Fatalf("worker received non-sessions event %q", typ)
+	}
+	var workerSess struct {
+		Sessions []Info `json:"sessions"`
+	}
+	if err := json.Unmarshal(raw, &workerSess); err != nil {
+		t.Fatal(err)
+	}
+	if len(workerSess.Sessions) != 1 || workerSess.Sessions[0].ID != vasyaSessID {
+		t.Fatalf("worker saw wrong sessions: %+v", workerSess.Sessions)
+	}
+
+	// Trigger another grant change (creating kolya) and make sure worker NEVER receives a grants frame.
+	kolyaRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants", ownerKey, nil, map[string]any{"id": "kolya"}, "")
+	kolyaRes.Body.Close()
+	if kolyaRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST kolya status = %d", kolyaRes.StatusCode)
+	}
+	if typ, _, err := readEvent(workerWS, 150*time.Millisecond); err == nil {
+		t.Fatalf("worker unexpectedly received frame %q on unrelated grant change", typ)
+	}
+
+	// Pause vasya -> worker WS closes immediately!
+	pauseRes := doJSON(t, client, http.MethodPatch, ts.URL+"/api/admin/grants/vasya", ownerKey, nil, map[string]any{"status": "paused"}, "")
+	pauseRes.Body.Close()
+	if pauseRes.StatusCode != http.StatusOK {
+		t.Fatalf("pause vasya status = %d", pauseRes.StatusCode)
+	}
+	if _, _, err := readEvent(workerWS, 250*time.Millisecond); err == nil {
+		t.Fatal("expected worker WS to close immediately on pause")
+	}
+}

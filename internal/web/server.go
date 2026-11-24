@@ -54,6 +54,8 @@ type server struct {
 	cfg           settings
 	h             *hub
 	grants        *GrantStore
+	events        *eventHub
+	adminClient   *adminClient
 	mu            sync.Mutex
 	failures      map[string]attempt
 	retire        chan struct{}
@@ -433,12 +435,12 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		route = strings.TrimPrefix(route, "api/")
-		if (route == "admin" || strings.HasPrefix(route, "admin/")) && !private && role != "owner" {
+		if (route == "admin" || strings.HasPrefix(route, "admin/")) && role != "owner" {
 			missing(w)
 			return
 		}
 		parts := strings.Split(route, "/")
-		known := ((route == "catalog" || route == "dirs") && r.Method == "GET") || (route == "sessions" && (r.Method == "POST" || r.Method == "GET"))
+		known := ((route == "catalog" || route == "dirs" || route == "events") && r.Method == "GET") || (route == "sessions" && (r.Method == "POST" || r.Method == "GET")) || isAdminRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream":
@@ -481,6 +483,14 @@ func (s *server) handler(private bool) http.Handler {
 			missing(w)
 			return
 		}
+		if route == "events" {
+			s.eventsWS(w, r, private, v)
+			return
+		}
+		if parts[0] == "admin" {
+			s.handleAdmin(w, r, parts)
+			return
+		}
 		if route == "team-invite" {
 			jsonOut(w, s.cfg.address()+"?key="+url.QueryEscape(s.cfg.TeamKey))
 			return
@@ -512,7 +522,7 @@ func (s *server) handler(private bool) http.Handler {
 				catalogHosts = map[string][]string{"local": dirs}
 				canInvite = false
 			}
-			jsonOut(w, map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite})
+			jsonOut(w, map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite, "role": v.role, "isAdmin": v.role == "owner"})
 			return
 		}
 		if route == "dirs" {
@@ -572,6 +582,7 @@ func (s *server) handler(private bool) http.Handler {
 						http.Error(w, e.Error(), 400)
 						return
 					}
+					s.notifyEvents()
 					jsonOut(w, s.sessionInfo(sess, v, false))
 					return
 				}
@@ -600,6 +611,7 @@ func (s *server) handler(private bool) http.Handler {
 					if r.Context().Value(releaseToTeamKey{}) == true || (private && !s.personal && role == "owner" && r.Header.Get("X-Srv-Share") == "1") {
 						s.h.setVisibility(sess, true)
 					}
+					s.notifyEvents()
 					jsonOut(w, s.sessionInfo(sess, v, false))
 				}
 				return
@@ -638,6 +650,7 @@ func (s *server) handler(private bool) http.Handler {
 				http.Error(w, "сессия уже изменилась", 409)
 				return
 			}
+			s.notifyEvents()
 			jsonOut(w, s.sessionInfo(sess, v, false))
 		case "shell", "restart":
 			if v.policy != nil {
@@ -663,6 +676,7 @@ func (s *server) handler(private bool) http.Handler {
 				http.Error(w, err.Error(), 409)
 				return
 			}
+			s.notifyEvents()
 			jsonOut(w, s.sessionInfo(next, v, false))
 		case "input":
 			var in input
@@ -706,6 +720,7 @@ func (s *server) handler(private bool) http.Handler {
 			jsonOut(w, map[string]string{"path": p})
 		case "close":
 			s.h.remove(parts[1])
+			s.notifyEvents()
 			w.WriteHeader(204)
 		default:
 			missing(w)
@@ -795,8 +810,9 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	defer ticker.Stop()
 	var seq uint64
 	first := true
+	fast := desktop || r.URL.Query().Get("fps") == "60"
 	interval := 40 * time.Millisecond
-	if desktop {
+	if fast {
 		interval = time.Second / 60
 	}
 	for {
@@ -840,7 +856,7 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 			}
 		}
 		delay := interval
-		if desktop {
+		if fast {
 			delay = time.Until(nextFrame)
 		}
 		if delay > 0 {
