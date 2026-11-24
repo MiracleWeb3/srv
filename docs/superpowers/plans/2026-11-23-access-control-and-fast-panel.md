@@ -315,6 +315,10 @@ git commit -m "feat(client): add fast HTTPS/WS nodeclient, srv join, and srv acc
 **Files:**
 - Modify: `internal/workspace/pane.go`
 - Modify: `internal/workspace/engine.go` (or wherever `ssh.KillSession`/`ssh.ChangeSession` are called — check all callers first!)
+- Modify: `internal/workspace/input.go` (rebind wizard toggle from `Alt+S` to `Alt+P` so `Alt+S` passes straight through to `agy` swarm board)
+- Modify: `internal/workspace/view.go` (`Alt+S · Проекты` -> `Alt+P · Проекты`)
+- Modify: `tests/overlay-x11.sh`, `README.md` (`Alt+S` -> `Alt+P`)
+- Modify: `internal/workspace/keys_test.go` (test `Alt+P` toggles wizard and `Alt+S` forwards `\x1bs` to active pane)
 - Modify: `internal/ui/sessions.go`
 - Modify: `internal/ui/model.go`
 - Modify: `internal/ui/board.go`
