@@ -202,7 +202,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 
 	var primary *httputil.ReverseProxy
 	launchForTeam := false
-	shareToWorker := false
+	shareForWorker := ""
 	if v.role == "owner" {
 		primary = s.ownerProxy
 		if primary == nil {
@@ -226,7 +226,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 				return
 			}
 			if route == "sessions" {
-				shareToWorker = true
+				shareForWorker = gr.ID
 			}
 		} else if s.ownerProxy != nil && r.URL.Query().Get("execution") == "team" && canTarget {
 			primary = s.proxy
@@ -282,7 +282,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			for _, nw := range workerProxies {
 				var rows []Info
 				if workerJSON(r, nw.proxy, path, v, &rows) {
-					addRows(rows, nw.id, true)
+					addRows(rows, nw.id, false)
 				}
 			}
 			sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
@@ -409,6 +409,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 	r.Header.Del("X-Srv-Role")
 	r.Header.Del("X-Srv-Viewer")
 	r.Header.Del("X-Srv-Share")
+	r.Header.Del("X-Srv-Share-For")
 	r.Header.Del("X-Srv-Policy")
 	r.Header.Set("X-Srv-Role", v.role)
 	r.Header.Set("X-Srv-Viewer", v.id)
@@ -417,8 +418,11 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			r.Header.Set("X-Srv-Policy", string(b))
 		}
 	}
-	if (launchForTeam || shareToWorker) && route == "sessions" {
+	if launchForTeam && route == "sessions" {
 		r.Header.Set("X-Srv-Share", "1")
+	}
+	if shareForWorker != "" && route == "sessions" {
+		r.Header.Set("X-Srv-Share-For", shareForWorker)
 	}
 	r.URL = cloneURL(r.URL)
 	r.URL.Path = "/api/" + route

@@ -547,10 +547,12 @@ func (s *server) handler(private bool) http.Handler {
 						}
 					}
 					home, err := os.UserHomeDir()
-					if err != nil || !pathAllowed(home, l.Dir, v.policy.AllowedDirs) {
+					resolvedDir, ok := resolveAllowedPath(home, l.Dir, v.policy.AllowedDirs)
+					if err != nil || !ok {
 						http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
 						return
 					}
+					l.Dir = resolvedDir
 					isShell, msg := v.policy.allowsLaunch(s.h.agents, l.Agent, l.Args)
 					if msg != "" {
 						http.Error(w, msg, http.StatusForbidden)
@@ -576,7 +578,22 @@ func (s *server) handler(private bool) http.Handler {
 				if len(l.Args) > 0 {
 					desktop = &desktopLaunch{Launch: l, Args: l.Args, CreateDir: l.CreateDir}
 				}
-				sess, e := s.h.startOwned(l, desktop, v.id)
+				ownerID := v.id
+				if private && !s.personal && role == "owner" {
+					if target := r.Header.Get("X-Srv-Share-For"); ValidWorkerID(target) {
+						ownerID = target
+					}
+				} else if !private && role == "owner" && s.grants != nil {
+					if target := r.URL.Query().Get("worker"); target != "" {
+						gr, ok := s.grants.Get(target)
+						if !ok {
+							missing(w)
+							return
+						}
+						ownerID = gr.ID
+					}
+				}
+				sess, e := s.h.startOwned(l, desktop, ownerID)
 				if e != nil {
 					http.Error(w, e.Error(), 400)
 				} else {
@@ -637,7 +654,11 @@ func (s *server) handler(private bool) http.Handler {
 					return
 				}
 			}
-			next, err := s.h.changeAgent(sess, parts[2] == "shell")
+			noShell := sess.noShell && parts[2] != "shell"
+			if v.policy != nil {
+				noShell = !v.policy.AllowShell && parts[2] != "shell"
+			}
+			next, err := s.h.changeAgentWithPolicy(sess, parts[2] == "shell", noShell)
 			if err != nil {
 				http.Error(w, err.Error(), 409)
 				return

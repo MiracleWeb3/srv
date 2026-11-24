@@ -335,6 +335,54 @@ func TestBearerAndCookieAuthAndInstantRevoke(t *testing.T) {
 		t.Fatal("live WebSocket stayed open after Retire")
 	}
 
+	// Upsert tightening (ReadOnly false->true, ExpiresAt in past) must retire live WS without manual store.Retire
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Grant)
+	}{
+		{"read_only_downgrade", func(g *Grant) { g.ReadOnly = true }},
+		{"expiry_tightened", func(g *Grant) { g.ExpiresAt = time.Now().Add(-time.Second).Unix() }},
+	} {
+		vasya.Status = "active"
+		vasya.ReadOnly = false
+		vasya.ExpiresAt = 0
+		if err := store.Upsert(vasya); err != nil {
+			t.Fatal(err)
+		}
+		c2, _, err := dialer.Dial(wsURL, http.Header{"Authorization": {"Bearer " + vasya.Token}})
+		if err != nil {
+			t.Fatalf("%s WS dial: %v", tc.name, err)
+		}
+		var snap frame
+		if err := c2.ReadJSON(&snap); err != nil {
+			c2.Close()
+			t.Fatalf("%s WS initial read: %v", tc.name, err)
+		}
+		g := vasya
+		tc.mutate(&g)
+		if err := store.Upsert(g); err != nil {
+			c2.Close()
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			var tmp frame
+			for {
+				if err := c2.ReadJSON(&tmp); err != nil {
+					done <- err
+					return
+				}
+			}
+		}()
+		select {
+		case <-done:
+			c2.Close()
+		case <-time.After(time.Second):
+			c2.Close()
+			t.Fatalf("%s: Upsert did not retire live WS without manual Retire", tc.name)
+		}
+	}
+
 	// Paused, revoked, expired rejected with 401 on GET and POST
 	for _, tc := range []struct {
 		name   string
@@ -378,6 +426,16 @@ func TestWorkerPolicyEnforcement(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(workDir, "escape")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(filepath.Join("..", "..", filepath.Base(outside)), filepath.Join(workDir, "rel_escape")); err != nil {
+		// outside is under tmpRoot while workDir is under home; compute relative target cleanly
+		rel, rerr := filepath.Rel(workDir, outside)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if err := os.Symlink(rel, filepath.Join(workDir, "rel_escape")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Symlink(outside, filepath.Join(projA, "escape")); err != nil {
 		t.Fatal(err)
 	}
@@ -385,13 +443,17 @@ func TestWorkerPolicyEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Deterministic local executables: long-lived probe + fast-exit probe
+	// Deterministic local executables: long-lived probe, fast-exit probe, and input-driven exit probe
 	stayScript := filepath.Join(tmpRoot, "stay")
 	exitScript := filepath.Join(tmpRoot, "quick")
+	waitExitScript := filepath.Join(tmpRoot, "waitexit")
 	if err := os.WriteFile(stayScript, []byte("#!/bin/sh\nstty raw -echo\nprintf 'STAY READY\\r\\n'\ncat\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(exitScript, []byte("#!/bin/sh\nprintf 'QUICK DONE\\r\\n'\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(waitExitScript, []byte("#!/bin/sh\nprintf 'WAIT READY\\r\\n'\nread -r line\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -411,6 +473,7 @@ func TestWorkerPolicyEnforcement(t *testing.T) {
 		Presets: []config.Preset{
 			{Name: "claude", Command: []string{stayScript}},
 			{Name: "codex", Command: []string{exitScript}},
+			{Name: "waiter", Command: []string{waitExitScript}},
 		},
 	})
 	roHub := newHub(config.Config{
@@ -533,10 +596,19 @@ func TestWorkerPolicyEnforcement(t *testing.T) {
 		projASecret,
 		"~/work/../../etc",
 		"~/work/escape",
+		"~/work/escape/../pwned",
+		"work/escape/../pwned",
+		"~/work/rel_escape/../pwned",
 		filepath.Join(projA, "escape"),
 		filepath.Join(projA, "escape", "sub"),
 		filepath.Join(projA, "dangling"),
 	} {
+		if pathAllowed(home, badDir, vasya.AllowedDirs) {
+			t.Fatalf("pathAllowed accepted escape path %q", badDir)
+		}
+		if pathAllowed(home, badDir, nil) {
+			t.Fatalf("pathAllowed (default ~) accepted escape path %q", badDir)
+		}
 		r := call("GET", "/api/dirs?host=local&path="+url.QueryEscape(badDir), vasya.Token, nil)
 		r.Body.Close()
 		if r.StatusCode != 403 {
@@ -547,6 +619,9 @@ func TestWorkerPolicyEnforcement(t *testing.T) {
 		if r.StatusCode != 403 {
 			t.Fatalf("forbidden dir %q POST /api/sessions = %d, want 403", badDir, r.StatusCode)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(tmpRoot, "pwned")); !os.IsNotExist(err) {
+		t.Fatalf("symlink traversal created directory outside sandbox: %v", err)
 	}
 
 	// 2. AllowedAgents & AllowShell enforcement
@@ -845,4 +920,156 @@ func TestWorkerPolicyEnforcement(t *testing.T) {
 	}
 	r.Body.Close()
 	defer petyaHub.remove(shellSess.ID)
+
+	// Important 2: restart updates noShell from current grant AllowShell=false
+	restartGrant := Grant{
+		ID:            "restart_w",
+		Token:         "restart-worker-token-1234",
+		TokenVersion:  1,
+		Status:        "active",
+		AllowDesktop:  true,
+		AllowWeb:      true,
+		AllowShell:    true,
+		AllowedAgents: []string{"waiter"},
+		Socket:        petyaSock,
+	}
+	if err := store.Upsert(restartGrant); err != nil {
+		t.Fatal(err)
+	}
+	r = call("POST", "/api/sessions", restartGrant.Token, Launch{Host: "local", Dir: "~", Agent: "waiter"})
+	var waitSess Info
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&waitSess) != nil {
+		t.Fatalf("restart_w launch waiter = %d", r.StatusCode)
+	}
+	r.Body.Close()
+	defer petyaHub.remove(waitSess.ID)
+	waitReady := func(s *session) {
+		t.Helper()
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			s.mu.Lock()
+			ready := strings.Contains(s.vt.Render(), "WAIT READY")
+			s.mu.Unlock()
+			if ready {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("waiter script did not print WAIT READY")
+	}
+	waitReady(petyaHub.get(waitSess.ID))
+	restartGrant.AllowShell = false
+	if err := store.Upsert(restartGrant); err != nil {
+		t.Fatal(err)
+	}
+	r = call("POST", "/api/sessions/"+waitSess.ID+"/restart", restartGrant.Token, struct{}{})
+	r.Body.Close()
+	if r.StatusCode != 200 {
+		t.Fatalf("restart after AllowShell=false = %d", r.StatusCode)
+	}
+	waitReady(petyaHub.get(waitSess.ID))
+	r = call("POST", "/api/sessions/"+waitSess.ID+"/input", restartGrant.Token, input{Type: "raw", Text: "go\r"})
+	r.Body.Close()
+	if r.StatusCode != 204 {
+		t.Fatalf("input to restarted session = %d", r.StatusCode)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for petyaHub.get(waitSess.ID) != nil && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if petyaHub.get(waitSess.ID) != nil {
+		t.Fatal("restarted session kept stale noShell=false and fell back to shell")
+	}
+
+	// Important 1: owner ?worker=shared_a on shared s.proxy does not leak to shared_b and keeps Worker="shared_a"
+	sharedHub := newHub(config.Config{Presets: []config.Preset{{Name: "claude", Command: []string{stayScript}}}})
+	sharedSock := startWorkerUnix("shared", sharedHub, false)
+	sharedStore, err := NewGrantStore(filepath.Join(home, "shared-grants.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedA := Grant{ID: "shared_a", Token: "shared-a-token-12345678", TokenVersion: 1, Status: "active", AllowDesktop: true, AllowWeb: true}
+	sharedB := Grant{ID: "shared_b", Token: "shared-b-token-12345678", TokenVersion: 1, Status: "active", AllowDesktop: true, AllowWeb: true}
+	for _, g := range []Grant{sharedA, sharedB} {
+		if err := sharedStore.Upsert(g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sharedGate := &server{
+		cfg:        gate.cfg,
+		grants:     sharedStore,
+		proxy:      workerProxy(sharedSock),
+		ownerProxy: workerProxy(personalSock),
+		failures:   map[string]attempt{},
+		retire:     make(chan struct{}),
+	}
+	tlsSharedGate := httptest.NewTLSServer(sharedGate.handler(false))
+	defer tlsSharedGate.Close()
+	sharedGate.cfg.Domain = strings.TrimPrefix(tlsSharedGate.URL, "https://")
+	sharedClient := tlsSharedGate.Client()
+	callShared := func(method, path, token string, body any) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, tlsSharedGate.URL+path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := sharedClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	r = callShared("POST", "/api/sessions?worker=shared_a", sharedGate.cfg.Key, Launch{Host: "local", Dir: "~", Agent: "claude"})
+	var sharedASess Info
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&sharedASess) != nil {
+		t.Fatalf("owner ?worker=shared_a = %d", r.StatusCode)
+	}
+	r.Body.Close()
+	defer sharedHub.remove(sharedASess.ID)
+
+	r = callShared("GET", "/api/sessions", sharedA.Token, nil)
+	var listA []Info
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&listA) != nil || len(listA) != 1 || listA[0].ID != sharedASess.ID || listA[0].ReadOnly {
+		t.Fatalf("shared_a sessions = %d %+v", r.StatusCode, listA)
+	}
+	r.Body.Close()
+
+	r = callShared("GET", "/api/sessions", sharedB.Token, nil)
+	var listB []Info
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&listB) != nil || len(listB) != 0 {
+		t.Fatalf("shared_b visibility leak on shared socket: %d %+v", r.StatusCode, listB)
+	}
+	r.Body.Close()
+	for _, m := range []struct{ method, suffix string }{{"GET", "/stream"}, {"POST", "/input"}} {
+		r = callShared(m.method, "/api/sessions/"+sharedASess.ID+m.suffix, sharedB.Token, map[string]string{})
+		r.Body.Close()
+		if r.StatusCode != 404 {
+			t.Fatalf("shared_b %s %s = %d, want 404", m.method, m.suffix, r.StatusCode)
+		}
+	}
+
+	r = callShared("GET", "/api/sessions", sharedGate.cfg.Key, nil)
+	var ownerSharedAll []Info
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&ownerSharedAll) != nil {
+		t.Fatalf("owner list on shared gate = %d", r.StatusCode)
+	}
+	r.Body.Close()
+	foundA := false
+	for _, item := range ownerSharedAll {
+		if item.ID == sharedASess.ID {
+			foundA = true
+			if item.Worker != "shared_a" {
+				t.Fatalf("owner ?worker=shared_a tagged Worker=%q, want shared_a", item.Worker)
+			}
+		}
+	}
+	if !foundA {
+		t.Fatal("owner missing shared_a session")
+	}
 }

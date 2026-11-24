@@ -268,6 +268,9 @@ func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShel
 }
 
 func (h *hub) changeAgent(old *session, shell bool) (*session, error) {
+	return h.changeAgentWithPolicy(old, shell, old.noShell && !shell)
+}
+func (h *hub) changeAgentWithPolicy(old *session, shell, noShell bool) (*session, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	info := old.status()
@@ -278,7 +281,7 @@ func (h *hub) changeAgent(old *session, shell bool) (*session, error) {
 	if shell {
 		launch.Agent, desktop = "shell", nil
 	}
-	noShell := old.noShell && !shell
+	noShell = noShell && !shell
 	cmd, err := h.commandWithPolicy(launch, desktop, noShell, old.strictDir)
 	if err != nil {
 		return nil, err

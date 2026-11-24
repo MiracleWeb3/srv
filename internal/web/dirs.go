@@ -44,7 +44,9 @@ func (h *hub) folders(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil {
 		var err error
 		home, err = os.UserHomeDir()
-		if err != nil || !pathAllowed(home, path, v.policy.AllowedDirs) {
+		var ok bool
+		path, ok = resolveAllowedPath(home, path, v.policy.AllowedDirs)
+		if err != nil || !ok {
 			http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
 			return
 		}
@@ -139,6 +141,23 @@ func absoluteFolder(home, path string) string {
 	}
 }
 
+func rawAbsoluteFolder(home, path string) string {
+	home = strings.TrimRight(home, "/")
+	if home == "" {
+		home = "/"
+	}
+	switch {
+	case path == "~":
+		return home
+	case strings.HasPrefix(path, "~/"):
+		return home + "/" + path[2:]
+	case filepath.IsAbs(path):
+		return path
+	default:
+		return home + "/" + path
+	}
+}
+
 func resolveWalk(abs string, depth int) (string, bool) {
 	if depth > 40 || !filepath.IsAbs(abs) {
 		return "", false
@@ -167,7 +186,11 @@ func resolveWalk(abs string, depth int) (string, bool) {
 				return "", false
 			}
 			if !filepath.IsAbs(link) {
-				link = filepath.Join(cur, link)
+				if cur == "/" {
+					link = "/" + link
+				} else {
+					link = cur + "/" + link
+				}
 			}
 			resolved, ok := resolveWalk(link, depth+1)
 			if !ok {
@@ -191,13 +214,13 @@ func isWithin(target, root string) bool {
 	return strings.HasPrefix(target, root+string(os.PathSeparator))
 }
 
-func pathAllowed(home, target string, allowed []string) bool {
+func resolveAllowedPath(home, target string, allowed []string) (string, bool) {
 	if target == "" || len(target) > 4096 || !config.Valid(target) || !filepath.IsAbs(home) {
-		return false
+		return "", false
 	}
-	resolvedTarget, ok := resolveWalk(absoluteFolder(home, target), 0)
+	resolvedTarget, ok := resolveWalk(rawAbsoluteFolder(home, target), 0)
 	if !ok {
-		return false
+		return "", false
 	}
 	roots := allowed
 	if len(roots) == 0 {
@@ -207,10 +230,15 @@ func pathAllowed(home, target string, allowed []string) bool {
 		if root == "" || !config.Valid(root) {
 			continue
 		}
-		resolvedRoot, ok := resolveWalk(absoluteFolder(home, root), 0)
+		resolvedRoot, ok := resolveWalk(rawAbsoluteFolder(home, root), 0)
 		if ok && isWithin(resolvedTarget, resolvedRoot) {
-			return true
+			return resolvedTarget, true
 		}
 	}
-	return false
+	return "", false
+}
+
+func pathAllowed(home, target string, allowed []string) bool {
+	_, ok := resolveAllowedPath(home, target, allowed)
+	return ok
 }

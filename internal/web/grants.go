@@ -272,7 +272,8 @@ func (g *GrantStore) Upsert(gr Grant) error {
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := time.Now().Unix()
+	nowTime := time.Now()
+	now := nowTime.Unix()
 	prev, existed := g.grants[gr.ID]
 	if existed && gr.CreatedAt == 0 {
 		gr.CreatedAt = prev.CreatedAt
@@ -291,7 +292,7 @@ func (g *GrantStore) Upsert(gr Grant) error {
 		return err
 	}
 	g.grants[gr.ID] = gr
-	if existed && (gr.Status != "active" || gr.Token != prev.Token || gr.TokenVersion != prev.TokenVersion || (prev.AllowDesktop && !gr.AllowDesktop) || (prev.AllowWeb && !gr.AllowWeb) || gr.Socket != prev.Socket) {
+	if existed && (!gr.Active(nowTime) || gr.Token != prev.Token || gr.TokenVersion != prev.TokenVersion || (prev.AllowDesktop && !gr.AllowDesktop) || (prev.AllowWeb && !gr.AllowWeb) || (!prev.ReadOnly && gr.ReadOnly) || (prev.AllowShell && !gr.AllowShell) || gr.Socket != prev.Socket) {
 		g.retireLocked(gr.ID)
 	}
 	return nil
