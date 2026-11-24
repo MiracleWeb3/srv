@@ -18,6 +18,7 @@ type Info struct {
 	Host    string   `json:"host"`
 	Dir     string   `json:"dir"`
 	Agent   string   `json:"agent"`
+	Worker  string   `json:"worker,omitempty"`
 	Started int64    `json:"started"`
 	Updated int64    `json:"updated"`
 	Exited  bool     `json:"exited"`

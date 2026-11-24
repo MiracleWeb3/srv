@@ -22,6 +22,7 @@ import (
 type zones struct {
 	upstream, workerSocket, ownerUpstream string
 	sessionUpstream                       string
+	adminUpstream, adminSocket            string
 	personal                              bool
 	localOnly                             bool
 }

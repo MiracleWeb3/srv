@@ -20,22 +20,51 @@ type folderListing struct {
 	Dirs   []string `json:"dirs"`
 }
 
-func (h *hub) folders(w http.ResponseWriter, r *http.Request) {
+func (h *hub) folders(w http.ResponseWriter, r *http.Request, v viewer) {
 	host, path := r.URL.Query().Get("host"), r.URL.Query().Get("path")
 	if host == "" {
 		host = "local"
 	}
+	if v.policy != nil && host != "local" {
+		http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+		return
+	}
 	if path == "" {
-		path = "~"
+		if v.policy != nil && len(v.policy.AllowedDirs) > 0 {
+			path = v.policy.AllowedDirs[0]
+		} else {
+			path = "~"
+		}
 	}
 	if _, ok := h.hosts[host]; !ok || len(path) > 4096 || !config.Valid(path) {
 		http.Error(w, "Папка недоступна", 400)
 		return
 	}
+	var home string
+	if v.policy != nil {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil || !pathAllowed(home, path, v.policy.AllowedDirs) {
+			http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+			return
+		}
+	}
 	list, err := listFolders(host, path)
 	if err != nil {
 		http.Error(w, "Не удалось прочитать папку", 404)
 		return
+	}
+	if v.policy != nil {
+		filtered := make([]string, 0, len(list.Dirs))
+		for _, name := range list.Dirs {
+			if pathAllowed(home, filepath.Join(list.Path, name), v.policy.AllowedDirs) {
+				filtered = append(filtered, name)
+			}
+		}
+		list.Dirs = filtered
+		if !pathAllowed(home, list.Parent, v.policy.AllowedDirs) {
+			list.Parent = list.Path
+		}
 	}
 	jsonOut(w, list)
 }
@@ -108,4 +137,80 @@ func absoluteFolder(home, path string) string {
 	default:
 		return filepath.Join(home, path)
 	}
+}
+
+func resolveWalk(abs string, depth int) (string, bool) {
+	if depth > 40 || !filepath.IsAbs(abs) {
+		return "", false
+	}
+	cur := "/"
+	for _, part := range strings.Split(abs, "/") {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, part)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				cur = next
+				continue
+			}
+			return "", false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			link, err := os.Readlink(next)
+			if err != nil {
+				return "", false
+			}
+			if !filepath.IsAbs(link) {
+				link = filepath.Join(cur, link)
+			}
+			resolved, ok := resolveWalk(link, depth+1)
+			if !ok {
+				return "", false
+			}
+			cur = resolved
+			continue
+		}
+		cur = next
+	}
+	return filepath.Clean(cur), true
+}
+
+func isWithin(target, root string) bool {
+	if target == root {
+		return true
+	}
+	if root == "/" {
+		return strings.HasPrefix(target, "/")
+	}
+	return strings.HasPrefix(target, root+string(os.PathSeparator))
+}
+
+func pathAllowed(home, target string, allowed []string) bool {
+	if target == "" || len(target) > 4096 || !config.Valid(target) || !filepath.IsAbs(home) {
+		return false
+	}
+	resolvedTarget, ok := resolveWalk(absoluteFolder(home, target), 0)
+	if !ok {
+		return false
+	}
+	roots := allowed
+	if len(roots) == 0 {
+		roots = []string{home}
+	}
+	for _, root := range roots {
+		if root == "" || !config.Valid(root) {
+			continue
+		}
+		resolvedRoot, ok := resolveWalk(absoluteFolder(home, root), 0)
+		if ok && isWithin(resolvedTarget, resolvedRoot) {
+			return true
+		}
+	}
+	return false
 }

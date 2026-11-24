@@ -21,8 +21,8 @@ func TestSessionVisibility(t *testing.T) {
 		return &server{h: h, worker: true, personal: personal}
 	}
 	owner := viewer{role: "owner"}
-	a := viewer{"team", "browser-a"}
-	b := viewer{"team", "browser-b"}
+	a := viewer{role: "team", id: "browser-a"}
+	b := viewer{role: "team", id: "browser-b"}
 	call := func(s *server, v viewer, method, path, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")

@@ -160,6 +160,8 @@ func Run(args []string) error {
 	f.StringVar(&zone.workerSocket, "worker-socket", "", "Unix-сокет общих PTY для шлюза")
 	f.StringVar(&zone.upstream, "upstream", "", "Unix-сокет исполнителя общих PTY")
 	f.StringVar(&zone.ownerUpstream, "owner-upstream", "", "Unix-сокет личных PTY")
+	f.StringVar(&zone.adminSocket, "admin-socket", "", "Unix-сокет управления воркерами")
+	f.StringVar(&zone.adminUpstream, "admin-upstream", "", "Unix-сокет администратора воркеров")
 	f.BoolVar(&zone.personal, "personal", false, "личный исполнитель")
 
 	if e := f.Parse(args); e != nil {
@@ -168,7 +170,7 @@ func Run(args []string) error {
 	if f.NArg() != 0 {
 		return errors.New("srv web [setup | new | ls | attach | close]")
 	}
-	if zone.upstream == "" {
+	if zone.upstream == "" && zone.ownerUpstream == "" {
 		loadLoginPaths()
 	}
 	cfg, e := loadSettings()
@@ -209,8 +211,17 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 	if modes > 1 || z.personal && z.workerSocket == "" {
 		return errors.New("несовместимые режимы рабочих пространств")
 	}
-	if (c.TeamKey != "") != (z.ownerUpstream != "") || z.ownerUpstream != "" && (z.upstream == "" || z.upstream == z.ownerUpstream) {
+	if (c.TeamKey != "" && (z.ownerUpstream == "" || z.upstream == "" || z.upstream == z.ownerUpstream)) ||
+		(z.ownerUpstream != "" && z.upstream != "" && z.upstream == z.ownerUpstream) {
 		return errors.New("нужны общий сокет и team_key")
+	}
+	var grants *GrantStore
+	if z.workerSocket == "" && !z.localOnly {
+		var err error
+		grants, err = NewGrantStore(grantsPath())
+		if err != nil {
+			return err
+		}
 	}
 	var ln net.Listener
 	var e error
@@ -270,7 +281,7 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 	}
 	var current atomic.Pointer[server]
 	makeServer := func(c settings) *server {
-		s := &server{cfg: c, h: h, failures: map[string]attempt{}, retire: make(chan struct{}), personal: z.personal, worker: z.workerSocket != ""}
+		s := &server{cfg: c, h: h, grants: grants, failures: map[string]attempt{}, retire: make(chan struct{}), personal: z.personal, worker: z.workerSocket != ""}
 		if z.upstream != "" {
 			s.proxy = workerProxy(z.upstream)
 		} else if z.sessionUpstream != "" {
@@ -286,7 +297,7 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 	api := func(private bool) *http.Server {
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if private && r.URL.Path == "/api/desktop-session" && r.Method == http.MethodPost &&
-				z.upstream == "" && z.sessionUpstream == "" {
+				z.upstream == "" && z.sessionUpstream == "" && z.ownerUpstream == "" {
 				var request desktopLaunch
 				if !decode(w, r, &request) {
 					return
@@ -365,7 +376,7 @@ run:
 				continue
 			}
 			next, err := loadSettings()
-			if err == nil && (next.TeamKey != "") != (z.ownerUpstream != "") {
+			if err == nil && next.TeamKey != "" && z.ownerUpstream == "" {
 				err = errors.New("режим доступа изменён: нужен перезапуск шлюза")
 			}
 			if err == nil && next != current.Load().cfg {
