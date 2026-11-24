@@ -35,6 +35,8 @@ func run(args []string) (int, error) {
 		return 0, web.Run(args)
 	case "deploy-web":
 		return 0, web.Deploy(args)
+	case "deploy-node":
+		return 0, web.DeployNode(args)
 	case "pick":
 		return ui.Run(config.Config{}, "", true)
 	case "menu":
@@ -154,7 +156,7 @@ func run(args []string) (int, error) {
 		}
 		return ui.Run(c, path, false)
 	case "--help", "-h":
-		fmt.Println("srv [start] [-- command ...] · init · session list|create|attach|kill · web [setup|pair|ls|new|attach|close] · deploy-web HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
+		fmt.Println("srv [start] [-- command ...] · init · session list|create|attach|kill · web [setup|pair|ls|new|attach|close] · deploy-web HOST · deploy-node HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
 		return 0, nil
 	}
 	return 1, errors.New("использование: srv [start]")

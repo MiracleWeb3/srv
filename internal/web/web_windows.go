@@ -11,6 +11,7 @@ var errLocalServer = errors.New("запускайте сервер srv web на 
 
 func Run([]string) error               { return errLocalServer }
 func Deploy([]string) error            { return errLocalServer }
+func DeployNode([]string) error        { return errLocalServer }
 func CheckLocal(context.Context) error { return errLocalServer }
 
 func Session([]string) error {

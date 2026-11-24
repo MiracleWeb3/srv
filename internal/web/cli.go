@@ -175,7 +175,17 @@ func Run(args []string) error {
 	}
 	cfg, e := loadSettings()
 	if e != nil {
-		return fmt.Errorf("srv web setup: %w", e)
+		if zone.workerSocket != "" && os.IsNotExist(e) {
+			cfg = settings{
+				Domain:  "worker.local",
+				Path:    "000000000000",
+				Key:     strings.Repeat("a", 32),
+				Signing: strings.Repeat("b", 32),
+				Listen:  "127.0.0.1:18787",
+			}
+		} else {
+			return fmt.Errorf("srv web setup: %w", e)
+		}
 	}
 	if *listen != "" {
 		cfg.Listen = *listen
@@ -208,7 +218,7 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 			modes++
 		}
 	}
-	if modes > 1 || z.personal && z.workerSocket == "" {
+	if modes > 1 || z.personal && z.workerSocket == "" || (z.adminSocket != "" && z.adminSocket == z.workerSocket) {
 		return errors.New("несовместимые режимы рабочих пространств")
 	}
 	if (c.TeamKey != "" && (z.ownerUpstream == "" || z.upstream == "" || z.upstream == z.ownerUpstream)) ||
@@ -349,7 +359,15 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 		})
 		return &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 45 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
 	}
-	errc := make(chan error, 2)
+	var adminLn net.Listener
+	if z.adminSocket != "" {
+		adminLn, e = openUnixEndpoint(z.adminSocket, 0660)
+		if e != nil {
+			return e
+		}
+		defer adminLn.Close()
+	}
+	errc := make(chan error, 3)
 	start := func(srv *http.Server, l net.Listener) {
 		go func() {
 			if err := srv.Serve(l); err != http.ErrServerClosed {
@@ -358,6 +376,18 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 		}()
 	}
 	public, local := api(false), api(true)
+	var adminSrv *http.Server
+	if adminLn != nil {
+		adminSrv = &http.Server{
+			Handler:           adminHandler(newLinuxProvisioner()),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      60 * time.Second,
+			IdleTimeout:       90 * time.Second,
+			MaxHeaderBytes:    16 << 10,
+		}
+		start(adminSrv, adminLn)
+	}
 	if ln != nil {
 		start(public, ln)
 		fmt.Fprintf(os.Stderr, "srv web · %s\n", ln.Addr())
@@ -398,6 +428,9 @@ run:
 		}
 	}
 	close(current.Load().retire)
+	if adminSrv != nil {
+		adminSrv.Close()
+	}
 	public.Close()
 	local.Close()
 	for _, info := range h.list() {
