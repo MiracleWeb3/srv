@@ -25,6 +25,7 @@ import (
 
 	"github.com/skip2/go-qrcode"
 	"gopkg.in/yaml.v3"
+	"srv.local/launcher/deploy"
 	"srv.local/launcher/internal/command"
 	"srv.local/launcher/internal/config"
 )
@@ -441,4 +442,110 @@ func Deploy(args []string) error {
 		return config.EnableWebSessions(config.DefaultPath(), host)
 	}
 	return nil
+}
+
+func parseNodeJoinLine(output string) (string, bool) {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if val, ok := strings.CutPrefix(line, "SRV_NODE_JOIN="); ok && strings.HasPrefix(val, "https://") {
+			return val, true
+		}
+	}
+	return "", false
+}
+
+// DeployNode uploads the Linux srv binary and bootstraps multi-worker isolation
+// (srv-personal + --admin-socket, srv-worker@.service, srv-public, nftables, Caddy)
+// on a root-accessible Linux host via embedded deploy/srv-node.sh.
+func DeployNode(args []string) error {
+	if len(args) < 1 || !config.Alias.MatchString(args[0]) {
+		return errors.New("srv deploy-node SSH_ALIAS [--domain имя] [--binary путь] [--alias имя]")
+	}
+	host := args[0]
+	f := flag.NewFlagSet("srv deploy-node", flag.ContinueOnError)
+	binary := f.String("binary", "", "готовая сборка для Linux-сервера")
+	domain := f.String("domain", "", "имя сайта")
+	alias := f.String("alias", "", "локальный алиас узла в config.yaml")
+	if e := f.Parse(args[1:]); e != nil {
+		return e
+	}
+	if f.NArg() != 0 {
+		return errors.New("неожиданные аргументы")
+	}
+	if *domain != "" && !validDomain(*domain) {
+		return errors.New("неверный домен")
+	}
+	localAlias := host
+	if *alias != "" {
+		if !config.Alias.MatchString(*alias) {
+			return errors.New("некорректный --alias")
+		}
+		localAlias = *alias
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	probe := `test "$(id -u)" = 0 && command -v systemctl >/dev/null && uname -sm`
+	out, e := exec.CommandContext(ctx, "ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", host, probe).Output()
+	if e != nil {
+		return fmt.Errorf("проверьте SSH от root и systemd на %s: %w", host, e)
+	}
+	arch := map[string]string{"Linux x86_64": "amd64", "Linux aarch64": "arm64"}[strings.TrimSpace(string(out))]
+	bin := *binary
+	if bin == "" {
+		bin, e = os.Executable()
+		if e != nil {
+			return e
+		}
+	}
+	info, e := buildinfo.ReadFile(bin)
+	if e != nil {
+		return e
+	}
+	target := map[string]string{}
+	for _, v := range info.Settings {
+		target[v.Key] = v.Value
+	}
+	if info.Path != "srv.local/launcher/cmd/srv" || arch == "" || target["GOOS"] != "linux" || target["GOARCH"] != arch {
+		return fmt.Errorf("укажите --binary со сборкой srv для Linux/%s", arch)
+	}
+
+	file, e := os.Open(bin)
+	if e != nil {
+		return e
+	}
+	defer file.Close()
+	installBin := `set -eu; umask 077; install -d -m 0755 /usr/local/lib/srv-web; dst=$(mktemp /usr/local/lib/srv-web/.srv.XXXXXXXX); trap 'rm -f -- "$dst"' EXIT; cat > "$dst"; chmod 755 "$dst"; mv -- "$dst" /usr/local/lib/srv-web/srv`
+	upload := exec.Command("ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", host, installBin)
+	upload.Stdin = file
+	upload.Stderr = os.Stderr
+	if e = upload.Run(); e != nil {
+		return fmt.Errorf("загрузка бинарника на %s: %w", host, e)
+	}
+
+	remoteCmd := "sh -s --"
+	if *domain != "" {
+		remoteCmd += " " + command.Quote(*domain)
+	}
+	var stdoutBuf bytes.Buffer
+	bootstrap := exec.Command("ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", host, remoteCmd)
+	bootstrap.Stdin = strings.NewReader(deploy.NodeScript)
+	bootstrap.Stdout = io.MultiWriter(os.Stdout, &stdoutBuf)
+	bootstrap.Stderr = os.Stderr
+	if e = bootstrap.Run(); e != nil {
+		return fmt.Errorf("настройка узла %s: %w", host, e)
+	}
+
+	if joinURL, ok := parseNodeJoinLine(stdoutBuf.String()); ok {
+		if self, err := os.Executable(); err == nil {
+			reg := exec.Command(self, "join", joinURL, "--alias", localAlias)
+			reg.Stdout = os.Stdout
+			reg.Stderr = os.Stderr
+			if err := reg.Run(); err == nil {
+				return nil
+			}
+		}
+		fmt.Fprintf(os.Stderr, "Узел готов. Для подключения ПК выполните:\n  srv join '%s' --alias %s\n", joinURL, localAlias)
+	}
+	return config.EnableWebSessions(config.DefaultPath(), localAlias)
 }
