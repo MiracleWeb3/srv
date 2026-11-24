@@ -420,7 +420,7 @@ func (s *server) handler(private bool) http.Handler {
 				case "login.js", "viewport.js", "style.css", "icon.svg", "icon-192.png", "icon-512.png", "manifest.json", "sw.js":
 					asset(w, route)
 					return
-				case "app.js", "reader.js", "controls.js", "composer.js", "outbox.js", "geometry.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
+				case "app.js", "access.js", "reader.js", "controls.js", "composer.js", "outbox.js", "geometry.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
 					if authed {
 						asset(w, route)
 					} else {
