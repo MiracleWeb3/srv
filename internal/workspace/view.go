@@ -321,7 +321,7 @@ func (m *engine) compose(f frame) {
 			}
 		}
 	} else if !m.showWizard && m.height > topBarHeight {
-		f.put(max(0, (m.width-25)/2), max(topBarHeight, m.height/2), "◆ SRV   Alt+S · Проекты", nil, nil)
+		f.put(max(0, (m.width-25)/2), max(topBarHeight, m.height/2), "◆ SRV   Alt+P · Проекты", nil, nil)
 	}
 	if m.showWizard && m.wizard != nil {
 		m.paintWizard(f)

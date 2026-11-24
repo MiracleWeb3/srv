@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
 	"path"
@@ -9,6 +10,7 @@ import (
 	"srv.local/launcher/internal/command"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/launcher"
+	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/ssh"
 	"strconv"
 	"strings"
@@ -35,16 +37,23 @@ type modal struct {
 	frozen                     Live
 	wrapped                    []string
 	wrapWidth                  int
+	access                     *AccessModel
 }
 type snap struct {
-	meta ssh.Meta
-	inv  ssh.Inventory
-	err  string
+	meta     ssh.Meta
+	inv      ssh.Inventory
+	nodeDirs []config.Project
+	err      string
 }
 type refreshed struct {
 	nodes map[string]snap
 	wins  []launcher.Window
 	err   error
+}
+type nodeDirsLoaded struct {
+	host     string
+	projects []config.Project
+	err      error
 }
 type tick time.Time
 type result struct {
@@ -53,6 +62,7 @@ type result struct {
 	detail      bool
 	cfg         *config.Config
 	scannedHost string
+	scannedDirs []config.Project
 }
 type Model struct {
 	board                                       bool
@@ -80,6 +90,7 @@ type Model struct {
 	modal                                       *modal
 	lastHit                                     Ref
 	lastClick                                   time.Time
+	ambientPending                              bool
 }
 
 func New(c config.Config, path string) Model {
@@ -100,6 +111,64 @@ func Picker() Model {
 }
 func (m Model) Exit() int { return m.exit }
 func clock() tea.Cmd      { return tea.Tick(8*time.Second, func(t time.Time) tea.Msg { return tick(t) }) }
+func mergeNodeProjects(h config.Server, home string, dirs []string) []config.Project {
+	seen := map[string]bool{}
+	for _, dir := range h.Hidden {
+		seen[config.RemoteHomeKey(dir, home)] = true
+	}
+	var out []config.Project
+	add := func(p config.Project) {
+		key := config.RemoteHomeKey(p.Dir, home)
+		if !seen[key] {
+			out = append(out, p)
+			seen[key] = true
+		}
+	}
+	add(config.Project{Name: "Домашняя папка", Dir: "~"})
+	for _, dir := range h.Pinned {
+		add(config.Project{Name: path.Base(dir), Dir: dir})
+	}
+	for _, p := range h.Repos() {
+		add(p)
+	}
+	for _, dir := range dirs {
+		if (path.IsAbs(dir) || strings.HasPrefix(dir, "~/")) && config.Valid(dir) {
+			add(config.Project{Name: path.Base(dir), Dir: dir})
+		}
+	}
+	return out
+}
+
+func scanNodeDirs(ctx context.Context, h config.Server, configPath string) ([]config.Project, error) {
+	listing, err := nodeclient.For(h).ListDirs(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(listing.Path, "/")
+	var dirs []string
+	for _, name := range listing.Dirs {
+		if name == "" || !config.Valid(name) {
+			continue
+		}
+		dir := name
+		if !path.IsAbs(dir) && !strings.HasPrefix(dir, "~/") {
+			if base == "" || base == "/" {
+				dir = "/" + name
+			} else {
+				dir = base + "/" + name
+			}
+		}
+		if (path.IsAbs(dir) || strings.HasPrefix(dir, "~/")) && config.Valid(dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	sort.Strings(dirs)
+	if configPath != "" && listing.Path != "" {
+		_ = ssh.SaveProjectCache(configPath, h.Host, listing.Path, dirs)
+	}
+	return mergeNodeProjects(h, listing.Path, dirs), nil
+}
+
 func snapshot(c config.Config) tea.Cmd {
 	return func() tea.Msg {
 		var wg sync.WaitGroup
@@ -115,21 +184,41 @@ func snapshot(c config.Config) tea.Cmd {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				n := snap{meta: ssh.Probe(h)}
-				if n.meta.PID > 0 || h.WebSessions || (!ssh.SupportsControlMaster() && n.meta.Mark == "●") {
-					var e error
-					n.inv, e = ssh.Inspect(h)
+				var n snap
+				if h.IsNode() {
+					start := time.Now()
+					ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+					projects, e := scanNodeDirs(ctx, h, "")
+					cancel()
 					if e != nil {
+						n.meta = ssh.Meta{Mark: "○", Address: h.URL}
 						n.err = e.Error()
-					}
-					var ack []string
-					for _, ev := range n.inv.Done {
-						if launcher.Notify(ev.Text) == nil {
-							ack = append(ack, ev.ID)
+					} else {
+						n.meta = ssh.Meta{
+							Mark:    "●",
+							Latency: max(time.Millisecond, time.Since(start)),
+							User:    "node",
+							Address: h.URL,
 						}
+						n.nodeDirs = projects
 					}
-					if len(ack) > 0 {
-						_ = ssh.Ack(h.Host, ack)
+				} else {
+					n = snap{meta: ssh.Probe(h)}
+					if n.meta.PID > 0 || h.WebSessions || (!ssh.SupportsControlMaster() && n.meta.Mark == "●") {
+						var e error
+						n.inv, e = ssh.Inspect(h)
+						if e != nil {
+							n.err = e.Error()
+						}
+						var ack []string
+						for _, ev := range n.inv.Done {
+							if launcher.Notify(ev.Text) == nil {
+								ack = append(ack, ev.ID)
+							}
+						}
+						if len(ack) > 0 {
+							_ = ssh.Ack(h.Host, ack)
+						}
 					}
 				}
 				mu.Lock()
@@ -146,7 +235,11 @@ func (m Model) Init() tea.Cmd {
 		return nil
 	}
 	if m.board {
-		return tea.Batch(func() tea.Msg { return requestSessions{} }, boardClock())
+		cmds := []tea.Cmd{func() tea.Msg { return requestSessions{} }, boardClock()}
+		if !AnimDisabled() {
+			cmds = append(cmds, nextAmbientTick())
+		}
+		return tea.Batch(cmds...)
 	}
 	return tea.Batch(snapshot(m.cfg), func() tea.Msg { return requestSessions{} }, clock())
 }
@@ -300,6 +393,11 @@ func (m *Model) remove(item Live, host string) tea.Cmd {
 	cfg := m.cfg
 	return m.job("Close · "+item.Name, false, func() (string, error) {
 		if item.Remote.Kind == "managed" {
+			if h, ok := cfg.Host(host); ok && h.IsNode() {
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				defer cancel()
+				return "", nodeclient.For(h).KillSession(ctx, item.Remote.ID)
+			}
 			return "", ssh.KillSession(host, item.Remote.ID)
 		}
 		if item.Window.ID != 0 {
@@ -419,6 +517,10 @@ func (m *Model) action(r Ref) tea.Cmd {
 	case "tunnel":
 		port, _ := strconv.Atoi(r.Key)
 		h := m.server()
+		if h.IsNode() {
+			m.status = "SSH-туннель недоступен для HTTPS-узла"
+			return nil
+		}
 		for _, v := range h.Ports {
 			if v == port {
 				return m.job(fmt.Sprintf("Tunnel · %d", port), false, func() (string, error) { return "", ssh.Tunnel(h.Host, port) })
@@ -426,8 +528,29 @@ func (m *Model) action(r Ref) tea.Cmd {
 		}
 	case "scan":
 		h := m.server()
-		path := m.path
-		cmd := m.job("Поиск папок · "+h.Host, false, func() (string, error) { return "", ssh.Scan(h, path) })
+		cfgPath := m.path
+		if h.IsNode() {
+			var scanned []config.Project
+			cmd := m.job("Поиск папок · "+h.Host, false, func() (string, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancel()
+				var err error
+				scanned, err = scanNodeDirs(ctx, h, cfgPath)
+				return "", err
+			})
+			if cmd == nil {
+				return nil
+			}
+			return func() tea.Msg {
+				v := cmd().(result)
+				if v.err == nil {
+					v.scannedHost = h.Host
+					v.scannedDirs = scanned
+				}
+				return v
+			}
+		}
+		cmd := m.job("Поиск папок · "+h.Host, false, func() (string, error) { return "", ssh.Scan(h, cfgPath) })
 		if cmd == nil {
 			return nil
 		}
@@ -442,6 +565,10 @@ func (m *Model) action(r Ref) tea.Cmd {
 		if m.step == serverStep {
 			return tea.Batch(m.refresh(), m.refreshSessions(true))
 		}
+		h := m.server()
+		if h.IsNode() {
+			return tea.Batch(m.refresh(), m.refreshSessions(true))
+		}
 		host := m.host
 		return m.job("SSH Mux · "+host, false, func() (string, error) { return "", ssh.Ensure(host) })
 	case "preview":
@@ -453,6 +580,19 @@ func (m *Model) action(r Ref) tea.Cmd {
 		m.modal = &modal{kind: "add", title: "Quick Add", fields: [4]string{"", "PROD", "#a6adc8", "~"}, x: -1}
 	case "exec":
 		m.modal = &modal{kind: "exec", title: "Exec · " + m.host, body: m.repo().Dir, x: -1}
+	case "access":
+		host := r.Host
+		if host == "" {
+			host = m.accessHost(m.selected())
+		}
+		am, err := newAccessModel(m.cfg, host, false)
+		if err != nil {
+			m.status = err.Error()
+			return nil
+		}
+		m.motion.skip()
+		m.modal = &modal{kind: "access", title: "Доступы", access: am, x: -1}
+		return tea.Batch(am.Init(), m.ensureAmbient())
 	case "theme":
 		return m.save(nil, r.Key)
 	case "pick":
@@ -508,6 +648,9 @@ func (m Model) palette() []Option {
 	for _, v := range []struct{ s, k string }{{"Launch selected", "launch"}, {"Scan repositories", "scan"}, {"Quick Add", "add"}, {"Quick Exec", "exec"}, {"Refresh fleet", "refresh"}, {"Copy command", "copy"}, {"Full command preview", "preview"}, {"Isolated worktree · toggle", "tree"}} {
 		add(v.s, "action", v.k, m.host, "")
 	}
+	if m.hasNodeServer() {
+		add("Доступы (Access Control)", "access", "access", m.accessHost(m.selected()), "")
+	}
 	for _, l := range launcher.Layouts {
 		add(l, "layout", "layout", m.host, l)
 	}
@@ -560,8 +703,80 @@ func (m Model) options() []Option {
 	}
 	return r
 }
+func (m Model) hasNodeServer() bool {
+	return m.nodeServerCount() > 0
+}
+
+func (m Model) nodeServerCount() int {
+	n := 0
+	for _, h := range m.cfg.Servers {
+		if h.IsNode() {
+			n++
+		}
+	}
+	return n
+}
+
+func (m Model) hasBusySession() bool {
+	now := time.Now()
+	for _, h := range m.cfg.Servers {
+		for _, s := range m.sessions[h.Host].rows {
+			if s.Exited {
+				continue
+			}
+			if s.Waiting || (s.Updated > 0 && now.Sub(time.UnixMilli(s.Updated)) < 4*time.Second) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m Model) wantsAmbient() bool {
+	if AnimDisabled() || m.motion.paused {
+		return false
+	}
+	return (m.modal != nil && m.modal.access != nil) || m.board || m.hasBusySession()
+}
+
+func (m *Model) ensureAmbient() tea.Cmd {
+	if m.ambientPending || !m.wantsAmbient() {
+		return nil
+	}
+	m.ambientPending = true
+	return nextAmbientTick()
+}
+
+func (m Model) accessHost(r Ref) string {
+	if m.step == folderStep {
+		if m.server().IsNode() {
+			return m.host
+		}
+		return ""
+	}
+	if r.Host != "" {
+		if h, ok := m.cfg.Host(r.Host); ok && h.IsNode() {
+			return r.Host
+		}
+	}
+	if m.server().IsNode() {
+		return m.host
+	}
+	for _, h := range m.cfg.Servers {
+		if h.IsNode() {
+			return h.Host
+		}
+	}
+	return ""
+}
+
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
+	if a, ok := msg.(ambientTickMsg); ok {
+		m.ambientPending = false
+		m.motion.stepAmbient(a.at)
+		return m, m.ensureAmbient()
+	}
 	if f, ok := msg.(frameMsg); ok {
 		if m.motion.paused || m.motion.generation != f.generation {
 			return m, nil
@@ -589,6 +804,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.motion.generation++
 	case tea.FocusMsg:
 		m.motion.paused = false
+		cmd = m.ensureAmbient()
 	case tea.WindowSizeMsg:
 		m.w, m.h = max(0, v.Width), max(0, v.Height)
 		cmd = tea.ClearScreen
@@ -596,6 +812,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.mouse(v)
 	case tea.KeyMsg:
 		cmd = m.key(v)
+	case accessLoadedMsg, accessMutatedMsg, accessCopiedMsg:
+		if m.modal != nil && m.modal.access != nil {
+			cmd = m.modal.access.handleMsg(v)
+		}
+	case nodeDirsLoaded:
+		if v.err == nil && len(v.projects) > 0 {
+			m.catalog[v.host] = v.projects
+		} else if v.host == m.host && m.step == folderStep && v.err != nil {
+			m.status = "Папки недоступны · " + command.Clean(v.err.Error())
+		}
 	case foldersConnected:
 		if v.host == m.host && m.step == folderStep && v.err != nil {
 			m.status = "Фоновые сессии недоступны · " + command.Clean(v.err.Error())
@@ -609,6 +835,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.socket = v.err == nil
 		m.wins = v.wins
 		m.nodes = v.nodes
+		for host, n := range v.nodes {
+			if len(n.nodeDirs) > 0 {
+				m.catalog[host] = n.nodeDirs
+			}
+		}
 		m.polling = false
 		if v.err != nil {
 			m.status = v.err.Error()
@@ -623,6 +854,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = tea.Batch(boardClock(), m.refreshSessions(false))
 	case sessionResults:
 		m.receiveSessions(v)
+		cmd = m.ensureAmbient()
 	case tick:
 		cmd = tea.Batch(clock(), m.refresh(), m.refreshSessions(false))
 	case result:
@@ -642,7 +874,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if v.scannedHost != "" {
 				old := m.catalog[v.scannedHost]
-				if h, ok := m.cfg.Host(v.scannedHost); ok {
+				if len(v.scannedDirs) > 0 {
+					m.catalog[v.scannedHost] = v.scannedDirs
+				} else if h, ok := m.cfg.Host(v.scannedHost); ok {
 					m.catalog[v.scannedHost] = ssh.Projects(h)
 				}
 				m.status = fmt.Sprintf("%s · Доступно папок: %d", v.title, len(m.catalog[v.scannedHost]))
@@ -706,6 +940,7 @@ func Run(c config.Config, path string, pick bool) (int, error) {
 func RunBoard(c config.Config, path string) (int, error) {
 	m := New(c, path)
 	m.board = true
+	m.ambientPending = !AnimDisabled()
 	return runModel(m)
 }
 func runModel(m Model) (int, error) {

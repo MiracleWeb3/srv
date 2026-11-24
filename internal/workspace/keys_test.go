@@ -75,3 +75,43 @@ func TestOSCColorsAndScreenSelection(t *testing.T) {
 		t.Fatalf("selection: %q", text)
 	}
 }
+
+func TestWizardToggleAltPAndPassThroughAltS(t *testing.T) {
+	newEngine := func() (*engine, *pane) {
+		p := &pane{id: 1, input: make(chan []byte, 8), halted: make(chan struct{}), vt: vt.NewEmulator(80, 20), modes: map[int]bool{}}
+		w := &pane{id: 9, vt: vt.NewEmulator(80, 20), modes: map[int]bool{}, stopped: true, halted: make(chan struct{}), area: rect{0, 1, 80, 20}}
+		m := &engine{width: 100, height: 28, tabs: []*tab{{panes: []*pane{p}}}, wizard: w}
+		return m, p
+	}
+
+	// Alt+S must pass straight through to the active pane (for agy swarm board) and NOT toggle wizard.
+	for _, seq := range []string{"\x1bs", "\x1b[115;3u"} {
+		m, p := newEngine()
+		m.keys.Feed([]byte(seq), m.key)
+		if m.showWizard {
+			t.Fatalf("%q toggled wizard; Alt+S must pass through to pane", seq)
+		}
+		if len(p.input) != 1 {
+			t.Fatalf("%q did not reach active pane (queue=%d)", seq, len(p.input))
+		}
+		if got := string(<-p.input); got != seq {
+			t.Fatalf("pane received %q, want %q", got, seq)
+		}
+	}
+
+	// Alt+P must toggle the wizard open and closed without leaking bytes to the active pane.
+	for _, seq := range []string{"\x1bp", "\x1b[112;3u"} {
+		m, p := newEngine()
+		m.keys.Feed([]byte(seq), m.key)
+		if !m.showWizard {
+			t.Fatalf("%q did not open wizard", seq)
+		}
+		if len(p.input) != 0 {
+			t.Fatalf("%q leaked input to active pane", seq)
+		}
+		m.keys.Feed([]byte(seq), m.key)
+		if m.showWizard {
+			t.Fatalf("second %q did not close wizard", seq)
+		}
+	}
+}

@@ -12,16 +12,28 @@ import (
 	"srv.local/launcher/internal/ui/theme"
 )
 
-const frameTime = time.Second / 60
+const (
+	frameTime           = time.Second / 60
+	ambientTickInterval = 125 * time.Millisecond
+)
 
 type frameMsg struct {
 	at         time.Time
 	generation uint64
 }
 
+type ambientTickMsg struct{ at time.Time }
+
 func nextFrame(generation uint64) tea.Cmd {
 	delay := time.Until(time.Now().Truncate(frameTime).Add(frameTime))
 	return tea.Tick(delay, func(t time.Time) tea.Msg { return frameMsg{t, generation} })
+}
+
+func nextAmbientTick() tea.Cmd {
+	if AnimDisabled() {
+		return nil
+	}
+	return tea.Tick(ambientTickInterval, func(t time.Time) tea.Msg { return ambientTickMsg{at: t} })
 }
 
 var stepSpring = harmonica.NewSpring(harmonica.FPS(60), 8.0, 0.75)
@@ -32,12 +44,23 @@ type motion struct {
 	now, start, transition, cursor, flash time.Time
 	pos, vel                              float64
 	direction                             int
+	ambient                               int
 	oldRow                                Ref
 	button                                string
 }
 
+func (a *motion) stepAmbient(t time.Time) {
+	if AnimDisabled() {
+		return
+	}
+	a.ambient++
+	if a.start.IsZero() && !t.IsZero() {
+		a.start = t
+	}
+}
+
 func (a *motion) schedule() tea.Cmd {
-	if a.paused || a.pending || (a.transition.IsZero() && a.cursor.IsZero() && a.flash.IsZero()) {
+	if AnimDisabled() || a.paused || a.pending || (a.transition.IsZero() && a.cursor.IsZero() && a.flash.IsZero()) {
 		return nil
 	}
 	a.pending = true
@@ -89,7 +112,7 @@ func blend(a, b uint32, t float64) string {
 	return fmt.Sprintf("#%02x%02x%02x", mix(16), mix(8), mix(0))
 }
 func (a motion) header(p theme.Palette) string {
-	if a.now.IsZero() || p.Accent == "" {
+	if AnimDisabled() || a.now.IsZero() || p.Accent == "" {
 		return theme.Bold("SRV", p.Accent)
 	}
 	var s strings.Builder
@@ -99,7 +122,7 @@ func (a motion) header(p theme.Palette) string {
 	return s.String()
 }
 func (a motion) morph(s string, row int) string {
-	if a.transition.IsZero() {
+	if AnimDisabled() || a.transition.IsZero() {
 		return s
 	}
 	t := math.Max(0, float64(a.now.Sub(a.transition))/float64(120*time.Millisecond))

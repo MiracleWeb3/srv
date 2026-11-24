@@ -26,6 +26,8 @@ const historyLines = 6000
 type session struct {
 	owner      string
 	desktop    *desktopLaunch
+	noShell    bool
+	strictDir  bool
 	mu         sync.Mutex
 	inputMu    sync.Mutex
 	info       Info

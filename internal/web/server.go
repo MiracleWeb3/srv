@@ -7,7 +7,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -15,18 +14,22 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"srv.local/launcher/internal/agents"
 )
 
 //go:embed assets
@@ -45,87 +48,162 @@ type attempt struct {
 	until time.Time
 }
 type server struct {
-	personal   bool
-	worker     bool
-	ownerProxy *httputil.ReverseProxy
-	cfg        settings
-	h          *hub
-	mu         sync.Mutex
-	failures   map[string]attempt
-	retire     chan struct{}
-	pairs      map[[32]byte]time.Time
-	proxy      *httputil.ReverseProxy
-	nextSweep  time.Time
+	personal      bool
+	worker        bool
+	ownerProxy    *httputil.ReverseProxy
+	cfg           settings
+	h             *hub
+	grants        *GrantStore
+	events        *eventHub
+	adminClient   *adminClient
+	mu            sync.Mutex
+	failures      map[string]attempt
+	retire        chan struct{}
+	pairs         map[[32]byte]time.Time
+	proxy         *httputil.ReverseProxy
+	workerProxies map[string]cachedWorkerProxy
+	nextSweep     time.Time
 }
 
+func (s *server) hasTeamScope() bool {
+	return s.cfg.TeamKey != "" || s.grants != nil
+}
+func (s *server) teamEnabled() bool {
+	return s.cfg.TeamKey != "" || (s.grants != nil && len(s.grants.List()) > 0)
+}
 func (s *server) cookieValue(payload string) string {
 	mac := hmac.New(sha256.New, []byte(s.cfg.Signing))
 	mac.Write([]byte(payload))
 	return payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 func (s *server) cookieName() string {
-	if s.cfg.TeamKey != "" {
+	if s.hasTeamScope() {
 		return "__Host-srv-access"
 	}
 	return "__Secure-srv"
 }
-func (s *server) role(r *http.Request) string {
+func (s *server) authViewer(r *http.Request) (viewer, bool) {
+	if authz := r.Header.Get("Authorization"); authz != "" {
+		scheme, tok, ok := strings.Cut(authz, " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") {
+			return viewer{}, false
+		}
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return viewer{}, false
+		}
+		if matchSecret(tok, s.cfg.Key) {
+			return viewer{role: "owner", channel: "desktop"}, true
+		}
+		if s.grants != nil {
+			if gr, ok := s.grants.MatchToken(tok); ok {
+				if gr.Active(time.Now()) && gr.AllowDesktop {
+					p := gr.Policy()
+					return viewer{role: "team", id: gr.ID, policy: &p, channel: "desktop"}, true
+				}
+				return viewer{}, false
+			}
+		}
+		if s.cfg.TeamKey != "" && matchSecret(tok, s.cfg.TeamKey) {
+			return viewer{role: "team", id: "00000000000000000000000000000000", channel: "desktop"}, true
+		}
+		return viewer{}, false
+	}
+
 	c, err := r.Cookie(s.cookieName())
 	if err != nil {
-		return ""
+		return viewer{}, false
 	}
 	payload, _, ok := strings.Cut(c.Value, ".")
 	if !ok || !hmac.Equal([]byte(c.Value), []byte(s.cookieValue(payload))) {
-		return ""
+		return viewer{}, false
 	}
-	role, stamp, tagged := strings.Cut(payload, ":")
-	if !tagged {
+	now := time.Now()
+	if !strings.Contains(payload, ":") {
 		if s.cfg.TeamKey != "" {
-			return ""
+			return viewer{}, false
 		}
-		role, stamp = "owner", payload
+		end, err := strconv.ParseInt(payload, 10, 64)
+		if err != nil || end <= now.Unix() {
+			return viewer{}, false
+		}
+		return viewer{role: "owner", channel: "web"}, true
 	}
-	if role != "owner" && (role != "team" || s.cfg.TeamKey == "") {
+	parts := strings.Split(payload, ":")
+	switch parts[0] {
+	case "owner":
+		if len(parts) != 2 {
+			return viewer{}, false
+		}
+		end, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || end <= now.Unix() {
+			return viewer{}, false
+		}
+		return viewer{role: "owner", channel: "web"}, true
+	case "worker":
+		if len(parts) != 4 || s.grants == nil {
+			return viewer{}, false
+		}
+		end, err := strconv.ParseInt(parts[1], 10, 64)
+		ver, verr := strconv.Atoi(parts[3])
+		if err != nil || verr != nil || end <= now.Unix() || !ValidWorkerID(parts[2]) {
+			return viewer{}, false
+		}
+		gr, ok := s.grants.Get(parts[2])
+		if !ok || !gr.Active(now) || !gr.AllowWeb || ver != gr.TokenVersion {
+			return viewer{}, false
+		}
+		p := gr.Policy()
+		return viewer{role: "team", id: gr.ID, policy: &p, channel: "web"}, true
+	case "team":
+		if s.cfg.TeamKey == "" || (len(parts) != 2 && len(parts) != 3) {
+			return viewer{}, false
+		}
+		end, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || end <= now.Unix() {
+			return viewer{}, false
+		}
+		v := viewer{role: "team", channel: "web"}
+		if len(parts) == 3 && sessionID.MatchString(parts[2]) {
+			v.id = parts[2]
+		}
+		return v, true
+	default:
+		return viewer{}, false
+	}
+}
+func (s *server) role(r *http.Request) string {
+	v, ok := s.authViewer(r)
+	if !ok {
 		return ""
 	}
-	stamp, _, _ = strings.Cut(stamp, ":")
-	end, err := strconv.ParseInt(stamp, 10, 64)
-	if err != nil || end <= time.Now().Unix() {
-		return ""
-	}
-	return role
+	return v.role
 }
-func (s *server) browserViewer(r *http.Request, role string) viewer {
-	v := viewer{role: role}
-	if role == "team" {
-		if c, err := r.Cookie(s.cookieName()); err == nil {
-			payload, _, _ := strings.Cut(c.Value, ".")
-			fields := strings.Split(payload, ":")
-			if len(fields) == 3 && sessionID.MatchString(fields[2]) {
-				v.id = fields[2]
-			}
-		}
-	}
-	return v
-}
-func (s *server) setBrowserCookie(w http.ResponseWriter, r *http.Request, role string, expiry time.Time) {
+func (s *server) writeAuthCookie(w http.ResponseWriter, payload, role string, expiry time.Time) {
 	path := s.prefix(role)
-	if s.cfg.TeamKey != "" {
+	if s.hasTeamScope() {
 		path = "/"
 	}
+	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: s.cookieValue(payload), Path: path, Expires: expiry, MaxAge: int((time.Until(expiry) + time.Second - 1) / time.Second), Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+}
+func (s *server) setBrowserCookie(w http.ResponseWriter, r *http.Request, role string, expiry time.Time) {
 	payload := role + ":" + strconv.FormatInt(expiry.Unix(), 10)
 	if role == "team" {
-		id := s.browserViewer(r, s.role(r)).id
-		if id == "" {
+		v, _ := s.authViewer(r)
+		id := v.id
+		if !sessionID.MatchString(id) {
 			id = secret(16)
 		}
 		payload += ":" + id
 	}
-	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: s.cookieValue(payload), Path: path, Expires: expiry, MaxAge: int((time.Until(expiry) + time.Second - 1) / time.Second), Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	s.writeAuthCookie(w, payload, role, expiry)
 }
-func (s *server) auth(r *http.Request) bool { return s.role(r) != "" }
+func (s *server) auth(r *http.Request) bool {
+	_, ok := s.authViewer(r)
+	return ok
+}
 func (s *server) prefix(role string) string {
-	if s.cfg.TeamKey != "" && role == "team" {
+	if s.teamEnabled() && role == "team" {
 		return "/team/"
 	}
 	return "/" + s.cfg.Path + "/"
@@ -193,17 +271,29 @@ func (s *server) authenticate(w http.ResponseWriter, r *http.Request, key, pair 
 		deny()
 		return
 	}
-	got, want, team := sha256.Sum256([]byte(key)), sha256.Sum256([]byte(s.cfg.Key)), sha256.Sum256([]byte(s.cfg.TeamKey))
-	valid := key != "" && subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	valid := key != "" && matchSecret(key, s.cfg.Key)
 	role := "owner"
-	if s.cfg.TeamKey != "" && subtle.ConstantTimeCompare(got[:], team[:]) == 1 {
+	var workerGrant *Grant
+	if !valid && key != "" && s.grants != nil {
+		if gr, ok := s.grants.MatchToken(key); ok {
+			if gr.Active(now) && gr.AllowWeb {
+				role = "team"
+				valid = true
+				workerGrant = &gr
+			} else {
+				// Matched an inactive or web-disabled grant: deny without falling through to pairing.
+				pair = ""
+			}
+		}
+	}
+	if !valid && s.cfg.TeamKey != "" && matchSecret(key, s.cfg.TeamKey) {
 		role = "team"
 		valid = true
 	}
-	if !valid && pair == "" {
+	if !valid && pair == "" && workerGrant == nil {
 		pair = key
 	}
-	if pair != "" {
+	if !valid && pair != "" {
 		supplied := sha256.Sum256([]byte(pair))
 		valid = now.Before(s.pairs[supplied])
 		if valid {
@@ -226,7 +316,12 @@ func (s *server) authenticate(w http.ResponseWriter, r *http.Request, key, pair 
 	}
 	delete(s.failures, ip)
 	expiry := now.Add(365 * 24 * time.Hour)
-	s.setBrowserCookie(w, r, role, expiry)
+	if workerGrant != nil {
+		payload := "worker:" + strconv.FormatInt(expiry.Unix(), 10) + ":" + workerGrant.ID + ":" + strconv.Itoa(workerGrant.TokenVersion)
+		s.writeAuthCookie(w, payload, "team", expiry)
+	} else {
+		s.setBrowserCookie(w, r, role, expiry)
+	}
 	w.Header().Set("Location", s.prefix(role))
 	if redirect {
 		http.Redirect(w, r, s.prefix(role), http.StatusSeeOther)
@@ -264,16 +359,23 @@ func (s *server) handler(private bool) http.Handler {
 			jsonOut(w, s.pair())
 			return
 		}
-		role := s.role(r)
-		v := s.browserViewer(r, role)
+		var v viewer
+		var authed bool
+		var role string
 		if private {
 			v = viewer{role: "owner"}
 			if forwarded, ok := r.Context().Value(viewerKey{}).(viewer); ok {
 				v = forwarded
 			}
+			authed = v.role != "" && v.role != "denied"
+			role = v.role
+		} else {
+			v, authed = s.authViewer(r)
+			role = v.role
 		}
+		hasBearer := !private && r.Header.Get("Authorization") != ""
 		if !private && strings.EqualFold(r.Host, s.cfg.Domain) {
-			if r.Method == http.MethodGet && r.URL.Query().Has("key") && (r.URL.Path == "/" || r.URL.Path == prefix) {
+			if r.Method == http.MethodGet && r.URL.Query().Has("key") && (r.URL.Path == "/" || r.URL.Path == prefix || (s.teamEnabled() && r.URL.Path == "/team/")) {
 				s.authenticate(w, r, r.URL.Query().Get("key"), "", true)
 				return
 			}
@@ -282,8 +384,11 @@ func (s *server) handler(private bool) http.Handler {
 				return
 			}
 			prefix = s.prefix(role)
-			if role == "" && s.cfg.TeamKey != "" && strings.HasPrefix(r.URL.Path, "/team/") {
+			if role == "" && s.teamEnabled() && strings.HasPrefix(r.URL.Path, "/team/") {
 				prefix = "/team/"
+			}
+			if (v.channel == "desktop" || (!authed && hasBearer)) && strings.HasPrefix(r.URL.Path, "/api/") {
+				prefix = "/"
 			}
 		}
 		if private {
@@ -307,7 +412,7 @@ func (s *server) handler(private bool) http.Handler {
 				switch route {
 				case "":
 					name := "login.html"
-					if s.auth(r) {
+					if authed {
 						name = "index.html"
 						if role == "team" && v.id == "" {
 							s.setBrowserCookie(w, r, role, time.Now().Add(365*24*time.Hour))
@@ -318,8 +423,8 @@ func (s *server) handler(private bool) http.Handler {
 				case "login.js", "viewport.js", "style.css", "icon.svg", "icon-192.png", "icon-512.png", "manifest.json", "sw.js":
 					asset(w, route)
 					return
-				case "app.js", "reader.js", "controls.js", "composer.js", "outbox.js", "geometry.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
-					if s.auth(r) {
+				case "app.js", "access.js", "reader.js", "controls.js", "composer.js", "outbox.js", "geometry.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
+					if authed {
 						asset(w, route)
 					} else {
 						missing(w)
@@ -333,8 +438,12 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		route = strings.TrimPrefix(route, "api/")
+		if (route == "admin" || strings.HasPrefix(route, "admin/")) && role != "owner" {
+			missing(w)
+			return
+		}
 		parts := strings.Split(route, "/")
-		known := ((route == "catalog" || route == "dirs") && r.Method == "GET") || (route == "sessions" && (r.Method == "POST" || r.Method == "GET"))
+		known := ((route == "catalog" || route == "dirs" || route == "events") && r.Method == "GET") || (route == "sessions" && (r.Method == "POST" || r.Method == "GET")) || isAdminRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream":
@@ -365,28 +474,62 @@ func (s *server) handler(private bool) http.Handler {
 			missing(w)
 			return
 		}
-		if !private && (r.Method != "GET" || websocket.IsWebSocketUpgrade(r)) && !sameOrigin(r) {
+		if !private && !hasBearer && (r.Method != "GET" || websocket.IsWebSocketUpgrade(r)) && !sameOrigin(r) {
 			http.Error(w, "Недопустимый источник", 403)
 			return
 		}
-		if !private && (!s.auth(r) || role == "team" && v.id == "") {
+		if !private && (!authed || role == "team" && v.id == "") {
 			http.Error(w, "Войдите снова", 401)
+			return
+		}
+		if v.role == "denied" {
+			missing(w)
+			return
+		}
+		if route == "events" {
+			s.eventsWS(w, r, private, v)
+			return
+		}
+		if parts[0] == "admin" {
+			s.handleAdmin(w, r, parts)
 			return
 		}
 		if route == "team-invite" {
 			jsonOut(w, s.cfg.address()+"?key="+url.QueryEscape(s.cfg.TeamKey))
 			return
 		}
-		if s.proxy != nil {
+		if v.policy != nil && v.policy.ReadOnly && route == "sessions" && r.Method == http.MethodPost {
+			http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+			return
+		}
+		if s.proxy != nil || s.ownerProxy != nil {
 			s.gateway(w, r, route, parts, v)
 			return
 		}
 		if route == "catalog" && r.Method == "GET" {
-			jsonOut(w, map[string]any{"hosts": s.h.hosts, "agents": s.h.agents, "personal": s.personal, "canInvite": s.personal})
+			catalogAgents := s.h.agents
+			catalogHosts := maps.Clone(s.h.hosts)
+			canInvite := s.personal && role == "owner"
+			if v.policy != nil {
+				filtered := make([]agents.Agent, 0, len(s.h.agents))
+				for _, a := range s.h.agents {
+					if v.policy.allowsAgent(a) {
+						filtered = append(filtered, a)
+					}
+				}
+				catalogAgents = filtered
+				dirs := []string{"~"}
+				if len(v.policy.AllowedDirs) > 0 {
+					dirs = slices.Clone(v.policy.AllowedDirs)
+				}
+				catalogHosts = map[string][]string{"local": dirs}
+				canInvite = false
+			}
+			jsonOut(w, map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite, "role": v.role, "isAdmin": v.role == "owner"})
 			return
 		}
 		if route == "dirs" {
-			s.h.folders(w, r)
+			s.h.folders(w, r, v)
 			return
 		}
 		if route == "sessions" {
@@ -399,13 +542,90 @@ func (s *server) handler(private bool) http.Handler {
 				if !decode(w, r, &l) {
 					return
 				}
-				sess, e := s.h.startOwned(l, nil, v.id)
+				var desktop *desktopLaunch
+				if v.policy != nil {
+					if v.policy.ReadOnly {
+						http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+						return
+					}
+					if l.Host != "local" {
+						http.Error(w, "Сервер запрещён политикой доступа", http.StatusForbidden)
+						return
+					}
+					if l.Dir == "" {
+						if len(v.policy.AllowedDirs) > 0 {
+							l.Dir = v.policy.AllowedDirs[0]
+						} else {
+							l.Dir = "~"
+						}
+					}
+					home, err := os.UserHomeDir()
+					resolvedDir, ok := resolveAllowedPath(home, l.Dir, v.policy.AllowedDirs)
+					if err != nil || !ok {
+						http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+						return
+					}
+					l.Dir = resolvedDir
+					isShell, msg := v.policy.allowsLaunch(s.h.agents, l.Agent, l.Args)
+					if msg != "" {
+						http.Error(w, msg, http.StatusForbidden)
+						return
+					}
+					if len(l.Args) > 0 {
+						desktop = &desktopLaunch{Launch: l, Args: l.Args, CreateDir: l.CreateDir}
+					} else if isShell {
+						l.Agent = "shell"
+					}
+					sess, e := s.h.startPolicy(l, desktop, v.id, !v.policy.AllowShell, true, v.policy.MaxSessions)
+					if errors.Is(e, errSessionLimit) {
+						http.Error(w, e.Error(), http.StatusTooManyRequests)
+						return
+					}
+					if e != nil {
+						http.Error(w, e.Error(), 400)
+						return
+					}
+					s.notifyEvents()
+					jsonOut(w, s.sessionInfo(sess, v, false))
+					return
+				}
+				if len(l.Args) > 0 {
+					desktop = &desktopLaunch{Launch: l, Args: l.Args, CreateDir: l.CreateDir}
+				}
+				ownerID := v.id
+				noShell := false
+				strictDir := false
+				if private && !s.personal && role == "owner" {
+					if target := r.Header.Get("X-Srv-Share-For"); ValidWorkerID(target) {
+						ownerID = target
+						strictDir = true
+						if raw := r.Header.Get("X-Srv-Policy"); raw != "" {
+							var p GrantPolicy
+							if json.Unmarshal([]byte(raw), &p) == nil {
+								noShell = !p.AllowShell
+							}
+						}
+					}
+				} else if !private && role == "owner" && s.grants != nil {
+					if target := r.URL.Query().Get("worker"); target != "" {
+						gr, ok := s.grants.Get(target)
+						if !ok {
+							missing(w)
+							return
+						}
+						ownerID = gr.ID
+						noShell = !gr.AllowShell
+						strictDir = true
+					}
+				}
+				sess, e := s.h.startPolicy(l, desktop, ownerID, noShell, strictDir, 0)
 				if e != nil {
 					http.Error(w, e.Error(), 400)
 				} else {
-					if r.Context().Value(releaseToTeamKey{}) == true {
+					if r.Context().Value(releaseToTeamKey{}) == true || (private && !s.personal && role == "owner" && r.Header.Get("X-Srv-Share") == "1") {
 						s.h.setVisibility(sess, true)
 					}
+					s.notifyEvents()
 					jsonOut(w, s.sessionInfo(sess, v, false))
 				}
 				return
@@ -444,13 +664,42 @@ func (s *server) handler(private bool) http.Handler {
 				http.Error(w, "сессия уже изменилась", 409)
 				return
 			}
+			s.notifyEvents()
 			jsonOut(w, s.sessionInfo(sess, v, false))
 		case "shell", "restart":
-			next, err := s.h.changeAgent(sess, parts[2] == "shell")
+			if v.policy != nil {
+				info := sess.status()
+				home, err := os.UserHomeDir()
+				if err != nil {
+					http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+					return
+				}
+				if _, ok := resolveAllowedPath(home, info.Dir, v.policy.AllowedDirs); !ok {
+					http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+					return
+				}
+				agentName := info.Agent
+				var launchArgs []string
+				if parts[2] == "shell" || info.Shell {
+					agentName = "shell"
+				} else if sess.desktop != nil && len(sess.desktop.Args) > 0 {
+					launchArgs = sess.desktop.Args
+				}
+				if _, msg := v.policy.allowsLaunch(s.h.agents, agentName, launchArgs); msg != "" {
+					http.Error(w, msg, http.StatusForbidden)
+					return
+				}
+			}
+			noShell := sess.noShell && parts[2] != "shell"
+			if v.policy != nil {
+				noShell = !v.policy.AllowShell && parts[2] != "shell"
+			}
+			next, err := s.h.changeAgentWithPolicy(sess, parts[2] == "shell", noShell)
 			if err != nil {
 				http.Error(w, err.Error(), 409)
 				return
 			}
+			s.notifyEvents()
 			jsonOut(w, s.sessionInfo(next, v, false))
 		case "input":
 			var in input
@@ -494,6 +743,7 @@ func (s *server) handler(private bool) http.Handler {
 			jsonOut(w, map[string]string{"path": p})
 		case "close":
 			s.h.remove(parts[1])
+			s.notifyEvents()
 			w.WriteHeader(204)
 		default:
 			missing(w)
@@ -522,6 +772,48 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	if private {
 		retire = nil
 	}
+	var grantRetire <-chan struct{}
+	var expireTimer *time.Timer
+	var expireCh <-chan time.Time
+	grantAllowed := func() (Grant, bool) {
+		if private || s.grants == nil || vScope.role != "team" || vScope.policy == nil || vScope.id == "" {
+			return Grant{}, true
+		}
+		gr, ok := s.grants.Get(vScope.id)
+		if !ok || !gr.Active(time.Now()) || (vScope.channel == "desktop" && !gr.AllowDesktop) || (vScope.channel == "web" && !gr.AllowWeb) {
+			return Grant{}, false
+		}
+		return gr, true
+	}
+	armExpire := func(gr Grant) {
+		if expireTimer != nil {
+			expireTimer.Stop()
+			expireTimer = nil
+			expireCh = nil
+		}
+		if gr.ExpiresAt > 0 {
+			d := time.Until(time.Unix(gr.ExpiresAt, 0))
+			if d < 0 {
+				d = 0
+			}
+			expireTimer = time.NewTimer(d)
+			expireCh = expireTimer.C
+		}
+	}
+	if !private && s.grants != nil && vScope.role == "team" && vScope.policy != nil && vScope.id != "" {
+		grantRetire = s.grants.RetireChan(vScope.id)
+		gr, ok := grantAllowed()
+		if !ok {
+			http.Error(w, "Войдите снова", 401)
+			return
+		}
+		armExpire(gr)
+		defer func() {
+			if expireTimer != nil {
+				expireTimer.Stop()
+			}
+		}()
+	}
 	// Public Origin and session cookie were checked before the upgrade.
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }, HandshakeTimeout: 5 * time.Second}
 	conn, e := upgrader.Upgrade(w, r, nil)
@@ -532,7 +824,7 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	mobile := r.URL.Query().Get("v") == "2"
-	desktop := private && mobile && r.URL.Query().Get("client") == "desktop"
+	desktop := mobile && r.URL.Query().Get("client") == "desktop" && (private || vScope.channel == "desktop")
 	replies := make(chan string, 1)
 	var screen *streamScreen
 	if mobile {
@@ -574,8 +866,9 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	defer ticker.Stop()
 	var seq uint64
 	first := true
+	fast := desktop || r.URL.Query().Get("fps") == "60"
 	interval := 40 * time.Millisecond
-	if desktop {
+	if fast {
 		interval = time.Second / 60
 	}
 	for {
@@ -595,6 +888,8 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 			select {
 			case <-retire:
 				return
+			case <-grantRetire:
+				return
 			case <-change:
 				break wait
 			case <-ctx.Done():
@@ -604,7 +899,18 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				if conn.WriteJSON(map[string]string{"type": "pong", "text": nonce}) != nil {
 					return
 				}
+			case <-expireCh:
+				gr, ok := grantAllowed()
+				if !ok {
+					return
+				}
+				armExpire(gr)
 			case <-ticker.C:
+				gr, ok := grantAllowed()
+				if !ok {
+					return
+				}
+				armExpire(gr)
 				if mobile {
 					conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 					if conn.WriteJSON(map[string]string{"type": "ping"}) != nil {
@@ -617,13 +923,26 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 			}
 		}
 		delay := interval
-		if desktop {
+		if fast {
 			delay = time.Until(nextFrame)
 		}
 		if delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
+			case <-retire:
+				timer.Stop()
+				return
+			case <-grantRetire:
+				timer.Stop()
+				return
+			case <-expireCh:
+				timer.Stop()
+				gr, ok := grantAllowed()
+				if !ok {
+					return
+				}
+				armExpire(gr)
 			case <-ctx.Done():
 				timer.Stop()
 				return

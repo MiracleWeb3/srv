@@ -18,11 +18,13 @@ import (
 )
 
 type Launch struct {
-	Host  string `json:"host"`
-	Dir   string `json:"dir"`
-	Agent string `json:"agent"`
-	Cols  int    `json:"cols,omitempty"`
-	Rows  int    `json:"rows,omitempty"`
+	Host      string   `json:"host"`
+	Dir       string   `json:"dir"`
+	Agent     string   `json:"agent"`
+	Cols      int      `json:"cols,omitempty"`
+	Rows      int      `json:"rows,omitempty"`
+	Args      []string `json:"args,omitempty"`
+	CreateDir bool     `json:"create_dir,omitempty"`
 }
 
 type desktopLaunch struct {
@@ -33,6 +35,7 @@ type desktopLaunch struct {
 type Info struct {
 	Launch
 	ID            string   `json:"id"`
+	Worker        string   `json:"worker,omitempty"`
 	Started       int64    `json:"started"`
 	Updated       int64    `json:"updated"`
 	Exited        bool     `json:"exited"`
@@ -45,6 +48,8 @@ type Info struct {
 	Waiting       bool     `json:"waiting,omitempty"`
 	Revision      string   `json:"revision"`
 }
+
+var errSessionLimit = errors.New("достигнут лимит сессий для этого пользователя")
 type hub struct {
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -92,6 +97,9 @@ func newHub(c config.Config) *hub {
 	return h
 }
 func (h *hub) command(l Launch, desktop *desktopLaunch) (*exec.Cmd, error) {
+	return h.commandWithPolicy(l, desktop, false, false)
+}
+func (h *hub) commandWithPolicy(l Launch, desktop *desktopLaunch, noShell, strictDir bool) (*exec.Cmd, error) {
 	if _, ok := h.hosts[l.Host]; !ok {
 		return nil, errors.New("неизвестный сервер")
 	}
@@ -115,7 +123,7 @@ func (h *hub) command(l Launch, desktop *desktopLaunch) (*exec.Cmd, error) {
 				break
 			}
 		}
-		if len(argv) == 0 && l.Agent != "shell" {
+		if len(argv) == 0 && !strings.EqualFold(l.Agent, "shell") {
 			return nil, errors.New("неизвестный агент")
 		}
 	}
@@ -132,7 +140,7 @@ shift 3
 (umask 077; mkdir -p -- "$HOME/.omx/instances")
 if [ "$create_dir" = yes ]; then mkdir -p -- "$dir" || exit 1; fi
 if ! cd -- "$dir"; then
-  if [ "$desktop" != yes ]; then exit 1; fi
+  if [ "$desktop" != yes ] || [ "${SRV_STRICT_DIR:-}" = 1 ]; then exit 1; fi
   printf '%s\n' 'Папка недоступна. Открываю терминал в домашней папке.' >&2
   cd -- "$HOME" || exit 1
 fi
@@ -173,8 +181,9 @@ if [ "$#" -gt 0 ]; then
   trap ':' INT
   if run_agent "$@"; then result=0; else result=$?; fi
   trap - INT
-  if [ "$desktop" = yes ]; then exit "$result"; fi
+  if [ "$desktop" = yes ] || [ "${SRV_NO_FALLBACK_SHELL:-}" = 1 ]; then exit "$result"; fi
 fi
+if [ "${SRV_NO_FALLBACK_SHELL:-}" = 1 ]; then exit 1; fi
 finish_shell`
 	desktopMode := "no"
 	if desktop != nil {
@@ -193,6 +202,12 @@ finish_shell`
 	}
 	cmd.Dir = home
 	cmd.Env = append(os.Environ(), "SHELL="+loginShell(), "TERM=xterm-256color", "COLORTERM=truecolor", "SSH_AUTH_SOCK="+agentSocket())
+	if noShell {
+		cmd.Env = append(cmd.Env, "SRV_NO_FALLBACK_SHELL=1")
+	}
+	if strictDir {
+		cmd.Env = append(cmd.Env, "SRV_STRICT_DIR=1")
+	}
 	return cmd, nil
 }
 func (h *hub) start(l Launch) (*session, error) {
@@ -202,6 +217,9 @@ func (h *hub) startSession(l Launch, desktop *desktopLaunch) (*session, error) {
 	return h.startOwned(l, desktop, "")
 }
 func (h *hub) startOwned(l Launch, desktop *desktopLaunch, owner string) (*session, error) {
+	return h.startPolicy(l, desktop, owner, false, false, 0)
+}
+func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShell, strictDir bool, maxSessions int) (*session, error) {
 	if l.Dir == "" {
 		l.Dir = "~"
 	}
@@ -214,7 +232,7 @@ func (h *hub) startOwned(l Launch, desktop *desktopLaunch, owner string) (*sessi
 	if l.Cols < 20 || l.Cols > 240 || l.Rows < 6 || l.Rows > 240 {
 		return nil, errors.New("неверный размер PTY")
 	}
-	cmd, e := h.command(l, desktop)
+	cmd, e := h.commandWithPolicy(l, desktop, noShell, strictDir)
 	if e != nil {
 		return nil, e
 	}
@@ -223,10 +241,26 @@ func (h *hub) startOwned(l Launch, desktop *desktopLaunch, owner string) (*sessi
 	if len(h.sessions) >= 24 {
 		return nil, errors.New("достигнут лимит сессий, закройте завершённую")
 	}
-	s, e := spawn(l, cmd)
+	if maxSessions > 0 {
+		owned := 0
+		for _, existing := range h.sessions {
+			if existing.owner == owner && !existing.status().Exited {
+				owned++
+			}
+		}
+		if owned >= maxSessions {
+			return nil, errSessionLimit
+		}
+	}
+	infoLaunch := l
+	infoLaunch.Args = nil
+	infoLaunch.CreateDir = false
+	s, e := spawn(infoLaunch, cmd)
 	if e == nil {
 		s.desktop = desktop
 		s.owner = owner
+		s.noShell = noShell
+		s.strictDir = strictDir
 		h.sessions[s.info.ID] = s
 		go h.forgetFinished(s.info.ID, s)
 	}
@@ -234,6 +268,9 @@ func (h *hub) startOwned(l Launch, desktop *desktopLaunch, owner string) (*sessi
 }
 
 func (h *hub) changeAgent(old *session, shell bool) (*session, error) {
+	return h.changeAgentWithPolicy(old, shell, old.noShell && !shell)
+}
+func (h *hub) changeAgentWithPolicy(old *session, shell, noShell bool) (*session, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	info := old.status()
@@ -244,7 +281,8 @@ func (h *hub) changeAgent(old *session, shell bool) (*session, error) {
 	if shell {
 		launch.Agent, desktop = "shell", nil
 	}
-	cmd, err := h.command(launch, desktop)
+	noShell = noShell && !shell
+	cmd, err := h.commandWithPolicy(launch, desktop, noShell, old.strictDir)
 	if err != nil {
 		return nil, err
 	}
@@ -253,6 +291,7 @@ func (h *hub) changeAgent(old *session, shell bool) (*session, error) {
 		return nil, err
 	}
 	next.desktop, next.owner = old.desktop, old.owner
+	next.noShell, next.strictDir = noShell, old.strictDir
 	next.mu.Lock()
 	next.info.Agent, next.info.Shared, next.info.Started = info.Agent, info.Shared, info.Started
 	next.mu.Unlock()
