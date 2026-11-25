@@ -910,6 +910,19 @@ func TestWorkerPolicyEnforcement(t *testing.T) {
 	if err := store.Upsert(shellOnlyGrant); err != nil {
 		t.Fatal(err)
 	}
+	r = call("GET", "/api/catalog", shellOnlyGrant.Token, nil)
+	var shellCat struct {
+		Agents []struct {
+			ID string `json:"id"`
+		} `json:"agents"`
+	}
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&shellCat) != nil {
+		t.Fatalf("shellOnly catalog failed: %d", r.StatusCode)
+	}
+	r.Body.Close()
+	if len(shellCat.Agents) != 1 || shellCat.Agents[0].ID != "shell" {
+		t.Fatalf("shellOnly catalog agents = %+v, want [{ID:shell}]", shellCat.Agents)
+	}
 	r = call("POST", "/api/sessions", shellOnlyGrant.Token, Launch{Host: "local", Dir: "~", Agent: "claude"})
 	r.Body.Close()
 	if r.StatusCode != 403 {

@@ -507,11 +507,13 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		if route == "catalog" && r.Method == "GET" {
-			catalogAgents := s.h.agents
+			catalogAgents := slices.Clone(s.h.agents)
 			catalogHosts := maps.Clone(s.h.hosts)
 			canInvite := s.personal && role == "owner"
+			allowShell := true
 			if v.policy != nil {
-				filtered := make([]agents.Agent, 0, len(s.h.agents))
+				allowShell = v.policy.AllowShell
+				filtered := make([]agents.Agent, 0, len(s.h.agents)+1)
 				for _, a := range s.h.agents {
 					if v.policy.allowsAgent(a) {
 						filtered = append(filtered, a)
@@ -524,6 +526,9 @@ func (s *server) handler(private bool) http.Handler {
 				}
 				catalogHosts = map[string][]string{"local": dirs}
 				canInvite = false
+			}
+			if allowShell {
+				catalogAgents = append(catalogAgents, agents.Agent{ID: "shell", Name: "Обычный терминал"})
 			}
 			jsonOut(w, map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite, "role": v.role, "isAdmin": v.role == "owner"})
 			return
