@@ -35,9 +35,12 @@ type Catalog struct {
 }
 
 type FolderListing struct {
-	Path   string   `json:"path"`
-	Parent string   `json:"parent"`
-	Dirs   []string `json:"dirs"`
+	Path       string   `json:"path"`
+	Parent     string   `json:"parent"`
+	Dirs       []string `json:"dirs"`
+	Missing    bool     `json:"missing,omitempty"`
+	Suggestion string   `json:"suggestion,omitempty"`
+	CanCreate  bool     `json:"can_create,omitempty"`
 }
 
 type CreateRequest struct {
@@ -263,6 +266,12 @@ func (c *Client) ListDirs(ctx context.Context, dirPath string) (FolderListing, e
 	}
 	var out FolderListing
 	err := c.doJSON(ctx, http.MethodGet, "/api/dirs?"+q.Encode(), nil, &out)
+	return out, err
+}
+
+func (c *Client) CreateDir(ctx context.Context, dirPath string) (FolderListing, error) {
+	var out FolderListing
+	err := c.doJSON(ctx, http.MethodPost, "/api/dirs", map[string]string{"host": "local", "path": dirPath}, &out)
 	return out, err
 }
 

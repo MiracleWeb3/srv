@@ -443,7 +443,7 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		parts := strings.Split(route, "/")
-		known := ((route == "catalog" || route == "dirs" || route == "events") && r.Method == "GET") || (route == "sessions" && (r.Method == "POST" || r.Method == "GET")) || isAdminRoute(r, parts)
+		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isAdminRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream":
@@ -498,7 +498,7 @@ func (s *server) handler(private bool) http.Handler {
 			jsonOut(w, s.cfg.address()+"?key="+url.QueryEscape(s.cfg.TeamKey))
 			return
 		}
-		if v.policy != nil && v.policy.ReadOnly && route == "sessions" && r.Method == http.MethodPost {
+		if v.policy != nil && v.policy.ReadOnly && (route == "sessions" || route == "dirs") && r.Method == http.MethodPost {
 			http.Error(w, "Доступ только для чтения", http.StatusForbidden)
 			return
 		}
@@ -534,6 +534,10 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		if route == "dirs" {
+			if r.Method == http.MethodPost {
+				s.h.createFolder(w, r, v)
+				return
+			}
 			s.h.folders(w, r, v)
 			return
 		}

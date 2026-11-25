@@ -466,6 +466,10 @@ func (m *Model) action(r Ref) tea.Cmd {
 		m.toggleFolder(r.Key)
 	case "hide-folder":
 		return m.storeFolder(r.Key, true)
+	case "use-folder":
+		return m.storeFolder(r.Key, false)
+	case "create-folder":
+		return m.createAndStoreFolder(r.Key)
 	case "layout":
 		m.layout = r.Key
 	case "cycle-layout":
@@ -829,6 +833,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if v.err == nil {
 			cmd = m.refresh()
 		}
+	case folderMissing:
+		m.promptMissingFolder(v)
 	case folderStored:
 		cmd = m.folderSaved(v)
 	case refreshed:

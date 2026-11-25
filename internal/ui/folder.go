@@ -1,12 +1,15 @@
 package ui
 
 import (
+	"context"
 	"slices"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 	"srv.local/launcher/internal/config"
+	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/ssh"
 )
 
@@ -76,7 +79,53 @@ type folderStored struct {
 	err, cacheErr error
 }
 
+type folderMissing struct {
+	host       string
+	path       string
+	suggestion string
+	canCreate  bool
+}
+
 func (m *Model) storeFolder(dir string, hide bool) tea.Cmd {
+	if m.savingFolder {
+		return nil
+	}
+	if dir == "" || !config.Valid(dir) {
+		m.status = "Введите путь к папке"
+		return nil
+	}
+	srv := m.server()
+	if !hide && srv.IsNode() {
+		host, cfgPath := m.host, m.path
+		m.savingFolder = true
+		return func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			listing, err := nodeclient.For(srv).ListDirs(ctx, dir)
+			if err != nil {
+				return folderStored{host: host, dir: dir, err: err}
+			}
+			if listing.Missing {
+				return folderMissing{
+					host:       host,
+					path:       listing.Path,
+					suggestion: listing.Suggestion,
+					canCreate:  listing.CanCreate,
+				}
+			}
+			resolved := dir
+			if listing.Path != "" && dir != "~" {
+				resolved = listing.Path
+			}
+			v := folderStored{host: host, dir: resolved}
+			v.cfg, v.err = config.SetFolder(cfgPath, host, resolved, ssh.CachedHome(host), false)
+			return v
+		}
+	}
+	return m.saveFolderDirect(dir, hide)
+}
+
+func (m *Model) saveFolderDirect(dir string, hide bool) tea.Cmd {
 	if m.savingFolder {
 		return nil
 	}
@@ -93,6 +142,60 @@ func (m *Model) storeFolder(dir string, hide bool) tea.Cmd {
 			v.cacheErr = ssh.PruneCache(path, host)
 		}
 		return v
+	}
+}
+
+func (m *Model) createAndStoreFolder(dir string) tea.Cmd {
+	if m.savingFolder {
+		return nil
+	}
+	srv := m.server()
+	host, cfgPath := m.host, m.path
+	m.savingFolder = true
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		created, err := nodeclient.For(srv).CreateDir(ctx, dir)
+		if err != nil {
+			return folderStored{host: host, dir: dir, err: err}
+		}
+		target := dir
+		if created.Path != "" {
+			target = created.Path
+		}
+		v := folderStored{host: host, dir: target}
+		v.cfg, v.err = config.SetFolder(cfgPath, host, target, ssh.CachedHome(host), false)
+		return v
+	}
+}
+
+func (m *Model) promptMissingFolder(v folderMissing) {
+	m.savingFolder = false
+	m.pathInput = nil
+	if m.host != v.host {
+		return
+	}
+	var opts []Option
+	if v.suggestion != "" {
+		opts = append(opts, Option{
+			Label:  "Возможно, вы имели в виду: " + v.suggestion,
+			Target: Ref{Area: "use-folder", Host: v.host, Key: v.suggestion},
+		})
+	}
+	if v.canCreate {
+		opts = append(opts, Option{
+			Label:  "+ Создать папку",
+			Hint:   v.path,
+			Target: Ref{Area: "create-folder", Host: v.host, Key: v.path},
+		})
+	}
+	opts = append(opts, Option{Label: "Отмена", Target: Ref{Area: "cancel"}})
+	m.modal = &modal{
+		kind:    "missing-dir",
+		title:   "Папка не найдена",
+		body:    v.path,
+		options: opts,
+		x:       -1,
 	}
 }
 

@@ -1114,6 +1114,39 @@ async function pickDir(host, path = '~') {
     const result = await api('dirs?' + new URLSearchParams(params));
     if (ticket !== folderRequest || sheetKind !== 'folders' || !dialog.open) return;
     currentPath.textContent = result.path;
+    if (result.missing) {
+      actions.hidden = true;
+      const items = [];
+      const info = document.createElement('p');
+      info.textContent = 'Папка не найдена: ' + result.path;
+      items.push(info);
+      if (result.suggestion) {
+        const hint = document.createElement('p');
+        hint.textContent = 'Возможно, вы имели в виду:';
+        const sugBtn = button('▸ ' + result.suggestion, () => pickDir(host, result.suggestion));
+        sugBtn.className = 'primary';
+        items.push(hint, sugBtn);
+      }
+      if (result.can_create) {
+        const createBtn = button('+ Создать папку', async () => {
+          createBtn.disabled = true;
+          try {
+            const q = launchQuery();
+            const created = await api(q ? 'dirs?' + q : 'dirs', { host, path: result.path });
+            notice('Папка создана: ' + created.path);
+            pickDir(host, created.path);
+          } catch (err) {
+            createBtn.disabled = false;
+            notice(err.message || 'Не удалось создать папку');
+          }
+        });
+        if (!result.suggestion) createBtn.className = 'primary';
+        items.push(createBtn);
+      }
+      folders.replaceChildren(...items);
+      return;
+    }
+    actions.hidden = false;
     folders.replaceChildren(
       ...(result.parent !== result.path ? [button('↑ ' + result.parent, () => pickDir(host, result.parent))] : []),
       ...result.dirs.map(dir => button('▸ ' + dir, () => pickDir(host, result.path.replace(/\/$/, '') + '/' + dir)))

@@ -713,7 +713,7 @@ func (m Model) dialog(c *canvas) {
 			return
 		}
 	}
-	if p.kind == "confirm" {
+	if p.kind == "confirm" || p.kind == "missing-dir" {
 		c.small(r, row, p.body)
 		row++
 	}

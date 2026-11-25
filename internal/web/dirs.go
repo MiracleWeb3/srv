@@ -15,9 +15,12 @@ import (
 )
 
 type folderListing struct {
-	Path   string   `json:"path"`
-	Parent string   `json:"parent"`
-	Dirs   []string `json:"dirs"`
+	Path       string   `json:"path"`
+	Parent     string   `json:"parent"`
+	Dirs       []string `json:"dirs"`
+	Missing    bool     `json:"missing,omitempty"`
+	Suggestion string   `json:"suggestion,omitempty"`
+	CanCreate  bool     `json:"can_create,omitempty"`
 }
 
 func (h *hub) folders(w http.ResponseWriter, r *http.Request, v viewer) {
@@ -41,18 +44,55 @@ func (h *hub) folders(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	var home string
-	if v.policy != nil {
+	if host == "local" || v.policy != nil {
 		var err error
 		home, err = os.UserHomeDir()
-		var ok bool
-		path, ok = resolveAllowedPath(home, path, v.policy.AllowedDirs)
-		if err != nil || !ok {
-			http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
-			return
+		if v.policy != nil {
+			var ok bool
+			resolved, allowed := resolveAllowedPath(home, path, v.policy.AllowedDirs)
+			if err != nil || !allowed {
+				if err == nil {
+					if sug := suggestWithinAllowed(home, path, v.policy.AllowedDirs); sug != "" {
+						jsonOut(w, folderListing{
+							Path:       path,
+							Parent:     "",
+							Dirs:       []string{},
+							Missing:    true,
+							Suggestion: sug,
+							CanCreate:  false,
+						})
+						return
+					}
+				}
+				http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+				return
+			}
+			path, ok = resolved, allowed
+			_ = ok
 		}
 	}
 	list, err := listFolders(host, path)
 	if err != nil {
+		if host == "local" && errors.Is(err, os.ErrNotExist) && home != "" {
+			abs := filepath.Clean(absoluteFolder(home, path))
+			sug := suggestSimilarPath(abs)
+			if v.policy != nil && sug != "" && !pathAllowed(home, sug, v.policy.AllowedDirs) {
+				sug = ""
+			}
+			parent := filepath.Dir(abs)
+			if v.policy != nil && !pathAllowed(home, parent, v.policy.AllowedDirs) {
+				parent = abs
+			}
+			jsonOut(w, folderListing{
+				Path:       abs,
+				Parent:     parent,
+				Dirs:       []string{},
+				Missing:    true,
+				Suggestion: sug,
+				CanCreate:  v.policy == nil || !v.policy.ReadOnly,
+			})
+			return
+		}
 		http.Error(w, "Не удалось прочитать папку", 404)
 		return
 	}
@@ -69,6 +109,225 @@ func (h *hub) folders(w http.ResponseWriter, r *http.Request, v viewer) {
 		}
 	}
 	jsonOut(w, list)
+}
+
+func (h *hub) createFolder(w http.ResponseWriter, r *http.Request, v viewer) {
+	var req struct {
+		Host string `json:"host"`
+		Path string `json:"path"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.Host == "" {
+		req.Host = "local"
+	}
+	if v.policy != nil && v.policy.ReadOnly {
+		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		return
+	}
+	if v.policy != nil && req.Host != "local" {
+		http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+		return
+	}
+	req.Path = strings.TrimSpace(req.Path)
+	if _, ok := h.hosts[req.Host]; !ok || req.Path == "" || len(req.Path) > 4096 || !config.Valid(req.Path) {
+		http.Error(w, "Неверный путь к папке", 400)
+		return
+	}
+	var home string
+	if req.Host == "local" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil {
+			http.Error(w, "Не удалось определить домашнюю папку", 500)
+			return
+		}
+		target := filepath.Clean(absoluteFolder(home, req.Path))
+		if v.policy != nil {
+			resolved, ok := resolveAllowedPath(home, req.Path, v.policy.AllowedDirs)
+			if !ok {
+				http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+				return
+			}
+			target = resolved
+		}
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			http.Error(w, "Не удалось создать папку", 400)
+			return
+		}
+		req.Path = target
+	} else {
+		program := `case "$1" in '~') p=$HOME;; '~/'*) p=$HOME/${1#??};; /*) p=$1;; *) p=$HOME/$1;; esac
+mkdir -p -- "$p"`
+		if _, err := command.Run(5*time.Second, nil, "ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "--", req.Host, "sh -c "+command.Quote(program)+" srv "+command.Quote(req.Path)); err != nil {
+			http.Error(w, "Не удалось создать папку", 400)
+			return
+		}
+	}
+	list, err := listFolders(req.Host, req.Path)
+	if err != nil {
+		http.Error(w, "Папка создана, но не удалось её прочитать", 500)
+		return
+	}
+	if v.policy != nil {
+		filtered := make([]string, 0, len(list.Dirs))
+		for _, name := range list.Dirs {
+			if pathAllowed(home, filepath.Join(list.Path, name), v.policy.AllowedDirs) {
+				filtered = append(filtered, name)
+			}
+		}
+		list.Dirs = filtered
+		if !pathAllowed(home, list.Parent, v.policy.AllowedDirs) {
+			list.Parent = list.Path
+		}
+	}
+	jsonOut(w, list)
+}
+
+func suggestWithinAllowed(home, rawPath string, allowed []string) string {
+	if strings.Contains(rawPath, "..") {
+		return ""
+	}
+	abs := filepath.Clean(rawAbsoluteFolder(home, rawPath))
+	roots := allowed
+	if len(roots) == 0 {
+		roots = []string{home}
+	}
+	for _, root := range roots {
+		if root == "" || !config.Valid(root) {
+			continue
+		}
+		resolvedRoot, ok := resolveWalk(rawAbsoluteFolder(home, root), 0, nil)
+		if !ok {
+			continue
+		}
+		// Never bypass symlink/traversal rejections when the root prefix already matches exact case.
+		if abs == resolvedRoot || strings.HasPrefix(abs, resolvedRoot+"/") {
+			continue
+		}
+		if strings.EqualFold(abs, resolvedRoot) {
+			if st, err := os.Stat(resolvedRoot); err == nil && st.IsDir() {
+				return resolvedRoot
+			}
+		}
+		prefix := resolvedRoot + "/"
+		if len(abs) > len(prefix) && strings.EqualFold(abs[:len(prefix)], prefix) {
+			cand := resolvedRoot + abs[len(resolvedRoot):]
+			if resolved, ok := resolveAllowedPath(home, cand, allowed); ok {
+				if st, err := os.Stat(resolved); err == nil && st.IsDir() {
+					return resolved
+				}
+				if sug := suggestSimilarPath(resolved); sug != "" && pathAllowed(home, sug, allowed) {
+					return sug
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func suggestSimilarPath(abs string) string {
+	if !filepath.IsAbs(abs) {
+		return ""
+	}
+	parts := strings.Split(strings.TrimPrefix(filepath.Clean(abs), "/"), "/")
+	cur := "/"
+	changed := false
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		exact := filepath.Join(cur, part)
+		if st, err := os.Stat(exact); err == nil && st.IsDir() {
+			cur = exact
+			continue
+		}
+		best := matchSimilarSubdir(cur, part)
+		if best == "" {
+			if !changed {
+				return ""
+			}
+			return filepath.Join(append([]string{cur}, parts[i:]...)...)
+		}
+		cur = filepath.Join(cur, best)
+		changed = true
+	}
+	if !changed {
+		return ""
+	}
+	return cur
+}
+
+func matchSimilarSubdir(parent, want string) string {
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return ""
+	}
+	wantLower := strings.ToLower(want)
+	wantHidden := strings.HasPrefix(want, ".")
+	maxDist := 0
+	if len([]rune(wantLower)) >= 5 {
+		maxDist = 2
+	} else if len([]rune(wantLower)) >= 3 {
+		maxDist = 1
+	}
+	bestName := ""
+	bestDist := maxDist + 1
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") && !wantHidden {
+			continue
+		}
+		isDir := e.IsDir()
+		if !isDir && e.Type()&os.ModeSymlink != 0 {
+			if st, err := os.Stat(filepath.Join(parent, name)); err == nil && st.IsDir() {
+				isDir = true
+			}
+		}
+		if !isDir {
+			continue
+		}
+		if strings.EqualFold(name, want) {
+			return name
+		}
+		if maxDist == 0 {
+			continue
+		}
+		d := editDistance(strings.ToLower(name), wantLower)
+		if d > 0 && d < bestDist {
+			bestDist = d
+			bestName = name
+		}
+	}
+	return bestName
+}
+
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 0
+			if ra[i-1] != rb[j-1] {
+				cost = 1
+			}
+			curr[j] = min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
 }
 func listFolders(host, path string) (folderListing, error) {
 	out := folderListing{Dirs: []string{}}
