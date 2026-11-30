@@ -67,10 +67,18 @@ type hub struct {
 	sessions map[string]*session
 	agents   []agents.Agent
 	hosts    map[string][]string
+	uploads  map[string]*chunkedUpload
+	p2p      *quicDataPlane
 }
 
 func newHub(c config.Config) *hub {
-	h := &hub{sessions: map[string]*session{}, hosts: map[string][]string{"local": {"~"}}, agents: agents.Defaults()}
+	h := &hub{
+		sessions: map[string]*session{},
+		hosts:    map[string][]string{"local": {"~"}},
+		agents:   agents.Defaults(),
+		uploads:  map[string]*chunkedUpload{},
+	}
+	h.p2p = newQuicDataPlane(h)
 	for _, srv := range c.Servers {
 		paths := []string{"~"}
 		seen := map[string]bool{"~": true}

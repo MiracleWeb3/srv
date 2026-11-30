@@ -25,6 +25,7 @@ pub struct TerminalPane {
     prediction: PredictionState,
     row_cache: Rc<RefCell<RowShapeCache>>,
     pub font_size: Pixels,
+    pub font_family: String,
     out_tx: Option<mpsc::UnboundedSender<TerminalOutbound>>,
     pub connected: bool,
     pub exited: bool,
@@ -43,6 +44,7 @@ impl TerminalPane {
         client: NodeClient,
         rt: Handle,
         font_size: Pixels,
+        font_family: String,
         cx: &mut Context<Self>,
     ) -> Self {
         let cols = if session.cols >= 20 { session.cols } else { 100 };
@@ -62,6 +64,7 @@ impl TerminalPane {
             prediction: PredictionState::default(),
             row_cache: Rc::new(RefCell::new(RowShapeCache::default())),
             font_size,
+            font_family,
             out_tx: None,
             connected: false,
             exited: false,
@@ -113,9 +116,10 @@ impl TerminalPane {
         pane
     }
 
-    pub fn set_font_size(&mut self, size: Pixels, cx: &mut Context<Self>) {
-        if self.font_size != size {
+    pub fn set_font(&mut self, size: Pixels, family: String, cx: &mut Context<Self>) {
+        if self.font_size != size || self.font_family != family {
             self.font_size = size;
+            self.font_family = family;
             self.row_cache.borrow_mut().invalidate();
             cx.notify();
         }
@@ -429,7 +433,7 @@ impl TerminalPane {
         // Let workspace-level global shortcuts bubble up untouched.
         if (mods.control || mods.platform)
             && !mods.alt
-            && matches!(key.as_str(), "k" | "b" | "d" | "\\" | "n" | "=" | "+" | "-" | "0")
+            && matches!(key.as_str(), "k" | "b" | "d" | "\\" | "n" | "=" | "+" | "-" | "0" | ",")
         {
             return;
         }
@@ -576,6 +580,7 @@ impl Render for TerminalPane {
             self.snapshot.clone(),
             self.prediction.clone(),
             self.font_size,
+            self.font_family.clone(),
             self.row_cache.clone(),
             focused,
             Some(on_resize),

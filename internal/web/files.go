@@ -5,7 +5,9 @@ package web
 import (
 	"compress/flate"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,10 +25,24 @@ import (
 )
 
 const (
-	maxFileUploadBytes  = 100 << 20 // 100 MiB
-	maxFilePreviewBytes = 512 << 10 // 512 KiB
-	maxFileWriteBytes   = 2 << 20   // 2 MiB
+	maxFileUploadBytes     = 100 << 20 // 100 MiB legacy single-POST upload
+	maxChunkedUploadBytes  = 16 << 30  // 16 GiB parallel chunked upload
+	maxChunkBytes          = 16 << 20  // 16 MiB per chunk
+	defaultUploadChunkSize = 2 << 20   // 2 MiB
+	maxFilePreviewBytes    = 512 << 10 // 512 KiB
+	maxFileWriteBytes      = 2 << 20   // 2 MiB
 )
+
+type chunkedUpload struct {
+	id        string
+	dir       string
+	dst       string
+	tmpPath   string
+	size      int64
+	viewerID  string
+	createdAt time.Time
+	lastTouch time.Time
+}
 
 type fileEntry struct {
 	Name    string `json:"name"`
@@ -91,14 +108,26 @@ func (h *hub) handleFiles(w http.ResponseWriter, r *http.Request, parts []string
 		h.listFiles(w, r, v)
 	case sub == "" && r.Method == http.MethodDelete:
 		h.deleteFile(w, r, v)
-	case sub == "download" && r.Method == http.MethodGet:
+	case sub == "download" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 		h.downloadFile(w, r, v)
+	case sub == "hash" && r.Method == http.MethodGet:
+		h.hashFile(w, r, v)
 	case sub == "preview" && r.Method == http.MethodGet:
 		h.previewFile(w, r, v)
 	case sub == "watch" && r.Method == http.MethodGet:
 		h.watchFile(w, r, v)
 	case sub == "upload" && r.Method == http.MethodPost:
 		h.uploadFile(w, r, v)
+	case sub == "upload-init" && r.Method == http.MethodPost:
+		h.uploadInit(w, r, v)
+	case sub == "upload-chunk" && r.Method == http.MethodPut:
+		h.uploadChunk(w, r, v)
+	case sub == "upload-commit" && r.Method == http.MethodPost:
+		h.uploadCommit(w, r, v)
+	case sub == "upload-abort" && r.Method == http.MethodDelete:
+		h.uploadAbort(w, r, v)
+	case sub == "p2p-ticket" && r.Method == http.MethodPost:
+		h.issueP2PTicket(w, r, v)
 	case sub == "write" && r.Method == http.MethodPost:
 		h.writeFile(w, r, v)
 	case sub == "rename" && r.Method == http.MethodPost:
@@ -188,7 +217,339 @@ func (h *hub) downloadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	base := strings.NewReplacer(`"`, "_", "\r", "", "\n", "").Replace(filepath.Base(abs))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+base+`"`)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("X-Srv-File-Size", strconv.FormatInt(st.Size(), 10))
+	w.Header().Set("X-Srv-Mod-Time", strconv.FormatInt(st.ModTime().Unix(), 10))
 	http.ServeContent(w, r, base, st.ModTime(), f)
+}
+
+func (h *hub) hashFile(w http.ResponseWriter, r *http.Request, v viewer) {
+	abs, _, err := h.resolveFilePath(r.URL.Query().Get("path"), v)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	if st.IsDir() {
+		http.Error(w, "это каталог", http.StatusBadRequest)
+		return
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	defer f.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, f); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	jsonOut(w, map[string]any{
+		"path":     abs,
+		"size":     st.Size(),
+		"mod_time": st.ModTime().Unix(),
+		"sha256":   hex.EncodeToString(hasher.Sum(nil)),
+	})
+}
+
+func (h *hub) gcUploadsLocked(now time.Time) {
+	for id, u := range h.uploads {
+		if now.Sub(u.lastTouch) > 20*time.Minute {
+			_ = os.Remove(u.tmpPath)
+			delete(h.uploads, id)
+		}
+	}
+}
+
+func (h *hub) uploadInit(w http.ResponseWriter, r *http.Request, v viewer) {
+	if v.policy != nil && v.policy.ReadOnly {
+		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		return
+	}
+	var req struct {
+		Dir  string `json:"dir"`
+		Name string `json:"name"`
+		Size int64  `json:"size"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.Size < 0 || req.Size > maxChunkedUploadBytes {
+		http.Error(w, "недопустимый размер файла", http.StatusBadRequest)
+		return
+	}
+	dirAbs, home, err := h.resolveFilePath(req.Dir, v)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || !config.Valid(name) || len(name) > 255 {
+		http.Error(w, "недопустимое имя файла", http.StatusBadRequest)
+		return
+	}
+	dst := filepath.Join(dirAbs, name)
+	if isProtectedProvisionPath(dst) || (v.policy != nil && !pathAllowed(home, dst, v.policy.AllowedDirs)) {
+		http.Error(w, errForbiddenPath.Error(), http.StatusForbidden)
+		return
+	}
+	var rawID [16]byte
+	if _, err := rand.Read(rawID[:]); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	id := hex.EncodeToString(rawID[:])
+	tmp, err := os.CreateTemp(dirAbs, ".srv-chunk-"+id[:8]+"-*")
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	tmpPath := tmp.Name()
+	if req.Size > 0 {
+		if err := tmp.Truncate(req.Size); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			http.Error(w, "не удалось выделить место: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	_ = tmp.Close()
+
+	now := time.Now()
+	h.mu.Lock()
+	if h.uploads == nil {
+		h.uploads = map[string]*chunkedUpload{}
+	}
+	h.gcUploadsLocked(now)
+	h.uploads[id] = &chunkedUpload{
+		id:        id,
+		dir:       dirAbs,
+		dst:       dst,
+		tmpPath:   tmpPath,
+		size:      req.Size,
+		viewerID:  v.id,
+		createdAt: now,
+		lastTouch: now,
+	}
+	h.mu.Unlock()
+
+	jsonOut(w, map[string]any{
+		"upload_id":  id,
+		"chunk_size": defaultUploadChunkSize,
+	})
+}
+
+func (h *hub) writeUploadChunkData(uploadID string, offset int64, data []byte) error {
+	h.mu.Lock()
+	u := h.uploads[uploadID]
+	if u == nil {
+		h.mu.Unlock()
+		return errors.New("upload session not found")
+	}
+	tmpPath := u.tmpPath
+	size := u.size
+	u.lastTouch = time.Now()
+	h.mu.Unlock()
+
+	if offset < 0 || offset+int64(len(data)) > size {
+		return errors.New("chunk range out of bounds")
+	}
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteAt(data, offset)
+	return err
+}
+
+func (h *hub) uploadChunk(w http.ResponseWriter, r *http.Request, v viewer) {
+	if v.policy != nil && v.policy.ReadOnly {
+		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	offset, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+	if id == "" || err != nil || offset < 0 {
+		http.Error(w, "неверные параметры чанка", http.StatusBadRequest)
+		return
+	}
+	h.mu.Lock()
+	u := h.uploads[id]
+	if u == nil || u.viewerID != v.id {
+		h.mu.Unlock()
+		http.Error(w, "сессия загрузки не найдена", http.StatusNotFound)
+		return
+	}
+	h.mu.Unlock()
+
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxChunkBytes))
+	if err != nil {
+		http.Error(w, "ошибка чтения чанка: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := h.writeUploadChunkData(id, offset, data); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *hub) uploadCommit(w http.ResponseWriter, r *http.Request, v viewer) {
+	if v.policy != nil && v.policy.ReadOnly {
+		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		return
+	}
+	var req struct {
+		ID     string `json:"id"`
+		SHA256 string `json:"sha256,omitempty"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	h.mu.Lock()
+	u := h.uploads[req.ID]
+	if u == nil || u.viewerID != v.id {
+		h.mu.Unlock()
+		http.Error(w, "сессия загрузки не найдена", http.StatusNotFound)
+		return
+	}
+	delete(h.uploads, req.ID)
+	h.mu.Unlock()
+
+	if req.SHA256 != "" {
+		f, err := os.Open(u.tmpPath)
+		if err != nil {
+			_ = os.Remove(u.tmpPath)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		hasher := sha256.New()
+		_, copyErr := io.Copy(hasher, f)
+		_ = f.Close()
+		if copyErr != nil || !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), strings.TrimSpace(req.SHA256)) {
+			_ = os.Remove(u.tmpPath)
+			http.Error(w, "контрольная сумма SHA-256 не совпала", http.StatusConflict)
+			return
+		}
+	}
+	if err := os.Chmod(u.tmpPath, 0o644); err != nil {
+		_ = os.Remove(u.tmpPath)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := os.Rename(u.tmpPath, u.dst); err != nil {
+		_ = os.Remove(u.tmpPath)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	jsonOut(w, map[string]any{
+		"path": u.dst,
+		"name": filepath.Base(u.dst),
+		"size": u.size,
+	})
+}
+
+func (h *hub) uploadAbort(w http.ResponseWriter, r *http.Request, v viewer) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	h.mu.Lock()
+	u := h.uploads[id]
+	if u != nil && u.viewerID == v.id {
+		delete(h.uploads, id)
+	} else {
+		u = nil
+	}
+	h.mu.Unlock()
+	if u != nil {
+		_ = os.Remove(u.tmpPath)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *hub) issueP2PTicket(w http.ResponseWriter, r *http.Request, v viewer) {
+	var req struct {
+		Direction string `json:"direction"`
+		Path      string `json:"path"`
+		UploadID  string `json:"upload_id,omitempty"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if h.p2p == nil {
+		h.p2p = newQuicDataPlane(h)
+	}
+	switch req.Direction {
+	case "download":
+		abs, _, err := h.resolveFilePath(req.Path, v)
+		if err != nil {
+			writePathError(w, err)
+			return
+		}
+		st, err := os.Stat(abs)
+		if err != nil {
+			writePathError(w, err)
+			return
+		}
+		if st.IsDir() {
+			http.Error(w, "это каталог", http.StatusBadRequest)
+			return
+		}
+		tok, port, certHex, err := h.p2p.issueTicket(p2pTicket{
+			absPath:   abs,
+			direction: "download",
+			expiresAt: time.Now().Add(2 * time.Minute),
+		})
+		if err != nil {
+			http.Error(w, "p2p недоступен: "+err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		jsonOut(w, map[string]any{
+			"udp_port":    port,
+			"cert_sha256": certHex,
+			"ticket":      tok,
+			"size":        st.Size(),
+			"mod_time":    st.ModTime().Unix(),
+			"expires_in":  120,
+		})
+	case "upload":
+		if v.policy != nil && v.policy.ReadOnly {
+			http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+			return
+		}
+		h.mu.Lock()
+		u := h.uploads[req.UploadID]
+		if u == nil || u.viewerID != v.id {
+			h.mu.Unlock()
+			http.Error(w, "сессия загрузки не найдена", http.StatusNotFound)
+			return
+		}
+		size := u.size
+		h.mu.Unlock()
+		tok, port, certHex, err := h.p2p.issueTicket(p2pTicket{
+			direction: "upload",
+			uploadID:  req.UploadID,
+			readOnly:  v.policy != nil && v.policy.ReadOnly,
+			expiresAt: time.Now().Add(2 * time.Minute),
+		})
+		if err != nil {
+			http.Error(w, "p2p недоступен: "+err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		jsonOut(w, map[string]any{
+			"udp_port":    port,
+			"cert_sha256": certHex,
+			"ticket":      tok,
+			"size":        size,
+			"expires_in":  120,
+		})
+	default:
+		http.Error(w, "неверное направление", http.StatusBadRequest)
+	}
 }
 
 func (h *hub) previewFile(w http.ResponseWriter, r *http.Request, v viewer) {

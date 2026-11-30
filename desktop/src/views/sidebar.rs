@@ -1,7 +1,8 @@
-use gpui::{div, prelude::*, px, AnyElement, MouseButton, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, ExternalPaths, MouseButton, SharedString, Window};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
-use crate::client::SessionInfo;
+use crate::client::{FileListing, SessionInfo};
 use crate::config::Server;
 use crate::icons;
 use crate::theme;
@@ -11,6 +12,7 @@ pub enum SidebarSection {
     Servers,
     Personal,
     Team,
+    Files,
 }
 
 pub struct SidebarProps<'a> {
@@ -23,12 +25,18 @@ pub struct SidebarProps<'a> {
     pub servers_expanded: bool,
     pub personal_expanded: bool,
     pub team_expanded: bool,
+    pub show_files: bool,
+    pub files_expanded: bool,
+    pub files_loading: bool,
+    pub files_listing: Option<&'a FileListing>,
+    pub ui_scale: f32,
 }
 
 pub fn render_srv_mark(size_px: f32, color: gpui::Rgba) -> impl IntoElement {
     icons::icon(icons::SRV_MARK, size_px, color)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
     props: SidebarProps<'_>,
     on_select_server: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
@@ -38,6 +46,10 @@ pub fn render_sidebar(
     on_close_session: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
     on_new_session: impl Fn(&mut Window, &mut gpui::App) + 'static + Clone,
     on_toggle_section: impl Fn(SidebarSection, &mut Window, &mut gpui::App) + 'static + Clone,
+    on_nav_dir: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
+    on_open_file: impl Fn(String, bool, &mut Window, &mut gpui::App) + 'static + Clone,
+    on_download_file: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
+    on_drop_files: impl Fn(Vec<PathBuf>, String, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
     let active_sessions = props
         .sessions_by_server
@@ -65,6 +77,23 @@ pub fn render_sidebar(
     let tog_srv = on_toggle_section.clone();
     let tog_pers = on_toggle_section.clone();
     let tog_team = on_toggle_section.clone();
+    let tog_files = on_toggle_section.clone();
+    let sc = props.ui_scale;
+    let cur_file_dir = props
+        .files_listing
+        .map(|l| l.path.clone())
+        .unwrap_or_else(|| "~".into());
+    let parent_file_dir = props
+        .files_listing
+        .map(|l| l.parent.clone())
+        .unwrap_or_else(|| "~".into());
+    let file_entries = props
+        .files_listing
+        .map(|l| l.entries.clone())
+        .unwrap_or_default();
+    let nav_up_hdr = on_nav_dir.clone();
+    let drop_root_dir = cur_file_dir.clone();
+    let drop_root_cb = on_drop_files.clone();
 
     div()
         .w(px(240.0))
@@ -334,6 +363,188 @@ pub fn render_sidebar(
                                     }))
                             }),
                         ))
+                    })
+                })
+                // Section 4: FILES (always-visible Explorer filesystem + Drag & Drop!)
+                .when(props.show_files, |col| {
+                    let parent_up = parent_file_dir.clone();
+                    col.child(section_header(
+                        "FILES",
+                        Some(file_entries.len()),
+                        props.files_expanded,
+                        true,
+                        move |w, cx| tog_files(SidebarSection::Files, w, cx),
+                        Some((
+                            icons::ARROW_UP,
+                            Box::new(move |w: &mut Window, cx: &mut gpui::App| {
+                                nav_up_hdr(parent_up.clone(), w, cx)
+                            }),
+                        )),
+                    ))
+                    .when(props.files_expanded, |c| {
+                        let cur_dir_label = cur_file_dir.clone();
+                        c.child(
+                            div()
+                                .pb(px(8.0))
+                                .flex()
+                                .flex_col()
+                                .on_drop(move |paths: &ExternalPaths, w, cx| {
+                                    drop_root_cb(paths.paths().to_vec(), drop_root_dir.clone(), w, cx);
+                                })
+                                .child(
+                                    div()
+                                        .px(px(16.0))
+                                        .py(px(3.0))
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(theme::ui_px(10.0, sc))
+                                        .text_color(theme::ink_muted())
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(format!(
+                                            "{cur_dir_label}  (drop files)"
+                                        ))),
+                                )
+                                .when(props.files_loading, |el| {
+                                    el.child(
+                                        div()
+                                            .pl(px(20.0))
+                                            .py(px(4.0))
+                                            .text_size(theme::ui_px(11.5, sc))
+                                            .text_color(theme::ink_muted())
+                                            .child("Loading files..."),
+                                    )
+                                })
+                                .children(file_entries.into_iter().enumerate().map(|(fidx, entry)| {
+                                    let full = if cur_file_dir.ends_with('/') {
+                                        format!("{}{}", cur_file_dir, entry.name)
+                                    } else {
+                                        format!("{}/{}", cur_file_dir, entry.name)
+                                    };
+                                    let nav = on_nav_dir.clone();
+                                    let open_ed = on_open_file.clone();
+                                    let open_side = on_open_file.clone();
+                                    let dl = on_download_file.clone();
+                                    let drop_sub = on_drop_files.clone();
+                                    let p_click = full.clone();
+                                    let p_side = full.clone();
+                                    let p_dl = full.clone();
+                                    let p_drop = if entry.is_dir {
+                                        full
+                                    } else {
+                                        cur_file_dir.clone()
+                                    };
+                                    let is_dir = entry.is_dir;
+                                    let grp = SharedString::from(format!("sb-fgrp-{fidx}"));
+
+                                    div()
+                                        .id(SharedString::from(format!("sb-file-{fidx}")))
+                                        .group(grp.clone())
+                                        .relative()
+                                        .h(px((22.0 * sc).clamp(18.0, 28.0)))
+                                        .pl(px(18.0))
+                                        .pr(px(6.0))
+                                        .hover(|s| s.bg(theme::bg_elevated()))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .on_drop(move |paths: &ExternalPaths, w, cx| {
+                                            cx.stop_propagation();
+                                            drop_sub(paths.paths().to_vec(), p_drop.clone(), w, cx);
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            if is_dir {
+                                                nav(p_click.clone(), w, cx);
+                                            } else {
+                                                open_ed(p_click.clone(), false, w, cx);
+                                            }
+                                        })
+                                        .child(icons::icon(
+                                            if is_dir { icons::FOLDER } else { icons::FILE },
+                                            13.0,
+                                            if is_dir {
+                                                theme::folder_tint()
+                                            } else {
+                                                theme::ink_secondary()
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(theme::ui_px(12.0, sc))
+                                                .text_color(if is_dir {
+                                                    theme::ink_primary()
+                                                } else {
+                                                    theme::ink_secondary()
+                                                })
+                                                .child(SharedString::from(entry.name)),
+                                        )
+                                        .when(!is_dir, |row| {
+                                            row.child(
+                                                div()
+                                                    .absolute()
+                                                    .right(px(4.0))
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .pl(px(4.0))
+                                                    .bg(theme::bg_elevated())
+                                                    .invisible()
+                                                    .group_hover(grp, |s| s.visible())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
+                                                            .rounded(px(3.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| s.bg(theme::bg_input()))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, w, cx| {
+                                                                    cx.stop_propagation();
+                                                                    open_side(p_side.clone(), true, w, cx);
+                                                                },
+                                                            )
+                                                            .child(icons::icon(
+                                                                icons::SPLIT_HORIZONTAL,
+                                                                11.5,
+                                                                theme::ink_primary(),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
+                                                            .rounded(px(3.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| s.bg(theme::bg_input()))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, w, cx| {
+                                                                    cx.stop_propagation();
+                                                                    dl(p_dl.clone(), w, cx);
+                                                                },
+                                                            )
+                                                            .child(icons::icon(
+                                                                icons::CLOUD_DOWNLOAD,
+                                                                12.0,
+                                                                theme::accent_link(),
+                                                            )),
+                                                    ),
+                                            )
+                                        })
+                                })),
+                        )
                     })
                 }),
         )

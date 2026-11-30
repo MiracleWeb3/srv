@@ -35,6 +35,8 @@ pub const CLIPPY: &str = "icons/clippy.svg";
 pub const BELL: &str = "icons/bell.svg";
 pub const PLUG: &str = "icons/plug.svg";
 pub const PERSON: &str = "icons/person.svg";
+pub const SETTINGS_GEAR: &str = "icons/settings-gear.svg";
+pub const CLOUD_DOWNLOAD: &str = "icons/cloud-download.svg";
 
 pub const ALL_ICONS: &[&str] = &[
     SRV_MARK,
@@ -67,6 +69,8 @@ pub const ALL_ICONS: &[&str] = &[
     BELL,
     PLUG,
     PERSON,
+    SETTINGS_GEAR,
+    CLOUD_DOWNLOAD,
 ];
 
 pub fn icon(path: &'static str, size_px: f32, color: Rgba) -> Svg {
@@ -260,6 +264,18 @@ pub fn lookup_svg(path: &str) -> Option<&'static [u8]> {
         PERSON => Some(
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
   <path fill-rule="evenodd" clip-rule="evenodd" d="M8 2a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM6 5a2 2 0 1 1 4 0 2 2 0 0 1-4 0zm-3 8.5c0-2.485 2.239-4.5 5-4.5s5 2.015 5 4.5v.5h-1v-.5c0-1.93-1.79-3.5-4-3.5s-4 1.57-4 3.5v.5H3v-.5z"/>
+</svg>"##,
+        ),
+        // Codicon: settings-gear
+        SETTINGS_GEAR => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M9.1 4.4L8.6 2H7.4l-.5 2.4-.7.3-2-1.3-.9.8 1.3 2-.2.7-2.4.5v1.2l2.4.5.3.8-1.3 2 .8.8 2-1.3.8.3.4 2.3h1.2l.5-2.4.8-.3 2 1.3.8-.8-1.3-2 .3-.8 2.3-.4V7.4l-2.4-.5-.3-.8 1.3-2-.8-.8-2 1.3-.7-.2zM9.4 1l.5 2.4L12 2.1l2 2-1.4 2.1 2.4.4v2.8l-2.4.5L14 12l-2 2-2.1-1.4-.5 2.4H6.6l-.5-2.4L4 13.9l-2-2 1.4-2.1L1 9.4V6.6l2.4-.5L2.1 4l2-2 2.1 1.4.4-2.4h2.8zm.6 7c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zM8 9c.6 0 1-.4 1-1s-.4-1-1-1-1 .4-1 1 .4 1 1 1z"/>
+</svg>"##,
+        ),
+        // Codicon: cloud-download
+        CLOUD_DOWNLOAD => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M8.5 11.293V5h-1v6.293L5.354 9.146l-.708.708 3 3h.708l3-3-.708-.708L8.5 11.293zM4.5 11H4a3 3 0 0 1-.4-5.97A4.5 4.5 0 0 1 12.43 6H12.5a2.5 2.5 0 0 1 0 5h-1v-1h1a1.5 1.5 0 0 0 0-3h-.95l-.05-.5A3.5 3.5 0 0 0 4.56 5.8l-.14.48-.5.07A2 2 0 0 0 4 10h.5v1z"/>
 </svg>"##,
         ),
         _ => None,

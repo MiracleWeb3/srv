@@ -162,10 +162,32 @@ pub struct FilePreview {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct FileWriteResp {
+    #[allow(dead_code)]
     pub path: String,
     #[serde(default)]
     pub size: i64,
     #[serde(default)]
+    pub mod_time: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UploadInitResp {
+    pub upload_id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub chunk_size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct P2PTicketResp {
+    pub udp_port: u16,
+    pub cert_sha256: String,
+    pub ticket: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub size: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub mod_time: i64,
 }
 
@@ -426,9 +448,12 @@ impl NodeClient {
         &self.host
     }
 
-    #[allow(dead_code)]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn bearer_header(&self) -> String {
+        self.auth_header()
     }
 
     fn url(&self, path: &str) -> String {
@@ -781,6 +806,112 @@ impl NodeClient {
             .await?;
         Self::check_error(resp).await?;
         Ok(())
+    }
+
+    pub async fn head_download(&self, path: &str) -> Result<(u64, i64)> {
+        let mut url = Url::parse(&self.url("/api/files/download"))?;
+        url.query_pairs_mut().append_pair("path", path);
+        let resp = self
+            .http
+            .head(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        let size = resp
+            .headers()
+            .get("x-srv-file-size")
+            .or_else(|| resp.headers().get(reqwest::header::CONTENT_LENGTH))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| anyhow!("missing Content-Length on download HEAD"))?;
+        let mod_time = resp
+            .headers()
+            .get("x-srv-mod-time")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        Ok((size, mod_time))
+    }
+
+    pub async fn upload_init(&self, dir: &str, name: &str, size: u64) -> Result<UploadInitResp> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            dir: &'a str,
+            name: &'a str,
+            size: u64,
+        }
+        let resp = self
+            .http
+            .post(self.url("/api/files/upload-init"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body { dir, name, size })
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn upload_commit(&self, upload_id: &str, sha256: &str) -> Result<FileUploadResp> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            id: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            sha256: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.url("/api/files/upload-commit"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body {
+                id: upload_id,
+                sha256,
+            })
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn upload_abort(&self, upload_id: &str) -> Result<()> {
+        let mut url = Url::parse(&self.url("/api/files/upload-abort"))?;
+        url.query_pairs_mut().append_pair("id", upload_id);
+        let resp = self
+            .http
+            .delete(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        Self::check_error(resp).await?;
+        Ok(())
+    }
+
+    pub async fn request_p2p_ticket(
+        &self,
+        direction: &str,
+        path: &str,
+        upload_id: &str,
+    ) -> Result<P2PTicketResp> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            direction: &'a str,
+            path: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            upload_id: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.url("/api/files/p2p-ticket"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body {
+                direction,
+                path,
+                upload_id,
+            })
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
     }
 
     pub async fn list_dirs(&self, host: &str, path: &str) -> Result<FolderListing> {

@@ -2,8 +2,11 @@ mod client;
 mod config;
 mod icons;
 mod notifications;
+mod settings;
 mod terminal;
 mod theme;
+mod transfer;
+mod updater;
 mod views;
 
 use gpui::{

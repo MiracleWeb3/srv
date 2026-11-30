@@ -4,17 +4,26 @@ package web
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/quic-go/quic-go"
 	"srv.local/launcher/internal/config"
 )
 
@@ -255,5 +264,188 @@ func TestFilesWriteAndWatch(t *testing.T) {
 	ev3 := readEv()
 	if ev3.Type != "change" || !strings.Contains(ev3.Content, "edited by agent") {
 		t.Fatalf("atomic rename watch event = %+v", ev3)
+	}
+}
+
+func TestFilesChunkedUploadAndQuicP2P(t *testing.T) {
+	t.Setenv("SRV_P2P_UDP", "127.0.0.1:0")
+	allowed := t.TempDir()
+	cfg := settings{Domain: "example.test", Path: "panel", Key: "owner-secret-key-12345", Signing: "signing-secret-files-test-123456"}
+	h := newHub(config.Config{})
+	s := &server{cfg: cfg, h: h, failures: map[string]attempt{}, worker: true}
+	ts := httptest.NewServer(s.handler(false))
+	defer ts.Close()
+	s.cfg.Domain = strings.TrimPrefix(ts.URL, "http://")
+
+	// Prepare 512 KiB test payload across 8 parallel chunks.
+	payload := make([]byte, 512*1024)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) % 251)
+	}
+	wantSum := sha256.Sum256(payload)
+	wantHex := hex.EncodeToString(wantSum[:])
+
+	doJSON := func(method, route string, body any) *http.Response {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		r, err := http.NewRequest(method, ts.URL+"/"+route, bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", "Bearer "+cfg.Key)
+		r.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Init chunked upload.
+	resp := doJSON(http.MethodPost, "api/files/upload-init", map[string]any{
+		"dir":  allowed,
+		"name": "parallel.bin",
+		"size": len(payload),
+	})
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("upload-init = %d: %s", resp.StatusCode, string(b))
+	}
+	var initResp struct {
+		UploadID string `json:"upload_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&initResp); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	// 2. Upload 8 chunks concurrently out of order.
+	const chunkSz = 64 * 1024
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			off := idx * chunkSz
+			r, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/api/files/upload-chunk?id=%s&offset=%d", ts.URL, initResp.UploadID, off), bytes.NewReader(payload[off:off+chunkSz]))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			r.Header.Set("Authorization", "Bearer "+cfg.Key)
+		r.Header.Set("Content-Type", "application/json")
+			res, err := http.DefaultClient.Do(r)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			res.Body.Close()
+			if res.StatusCode != http.StatusNoContent {
+				errCh <- fmt.Errorf("chunk %d status %d", idx, res.StatusCode)
+			}
+		}(7 - i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// 3. Commit with SHA-256 verification.
+	resp = doJSON(http.MethodPost, "api/files/upload-commit", map[string]any{
+		"id":     initResp.UploadID,
+		"sha256": wantHex,
+	})
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("upload-commit = %d: %s", resp.StatusCode, string(b))
+	}
+	resp.Body.Close()
+
+	target := filepath.Join(allowed, "parallel.bin")
+	gotBytes, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("uploaded file mismatch err=%v len=%d", err, len(gotBytes))
+	}
+
+	// 4. HEAD download returns X-Srv-File-Size & Accept-Ranges.
+	headReq, _ := http.NewRequest(http.MethodHead, ts.URL+"/api/files/download?path="+url.QueryEscape(target), nil)
+	headReq.Header.Set("Authorization", "Bearer "+cfg.Key)
+	headResp, err := http.DefaultClient.Do(headReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || headResp.Header.Get("X-Srv-File-Size") != fmt.Sprintf("%d", len(payload)) {
+		t.Fatalf("HEAD download = %d size=%q", headResp.StatusCode, headResp.Header.Get("X-Srv-File-Size"))
+	}
+
+	// 5. Direct QUIC/UDP P2P download with pinned certificate verification.
+	resp = doJSON(http.MethodPost, "api/files/p2p-ticket", map[string]any{
+		"direction": "download",
+		"path":      target,
+	})
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("p2p-ticket = %d: %s", resp.StatusCode, string(b))
+	}
+	var ticketResp struct {
+		UDPPort    int    `json:"udp_port"`
+		CertSHA256 string `json:"cert_sha256"`
+		Ticket     string `json:"ticket"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ticketResp); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	tokBytes, err := hex.DecodeString(ticketResp.Ticket)
+	if err != nil || len(tokBytes) != 32 {
+		t.Fatalf("bad ticket: %v", err)
+	}
+	tlsConf := &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"srv-p2p-v1"},
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+			if hex.EncodeToString(sum[:]) != ticketResp.CertSHA256 {
+				return fmt.Errorf("cert pin mismatch")
+			}
+			return nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, fmt.Sprintf("127.0.0.1:%d", ticketResp.UDPPort), tlsConf, nil)
+	if err != nil {
+		t.Fatalf("quic dial: %v", err)
+	}
+	defer conn.CloseWithError(0, "done")
+
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	var hdr [p2pHeaderSize]byte
+	copy(hdr[0:4], p2pMagic)
+	hdr[4] = p2pOpRead
+	copy(hdr[5:37], tokBytes)
+	binary.LittleEndian.PutUint64(hdr[37:45], 64*1024)
+	binary.LittleEndian.PutUint32(hdr[45:49], 64*1024)
+	if _, err := stream.Write(hdr[:]); err != nil {
+		t.Fatal(err)
+	}
+	_ = stream.Close()
+	var status [1]byte
+	if _, err := io.ReadFull(stream, status[:]); err != nil || status[0] != 0 {
+		t.Fatalf("p2p status = %v err=%v", status, err)
+	}
+	gotChunk := make([]byte, 64*1024)
+	if _, err := io.ReadFull(stream, gotChunk); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotChunk, payload[64*1024:128*1024]) {
+		t.Fatalf("p2p chunk bytes mismatch")
 	}
 }

@@ -1,6 +1,6 @@
 use gpui::{
     div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, Pixels, SharedString, Window,
+    MouseButton, SharedString, Window,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,8 +15,13 @@ use crate::client::{
 use crate::config::{self, Config, Server};
 use crate::icons;
 use crate::notifications::{self, WaitingTracker};
+use crate::settings::{self, DesktopSettings};
 use crate::terminal::clipboard;
 use crate::theme;
+use crate::transfer::engine::{
+    self as transfer_engine, TransferDir, TransferItem, TransferState, TransferUpdate,
+};
+use crate::updater::{self, UpdateStatus};
 use crate::views::access::{
     self, AccessAction, AccessModalAction, AccessModalState,
 };
@@ -24,6 +29,7 @@ use crate::views::editor_pane::EditorPane;
 use crate::views::files_drawer::{self, FilesDrawerState};
 use crate::views::onboard::{self, OnboardState};
 use crate::views::palette::{self, PaletteAction, PaletteItem, PaletteState};
+use crate::views::settings_view::{self, SettingsAction};
 use crate::views::sidebar::{self, SidebarProps, SidebarSection};
 use crate::views::terminal_pane::TerminalPane;
 use crate::views::text_input::TextInput;
@@ -32,6 +38,7 @@ use crate::views::text_input::TextInput;
 pub enum ViewMode {
     Terminal,
     Access,
+    Settings,
 }
 
 enum TabKind {
@@ -86,10 +93,14 @@ impl OpenTab {
         }
     }
 
-    fn set_font_size(&self, size: Pixels, cx: &mut App) {
+    fn apply_settings(&self, s: &DesktopSettings, cx: &mut App) {
         match &self.kind {
-            TabKind::Terminal { pane, .. } => pane.update(cx, |p, cx| p.set_font_size(size, cx)),
-            TabKind::Editor { pane, .. } => pane.update(cx, |p, cx| p.set_font_size(size, cx)),
+            TabKind::Terminal { pane, .. } => pane.update(cx, |p, cx| {
+                p.set_font(px(s.terminal_font_size), s.terminal_font_family.clone(), cx)
+            }),
+            TabKind::Editor { pane, .. } => pane.update(cx, |p, cx| {
+                p.set_font(px(s.editor_font_size), s.editor_font_family.clone(), cx)
+            }),
         }
     }
 
@@ -136,12 +147,19 @@ pub struct Workspace {
     servers_expanded: bool,
     personal_expanded: bool,
     team_expanded: bool,
+    files_expanded: bool,
     split_enabled: bool,
     active_pane_secondary: bool,
     open_tabs: Vec<OpenTab>,
     primary_tab_idx: Option<usize>,
     secondary_tab_idx: Option<usize>,
-    font_size_px: f32,
+    settings: DesktopSettings,
+    settings_path: PathBuf,
+    transfers: Vec<TransferItem>,
+    next_transfer_id: u64,
+    transfer_tx: mpsc::UnboundedSender<TransferUpdate>,
+    transfers_open: bool,
+    update_status: UpdateStatus,
 
     composer_open: bool,
     composer_input: Entity<TextInput>,
@@ -232,6 +250,9 @@ impl Workspace {
         let onboard = OnboardState::new(cx);
         let access_modal = AccessModalState::new(cx);
         let root_focus = cx.focus_handle();
+        let settings_path = settings::default_path();
+        let desktop_settings = settings::load_or_default(&settings_path);
+        let (transfer_tx, mut transfer_rx) = mpsc::unbounded_channel::<TransferUpdate>();
 
         let mut ws = Self {
             config: cfg,
@@ -251,12 +272,19 @@ impl Workspace {
             servers_expanded: true,
             personal_expanded: true,
             team_expanded: true,
+            files_expanded: true,
             split_enabled: false,
             active_pane_secondary: false,
             open_tabs: Vec::new(),
             primary_tab_idx: None,
             secondary_tab_idx: None,
-            font_size_px: theme::DEFAULT_FONT_SIZE,
+            settings: desktop_settings,
+            settings_path,
+            transfers: Vec::new(),
+            next_transfer_id: 1,
+            transfer_tx,
+            transfers_open: false,
+            update_status: UpdateStatus::Idle,
             composer_open: false,
             composer_input,
             files_drawer,
@@ -271,8 +299,57 @@ impl Workspace {
             root_focus,
         };
 
+        cx.spawn(async move |this, cx| {
+            while let Some(upd) = transfer_rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    let mut finished_upload = false;
+                    if let Some(item) = ws.transfers.iter_mut().find(|t| t.id == upd.id) {
+                        if let Some(tr) = upd.transport {
+                            item.transport = tr;
+                        }
+                        item.bytes_done = upd.bytes_done;
+                        item.bytes_total = upd.bytes_total;
+                        item.speed_bps = upd.speed_bps;
+                        if item.state != TransferState::Done
+                            && upd.state == TransferState::Done
+                            && item.direction == TransferDir::Upload
+                        {
+                            finished_upload = true;
+                        }
+                        item.state = upd.state;
+                        item.error = upd.error;
+                    }
+                    if finished_upload {
+                        let cur_dir = ws
+                            .files_drawer
+                            .listing
+                            .as_ref()
+                            .map(|l| l.path.clone())
+                            .unwrap_or_else(|| "~".into());
+                        let host = ws.active_server.clone();
+                        ws.load_files(&host, &cur_dir, cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         ws.connect_all_nodes(cx);
         ws.start_stats_loop(cx);
+        ws.start_auto_update_loop(cx);
+        if ws.settings.show_files_in_explorer && !ws.active_server.is_empty() {
+            let host = ws.active_server.clone();
+            let dir = ws
+                .config
+                .server_by_host(&host)
+                .map(|s| s.default_dir())
+                .unwrap_or_else(|| "~".into());
+            ws.load_files(&host, &dir, cx);
+        }
         ws.root_focus.focus(window);
         ws
     }
@@ -502,18 +579,239 @@ impl Workspace {
             .and_then(|t| t.editor_pane())
     }
 
-    fn adjust_font_size(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
-        let next = match delta {
-            Some(d) => (self.font_size_px + d).clamp(theme::MIN_FONT_SIZE, theme::MAX_FONT_SIZE),
-            None => theme::DEFAULT_FONT_SIZE,
-        };
-        if (next - self.font_size_px).abs() < 0.01 {
+    fn save_and_apply_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings.clamp();
+        let _ = settings::save_atomic(&self.settings_path, &self.settings);
+        for tab in &self.open_tabs {
+            tab.apply_settings(&self.settings, cx);
+        }
+        cx.notify();
+    }
+
+    fn adjust_font_size(&mut self, delta: Option<f32>, ui_only: bool, cx: &mut Context<Self>) {
+        if ui_only {
+            self.settings.ui_scale = match delta {
+                Some(d) => self.settings.ui_scale + d,
+                None => 0.92,
+            };
+        } else if self.active_editor().is_some() {
+            self.settings.editor_font_size = match delta {
+                Some(d) => self.settings.editor_font_size + d,
+                None => theme::DEFAULT_FONT_SIZE,
+            };
+        } else {
+            self.settings.terminal_font_size = match delta {
+                Some(d) => self.settings.terminal_font_size + d,
+                None => theme::DEFAULT_FONT_SIZE,
+            };
+        }
+        self.save_and_apply_settings(cx);
+    }
+
+    fn handle_settings_action(&mut self, act: SettingsAction, cx: &mut Context<Self>) {
+        match act {
+            SettingsAction::UiScaleDelta(d) => self.settings.ui_scale += d,
+            SettingsAction::UiScaleReset => self.settings.ui_scale = 0.92,
+            SettingsAction::TerminalSizeDelta(d) => self.settings.terminal_font_size += d,
+            SettingsAction::EditorSizeDelta(d) => self.settings.editor_font_size += d,
+            SettingsAction::SetTerminalFont(f) => self.settings.terminal_font_family = f,
+            SettingsAction::SetEditorFont(f) => self.settings.editor_font_family = f,
+            SettingsAction::SetUiFont(f) => self.settings.ui_font_family = f,
+            SettingsAction::ToggleShowFilesInExplorer => {
+                self.settings.show_files_in_explorer = !self.settings.show_files_in_explorer;
+                if self.settings.show_files_in_explorer && self.files_drawer.listing.is_none() {
+                    let host = self.active_server.clone();
+                    self.load_files(&host, "~", cx);
+                }
+            }
+            SettingsAction::SetTransferStreams(n) => self.settings.transfer_streams = n,
+            SettingsAction::SetTransferChunkMb(n) => self.settings.transfer_chunk_mb = n,
+            SettingsAction::ToggleQuicP2P => {
+                self.settings.transfer_quic_p2p = !self.settings.transfer_quic_p2p;
+            }
+            SettingsAction::ToggleAutoUpdate => {
+                self.settings.auto_update = !self.settings.auto_update;
+            }
+            SettingsAction::CheckForUpdates => {
+                self.check_for_updates(cx);
+                return;
+            }
+            SettingsAction::RestartForUpdate => {
+                if let Err(e) = updater::restart_self() {
+                    self.update_status = UpdateStatus::Error(format!("Restart failed: {e}"));
+                    cx.notify();
+                }
+                return;
+            }
+            SettingsAction::Close => {
+                self.view_mode = ViewMode::Terminal;
+                cx.notify();
+                return;
+            }
+        }
+        self.save_and_apply_settings(cx);
+    }
+
+    fn start_auto_update_loop(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.auto_update {
             return;
         }
-        self.font_size_px = next;
-        let sz = px(next);
-        for tab in &self.open_tabs {
-            tab.set_font_size(sz, cx);
+        cx.spawn(async move |this, cx| {
+            // Delay initial check slightly so UI & terminal startup stay 0-contention.
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(4))
+                .await;
+            loop {
+                let should_check = this
+                    .update(cx, |ws, cx| {
+                        if ws.settings.auto_update
+                            && !matches!(
+                                ws.update_status,
+                                UpdateStatus::Checking | UpdateStatus::Applied { .. }
+                            )
+                        {
+                            ws.check_for_updates(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !should_check {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(4 * 3600))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_status, UpdateStatus::Checking) {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(updater::check_and_apply_self_update().await);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.update_status = match res {
+                        Ok(Some(asset)) => UpdateStatus::Applied { asset },
+                        Ok(None) => UpdateStatus::UpToDate,
+                        Err(e) => UpdateStatus::Error(e.to_string()),
+                    };
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_file_download(&mut self, server_host: &str, remote_path: String, cx: &mut Context<Self>) {
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            return;
+        };
+        let fname = remote_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download.bin")
+            .to_string();
+        let local_target = self.settings.resolved_download_dir().join(&fname);
+        let id = self.next_transfer_id;
+        self.next_transfer_id += 1;
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.transfers.insert(
+            0,
+            TransferItem {
+                id,
+                name: fname,
+                direction: TransferDir::Download,
+                transport: "starting...".into(),
+                bytes_done: 0,
+                bytes_total: 0,
+                speed_bps: 0.0,
+                state: TransferState::Running,
+                error: None,
+                local_path: local_target.clone(),
+                remote_path: remote_path.clone(),
+                cancel_flag: cancel_flag.clone(),
+            },
+        );
+        self.transfers.truncate(16);
+        transfer_engine::spawn_download(
+            self.rt.handle(),
+            id,
+            client,
+            remote_path,
+            local_target,
+            self.settings.clone(),
+            cancel_flag,
+            self.transfer_tx.clone(),
+        );
+        cx.notify();
+    }
+
+    fn start_files_upload(
+        &mut self,
+        server_host: &str,
+        paths: Vec<PathBuf>,
+        remote_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            return;
+        };
+        for local_path in paths {
+            if !local_path.is_file() {
+                continue;
+            }
+            let fname = local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("upload.bin")
+                .to_string();
+            let id = self.next_transfer_id;
+            self.next_transfer_id += 1;
+            let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let rpath = if remote_dir.ends_with('/') {
+                format!("{remote_dir}{fname}")
+            } else {
+                format!("{remote_dir}/{fname}")
+            };
+            self.transfers.insert(
+                0,
+                TransferItem {
+                    id,
+                    name: fname,
+                    direction: TransferDir::Upload,
+                    transport: "starting...".into(),
+                    bytes_done: 0,
+                    bytes_total: std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0),
+                    speed_bps: 0.0,
+                    state: TransferState::Running,
+                    error: None,
+                    local_path: local_path.clone(),
+                    remote_path: rpath,
+                    cancel_flag: cancel_flag.clone(),
+                },
+            );
+            self.transfers.truncate(16);
+            transfer_engine::spawn_upload(
+                self.rt.handle(),
+                id,
+                client.clone(),
+                local_path,
+                remote_dir.clone(),
+                self.settings.clone(),
+                cancel_flag,
+                self.transfer_tx.clone(),
+                None,
+            );
         }
         cx.notify();
     }
@@ -565,8 +863,11 @@ impl Workspace {
         let host = server_host.to_string();
         let sid = session.id.clone();
         let dir_for_files = session.dir.clone();
-        let font_sz = px(self.font_size_px);
-        let pane = cx.new(|cx| TerminalPane::new(host.clone(), session, client, rt_handle, font_sz, cx));
+        let font_sz = px(self.settings.terminal_font_size);
+        let font_fam = self.settings.terminal_font_family.clone();
+        let pane = cx.new(|cx| {
+            TerminalPane::new(host.clone(), session, client, rt_handle, font_sz, font_fam, cx)
+        });
         let idx = self.open_tabs.len();
         self.open_tabs.push(OpenTab {
             server_host: host,
@@ -583,7 +884,7 @@ impl Workspace {
             self.primary_tab_idx = Some(idx);
             self.active_pane_secondary = false;
         }
-        if self.files_drawer.open {
+        if self.files_drawer.open || self.settings.show_files_in_explorer {
             self.load_files(server_host, &dir_for_files, cx);
         }
         cx.notify();
@@ -621,8 +922,11 @@ impl Workspace {
         };
         let rt_handle = self.rt.handle().clone();
         let host = server_host.to_string();
-        let font_sz = px(self.font_size_px);
-        let pane = cx.new(|cx| EditorPane::new(host.clone(), path.clone(), client, rt_handle, font_sz, cx));
+        let font_sz = px(self.settings.editor_font_size);
+        let font_fam = self.settings.editor_font_family.clone();
+        let pane = cx.new(|cx| {
+            EditorPane::new(host.clone(), path.clone(), client, rt_handle, font_sz, font_fam, cx)
+        });
         let idx = self.open_tabs.len();
         self.open_tabs.push(OpenTab {
             server_host: host,
@@ -1737,19 +2041,37 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if (mods.control || mods.platform) && !mods.alt && key == "," {
+            cx.stop_propagation();
+            self.view_mode = if self.view_mode == ViewMode::Settings {
+                ViewMode::Terminal
+            } else {
+                ViewMode::Settings
+            };
+            cx.notify();
+            return;
+        }
         if (mods.control || mods.platform) && !mods.alt && (key == "=" || key == "+") {
             cx.stop_propagation();
-            self.adjust_font_size(Some(0.5), cx);
+            self.adjust_font_size(
+                Some(if mods.shift { 0.05 } else { 0.5 }),
+                mods.shift,
+                cx,
+            );
             return;
         }
         if (mods.control || mods.platform) && !mods.alt && key == "-" {
             cx.stop_propagation();
-            self.adjust_font_size(Some(-0.5), cx);
+            self.adjust_font_size(
+                Some(if mods.shift { -0.05 } else { -0.5 }),
+                mods.shift,
+                cx,
+            );
             return;
         }
         if (mods.control || mods.platform) && !mods.alt && key == "0" {
             cx.stop_propagation();
-            self.adjust_font_size(None, cx);
+            self.adjust_font_size(None, mods.shift, cx);
             return;
         }
         if (mods.control || mods.platform) && !mods.alt && key == "b" {
@@ -2111,7 +2433,7 @@ impl Workspace {
                         }),
                     )),
             )
-            // Bottom utility icons (New Session + Add Server)
+            // Bottom utility icons (New Session + Add Server + Settings Gear 1:1 VS Code)
             .child(
                 div()
                     .w_full()
@@ -2134,6 +2456,20 @@ impl Workspace {
                             ws.onboard.reset(cx);
                             ws.onboard.open = true;
                             ws.onboard.target_input.read(cx).focus_handle.focus(window);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(activity_bar_item(
+                        "act-settings",
+                        icons::SETTINGS_GEAR,
+                        self.view_mode == ViewMode::Settings,
+                        None,
+                        cx.listener(|ws, _, _, cx| {
+                            ws.view_mode = if ws.view_mode == ViewMode::Settings {
+                                ViewMode::Terminal
+                            } else {
+                                ViewMode::Settings
+                            };
                             cx.notify();
                         }),
                     )),
@@ -2795,10 +3131,55 @@ impl Workspace {
             format!("Ln {}, Col {}", e.cursor_line + 1, e.cursor_col + 1)
         });
         let font_label = if editor_pos.is_some() {
-            format!("Monocraft {:.1}px", self.font_size_px)
+            format!(
+                "{} {:.1}px",
+                self.settings.editor_font_family, self.settings.editor_font_size
+            )
         } else {
-            format!("SF Mono {:.1}px", self.font_size_px)
+            format!(
+                "{} {:.1}px · UI {}%",
+                self.settings.terminal_font_family,
+                self.settings.terminal_font_size,
+                (self.settings.ui_scale * 100.0).round() as i32
+            )
         };
+        let active_transfer_label = self
+            .transfers
+            .iter()
+            .find(|t| t.state == TransferState::Running)
+            .map(|t| {
+                let arrow = if t.direction == TransferDir::Download {
+                    "↓"
+                } else {
+                    "↑"
+                };
+                format!(
+                    "{arrow} {} {:.0}% · {} ({})",
+                    t.name,
+                    t.progress() * 100.0,
+                    transfer_engine::format_speed(t.speed_bps),
+                    t.transport
+                )
+            })
+            .or_else(|| {
+                self.transfers.first().map(|t| {
+                    let arrow = if t.direction == TransferDir::Download {
+                        "↓"
+                    } else {
+                        "↑"
+                    };
+                    match t.state {
+                        TransferState::Done => format!(
+                            "{arrow} {} done ({})",
+                            t.name,
+                            transfer_engine::format_speed(t.speed_bps)
+                        ),
+                        TransferState::Failed => format!("{arrow} {} failed", t.name),
+                        TransferState::Cancelled => format!("{arrow} {} cancelled", t.name),
+                        TransferState::Running => String::new(),
+                    }
+                })
+            });
 
         div()
             .h(px(22.0))
@@ -2922,6 +3303,69 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(2.0))
+                    .when_some(
+                        match &self.update_status {
+                            UpdateStatus::Applied { .. } => Some("Update ready — Restart"),
+                            _ => None,
+                        },
+                        |el, upd_txt| {
+                            el.child(
+                                div()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .bg(theme::ready_tint())
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::ready())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|ws, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Err(e) = updater::restart_self() {
+                                                ws.update_status = UpdateStatus::Error(e.to_string());
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(upd_txt),
+                            )
+                        },
+                    )
+                    .when_some(active_transfer_label, |el, xfer_txt| {
+                        el.child(
+                            div()
+                                .h_full()
+                                .px(px(8.0))
+                                .bg(if self.transfers_open {
+                                    theme::bg_list_active()
+                                } else {
+                                    theme::bg_rail()
+                                })
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(px(10.0))
+                                .text_color(theme::ready())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|ws, _, _, cx| {
+                                        cx.stop_propagation();
+                                        ws.transfers_open = !ws.transfers_open;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(SharedString::from(xfer_txt)),
+                        )
+                    })
                     .when_some(editor_pos, |el, pos| {
                         el.child(
                             div()
@@ -2952,7 +3396,12 @@ impl Workspace {
                                 MouseButton::Left,
                                 cx.listener(|ws, _, _, cx| {
                                     cx.stop_propagation();
-                                    ws.adjust_font_size(None, cx);
+                                    ws.view_mode = if ws.view_mode == ViewMode::Settings {
+                                        ViewMode::Terminal
+                                    } else {
+                                        ViewMode::Settings
+                                    };
+                                    cx.notify();
                                 }),
                             )
                             .child(SharedString::from(font_label)),
@@ -3462,8 +3911,55 @@ impl Render for Workspace {
                     SidebarSection::Servers => ws.servers_expanded = !ws.servers_expanded,
                     SidebarSection::Personal => ws.personal_expanded = !ws.personal_expanded,
                     SidebarSection::Team => ws.team_expanded = !ws.team_expanded,
+                    SidebarSection::Files => {
+                        ws.files_expanded = !ws.files_expanded;
+                        if ws.files_expanded && ws.files_drawer.listing.is_none() {
+                            let host = ws.active_server.clone();
+                            ws.load_files(&host, "~", cx);
+                        }
+                    }
                 }
                 cx.notify();
+            });
+        };
+        let e8 = ws_entity.clone();
+        let on_sb_nav_dir = move |path: String, _w: &mut Window, cx: &mut App| {
+            e8.update(cx, |ws, cx| {
+                let host = ws
+                    .active_session_info(cx)
+                    .map(|(h, _, _)| h)
+                    .unwrap_or_else(|| ws.active_server.clone());
+                ws.load_files(&host, &path, cx);
+            });
+        };
+        let e9 = ws_entity.clone();
+        let on_sb_open_file = move |path: String, to_side: bool, w: &mut Window, cx: &mut App| {
+            e9.update(cx, |ws, cx| {
+                let host = ws
+                    .active_session_info(cx)
+                    .map(|(h, _, _)| h)
+                    .unwrap_or_else(|| ws.active_server.clone());
+                ws.open_editor_tab(&host, path, to_side, w, cx);
+            });
+        };
+        let e10 = ws_entity.clone();
+        let on_sb_download = move |path: String, _w: &mut Window, cx: &mut App| {
+            e10.update(cx, |ws, cx| {
+                let host = ws
+                    .active_session_info(cx)
+                    .map(|(h, _, _)| h)
+                    .unwrap_or_else(|| ws.active_server.clone());
+                ws.start_file_download(&host, path, cx);
+            });
+        };
+        let e11 = ws_entity.clone();
+        let on_sb_drop = move |paths: Vec<PathBuf>, dir: String, _w: &mut Window, cx: &mut App| {
+            e11.update(cx, |ws, cx| {
+                let host = ws
+                    .active_session_info(cx)
+                    .map(|(h, _, _)| h)
+                    .unwrap_or_else(|| ws.active_server.clone());
+                ws.start_files_upload(&host, paths, dir, cx);
             });
         };
 
@@ -3479,6 +3975,11 @@ impl Render for Workspace {
                     servers_expanded: self.servers_expanded,
                     personal_expanded: self.personal_expanded,
                     team_expanded: self.team_expanded,
+                    show_files: self.settings.show_files_in_explorer,
+                    files_expanded: self.files_expanded,
+                    files_loading: self.files_drawer.loading,
+                    files_listing: self.files_drawer.listing.as_ref(),
+                    ui_scale: self.settings.ui_scale,
                 },
                 on_select_server,
                 on_open_onboard,
@@ -3487,13 +3988,26 @@ impl Render for Workspace {
                 on_close_session,
                 on_new_session,
                 on_toggle_section,
+                on_sb_nav_dir,
+                on_sb_open_file,
+                on_sb_download,
+                on_sb_drop,
             ))
         } else {
             None
         };
 
-        // Main center content: either Access Control view OR VS Code Editor/Terminal Stage
-        let main_area: AnyElement = if self.view_mode == ViewMode::Access {
+        // Main center content: Settings OR Access Control OR VS Code Editor/Terminal Stage
+        let main_area: AnyElement = if self.view_mode == ViewMode::Settings {
+            let es = ws_entity.clone();
+            settings_view::render_settings_view(
+                &self.settings,
+                &self.update_status,
+                move |act, _, cx| {
+                    es.update(cx, |ws, cx| ws.handle_settings_action(act, cx));
+                },
+            )
+        } else if self.view_mode == ViewMode::Access {
             let node_servers: Vec<Server> = self
                 .config
                 .servers
@@ -3571,6 +4085,8 @@ impl Render for Workspace {
             let drawer_el = if self.files_drawer.open {
                 let f1 = ws_entity.clone();
                 let f2 = ws_entity.clone();
+                let f_dl = ws_entity.clone();
+                let f_drop = ws_entity.clone();
                 let f3 = ws_entity.clone();
                 let f4 = ws_entity.clone();
                 let f5 = ws_entity.clone();
@@ -3596,6 +4112,24 @@ impl Render for Workspace {
                                 .map(|(h, _, _)| h)
                                 .unwrap_or_else(|| ws.active_server.clone());
                             ws.open_editor_tab(&host, path, to_side, w, cx);
+                        });
+                    },
+                    move |path, _, cx| {
+                        f_dl.update(cx, |ws, cx| {
+                            let host = ws
+                                .active_session_info(cx)
+                                .map(|(h, _, _)| h)
+                                .unwrap_or_else(|| ws.active_server.clone());
+                            ws.start_file_download(&host, path, cx);
+                        });
+                    },
+                    move |paths, dir, _, cx| {
+                        f_drop.update(cx, |ws, cx| {
+                            let host = ws
+                                .active_session_info(cx)
+                                .map(|(h, _, _)| h)
+                                .unwrap_or_else(|| ws.active_server.clone());
+                            ws.start_files_upload(&host, paths, dir, cx);
                         });
                     },
                     move |path, _, cx| {
@@ -3961,6 +4495,143 @@ impl Render for Workspace {
             None
         };
 
+        let transfers_popover = if self.transfers_open && !self.transfers.is_empty() {
+            let items = self.transfers.clone();
+            Some(
+                div()
+                    .absolute()
+                    .bottom(px(28.0))
+                    .right(px(12.0))
+                    .w(px(390.0))
+                    .max_h(px(300.0))
+                    .bg(theme::bg_rail())
+                    .border_1()
+                    .border_color(theme::border_widget())
+                    .rounded(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .border_b_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink_bright())
+                                    .child("FILE TRANSFERS"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::ink_muted())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|ws, _, _, cx| {
+                                            ws.transfers_open = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Close"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("transfers-list")
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(items.into_iter().map(|t| {
+                                let pct = (t.progress() * 100.0).round() as i32;
+                                let arrow = if t.direction == TransferDir::Download {
+                                    "↓"
+                                } else {
+                                    "↑"
+                                };
+                                let cf = t.cancel_flag.clone();
+                                let is_running = t.state == TransferState::Running;
+                                let sub = if let Some(err) = t.error {
+                                    err
+                                } else {
+                                    format!(
+                                        "{} · {} / {} · {}",
+                                        t.transport,
+                                        files_drawer::format_size(t.bytes_done as i64),
+                                        files_drawer::format_size(t.bytes_total as i64),
+                                        transfer_engine::format_speed(t.speed_bps)
+                                    )
+                                };
+                                div()
+                                    .p(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(theme::bg_canvas())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme::ink_primary())
+                                                    .child(SharedString::from(format!(
+                                                        "{arrow} {} ({pct}%)",
+                                                        t.name
+                                                    ))),
+                                            )
+                                            .when(is_running, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(2.0))
+                                                        .bg(theme::danger_tint())
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme::danger())
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            move |_, _, _| {
+                                                                cf.store(
+                                                                    true,
+                                                                    std::sync::atomic::Ordering::Relaxed,
+                                                                );
+                                                            },
+                                                        )
+                                                        .child("Cancel"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(px(9.5))
+                                            .text_color(theme::ink_muted())
+                                            .child(SharedString::from(sub)),
+                                    )
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let ui_font_fam: SharedString = self.settings.ui_font_family.clone().into();
         // 1:1 VS Code Workbench Frame:
         // Title Bar (35px) -> [Activity Bar (48px) | Primary Side Bar (240px) | Editor Stage | Secondary Side Bar] -> Status Bar (22px)
         div()
@@ -3971,7 +4642,7 @@ impl Render for Workspace {
             .size_full()
             .bg(theme::bg_rail())
             .text_color(theme::ink_primary())
-            .font_family(theme::ui_font_family())
+            .font_family(ui_font_fam)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -3988,6 +4659,7 @@ impl Render for Workspace {
                     .child(main_area),
             )
             .child(self.render_status_bar(cx))
+            .when_some(transfers_popover, |root, p| root.child(p))
             .when_some(preview_modal, |root, m| root.child(m))
             .when_some(onboard_modal, |root, m| root.child(m))
             .when_some(invite_modal, |root, m| root.child(m))

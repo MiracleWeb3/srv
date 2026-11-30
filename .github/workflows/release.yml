@@ -71,4 +71,5 @@ jobs:
         run: |
           mkdir -p dist
           cp "desktop/target/${{ matrix.triple }}/release/srv-desktop${{ matrix.ext }}" "dist/${{ matrix.asset }}"
-          gh release upload latest "dist/${{ matrix.asset }}" --clobber
+          (cd dist && (sha256sum "${{ matrix.asset }}" 2>/dev/null || shasum -a 256 "${{ matrix.asset }}") > "${{ matrix.asset }}.sha256")
+          gh release upload latest "dist/${{ matrix.asset }}" "dist/${{ matrix.asset }}.sha256" --clobber

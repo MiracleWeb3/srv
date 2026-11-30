@@ -189,11 +189,17 @@ pub fn xterm_256_rgb(idx: u8) -> (u8, u8, u8) {
     (gray, gray, gray)
 }
 
-pub fn mono_font(bold: bool, italic: bool) -> Font {
+pub fn mono_font_with_family(family: &str, bold: bool, italic: bool) -> Font {
+    let primary = if family.trim().is_empty() {
+        "SFMono Nerd Font"
+    } else {
+        family.trim()
+    };
     Font {
-        family: "SFMono Nerd Font".into(),
+        family: primary.to_string().into(),
         features: Default::default(),
         fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "SFMono Nerd Font".into(),
             "JetBrainsMono Nerd Font Mono".into(),
             "FiraCode Nerd Font Mono".into(),
             "DejaVu Sans Mono".into(),
@@ -213,14 +219,25 @@ pub fn mono_font(bold: bool, italic: bool) -> Font {
     }
 }
 
+#[allow(dead_code)]
+pub fn mono_font(bold: bool, italic: bool) -> Font {
+    mono_font_with_family("SFMono Nerd Font", bold, italic)
+}
+
+pub fn ui_px(base: f32, scale: f32) -> Pixels {
+    px((base * scale).clamp(8.5, 22.0))
+}
+
 pub fn mono_font_family() -> &'static str {
     "SFMono Nerd Font"
 }
 
+#[allow(dead_code)]
 pub fn code_font_family() -> &'static str {
     "Monocraft"
 }
 
+#[allow(dead_code)]
 pub fn ui_font_family() -> &'static str {
     "Inter"
 }
@@ -230,7 +247,9 @@ pub fn term_font_size() -> Pixels {
     px(10.5)
 }
 
+#[allow(dead_code)]
 pub const MIN_FONT_SIZE: f32 = 7.0;
+#[allow(dead_code)]
 pub const MAX_FONT_SIZE: f32 = 20.0;
 pub const DEFAULT_FONT_SIZE: f32 = 10.5;
 

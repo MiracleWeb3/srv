@@ -3,6 +3,7 @@ pub mod editor_pane;
 pub mod files_drawer;
 pub mod onboard;
 pub mod palette;
+pub mod settings_view;
 pub mod sidebar;
 pub mod terminal_pane;
 pub mod text_input;

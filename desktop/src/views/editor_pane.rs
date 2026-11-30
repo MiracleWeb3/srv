@@ -351,6 +351,7 @@ pub struct EditorPane {
     pub search_idx: usize,
 
     pub font_size: Pixels,
+    pub font_family: String,
     pub status_toast: Option<(String, bool)>,
     pub focus_handle: FocusHandle,
 }
@@ -362,6 +363,7 @@ impl EditorPane {
         client: NodeClient,
         rt: Handle,
         font_size: Pixels,
+        font_family: String,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -397,6 +399,7 @@ impl EditorPane {
             search_matches: Vec::new(),
             search_idx: 0,
             font_size,
+            font_family,
             status_toast: None,
             focus_handle,
         };
@@ -413,9 +416,10 @@ impl EditorPane {
             .to_string()
     }
 
-    pub fn set_font_size(&mut self, size: Pixels, cx: &mut Context<Self>) {
-        if self.font_size != size {
+    pub fn set_font(&mut self, size: Pixels, family: String, cx: &mut Context<Self>) {
+        if self.font_size != size || self.font_family != family {
             self.font_size = size;
+            self.font_family = family;
             cx.notify();
         }
     }
@@ -706,7 +710,7 @@ impl EditorPane {
         // Let workspace-level shortcuts bubble up.
         if (mods.control || mods.platform)
             && !mods.alt
-            && matches!(key.as_str(), "k" | "b" | "d" | "\\" | "n" | "=" | "+" | "-" | "0")
+            && matches!(key.as_str(), "k" | "b" | "d" | "\\" | "n" | "=" | "+" | "-" | "0" | ",")
         {
             return;
         }
@@ -999,6 +1003,7 @@ impl Render for EditorPane {
         let line_count = self.lines.len();
         let line_h = px((f32::from(self.font_size) * 1.42).round().max(14.0));
         let font_sz = self.font_size;
+        let font_fam: SharedString = self.font_family.clone().into();
         let ext = file_extension(&self.path).to_string();
         let cur_line = self.cursor_line;
         let cur_col = self.cursor_col;
@@ -1214,7 +1219,7 @@ impl Render for EditorPane {
                                 .items_center()
                                 .whitespace_nowrap()
                                 .overflow_hidden()
-                                .font_family(theme::code_font_family())
+                                .font_family(font_fam.clone())
                                 .text_size(font_sz);
 
                             if is_cur && focused {

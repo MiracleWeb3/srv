@@ -22,6 +22,7 @@ struct BgSpan {
 #[derive(Default)]
 pub struct RowShapeCache {
     font_size_bits: u32,
+    font_family: String,
     cell_width: Pixels,
     line_height: Pixels,
     rows: Vec<Option<(u64, ShapedLine)>>,
@@ -30,6 +31,7 @@ pub struct RowShapeCache {
 impl RowShapeCache {
     pub fn invalidate(&mut self) {
         self.font_size_bits = 0;
+        self.font_family.clear();
         self.rows.clear();
     }
 }
@@ -74,17 +76,20 @@ pub struct TerminalElement {
     snapshot: Arc<TerminalSnapshot>,
     prediction: PredictionState,
     font_size: Pixels,
+    font_family: String,
     row_cache: Rc<RefCell<RowShapeCache>>,
     focused: bool,
     on_resize: Option<Rc<dyn Fn(usize, usize)>>,
 }
 
 impl TerminalElement {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: impl Into<ElementId>,
         snapshot: Arc<TerminalSnapshot>,
         prediction: PredictionState,
         font_size: Pixels,
+        font_family: String,
         row_cache: Rc<RefCell<RowShapeCache>>,
         focused: bool,
         on_resize: Option<Rc<dyn Fn(usize, usize)>>,
@@ -94,6 +99,7 @@ impl TerminalElement {
             snapshot,
             prediction,
             font_size,
+            font_family,
             row_cache,
             focused,
             on_resize,
@@ -150,8 +156,8 @@ impl Element for TerminalElement {
         let font_bits = f32::from(self.font_size).to_bits();
 
         let mut cache = self.row_cache.borrow_mut();
-        if cache.font_size_bits != font_bits {
-            let base_font = theme::mono_font(false, false);
+        if cache.font_size_bits != font_bits || cache.font_family != self.font_family {
+            let base_font = theme::mono_font_with_family(&self.font_family, false, false);
             let sample = "MMMMMMMMMM";
             let sample_run = TextRun {
                 len: sample.len(),
@@ -170,6 +176,7 @@ impl Element for TerminalElement {
             cache.cell_width = (shaped_sample.width / 10.0).max(px(5.0));
             cache.line_height = px((f32::from(self.font_size) * 1.30).round().max(11.0));
             cache.font_size_bits = font_bits;
+            cache.font_family = self.font_family.clone();
             cache.rows.clear();
         }
         if cache.rows.len() != self.snapshot.rows_data.len() {
@@ -269,7 +276,7 @@ impl Element for TerminalElement {
                 } else {
                     if let Some(prev) = current_style.take() {
                         if current_byte_len > 0 {
-                            runs.push(make_text_run(prev, current_byte_len));
+                            runs.push(make_text_run(&self.font_family, prev, current_byte_len));
                         }
                     }
                     text.push(ch);
@@ -279,7 +286,7 @@ impl Element for TerminalElement {
             }
             if let Some(prev) = current_style {
                 if current_byte_len > 0 {
-                    runs.push(make_text_run(prev, current_byte_len));
+                    runs.push(make_text_run(&self.font_family, prev, current_byte_len));
                 }
             }
 
@@ -394,11 +401,11 @@ impl Element for TerminalElement {
     }
 }
 
-fn make_text_run(style: CellStyle, len: usize) -> TextRun {
+fn make_text_run(font_family: &str, style: CellStyle, len: usize) -> TextRun {
     let fg = theme::hsla_from_rgb(style.fg.0, style.fg.1, style.fg.2);
     TextRun {
         len,
-        font: theme::mono_font(style.bold, style.italic),
+        font: theme::mono_font_with_family(font_family, style.bold, style.italic),
         color: fg,
         background_color: None,
         underline: if style.underline {

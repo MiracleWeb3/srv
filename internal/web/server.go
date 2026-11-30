@@ -444,8 +444,11 @@ func (s *server) handler(private bool) http.Handler {
 		}
 		parts := strings.Split(route, "/")
 		isFilesRoute := parts[0] == "files" && (len(parts) == 1 && (r.Method == http.MethodGet || r.Method == http.MethodDelete) ||
-			len(parts) == 2 && ((parts[1] == "download" || parts[1] == "preview" || parts[1] == "watch") && r.Method == http.MethodGet ||
-				(parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write") && r.Method == http.MethodPost))
+			len(parts) == 2 && (((parts[1] == "download" && (r.Method == http.MethodGet || r.Method == http.MethodHead)) ||
+				((parts[1] == "preview" || parts[1] == "watch" || parts[1] == "hash") && r.Method == http.MethodGet)) ||
+				((parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write" || parts[1] == "upload-init" || parts[1] == "upload-commit" || parts[1] == "p2p-ticket") && r.Method == http.MethodPost) ||
+				(parts[1] == "upload-chunk" && r.Method == http.MethodPut) ||
+				(parts[1] == "upload-abort" && r.Method == http.MethodDelete)))
 		isStatsRoute := route == "system/stats" && r.Method == http.MethodGet && role == "owner"
 		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isStatsRoute || isAdminRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {

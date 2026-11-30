@@ -1,4 +1,7 @@
-use gpui::{div, prelude::*, px, AnyElement, Context, Entity, MouseButton, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, Entity, ExternalPaths, MouseButton, SharedString,
+    Window,
+};
 
 use crate::client::{FileListing, FilePreview};
 use crate::icons;
@@ -42,10 +45,13 @@ pub fn format_size(bytes: i64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_files_drawer(
     state: &FilesDrawerState,
     on_navigate: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
     on_open_editor: impl Fn(String, bool, &mut Window, &mut gpui::App) + 'static + Clone,
+    on_download: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
+    on_drop_files: impl Fn(Vec<std::path::PathBuf>, String, &mut Window, &mut gpui::App) + 'static + Clone,
     on_insert_path: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
     on_delete: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
     on_toggle_upload: impl Fn(&mut Window, &mut gpui::App) + 'static + Clone,
@@ -71,6 +77,8 @@ pub fn render_files_drawer(
         .map(|l| l.entries.clone())
         .unwrap_or_default();
 
+    let drop_dir = cur_path.clone();
+    let drop_cb = on_drop_files.clone();
     div()
         .w(px(268.0))
         .h_full()
@@ -80,6 +88,9 @@ pub fn render_files_drawer(
         .flex()
         .flex_col()
         .overflow_hidden()
+        .on_drop(move |paths: &ExternalPaths, w, cx| {
+            drop_cb(paths.paths().to_vec(), drop_dir.clone(), w, cx);
+        })
         // VS Code Secondary Side Bar Header (35px)
         .child(
             div()
@@ -225,10 +236,12 @@ pub fn render_files_drawer(
                     let nav = on_navigate.clone();
                     let open_ed = on_open_editor.clone();
                     let open_side = on_open_editor.clone();
+                    let dl = on_download.clone();
                     let ins = on_insert_path.clone();
                     let del = on_delete.clone();
                     let click_path = full_path.clone();
                     let side_path = full_path.clone();
+                    let dl_path = full_path.clone();
                     let ins_path = full_path.clone();
                     let del_path = full_path;
                     let is_dir = entry.is_dir;
@@ -314,6 +327,26 @@ pub fn render_files_drawer(
                                                 icons::SPLIT_HORIZONTAL,
                                                 12.0,
                                                 theme::ink_secondary(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(theme::bg_input()))
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                dl(dl_path.clone(), w, cx);
+                                            })
+                                            .child(icons::icon(
+                                                icons::CLOUD_DOWNLOAD,
+                                                13.0,
+                                                theme::accent_link(),
                                             )),
                                     )
                                 })
