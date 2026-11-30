@@ -247,7 +247,14 @@ func waitForShell(t *testing.T, p *session) {
 
 func TestAgentExitRestoresTerminalModes(t *testing.T) {
 	home := t.TempDir()
+	inputrc := filepath.Join(home, ".inputrc")
+	// Bash 5.1+ / Readline 8.1+ enables DEC mode 2004 (\x1b[?2004h) on prompt init by default;
+	// disable it in this test's isolated HOME so we assert that finish_shell() cleared the agent's mode.
+	if err := os.WriteFile(inputrc, []byte("set enable-bracketed-paste off\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
+	t.Setenv("INPUTRC", inputrc)
 	t.Setenv("SHELL", "/bin/bash")
 	t.Setenv("SRV_PTY_CGROUP", "")
 	h := newHub(config.Config{})
@@ -262,10 +269,10 @@ func TestAgentExitRestoresTerminalModes(t *testing.T) {
 	defer h.remove(s.status().ID)
 	waitForShell(t, s)
 	s.mu.Lock()
-	restored := !s.vt.IsAltScreen() && !s.vt.CursorHidden() && !s.bracket && s.keyboard == 0
+	alt, hidden, bracket, keyboard := s.vt.IsAltScreen(), s.vt.CursorHidden(), s.bracket, s.keyboard
 	s.mu.Unlock()
-	if !restored {
-		t.Fatal("the shell inherited the agent's terminal modes")
+	if alt || hidden || bracket || keyboard != 0 {
+		t.Fatalf("the shell inherited the agent's terminal modes (alt=%v hidden=%v bracket=%v keyboard=%d)", alt, hidden, bracket, keyboard)
 	}
 	if err := s.write(input{"raw", "printf 'ready' > shell-ready\r"}); err != nil {
 		t.Fatal(err)

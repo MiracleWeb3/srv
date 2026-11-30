@@ -117,6 +117,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.triple }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          cache-on-failure: true
       - uses: actions/download-artifact@v4
         with:
           name: srv-cli-binaries
