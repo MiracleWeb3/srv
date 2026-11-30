@@ -32,6 +32,7 @@ const (
 	accessModeInvite
 	accessModeQR
 	accessModeConfirmDelete
+	accessModeBrowseDir
 )
 
 const accessToastDuration = 3500 * time.Millisecond
@@ -136,22 +137,23 @@ func (f accessForm) toRequest() (nodeclient.CreateGrantRequest, error) {
 }
 
 type accessEditForm struct {
-	id           string
-	label        string
-	allowDesktop bool
-	allowWeb     bool
-	allowShell   bool
-	readOnly     bool
-	agents       string // "" = all (nil), "-" = none ([]string{}), CSV = list
-	dirs         string // CSV
-	memoryMB     string
-	cpuPercent   string
-	maxSessions  string
-	field        int // 0..8
-	err          string
+	id             string
+	label          string
+	allowDesktop   bool
+	allowWeb       bool
+	allowShell     bool
+	readOnly       bool
+	agents         string // "" = all (nil), "-" = none ([]string{}), CSV = list
+	isolatedAgents string // "" = use owner tools, CSV = isolated tools
+	dirs           string // CSV
+	memoryMB       string
+	cpuPercent     string
+	maxSessions    string
+	field          int // 0..9
+	err            string
 }
 
-const accessEditFieldCount = 9
+const accessEditFieldCount = 10
 
 func newAccessEditForm(g nodeclient.GrantView) accessEditForm {
 	agents := ""
@@ -163,17 +165,18 @@ func newAccessEditForm(g nodeclient.GrantView) accessEditForm {
 		}
 	}
 	return accessEditForm{
-		id:           g.ID,
-		label:        g.Label,
-		allowDesktop: g.AllowDesktop,
-		allowWeb:     g.AllowWeb,
-		allowShell:   g.AllowShell,
-		readOnly:     g.ReadOnly,
-		agents:       agents,
-		dirs:         strings.Join(g.AllowedDirs, ", "),
-		memoryMB:     strconv.Itoa(g.MemoryMB),
-		cpuPercent:   strconv.Itoa(g.CPUPercent),
-		maxSessions:  strconv.Itoa(g.MaxSessions),
+		id:             g.ID,
+		label:          g.Label,
+		allowDesktop:   g.AllowDesktop,
+		allowWeb:       g.AllowWeb,
+		allowShell:     g.AllowShell,
+		readOnly:       g.ReadOnly,
+		agents:         agents,
+		isolatedAgents: strings.Join(g.IsolatedAgents, ", "),
+		dirs:           strings.Join(g.AllowedDirs, ", "),
+		memoryMB:       strconv.Itoa(g.MemoryMB),
+		cpuPercent:     strconv.Itoa(g.CPUPercent),
+		maxSessions:    strconv.Itoa(g.MaxSessions),
 	}
 }
 
@@ -236,21 +239,42 @@ func (f accessEditForm) toRequest() (nodeclient.UpdateGrantRequest, error) {
 		}
 	}
 
+	isoSlice, err := parseCSVAgents(f.isolatedAgents)
+	if err != nil {
+		return nodeclient.UpdateGrantRequest{}, err
+	}
+
 	allowDesktop := f.allowDesktop
 	allowWeb := f.allowWeb
 	allowShell := f.allowShell
 	readOnly := f.readOnly
 	return nodeclient.UpdateGrantRequest{
-		AllowDesktop:  &allowDesktop,
-		AllowWeb:      &allowWeb,
-		AllowShell:    &allowShell,
-		ReadOnly:      &readOnly,
-		AllowedAgents: &agentsSlice,
-		AllowedDirs:   &dirs,
-		MemoryMB:      &ramMB,
-		CPUPercent:    &cpuPct,
-		MaxSessions:   &maxSess,
+		AllowDesktop:   &allowDesktop,
+		AllowWeb:       &allowWeb,
+		AllowShell:     &allowShell,
+		ReadOnly:       &readOnly,
+		AllowedAgents:  &agentsSlice,
+		IsolatedAgents: &isoSlice,
+		AllowedDirs:    &dirs,
+		MemoryMB:       &ramMB,
+		CPUPercent:     &cpuPct,
+		MaxSessions:    &maxSess,
 	}, nil
+}
+
+func parseCSVAgents(raw string) ([]string, error) {
+	list := []string{}
+	for _, part := range strings.Split(raw, ",") {
+		ag := strings.TrimSpace(part)
+		if ag == "" {
+			continue
+		}
+		if !config.Valid(ag) {
+			return nil, errors.New("Недопустимый символ в имени агента")
+		}
+		list = append(list, ag)
+	}
+	return list, nil
 }
 
 func parseNonNegInt(raw, label string) (int, error) {
@@ -307,6 +331,12 @@ type accessCopiedMsg struct {
 	err   error
 }
 
+type accessDirBrowseMsg struct {
+	host    string
+	listing nodeclient.FolderListing
+	err     error
+}
+
 // AccessModel implements the interactive Bubble Tea «Доступы» Access Control TUI.
 // It runs standalone via RunAccess or embedded inside Model as an overlay modal.
 type AccessModel struct {
@@ -338,6 +368,12 @@ type AccessModel struct {
 	confirmID      string
 	confirmLabel   string
 	confirmPurge   bool
+	browseReturn   accessMode
+	browsePath     string
+	browseParent   string
+	browseDirs     []string
+	browseIndex    int
+	browseLoading  bool
 	copyFn         func(string) error
 }
 
@@ -495,7 +531,7 @@ func (a *AccessModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return a, nil
-	case accessLoadedMsg, accessMutatedMsg, accessCopiedMsg:
+	case accessLoadedMsg, accessMutatedMsg, accessCopiedMsg, accessDirBrowseMsg:
 		return a, a.handleMsg(v)
 	}
 	return a, nil
@@ -775,7 +811,12 @@ func (a *AccessModel) handleMsg(msg tea.Msg) tea.Cmd {
 		}
 		a.loading = false
 		if v.err != nil {
-			a.err = command.Clean(v.err.Error())
+			var apiErr *nodeclient.APIError
+			if errors.As(v.err, &apiErr) && apiErr.StatusCode == 404 {
+				a.err = "Доступы доступны только владельцу сервера (нужен owner-токен)"
+			} else {
+				a.err = command.Clean(v.err.Error())
+			}
 			a.setToast("✕ "+a.err, true)
 			return nil
 		}
@@ -868,8 +909,165 @@ func (a *AccessModel) handleMsg(msg tea.Msg) tea.Cmd {
 		if a.mode == accessModeInvite || a.mode == accessModeQR {
 			a.inviteCopyNote = "✓ " + v.label + " скопировано в буфер"
 		}
+	case accessDirBrowseMsg:
+		a.browseLoading = false
+		if v.host != a.currentHost() {
+			return nil
+		}
+		if v.err != nil {
+			a.err = command.Clean(v.err.Error())
+			a.setToast("Ошибка каталога: "+a.err, true)
+			return nil
+		}
+		a.err = ""
+		a.browsePath = v.listing.Path
+		a.browseParent = v.listing.Parent
+		a.browseDirs = v.listing.Dirs
+		a.browseIndex = 0
 	}
 	return nil
+}
+
+func (a *AccessModel) openAccessDirBrowse(ret accessMode, startPath string) tea.Cmd {
+	a.browseReturn = ret
+	a.mode = accessModeBrowseDir
+	if strings.TrimSpace(startPath) == "" {
+		startPath = "/"
+	}
+	a.browsePath = startPath
+	a.browseParent = ""
+	a.browseDirs = nil
+	a.browseIndex = 0
+	a.browseLoading = true
+	a.err = ""
+	srv := a.currentServer()
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		listing, err := nodeclient.For(srv).ListDirs(ctx, startPath)
+		return accessDirBrowseMsg{host: srv.Host, listing: listing, err: err}
+	}
+}
+
+func (a *AccessModel) appendBrowsedDir(dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	target := &a.form.dirs
+	if a.browseReturn == accessModeEdit {
+		target = &a.editForm.dirs
+	}
+	parts := strings.Split(*target, ",")
+	var kept []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if p == dir {
+			return
+		}
+		kept = append(kept, p)
+	}
+	kept = append(kept, dir)
+	*target = strings.Join(kept, ", ")
+}
+
+func (a *AccessModel) browseDirKey(e tea.KeyMsg) tea.Cmd {
+	k := e.String()
+	hasParent := a.browseParent != "" && a.browseParent != a.browsePath
+	total := len(a.browseDirs)
+	if hasParent {
+		total++
+	}
+	switch k {
+	case "esc", "q":
+		a.mode = a.browseReturn
+		return nil
+	case "up", "k":
+		if total > 0 {
+			a.browseIndex = cycle(a.browseIndex, -1, total)
+		}
+	case "down", "j":
+		if total > 0 {
+			a.browseIndex = cycle(a.browseIndex, 1, total)
+		}
+	case "backspace", "left", "h":
+		if hasParent {
+			return a.openAccessDirBrowse(a.browseReturn, a.browseParent)
+		}
+	case " ", "ctrl+s":
+		a.appendBrowsedDir(a.browsePath)
+		a.setToast("✓ Добавлена папка "+a.browsePath, false)
+		a.mode = a.browseReturn
+		return nil
+	case "enter", "right", "l":
+		if total == 0 {
+			a.appendBrowsedDir(a.browsePath)
+			a.mode = a.browseReturn
+			return nil
+		}
+		idx := a.browseIndex
+		if hasParent {
+			if idx == 0 {
+				return a.openAccessDirBrowse(a.browseReturn, a.browseParent)
+			}
+			idx--
+		}
+		if idx >= 0 && idx < len(a.browseDirs) {
+			next := strings.TrimRight(a.browsePath, "/") + "/" + a.browseDirs[idx]
+			if a.browsePath == "/" {
+				next = "/" + a.browseDirs[idx]
+			}
+			return a.openAccessDirBrowse(a.browseReturn, next)
+		}
+	}
+	return nil
+}
+
+func (a *AccessModel) drawBrowseDir(c *canvas, box rect, top, bottom int) {
+	left := box.x + 2
+	inner := box.w - 4
+	end := box.x + box.w - 2
+	row := top
+
+	c.put(left, row, theme.Bold(ansi.Truncate("📂 Выбор папки · "+a.browsePath, inner, "…"), c.p.Accent))
+	row += 2
+
+	listBottom := bottom - 2
+	if a.browseLoading {
+		if row < listBottom {
+			c.put(left, row, theme.Paint(BrailleSpinner(c.motion.ambient)+" Загрузка каталогов…", c.p.Muted))
+		}
+	} else {
+		hasParent := a.browseParent != "" && a.browseParent != a.browsePath
+		var entries []string
+		if hasParent {
+			entries = append(entries, "↑ .. ("+a.browseParent+")")
+		}
+		for _, d := range a.browseDirs {
+			entries = append(entries, "▸ "+d)
+		}
+		if len(entries) == 0 && row < listBottom {
+			c.put(left, row, theme.Paint("Подпапок нет — нажмите Space чтобы выбрать "+a.browsePath, c.p.Muted))
+		} else {
+			capRows := max(1, listBottom-row)
+			start := offset(a.browseIndex, len(entries), capRows)
+			for i := start; i < min(len(entries), start+capRows); i++ {
+				line := ansi.Truncate(entries[i], inner-2, "…")
+				if i == a.browseIndex {
+					c.put(box.x+1, row, theme.Selected(fit("▸ "+line, box.w-2), c.p))
+				} else {
+					c.put(box.x+1, row, theme.Paint(fit("  "+line, box.w-2), c.p.Text))
+				}
+				row++
+			}
+		}
+	}
+
+	fy := bottom - 1
+	c.put(left, fy, theme.Paint(ansi.Truncate("Enter открыть  Space выбрать текущую ("+a.browsePath+")  ← вверх  Esc назад", end-left, "…"), c.p.Muted))
 }
 
 func (a *AccessModel) handleKey(e tea.KeyMsg) (closeModal bool, cmd tea.Cmd) {
@@ -879,6 +1077,8 @@ func (a *AccessModel) handleKey(e tea.KeyMsg) (closeModal bool, cmd tea.Cmd) {
 		return false, a.createKey(e)
 	case accessModeEdit:
 		return false, a.editKey(e)
+	case accessModeBrowseDir:
+		return false, a.browseDirKey(e)
 	case accessModeInvite, accessModeQR:
 		switch k {
 		case "esc", "enter":
@@ -982,6 +1182,8 @@ func (a *AccessModel) createKey(e tea.KeyMsg) tea.Cmd {
 		a.form.field = cycle(a.form.field, 1, 4)
 	case "shift+tab", "up":
 		a.form.field = cycle(a.form.field, -1, 4)
+	case "ctrl+b":
+		return a.openAccessDirBrowse(accessModeCreate, "/")
 	case "ctrl+s":
 		return a.submitCreate()
 	case "enter":
@@ -1038,6 +1240,8 @@ func (a *AccessModel) editKey(e tea.KeyMsg) tea.Cmd {
 		a.editForm.field = cycle(a.editForm.field, 1, accessEditFieldCount)
 	case "shift+tab", "up":
 		a.editForm.field = cycle(a.editForm.field, -1, accessEditFieldCount)
+	case "ctrl+b":
+		return a.openAccessDirBrowse(accessModeEdit, "/")
 	case "ctrl+s":
 		return a.submitEdit()
 	case "enter":
@@ -1059,12 +1263,14 @@ func (a *AccessModel) editKey(e tea.KeyMsg) tea.Cmd {
 		case 4:
 			target = &a.editForm.agents
 		case 5:
-			target = &a.editForm.dirs
+			target = &a.editForm.isolatedAgents
 		case 6:
-			target = &a.editForm.memoryMB
+			target = &a.editForm.dirs
 		case 7:
-			target = &a.editForm.cpuPercent
+			target = &a.editForm.memoryMB
 		case 8:
+			target = &a.editForm.cpuPercent
+		case 9:
 			target = &a.editForm.maxSessions
 		}
 		if target != nil && edit(target, e) {
@@ -1319,7 +1525,7 @@ func formatGrantDirs(g nodeclient.GrantView) string {
 	if len(g.AllowedDirs) == 0 {
 		return "~"
 	}
-	return "~," + strings.Join(g.AllowedDirs, ",")
+	return strings.Join(g.AllowedDirs, ",")
 }
 
 func grantDisplayName(id, label string) string {
@@ -1442,6 +1648,8 @@ func (a *AccessModel) draw(c *canvas) {
 		a.drawInvite(c, box, contentTop, contentBottom)
 	case accessModeConfirmDelete:
 		a.drawConfirmDelete(c, box, contentTop, contentBottom)
+	case accessModeBrowseDir:
+		a.drawBrowseDir(c, box, contentTop, contentBottom)
 	default:
 		a.drawList(c, box, contentTop, contentBottom)
 	}
@@ -1636,6 +1844,9 @@ func (a *AccessModel) drawMasterDetail(c *canvas, left, top, inner, listBottom i
 				chips = append(chips, theme.Badge(ag, c.p.Secondary, c.p.Dim))
 			}
 		}
+		for _, ag := range g.IsolatedAgents {
+			chips = append(chips, theme.Badge("отд:"+ag, c.p.Warn, c.p.Dim))
+		}
 		line := theme.Paint("Агенты: ", c.p.Muted) + strings.Join(chips, " ")
 		c.put(rightX, iy, ansi.Truncate(line, rightW, "…"))
 		iy++
@@ -1646,7 +1857,10 @@ func (a *AccessModel) drawMasterDetail(c *canvas, left, top, inner, listBottom i
 	if iy < hintRow {
 		c.put(rightX, iy, theme.Paint("Папки:", c.p.Muted))
 		iy++
-		dirs := append([]string{"~"}, g.AllowedDirs...)
+		dirs := g.AllowedDirs
+		if len(dirs) == 0 {
+			dirs = []string{"~"}
+		}
 		for i, dir := range dirs {
 			if iy >= hintRow {
 				break
@@ -1832,7 +2046,7 @@ func (a *AccessModel) drawCreate(c *canvas, box rect, top, bottom int) {
 		row++
 	}
 
-	drawField(2, "Папки", a.form.dirs, "/srv/app, /srv/api (пусто = ~)")
+	drawField(2, "Папки", a.form.dirs, "/srv/app, ~ (пусто = только ~)")
 	drawField(3, "RAM MB", a.form.ram, "0 = без лимита")
 
 	if row < bottom-1 {
@@ -1850,7 +2064,7 @@ func (a *AccessModel) drawCreate(c *canvas, box rect, top, bottom int) {
 	nx := c.button(left, fy, end, "[ Создать ]", Ref{Area: "access-submit"}) + 3
 	nx = c.button(nx, fy, end, "[ Esc Отмена ]", Ref{Area: "access-cancel"}) + 3
 	if nx+12 <= end {
-		c.put(nx, fy, theme.Paint(ansi.Truncate("Tab поле  ←/→ пресет  Enter далее/создать", end-nx, "…"), c.p.Muted))
+		c.put(nx, fy, theme.Paint(ansi.Truncate("Tab поле  ←/→ пресет  Ctrl+B папки  Enter далее", end-nx, "…"), c.p.Muted))
 	}
 }
 
@@ -1916,10 +2130,11 @@ func (a *AccessModel) drawEdit(c *canvas, box rect, top, bottom int) {
 	drawToggle(2, "Shell", a.editForm.allowShell, "Space переключить")
 	drawToggle(3, "ReadOnly", a.editForm.readOnly, "Space переключить")
 	drawText(4, "Агенты", a.editForm.agents, "пусто = все, - = нет, claude,codex")
-	drawText(5, "Папки", a.editForm.dirs, "/srv/app, /srv/api (пусто = ~)")
-	drawText(6, "RAM MB", a.editForm.memoryMB, "0 = без лимита")
-	drawText(7, "CPU %", a.editForm.cpuPercent, "0 = без лимита")
-	drawText(8, "Макс. сессий", a.editForm.maxSessions, "0 = без лимита")
+	drawText(5, "Отд. тулы", a.editForm.isolatedAgents, "пусто = всё твоё, напр. agy")
+	drawText(6, "Папки", a.editForm.dirs, "/srv/app, ~ (пусто = только ~)")
+	drawText(7, "RAM MB", a.editForm.memoryMB, "0 = без лимита")
+	drawText(8, "CPU %", a.editForm.cpuPercent, "0 = без лимита")
+	drawText(9, "Макс. сессий", a.editForm.maxSessions, "0 = без лимита")
 
 	if a.editForm.err != "" && row < bottom-1 {
 		c.put(left, row, theme.Paint(ansi.Truncate("✕ "+a.editForm.err, inner, "…"), dangerColor(c.p)))
@@ -1929,7 +2144,7 @@ func (a *AccessModel) drawEdit(c *canvas, box rect, top, bottom int) {
 	nx := c.button(left, fy, end, "[ Сохранить ]", Ref{Area: "access-edit-submit"}) + 3
 	nx = c.button(nx, fy, end, "[ Esc Отмена ]", Ref{Area: "access-edit-cancel"}) + 3
 	if nx+12 <= end {
-		c.put(nx, fy, theme.Paint(ansi.Truncate("Tab поле  Space вкл/выкл  Ctrl+S сохранить", end-nx, "…"), c.p.Muted))
+		c.put(nx, fy, theme.Paint(ansi.Truncate("Tab поле  Space вкл/выкл  Ctrl+B папки  Ctrl+S сохр.", end-nx, "…"), c.p.Muted))
 	}
 }
 

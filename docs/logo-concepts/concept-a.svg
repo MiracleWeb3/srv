@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <!-- Concept A: Blade Conduit S-Monogram (180-degree symmetric offset server blades with 45-degree negative-space conduit) -->
+  <path fill="#000000" d="M 58 34 H 222 V 78 H 78 V 106 H 132 L 88 150 H 34 V 58 Z"/>
+  <path fill="#000000" d="M 198 222 H 34 V 178 H 178 V 150 H 124 L 168 106 H 222 V 198 Z"/>
+</svg>

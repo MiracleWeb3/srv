@@ -126,7 +126,12 @@ func (m Model) activeOptions() []Option {
 			if w := command.Clean(strings.TrimSpace(s.Worker)); w != "" {
 				worker = " [" + w + "]"
 			}
-			label := mark + host + worker + " · " + s.Agent + " · " + s.Dir
+			var label string
+			if custom := command.Clean(strings.TrimSpace(s.Name)); custom != "" {
+				label = mark + host + worker + " · " + custom + " (" + s.Agent + " · " + s.Dir + ")"
+			} else {
+				label = mark + host + worker + " · " + s.Agent + " · " + s.Dir
+			}
 			list = append(list, Option{label, fmt.Sprintf("%s · %s", status, uptime), r})
 		}
 	}
@@ -178,6 +183,7 @@ func (m *Model) openSessions(r Ref, where string) tea.Cmd {
 		}
 		p := launcher.NewPlan(h, config.Project{Dir: s.Dir}, config.Preset{Name: s.Agent}, "Single", "", false, false)
 		p.SessionID, p.Placement = s.ID, where
+		p.Job.SessionName = s.Name
 		plans = append(plans, p)
 	}
 	if len(plans) == 0 {
@@ -187,4 +193,50 @@ func (m *Model) openSessions(r Ref, where string) tea.Cmd {
 	p := plans[0]
 	p.Extra = plans[1:]
 	return m.job("Подключение", false, func() (string, error) { return "", p.Run() })
+}
+
+func (m *Model) openRenameSession(r Ref) {
+	s, ok := m.session(r)
+	if !ok {
+		m.status = "Сессия уже закрыта"
+		return
+	}
+	m.modal = &modal{
+		kind:   "rename",
+		title:  "Имя сессии · " + r.Host,
+		input:  command.Clean(s.Name),
+		body:   projectName(s.Dir) + " · " + s.Agent + " (" + s.Dir + ")",
+		target: r,
+		x:      -1,
+	}
+}
+
+func (m *Model) renameSession(r Ref, name string) tea.Cmd {
+	h, ok := m.cfg.Host(r.Host)
+	if !ok {
+		m.status = "Сервер не найден"
+		return nil
+	}
+	id := r.Key
+	cmd := m.job("Переименование", false, func() (string, error) {
+		if h.IsNode() {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			if err := nodeclient.For(h).RenameSession(ctx, id, name); err != nil {
+				return "", err
+			}
+		} else {
+			if err := ssh.RenameSession(h.Host, id, name); err != nil {
+				return "", err
+			}
+		}
+		if name == "" {
+			return "Имя сессии сброшено", nil
+		}
+		return "Имя сессии: " + name, nil
+	})
+	if cmd == nil {
+		return nil
+	}
+	return tea.Batch(cmd, m.refreshSessions(true))
 }

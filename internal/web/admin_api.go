@@ -28,10 +28,11 @@ type adminWorkerStats struct {
 }
 
 type adminEnsureReq struct {
-	ID          string   `json:"id"`
-	MemoryMB    int      `json:"memory_mb,omitempty"`
-	CPUPercent  int      `json:"cpu_percent,omitempty"`
-	AllowedDirs []string `json:"allowed_dirs,omitempty"`
+	ID             string   `json:"id"`
+	MemoryMB       int      `json:"memory_mb,omitempty"`
+	CPUPercent     int      `json:"cpu_percent,omitempty"`
+	AllowedDirs    []string `json:"allowed_dirs,omitempty"`
+	IsolatedAgents []string `json:"isolated_agents,omitempty"`
 }
 
 type adminEnsureResp struct {
@@ -41,11 +42,12 @@ type adminEnsureResp struct {
 }
 
 type adminUpdateReq struct {
-	ID           string   `json:"id"`
-	MemoryMB     int      `json:"memory_mb,omitempty"`
-	CPUPercent   int      `json:"cpu_percent,omitempty"`
-	AllowedDirs  []string `json:"allowed_dirs,omitempty"`
-	PreviousDirs []string `json:"previous_dirs,omitempty"`
+	ID             string   `json:"id"`
+	MemoryMB       int      `json:"memory_mb,omitempty"`
+	CPUPercent     int      `json:"cpu_percent,omitempty"`
+	AllowedDirs    []string `json:"allowed_dirs,omitempty"`
+	PreviousDirs   []string `json:"previous_dirs,omitempty"`
+	IsolatedAgents []string `json:"isolated_agents,omitempty"`
 }
 
 type adminIDReq struct {
@@ -140,6 +142,12 @@ func (c *adminClient) delete(ctx context.Context, req adminDeleteReq) error {
 	return c.call(ctx, http.MethodPost, "/admin/workers/delete", req, nil)
 }
 
+func (c *adminClient) prepareTools(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return c.call(ctx, http.MethodPost, "/admin/workers/prepare-tools", nil, nil)
+}
+
 func (c *adminClient) stats(ctx context.Context) (map[string]adminWorkerStats, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -180,36 +188,38 @@ func (o *optionalStringSlice) UnmarshalJSON(b []byte) error {
 }
 
 type createGrantReq struct {
-	ID            string   `json:"id"`
-	Label         string   `json:"label,omitempty"`
-	ReadOnly      bool     `json:"read_only,omitempty"`
-	AllowDesktop  *bool    `json:"allow_desktop,omitempty"`
-	AllowWeb      *bool    `json:"allow_web,omitempty"`
-	AllowShell    bool     `json:"allow_shell,omitempty"`
-	AllowedAgents []string `json:"allowed_agents"`
-	AllowedDirs   []string `json:"allowed_dirs,omitempty"`
-	MaxSessions   int      `json:"max_sessions,omitempty"`
-	MemoryMB      int      `json:"memory_mb,omitempty"`
-	CPUPercent    int      `json:"cpu_percent,omitempty"`
-	ExpiresAt     int64    `json:"expires_at,omitempty"`
-	Status        string   `json:"status,omitempty"`
-	Socket        string   `json:"socket,omitempty"`
+	ID             string   `json:"id"`
+	Label          string   `json:"label,omitempty"`
+	ReadOnly       bool     `json:"read_only,omitempty"`
+	AllowDesktop   *bool    `json:"allow_desktop,omitempty"`
+	AllowWeb       *bool    `json:"allow_web,omitempty"`
+	AllowShell     bool     `json:"allow_shell,omitempty"`
+	AllowedAgents  []string `json:"allowed_agents"`
+	IsolatedAgents []string `json:"isolated_agents,omitempty"`
+	AllowedDirs    []string `json:"allowed_dirs,omitempty"`
+	MaxSessions    int      `json:"max_sessions,omitempty"`
+	MemoryMB       int      `json:"memory_mb,omitempty"`
+	CPUPercent     int      `json:"cpu_percent,omitempty"`
+	ExpiresAt      int64    `json:"expires_at,omitempty"`
+	Status         string   `json:"status,omitempty"`
+	Socket         string   `json:"socket,omitempty"`
 }
 
 type patchGrantReq struct {
-	Label         *string             `json:"label,omitempty"`
-	Status        *string             `json:"status,omitempty"`
-	ReadOnly      *bool               `json:"read_only,omitempty"`
-	AllowDesktop  *bool               `json:"allow_desktop,omitempty"`
-	AllowWeb      *bool               `json:"allow_web,omitempty"`
-	AllowShell    *bool               `json:"allow_shell,omitempty"`
-	AllowedAgents optionalStringSlice `json:"allowed_agents"`
-	AllowedDirs   optionalStringSlice `json:"allowed_dirs"`
-	MaxSessions   *int                `json:"max_sessions,omitempty"`
-	MemoryMB      *int                `json:"memory_mb,omitempty"`
-	CPUPercent    *int                `json:"cpu_percent,omitempty"`
-	ExpiresAt     *int64              `json:"expires_at,omitempty"`
-	Socket        *string             `json:"socket,omitempty"`
+	Label          *string             `json:"label,omitempty"`
+	Status         *string             `json:"status,omitempty"`
+	ReadOnly       *bool               `json:"read_only,omitempty"`
+	AllowDesktop   *bool               `json:"allow_desktop,omitempty"`
+	AllowWeb       *bool               `json:"allow_web,omitempty"`
+	AllowShell     *bool               `json:"allow_shell,omitempty"`
+	AllowedAgents  optionalStringSlice `json:"allowed_agents"`
+	IsolatedAgents optionalStringSlice `json:"isolated_agents"`
+	AllowedDirs    optionalStringSlice `json:"allowed_dirs"`
+	MaxSessions    *int                `json:"max_sessions,omitempty"`
+	MemoryMB       *int                `json:"memory_mb,omitempty"`
+	CPUPercent     *int                `json:"cpu_percent,omitempty"`
+	ExpiresAt      *int64              `json:"expires_at,omitempty"`
+	Socket         *string             `json:"socket,omitempty"`
 }
 
 func isAdminRoute(r *http.Request, parts []string) bool {
@@ -479,6 +489,11 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Некорректный список агентов", http.StatusBadRequest)
 		return
 	}
+	isolatedAgents, ok := validateStringList(req.IsolatedAgents, 128)
+	if !ok {
+		http.Error(w, "Некорректный список отдельных агентов", http.StatusBadRequest)
+		return
+	}
 	allowedDirs, ok := validateStringList(req.AllowedDirs, 4096)
 	if !ok {
 		http.Error(w, "Некорректный список папок", http.StatusBadRequest)
@@ -511,30 +526,32 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	gr := Grant{
-		ID:            req.ID,
-		Label:         label,
-		Token:         secret(24),
-		TokenVersion:  1,
-		Status:        status,
-		ReadOnly:      req.ReadOnly,
-		AllowDesktop:  allowDesktop,
-		AllowWeb:      allowWeb,
-		AllowShell:    req.AllowShell,
-		AllowedAgents: allowedAgents,
-		AllowedDirs:   allowedDirs,
-		MaxSessions:   req.MaxSessions,
-		MemoryMB:      req.MemoryMB,
-		CPUPercent:    req.CPUPercent,
-		Socket:        req.Socket,
-		ExpiresAt:     req.ExpiresAt,
+		ID:             req.ID,
+		Label:          label,
+		Token:          secret(24),
+		TokenVersion:   1,
+		Status:         status,
+		ReadOnly:       req.ReadOnly,
+		AllowDesktop:   allowDesktop,
+		AllowWeb:       allowWeb,
+		AllowShell:     req.AllowShell,
+		AllowedAgents:  allowedAgents,
+		IsolatedAgents: isolatedAgents,
+		AllowedDirs:    allowedDirs,
+		MaxSessions:    req.MaxSessions,
+		MemoryMB:       req.MemoryMB,
+		CPUPercent:     req.CPUPercent,
+		Socket:         req.Socket,
+		ExpiresAt:      req.ExpiresAt,
 	}
 
 	if s.adminClient != nil {
 		resp, err := s.adminClient.ensure(r.Context(), adminEnsureReq{
-			ID:          gr.ID,
-			MemoryMB:    gr.MemoryMB,
-			CPUPercent:  gr.CPUPercent,
-			AllowedDirs: provAllowedDirs,
+			ID:             gr.ID,
+			MemoryMB:       gr.MemoryMB,
+			CPUPercent:     gr.CPUPercent,
+			AllowedDirs:    provAllowedDirs,
+			IsolatedAgents: gr.IsolatedAgents,
 		})
 		if err != nil {
 			writeAdminUpstreamError(w, err)
@@ -619,6 +636,14 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 		}
 		next.AllowedAgents = agentsList
 	}
+	if req.IsolatedAgents.set {
+		isolatedList, ok := validateStringList(req.IsolatedAgents.value, 128)
+		if !ok {
+			http.Error(w, "Некорректный список отдельных агентов", http.StatusBadRequest)
+			return
+		}
+		next.IsolatedAgents = isolatedList
+	}
 	if req.AllowedDirs.set {
 		dirsList, ok := validateStringList(req.AllowedDirs.value, 4096)
 		if !ok {
@@ -659,7 +684,7 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 		next.Socket = *req.Socket
 	}
 
-	limitsOrDirsChanged := next.MemoryMB != prev.MemoryMB || next.CPUPercent != prev.CPUPercent || !slices.Equal(next.AllowedDirs, prev.AllowedDirs)
+	limitsOrDirsChanged := next.MemoryMB != prev.MemoryMB || next.CPUPercent != prev.CPUPercent || !slices.Equal(next.AllowedDirs, prev.AllowedDirs) || !slices.Equal(next.IsolatedAgents, prev.IsolatedAgents)
 	statusChanged := next.Status != prev.Status
 
 	provNextDirs, err := expandWorkerDirs(id, next.AllowedDirs)
@@ -676,11 +701,12 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 				return
 			}
 			if err := s.adminClient.update(r.Context(), adminUpdateReq{
-				ID:           id,
-				MemoryMB:     next.MemoryMB,
-				CPUPercent:   next.CPUPercent,
-				AllowedDirs:  provNextDirs,
-				PreviousDirs: provPrevDirs,
+				ID:             id,
+				MemoryMB:       next.MemoryMB,
+				CPUPercent:     next.CPUPercent,
+				AllowedDirs:    provNextDirs,
+				PreviousDirs:   provPrevDirs,
+				IsolatedAgents: next.IsolatedAgents,
 			}); err != nil {
 				writeAdminUpstreamError(w, err)
 				return

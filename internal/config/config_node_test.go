@@ -112,6 +112,53 @@ presets:
 	}
 }
 
+func TestRemoveServerPreservesOthersAndRejectsLast(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "srv", "config.yaml")
+	initial := `# user comment
+theme: tokyo-night
+servers:
+  - host: work
+    color: "#909090"
+  - host: srv
+    color: "#89b4fa"
+    url: https://srv.example.com
+    token: tok-123
+presets:
+  - name: Shell
+`
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := RemoveServer(cfgPath, "work")
+	if err != nil {
+		t.Fatalf("RemoveServer(work): %v", err)
+	}
+	if len(cfg.Servers) != 1 || cfg.Servers[0].Host != "srv" {
+		t.Fatalf("servers after remove = %+v, want [srv]", cfg.Servers)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw[:14]) != "# user comment" {
+		t.Fatalf("expected YAML comment preserved, got:\n%s", string(raw))
+	}
+
+	// Refuses to remove the last remaining server.
+	if _, err := RemoveServer(cfgPath, "srv"); err == nil {
+		t.Fatal("expected error removing last remaining server")
+	}
+	// Missing server returns error.
+	if _, err := RemoveServer(cfgPath, "nonexistent"); err == nil {
+		t.Fatal("expected error removing unknown server")
+	}
+}
+
 func TestUpsertNodeCreatesFreshConfig0600(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "nested", "srv", "config.yaml")
 	err := UpsertNode(cfgPath, Server{

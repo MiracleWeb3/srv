@@ -259,3 +259,128 @@ func TestLinuxProvisionerCommands(t *testing.T) {
 		t.Fatalf("unexpected stats for frozen petya: %+v", gotFrozen)
 	}
 }
+
+func TestSharedToolsSyncLinkingAndEnv(t *testing.T) {
+	ownerHome := t.TempDir()
+	workerHome := t.TempDir()
+
+	for _, dir := range []string{
+		".local/bin",
+		".jcode",
+		".config/jcode",
+		".claude",
+		".codex",
+		".gemini/antigravity-cli",
+		".config/antigravity",
+		".omx",
+		".secrets",
+	} {
+		if err := os.MkdirAll(filepath.Join(ownerHome, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ownerHome, ".jcode/openai-auth.json"), []byte(`{"ok":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ownerHome, ".claude.json"), []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ownerHome, ".secrets/claude_code.oauth_token"), []byte("tok-secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ownerHome, ".local/bin/jcode"), []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-existing bloated worker .jcode directory should be replaced by symlink when shared.
+	bloated := filepath.Join(workerHome, ".jcode")
+	if err := os.MkdirAll(bloated, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bloated, "old"), []byte("bloat"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default (no isolated agents): all tools point to ownerHome.
+	if err := reconcileWorkerToolLinks(workerHome, ownerHome, os.Getuid(), os.Getgid(), nil); err != nil {
+		t.Fatalf("reconcileWorkerToolLinks shared: %v", err)
+	}
+	for rel, want := range map[string]string{
+		".jcode":              filepath.Join(ownerHome, ".jcode"),
+		".config/jcode":       filepath.Join(ownerHome, ".config/jcode"),
+		".claude":             filepath.Join(ownerHome, ".claude"),
+		".claude.json":        filepath.Join(ownerHome, ".claude.json"),
+		".codex":              filepath.Join(ownerHome, ".codex"),
+		".gemini":             filepath.Join(ownerHome, ".gemini"),
+		".config/antigravity": filepath.Join(ownerHome, ".config/antigravity"),
+		".omx":                filepath.Join(ownerHome, ".omx"),
+	} {
+		got, err := os.Readlink(filepath.Join(workerHome, rel))
+		if err != nil || got != want {
+			t.Fatalf("symlink %s = %q (err=%v), want %q", rel, got, err, want)
+		}
+	}
+
+	// 2. Isolate only "agy": .gemini and .config/antigravity become real dirs; others stay linked.
+	if err := reconcileWorkerToolLinks(workerHome, ownerHome, os.Getuid(), os.Getgid(), []string{"agy"}); err != nil {
+		t.Fatalf("reconcileWorkerToolLinks isolated agy: %v", err)
+	}
+	for _, rel := range []string{".gemini", ".config/antigravity"} {
+		fi, err := os.Lstat(filepath.Join(workerHome, rel))
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			t.Fatalf("expected isolated real dir for %s, got fi=%v err=%v", rel, fi, err)
+		}
+	}
+	if got, err := os.Readlink(filepath.Join(workerHome, ".jcode")); err != nil || got != filepath.Join(ownerHome, ".jcode") {
+		t.Fatalf(".jcode should remain shared, got %q err=%v", got, err)
+	}
+
+	// 3. Remove "agy" isolation: symlinks are restored cleanly.
+	if err := reconcileWorkerToolLinks(workerHome, ownerHome, os.Getuid(), os.Getgid(), nil); err != nil {
+		t.Fatalf("reconcileWorkerToolLinks restore: %v", err)
+	}
+	if got, err := os.Readlink(filepath.Join(workerHome, ".gemini")); err != nil || got != filepath.Join(ownerHome, ".gemini") {
+		t.Fatalf(".gemini should be restored to symlink, got %q err=%v", got, err)
+	}
+
+	// 4. Permission sync adds group rx/rw without opening 'other' bits.
+	if err := syncSharedToolsWithGID(ownerHome, os.Getgid(), true); err != nil {
+		t.Fatalf("syncSharedToolsWithGID: %v", err)
+	}
+	if st, err := os.Stat(filepath.Join(ownerHome, ".jcode/openai-auth.json")); err != nil || st.Mode().Perm() != 0660 {
+		t.Fatalf("openai-auth.json perm = %v err=%v, want 0660", st.Mode().Perm(), err)
+	}
+	if st, err := os.Stat(filepath.Join(ownerHome, ".secrets/claude_code.oauth_token")); err != nil || st.Mode().Perm() != 0640 {
+		t.Fatalf("oauth_token perm = %v err=%v, want 0640", st.Mode().Perm(), err)
+	}
+	if st, err := os.Stat(filepath.Join(ownerHome, ".local/bin/jcode")); err != nil || st.Mode().Perm() != 0750 {
+		t.Fatalf("bin/jcode perm = %v err=%v, want 0750", st.Mode().Perm(), err)
+	}
+
+	// 5. Env selection respects isolated_agents.
+	envDefault := applySharedToolEnv([]string{"PATH=/usr/bin", "JCODE_HOME=/stale"}, nil, ownerHome)
+	envMap := func(kv []string) map[string]string {
+		m := map[string]string{}
+		for _, item := range kv {
+			if k, v, ok := strings.Cut(item, "="); ok {
+				m[k] = v
+			}
+		}
+		return m
+	}
+	m1 := envMap(envDefault)
+	if m1["JCODE_HOME"] != filepath.Join(ownerHome, ".jcode") ||
+		m1["CODEX_HOME"] != filepath.Join(ownerHome, ".codex") ||
+		m1["ANTIGRAVITY_APP_DATA_DIR"] != filepath.Join(ownerHome, ".gemini/antigravity-cli") ||
+		m1["CLAUDE_CODE_OAUTH_TOKEN"] != "tok-secret" ||
+		m1["SRV_TOOLS_BIN"] != filepath.Join(ownerHome, ".local/bin") {
+		t.Fatalf("unexpected default shared env: %+v", m1)
+	}
+	m2 := envMap(applySharedToolEnv([]string{"PATH=/usr/bin", "ANTIGRAVITY_APP_DATA_DIR=/stale"}, []string{"agy"}, ownerHome))
+	if _, ok := m2["ANTIGRAVITY_APP_DATA_DIR"]; ok {
+		t.Fatalf("isolated agy should not get ANTIGRAVITY_APP_DATA_DIR: %+v", m2)
+	}
+	if m2["JCODE_HOME"] != filepath.Join(ownerHome, ".jcode") || m2["CLAUDE_CODE_OAUTH_TOKEN"] != "tok-secret" {
+		t.Fatalf("non-isolated tools should stay shared when only agy is isolated: %+v", m2)
+	}
+}

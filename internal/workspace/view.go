@@ -90,8 +90,11 @@ func (m *engine) bar(f frame) {
 	if m.message != "" {
 		status = m.message
 	}
+	if m.rename != nil {
+		status = "✎ Имя: " + string(m.rename.text) + "▏ (Enter / Esc)"
+	}
 	end := width
-	if m.activeTab().active() != nil && !m.showWizard {
+	if m.activeTab().active() != nil && !m.showWizard && m.rename == nil {
 		label := " [📋 Копировать] "
 		if end-x < ansi.StringWidth(label)+14 {
 			label = " [📋] "

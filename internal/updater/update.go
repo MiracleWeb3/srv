@@ -45,19 +45,6 @@ func ReleaseBases() []string {
 	return []string{DefaultGitHubBase, DefaultMirrorBase}
 }
 
-// ShouldAutoUpdate reports whether interactive self-update should run for this CLI mode.
-func ShouldAutoUpdate(mode string) bool {
-	if os.Getenv("SRV_NO_AUTOUPDATE") == "1" || os.Getenv("SRV_UPDATED") == "1" {
-		return false
-	}
-	switch mode {
-	case "", "start", "access", "join", "wizard", "run":
-		return true
-	default:
-		return false
-	}
-}
-
 func fileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -200,30 +187,6 @@ func CheckAndApply(ctx context.Context, client *http.Client, bases []string, exe
 	}
 	cleanup = false
 	return true, nil
-}
-
-// MaybeSelfUpdate runs a fast non-blocking auto-update check at startup.
-// If updated, it re-executes the new binary with SRV_UPDATED=1 and does not return.
-func MaybeSelfUpdate(args []string) {
-	mode := ""
-	if len(args) > 0 {
-		mode = args[0]
-	}
-	if !ShouldAutoUpdate(mode) {
-		return
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return
-	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
-	}
-	updated, err := CheckAndApply(context.Background(), nil, ReleaseBases(), exe, runtime.GOOS, runtime.GOARCH, os.Stderr)
-	if err != nil || !updated {
-		return
-	}
-	_ = reexecSelf(exe, os.Args)
 }
 
 // RunManual executes `srv update`, printing status and returning any error.

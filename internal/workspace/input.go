@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"context"
-	"fmt"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"io"
@@ -17,7 +16,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
+
+type renamePrompt struct {
+	paneID    int
+	host      string
+	sessionID string
+	text      []rune
+}
 
 type divider struct {
 	horizontal bool
@@ -46,6 +54,7 @@ func (m *engine) showMenu(x, y int) {
 	}
 	a = append(a, item{"＋ Добавить проект в сплит", "add", 0}, item{"Отсоединить клиент · Ctrl+Q", "quit-client", 0})
 	if p := m.activeTab().active(); p != nil {
+		a = append(a, item{"✎ Переименовать            Alt+R", "rename", 0})
 		a = append(a, item{"✕ Закрыть панель", "close-pane", 0})
 	}
 	if p := m.activeTab().active(); p != nil && p.spec.SessionID != "" {
@@ -119,6 +128,8 @@ func (m *engine) choose() {
 			p.sessionAction = choice.op != "share" && choice.op != "unshare"
 			go m.changeSession(p.id, p.spec.Host, p.spec.SessionID, choice.op)
 		}
+	case "rename":
+		m.startRename()
 	case "close-pane":
 		if p != nil {
 			m.dismissPane(p)
@@ -206,10 +217,128 @@ func (m *engine) finishSessionAction(result sessionActionDone) {
 	}
 }
 
+func (m *engine) startRename() {
+	t := m.activeTab()
+	p := t.active()
+	if t == nil || p == nil {
+		return
+	}
+	initial := t.name
+	if initial == "" {
+		initial = p.spec.Title
+	}
+	m.rename = &renamePrompt{
+		paneID:    p.id,
+		host:      p.spec.Host,
+		sessionID: p.spec.SessionID,
+		text:      []rune(initial),
+	}
+	m.dirty = true
+}
+
+func (m *engine) commitRename() {
+	rp := m.rename
+	m.rename = nil
+	m.dirty = true
+	if rp == nil {
+		return
+	}
+	name := strings.TrimSpace(string(rp.text))
+	if utf8.RuneCountInString(name) > 80 {
+		name = string([]rune(name)[:80])
+	}
+	t, p := m.find(rp.paneID)
+	if t == nil || p == nil {
+		return
+	}
+	if rp.sessionID == "" {
+		t.name = name
+		if name == "" {
+			m.notice("Имя вкладки сброшено")
+		} else {
+			m.notice("✓ Вкладка: " + name)
+		}
+		return
+	}
+	fallback := p.spec.Host
+	if d := strings.TrimRight(p.spec.Dir, "/"); d != "" && d != "~" && d != "/" {
+		if idx := strings.LastIndex(d, "/"); idx >= 0 && idx+1 < len(d) {
+			fallback = d[idx+1:]
+		} else {
+			fallback = d
+		}
+	}
+	if p.spec.Agent != "" {
+		fallback += " · " + p.spec.Agent
+	}
+	if name != "" {
+		p.spec.Title = name
+	} else {
+		p.spec.Title = fallback
+	}
+	t.name = ""
+	m.notice("Сохраняю имя…")
+	go func(host, id, nextName string) {
+		var err error
+		if h, ok := lookupNodeServer(host); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			err = nodeclient.For(h).RenameSession(ctx, id, nextName)
+		} else {
+			err = ssh.RenameSession(host, id, nextName)
+		}
+		if err != nil {
+			m.emit(note("Имя: " + err.Error()))
+			return
+		}
+		if nextName == "" {
+			m.emit(note("✓ Имя сессии сброшено"))
+		} else {
+			m.emit(note("✓ Имя: " + nextName))
+		}
+	}(rp.host, rp.sessionID, name)
+}
+
+func (m *engine) handleRenameKey(raw string) {
+	rp := m.rename
+	if rp == nil {
+		return
+	}
+	switch raw {
+	case "\x1b", "\x03":
+		m.rename = nil
+		m.dirty = true
+		return
+	case "\r", "\n":
+		m.commitRename()
+		return
+	case "\x7f", "\b":
+		if len(rp.text) > 0 {
+			rp.text = rp.text[:len(rp.text)-1]
+			m.dirty = true
+		}
+		return
+	case "\x15":
+		rp.text = nil
+		m.dirty = true
+		return
+	}
+	if strings.HasPrefix(raw, "\x1b") {
+		return
+	}
+	for _, r := range raw {
+		if unicode.IsPrint(r) && len(rp.text) < 80 {
+			rp.text = append(rp.text, r)
+			m.dirty = true
+		}
+	}
+}
+
 type pasteEvent struct {
-	id   int
-	text string
-	err  error
+	id    int
+	text  string
+	image bool
+	err   error
 }
 
 func (m *engine) image() {
@@ -218,7 +347,12 @@ func (m *engine) image() {
 		m.notice("Для PNG выберите SSH-проект")
 		return
 	}
-	go func(id int) {
+	m.uploadImage(p.id)
+}
+
+func (m *engine) uploadImage(id int) {
+	m.notice("Загружаю PNG…")
+	go func() {
 		cmd := exec.Command(m.bin, "paste-img", strconv.Itoa(id))
 		cmd.Env = append(os.Environ(), "SRV_WORKSPACE_SOCKET="+m.socket)
 		b, e := cmd.CombinedOutput()
@@ -227,7 +361,7 @@ func (m *engine) image() {
 		} else {
 			m.emit(note("Путь к PNG вставлен"))
 		}
-	}(p.id)
+	}()
 }
 func (m *engine) zoom() {
 	if t := m.activeTab(); t != nil {
@@ -256,6 +390,46 @@ func (m *engine) closeTab(i int) {
 func (m *engine) key(raw []byte, pasted bool) {
 	s := string(raw)
 	p := m.visible()
+	if m.rename != nil {
+		if pasted {
+			cleaned := strings.ReplaceAll(strings.ReplaceAll(s, "\x1b[200~", ""), "\x1b[201~", "")
+			m.handleRenameKey(cleaned)
+			return
+		}
+		if code, mod, event, ok := modifiedKey(s); ok {
+			if event == 3 {
+				return
+			}
+			if mod == 1 {
+				switch code {
+				case 27:
+					m.handleRenameKey("\x1b")
+					return
+				case 13:
+					m.handleRenameKey("\r")
+					return
+				case 127, 8:
+					m.handleRenameKey("\x7f")
+					return
+				}
+			}
+			if mod == 5 && (code == 'u' || code == 'U') {
+				m.handleRenameKey("\x15")
+				return
+			}
+			if mod == 5 && (code == 'c' || code == 'C') {
+				m.handleRenameKey("\x03")
+				return
+			}
+			if (mod == 1 || mod == 2) && code >= 32 {
+				m.handleRenameKey(string(rune(code)))
+				return
+			}
+			return
+		}
+		m.handleRenameKey(s)
+		return
+	}
 	if pasted {
 		if p != nil && (p.modes[2004] || s != "\x1b[200~" && s != "\x1b[201~") {
 			p.Write(raw)
@@ -326,7 +500,7 @@ func (m *engine) key(raw []byte, pasted bool) {
 			}
 			return
 		case mod == 3 && code > 0 && code < 128:
-			if event == 3 && strings.ContainsRune("dghlmprvwxz123456789DGHLMRPVWXZ", rune(code)) {
+			if event == 3 && strings.ContainsRune("dghlprvwxz123456789DGHLPRVWXZ", rune(code)) {
 				return
 			}
 			alt = byte(code)
@@ -353,15 +527,6 @@ func (m *engine) key(raw []byte, pasted bool) {
 	}
 	if alt == 'c' {
 		m.copyOutput()
-		return
-	}
-	if alt == 'm' && !m.showWizard {
-		if m.menu != nil {
-			m.menu, m.highlight = nil, 0
-			m.dirty = true
-		} else if p != nil {
-			m.showMenu(p.area.x+2, p.area.y+1)
-		}
 		return
 	}
 	if m.menu != nil && alt != 0 && strings.ContainsRune("ghlprwx123456789", rune(alt)) {
@@ -400,10 +565,12 @@ func (m *engine) key(raw []byte, pasted bool) {
 		return
 	case alt == 'g':
 		m.add = false
+		m.newTab = false
 		m.toggleWizard(true)
 		return
 	case alt == 'p':
 		m.add = false
+		m.newTab = true
 		m.wizardToggle()
 		return
 	case alt == 'w':
@@ -422,6 +589,9 @@ func (m *engine) key(raw []byte, pasted bool) {
 	case alt == 'v':
 		m.image()
 		return
+	case alt == 'r' && !m.showWizard && m.menu == nil:
+		m.startRename()
+		return
 	case alt >= '1' && alt <= '9':
 		i := int(alt - '1')
 		if i < len(m.tabs) {
@@ -438,6 +608,7 @@ func (m *engine) key(raw []byte, pasted bool) {
 		return
 	}
 	if p != nil {
+		m.flushWheel(time.Now())
 		m.scrollToInput(p)
 		io.WriteString(p, s)
 	} else if s == "\x1b" || s == "q" || s == "\x03" {
@@ -455,13 +626,70 @@ func (m *engine) scrollToInput(p *pane) {
 		m.dirty = true
 	}
 }
+const (
+	wheelCoalesceGap = 55 * time.Millisecond
+	maxWheelBatch    = 64
+)
+
+// forwardWheel batches rapid wheel bursts on remote panes into a single write
+// so the remote agent renders one scroll jump instead of one full-screen frame
+// per tick. The first tick goes out immediately with zero extra latency.
+func (m *engine) forwardWheel(p *pane, b, x, y int) {
+	if p.spec.Host == "" {
+		p.forwardMouse(b, x, y, false)
+		return
+	}
+	now := time.Now()
+	if m.wheel.count > 0 && (m.wheel.pane != p.id || m.wheel.b != b) {
+		m.flushWheel(now)
+	}
+	if m.wheel.count == 0 && !now.Before(m.wheelUntil) {
+		p.forwardMouse(b, x, y, false)
+		m.wheelUntil = now.Add(wheelCoalesceGap)
+		return
+	}
+	if m.wheel.count == 0 {
+		m.wheel = wheelBatch{pane: p.id, b: b, x: x, y: y, count: 1, due: m.wheelUntil}
+		return
+	}
+	m.wheel.x, m.wheel.y = x, y
+	if m.wheel.count < maxWheelBatch {
+		m.wheel.count++
+	}
+}
+
+func (m *engine) flushWheel(now time.Time) {
+	w := m.wheel
+	if w.count == 0 {
+		return
+	}
+	m.wheel = wheelBatch{}
+	_, p := m.find(w.pane)
+	if m.overlay != nil && m.overlay.id == w.pane {
+		p = m.overlay
+	}
+	if p == nil || p.stopped || p.scroll != 0 || !(p.modes[1000] || p.modes[1002] || p.modes[1003]) {
+		return
+	}
+	seq := p.encodeMouse(w.b, w.x, w.y, false)
+	if len(seq) == 0 {
+		return
+	}
+	buf := make([]byte, 0, len(seq)*w.count)
+	for range w.count {
+		buf = append(buf, seq...)
+	}
+	p.Write(buf)
+	m.wheelUntil = now.Add(wheelCoalesceGap)
+}
+
 func (m *engine) mouse(b, x, y int, release bool) {
-	const wheel, ctrl = 64, 16
+	const wheel, ctrl, shift = 64, 16, 4
 	if b&wheel != 0 && b&ctrl != 0 || m.showWizard && b&32 != 0 {
 		return
 	}
-	press := !release && b&32 == 0 && b&64 == 0
-	left := b&3 == 0
+	press := !release && b&32 == 0 && b&wheel == 0
+	left := b&3 == 0 && b&wheel == 0
 	if q := m.menu; q != nil {
 		if q.contains(x, y) && y > q.y && y < q.y+q.h-1 {
 			m.hover(q.offset + y - q.y - 1)
@@ -513,9 +741,38 @@ func (m *engine) mouse(b, x, y int, release bool) {
 		}
 		return
 	}
-	// A mirrored drag must keep feeding the agent, so it falls through to the
-	// forwarding block below instead of returning here.
-	if sel := m.selection; sel != nil && sel.dragging && left && (release || b&32 != 0) && !m.agentMouse(b, x, y) {
+	// Keep forwarding motion, wheel, and release to the agent that owns this
+	// drag even when the pointer crosses into the top bar or another pane.
+	if m.agentDrag != 0 && (release || b&32 != 0 || b&wheel != 0) {
+		p := m.visible()
+		if p == nil || p.id != m.agentDrag || p.scroll != 0 || !(p.modes[1000] || p.modes[1002] || p.modes[1003]) {
+			m.agentDrag = 0
+		} else {
+			if b&32 != 0 && b&3 == 3 {
+				m.agentDrag = 0
+				if !p.modes[1003] {
+					return
+				}
+			}
+			if b&32 != 0 && !p.modes[1003] && !p.modes[1002] {
+				return
+			}
+			if b&wheel != 0 {
+				m.forwardWheel(p, b, x, y)
+				return
+			}
+			m.flushWheel(time.Now())
+			p.forwardMouse(b, x, y, release)
+			if release && left {
+				m.agentDrag = 0
+			}
+			return
+		}
+	}
+	if press {
+		m.agentDrag = 0
+	}
+	if sel := m.selection; sel != nil && sel.dragging && left && (release || b&32 != 0) {
 		m.dragSelection(x, y, release)
 		return
 	}
@@ -527,19 +784,25 @@ func (m *engine) mouse(b, x, y int, release bool) {
 			if y != h.y || x < h.x || x >= h.end {
 				continue
 			}
-			if m.showWizard && h.action != "wizard" && h.action != "grid" {
+			if m.showWizard && h.action != "wizard" && h.action != "grid" && h.action != "new" {
 				return
 			}
 			switch h.action {
 			case "wizard":
 				m.add = false
+				m.newTab = false
 				m.wizardToggle()
 			case "grid":
 				m.add = false
+				m.newTab = false
 				m.toggleWizard(true)
 			case "new":
+				if m.showWizard && m.newTab && !m.gridWizard {
+					m.hideWizard()
+					return
+				}
 				m.hideWizard()
-				m.add = false
+				m.newTab = true
 				m.wizardToggle()
 			case "tab":
 				m.current = h.index
@@ -597,28 +860,34 @@ func (m *engine) mouse(b, x, y int, release bool) {
 	if p == nil {
 		return
 	}
-	a := p.area
-	xx, yy := max(0, min(a.w-1, x-a.x)), max(0, min(a.h-1, y-a.y))
-	if p.scroll == 0 && b&4 == 0 && (p.modes[1000] || p.modes[1002] || p.modes[1003]) {
+	if b&ctrl != 0 && left {
+		if press {
+			if u := p.linkAt(x, y); u != "" {
+				m.openLink(u)
+			}
+		}
+		return
+	}
+	if p.scroll == 0 && b&shift == 0 && (p.modes[1000] || p.modes[1002] || p.modes[1003]) {
 		if b&32 != 0 && !p.modes[1003] && (!p.modes[1002] || b&3 == 3) {
-			m.mirror(p, x, y, press, release)
 			return
 		}
-		if p.modes[1006] {
-			end := 'M'
-			if release {
-				end = 'm'
+		if press {
+			if m.selection != nil {
+				m.selection = nil
+				m.dirty = true
 			}
-			fmt.Fprintf(p, "\x1b[<%d;%d;%d%c", b, xx+1, yy+1, end)
-		} else if xx < 223 && yy < 223 {
-			if release {
-				b = 3
+			if left {
+				m.agentDrag = p.id
+				p.lastCopy = ""
 			}
-			p.Write([]byte{27, '[', 'M', byte(b + 32), byte(xx + 33), byte(yy + 33)})
 		}
-		// The agent gets the drag and draws its own highlight; mirror it locally
-		// so Shift+drag can still leave a selection for srv to copy.
-		m.mirror(p, x, y, press, release)
+		if b&wheel != 0 {
+			m.forwardWheel(p, b, x, y)
+			return
+		}
+		m.flushWheel(time.Now())
+		p.forwardMouse(b, x, y, release)
 		return
 	}
 	if b&64 != 0 {
@@ -656,21 +925,10 @@ func (m *engine) pasteClipboard(p *pane) {
 		return
 	}
 	select {
-	case m.clipRequests <- clipRequest{pane: p.id}:
+	case m.clipRequests <- clipRequest{pane: p.id, remote: p.spec.Host != ""}:
 	default:
 		m.notice("Буфер занят")
 	}
-}
-
-// agentMouse reports whether the drag belongs to a child that reads the mouse.
-// Shift keeps it local, which is the escape hatch for the caller's own copy.
-func (m *engine) agentMouse(b, x, y int) bool {
-	sel := m.selection
-	if sel == nil || y == 0 || b&4 != 0 {
-		return false
-	}
-	p := m.visible()
-	return p != nil && p.id == sel.pane && p.scroll == 0 && (p.modes[1000] || p.modes[1002] || p.modes[1003])
 }
 
 // dragSelection moves a running local selection to x,y; release finishes it
@@ -700,23 +958,13 @@ func (m *engine) dragSelection(x, y int, release bool) {
 	}
 }
 
-// mirror runs a local selection alongside a drag that is forwarded to the
-// agent, so srv's own copy still has the range.
-func (m *engine) mirror(p *pane, x, y int, press, release bool) {
-	sel := m.selection
-	if sel != nil && sel.dragging && sel.pane == p.id {
-		m.dragSelection(x, y, release)
-		return
-	}
-	if press {
-		m.dirty = m.dirty || sel != nil
-		pos := p.selectionPoint(x, y)
-		m.selection = &selection{pane: p.id, start: pos, end: pos, dragging: true, x: x, y: y}
-	}
-}
-
 func (m *engine) copySelection() {
 	text := m.selected()
+	if text == "" {
+		if p := m.visible(); p != nil {
+			text = p.lastCopy
+		}
+	}
 	if text == "" {
 		m.notice("Сначала выделите текст мышью")
 		return
@@ -738,13 +986,31 @@ func (m *engine) copyText(text string) {
 }
 
 type clipRequest struct {
-	id   uint64
-	text string
-	pane int
+	id     uint64
+	text   string
+	pane   int
+	remote bool
 }
 type clipResult struct {
 	clipRequest
 	err error
+}
+
+func writeTempPNG(data []byte) (string, error) {
+	f, err := os.CreateTemp("", "srv-clip-*.png")
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 func (m *engine) runClipboard() {
@@ -756,8 +1022,15 @@ func (m *engine) runClipboard() {
 			// Serialize requests to preserve ordering when Ctrl+V immediately
 			// follows a copy from the same workspace.
 			if request.pane != 0 {
-				text, err := clipboard.PasteText()
-				m.emit(pasteEvent{request.pane, text, err})
+				text, pngData, err := clipboard.Paste()
+				if err == nil && len(pngData) > 0 {
+					if request.remote {
+						m.emit(pasteEvent{id: request.pane, image: true})
+						continue
+					}
+					text, err = writeTempPNG(pngData)
+				}
+				m.emit(pasteEvent{id: request.pane, text: text, err: err})
 			} else {
 				m.emit(clipResult{request, clipboard.Copy(request.text)})
 			}

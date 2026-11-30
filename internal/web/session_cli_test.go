@@ -6,7 +6,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -16,9 +18,116 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/vt"
+	"srv.local/launcher/internal/clipboard"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/sessionwire"
 )
+
+func TestSessionForwardsOSC52ClipboardToWritableClients(t *testing.T) {
+	s := &session{
+		info: Info{Launch: Launch{Cols: 40, Rows: 6}},
+		vt:   vt.NewEmulator(40, 6),
+	}
+	s.registerOSC52()
+
+	// Pre-existing clipboard write before client connects must not replay on initial attach.
+	s.vt.WriteString("\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("stale")) + "\x07")
+
+	writable := &streamScreen{desktop: true}
+	readOnly := &streamScreen{desktop: true, noClipboard: true}
+	f0, seq, _ := s.screenFrame(0, true, writable)
+	if f0.Clipboard != "" {
+		t.Fatalf("initial snapshot replayed stale clipboard %q", f0.Clipboard)
+	}
+	_, _, _ = s.screenFrame(0, true, readOnly)
+
+	// New OSC 52 from agent reaches writable clients (and writeDesktopFrame emits OSC 52),
+	// never read-only viewers, and repeats cleanly when copying the same text again.
+	full := "плохо: top\n- Ослабить\nШаг 4."
+	s.vt.WriteString("\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(full)) + "\x07")
+	f1, seq, _ := s.screenFrame(seq, false, writable)
+	if f1.Clipboard != full {
+		t.Fatalf("writable frame clipboard = %q, want %q", f1.Clipboard, full)
+	}
+	ro1, _, _ := s.screenFrame(seq, false, readOnly)
+	if ro1.Clipboard != "" {
+		t.Fatalf("read-only viewer received clipboard %q", ro1.Clipboard)
+	}
+	var wire bytes.Buffer
+	if err := writeDesktopFrame(&wire, f1); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(wire.String(), clipboard.OSC52(full)) {
+		t.Fatalf("writeDesktopFrame omitted OSC 52 sequence: %q", wire.String())
+	}
+
+	// Next frame with no new OSC 52 must not re-send clipboard; another copy of the same text must.
+	f2, seq, _ := s.screenFrame(seq, false, writable)
+	if f2.Clipboard != "" {
+		t.Fatalf("frame without new OSC 52 re-sent clipboard %q", f2.Clipboard)
+	}
+	s.vt.WriteString("\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(full)) + "\x07")
+	f3, _, _ := s.screenFrame(seq, false, writable)
+	if f3.Clipboard != full {
+		t.Fatalf("repeat copy of same text was dropped: %q", f3.Clipboard)
+	}
+}
+
+func TestDesktopAltScreenScrollUsesDECSTBMShift(t *testing.T) {
+	const w, h = 60, 14
+	s := &session{
+		info: Info{Launch: Launch{Cols: w, Rows: h}},
+		vt:   vt.NewEmulator(w, h),
+	}
+	client := &streamScreen{desktop: true}
+	dst := vt.NewEmulator(w, h)
+	apply := func(f frame) {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := writeDesktopFrame(&buf, f); err != nil {
+			t.Fatal(err)
+		}
+		dst.Write(buf.Bytes())
+	}
+	draw := func(offset int) {
+		var b strings.Builder
+		b.WriteString("\x1b[?1049h\x1b[1;1H\x1b[2K\x1b[48;2;40;40;40mheader\x1b[0m")
+		for r := 1; r <= 11; r++ {
+			fmt.Fprintf(&b, "\x1b[%d;1H\x1b[2K\x1b[38;2;200;200;200mitem %03d body\x1b[0m", r+1, offset+r)
+		}
+		b.WriteString("\x1b[13;1H\x1b[2Kfooter-1\x1b[14;1H\x1b[2Kfooter-2")
+		s.vt.WriteString(b.String())
+	}
+
+	draw(10)
+	f0, seq, _ := s.screenFrame(0, true, client)
+	apply(f0)
+
+	// Scroll up by 3 lines inside rows 2..12: must emit DECSTBM + 3S and match s.vt exactly.
+	draw(13)
+	fUp, seq, _ := s.screenFrame(seq, false, client)
+	if !strings.Contains(fUp.Data, "\x1b[2;12r\x1b[3S\x1b[r") {
+		t.Fatalf("scroll-up frame did not use DECSTBM shift: %q", fUp.Data)
+	}
+	if strings.Contains(fUp.Data, "item 016") {
+		t.Fatalf("scroll-up frame resent already-visible shifted row: %q", fUp.Data)
+	}
+	apply(fUp)
+	if dst.Render() != s.vt.Render() || dst.ScrollbackLen() != 0 {
+		t.Fatalf("scroll-up mismatch or scrollback=%d", dst.ScrollbackLen())
+	}
+
+	// Scroll down by 2 lines: must emit DECSTBM + 2T and match s.vt exactly.
+	draw(11)
+	fDown, _, _ := s.screenFrame(seq, false, client)
+	if !strings.Contains(fDown.Data, "\x1b[2;12r\x1b[2T\x1b[r") {
+		t.Fatalf("scroll-down frame did not use DECSTBM shift: %q", fDown.Data)
+	}
+	apply(fDown)
+	if dst.Render() != s.vt.Render() || dst.ScrollbackLen() != 0 {
+		t.Fatalf("scroll-down mismatch or scrollback=%d", dst.ScrollbackLen())
+	}
+}
 
 func TestDesktopAlternateScreenKeepsHistoryBetweenFrames(t *testing.T) {
 	screen := vt.NewEmulator(30, 3)

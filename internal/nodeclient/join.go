@@ -13,7 +13,8 @@ import (
 	"srv.local/launcher/internal/config"
 )
 
-func parseJoinLink(raw string) (baseURL, token, defaultAlias string, err error) {
+// ParseJoinLink extracts base URL, token, and default alias from an srv join/invite link.
+func ParseJoinLink(raw string) (baseURL, token, defaultAlias string, err error) {
 	raw = strings.TrimSpace(raw)
 	raw = strings.Trim(raw, `"'`)
 	u, err := url.Parse(raw)
@@ -37,11 +38,12 @@ func parseJoinLink(raw string) (baseURL, token, defaultAlias string, err error) 
 		return "", "", "", errors.New("в ссылке отсутствует корректный токен (?key= или #join=)")
 	}
 	baseURL = u.Scheme + "://" + u.Host
-	defaultAlias = deriveAlias(u.Hostname())
+	defaultAlias = DeriveAlias(u.Hostname())
 	return baseURL, token, defaultAlias, nil
 }
 
-func deriveAlias(host string) string {
+// DeriveAlias converts a hostname or IP into a valid server alias.
+func DeriveAlias(host string) string {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return "node"
@@ -98,7 +100,7 @@ func Join(args []string, configPath string, out io.Writer) error {
 	if link == "" {
 		return errors.New("использование: srv join <link> [--alias name]")
 	}
-	baseURL, token, defaultAlias, err := parseJoinLink(link)
+	baseURL, token, defaultAlias, err := ParseJoinLink(link)
 	if err != nil {
 		return err
 	}

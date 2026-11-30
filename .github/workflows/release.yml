@@ -29,3 +29,46 @@ jobs:
           else
             gh release create latest dist/srv-* dist/SHA256SUMS install.sh install.ps1 --title "latest" --notes "Automated release from main (${GITHUB_SHA::7})"
           fi
+
+  release-desktop:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            asset: srv-desktop-linux-amd64
+            ext: ""
+          - os: macos-latest
+            triple: aarch64-apple-darwin
+            asset: srv-desktop-darwin-arm64
+            ext: ""
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            asset: srv-desktop-windows-amd64.exe
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+      - name: Install Linux GPUI dependencies
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan-dev
+      - name: Build native GPUI desktop binary
+        shell: bash
+        run: |
+          cd desktop
+          cargo build --release --target ${{ matrix.triple }}
+      - name: Upload desktop binary to latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "desktop/target/${{ matrix.triple }}/release/srv-desktop${{ matrix.ext }}" "dist/${{ matrix.asset }}"
+          gh release upload latest "dist/${{ matrix.asset }}" --clobber

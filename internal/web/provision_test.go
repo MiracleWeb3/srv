@@ -28,8 +28,9 @@ type fakeProvisionBackend struct {
 	freezeCalls   []string
 	unfreezeCalls []string
 	kickCalls     []string
-	deleteCalls   []DeleteWorkerRequest
-	statsCalls    int
+	deleteCalls       []DeleteWorkerRequest
+	statsCalls        int
+	prepareToolsCalls int
 
 	ensureResp ProvisionResponse
 	statsResp  map[string]WorkerStats
@@ -82,6 +83,11 @@ func (f *fakeProvisionBackend) WorkerStats(_ context.Context) (map[string]Worker
 		return nil, f.err
 	}
 	return f.statsResp, nil
+}
+
+func (f *fakeProvisionBackend) PrepareTools(_ context.Context) error {
+	f.prepareToolsCalls++
+	return f.err
 }
 
 func adminReq(t *testing.T, h http.Handler, method, path string, body any) *httptest.ResponseRecorder {

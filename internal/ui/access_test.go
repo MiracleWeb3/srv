@@ -48,6 +48,24 @@ func newMockGrantAPI(t *testing.T, token string, initial ...nodeclient.GrantView
 		m.mu.Lock()
 		defer m.mu.Unlock()
 
+		if r.URL.Path == "/api/dirs" {
+			reqPath := r.URL.Query().Get("path")
+			if reqPath == "" || reqPath == "/" {
+				_ = json.NewEncoder(w).Encode(nodeclient.FolderListing{
+					Path:   "/",
+					Parent: "/",
+					Dirs:   []string{"srv", "opt"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(nodeclient.FolderListing{
+				Path:   reqPath,
+				Parent: "/",
+				Dirs:   []string{"app"},
+			})
+			return
+		}
+
 		path := strings.TrimPrefix(r.URL.Path, "/api/admin/grants")
 		if path == "" {
 			switch r.Method {
@@ -81,9 +99,10 @@ func newMockGrantAPI(t *testing.T, token string, initial ...nodeclient.GrantView
 					AllowDesktop:  req.AllowDesktop == nil || *req.AllowDesktop,
 					AllowWeb:      req.AllowWeb == nil || *req.AllowWeb,
 					AllowShell:    req.AllowShell != nil && *req.AllowShell,
-					ReadOnly:      req.ReadOnly != nil && *req.ReadOnly,
-					AllowedAgents: allowedAgents,
-					AllowedDirs:   append([]string{}, req.AllowedDirs...),
+					ReadOnly:       req.ReadOnly != nil && *req.ReadOnly,
+					AllowedAgents:  allowedAgents,
+					IsolatedAgents: append([]string{}, req.IsolatedAgents...),
+					AllowedDirs:    append([]string{}, req.AllowedDirs...),
 					MaxSessions:   req.MaxSessions,
 					MemoryMB:      req.MemoryMB,
 					CPUPercent:    req.CPUPercent,
@@ -147,6 +166,9 @@ func newMockGrantAPI(t *testing.T, token string, initial ...nodeclient.GrantView
 					} else if req.AllowedAgents != nil {
 						gv.AllowedAgents = append([]string{}, *req.AllowedAgents...)
 					}
+				}
+				if req.IsolatedAgents != nil {
+					gv.IsolatedAgents = append([]string{}, *req.IsolatedAgents...)
 				}
 				if req.AllowedDirs != nil {
 					gv.AllowedDirs = append([]string{}, *req.AllowedDirs...)
@@ -620,19 +642,23 @@ func TestAccessModelInlineEdit(t *testing.T) {
 	sendKey(tea.KeyTab)
 	sendKey(tea.KeyCtrlU)
 	sendRunes("claude, codex")
-	// Tab -> Field 5 (Dirs): set "/srv/app, /srv/docs".
+	// Tab -> Field 5 (IsolatedAgents): set "agy".
+	sendKey(tea.KeyTab)
+	sendKey(tea.KeyCtrlU)
+	sendRunes("agy")
+	// Tab -> Field 6 (Dirs): set "/srv/app, /srv/docs".
 	sendKey(tea.KeyTab)
 	sendKey(tea.KeyCtrlU)
 	sendRunes("/srv/app, /srv/docs")
-	// Tab -> Field 6 (RAM MB): set "4096".
+	// Tab -> Field 7 (RAM MB): set "4096".
 	sendKey(tea.KeyTab)
 	sendKey(tea.KeyCtrlU)
 	sendRunes("4096")
-	// Tab -> Field 7 (CPU %): set "200".
+	// Tab -> Field 8 (CPU %): set "200".
 	sendKey(tea.KeyTab)
 	sendKey(tea.KeyCtrlU)
 	sendRunes("200")
-	// Tab -> Field 8 (MaxSessions): set "6".
+	// Tab -> Field 9 (MaxSessions): set "6".
 	sendKey(tea.KeyTab)
 	sendKey(tea.KeyCtrlU)
 	sendRunes("6")
@@ -650,6 +676,9 @@ func TestAccessModelInlineEdit(t *testing.T) {
 	}
 	if !slices.Equal(g.AllowedAgents, []string{"claude", "codex"}) {
 		t.Fatalf("AllowedAgents = %v, want [claude codex]", g.AllowedAgents)
+	}
+	if !slices.Equal(g.IsolatedAgents, []string{"agy"}) {
+		t.Fatalf("IsolatedAgents = %v, want [agy]", g.IsolatedAgents)
 	}
 	if !slices.Equal(g.AllowedDirs, []string{"/srv/app", "/srv/docs"}) {
 		t.Fatalf("AllowedDirs = %v, want [/srv/app /srv/docs]", g.AllowedDirs)
@@ -903,5 +932,47 @@ func TestRunAccessValidationErrors(t *testing.T) {
 	}
 	if err := RunAccess(withNode, "ssh1"); err == nil {
 		t.Fatal("expected error for non-node host")
+	}
+}
+
+func TestAccessBrowseDirPicker(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	const tok = "owner-tok"
+	api := newMockGrantAPI(t, tok)
+	cfg := config.Config{
+		Theme: "tokyo-night",
+		Servers: []config.Server{
+			{Host: "node1", URL: api.server.URL, Token: tok, Color: "#89b4fa"},
+		},
+	}
+	am, err := newAccessModel(cfg, "node1", true)
+	if err != nil {
+		t.Fatalf("newAccessModel: %v", err)
+	}
+	runAccessCmd(am, am.loadGrants())
+
+	// Open create form, press Ctrl+B to browse directories.
+	am.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})
+	if am.mode != accessModeCreate {
+		t.Fatalf("expected accessModeCreate, got %v", am.mode)
+	}
+	_, cmd := am.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	runAccessCmd(am, cmd)
+	if am.mode != accessModeBrowseDir || am.browsePath != "/" || len(am.browseDirs) != 2 {
+		t.Fatalf("unexpected browse state: mode=%v path=%q dirs=%v", am.mode, am.browsePath, am.browseDirs)
+	}
+
+	// Enter into first dir ("/srv"), then Space to pick it.
+	_, enterCmd := am.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	runAccessCmd(am, enterCmd)
+	if am.browsePath != "/srv" {
+		t.Fatalf("expected browsePath /srv, got %q", am.browsePath)
+	}
+	am.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" ")})
+	if am.mode != accessModeCreate {
+		t.Fatalf("expected return to accessModeCreate, got %v", am.mode)
+	}
+	if am.form.dirs != "/srv" {
+		t.Fatalf("form.dirs = %q, want /srv", am.form.dirs)
 	}
 }

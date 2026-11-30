@@ -1,2 +1,7 @@
 workspace.test
 .trail/cache/
+desktop/target/
+dist/
+srv.exe
+/srv
+*.bak

@@ -34,3 +34,9 @@ func (unsupportedProvisioner) DeleteWorker(context.Context, DeleteWorkerRequest)
 func (unsupportedProvisioner) WorkerStats(context.Context) (map[string]WorkerStats, error) {
 	return nil, errProvisionUnsupported
 }
+func (unsupportedProvisioner) PrepareTools(context.Context) error {
+	return errProvisionUnsupported
+}
+func syncSharedTools(context.Context, bool) error {
+	return errProvisionUnsupported
+}

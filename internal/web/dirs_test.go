@@ -128,4 +128,42 @@ func TestFoldersMissingSuggestAndCreate(t *testing.T) {
 	if !cwRes.Missing || cwRes.Suggestion != allowedRoot || cwRes.CanCreate {
 		t.Fatalf("case-mismatch allowed root = %+v, want suggestion=%q can_create=false", cwRes, allowedRoot)
 	}
+
+	// 7. Worker with home allowed typing "/" or "/Money/Website" gets a safe suggestion inside home.
+	homeWorker := viewer{role: "team", id: "hw", policy: &GrantPolicy{}}
+	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("/"), nil)
+	rec = httptest.NewRecorder()
+	h.folders(rec, req, homeWorker)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("worker root / status = %d, want 200 suggestion, body = %s", rec.Code, rec.Body.String())
+	}
+	var rootRes folderListing
+	if err := json.Unmarshal(rec.Body.Bytes(), &rootRes); err != nil {
+		t.Fatal(err)
+	}
+	if !rootRes.Missing || rootRes.Suggestion != home || rootRes.CanCreate {
+		t.Fatalf("worker root / = %+v, want missing=true suggestion=%q can_create=false", rootRes, home)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("/money/website"), nil)
+	rec = httptest.NewRecorder()
+	h.folders(rec, req, homeWorker)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("worker /money/website status = %d, want 200 suggestion, body = %s", rec.Code, rec.Body.String())
+	}
+	var subRes folderListing
+	if err := json.Unmarshal(rec.Body.Bytes(), &subRes); err != nil {
+		t.Fatal(err)
+	}
+	if !subRes.Missing || subRes.Suggestion != moneyDir || subRes.CanCreate {
+		t.Fatalf("worker /money/website = %+v, want missing=true suggestion=%q can_create=false", subRes, moneyDir)
+	}
+
+	// Protected host paths outside home without a matching home subdir remain 403.
+	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("/etc"), nil)
+	rec = httptest.NewRecorder()
+	h.folders(rec, req, homeWorker)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("worker /etc status = %d, want 403", rec.Code)
+	}
 }

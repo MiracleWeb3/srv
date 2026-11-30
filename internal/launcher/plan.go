@@ -143,6 +143,7 @@ func CreateSession(h config.Server, j ssh.Job, size ptyio.Size) (sessionwire.Inf
 			Host:      "local",
 			Dir:       j.Dir,
 			Agent:     j.Name,
+			Name:      j.SessionName,
 			Cols:      size.Cols,
 			Rows:      size.Rows,
 			Args:      j.Args,
@@ -160,7 +161,11 @@ func (p Plan) execute(preview bool) (string, error) {
 		if title == "~" || title == "/" {
 			title = j.Host
 		}
-		s := terminal.Spec{Color: plan.Host.Color, Placement: p.Placement, Host: j.Host, Dir: j.Dir, Agent: j.Name, Title: title + " · " + j.Name}
+		displayTitle := title + " · " + j.Name
+		if strings.TrimSpace(j.SessionName) != "" {
+			displayTitle = strings.TrimSpace(j.SessionName)
+		}
+		s := terminal.Spec{Color: plan.Host.Color, Placement: p.Placement, Host: j.Host, Dir: j.Dir, Agent: j.Name, Title: displayTitle}
 		if plan.managed(j) {
 			s.SessionID = plan.SessionID
 			if !preview && s.SessionID == "" {
@@ -169,6 +174,9 @@ func (p Plan) execute(preview bool) (string, error) {
 					return err
 				}
 				s.SessionID = row.ID
+				if strings.TrimSpace(row.Name) != "" {
+					s.Title = strings.TrimSpace(row.Name)
+				}
 			}
 		} else {
 			s.Args = j.Local(p.Bin)

@@ -1,0 +1,1640 @@
+use gpui::{div, prelude::*, px, AnyElement, Context, Entity, MouseButton, SharedString, Window};
+use qrcode::{Color as QrColor, QrCode};
+use std::collections::{BTreeSet, HashMap};
+
+use crate::client::{FolderListing, GrantView, SessionInfo};
+use crate::config::Server;
+use crate::icons;
+use crate::theme;
+use crate::views::text_input::TextInput;
+
+pub struct AccessModalState {
+    pub open: bool,
+    pub editing_id: Option<String>,
+    pub id_input: Entity<TextInput>,
+    pub label_input: Entity<TextInput>,
+    pub max_sessions_input: Entity<TextInput>,
+    pub memory_mb_input: Entity<TextInput>,
+    pub cpu_percent_input: Entity<TextInput>,
+    pub dir_input: Entity<TextInput>,
+    pub read_only: bool,
+    pub allow_shell: bool,
+    pub allow_desktop: bool,
+    pub allow_web: bool,
+    pub all_agents: bool,
+    pub selected_agents: BTreeSet<String>,
+    pub allowed_dirs: Vec<String>,
+    pub target_servers: BTreeSet<String>,
+    pub folder_picker_open: bool,
+    pub folder_listing: Option<FolderListing>,
+    pub error: Option<String>,
+    pub saving: bool,
+}
+
+impl AccessModalState {
+    pub fn new(cx: &mut Context<crate::views::workspace::Workspace>) -> Self {
+        Self {
+            open: false,
+            editing_id: None,
+            id_input: cx.new(|cx| TextInput::new("worker-id (lowercase, a-z0-9_-)", cx).with_monospace(true)),
+            label_input: cx.new(|cx| TextInput::new("Display Name (e.g. Alex Backend)", cx)),
+            max_sessions_input: cx.new(|cx| TextInput::new("4", cx).with_value("4").with_monospace(true)),
+            memory_mb_input: cx.new(|cx| TextInput::new("4096", cx).with_value("4096").with_monospace(true)),
+            cpu_percent_input: cx.new(|cx| TextInput::new("200", cx).with_value("200").with_monospace(true)),
+            dir_input: cx.new(|cx| TextInput::new("/path/to/project", cx).with_monospace(true)),
+            read_only: false,
+            allow_shell: false,
+            allow_desktop: true,
+            allow_web: true,
+            all_agents: true,
+            selected_agents: BTreeSet::new(),
+            allowed_dirs: Vec::new(),
+            target_servers: BTreeSet::new(),
+            folder_picker_open: false,
+            folder_listing: None,
+            error: None,
+            saving: false,
+        }
+    }
+
+    pub fn load_from_grant(
+        &mut self,
+        grant: &GrantView,
+        is_clone: bool,
+        server_host: &str,
+        cx: &mut gpui::App,
+    ) {
+        self.open = true;
+        self.editing_id = if is_clone { None } else { Some(grant.id.clone()) };
+        let id_val = if is_clone {
+            format!("{}-2", grant.id)
+        } else {
+            grant.id.clone()
+        };
+        self.id_input.update(cx, |i, cx| i.set_value(id_val, cx));
+        self.label_input
+            .update(cx, |i, cx| i.set_value(grant.label.clone(), cx));
+        self.max_sessions_input.update(cx, |i, cx| {
+            i.set_value(
+                if grant.max_sessions > 0 {
+                    grant.max_sessions.to_string()
+                } else {
+                    "4".into()
+                },
+                cx,
+            )
+        });
+        self.memory_mb_input.update(cx, |i, cx| {
+            i.set_value(
+                if grant.memory_mb > 0 {
+                    grant.memory_mb.to_string()
+                } else {
+                    "4096".into()
+                },
+                cx,
+            )
+        });
+        self.cpu_percent_input.update(cx, |i, cx| {
+            i.set_value(
+                if grant.cpu_percent > 0 {
+                    grant.cpu_percent.to_string()
+                } else {
+                    "200".into()
+                },
+                cx,
+            )
+        });
+        self.read_only = grant.read_only;
+        self.allow_shell = grant.allow_shell;
+        self.allow_desktop = grant.allow_desktop;
+        self.allow_web = grant.allow_web;
+        match &grant.allowed_agents {
+            None => {
+                self.all_agents = true;
+                self.selected_agents.clear();
+            }
+            Some(list) => {
+                self.all_agents = false;
+                self.selected_agents = list.iter().cloned().collect();
+            }
+        }
+        self.allowed_dirs = grant.allowed_dirs.clone();
+        self.target_servers.clear();
+        self.target_servers.insert(server_host.to_string());
+        self.folder_picker_open = false;
+        self.error = None;
+        self.saving = false;
+    }
+
+    pub fn apply_preset(&mut self, preset: &str, cx: &mut gpui::App) {
+        match preset {
+            "full" => {
+                self.read_only = false;
+                self.allow_shell = true;
+                self.allow_desktop = true;
+                self.allow_web = true;
+                self.all_agents = true;
+                self.selected_agents.clear();
+                self.memory_mb_input.update(cx, |i, cx| i.set_value("4096", cx));
+                self.cpu_percent_input.update(cx, |i, cx| i.set_value("200", cx));
+                self.max_sessions_input.update(cx, |i, cx| i.set_value("6", cx));
+            }
+            "agent" => {
+                self.read_only = false;
+                self.allow_shell = false;
+                self.allow_desktop = true;
+                self.allow_web = true;
+                self.all_agents = false;
+                self.selected_agents = ["claude", "codex", "jcode"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect();
+                self.memory_mb_input.update(cx, |i, cx| i.set_value("2048", cx));
+                self.cpu_percent_input.update(cx, |i, cx| i.set_value("150", cx));
+                self.max_sessions_input.update(cx, |i, cx| i.set_value("3", cx));
+            }
+            "readonly" => {
+                self.read_only = true;
+                self.allow_shell = false;
+                self.allow_desktop = true;
+                self.allow_web = true;
+                self.all_agents = true;
+                self.selected_agents.clear();
+                self.memory_mb_input.update(cx, |i, cx| i.set_value("1024", cx));
+                self.cpu_percent_input.update(cx, |i, cx| i.set_value("100", cx));
+                self.max_sessions_input.update(cx, |i, cx| i.set_value("2", cx));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum AccessAction {
+    SelectServer(String),
+    Refresh,
+    OpenCreate,
+    OpenEdit(GrantView),
+    OpenClone(GrantView),
+    OpenInvite(GrantView),
+    TogglePause(GrantView),
+    Kick(String),
+    Rotate(String),
+    Delete(String),
+    OpenSession(String),
+    RenameSession(String, String),
+    CloseSession(String),
+}
+
+pub fn render_access_view(
+    node_servers: &[Server],
+    selected_server: &str,
+    grants: &[GrantView],
+    sessions: &[SessionInfo],
+    toast: Option<&str>,
+    on_action: impl Fn(AccessAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> AnyElement {
+    let mut sessions_by_worker: HashMap<String, Vec<SessionInfo>> = HashMap::new();
+    for s in sessions {
+        if !s.worker.is_empty() {
+            sessions_by_worker
+                .entry(s.worker.clone())
+                .or_default()
+                .push(s.clone());
+        }
+    }
+
+    let act_create = on_action.clone();
+    let act_refresh = on_action.clone();
+
+    div()
+        .flex_1()
+        .h_full()
+        .bg(theme::bg_canvas())
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        // 35px VS Code Editor Header aligned with Explorer / Tab Strip
+        .child(
+            div()
+                .h(px(35.0))
+                .px(px(14.0))
+                .border_b_1()
+                .border_color(theme::border_subtle())
+                .bg(theme::bg_rail())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(icons::icon(icons::SHIELD, 15.0, theme::accent_link()))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::ink_bright())
+                                .child("Access Control"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(node_servers.iter().map(|srv| {
+                                    let active = srv.host == selected_server;
+                                    let host = srv.host.clone();
+                                    let act = on_action.clone();
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(2.0))
+                                        .bg(if active {
+                                            theme::bg_list_active()
+                                        } else {
+                                            theme::bg_input()
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            theme::accent()
+                                        } else {
+                                            theme::border_strong()
+                                        })
+                                        .hover(|s| {
+                                            if active {
+                                                s.bg(theme::bg_list_active())
+                                            } else {
+                                                s.bg(theme::bg_input_hover())
+                                            }
+                                        })
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .text_color(if active {
+                                            theme::ink_bright()
+                                        } else {
+                                            theme::ink_primary()
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            act(AccessAction::SelectServer(host.clone()), w, cx);
+                                        })
+                                        .child(SharedString::from(srv.host.clone()))
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(toast.map(String::from), |el, msg| {
+                            el.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(2.0))
+                                    .bg(theme::ready_tint())
+                                    .border_1()
+                                    .border_color(theme::ready())
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .text_color(theme::ready())
+                                    .child(SharedString::from(msg)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    act_refresh(AccessAction::Refresh, w, cx);
+                                })
+                                .child(icons::icon(icons::REFRESH, 14.0, theme::ink_primary())),
+                        )
+                        .child(
+                            div()
+                                .h(px(24.0))
+                                .px(px(10.0))
+                                .rounded(px(2.0))
+                                .bg(theme::btn_primary_bg())
+                                .hover(|s| s.bg(theme::btn_primary_hover()))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .whitespace_nowrap()
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::btn_primary_fg())
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    act_create(AccessAction::OpenCreate, w, cx);
+                                })
+                                .child(icons::icon(icons::ADD, 13.0, theme::btn_primary_fg()))
+                                .child("Create Worker"),
+                        ),
+                ),
+        )
+        // Worker cards body
+        .child(
+            div()
+                .id("access-cards-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .when(grants.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .p(px(20.0))
+                            .rounded(px(4.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .text_size(px(12.5))
+                            .text_color(theme::ink_secondary())
+                            .child("No worker grants on this node yet. Create one to issue isolated team access with folder & resource limits."),
+                    )
+                })
+                .children(grants.iter().map(|gr| {
+                    let worker_sessions = sessions_by_worker
+                        .get(&gr.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    render_worker_card(gr, &worker_sessions, on_action.clone())
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_worker_card(
+    gr: &GrantView,
+    worker_sessions: &[SessionInfo],
+    on_action: impl Fn(AccessAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> impl IntoElement {
+    let status_color = match gr.status.as_str() {
+        "active" => theme::ready(),
+        "paused" => theme::waiting(),
+        _ => theme::danger(),
+    };
+
+    let mem_used_mb = gr
+        .stats
+        .as_ref()
+        .map(|s| s.memory_bytes / (1024 * 1024))
+        .unwrap_or(0);
+    let mem_limit_mb = if gr.memory_mb > 0 {
+        gr.memory_mb as u64
+    } else {
+        4096
+    };
+    let mem_pct = ((mem_used_mb as f32 / mem_limit_mb.max(1) as f32) * 100.0).clamp(0.0, 100.0);
+
+    let cpu_sec = gr
+        .stats
+        .as_ref()
+        .map(|s| s.cpu_usec as f64 / 1_000_000.0)
+        .unwrap_or(0.0);
+    let cpu_cap = if gr.cpu_percent > 0 {
+        format!("{}%", gr.cpu_percent)
+    } else {
+        "unlim".into()
+    };
+
+    let g_invite = gr.clone();
+    let g_edit = gr.clone();
+    let g_clone = gr.clone();
+    let g_pause = gr.clone();
+    let id_kick = gr.id.clone();
+    let id_rot = gr.id.clone();
+    let id_del = gr.id.clone();
+    let is_paused = gr.status == "paused";
+
+    let a1 = on_action.clone();
+    let a2 = on_action.clone();
+    let a3 = on_action.clone();
+    let a4 = on_action.clone();
+    let a5 = on_action.clone();
+    let a6 = on_action.clone();
+    let a7 = on_action.clone();
+
+    div()
+        .p(px(14.0))
+        .rounded(px(4.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        // Card Header
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(status_color))
+                        .child(
+                            div()
+                                .font_family(theme::mono_font_family())
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::ink_bright())
+                                .child(SharedString::from(gr.id.clone())),
+                        )
+                        .when(!gr.label.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme::ink_secondary())
+                                    .child(SharedString::from(gr.label.clone())),
+                            )
+                        })
+                        .child(chip(gr.status.clone(), status_color))
+                        .when(gr.read_only, |el| el.child(chip("RO".into(), theme::waiting())))
+                        .when(gr.allow_shell, |el| el.child(chip("Shell".into(), theme::ink_secondary())))
+                        .when(gr.allow_desktop, |el| el.child(chip("Desktop".into(), theme::ink_secondary())))
+                        .when(gr.allow_web, |el| el.child(chip("Web".into(), theme::ink_secondary()))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(card_btn("Invite / QR", true, move |w, cx| {
+                            a1(AccessAction::OpenInvite(g_invite.clone()), w, cx);
+                        }))
+                        .child(card_btn("Edit", false, move |w, cx| {
+                            a2(AccessAction::OpenEdit(g_edit.clone()), w, cx);
+                        }))
+                        .child(card_btn("Clone", false, move |w, cx| {
+                            a3(AccessAction::OpenClone(g_clone.clone()), w, cx);
+                        }))
+                        .child(card_btn(
+                            if is_paused { "Resume" } else { "Pause" },
+                            false,
+                            move |w, cx| {
+                                a4(AccessAction::TogglePause(g_pause.clone()), w, cx);
+                            },
+                        ))
+                        .child(card_btn("Kick", false, move |w, cx| {
+                            a5(AccessAction::Kick(id_kick.clone()), w, cx);
+                        }))
+                        .child(card_btn("Rotate", false, move |w, cx| {
+                            a6(AccessAction::Rotate(id_rot.clone()), w, cx);
+                        }))
+                        .child(danger_btn("Delete", move |w, cx| {
+                            a7(AccessAction::Delete(id_del.clone()), w, cx);
+                        })),
+                ),
+        )
+        // Resource bars (RAM & CPU & Sessions)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .font_family(theme::mono_font_family())
+                                .text_size(px(10.5))
+                                .text_color(theme::ink_secondary())
+                                .child("RAM")
+                                .child(SharedString::from(format!(
+                                    "{mem_used_mb} / {mem_limit_mb} MB"
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.0))
+                                .rounded(px(3.0))
+                                .bg(theme::bg_canvas())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(mem_pct / 100.0))
+                                        .bg(if mem_pct > 85.0 {
+                                            theme::danger()
+                                        } else {
+                                            theme::focus()
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .font_family(theme::mono_font_family())
+                                .text_size(px(10.5))
+                                .text_color(theme::ink_secondary())
+                                .child("CPU")
+                                .child(SharedString::from(format!(
+                                    "{cpu_sec:.1}s · cap {cpu_cap}"
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.0))
+                                .rounded(px(3.0))
+                                .bg(theme::bg_canvas())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(
+                                            if gr.stats.as_ref().map(|s| s.active).unwrap_or(false) {
+                                                0.45
+                                            } else {
+                                                0.05
+                                            },
+                                        ))
+                                        .bg(theme::ready()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme::mono_font_family())
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .text_color(theme::ink_secondary())
+                        .child(SharedString::from(format!(
+                            "Sessions: {}/{}",
+                            gr.sessions,
+                            if gr.max_sessions > 0 {
+                                gr.max_sessions.to_string()
+                            } else {
+                                "∞".into()
+                            }
+                        ))),
+                ),
+        )
+        // Allowed dirs & agents summary
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .text_size(px(11.0))
+                .child(
+                    div()
+                        .text_color(theme::ink_muted())
+                        .child("Dirs:"),
+                )
+                .children(if gr.allowed_dirs.is_empty() {
+                    vec![chip("Home (~)".into(), theme::ink_secondary())]
+                } else {
+                    gr.allowed_dirs
+                        .iter()
+                        .map(|d| chip(d.clone(), theme::ink_secondary()))
+                        .collect()
+                })
+                .child(
+                    div()
+                        .ml(px(8.0))
+                        .text_color(theme::ink_muted())
+                        .child("Agents:"),
+                )
+                .children(match &gr.allowed_agents {
+                    None => vec![chip("All".into(), theme::ink_secondary())],
+                    Some(list) if list.is_empty() => vec![chip("None".into(), theme::ink_muted())],
+                    Some(list) => list
+                        .iter()
+                        .map(|a| chip(a.clone(), theme::ink_secondary()))
+                        .collect(),
+                }),
+        )
+        // Live named sessions inside this worker card
+        .when(!worker_sessions.is_empty(), |card| {
+            card.child(
+                div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_muted())
+                            .child("LIVE SESSIONS"),
+                    )
+                    .children(worker_sessions.iter().map(|sess| {
+                        let s_open = sess.id.clone();
+                        let s_ren = sess.id.clone();
+                        let s_name = sess.name.clone();
+                        let s_close = sess.id.clone();
+                        let cb1 = on_action.clone();
+                        let cb2 = on_action.clone();
+                        let cb3 = on_action.clone();
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(theme::bg_canvas())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(3.0))
+                                            .bg(if sess.exited {
+                                                theme::ink_muted()
+                                            } else if sess.waiting {
+                                                theme::waiting()
+                                            } else {
+                                                theme::ready()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme::ink_primary())
+                                            .child(SharedString::from(sess.display_title())),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(px(10.5))
+                                            .text_color(theme::ink_muted())
+                                            .child(SharedString::from(format!(
+                                                "{} · {}",
+                                                sess.agent, sess.dir
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(5.0))
+                                    .child(card_btn("Open", true, move |w, cx| {
+                                        cb1(AccessAction::OpenSession(s_open.clone()), w, cx);
+                                    }))
+                                    .child(card_btn("Rename", false, move |w, cx| {
+                                        cb2(
+                                            AccessAction::RenameSession(
+                                                s_ren.clone(),
+                                                s_name.clone(),
+                                            ),
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(danger_btn("Close", move |w, cx| {
+                                        cb3(AccessAction::CloseSession(s_close.clone()), w, cx);
+                                    })),
+                            )
+                    })),
+            )
+        })
+}
+
+/// Renders native GPUI QR code matrix + 1-click copy buttons for invite links & commands.
+pub fn render_invite_qr_modal(
+    grant: &GrantView,
+    on_copy: impl Fn(String, String, &mut Window, &mut gpui::App) + 'static + Clone,
+    on_close: impl Fn(&mut Window, &mut gpui::App) + 'static + Clone,
+) -> AnyElement {
+    let close_bg = on_close.clone();
+    let close_btn = on_close.clone();
+
+    let qr_el = build_native_qr_element(&grant.web_url);
+
+    let rows = vec![
+        ("srv join (CLI)", grant.join_cmd.clone()),
+        ("install.sh (Linux/macOS)", grant.install_cmd.clone()),
+        ("install.ps1 (Windows)", grant.install_win_cmd.clone()),
+        ("Web URL", grant.web_url.clone()),
+    ];
+
+    div()
+        .id("qr-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(theme::bg_overlay())
+        .flex()
+        .justify_center()
+        .items_center()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| close_bg(w, cx))
+        .child(
+            div()
+                .w(px(620.0))
+                .bg(theme::bg_canvas())
+                .border_1()
+                .border_color(theme::border_widget())
+                .rounded(px(6.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .h(px(38.0))
+                        .px(px(14.0))
+                        .bg(theme::bg_rail())
+                        .border_b_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icons::icon(icons::PERSON, 15.0, theme::accent_link()))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::ink_bright())
+                                        .child(SharedString::from(format!("Invite — {}", grant.id))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    close_btn(w, cx);
+                                })
+                                .child(icons::icon(icons::CLOSE, 14.0, theme::ink_primary())),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(16.0))
+                        .flex()
+                        .gap(px(16.0))
+                        .items_start()
+                        .child(qr_el)
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .children(rows.into_iter().map(|(label, val)| {
+                                    let cb = on_copy.clone();
+                                    let lbl = label.to_string();
+                                    let v = val.clone();
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme::ink_secondary())
+                                                        .child(label),
+                                                )
+                                                .child(card_btn("Copy", true, move |w, cx| {
+                                                    cb(lbl.clone(), v.clone(), w, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme::bg_canvas())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .font_family(theme::mono_font_family())
+                                                .text_size(px(10.5))
+                                                .text_color(theme::ink_primary())
+                                                .overflow_hidden()
+                                                .child(SharedString::from(val)),
+                                        )
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn build_native_qr_element(data: &str) -> AnyElement {
+    let Ok(code) = QrCode::new(data.as_bytes()) else {
+        return div()
+            .w(px(160.0))
+            .h(px(160.0))
+            .bg(theme::bg_canvas())
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.0))
+            .text_color(theme::ink_muted())
+            .child("QR unavailable")
+            .into_any_element();
+    };
+    let width = code.width();
+    let colors = code.to_colors();
+    let cell_px = (172.0 / (width as f32)).floor().clamp(3.0, 6.0);
+
+    div()
+        .p(px(10.0))
+        .rounded(px(6.0))
+        .bg(gpui::rgb(0xFFFFFF))
+        .flex()
+        .flex_col()
+        .children((0..width).map(|y| {
+            div().flex().flex_row().children((0..width).map(|x| {
+                let dark = colors[y * width + x] == QrColor::Dark;
+                div()
+                    .w(px(cell_px))
+                    .h(px(cell_px))
+                    .bg(if dark {
+                        gpui::rgb(0x0B0C0E)
+                    } else {
+                        gpui::rgb(0xFFFFFF)
+                    })
+            }))
+        }))
+        .into_any_element()
+}
+
+#[derive(Clone)]
+pub enum AccessModalAction {
+    Preset(&'static str),
+    ToggleReadOnly,
+    ToggleShell,
+    ToggleDesktop,
+    ToggleWeb,
+    ToggleAllAgents,
+    ToggleAgent(String),
+    AddDirFromInput,
+    RemoveDir(usize),
+    ToggleFolderPicker,
+    BrowseFolder(String),
+    PickFolder(String),
+    ToggleTargetServer(String),
+    Submit,
+    Close,
+}
+
+pub fn render_access_modal(
+    state: &AccessModalState,
+    node_servers: &[Server],
+    on_action: impl Fn(AccessModalAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> AnyElement {
+    let is_edit = state.editing_id.is_some();
+    let a_close_bg = on_action.clone();
+    let a_close_btn = on_action.clone();
+    let a_cancel_btn = on_action.clone();
+    let a_submit = on_action.clone();
+    let a_add_dir = on_action.clone();
+    let a_picker = on_action.clone();
+
+    let agents = ["claude", "opencode", "jcode", "agy", "codex", "gemini"];
+
+    div()
+        .id("access-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(theme::bg_overlay())
+        .flex()
+        .justify_center()
+        .items_center()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            a_close_bg(AccessModalAction::Close, w, cx);
+        })
+        .child(
+            div()
+                .w(px(640.0))
+                .max_h(px(660.0))
+                .bg(theme::bg_canvas())
+                .border_1()
+                .border_color(theme::border_widget())
+                .rounded(px(6.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // 38px VS Code Modal Header
+                .child(
+                    div()
+                        .h(px(38.0))
+                        .px(px(14.0))
+                        .bg(theme::bg_rail())
+                        .border_b_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icons::icon(icons::SHIELD, 15.0, theme::accent_link()))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::ink_bright())
+                                        .child(if is_edit {
+                                            "Edit Worker Access"
+                                        } else {
+                                            "Create Worker Access"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    a_close_btn(AccessModalAction::Close, w, cx);
+                                })
+                                .child(icons::icon(icons::CLOSE, 14.0, theme::ink_primary())),
+                        ),
+                )
+                // Scrollable body
+                .child(
+                    div()
+                        .id("access-modal-body")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        // Presets
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme::ink_muted())
+                                        .child("Presets:"),
+                                )
+                                .children(
+                                    [
+                                        ("Full Dev", "full"),
+                                        ("Agent Only", "agent"),
+                                        ("Read-Only", "readonly"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(lbl, key)| {
+                                        let cb = on_action.clone();
+                                        card_btn(lbl, false, move |w, cx| {
+                                            cb(AccessModalAction::Preset(key), w, cx);
+                                        })
+                                    }),
+                                ),
+                        )
+                        // ID + Label
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(field_label("Worker ID"))
+                                        .child(state.id_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(field_label("Label"))
+                                        .child(state.label_input.clone()),
+                                ),
+                        )
+                        // Limits row
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(field_label("Max Sessions"))
+                                        .child(state.max_sessions_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(field_label("Memory Limit (MB)"))
+                                        .child(state.memory_mb_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(field_label("CPU Cap (%)"))
+                                        .child(state.cpu_percent_input.clone()),
+                                ),
+                        )
+                        // Permission toggles
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(toggle_pill("Read-Only", state.read_only, {
+                                    let cb = on_action.clone();
+                                    move |w, cx| cb(AccessModalAction::ToggleReadOnly, w, cx)
+                                }))
+                                .child(toggle_pill("Allow Shell", state.allow_shell, {
+                                    let cb = on_action.clone();
+                                    move |w, cx| cb(AccessModalAction::ToggleShell, w, cx)
+                                }))
+                                .child(toggle_pill("Desktop App", state.allow_desktop, {
+                                    let cb = on_action.clone();
+                                    move |w, cx| cb(AccessModalAction::ToggleDesktop, w, cx)
+                                }))
+                                .child(toggle_pill("Web Access", state.allow_web, {
+                                    let cb = on_action.clone();
+                                    move |w, cx| cb(AccessModalAction::ToggleWeb, w, cx)
+                                })),
+                        )
+                        // Agents picker
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(field_label("Allowed Agents"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(toggle_pill("All Agents", state.all_agents, {
+                                            let cb = on_action.clone();
+                                            move |w, cx| cb(AccessModalAction::ToggleAllAgents, w, cx)
+                                        }))
+                                        .children(agents.into_iter().map(|ag| {
+                                            let active = !state.all_agents
+                                                && state.selected_agents.contains(ag);
+                                            let cb = on_action.clone();
+                                            let ag_s = ag.to_string();
+                                            toggle_pill(ag, active, move |w, cx| {
+                                                cb(AccessModalAction::ToggleAgent(ag_s.clone()), w, cx);
+                                            })
+                                        })),
+                                ),
+                        )
+                        // Allowed directories + visual folder picker
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(field_label("Allowed Folders"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(div().flex_1().child(state.dir_input.clone()))
+                                        .child(card_btn("Add", false, move |w, cx| {
+                                            a_add_dir(AccessModalAction::AddDirFromInput, w, cx);
+                                        }))
+                                        .child(card_btn("Browse Server", false, move |w, cx| {
+                                            a_picker(AccessModalAction::ToggleFolderPicker, w, cx);
+                                        })),
+                                )
+                                .when(!state.allowed_dirs.is_empty(), |el| {
+                                    el.child(div().flex().flex_wrap().gap(px(5.0)).children(
+                                        state.allowed_dirs.iter().enumerate().map(|(i, d)| {
+                                            let cb = on_action.clone();
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(2.5))
+                                                .rounded(px(2.0))
+                                                .bg(theme::bg_input())
+                                                .border_1()
+                                                .border_color(theme::border_strong())
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .font_family(theme::mono_font_family())
+                                                .text_size(px(11.0))
+                                                .text_color(theme::ink_primary())
+                                                .child(SharedString::from(d.clone()))
+                                                .child(
+                                                    div()
+                                                        .w(px(16.0))
+                                                        .h(px(16.0))
+                                                        .rounded(px(2.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .hover(|s| s.bg(theme::bg_input_hover()))
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb(
+                                                                    AccessModalAction::RemoveDir(i),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )
+                                                        .child(icons::icon(
+                                                            icons::CLOSE,
+                                                            11.0,
+                                                            theme::ink_muted(),
+                                                        )),
+                                                )
+                                        }),
+                                    ))
+                                })
+                                .when(state.folder_picker_open, |el| {
+                                    el.child(render_folder_picker_box(
+                                        state.folder_listing.as_ref(),
+                                        on_action.clone(),
+                                    ))
+                                }),
+                        )
+                        // Multi-server provisioning checkboxes (only on create)
+                        .when(!is_edit && node_servers.len() > 1, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(field_label("Provision Across Servers"))
+                                    .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                                        node_servers.iter().map(|srv| {
+                                            let checked = state.target_servers.contains(&srv.host);
+                                            let host = srv.host.clone();
+                                            let cb = on_action.clone();
+                                            let label = srv.host.clone();
+                                            div()
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(2.0))
+                                                .bg(if checked {
+                                                    theme::bg_list_active()
+                                                } else {
+                                                    theme::bg_input()
+                                                })
+                                                .border_1()
+                                                .border_color(if checked {
+                                                    theme::accent()
+                                                } else {
+                                                    theme::border_strong()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .text_size(px(11.5))
+                                                .text_color(if checked {
+                                                    theme::ink_bright()
+                                                } else {
+                                                    theme::ink_primary()
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_, w, cx| {
+                                                        cx.stop_propagation();
+                                                        cb(
+                                                            AccessModalAction::ToggleTargetServer(
+                                                                host.clone(),
+                                                            ),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(12.0))
+                                                        .h(px(12.0))
+                                                        .rounded(px(2.0))
+                                                        .bg(if checked {
+                                                            theme::accent()
+                                                        } else {
+                                                            theme::bg_canvas()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if checked {
+                                                            theme::accent_link()
+                                                        } else {
+                                                            theme::border_widget()
+                                                        }),
+                                                )
+                                                .child(SharedString::from(label))
+                                        }),
+                                    )),
+                            )
+                        })
+                        .when_some(state.error.clone(), |el, err| {
+                            el.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme::danger_tint())
+                                    .text_size(px(11.5))
+                                    .text_color(theme::danger())
+                                    .child(SharedString::from(err)),
+                            )
+                        }),
+                )
+                // Footer
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .bg(theme::bg_rail())
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(card_btn("Cancel", false, move |w, cx| {
+                            a_cancel_btn(AccessModalAction::Close, w, cx);
+                        }))
+                        .child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(5.0))
+                                .rounded(px(2.0))
+                                .bg(theme::btn_primary_bg())
+                                .hover(|s| s.bg(theme::btn_primary_hover()))
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::btn_primary_fg())
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    a_submit(AccessModalAction::Submit, w, cx);
+                                })
+                                .child(if state.saving {
+                                    "Saving..."
+                                } else if is_edit {
+                                    "Save Changes"
+                                } else {
+                                    "Create Worker"
+                                }),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_folder_picker_box(
+    listing: Option<&FolderListing>,
+    on_action: impl Fn(AccessModalAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> impl IntoElement {
+    let cur = listing
+        .map(|l| l.path.clone())
+        .unwrap_or_else(|| "~".into());
+    let parent = listing
+        .map(|l| l.parent.clone())
+        .unwrap_or_else(|| "/".into());
+    let dirs = listing.map(|l| l.dirs.clone()).unwrap_or_default();
+
+    let cb_up = on_action.clone();
+    let cb_use = on_action.clone();
+    let cur_use = cur.clone();
+
+    div()
+        .p(px(8.0))
+        .rounded(px(4.0))
+        .bg(theme::bg_rail())
+        .border_1()
+        .border_color(theme::border_strong())
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .font_family(theme::mono_font_family())
+                        .text_size(px(11.0))
+                        .text_color(theme::ink_primary())
+                        .child(SharedString::from(cur.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(2.0))
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(theme::border_strong())
+                                .hover(|s| s.bg(theme::bg_input_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    cb_up(AccessModalAction::BrowseFolder(parent.clone()), w, cx);
+                                })
+                                .child(icons::icon(icons::ARROW_UP, 13.0, theme::ink_primary())),
+                        )
+                        .child(card_btn("Select Current", true, move |w, cx| {
+                            cb_use(AccessModalAction::PickFolder(cur_use.clone()), w, cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .id("access-folder-picker-list")
+                .max_h(px(120.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .children(dirs.into_iter().map(|name| {
+                    let next = if cur.ends_with('/') {
+                        format!("{cur}{name}")
+                    } else {
+                        format!("{cur}/{name}")
+                    };
+                    let next_pick = next.clone();
+                    let cb_nav = on_action.clone();
+                    let cb_pick = on_action.clone();
+                    div()
+                        .h(px(24.0))
+                        .px(px(6.0))
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    cb_nav(AccessModalAction::BrowseFolder(next.clone()), w, cx);
+                                })
+                                .child(icons::icon(icons::FOLDER, 13.0, theme::folder_tint()))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(px(11.5))
+                                        .text_color(theme::ink_primary())
+                                        .child(SharedString::from(name)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(2.0))
+                                .hover(|s| s.bg(theme::bg_input()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    cb_pick(AccessModalAction::PickFolder(next_pick.clone()), w, cx);
+                                })
+                                .child(icons::icon(icons::ADD, 13.0, theme::ink_primary())),
+                        )
+                })),
+        )
+}
+
+fn field_label(text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(11.5))
+        .text_color(theme::ink_secondary())
+        .child(text)
+}
+
+fn chip(text: String, color: gpui::Rgba) -> impl IntoElement {
+    div()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(2.0))
+        .bg(theme::bg_canvas())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .font_family(theme::mono_font_family())
+        .text_size(px(10.5))
+        .text_color(color)
+        .child(SharedString::from(text))
+}
+
+fn toggle_pill(
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .px(px(9.0))
+        .py(px(4.0))
+        .rounded(px(2.0))
+        .bg(if active {
+            theme::bg_list_active()
+        } else {
+            theme::bg_input()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::accent()
+        } else {
+            theme::border_strong()
+        })
+        .hover(|s| {
+            if active {
+                s.bg(theme::bg_list_active())
+            } else {
+                s.bg(theme::bg_input_hover())
+            }
+        })
+        .text_size(px(11.5))
+        .text_color(if active {
+            theme::ink_bright()
+        } else {
+            theme::ink_primary()
+        })
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(label)
+}
+
+fn card_btn(
+    label: &'static str,
+    primary: bool,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(2.0))
+        .bg(if primary {
+            theme::btn_primary_bg()
+        } else {
+            theme::bg_input()
+        })
+        .border_1()
+        .border_color(if primary {
+            theme::btn_primary_bg()
+        } else {
+            theme::border_strong()
+        })
+        .whitespace_nowrap()
+        .text_size(px(11.5))
+        .font_weight(if primary {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .text_color(if primary {
+            theme::btn_primary_fg()
+        } else {
+            theme::ink_primary()
+        })
+        .hover(|s| {
+            if primary {
+                s.bg(theme::btn_primary_hover())
+            } else {
+                s.bg(theme::bg_input_hover()).text_color(theme::ink_bright())
+            }
+        })
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(label)
+}
+
+fn danger_btn(
+    label: &'static str,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(2.0))
+        .bg(theme::danger_tint())
+        .border_1()
+        .border_color(theme::danger())
+        .whitespace_nowrap()
+        .text_size(px(11.5))
+        .text_color(theme::danger())
+        .hover(|s| s.bg(theme::danger()).text_color(theme::ink_bright()))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(label)
+}

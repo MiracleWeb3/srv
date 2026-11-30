@@ -1,0 +1,4264 @@
+use gpui::{
+    div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, Pixels, SharedString, Window,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+use crate::client::{
+    self, CatalogResponse, CreateGrantReq, CreateSessionReq, GrantView, NodeClient, NodeEvent,
+    OnboardOutput, PatchGrantReq, SessionInfo, SystemStats,
+};
+use crate::config::{self, Config, Server};
+use crate::icons;
+use crate::notifications::{self, WaitingTracker};
+use crate::terminal::clipboard;
+use crate::theme;
+use crate::views::access::{
+    self, AccessAction, AccessModalAction, AccessModalState,
+};
+use crate::views::editor_pane::EditorPane;
+use crate::views::files_drawer::{self, FilesDrawerState};
+use crate::views::onboard::{self, OnboardState};
+use crate::views::palette::{self, PaletteAction, PaletteItem, PaletteState};
+use crate::views::sidebar::{self, SidebarProps, SidebarSection};
+use crate::views::terminal_pane::TerminalPane;
+use crate::views::text_input::TextInput;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Terminal,
+    Access,
+}
+
+enum TabKind {
+    Terminal {
+        session_id: String,
+        pane: Entity<TerminalPane>,
+    },
+    Editor {
+        path: String,
+        pane: Entity<EditorPane>,
+    },
+}
+
+struct OpenTab {
+    server_host: String,
+    kind: TabKind,
+}
+
+impl OpenTab {
+    fn session_id(&self) -> Option<&str> {
+        match &self.kind {
+            TabKind::Terminal { session_id, .. } => Some(session_id.as_str()),
+            TabKind::Editor { .. } => None,
+        }
+    }
+
+    fn editor_path(&self) -> Option<&str> {
+        match &self.kind {
+            TabKind::Editor { path, .. } => Some(path.as_str()),
+            TabKind::Terminal { .. } => None,
+        }
+    }
+
+    fn terminal_pane(&self) -> Option<Entity<TerminalPane>> {
+        match &self.kind {
+            TabKind::Terminal { pane, .. } => Some(pane.clone()),
+            TabKind::Editor { .. } => None,
+        }
+    }
+
+    fn editor_pane(&self) -> Option<Entity<EditorPane>> {
+        match &self.kind {
+            TabKind::Editor { pane, .. } => Some(pane.clone()),
+            TabKind::Terminal { .. } => None,
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &App) {
+        match &self.kind {
+            TabKind::Terminal { pane, .. } => pane.read(cx).focus_handle.focus(window),
+            TabKind::Editor { pane, .. } => pane.read(cx).focus_handle.focus(window),
+        }
+    }
+
+    fn set_font_size(&self, size: Pixels, cx: &mut App) {
+        match &self.kind {
+            TabKind::Terminal { pane, .. } => pane.update(cx, |p, cx| p.set_font_size(size, cx)),
+            TabKind::Editor { pane, .. } => pane.update(cx, |p, cx| p.set_font_size(size, cx)),
+        }
+    }
+
+    fn into_pane_element(&self) -> AnyElement {
+        match &self.kind {
+            TabKind::Terminal { pane, .. } => pane.clone().into_any_element(),
+            TabKind::Editor { pane, .. } => pane.clone().into_any_element(),
+        }
+    }
+}
+
+struct NewSessionModal {
+    open: bool,
+    selected_agent: String,
+    dir_input: Entity<TextInput>,
+    name_input: Entity<TextInput>,
+    creating: bool,
+    error: Option<String>,
+}
+
+struct RenameModal {
+    open: bool,
+    server_host: String,
+    session_id: String,
+    input: Entity<TextInput>,
+}
+
+pub struct Workspace {
+    config: Config,
+    config_path: PathBuf,
+    rt: Arc<Runtime>,
+    clients: HashMap<String, NodeClient>,
+    event_stops: HashMap<String, mpsc::UnboundedSender<()>>,
+    active_server: String,
+    online_map: HashMap<String, bool>,
+    catalog_by_server: HashMap<String, CatalogResponse>,
+    sessions_by_server: HashMap<String, Vec<SessionInfo>>,
+    grants_by_server: HashMap<String, Vec<GrantView>>,
+    stats_by_server: HashMap<String, SystemStats>,
+    waiting_tracker: WaitingTracker,
+
+    view_mode: ViewMode,
+    sidebar_open: bool,
+    servers_expanded: bool,
+    personal_expanded: bool,
+    team_expanded: bool,
+    split_enabled: bool,
+    active_pane_secondary: bool,
+    open_tabs: Vec<OpenTab>,
+    primary_tab_idx: Option<usize>,
+    secondary_tab_idx: Option<usize>,
+    font_size_px: f32,
+
+    composer_open: bool,
+    composer_input: Entity<TextInput>,
+
+    files_drawer: FilesDrawerState,
+    palette: PaletteState,
+    onboard: OnboardState,
+
+    access_server: String,
+    access_modal: AccessModalState,
+    invite_modal: Option<GrantView>,
+    access_toast: Option<String>,
+
+    new_session_modal: NewSessionModal,
+    rename_modal: RenameModal,
+    root_focus: FocusHandle,
+}
+
+impl Workspace {
+    pub fn new(rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config_path = config::default_path();
+        let cfg = config::load_or_empty(&config_path).unwrap_or_default();
+        let active_server = cfg
+            .node_servers()
+            .first()
+            .map(|s| s.host.clone())
+            .or_else(|| cfg.servers.first().map(|s| s.host.clone()))
+            .unwrap_or_default();
+        let access_server = active_server.clone();
+
+        let ws_comp = cx.entity().clone();
+        let ws_comp_esc = cx.entity().clone();
+        let composer_input = cx.new(|cx| {
+            TextInput::new(
+                "Multi-line prompt (Enter to send, Shift+Enter for newline, Esc to close)...",
+                cx,
+            )
+            .with_multiline(true)
+            .on_submit(move |_, w, cx| {
+                ws_comp.update(cx, |ws, cx| ws.send_composer(w, cx));
+            })
+            .on_escape(move |w, cx| {
+                ws_comp_esc.update(cx, |ws, cx| {
+                    ws.composer_open = false;
+                    ws.restore_focus(w, cx);
+                    cx.notify();
+                });
+            })
+        });
+
+        let ws_ns = cx.entity().clone();
+        let new_session_modal = NewSessionModal {
+            open: false,
+            selected_agent: "claude".into(),
+            dir_input: cx.new(|cx| TextInput::new("~ or /path/to/project", cx).with_monospace(true)),
+            name_input: cx.new(|cx| {
+                TextInput::new("Custom session name (optional)", cx).on_submit(move |_, w, cx| {
+                    ws_ns.update(cx, |ws, cx| ws.submit_new_session(w, cx));
+                })
+            }),
+            creating: false,
+            error: None,
+        };
+
+        let ws_ren = cx.entity().clone();
+        let ws_ren_esc = cx.entity().clone();
+        let rename_modal = RenameModal {
+            open: false,
+            server_host: String::new(),
+            session_id: String::new(),
+            input: cx.new(|cx| {
+                TextInput::new("Session name...", cx)
+                    .on_submit(move |_, _, cx| {
+                        ws_ren.update(cx, |ws, cx| ws.submit_rename(cx));
+                    })
+                    .on_escape(move |w, cx| {
+                        ws_ren_esc.update(cx, |ws, cx| {
+                            ws.rename_modal.open = false;
+                            ws.restore_focus(w, cx);
+                            cx.notify();
+                        });
+                    })
+            }),
+        };
+
+        let files_drawer = FilesDrawerState::new(cx);
+        let palette = PaletteState::new(cx);
+        let onboard = OnboardState::new(cx);
+        let access_modal = AccessModalState::new(cx);
+        let root_focus = cx.focus_handle();
+
+        let mut ws = Self {
+            config: cfg,
+            config_path,
+            rt,
+            clients: HashMap::new(),
+            event_stops: HashMap::new(),
+            active_server,
+            online_map: HashMap::new(),
+            catalog_by_server: HashMap::new(),
+            sessions_by_server: HashMap::new(),
+            grants_by_server: HashMap::new(),
+            stats_by_server: HashMap::new(),
+            waiting_tracker: WaitingTracker::new(),
+            view_mode: ViewMode::Terminal,
+            sidebar_open: true,
+            servers_expanded: true,
+            personal_expanded: true,
+            team_expanded: true,
+            split_enabled: false,
+            active_pane_secondary: false,
+            open_tabs: Vec::new(),
+            primary_tab_idx: None,
+            secondary_tab_idx: None,
+            font_size_px: theme::DEFAULT_FONT_SIZE,
+            composer_open: false,
+            composer_input,
+            files_drawer,
+            palette,
+            onboard,
+            access_server,
+            access_modal,
+            invite_modal: None,
+            access_toast: None,
+            new_session_modal,
+            rename_modal,
+            root_focus,
+        };
+
+        ws.connect_all_nodes(cx);
+        ws.start_stats_loop(cx);
+        ws.root_focus.focus(window);
+        ws
+    }
+
+    fn connect_all_nodes(&mut self, cx: &mut Context<Self>) {
+        for (_, stop_tx) in self.event_stops.drain() {
+            let _ = stop_tx.send(());
+        }
+        self.clients.clear();
+
+        let servers = self.config.servers.clone();
+        for srv in servers {
+            if !srv.is_node() {
+                continue;
+            }
+            let Ok(client) = NodeClient::new(&srv) else {
+                continue;
+            };
+            let host = srv.host.clone();
+            self.clients.insert(host.clone(), client.clone());
+
+            // Fetch initial catalog & system stats.
+            let cat_client = client.clone();
+            let cat_host = host.clone();
+            let (cat_tx, cat_rx) = tokio::sync::oneshot::channel();
+            self.rt.spawn(async move {
+                let cat = cat_client.catalog().await.ok();
+                let stats = cat_client.system_stats().await.ok();
+                let _ = cat_tx.send((cat, stats));
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok((cat, stats)) = cat_rx.await {
+                    let _ = this.update(cx, |ws, cx| {
+                        if let Some(c) = cat {
+                            ws.catalog_by_server.insert(cat_host.clone(), c);
+                        }
+                        if let Some(st) = stats {
+                            ws.stats_by_server.insert(cat_host.clone(), st);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+
+            // Subscribe to live `/api/events` WebSocket stream.
+            let (stop_tx, mut ev_rx) = client.spawn_events_stream(self.rt.handle());
+            self.event_stops.insert(host.clone(), stop_tx);
+            let ev_host = host.clone();
+            cx.spawn(async move |this, cx| {
+                while let Some(ev) = ev_rx.recv().await {
+                    let alive = this.update(cx, |ws, cx| {
+                        match ev {
+                            NodeEvent::Connected => {
+                                ws.online_map.insert(ev_host.clone(), true);
+                            }
+                            NodeEvent::Disconnected(_) => {
+                                ws.online_map.insert(ev_host.clone(), false);
+                            }
+                            NodeEvent::Sessions(list) => {
+                                ws.online_map.insert(ev_host.clone(), true);
+                                // Check for agent waiting transitions -> fire OS desktop notification.
+                                let waiting_events = ws.waiting_tracker.update(
+                                    &ev_host,
+                                    list.iter().map(|s| {
+                                        (
+                                            s.id.as_str(),
+                                            if s.name.is_empty() {
+                                                s.dir.as_str()
+                                            } else {
+                                                s.name.as_str()
+                                            },
+                                            s.agent.as_str(),
+                                            s.waiting,
+                                            s.exited,
+                                        )
+                                    }),
+                                );
+                                for wev in waiting_events {
+                                    notifications::send_desktop_notification(&wev);
+                                }
+
+                                // Update metadata in open panes.
+                                for tab in &ws.open_tabs {
+                                    if tab.server_host == ev_host {
+                                        if let (Some(sid), Some(pane)) =
+                                            (tab.session_id(), tab.terminal_pane())
+                                        {
+                                            if let Some(updated) =
+                                                list.iter().find(|s| s.id == sid)
+                                            {
+                                                let u = updated.clone();
+                                                pane.update(cx, |p, cx| {
+                                                    p.update_session_meta(u, cx);
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Auto-open the first live session on active server if nothing open yet.
+                                let should_auto_open =
+                                    ev_host == ws.active_server && ws.open_tabs.is_empty();
+                                let first_live = list
+                                    .iter()
+                                    .find(|s| !s.exited)
+                                    .or_else(|| list.first())
+                                    .cloned();
+                                ws.sessions_by_server.insert(ev_host.clone(), list);
+                                if should_auto_open {
+                                    if let Some(sess) = first_live {
+                                        ws.open_session_tab(&ev_host, sess, false, cx);
+                                    }
+                                }
+                            }
+                            NodeEvent::Grants(grants) => {
+                                ws.grants_by_server.insert(ev_host.clone(), grants);
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn start_stats_loop(&mut self, cx: &mut Context<Self>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(String, SystemStats)>();
+        let clients_snapshot: Vec<(String, NodeClient)> = self
+            .clients
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.rt.spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(12));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                for (host, client) in &clients_snapshot {
+                    if let Ok(st) = client.system_stats().await {
+                        if tx.send((host.clone(), st)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some((host, st)) = rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    ws.stats_by_server.insert(host, st);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn palette_query_changed(&mut self, cx: &mut Context<Self>) {
+        self.palette.selected = 0;
+        cx.notify();
+    }
+
+    fn reload_config(&mut self, cx: &mut Context<Self>) {
+        if let Ok(cfg) = config::load_or_empty(&self.config_path) {
+            self.config = cfg;
+            if self.config.server_by_host(&self.active_server).is_none() {
+                self.active_server = self
+                    .config
+                    .node_servers()
+                    .first()
+                    .map(|s| s.host.clone())
+                    .or_else(|| self.config.servers.first().map(|s| s.host.clone()))
+                    .unwrap_or_default();
+            }
+            if self.access_server.is_empty() {
+                self.access_server = self.active_server.clone();
+            }
+            self.connect_all_nodes(cx);
+            cx.notify();
+        }
+    }
+
+    fn active_tab_index(&self) -> Option<usize> {
+        if self.split_enabled && self.active_pane_secondary {
+            self.secondary_tab_idx.or(self.primary_tab_idx)
+        } else {
+            self.primary_tab_idx
+        }
+    }
+
+    fn active_pane(&self) -> Option<Entity<TerminalPane>> {
+        if let Some(pane) = self
+            .active_tab_index()
+            .and_then(|i| self.open_tabs.get(i))
+            .and_then(|t| t.terminal_pane())
+        {
+            return Some(pane);
+        }
+        // Fallback to the other split pane if the focused tab is a code editor.
+        if self.split_enabled {
+            let other_idx = if self.active_pane_secondary {
+                self.primary_tab_idx
+            } else {
+                self.secondary_tab_idx
+            };
+            if let Some(pane) = other_idx
+                .and_then(|i| self.open_tabs.get(i))
+                .and_then(|t| t.terminal_pane())
+            {
+                return Some(pane);
+            }
+        }
+        None
+    }
+
+    fn active_editor(&self) -> Option<Entity<EditorPane>> {
+        self.active_tab_index()
+            .and_then(|i| self.open_tabs.get(i))
+            .and_then(|t| t.editor_pane())
+    }
+
+    fn adjust_font_size(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
+        let next = match delta {
+            Some(d) => (self.font_size_px + d).clamp(theme::MIN_FONT_SIZE, theme::MAX_FONT_SIZE),
+            None => theme::DEFAULT_FONT_SIZE,
+        };
+        if (next - self.font_size_px).abs() < 0.01 {
+            return;
+        }
+        self.font_size_px = next;
+        let sz = px(next);
+        for tab in &self.open_tabs {
+            tab.set_font_size(sz, cx);
+        }
+        cx.notify();
+    }
+
+    fn restore_focus(&self, window: &mut Window, cx: &App) {
+        if self.view_mode == ViewMode::Terminal {
+            if let Some(tab) = self.active_tab_index().and_then(|i| self.open_tabs.get(i)) {
+                tab.focus(window, cx);
+                return;
+            }
+        }
+        self.root_focus.focus(window);
+    }
+
+    fn active_session_info(&self, cx: &App) -> Option<(String, SessionInfo, Option<u32>)> {
+        let pane = self.active_pane()?;
+        let p = pane.read(cx);
+        Some((p.server_host.clone(), p.session.clone(), p.latency_ms))
+    }
+
+    fn open_session_tab(
+        &mut self,
+        server_host: &str,
+        session: SessionInfo,
+        into_secondary: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.view_mode = ViewMode::Terminal;
+        if let Some(existing_idx) = self
+            .open_tabs
+            .iter()
+            .position(|t| t.server_host == server_host && t.session_id() == Some(session.id.as_str()))
+        {
+            if into_secondary {
+                self.secondary_tab_idx = Some(existing_idx);
+                self.split_enabled = true;
+                self.active_pane_secondary = true;
+            } else {
+                self.primary_tab_idx = Some(existing_idx);
+                self.active_pane_secondary = false;
+            }
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            return;
+        };
+        let rt_handle = self.rt.handle().clone();
+        let host = server_host.to_string();
+        let sid = session.id.clone();
+        let dir_for_files = session.dir.clone();
+        let font_sz = px(self.font_size_px);
+        let pane = cx.new(|cx| TerminalPane::new(host.clone(), session, client, rt_handle, font_sz, cx));
+        let idx = self.open_tabs.len();
+        self.open_tabs.push(OpenTab {
+            server_host: host,
+            kind: TabKind::Terminal {
+                session_id: sid,
+                pane,
+            },
+        });
+        if into_secondary {
+            self.secondary_tab_idx = Some(idx);
+            self.split_enabled = true;
+            self.active_pane_secondary = true;
+        } else {
+            self.primary_tab_idx = Some(idx);
+            self.active_pane_secondary = false;
+        }
+        if self.files_drawer.open {
+            self.load_files(server_host, &dir_for_files, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_editor_tab(
+        &mut self,
+        server_host: &str,
+        path: String,
+        into_secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view_mode = ViewMode::Terminal;
+        let use_secondary = into_secondary && self.primary_tab_idx.is_some();
+        if let Some(existing_idx) = self
+            .open_tabs
+            .iter()
+            .position(|t| t.server_host == server_host && t.editor_path() == Some(path.as_str()))
+        {
+            if use_secondary {
+                self.secondary_tab_idx = Some(existing_idx);
+                self.split_enabled = true;
+                self.active_pane_secondary = true;
+            } else {
+                self.primary_tab_idx = Some(existing_idx);
+                self.active_pane_secondary = false;
+            }
+            self.open_tabs[existing_idx].focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            return;
+        };
+        let rt_handle = self.rt.handle().clone();
+        let host = server_host.to_string();
+        let font_sz = px(self.font_size_px);
+        let pane = cx.new(|cx| EditorPane::new(host.clone(), path.clone(), client, rt_handle, font_sz, cx));
+        let idx = self.open_tabs.len();
+        self.open_tabs.push(OpenTab {
+            server_host: host,
+            kind: TabKind::Editor { path, pane },
+        });
+        if use_secondary {
+            self.secondary_tab_idx = Some(idx);
+            self.split_enabled = true;
+            self.active_pane_secondary = true;
+        } else {
+            self.primary_tab_idx = Some(idx);
+            self.active_pane_secondary = false;
+        }
+        self.open_tabs[idx].focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_session_by_id(
+        &mut self,
+        server_host: &str,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sess = self
+            .sessions_by_server
+            .get(server_host)
+            .and_then(|list| list.iter().find(|s| s.id == session_id))
+            .cloned();
+        if let Some(s) = sess {
+            let target_secondary = self.split_enabled && self.active_pane_secondary;
+            self.open_session_tab(server_host, s, target_secondary, cx);
+            if let Some(pane) = self.active_pane() {
+                pane.read(cx).focus_handle.focus(window);
+            }
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.open_tabs.len() {
+            return;
+        }
+        self.open_tabs.remove(idx);
+        let adjust = |opt: &mut Option<usize>, len: usize| {
+            if let Some(cur) = *opt {
+                if cur == idx {
+                    *opt = if len == 0 {
+                        None
+                    } else {
+                        Some(idx.min(len - 1))
+                    };
+                } else if cur > idx {
+                    *opt = Some(cur - 1);
+                }
+            }
+        };
+        let len = self.open_tabs.len();
+        adjust(&mut self.primary_tab_idx, len);
+        adjust(&mut self.secondary_tab_idx, len);
+        if self.open_tabs.len() < 2 {
+            self.split_enabled = false;
+            self.secondary_tab_idx = None;
+            self.active_pane_secondary = false;
+        }
+        cx.notify();
+    }
+
+    fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        if self.split_enabled {
+            self.split_enabled = false;
+            self.active_pane_secondary = false;
+            cx.notify();
+            return;
+        }
+        if self.secondary_tab_idx.is_none() || self.secondary_tab_idx == self.primary_tab_idx {
+            // Pick another open tab or open another available session on active server.
+            let alt_open = (0..self.open_tabs.len()).find(|&i| Some(i) != self.primary_tab_idx);
+            if let Some(i) = alt_open {
+                self.secondary_tab_idx = Some(i);
+                self.split_enabled = true;
+            } else {
+                let primary_id = self
+                    .primary_tab_idx
+                    .and_then(|i| self.open_tabs.get(i))
+                    .and_then(|t| t.session_id().map(|s| s.to_string()));
+                let other_sess = self
+                    .sessions_by_server
+                    .get(&self.active_server)
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|s| !s.exited && Some(s.id.as_str()) != primary_id.as_deref())
+                    })
+                    .cloned();
+                if let Some(sess) = other_sess {
+                    let host = self.active_server.clone();
+                    self.open_session_tab(&host, sess, true, cx);
+                    return;
+                }
+            }
+        } else {
+            self.split_enabled = true;
+        }
+        cx.notify();
+    }
+
+    fn toggle_files_drawer(&mut self, cx: &mut Context<Self>) {
+        self.files_drawer.open = !self.files_drawer.open;
+        if self.files_drawer.open {
+            let (host, dir) = self
+                .active_session_info(cx)
+                .map(|(h, s, _)| (h, s.dir))
+                .unwrap_or_else(|| (self.active_server.clone(), "~".into()));
+            self.load_files(&host, &dir, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_files(&mut self, server_host: &str, path: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            self.files_drawer.error = Some("Select an HTTPS node to browse files".into());
+            cx.notify();
+            return;
+        };
+        let path = path.to_string();
+        let hidden = self.files_drawer.show_hidden;
+        self.files_drawer.loading = true;
+        self.files_drawer.error = None;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.list_files(&path, hidden).await.map_err(|e| e.to_string()));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.files_drawer.loading = false;
+                    match res {
+                        Ok(listing) => ws.files_drawer.listing = Some(listing),
+                        Err(e) => ws.files_drawer.error = Some(e),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)]
+    fn preview_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let host = self
+            .active_session_info(cx)
+            .map(|(h, _, _)| h)
+            .unwrap_or_else(|| self.active_server.clone());
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.preview_file(&path).await.map_err(|e| e.to_string()));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    match res {
+                        Ok(prev) => ws.files_drawer.preview = Some(prev),
+                        Err(e) => ws.files_drawer.error = Some(e),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn delete_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let host = self
+            .active_session_info(cx)
+            .map(|(h, _, _)| h)
+            .unwrap_or_else(|| self.active_server.clone());
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let cur_dir = self
+            .files_drawer
+            .listing
+            .as_ref()
+            .map(|l| l.path.clone())
+            .unwrap_or_else(|| "~".into());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.delete_file(&path).await.map_err(|e| e.to_string()));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| match res {
+                    Ok(()) => ws.load_files(&host, &cur_dir, cx),
+                    Err(e) => {
+                        ws.files_drawer.error = Some(e);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn submit_drawer_upload(&mut self, cx: &mut Context<Self>) {
+        let local_path = self.files_drawer.upload_path_input.read(cx).value.trim().to_string();
+        if local_path.is_empty() {
+            return;
+        }
+        let host = self
+            .active_session_info(cx)
+            .map(|(h, _, _)| h)
+            .unwrap_or_else(|| self.active_server.clone());
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let target_dir = self
+            .files_drawer
+            .listing
+            .as_ref()
+            .map(|l| l.path.clone())
+            .unwrap_or_else(|| "~".into());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dir_clone = target_dir.clone();
+        self.rt.spawn(async move {
+            let p = PathBuf::from(&local_path);
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            let res = match tokio::fs::read(&p).await {
+                Ok(bytes) => client
+                    .upload_file(&dir_clone, &name, bytes)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(format!("Cannot read {local_path}: {e}")),
+            };
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| match res {
+                    Ok(()) => {
+                        ws.files_drawer.upload_open = false;
+                        ws.files_drawer.upload_path_input.update(cx, |i, cx| i.clear(cx));
+                        ws.load_files(&host, &target_dir, cx);
+                    }
+                    Err(e) => {
+                        ws.files_drawer.error = Some(e);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_new_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_dir = self
+            .config
+            .server_by_host(&self.active_server)
+            .map(|s| s.default_dir())
+            .unwrap_or_else(|| "~".into());
+        self.new_session_modal.open = true;
+        self.new_session_modal.creating = false;
+        self.new_session_modal.error = None;
+        self.new_session_modal
+            .dir_input
+            .update(cx, |i, cx| i.set_value(default_dir, cx));
+        self.new_session_modal
+            .name_input
+            .update(cx, |i, cx| i.clear(cx));
+        self.new_session_modal.name_input.read(cx).focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn submit_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_session_modal.creating {
+            return;
+        }
+        let host = self.active_server.clone();
+        let Some(client) = self.clients.get(&host).cloned() else {
+            self.new_session_modal.error = Some("Active server is not an HTTPS node".into());
+            cx.notify();
+            return;
+        };
+        let dir = {
+            let v = self.new_session_modal.dir_input.read(cx).value.trim().to_string();
+            if v.is_empty() { "~".into() } else { v }
+        };
+        let name = self.new_session_modal.name_input.read(cx).value.trim().to_string();
+        let agent = self.new_session_modal.selected_agent.clone();
+        self.new_session_modal.creating = true;
+        self.new_session_modal.error = None;
+        cx.notify();
+
+        let req = CreateSessionReq {
+            host: "local".into(),
+            dir,
+            agent,
+            name,
+            cols: 120,
+            rows: 36,
+            args: Vec::new(),
+            create_dir: false,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.create_session(&req).await.map_err(|e| e.to_string()));
+        });
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.new_session_modal.creating = false;
+                    match res {
+                        Ok(sess) => {
+                            ws.new_session_modal.open = false;
+                            ws.open_session_tab(&host, sess, false, cx);
+                            if let Some(pane) = ws.active_pane() {
+                                let fh = pane.read(cx).focus_handle.clone();
+                                let _ = win_handle.update(cx, |_, window, _| {
+                                    fh.focus(window);
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            ws.new_session_modal.error = Some(e);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_rename_modal(
+        &mut self,
+        server_host: String,
+        session_id: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_modal.open = true;
+        self.rename_modal.server_host = server_host;
+        self.rename_modal.session_id = session_id;
+        self.rename_modal
+            .input
+            .update(cx, |i, cx| i.set_value(current_name, cx));
+        self.rename_modal.input.read(cx).focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn submit_rename(&mut self, cx: &mut Context<Self>) {
+        let host = self.rename_modal.server_host.clone();
+        let sid = self.rename_modal.session_id.clone();
+        let new_name = self.rename_modal.input.read(cx).value.trim().to_string();
+        self.rename_modal.open = false;
+        cx.notify();
+
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.rename_session(&sid, &new_name).await.ok());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(updated)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    if let Some(list) = ws.sessions_by_server.get_mut(&host) {
+                        if let Some(s) = list.iter_mut().find(|s| s.id == updated.id) {
+                            *s = updated.clone();
+                        }
+                    }
+                    for tab in &ws.open_tabs {
+                        if tab.server_host == host && tab.session_id() == Some(updated.id.as_str()) {
+                            if let Some(pane) = tab.terminal_pane() {
+                                let u = updated.clone();
+                                pane.update(cx, |p, cx| p.update_session_meta(u, cx));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn close_remote_session(&mut self, server_host: String, session_id: String, cx: &mut Context<Self>) {
+        if let Some(idx) = self
+            .open_tabs
+            .iter()
+            .position(|t| t.server_host == server_host && t.session_id() == Some(session_id.as_str()))
+        {
+            self.close_tab(idx, cx);
+        }
+        let Some(client) = self.clients.get(&server_host).cloned() else {
+            return;
+        };
+        self.rt.spawn(async move {
+            let _ = client.close_session(&session_id).await;
+        });
+    }
+
+    fn start_onboard(&mut self, cx: &mut Context<Self>) {
+        if self.onboard.running {
+            return;
+        }
+        let target = self.onboard.target_input.read(cx).value.trim().to_string();
+        if target.is_empty() {
+            self.onboard.error = Some("Enter user@host[:port] or SSH alias".into());
+            cx.notify();
+            return;
+        }
+        let alias = self.onboard.alias_input.read(cx).value.trim().to_string();
+        let domain = self.onboard.domain_input.read(cx).value.trim().to_string();
+        let mode = self.onboard.mode.clone();
+
+        self.onboard.running = true;
+        self.onboard.logs.clear();
+        self.onboard.error = None;
+        self.onboard.done = false;
+        cx.notify();
+
+        let mut rx = client::spawn_add_server(self.rt.handle(), target, alias, domain, mode);
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    match ev {
+                        OnboardOutput::Line(line) => {
+                            ws.onboard.logs.push(line);
+                        }
+                        OnboardOutput::Finished(Ok(())) => {
+                            ws.onboard.running = false;
+                            ws.onboard.done = true;
+                            ws.reload_config(cx);
+                        }
+                        OnboardOutput::Finished(Err(e)) => {
+                            ws.onboard.running = false;
+                            ws.onboard.error = Some(e);
+                        }
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_grants(&mut self, host: String, cx: &mut Context<Self>) {
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.list_grants().await.ok());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(list)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.grants_by_server.insert(host, list);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_access_toast(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.access_toast = Some(msg.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.access_toast.as_deref() == Some(msg.as_str()) {
+                    ws.access_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_access_action(
+        &mut self,
+        action: AccessAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = if self.access_server.is_empty() {
+            self.active_server.clone()
+        } else {
+            self.access_server.clone()
+        };
+
+        match action {
+            AccessAction::SelectServer(h) => {
+                self.access_server = h.clone();
+                self.refresh_grants(h, cx);
+                cx.notify();
+            }
+            AccessAction::Refresh => {
+                self.refresh_grants(host, cx);
+            }
+            AccessAction::OpenCreate => {
+                self.access_modal.open = true;
+                self.access_modal.editing_id = None;
+                self.access_modal.id_input.update(cx, |i, cx| i.clear(cx));
+                self.access_modal.label_input.update(cx, |i, cx| i.clear(cx));
+                self.access_modal.allowed_dirs.clear();
+                self.access_modal.target_servers.clear();
+                self.access_modal.target_servers.insert(host.clone());
+                self.access_modal.error = None;
+                self.access_modal.saving = false;
+                self.access_modal.folder_picker_open = false;
+                self.access_modal.apply_preset("agent", cx);
+                self.access_modal.id_input.read(cx).focus_handle.focus(window);
+                cx.notify();
+            }
+            AccessAction::OpenEdit(gr) => {
+                self.access_modal.load_from_grant(&gr, false, &host, cx);
+                cx.notify();
+            }
+            AccessAction::OpenClone(gr) => {
+                self.access_modal.load_from_grant(&gr, true, &host, cx);
+                cx.notify();
+            }
+            AccessAction::OpenInvite(gr) => {
+                self.invite_modal = Some(gr);
+                cx.notify();
+            }
+            AccessAction::TogglePause(gr) => {
+                let Some(client) = self.clients.get(&host).cloned() else {
+                    return;
+                };
+                let next_status = if gr.status == "paused" {
+                    "active"
+                } else {
+                    "paused"
+                };
+                let patch = PatchGrantReq {
+                    status: Some(next_status.into()),
+                    ..Default::default()
+                };
+                let id = gr.id.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.rt.spawn(async move {
+                    let _ = tx.send(client.update_grant(&id, &patch).await.map_err(|e| e.to_string()));
+                });
+                let h = host.clone();
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok(_) => {
+                                ws.set_access_toast(format!("Worker set to {next_status}"), cx);
+                                ws.refresh_grants(h, cx);
+                            }
+                            Err(e) => ws.set_access_toast(format!("Error: {e}"), cx),
+                        });
+                    }
+                })
+                .detach();
+            }
+            AccessAction::Kick(id) => {
+                let Some(client) = self.clients.get(&host).cloned() else {
+                    return;
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let id_c = id.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(client.kick_grant(&id_c).await.map_err(|e| e.to_string()));
+                });
+                let h = host.clone();
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok(()) => {
+                                ws.set_access_toast(format!("Kicked {id}"), cx);
+                                ws.refresh_grants(h, cx);
+                            }
+                            Err(e) => ws.set_access_toast(format!("Kick failed: {e}"), cx),
+                        });
+                    }
+                })
+                .detach();
+            }
+            AccessAction::Rotate(id) => {
+                let Some(client) = self.clients.get(&host).cloned() else {
+                    return;
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let id_c = id.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(client.rotate_grant(&id_c).await.map_err(|e| e.to_string()));
+                });
+                let h = host.clone();
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok(gr) => {
+                                ws.invite_modal = Some(gr);
+                                ws.set_access_toast(format!("Rotated token for {id}"), cx);
+                                ws.refresh_grants(h, cx);
+                            }
+                            Err(e) => ws.set_access_toast(format!("Rotate failed: {e}"), cx),
+                        });
+                    }
+                })
+                .detach();
+            }
+            AccessAction::Delete(id) => {
+                let Some(client) = self.clients.get(&host).cloned() else {
+                    return;
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let id_c = id.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(client.delete_grant(&id_c).await.map_err(|e| e.to_string()));
+                });
+                let h = host.clone();
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok(()) => {
+                                ws.set_access_toast(format!("Deleted {id}"), cx);
+                                ws.refresh_grants(h, cx);
+                            }
+                            Err(e) => ws.set_access_toast(format!("Delete failed: {e}"), cx),
+                        });
+                    }
+                })
+                .detach();
+            }
+            AccessAction::OpenSession(sid) => {
+                self.active_server = host.clone();
+                self.open_session_by_id(&host, &sid, window, cx);
+            }
+            AccessAction::RenameSession(sid, cur) => {
+                self.open_rename_modal(host, sid, cur, window, cx);
+            }
+            AccessAction::CloseSession(sid) => {
+                self.close_remote_session(host, sid, cx);
+            }
+        }
+    }
+
+    fn handle_access_modal_action(&mut self, action: AccessModalAction, cx: &mut Context<Self>) {
+        let host = if self.access_server.is_empty() {
+            self.active_server.clone()
+        } else {
+            self.access_server.clone()
+        };
+
+        match action {
+            AccessModalAction::Preset(p) => {
+                self.access_modal.apply_preset(p, cx);
+            }
+            AccessModalAction::ToggleReadOnly => {
+                self.access_modal.read_only = !self.access_modal.read_only;
+            }
+            AccessModalAction::ToggleShell => {
+                self.access_modal.allow_shell = !self.access_modal.allow_shell;
+            }
+            AccessModalAction::ToggleDesktop => {
+                self.access_modal.allow_desktop = !self.access_modal.allow_desktop;
+            }
+            AccessModalAction::ToggleWeb => {
+                self.access_modal.allow_web = !self.access_modal.allow_web;
+            }
+            AccessModalAction::ToggleAllAgents => {
+                self.access_modal.all_agents = !self.access_modal.all_agents;
+            }
+            AccessModalAction::ToggleAgent(ag) => {
+                self.access_modal.all_agents = false;
+                if !self.access_modal.selected_agents.remove(&ag) {
+                    self.access_modal.selected_agents.insert(ag);
+                }
+            }
+            AccessModalAction::AddDirFromInput => {
+                let d = self.access_modal.dir_input.read(cx).value.trim().to_string();
+                if !d.is_empty() && !self.access_modal.allowed_dirs.contains(&d) {
+                    self.access_modal.allowed_dirs.push(d);
+                    self.access_modal.dir_input.update(cx, |i, cx| i.clear(cx));
+                }
+            }
+            AccessModalAction::RemoveDir(idx) => {
+                if idx < self.access_modal.allowed_dirs.len() {
+                    self.access_modal.allowed_dirs.remove(idx);
+                }
+            }
+            AccessModalAction::ToggleFolderPicker => {
+                self.access_modal.folder_picker_open = !self.access_modal.folder_picker_open;
+                if self.access_modal.folder_picker_open {
+                    self.browse_access_folder(host, "~".into(), cx);
+                }
+            }
+            AccessModalAction::BrowseFolder(path) => {
+                self.browse_access_folder(host, path, cx);
+            }
+            AccessModalAction::PickFolder(path) => {
+                if !self.access_modal.allowed_dirs.contains(&path) {
+                    self.access_modal.allowed_dirs.push(path);
+                }
+            }
+            AccessModalAction::ToggleTargetServer(srv) => {
+                if self.access_modal.target_servers.contains(&srv) {
+                    if self.access_modal.target_servers.len() > 1 {
+                        self.access_modal.target_servers.remove(&srv);
+                    }
+                } else {
+                    self.access_modal.target_servers.insert(srv);
+                }
+            }
+            AccessModalAction::Close => {
+                self.access_modal.open = false;
+            }
+            AccessModalAction::Submit => {
+                self.submit_access_modal(host, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn browse_access_folder(&mut self, host: String, path: String, cx: &mut Context<Self>) {
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.list_dirs("local", &path).await.ok());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(listing)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.access_modal.folder_listing = Some(listing);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn submit_access_modal(&mut self, host: String, cx: &mut Context<Self>) {
+        if self.access_modal.saving {
+            return;
+        }
+        let id = self.access_modal.id_input.read(cx).value.trim().to_string();
+        let label = self.access_modal.label_input.read(cx).value.trim().to_string();
+        let max_sessions = self
+            .access_modal
+            .max_sessions_input
+            .read(cx)
+            .value
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(4);
+        let memory_mb = self
+            .access_modal
+            .memory_mb_input
+            .read(cx)
+            .value
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(4096);
+        let cpu_percent = self
+            .access_modal
+            .cpu_percent_input
+            .read(cx)
+            .value
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(200);
+        let allowed_agents = if self.access_modal.all_agents {
+            None
+        } else {
+            Some(self.access_modal.selected_agents.iter().cloned().collect())
+        };
+        let allowed_dirs = self.access_modal.allowed_dirs.clone();
+        let read_only = self.access_modal.read_only;
+        let allow_shell = self.access_modal.allow_shell;
+        let allow_desktop = self.access_modal.allow_desktop;
+        let allow_web = self.access_modal.allow_web;
+
+        if id.is_empty() {
+            self.access_modal.error = Some("Worker ID is required".into());
+            return;
+        }
+
+        self.access_modal.saving = true;
+        self.access_modal.error = None;
+
+        if let Some(edit_id) = self.access_modal.editing_id.clone() {
+            let Some(client) = self.clients.get(&host).cloned() else {
+                self.access_modal.saving = false;
+                self.access_modal.error = Some("Server client unavailable".into());
+                return;
+            };
+            let patch = PatchGrantReq {
+                label: Some(label),
+                read_only: Some(read_only),
+                allow_shell: Some(allow_shell),
+                allow_desktop: Some(allow_desktop),
+                allow_web: Some(allow_web),
+                allowed_agents: Some(allowed_agents),
+                allowed_dirs: Some(allowed_dirs),
+                max_sessions: Some(max_sessions),
+                memory_mb: Some(memory_mb),
+                cpu_percent: Some(cpu_percent),
+                ..Default::default()
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.rt.spawn(async move {
+                let _ = tx.send(
+                    client
+                        .update_grant(&edit_id, &patch)
+                        .await
+                        .map_err(|e| e.to_string()),
+                );
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(res) = rx.await {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.access_modal.saving = false;
+                        match res {
+                            Ok(_) => {
+                                ws.access_modal.open = false;
+                                ws.set_access_toast("Worker updated".into(), cx);
+                                ws.refresh_grants(host, cx);
+                            }
+                            Err(e) => ws.access_modal.error = Some(e),
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        } else {
+            let targets: Vec<String> = if self.access_modal.target_servers.is_empty() {
+                vec![host.clone()]
+            } else {
+                self.access_modal.target_servers.iter().cloned().collect()
+            };
+            let target_clients: Vec<(String, NodeClient)> = targets
+                .into_iter()
+                .filter_map(|h| self.clients.get(&h).cloned().map(|c| (h, c)))
+                .collect();
+            let req = CreateGrantReq {
+                id,
+                label,
+                read_only,
+                allow_desktop,
+                allow_web,
+                allow_shell,
+                allowed_agents,
+                isolated_agents: Vec::new(),
+                allowed_dirs,
+                max_sessions,
+                memory_mb,
+                cpu_percent,
+                expires_at: 0,
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.rt.spawn(async move {
+                let mut first_created: Option<GrantView> = None;
+                for (srv_name, client) in target_clients {
+                    match client.create_grant(&req).await {
+                        Ok(gr) => {
+                            if first_created.is_none() {
+                                first_created = Some(gr);
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("{srv_name}: {e}")));
+                            return;
+                        }
+                    }
+                }
+                let _ = tx.send(Ok(first_created));
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(res) = rx.await {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.access_modal.saving = false;
+                        match res {
+                            Ok(created) => {
+                                ws.access_modal.open = false;
+                                ws.invite_modal = created;
+                                ws.set_access_toast("Worker created".into(), cx);
+                                ws.refresh_grants(host, cx);
+                            }
+                            Err(e) => ws.access_modal.error = Some(e),
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn build_palette_items(&self) -> Vec<PaletteItem> {
+        let mut items = Vec::new();
+
+        for srv in &self.config.servers {
+            items.push(PaletteItem {
+                title: format!("Server: {}", srv.host),
+                subtitle: if srv.is_node() {
+                    srv.base_url()
+                } else {
+                    "SSH host".into()
+                },
+                badge: srv.display_group().to_string(),
+                action: PaletteAction::SwitchServer(srv.host.clone()),
+            });
+        }
+
+        for (host, list) in &self.sessions_by_server {
+            for s in list {
+                items.push(PaletteItem {
+                    title: format!("{} · {}", host, s.display_title()),
+                    subtitle: format!("{} · {}", s.agent, s.dir),
+                    badge: if s.waiting {
+                        "WAITING".into()
+                    } else if s.exited {
+                        "EXITED".into()
+                    } else {
+                        "SESSION".into()
+                    },
+                    action: PaletteAction::OpenSession {
+                        server: host.clone(),
+                        session_id: s.id.clone(),
+                    },
+                });
+            }
+        }
+
+        items.extend([
+            PaletteItem {
+                title: "New Session".into(),
+                subtitle: "Launch an AI agent or shell".into(),
+                badge: "Ctrl+N".into(),
+                action: PaletteAction::NewSession,
+            },
+            PaletteItem {
+                title: "Rename Active Session".into(),
+                subtitle: "Set custom session label".into(),
+                badge: "Alt+R".into(),
+                action: PaletteAction::RenameActiveSession,
+            },
+            PaletteItem {
+                title: "Split Terminal".into(),
+                subtitle: "Show 2 GPU terminals side-by-side".into(),
+                badge: "Ctrl+D".into(),
+                action: PaletteAction::ToggleSplit,
+            },
+            PaletteItem {
+                title: "Toggle Remote Files".into(),
+                subtitle: "Browse, preview & upload files".into(),
+                badge: "Ctrl+B".into(),
+                action: PaletteAction::ToggleFiles,
+            },
+            PaletteItem {
+                title: "Toggle Primary Side Bar".into(),
+                subtitle: "Show or hide Explorer sidebar".into(),
+                badge: "Ctrl+\\".into(),
+                action: PaletteAction::ToggleSidebar,
+            },
+            PaletteItem {
+                title: "Access Control".into(),
+                subtitle: "Workers, limits, sessions & QR".into(),
+                badge: "ACCESS".into(),
+                action: PaletteAction::ToggleAccess,
+            },
+            PaletteItem {
+                title: "Toggle Prompt Composer".into(),
+                subtitle: "Bottom multi-line prompt panel".into(),
+                badge: "Ctrl+Shift+P".into(),
+                action: PaletteAction::ToggleComposer,
+            },
+            PaletteItem {
+                title: "Paste Clipboard Image / Text".into(),
+                subtitle: "Upload screenshot or paste text".into(),
+                badge: "Ctrl+V".into(),
+                action: PaletteAction::PasteClipboard,
+            },
+            PaletteItem {
+                title: "Remote-SSH: Add Server".into(),
+                subtitle: "Onboard a new Linux node".into(),
+                badge: "ONBOARD".into(),
+                action: PaletteAction::OpenOnboard,
+            },
+        ]);
+
+        items
+    }
+
+    fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette.open = false;
+        self.palette.input.update(cx, |i, cx| i.clear(cx));
+        match action {
+            PaletteAction::SwitchServer(host) => {
+                self.active_server = host;
+                self.view_mode = ViewMode::Terminal;
+            }
+            PaletteAction::OpenSession { server, session_id } => {
+                self.active_server = server.clone();
+                self.open_session_by_id(&server, &session_id, window, cx);
+            }
+            PaletteAction::NewSession => self.open_new_session_modal(window, cx),
+            PaletteAction::RenameActiveSession => {
+                if let Some((host, s, _)) = self.active_session_info(cx) {
+                    self.open_rename_modal(host, s.id, s.name, window, cx);
+                }
+            }
+            PaletteAction::ToggleSplit => self.toggle_split(cx),
+            PaletteAction::ToggleFiles => self.toggle_files_drawer(cx),
+            PaletteAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            PaletteAction::ToggleAccess => {
+                self.view_mode = if self.view_mode == ViewMode::Access {
+                    ViewMode::Terminal
+                } else {
+                    self.access_server = self.active_server.clone();
+                    self.refresh_grants(self.access_server.clone(), cx);
+                    ViewMode::Access
+                };
+            }
+            PaletteAction::ToggleComposer => {
+                self.composer_open = !self.composer_open;
+                if self.composer_open {
+                    self.composer_input.read(cx).focus_handle.focus(window);
+                }
+            }
+            PaletteAction::PasteClipboard => {
+                if let Some(pane) = self.active_pane() {
+                    pane.update(cx, |p, cx| p.paste_from_clipboard(cx));
+                }
+            }
+            PaletteAction::OpenOnboard => {
+                self.onboard.reset(cx);
+                self.onboard.open = true;
+                self.onboard.target_input.read(cx).focus_handle.focus(window);
+            }
+        }
+        cx.notify();
+    }
+
+    fn send_quick_action(&mut self, cmd: &str, cx: &mut Context<Self>) {
+        if let Some(pane) = self.active_pane() {
+            pane.update(cx, |p, _| {
+                if cmd == "^C" {
+                    p.send_raw_bytes(vec![0x03]);
+                } else {
+                    p.send_text_and_enter(cmd);
+                }
+            });
+        }
+    }
+
+    fn send_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let txt = self.composer_input.read(cx).value.trim().to_string();
+        if txt.is_empty() {
+            return;
+        }
+        if let Some(pane) = self.active_pane() {
+            pane.update(cx, |p, _| p.send_text_and_enter(&txt));
+            pane.read(cx).focus_handle.focus(window);
+        }
+        self.composer_input.update(cx, |i, cx| i.clear(cx));
+        self.composer_open = false;
+        cx.notify();
+    }
+
+    fn handle_global_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let key = ks.key.to_ascii_lowercase();
+        let mods = ks.modifiers;
+
+        if ((mods.control || mods.platform) && !mods.alt && key == "k")
+            || (!mods.control && !mods.alt && !mods.shift && key == "f1")
+        {
+            cx.stop_propagation();
+            self.palette.open = !self.palette.open;
+            self.palette.selected = 0;
+            if self.palette.open {
+                self.palette.input.update(cx, |i, cx| i.clear(cx));
+                self.palette.input.read(cx).focus_handle.focus(window);
+            }
+            cx.notify();
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && (key == "=" || key == "+") {
+            cx.stop_propagation();
+            self.adjust_font_size(Some(0.5), cx);
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "-" {
+            cx.stop_propagation();
+            self.adjust_font_size(Some(-0.5), cx);
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "0" {
+            cx.stop_propagation();
+            self.adjust_font_size(None, cx);
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "b" {
+            cx.stop_propagation();
+            self.toggle_files_drawer(cx);
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "d" {
+            cx.stop_propagation();
+            self.toggle_split(cx);
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "\\" {
+            cx.stop_propagation();
+            self.sidebar_open = !self.sidebar_open;
+            cx.notify();
+            return;
+        }
+        if (mods.control || mods.platform) && mods.shift && key == "p" {
+            cx.stop_propagation();
+            self.composer_open = !self.composer_open;
+            if self.composer_open {
+                self.composer_input.read(cx).focus_handle.focus(window);
+            }
+            cx.notify();
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "n" {
+            cx.stop_propagation();
+            self.open_new_session_modal(window, cx);
+            return;
+        }
+        if mods.alt && !mods.control && key == "r" {
+            cx.stop_propagation();
+            if let Some((host, s, _)) = self.active_session_info(cx) {
+                self.open_rename_modal(host, s.id, s.name, window, cx);
+            }
+            return;
+        }
+        if key == "escape" {
+            let mut closed = true;
+            if self.palette.open {
+                self.palette.open = false;
+            } else if self.rename_modal.open {
+                self.rename_modal.open = false;
+            } else if self.new_session_modal.open {
+                self.new_session_modal.open = false;
+            } else if self.onboard.open {
+                self.onboard.open = false;
+            } else if self.invite_modal.is_some() {
+                self.invite_modal = None;
+            } else if self.access_modal.open {
+                self.access_modal.open = false;
+            } else if self.files_drawer.preview.is_some() {
+                self.files_drawer.preview = None;
+            } else if self.composer_open {
+                self.composer_open = false;
+            } else {
+                closed = false;
+            }
+            if closed {
+                cx.stop_propagation();
+                self.restore_focus(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette.open = !self.palette.open;
+        self.palette.selected = 0;
+        if self.palette.open {
+            self.palette.input.update(cx, |i, cx| i.clear(cx));
+            self.palette.input.read(cx).focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    fn waiting_sessions_count(&self) -> usize {
+        self.sessions_by_server
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|s| s.waiting && !s.exited)
+            .count()
+    }
+
+    /// 1:1 VS Code Dark Modern Title Bar (35px) with SRV logo, menubar, Command Center, and Layout Controls.
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_meta = self.active_session_info(cx);
+        let cmd_center_label = match &active_meta {
+            Some((host, sess, _)) => format!("{} — {}", host, sess.display_title()),
+            None => {
+                if self.active_server.is_empty() {
+                    "SRV — Search servers, sessions, commands".to_string()
+                } else {
+                    format!("{} — Search sessions, commands", self.active_server)
+                }
+            }
+        };
+        let in_access = self.view_mode == ViewMode::Access;
+
+        div()
+            .h(px(35.0))
+            .px(px(10.0))
+            .bg(theme::bg_rail())
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .overflow_hidden()
+            // Left (flex_1, min_w keeps menubar unclipped down to 800px while staying balanced on wide screens)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(268.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .h(px(24.0))
+                            .mr(px(4.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(sidebar::render_srv_mark(17.0, theme::accent_link())),
+                    )
+                    .child(menubar_item(
+                        "New Session",
+                        cx.listener(|ws, _, window, cx| ws.open_new_session_modal(window, cx)),
+                    ))
+                    .child(menubar_item(
+                        "Add Server",
+                        cx.listener(|ws, _, window, cx| {
+                            ws.onboard.reset(cx);
+                            ws.onboard.open = true;
+                            ws.onboard.target_input.read(cx).focus_handle.focus(window);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(menubar_item(
+                        "Access",
+                        cx.listener(|ws, _, _, cx| {
+                            if ws.view_mode == ViewMode::Access {
+                                ws.view_mode = ViewMode::Terminal;
+                            } else {
+                                ws.access_server = ws.active_server.clone();
+                                ws.refresh_grants(ws.access_server.clone(), cx);
+                                ws.view_mode = ViewMode::Access;
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            )
+            // Center: Truly centered, responsive VS Code Command Center pill
+            .child(
+                div()
+                    .id("vscode-command-center")
+                    .flex_1()
+                    .min_w(px(150.0))
+                    .max_w(px(460.0))
+                    .h(px(22.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(if self.palette.open {
+                        theme::accent()
+                    } else {
+                        theme::border_strong()
+                    })
+                    .hover(|s| s.bg(theme::bg_elevated()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|ws, _, window, cx| {
+                            cx.stop_propagation();
+                            ws.open_palette(window, cx);
+                        }),
+                    )
+                    .child(icons::icon(icons::SEARCH, 13.0, theme::ink_secondary()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(theme::ink_primary())
+                            .overflow_hidden()
+                            .child(SharedString::from(cmd_center_label)),
+                    )
+                    .child(
+                        div()
+                            .ml(px(4.0))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(px(10.5))
+                            .text_color(theme::ink_muted())
+                            .child("Ctrl+K"),
+                    ),
+            )
+            // Right (flex_1 justify_end): Iconic VS Code Layout Controls
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(2.0))
+                    .child(titlebar_icon_btn(
+                        if self.sidebar_open {
+                            icons::LAYOUT_SIDEBAR_LEFT
+                        } else {
+                            icons::LAYOUT_SIDEBAR_LEFT_OFF
+                        },
+                        self.sidebar_open,
+                        cx.listener(|ws, _, _, cx| {
+                            ws.sidebar_open = !ws.sidebar_open;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(titlebar_icon_btn(
+                        if self.composer_open {
+                            icons::LAYOUT_PANEL
+                        } else {
+                            icons::LAYOUT_PANEL_OFF
+                        },
+                        self.composer_open,
+                        cx.listener(|ws, _, window, cx| {
+                            ws.composer_open = !ws.composer_open;
+                            if ws.composer_open {
+                                ws.composer_input.read(cx).focus_handle.focus(window);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(titlebar_icon_btn(
+                        if self.files_drawer.open && !in_access {
+                            icons::LAYOUT_SIDEBAR_RIGHT
+                        } else {
+                            icons::LAYOUT_SIDEBAR_RIGHT_OFF
+                        },
+                        self.files_drawer.open && !in_access,
+                        cx.listener(|ws, _, _, cx| {
+                            ws.view_mode = ViewMode::Terminal;
+                            ws.toggle_files_drawer(cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(14.0))
+                            .mx(px(4.0))
+                            .flex_shrink_0()
+                            .bg(theme::border_subtle()),
+                    )
+                    .child(titlebar_icon_btn(
+                        icons::SPLIT_HORIZONTAL,
+                        self.split_enabled && !in_access,
+                        cx.listener(|ws, _, _, cx| {
+                            ws.view_mode = ViewMode::Terminal;
+                            ws.toggle_split(cx);
+                        }),
+                    )),
+            )
+    }
+
+    /// 1:1 VS Code Dark Modern Activity Bar (48px) with 2px left #0078D4 active bar & badges.
+    fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let in_access = self.view_mode == ViewMode::Access;
+        let waiting_cnt = self.waiting_sessions_count();
+        let grants_cnt = self
+            .grants_by_server
+            .get(&self.active_server)
+            .map(|g| g.len())
+            .unwrap_or(0);
+
+        div()
+            .w(px(48.0))
+            .h_full()
+            .bg(theme::bg_rail())
+            .border_r_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .justify_between()
+            .items_center()
+            // Top activity icons
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(activity_bar_item(
+                        "act-explorer",
+                        icons::TERMINAL,
+                        !in_access && self.sidebar_open,
+                        if waiting_cnt > 0 {
+                            Some(waiting_cnt)
+                        } else {
+                            None
+                        },
+                        cx.listener(|ws, _, _, cx| {
+                            if ws.view_mode != ViewMode::Terminal {
+                                ws.view_mode = ViewMode::Terminal;
+                                ws.sidebar_open = true;
+                            } else {
+                                ws.sidebar_open = !ws.sidebar_open;
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(activity_bar_item(
+                        "act-files",
+                        icons::FILES,
+                        !in_access && self.files_drawer.open,
+                        None,
+                        cx.listener(|ws, _, _, cx| {
+                            ws.view_mode = ViewMode::Terminal;
+                            ws.toggle_files_drawer(cx);
+                        }),
+                    ))
+                    .child(activity_bar_item(
+                        "act-search",
+                        icons::SEARCH,
+                        self.palette.open,
+                        None,
+                        cx.listener(|ws, _, window, cx| ws.open_palette(window, cx)),
+                    ))
+                    .child(activity_bar_item(
+                        "act-access",
+                        icons::SHIELD,
+                        in_access,
+                        if grants_cnt > 0 {
+                            Some(grants_cnt)
+                        } else {
+                            None
+                        },
+                        cx.listener(|ws, _, _, cx| {
+                            if ws.view_mode == ViewMode::Access {
+                                ws.view_mode = ViewMode::Terminal;
+                            } else {
+                                ws.access_server = ws.active_server.clone();
+                                ws.refresh_grants(ws.access_server.clone(), cx);
+                                ws.view_mode = ViewMode::Access;
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            )
+            // Bottom utility icons (New Session + Add Server)
+            .child(
+                div()
+                    .w_full()
+                    .pb(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .child(activity_bar_item(
+                        "act-new-session",
+                        icons::ADD,
+                        self.new_session_modal.open,
+                        None,
+                        cx.listener(|ws, _, window, cx| ws.open_new_session_modal(window, cx)),
+                    ))
+                    .child(activity_bar_item(
+                        "act-onboard",
+                        icons::PLUG,
+                        self.onboard.open,
+                        None,
+                        cx.listener(|ws, _, window, cx| {
+                            ws.onboard.reset(cx);
+                            ws.onboard.open = true;
+                            ws.onboard.target_input.read(cx).focus_handle.focus(window);
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    /// 1:1 VS Code Editor Tab Strip (35px, flush square tabs, #1F1F1F active w/ 2px top #0078D4 bar & seamless bottom merge).
+    fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_idx = self.active_tab_index();
+        div()
+            .h(px(35.0))
+            .bg(theme::bg_rail())
+            .flex()
+            .items_center()
+            .justify_between()
+            .overflow_hidden()
+            // Left: flush square VS Code editor tabs + trailing bordered spacer
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .children(self.open_tabs.iter().enumerate().map(|(idx, tab)| {
+                        let is_active = active_idx == Some(idx);
+                        let is_visible_other = self.split_enabled
+                            && !is_active
+                            && (self.primary_tab_idx == Some(idx)
+                                || self.secondary_tab_idx == Some(idx));
+                        let (tab_icon, dot, title, is_dirty) = match &tab.kind {
+                            TabKind::Terminal { pane, .. } => {
+                                let p = pane.read(cx);
+                                let dot = if p.exited {
+                                    theme::ink_muted()
+                                } else if p.session.waiting {
+                                    theme::waiting()
+                                } else {
+                                    theme::ready()
+                                };
+                                (icons::TERMINAL, Some(dot), p.session.display_title(), false)
+                            }
+                            TabKind::Editor { pane, .. } => {
+                                let ed = pane.read(cx);
+                                let dot = if ed.dirty {
+                                    Some(theme::waiting())
+                                } else if ed.added_count + ed.modified_count + ed.deleted_count > 0 {
+                                    Some(theme::diff_added_bar())
+                                } else {
+                                    None
+                                };
+                                (icons::FILE, dot, ed.file_name(), ed.dirty)
+                            }
+                        };
+                        div()
+                            .id(SharedString::from(format!("tab-{idx}")))
+                            .relative()
+                            .h_full()
+                            .px(px(12.0))
+                            .bg(if is_active {
+                                theme::bg_canvas()
+                            } else {
+                                theme::bg_rail()
+                            })
+                            .border_r_1()
+                            // Only inactive tabs get a bottom border; active tab merges seamlessly into #1F1F1F
+                            .when(!is_active, |el| el.border_b_1())
+                            .border_color(theme::border_subtle())
+                            .hover(|s| s.bg(theme::bg_canvas()))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if ws.split_enabled && ws.active_pane_secondary {
+                                        ws.secondary_tab_idx = Some(idx);
+                                    } else {
+                                        ws.primary_tab_idx = Some(idx);
+                                    }
+                                    if let Some(tab) = ws.open_tabs.get(idx) {
+                                        tab.focus(window, cx);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.close_tab(idx, cx);
+                                }),
+                            )
+                            // Iconic VS Code 2px top blue active tab indicator (subtle indicator for other visible split tab)
+                            .when(is_active, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(2.0))
+                                        .bg(theme::accent()),
+                                )
+                            })
+                            .when(is_visible_other, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(2.0))
+                                        .bg(theme::border_widget()),
+                                )
+                            })
+                            .child(icons::icon(
+                                tab_icon,
+                                13.5,
+                                if is_active {
+                                    theme::accent_link()
+                                } else {
+                                    theme::ink_muted()
+                                },
+                            ))
+                            .when_some(dot, |el, dot_color| {
+                                el.child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(3.0))
+                                        .flex_shrink_0()
+                                        .bg(dot_color),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.0))
+                                    .text_color(if is_active {
+                                        theme::ink_bright()
+                                    } else {
+                                        theme::ink_secondary()
+                                    })
+                                    .child(SharedString::from(if is_dirty {
+                                        format!("● {title}")
+                                    } else {
+                                        title
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .ml(px(4.0))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, _, _, cx| {
+                                            cx.stop_propagation();
+                                            ws.close_tab(idx, cx);
+                                        }),
+                                    )
+                                    .child(icons::icon(
+                                        icons::CLOSE,
+                                        13.0,
+                                        if is_active {
+                                            theme::ink_primary()
+                                        } else {
+                                            theme::ink_muted()
+                                        },
+                                    )),
+                            )
+                    }))
+                    // Trailing filler carries the bottom border after the last tab
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .border_b_1()
+                            .border_color(theme::border_subtle()),
+                    ),
+            )
+            // Right: VS Code Editor Group Action Icons (+ New, Split Right, Paste Clipboard, Rename)
+            .child(
+                div()
+                    .h_full()
+                    .px(px(8.0))
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(titlebar_icon_btn(
+                        icons::ADD,
+                        false,
+                        cx.listener(|ws, _, window, cx| ws.open_new_session_modal(window, cx)),
+                    ))
+                    .child(titlebar_icon_btn(
+                        icons::SPLIT_HORIZONTAL,
+                        self.split_enabled,
+                        cx.listener(|ws, _, _, cx| ws.toggle_split(cx)),
+                    ))
+                    .child(titlebar_icon_btn(
+                        icons::CLIPPY,
+                        false,
+                        cx.listener(|ws, _, _, cx| {
+                            if let Some(pane) = ws.active_pane() {
+                                pane.update(cx, |p, cx| p.paste_from_clipboard(cx));
+                            }
+                        }),
+                    ))
+                    .child(titlebar_icon_btn(
+                        icons::EDIT,
+                        false,
+                        cx.listener(|ws, _, window, cx| {
+                            if let Some((host, s, _)) = ws.active_session_info(cx) {
+                                ws.open_rename_modal(host, s.id, s.name, window, cx);
+                            }
+                        }),
+                    )),
+            )
+    }
+
+    /// 1:1 VS Code Breadcrumbs Bar (22px, #1F1F1F) for both Terminal & Live Code Editor tabs.
+    fn render_breadcrumbs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(editor) = self.active_editor() {
+            let ed = editor.read(cx);
+            let host = ed.server_host.clone();
+            let path = ed.path.clone();
+            let live_badge = if ed.live_ws { "live" } else { "poll" };
+            let added = ed.added_count;
+            let modified = ed.modified_count;
+            let deleted = ed.deleted_count;
+            let follow = ed.follow_edits;
+            let dirty = ed.dirty;
+            let conflict = ed.external_conflict;
+            let ed_follow = editor.clone();
+            let ed_reload = editor.clone();
+            let ed_save = editor.clone();
+
+            return Some(
+                div()
+                    .h(px(22.0))
+                    .px(px(12.0))
+                    .bg(theme::bg_canvas())
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .overflow_hidden()
+                            .child(icons::icon(icons::SERVER, 12.0, theme::ink_muted()))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .text_color(theme::ink_secondary())
+                                    .child(SharedString::from(host)),
+                            )
+                            .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(px(10.5))
+                                    .text_color(theme::ink_primary())
+                                    .child(SharedString::from(path)),
+                            )
+                            .child(
+                                div()
+                                    .ml(px(4.0))
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .rounded(px(2.0))
+                                    .bg(theme::ready_tint())
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(px(9.5))
+                                    .text_color(theme::ready())
+                                    .child(SharedString::from(format!("● {live_badge}"))),
+                            )
+                            .when(added > 0, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(px(10.0))
+                                        .text_color(theme::diff_added_bar())
+                                        .child(SharedString::from(format!("+{added}"))),
+                                )
+                            })
+                            .when(modified > 0, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(px(10.0))
+                                        .text_color(theme::diff_modified_bar())
+                                        .child(SharedString::from(format!("~{modified}"))),
+                                )
+                            })
+                            .when(deleted > 0, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(px(10.0))
+                                        .text_color(theme::diff_deleted_bar())
+                                        .child(SharedString::from(format!("-{deleted}"))),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .h(px(18.0))
+                                    .px(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(if follow {
+                                        theme::bg_list_active()
+                                    } else {
+                                        theme::bg_rail()
+                                    })
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(px(10.0))
+                                    .text_color(if follow {
+                                        theme::ink_bright()
+                                    } else {
+                                        theme::ink_muted()
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        ed_follow.update(cx, |e, cx| e.toggle_follow_edits(cx));
+                                    })
+                                    .child(if follow {
+                                        "Follow Edits: ON"
+                                    } else {
+                                        "Follow Edits: OFF"
+                                    }),
+                            )
+                            .when(conflict || dirty, |el| {
+                                el.child(breadcrumb_action("Reload", move |_, _, cx| {
+                                    ed_reload.update(cx, |e, cx| e.reload_from_remote(cx));
+                                }))
+                            })
+                            .child(
+                                div()
+                                    .h(px(18.0))
+                                    .px(px(7.0))
+                                    .rounded(px(3.0))
+                                    .bg(if dirty {
+                                        theme::btn_primary_bg()
+                                    } else {
+                                        theme::bg_rail()
+                                    })
+                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(px(10.0))
+                                    .text_color(if dirty {
+                                        theme::ink_bright()
+                                    } else {
+                                        theme::ink_muted()
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        ed_save.update(cx, |e, cx| e.save(false, cx));
+                                    })
+                                    .child("Save"),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let (host, sess, lat) = self.active_session_info(cx)?;
+        let title = sess.display_title();
+        let short_dir = sess.short_dir();
+        let agent = sess.agent.clone();
+        let lat_str = lat.map(|ms| format!("{ms}ms")).unwrap_or_default();
+
+        Some(
+            div()
+                .h(px(22.0))
+                .px(px(12.0))
+                .bg(theme::bg_canvas())
+                .border_b_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .overflow_hidden()
+                // Left breadcrumb segments: server > dir > session
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .overflow_hidden()
+                        .child(icons::icon(icons::SERVER, 12.0, theme::ink_muted()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .text_color(theme::ink_secondary())
+                                .child(SharedString::from(host)),
+                        )
+                        .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(px(11.0))
+                                .text_color(theme::ink_secondary())
+                                .child(SharedString::from(short_dir)),
+                        )
+                        .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .text_color(theme::ink_primary())
+                                .child(SharedString::from(title)),
+                        )
+                        .child(
+                            div()
+                                .ml(px(6.0))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(5.0))
+                                .rounded(px(2.0))
+                                .bg(theme::bg_rail())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .font_family(theme::mono_font_family())
+                                .text_size(px(10.0))
+                                .text_color(theme::ink_muted())
+                                .child(SharedString::from(agent)),
+                        )
+                        .when(!lat_str.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(px(10.0))
+                                    .text_color(theme::ink_muted())
+                                    .child(SharedString::from(lat_str)),
+                            )
+                        }),
+                )
+                // Right subtle inline agent actions (zero bulky bottom bar!)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(breadcrumb_action(
+                            "/compact",
+                            cx.listener(|ws, _, _, cx| ws.send_quick_action("/compact", cx)),
+                        ))
+                        .child(breadcrumb_action(
+                            "/clear",
+                            cx.listener(|ws, _, _, cx| ws.send_quick_action("/clear", cx)),
+                        ))
+                        .child(breadcrumb_action(
+                            "/model",
+                            cx.listener(|ws, _, _, cx| ws.send_quick_action("/model", cx)),
+                        ))
+                        .child(breadcrumb_action(
+                            "^C",
+                            cx.listener(|ws, _, _, cx| ws.send_quick_action("^C", cx)),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 1:1 VS Code Collapsible Bottom Panel (Prompt Composer) — occupies 0px when closed!
+    fn render_bottom_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .bg(theme::bg_rail())
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            // VS Code Panel Tab Header (32px)
+            .child(
+                div()
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .relative()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::ink_bright())
+                                    .child("PROMPT COMPOSER")
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom_0()
+                                            .left_0()
+                                            .right_0()
+                                            .h(px(1.5))
+                                            .bg(theme::accent()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(px(10.5))
+                                    .text_color(theme::ink_muted())
+                                    .child("Enter to send · Shift+Enter newline · Ctrl+V image"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(titlebar_icon_btn(
+                                icons::CLIPPY,
+                                false,
+                                cx.listener(|ws, _, _, cx| {
+                                    if let Some(pane) = ws.active_pane() {
+                                        pane.update(cx, |p, cx| p.paste_from_clipboard(cx));
+                                    }
+                                }),
+                            ))
+                            .child(titlebar_icon_btn(
+                                icons::CLOSE,
+                                false,
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.composer_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            // Composer input + Send CTA
+            .child(
+                div()
+                    .p(px(10.0))
+                    .flex()
+                    .items_end()
+                    .gap(px(8.0))
+                    .child(div().flex_1().child(self.composer_input.clone()))
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .px(px(14.0))
+                            .rounded(px(2.0))
+                            .bg(theme::btn_primary_bg())
+                            .hover(|s| s.bg(theme::btn_primary_hover()))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::btn_primary_fg())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, window, cx| {
+                                    ws.send_composer(window, cx);
+                                }),
+                            )
+                            .child("Send"),
+                    ),
+            )
+    }
+
+    /// 1:1 VS Code Bottom Status Bar (22px) with iconic solid #0078D4 left Remote corner!
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let online = self
+            .online_map
+            .get(&self.active_server)
+            .copied()
+            .unwrap_or(false);
+        let remote_label = if self.active_server.is_empty() {
+            "Connect".to_string()
+        } else {
+            format!("SSH: {}", self.active_server)
+        };
+        let active_meta = self.active_session_info(cx);
+        let (session_status, latency_label) = match &active_meta {
+            Some((_, sess, lat)) => (
+                format!("{} · {}", sess.agent, sess.display_title()),
+                lat.map(|ms| format!("{ms} ms")).unwrap_or_default(),
+            ),
+            None => (String::new(), String::new()),
+        };
+        let telemetry_text = match self.stats_by_server.get(&self.active_server) {
+            Some(st) => {
+                let mem_used_g = st.mem_used_mb as f64 / 1024.0;
+                let mem_tot_g = (st.mem_total_mb as f64 / 1024.0).max(0.1);
+                format!(
+                    "CPU {:.2}/{}  RAM {:.1}/{:.0}G  Disk {:.0}/{:.0}G",
+                    st.load1, st.cpu_cores, mem_used_g, mem_tot_g, st.disk_used_gb, st.disk_total_gb
+                )
+            }
+            None => String::new(),
+        };
+        let waiting_cnt = self.waiting_sessions_count();
+        let editor_pos = self.active_editor().map(|ed| {
+            let e = ed.read(cx);
+            format!("Ln {}, Col {}", e.cursor_line + 1, e.cursor_col + 1)
+        });
+        let font_label = if editor_pos.is_some() {
+            format!("Monocraft {:.1}px", self.font_size_px)
+        } else {
+            format!("SF Mono {:.1}px", self.font_size_px)
+        };
+
+        div()
+            .h(px(22.0))
+            .w_full()
+            .bg(theme::bg_rail())
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .justify_between()
+            .overflow_hidden()
+            // Left: Iconic VS Code Remote Window indicator (#0078D4) + connection & session info
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .bg(theme::accent())
+                            .hover(|s| s.bg(theme::accent_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    ws.open_palette(window, cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::REMOTE, 13.0, theme::ink_bright()))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::ink_bright())
+                                    .child(SharedString::from(remote_label)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_full()
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .w(px(6.5))
+                                    .h(px(6.5))
+                                    .rounded(px(4.0))
+                                    .flex_shrink_0()
+                                    .bg(if online {
+                                        theme::ready()
+                                    } else {
+                                        theme::waiting()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::ink_primary())
+                                    .child(if online { "Connected" } else { "Connecting" }),
+                            ),
+                    )
+                    .when(!session_status.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .h_full()
+                                .min_w_0()
+                                .px(px(8.0))
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .overflow_hidden()
+                                .child(icons::icon(icons::TERMINAL, 12.0, theme::ink_secondary()))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::ink_primary())
+                                        .child(SharedString::from(session_status)),
+                                ),
+                        )
+                    })
+                    .when(!latency_label.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .h_full()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(px(11.0))
+                                .text_color(theme::ink_secondary())
+                                .child(SharedString::from(latency_label)),
+                        )
+                    }),
+            )
+            // Right: Host Telemetry + Panel/Files quick status items + Notification bell
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h_full()
+                    .pr(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .when_some(editor_pos, |el, pos| {
+                        el.child(
+                            div()
+                                .h_full()
+                                .px(px(7.0))
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(px(10.5))
+                                .text_color(theme::ink_primary())
+                                .child(SharedString::from(pos)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .h_full()
+                            .px(px(7.0))
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(px(10.0))
+                            .text_color(theme::ink_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.adjust_font_size(None, cx);
+                                }),
+                            )
+                            .child(SharedString::from(font_label)),
+                    )
+                    .when(!telemetry_text.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .h_full()
+                                .px(px(8.0))
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(px(10.5))
+                                .text_color(theme::ink_secondary())
+                                .child(SharedString::from(telemetry_text)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .h_full()
+                            .px(px(7.0))
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .text_color(if self.composer_open {
+                                theme::ink_bright()
+                            } else {
+                                theme::ink_primary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    ws.composer_open = !ws.composer_open;
+                                    if ws.composer_open {
+                                        ws.composer_input.read(cx).focus_handle.focus(window);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Composer"),
+                    )
+                    .child(
+                        div()
+                            .h_full()
+                            .px(px(7.0))
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    ws.open_palette(window, cx);
+                                }),
+                            )
+                            .child(icons::icon(
+                                icons::BELL,
+                                13.0,
+                                if waiting_cnt > 0 {
+                                    theme::waiting()
+                                } else {
+                                    theme::ink_primary()
+                                },
+                            ))
+                            .when(waiting_cnt > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme::waiting())
+                                        .child(SharedString::from(waiting_cnt.to_string())),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    fn render_new_session_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let agents: Vec<(String, String)> = self
+            .catalog_by_server
+            .get(&self.active_server)
+            .map(|c| c.agents.iter().map(|a| (a.id.clone(), a.name.clone())).collect())
+            .filter(|v: &Vec<_>| !v.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    ("claude".into(), "Claude Code".into()),
+                    ("opencode".into(), "OpenCode".into()),
+                    ("jcode".into(), "JCode".into()),
+                    ("agy".into(), "Agy".into()),
+                    ("codex".into(), "Codex".into()),
+                    ("shell".into(), "Shell".into()),
+                ]
+            });
+
+        let quick_dirs: Vec<String> = self
+            .config
+            .server_by_host(&self.active_server)
+            .map(|s| {
+                let mut d = s.pinned_dirs.clone();
+                if !d.contains(&"~".to_string()) {
+                    d.push("~".into());
+                }
+                d
+            })
+            .unwrap_or_else(|| vec!["~".into()]);
+
+        div()
+            .id("new-sess-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(theme::bg_overlay())
+            .flex()
+            .justify_center()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.new_session_modal.open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(500.0))
+                    .bg(theme::bg_canvas())
+                    .border_1()
+                    .border_color(theme::border_widget())
+                    .rounded(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(38.0))
+                            .px(px(14.0))
+                            .bg(theme::bg_rail())
+                            .border_b_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icons::icon(icons::TERMINAL, 15.0, theme::accent_link()))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink_bright())
+                                            .child(SharedString::from(format!(
+                                                "New Terminal Session — {}",
+                                                self.active_server
+                                            ))),
+                                    ),
+                            )
+                            .child(titlebar_icon_btn(
+                                icons::CLOSE,
+                                false,
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.new_session_modal.open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .p(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::ink_secondary())
+                                            .child("Agent / Shell Profile"),
+                                    )
+                                    .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                                        agents.into_iter().map(|(id, name)| {
+                                            let active = self.new_session_modal.selected_agent == id;
+                                            let id_c = id.clone();
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(2.0))
+                                                .bg(if active {
+                                                    theme::bg_list_active()
+                                                } else {
+                                                    theme::bg_input()
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    theme::accent()
+                                                } else {
+                                                    theme::border_strong()
+                                                })
+                                                .hover(|s| {
+                                                    if active {
+                                                        s.bg(theme::bg_list_active())
+                                                    } else {
+                                                        s.bg(theme::bg_input_hover())
+                                                    }
+                                                })
+                                                .text_size(px(12.0))
+                                                .text_color(if active {
+                                                    theme::ink_bright()
+                                                } else {
+                                                    theme::ink_primary()
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |ws, _, _, cx| {
+                                                        ws.new_session_modal.selected_agent =
+                                                            id_c.clone();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(SharedString::from(name))
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::ink_secondary())
+                                            .child("Working Directory"),
+                                    )
+                                    .child(self.new_session_modal.dir_input.clone())
+                                    .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                        quick_dirs.into_iter().map(|d| {
+                                            let d_c = d.clone();
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(2.0))
+                                                .bg(theme::bg_input())
+                                                .border_1()
+                                                .border_color(theme::border_strong())
+                                                .hover(|s| s.bg(theme::bg_input_hover()))
+                                                .font_family(theme::mono_font_family())
+                                                .text_size(px(11.0))
+                                                .text_color(theme::ink_primary())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |ws, _, _, cx| {
+                                                        ws.new_session_modal.dir_input.update(
+                                                            cx,
+                                                            |i, cx| i.set_value(d_c.clone(), cx),
+                                                        );
+                                                    }),
+                                                )
+                                                .child(SharedString::from(d))
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::ink_secondary())
+                                            .child("Session Name (optional)"),
+                                    )
+                                    .child(self.new_session_modal.name_input.clone()),
+                            )
+                            .when_some(self.new_session_modal.error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(2.0))
+                                        .bg(theme::danger_tint())
+                                        .border_1()
+                                        .border_color(theme::danger())
+                                        .text_size(px(11.5))
+                                        .text_color(theme::danger())
+                                        .child(SharedString::from(err)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .bg(theme::bg_rail())
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(secondary_btn(
+                                "Cancel",
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.new_session_modal.open = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .rounded(px(2.0))
+                                    .bg(theme::btn_primary_bg())
+                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::btn_primary_fg())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|ws, _, window, cx| {
+                                            ws.submit_new_session(window, cx);
+                                        }),
+                                    )
+                                    .child(if self.new_session_modal.creating {
+                                        "Launching..."
+                                    } else {
+                                        "Launch Session"
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_rename_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("rename-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(theme::bg_overlay())
+            .flex()
+            .justify_center()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.rename_modal.open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(420.0))
+                    .bg(theme::bg_canvas())
+                    .border_1()
+                    .border_color(theme::border_widget())
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(36.0))
+                            .px(px(14.0))
+                            .bg(theme::bg_rail())
+                            .border_b_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink_bright())
+                                    .child("Rename Session"),
+                            )
+                            .child(titlebar_icon_btn(
+                                icons::CLOSE,
+                                false,
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.rename_modal.open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(div().p(px(14.0)).child(self.rename_modal.input.clone()))
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .bg(theme::bg_rail())
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(secondary_btn(
+                                "Cancel",
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.rename_modal.open = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .rounded(px(2.0))
+                                    .bg(theme::btn_primary_bg())
+                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::btn_primary_fg())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|ws, _, _, cx| ws.submit_rename(cx)),
+                                    )
+                                    .child("Save"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.root_focus.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_session_id = self
+            .active_tab_index()
+            .and_then(|i| self.open_tabs.get(i))
+            .and_then(|t| t.session_id().map(|s| s.to_string()));
+        let active_latency_ms = self.active_pane().and_then(|p| p.read(cx).latency_ms);
+
+        let ws_entity = cx.entity().clone();
+
+        // Sidebar callbacks
+        let e1 = ws_entity.clone();
+        let on_select_server = move |host: String, _w: &mut Window, cx: &mut App| {
+            e1.update(cx, |ws, cx| {
+                ws.active_server = host;
+                ws.view_mode = ViewMode::Terminal;
+                cx.notify();
+            });
+        };
+        let e2 = ws_entity.clone();
+        let on_open_onboard = move |w: &mut Window, cx: &mut App| {
+            e2.update(cx, |ws, cx| {
+                ws.onboard.reset(cx);
+                ws.onboard.open = true;
+                ws.onboard.target_input.read(cx).focus_handle.focus(w);
+                cx.notify();
+            });
+        };
+        let e3 = ws_entity.clone();
+        let on_open_session = move |sid: String, w: &mut Window, cx: &mut App| {
+            e3.update(cx, |ws, cx| {
+                let host = ws.active_server.clone();
+                ws.open_session_by_id(&host, &sid, w, cx);
+            });
+        };
+        let e4 = ws_entity.clone();
+        let on_rename_session = move |sid: String, cur: String, w: &mut Window, cx: &mut App| {
+            e4.update(cx, |ws, cx| {
+                let host = ws.active_server.clone();
+                ws.open_rename_modal(host, sid, cur, w, cx);
+            });
+        };
+        let e5 = ws_entity.clone();
+        let on_close_session = move |sid: String, _w: &mut Window, cx: &mut App| {
+            e5.update(cx, |ws, cx| {
+                let host = ws.active_server.clone();
+                ws.close_remote_session(host, sid, cx);
+            });
+        };
+        let e6 = ws_entity.clone();
+        let on_new_session = move |w: &mut Window, cx: &mut App| {
+            e6.update(cx, |ws, cx| ws.open_new_session_modal(w, cx));
+        };
+        let e7 = ws_entity.clone();
+        let on_toggle_section = move |sec: SidebarSection, _w: &mut Window, cx: &mut App| {
+            e7.update(cx, |ws, cx| {
+                match sec {
+                    SidebarSection::Servers => ws.servers_expanded = !ws.servers_expanded,
+                    SidebarSection::Personal => ws.personal_expanded = !ws.personal_expanded,
+                    SidebarSection::Team => ws.team_expanded = !ws.team_expanded,
+                }
+                cx.notify();
+            });
+        };
+
+        let sidebar_el = if self.sidebar_open {
+            Some(sidebar::render_sidebar(
+                SidebarProps {
+                    servers: &self.config.servers,
+                    active_server: &self.active_server,
+                    online_map: &self.online_map,
+                    sessions_by_server: &self.sessions_by_server,
+                    active_session_id: active_session_id.as_deref(),
+                    active_latency_ms,
+                    servers_expanded: self.servers_expanded,
+                    personal_expanded: self.personal_expanded,
+                    team_expanded: self.team_expanded,
+                },
+                on_select_server,
+                on_open_onboard,
+                on_open_session,
+                on_rename_session,
+                on_close_session,
+                on_new_session,
+                on_toggle_section,
+            ))
+        } else {
+            None
+        };
+
+        // Main center content: either Access Control view OR VS Code Editor/Terminal Stage
+        let main_area: AnyElement = if self.view_mode == ViewMode::Access {
+            let node_servers: Vec<Server> = self
+                .config
+                .servers
+                .iter()
+                .filter(|s| s.is_node())
+                .cloned()
+                .collect();
+            let sel = if self.access_server.is_empty() {
+                self.active_server.clone()
+            } else {
+                self.access_server.clone()
+            };
+            let grants = self.grants_by_server.get(&sel).cloned().unwrap_or_default();
+            let sessions = self.sessions_by_server.get(&sel).cloned().unwrap_or_default();
+            let ea = ws_entity.clone();
+            access::render_access_view(
+                &node_servers,
+                &sel,
+                &grants,
+                &sessions,
+                self.access_toast.as_deref(),
+                move |act, w, cx| {
+                    ea.update(cx, |ws, cx| ws.handle_access_action(act, w, cx));
+                },
+            )
+        } else {
+            let tab_meta = |tab: &OpenTab, cx: &App| -> (String, String, gpui::Rgba, &'static str) {
+                match &tab.kind {
+                    TabKind::Terminal { pane, .. } => {
+                        let pr = pane.read(cx);
+                        let dot = if pr.exited {
+                            theme::ink_muted()
+                        } else if pr.session.waiting {
+                            theme::waiting()
+                        } else {
+                            theme::ready()
+                        };
+                        (
+                            pr.session.display_title(),
+                            pr.session.agent.clone(),
+                            dot,
+                            icons::TERMINAL,
+                        )
+                    }
+                    TabKind::Editor { pane, .. } => {
+                        let ed = pane.read(cx);
+                        let dot = if ed.dirty {
+                            theme::waiting()
+                        } else {
+                            theme::ready()
+                        };
+                        (
+                            ed.file_name(),
+                            if ed.live_ws { "live".into() } else { "file".into() },
+                            dot,
+                            icons::FILE,
+                        )
+                    }
+                }
+            };
+            let primary_pane = self.primary_tab_idx.and_then(|i| self.open_tabs.get(i)).map(|t| {
+                (tab_meta(t, cx), t.into_pane_element())
+            });
+            let secondary_pane = if self.split_enabled {
+                self.secondary_tab_idx
+                    .and_then(|i| self.open_tabs.get(i))
+                    .map(|t| (tab_meta(t, cx), t.into_pane_element()))
+            } else {
+                None
+            };
+
+            let breadcrumbs = self.render_breadcrumbs(cx);
+
+            // Secondary Side Bar: Remote Files
+            let drawer_el = if self.files_drawer.open {
+                let f1 = ws_entity.clone();
+                let f2 = ws_entity.clone();
+                let f3 = ws_entity.clone();
+                let f4 = ws_entity.clone();
+                let f5 = ws_entity.clone();
+                let f6 = ws_entity.clone();
+                let f7 = ws_entity.clone();
+                let f8 = ws_entity.clone();
+                let f9 = ws_entity.clone();
+                Some(files_drawer::render_files_drawer(
+                    &self.files_drawer,
+                    move |path, _, cx| {
+                        f1.update(cx, |ws, cx| {
+                            let host = ws
+                                .active_session_info(cx)
+                                .map(|(h, _, _)| h)
+                                .unwrap_or_else(|| ws.active_server.clone());
+                            ws.load_files(&host, &path, cx);
+                        });
+                    },
+                    move |path, to_side, w, cx| {
+                        f2.update(cx, |ws, cx| {
+                            let host = ws
+                                .active_session_info(cx)
+                                .map(|(h, _, _)| h)
+                                .unwrap_or_else(|| ws.active_server.clone());
+                            ws.open_editor_tab(&host, path, to_side, w, cx);
+                        });
+                    },
+                    move |path, _, cx| {
+                        f3.update(cx, |ws, cx| {
+                            if let Some(pane) = ws.active_pane() {
+                                pane.update(cx, |p, cx| p.insert_path(&path, cx));
+                            }
+                        });
+                    },
+                    move |path, _, cx| {
+                        f4.update(cx, |ws, cx| ws.delete_file(path, cx));
+                    },
+                    move |w, cx| {
+                        f5.update(cx, |ws, cx| {
+                            ws.files_drawer.upload_open = !ws.files_drawer.upload_open;
+                            if ws.files_drawer.upload_open {
+                                ws.files_drawer
+                                    .upload_path_input
+                                    .read(cx)
+                                    .focus_handle
+                                    .focus(w);
+                            }
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        f6.update(cx, |ws, cx| ws.submit_drawer_upload(cx));
+                    },
+                    move |_, cx| {
+                        f7.update(cx, |ws, cx| {
+                            ws.files_drawer.show_hidden = !ws.files_drawer.show_hidden;
+                            let dir = ws
+                                .files_drawer
+                                .listing
+                                .as_ref()
+                                .map(|l| l.path.clone())
+                                .unwrap_or_else(|| "~".into());
+                            let host = ws
+                                .active_session_info(cx)
+                                .map(|(h, _, _)| h)
+                                .unwrap_or_else(|| ws.active_server.clone());
+                            ws.load_files(&host, &dir, cx);
+                        });
+                    },
+                    move |_, cx| {
+                        f8.update(cx, |ws, cx| {
+                            let dir = ws
+                                .files_drawer
+                                .listing
+                                .as_ref()
+                                .map(|l| l.path.clone())
+                                .unwrap_or_else(|| "~".into());
+                            let host = ws
+                                .active_session_info(cx)
+                                .map(|(h, _, _)| h)
+                                .unwrap_or_else(|| ws.active_server.clone());
+                            ws.load_files(&host, &dir, cx);
+                        });
+                    },
+                    move |_, cx| {
+                        f9.update(cx, |ws, cx| {
+                            ws.files_drawer.open = false;
+                            cx.notify();
+                        });
+                    },
+                ))
+            } else {
+                None
+            };
+
+            let stage = div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .when(!self.open_tabs.is_empty(), |col| {
+                            col.child(self.render_tab_strip(cx))
+                        })
+                        .when_some(breadcrumbs, |col, bc| col.child(bc))
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .overflow_hidden()
+                                .when_some(primary_pane, |el, ((p_title, p_agent, p_dot, _), pane)| {
+                                    let is_focused_side =
+                                        !self.split_enabled || !self.active_pane_secondary;
+                                    let show_split_hdr =
+                                        self.split_enabled && secondary_pane.is_some();
+                                    el.child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .flex()
+                                            .flex_col()
+                                            .overflow_hidden()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|ws, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    ws.active_pane_secondary = false;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .when(show_split_hdr, |d| {
+                                                d.child(split_pane_header(
+                                                    p_title,
+                                                    p_agent,
+                                                    p_dot,
+                                                    is_focused_side,
+                                                ))
+                                            })
+                                            .child(div().flex_1().w_full().overflow_hidden().child(pane)),
+                                    )
+                                })
+                                // Iconic VS Code Empty Editor Watermark
+                                .when(self.primary_tab_idx.is_none(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .bg(theme::bg_canvas())
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(24.0))
+                                            .child(sidebar::render_srv_mark(
+                                                136.0,
+                                                gpui::rgb(0x262626),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(10.0))
+                                                    .child(watermark_row(
+                                                        "Show All Commands",
+                                                        "Ctrl+K",
+                                                    ))
+                                                    .child(watermark_row("New Session", "Ctrl+N"))
+                                                    .child(watermark_row(
+                                                        "Split Terminal",
+                                                        "Ctrl+D",
+                                                    ))
+                                                    .child(watermark_row(
+                                                        "Toggle Remote Files",
+                                                        "Ctrl+B",
+                                                    ))
+                                                    .child(watermark_row(
+                                                        "Toggle Prompt Panel",
+                                                        "Ctrl+Shift+P",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mt(px(4.0))
+                                                    .px(px(16.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(2.0))
+                                                    .bg(theme::btn_primary_bg())
+                                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                                    .text_size(px(12.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::btn_primary_fg())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|ws, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            ws.open_new_session_modal(window, cx);
+                                                        }),
+                                                    )
+                                                    .child("New Terminal Session"),
+                                            ),
+                                    )
+                                })
+                                .when_some(secondary_pane, |el, ((p_title, p_agent, p_dot, _), pane2)| {
+                                    let is_focused_side = self.active_pane_secondary;
+                                    el.child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .flex()
+                                            .flex_col()
+                                            .overflow_hidden()
+                                            .border_l_1()
+                                            .border_color(theme::border_subtle())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|ws, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    ws.active_pane_secondary = true;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(split_pane_header(
+                                                p_title,
+                                                p_agent,
+                                                p_dot,
+                                                is_focused_side,
+                                            ))
+                                            .child(div().flex_1().w_full().overflow_hidden().child(pane2)),
+                                    )
+                                }),
+                        )
+                        .when(self.composer_open, |col| {
+                            col.child(self.render_bottom_panel(cx))
+                        }),
+                )
+                .when_some(drawer_el, |row, drawer| row.child(drawer));
+
+            stage.into_any_element()
+        };
+
+        // Modals
+        let preview_modal = self.files_drawer.preview.as_ref().map(|prev| {
+            let e_ins = ws_entity.clone();
+            let e_cls = ws_entity.clone();
+            files_drawer::render_file_preview_modal(
+                prev,
+                move |path, _, cx| {
+                    e_ins.update(cx, |ws, cx| {
+                        if let Some(pane) = ws.active_pane() {
+                            pane.update(cx, |p, cx| p.insert_path(&path, cx));
+                        }
+                        ws.files_drawer.preview = None;
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    e_cls.update(cx, |ws, cx| {
+                        ws.files_drawer.preview = None;
+                        cx.notify();
+                    });
+                },
+            )
+        });
+
+        let onboard_modal = if self.onboard.open {
+            let e_mode = ws_entity.clone();
+            let e_start = ws_entity.clone();
+            let e_cls = ws_entity.clone();
+            Some(onboard::render_onboard_modal(
+                &self.onboard,
+                move |m, _, cx| {
+                    e_mode.update(cx, |ws, cx| {
+                        ws.onboard.mode = m;
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    e_start.update(cx, |ws, cx| ws.start_onboard(cx));
+                },
+                move |_, cx| {
+                    e_cls.update(cx, |ws, cx| {
+                        ws.onboard.open = false;
+                        cx.notify();
+                    });
+                },
+            ))
+        } else {
+            None
+        };
+
+        let invite_modal = self.invite_modal.as_ref().map(|gr| {
+            let e_copy = ws_entity.clone();
+            let e_cls = ws_entity.clone();
+            access::render_invite_qr_modal(
+                gr,
+                move |label, val, _, cx| {
+                    let _ = clipboard::write_clipboard_text(&val);
+                    e_copy.update(cx, |ws, cx| {
+                        ws.set_access_toast(format!("Copied {label}"), cx);
+                    });
+                },
+                move |_, cx| {
+                    e_cls.update(cx, |ws, cx| {
+                        ws.invite_modal = None;
+                        cx.notify();
+                    });
+                },
+            )
+        });
+
+        let access_modal = if self.access_modal.open {
+            let node_servers: Vec<Server> = self
+                .config
+                .servers
+                .iter()
+                .filter(|s| s.is_node())
+                .cloned()
+                .collect();
+            let e_act = ws_entity.clone();
+            Some(access::render_access_modal(
+                &self.access_modal,
+                &node_servers,
+                move |act, _, cx| {
+                    e_act.update(cx, |ws, cx| ws.handle_access_modal_action(act, cx));
+                },
+            ))
+        } else {
+            None
+        };
+
+        let palette_modal = if self.palette.open {
+            let all = self.build_palette_items();
+            let filtered = self.palette.filtered_items(all, cx);
+            let e_sel = ws_entity.clone();
+            let e_cls = ws_entity.clone();
+            let e_nav = ws_entity.clone();
+            let count = filtered.len();
+            Some(palette::render_palette(
+                &self.palette,
+                filtered,
+                move |act, w, cx| {
+                    e_sel.update(cx, |ws, cx| ws.execute_palette_action(act, w, cx));
+                },
+                move |w, cx| {
+                    e_cls.update(cx, |ws, cx| {
+                        ws.palette.open = false;
+                        ws.restore_focus(w, cx);
+                        cx.notify();
+                    });
+                },
+                move |delta, _, cx| {
+                    e_nav.update(cx, |ws, cx| {
+                        if count > 0 {
+                            let cur = ws.palette.selected as i32;
+                            ws.palette.selected = (cur + delta).rem_euclid(count as i32) as usize;
+                            cx.notify();
+                        }
+                    });
+                },
+            ))
+        } else {
+            None
+        };
+
+        let new_session_modal = if self.new_session_modal.open {
+            Some(self.render_new_session_modal(cx))
+        } else {
+            None
+        };
+
+        let rename_modal = if self.rename_modal.open {
+            Some(self.render_rename_modal(cx))
+        } else {
+            None
+        };
+
+        // 1:1 VS Code Workbench Frame:
+        // Title Bar (35px) -> [Activity Bar (48px) | Primary Side Bar (240px) | Editor Stage | Secondary Side Bar] -> Status Bar (22px)
+        div()
+            .id("srv-root")
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::handle_global_key_down))
+            .relative()
+            .size_full()
+            .bg(theme::bg_rail())
+            .text_color(theme::ink_primary())
+            .font_family(theme::ui_font_family())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(self.render_title_bar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(self.render_activity_bar(cx))
+                    .when_some(sidebar_el, |row, sb| row.child(sb))
+                    .child(main_area),
+            )
+            .child(self.render_status_bar(cx))
+            .when_some(preview_modal, |root, m| root.child(m))
+            .when_some(onboard_modal, |root, m| root.child(m))
+            .when_some(invite_modal, |root, m| root.child(m))
+            .when_some(access_modal, |root, m| root.child(m))
+            .when_some(new_session_modal, |root, m| root.child(m))
+            .when_some(rename_modal, |root, m| root.child(m))
+            .when_some(palette_modal, |root, m| root.child(m))
+    }
+}
+
+fn menubar_item(
+    label: &'static str,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded(px(4.0))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .text_size(px(12.5))
+        .text_color(theme::ink_primary())
+        .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+            cx.stop_propagation();
+            on_click(ev, w, cx);
+        })
+        .child(label)
+}
+
+fn titlebar_icon_btn(
+    icon_path: &'static str,
+    active: bool,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .w(px(24.0))
+        .h(px(24.0))
+        .flex_shrink_0()
+        .rounded(px(4.0))
+        .bg(if active {
+            theme::bg_elevated()
+        } else {
+            theme::bg_rail()
+        })
+        .hover(|s| s.bg(theme::bg_elevated()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+            cx.stop_propagation();
+            on_click(ev, w, cx);
+        })
+        .child(icons::icon(
+            icon_path,
+            15.0,
+            if active {
+                theme::ink_bright()
+            } else {
+                theme::ink_primary()
+            },
+        ))
+}
+
+fn activity_bar_item(
+    id: &'static str,
+    icon_path: &'static str,
+    active: bool,
+    badge: Option<usize>,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .relative()
+        .w(px(48.0))
+        .h(px(48.0))
+        .hover(|s| s.bg(theme::bg_elevated()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+            cx.stop_propagation();
+            on_click(ev, w, cx);
+        })
+        .when(active, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(theme::accent()),
+            )
+        })
+        .child(icons::icon(
+            icon_path,
+            24.0,
+            if active {
+                theme::ink_activity()
+            } else {
+                theme::ink_muted()
+            },
+        ))
+        .when_some(badge, |el, n| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(7.0))
+                    .bottom(px(8.0))
+                    .min_w(px(16.0))
+                    .h(px(16.0))
+                    .px(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(theme::accent())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(9.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::ink_bright())
+                    .child(SharedString::from(n.to_string())),
+            )
+        })
+}
+
+fn split_pane_header(
+    title: String,
+    agent: String,
+    dot_color: gpui::Rgba,
+    focused: bool,
+) -> impl IntoElement {
+    div()
+        .relative()
+        .h(px(24.0))
+        .px(px(10.0))
+        .bg(if focused {
+            theme::bg_canvas()
+        } else {
+            theme::bg_rail()
+        })
+        .border_b_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .overflow_hidden()
+        .when(focused, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.0))
+                    .bg(theme::accent()),
+            )
+        })
+        .child(icons::icon(
+            icons::TERMINAL,
+            12.0,
+            if focused {
+                theme::accent_link()
+            } else {
+                theme::ink_muted()
+            },
+        ))
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .flex_shrink_0()
+                .bg(dot_color),
+        )
+        .child(
+            div()
+                .whitespace_nowrap()
+                .text_size(px(11.5))
+                .text_color(if focused {
+                    theme::ink_bright()
+                } else {
+                    theme::ink_secondary()
+                })
+                .child(SharedString::from(title)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(5.0))
+                .rounded(px(2.0))
+                .bg(theme::bg_rail())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .font_family(theme::mono_font_family())
+                .text_size(px(10.0))
+                .text_color(theme::ink_muted())
+                .child(SharedString::from(agent)),
+        )
+}
+
+fn breadcrumb_action(
+    label: &'static str,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .h(px(18.0))
+        .px(px(6.0))
+        .rounded(px(3.0))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .font_family(theme::mono_font_family())
+        .text_size(px(10.5))
+        .text_color(theme::ink_muted())
+        .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_primary()))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+            cx.stop_propagation();
+            on_click(ev, w, cx);
+        })
+        .child(label)
+}
+
+fn secondary_btn(
+    label: &'static str,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .px(px(12.0))
+        .py(px(5.0))
+        .rounded(px(2.0))
+        .bg(theme::bg_input())
+        .border_1()
+        .border_color(theme::border_strong())
+        .hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
+        .text_size(px(12.5))
+        .text_color(theme::ink_primary())
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+}
+
+fn watermark_row(label: &'static str, keys: &'static str) -> impl IntoElement {
+    div()
+        .w(px(360.0))
+        .flex()
+        .items_center()
+        .gap(px(14.0))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .justify_end()
+                .whitespace_nowrap()
+                .text_size(px(12.5))
+                .text_color(theme::ink_secondary())
+                .child(label),
+        )
+        .child(
+            div()
+                .w(px(150.0))
+                .flex()
+                .items_center()
+                .child(palette::render_keybinding_caps(keys, false)),
+        )
+}

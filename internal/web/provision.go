@@ -19,6 +19,7 @@ import (
 const (
 	maxWorkerMemoryMB   = 524288 // 512 GiB
 	maxWorkerCPUPercent = 6400   // 64 cores
+	ownerToolsHome      = "/root"
 )
 
 var errInvalidProvision = errors.New("некорректные параметры воркера")
@@ -52,10 +53,11 @@ var protectedProvisionExact = []string{
 }
 
 type ProvisionRequest struct {
-	ID          string   `json:"id"`
-	MemoryMB    int      `json:"memory_mb,omitempty"`
-	CPUPercent  int      `json:"cpu_percent,omitempty"`
-	AllowedDirs []string `json:"allowed_dirs,omitempty"`
+	ID             string   `json:"id"`
+	MemoryMB       int      `json:"memory_mb,omitempty"`
+	CPUPercent     int      `json:"cpu_percent,omitempty"`
+	AllowedDirs    []string `json:"allowed_dirs,omitempty"`
+	IsolatedAgents []string `json:"isolated_agents,omitempty"`
 }
 
 type ProvisionResponse struct {
@@ -65,11 +67,12 @@ type ProvisionResponse struct {
 }
 
 type UpdateLimitsRequest struct {
-	ID           string   `json:"id"`
-	MemoryMB     int      `json:"memory_mb,omitempty"`
-	CPUPercent   int      `json:"cpu_percent,omitempty"`
-	AllowedDirs  []string `json:"allowed_dirs,omitempty"`
-	PreviousDirs []string `json:"previous_dirs,omitempty"`
+	ID             string   `json:"id"`
+	MemoryMB       int      `json:"memory_mb,omitempty"`
+	CPUPercent     int      `json:"cpu_percent,omitempty"`
+	AllowedDirs    []string `json:"allowed_dirs,omitempty"`
+	PreviousDirs   []string `json:"previous_dirs,omitempty"`
+	IsolatedAgents []string `json:"isolated_agents,omitempty"`
 }
 
 type DeleteWorkerRequest struct {
@@ -97,6 +100,7 @@ type provisionBackend interface {
 	KickWorker(ctx context.Context, id string) error
 	DeleteWorker(ctx context.Context, req DeleteWorkerRequest) error
 	WorkerStats(ctx context.Context) (map[string]WorkerStats, error)
+	PrepareTools(ctx context.Context) error
 }
 
 func isProtectedProvisionPath(p string) bool {
@@ -420,6 +424,17 @@ func adminHandler(b provisionBackend) http.Handler {
 				stats = map[string]WorkerStats{}
 			}
 			jsonOut(w, stats)
+
+		case "/admin/workers/prepare-tools":
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if err := b.PrepareTools(r.Context()); err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 
 		default:
 			missing(w)

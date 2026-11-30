@@ -19,16 +19,18 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
+	"srv.local/launcher/internal/clipboard"
 )
 
 const historyLines = 6000
 
 type session struct {
-	owner      string
-	desktop    *desktopLaunch
-	noShell    bool
-	strictDir  bool
-	mu         sync.Mutex
+	owner          string
+	desktop        *desktopLaunch
+	noShell        bool
+	strictDir      bool
+	isolatedAgents []string
+	mu             sync.Mutex
 	inputMu    sync.Mutex
 	info       Info
 	file       *os.File
@@ -47,6 +49,8 @@ type session struct {
 	bracket    bool
 	keyboard   int
 	stack      []int
+	clipSeq    uint64
+	clipText   string
 }
 
 func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
@@ -88,6 +92,7 @@ func spawnWithID(l Launch, cmd *exec.Cmd, id string) (*session, error) {
 		}
 		return false
 	})
+	s.registerOSC52()
 	// The display follows alternate-screen semantics. A second VT records lines
 	// that scroll off either screen, even while a full-screen agent is active.
 	s.transcript = vt.NewEmulator(l.Cols, l.Rows)
@@ -317,7 +322,7 @@ func (s *session) writeOnce(in input, key string) error {
 		if !ok {
 			return errors.New("неизвестная клавиша")
 		}
-	case "prompt":
+	case "prompt", "paste":
 		if in.Text == "" || strings.ContainsAny(in.Text, "\x1b\x00") {
 			return errors.New("недопустимый текст")
 		}
@@ -344,18 +349,33 @@ func (s *session) writeOnce(in input, key string) error {
 	return nil
 }
 
+func (s *session) registerOSC52() {
+	s.vt.RegisterOscHandler(52, func(data []byte) bool {
+		if text, ok := clipboard.DecodeOSC52(data); ok {
+			s.clipSeq++
+			s.clipText = text
+		}
+		return true
+	})
+}
+
 type streamScreen struct {
 	alt, desktop bool
+	noClipboard  bool
 	cols, rows   int
 	lines        []string
+	clipSeq      uint64
+	clipInit     bool
 }
 type frame struct {
-	Snapshot bool     `json:"snapshot,omitempty"`
-	History  []string `json:"history,omitempty"`
-	Data     string   `json:"data"`
-	Cols     int      `json:"cols"`
-	Rows     int      `json:"rows"`
-	Exited   bool     `json:"exited"`
+	Seq       uint64   `json:"seq,omitempty"`
+	Snapshot  bool     `json:"snapshot,omitempty"`
+	History   []string `json:"history,omitempty"`
+	Data      string   `json:"data"`
+	Clipboard string   `json:"clipboard,omitempty"`
+	Cols      int      `json:"cols"`
+	Rows      int      `json:"rows"`
+	Exited    bool     `json:"exited"`
 }
 
 func (s *session) frame(from uint64, first bool) (frame, uint64, <-chan struct{}) {
@@ -370,6 +390,15 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 	if client != nil {
 		first = first || alt != client.alt || f.Cols != client.cols || f.Rows != client.rows
 		client.alt, client.cols, client.rows = alt, f.Cols, f.Rows
+		if !client.noClipboard {
+			if !client.clipInit {
+				client.clipInit = true
+				client.clipSeq = s.clipSeq
+			} else if s.clipSeq != client.clipSeq {
+				client.clipSeq = s.clipSeq
+				f.Clipboard = s.clipText
+			}
+		}
 	}
 	if first || s.count-from > historyLines {
 		from = s.count - min(uint64(historyLines), s.count)
@@ -411,11 +440,15 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 	// Repaint in place. ED2 on every frame would duplicate visible lines in
 	// the scrollback of desktop emulators that save the screen on erase.
 	lines := strings.Split(s.vt.Render(), "\n")
-	for row, line := range lines {
-		if client != nil && client.desktop && !repaint && row < len(client.lines) && client.lines[row] == line {
-			continue
+	if client != nil && client.desktop && alt && !repaint && len(client.lines) == len(lines) {
+		writeAltScreenDiff(&b, client.lines, lines)
+	} else {
+		for row, line := range lines {
+			if client != nil && client.desktop && !repaint && row < len(client.lines) && client.lines[row] == line {
+				continue
+			}
+			fmt.Fprintf(&b, "\x1b[%d;1H\x1b[2K%s", row+1, line)
 		}
-		fmt.Fprintf(&b, "\x1b[%d;1H\x1b[2K%s", row+1, line)
 	}
 	if client != nil && client.desktop {
 		client.lines = lines
@@ -433,4 +466,71 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 	fmt.Fprintf(&b, "\x1b[=%du\x1b[?2026l", s.keyboard)
 	f.Data = b.String()
 	return f, s.count, s.changed
+}
+
+// writeAltScreenDiff emits a DECSTBM scroll shift (SU/SD) when a contiguous
+// band of alternate-screen rows shifted vertically, then patches only the rows
+// that still differ.
+func writeAltScreenDiff(b *strings.Builder, prev, curr []string) {
+	top, bot := 0, len(curr)-1
+	for top <= bot && prev[top] == curr[top] {
+		top++
+	}
+	if top > bot {
+		return
+	}
+	for bot >= top && prev[bot] == curr[bot] {
+		bot--
+	}
+	span := bot - top + 1
+	bestShift, bestScore := 0, 0
+	if span >= 4 {
+		rawSame := 0
+		for r := top; r <= bot; r++ {
+			if prev[r] == curr[r] {
+				rawSame++
+			}
+		}
+		maxShift := min(span/2, 24)
+		for k := 1; k <= maxShift; k++ {
+			for _, shift := range [2]int{k, -k} {
+				matches, nonEmpty := 0, 0
+				for r := top; r <= bot; r++ {
+					src := r + shift
+					if src >= top && src <= bot && prev[src] == curr[r] {
+						matches++
+						if curr[r] != "" {
+							nonEmpty++
+						}
+					}
+				}
+				if nonEmpty >= 2 && matches > rawSame+2 && matches > bestScore {
+					bestScore = matches
+					bestShift = shift
+				}
+			}
+		}
+	}
+	if bestShift == 0 {
+		for r := top; r <= bot; r++ {
+			if prev[r] == curr[r] {
+				continue
+			}
+			fmt.Fprintf(b, "\x1b[%d;1H\x1b[2K%s", r+1, curr[r])
+		}
+		return
+	}
+	// Reset SGR before scrolling so exposed blank rows use default background.
+	if bestShift > 0 {
+		fmt.Fprintf(b, "\x1b[0m\x1b[%d;%dr\x1b[%dS\x1b[r", top+1, bot+1, bestShift)
+	} else {
+		fmt.Fprintf(b, "\x1b[0m\x1b[%d;%dr\x1b[%dT\x1b[r", top+1, bot+1, -bestShift)
+	}
+	for r := top; r <= bot; r++ {
+		src := r + bestShift
+		if src >= top && src <= bot && prev[src] == curr[r] {
+			continue
+		}
+		fmt.Fprintf(b, "\x1b[%d;1H\x1b[2K%s", r+1, curr[r])
+	}
 }

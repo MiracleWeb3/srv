@@ -350,7 +350,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			primary = s.proxy
 		}
 		workerQuery := r.URL.Query().Get("worker")
-		canTarget := route == "catalog" || route == "dirs" || (route == "sessions" && r.Method == http.MethodPost)
+		canTarget := route == "catalog" || route == "dirs" || parts[0] == "files" || (route == "sessions" && r.Method == http.MethodPost)
 		if workerQuery != "" && canTarget {
 			if s.grants == nil {
 				missing(w)
@@ -609,8 +609,11 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 	r.URL = cloneURL(r.URL)
 	r.URL.Path = "/api/" + route
 	r.URL.RawPath = ""
+	if (v.policy != nil || shareForWorker != "") && s.adminClient != nil && (route == "sessions" && r.Method == http.MethodPost || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "restart" || parts[2] == "shell"))) {
+		_ = s.adminClient.prepareTools(r.Context())
+	}
 	primary.ServeHTTP(w, r)
-	if r.Method == http.MethodPost && (route == "sessions" || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "close" || parts[2] == "restart" || parts[2] == "shell" || parts[2] == "visibility"))) {
+	if r.Method == http.MethodPost && (route == "sessions" || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "close" || parts[2] == "restart" || parts[2] == "shell" || parts[2] == "visibility" || parts[2] == "name"))) {
 		s.notifyEvents()
 	}
 }

@@ -76,8 +76,22 @@ func ChangeSession(host, id, op string) error {
 	return sessionCall(12*time.Second, host, nil, op, id)
 }
 
+func RenameSession(host, id, name string) error {
+	if !managedID.MatchString(id) {
+		return fmt.Errorf("неверный ID сессии")
+	}
+	err := sessionCall(12*time.Second, host, nil, "rename", id, "--name", name)
+	if err != nil && (strings.Contains(err.Error(), "неизвестная команда") || strings.Contains(err.Error(), "404")) {
+		return fmt.Errorf("%s: для переименования сессий обновите srv на сервере", host)
+	}
+	return err
+}
+
 func (j Job) createSessionOptions(size ptyio.Size) []string {
 	args := []string{"create", "--dir", j.Dir, "--agent", j.Name, "--json", "--desktop"}
+	if strings.TrimSpace(j.SessionName) != "" {
+		args = append(args, "--name", strings.TrimSpace(j.SessionName))
+	}
 	if j.CreateDir {
 		args = append(args, "--mkdir")
 	}

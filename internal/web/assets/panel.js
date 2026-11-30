@@ -1,0 +1,412 @@
+'use strict';
+
+// Multi-server Panel Fleet Controller, Host Telemetry, MobaXterm Tabbar & Splits, and Ctrl+K Command Palette.
+// Strictly uses DOM node creation + textContent for XSS safety.
+
+let panelMode = false;
+let panelServers = [];
+let activeServer = '';
+let panelEventsSocket = null;
+let openTabs = []; // session IDs pinned in top tabbar
+let splitSessionId = '';
+let splitTermEntry = null;
+let hostStatsTimer = null;
+
+function apiPrefix() {
+  return panelMode && activeServer ? 'api/s/' + encodeURIComponent(activeServer) + '/' : 'api/';
+}
+
+async function panelApiReq(method, route, body) {
+  const options = { method, headers: {} };
+  if (body !== undefined) {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(new URL('api/panel/' + route, base), options);
+  if (response.status === 401) { location.reload(); throw Error('Войдите снова'); }
+  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Запрос недоступен'), { status: response.status });
+  if (response.status !== 204) {
+    const txt = await response.text();
+    return txt ? JSON.parse(txt) : null;
+  }
+}
+
+async function serverApiReq(host, method, route, body) {
+  const options = { method, headers: {} };
+  if (body !== undefined) {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(new URL('api/s/' + encodeURIComponent(host) + '/' + route, base), options);
+  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Запрос недоступен'), { status: response.status });
+  if (response.status !== 204) {
+    const txt = await response.text();
+    return txt ? JSON.parse(txt) : null;
+  }
+}
+
+async function detectPanelMode() {
+  try {
+    const res = await fetch(new URL('api/panel/meta', base));
+    if (!res.ok) return false;
+    const meta = await res.json();
+    if (!meta || !meta.panelMode) return false;
+    panelMode = true;
+    panelServers = Array.isArray(meta.servers) ? meta.servers : [];
+    const remembered = prefs('activeServer', '');
+    if (remembered && (remembered === 'local-pc' || panelServers.some(s => s.host === remembered))) {
+      activeServer = remembered;
+    } else {
+      const firstNode = panelServers.find(s => s.is_node) || panelServers[0];
+      activeServer = firstNode ? firstNode.host : 'local-pc';
+    }
+    const fleetBox = $('sidebar-fleet');
+    if (fleetBox) fleetBox.hidden = false;
+    renderFleetSidebar();
+    connectPanelEvents();
+    refreshPanelServers().catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function refreshPanelServers() {
+  if (!panelMode) return;
+  try {
+    const rows = await panelApiReq('GET', 'servers');
+    if (Array.isArray(rows)) {
+      panelServers = rows;
+      renderFleetSidebar();
+      if (appMode === 'access') renderAccess(true);
+    }
+  } catch {}
+}
+
+function connectPanelEvents() {
+  if (!panelMode || panelEventsSocket) return;
+  const u = new URL('api/panel/events', base);
+  u.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  let ws;
+  try { ws = new WebSocket(u.toString()); } catch { return; }
+  panelEventsSocket = ws;
+  ws.onmessage = e => {
+    let msg;
+    try { msg = JSON.parse(e.data); } catch { return; }
+    if (msg.type === 'fleet' && Array.isArray(msg.servers)) {
+      panelServers = msg.servers;
+      renderFleetSidebar();
+    } else if (msg.type === 'servers_changed') {
+      refreshPanelServers();
+    } else if (msg.type === 'local_sessions' && activeServer === 'local-pc' && Array.isArray(msg.sessions)) {
+      applySessions(msg.sessions);
+    }
+  };
+  ws.onclose = () => {
+    if (panelEventsSocket === ws) panelEventsSocket = null;
+    setTimeout(connectPanelEvents, 3000);
+  };
+}
+
+function renderFleetSidebar() {
+  const box = $('sidebar-fleet');
+  if (!box || !panelMode) return;
+  const head = el('div', { className: 'sb-section-head' },
+    el('span', { text: 'Серверы' }),
+    el('span', { className: 'sb-section-count', text: String(panelServers.length) }),
+    Object.assign(button('＋', () => openAddServerModal()), { className: 'sb-mini-add', title: 'Подключить сервер (Smart Onboarding)' })
+  );
+  const items = [head];
+
+  const makeServerBtn = (host, label, badge, dotCls, isSSHOnly) => {
+    const btn = button('', () => switchServer(host));
+    btn.className = 'sb-server-btn';
+    btn.setAttribute('aria-current', String(activeServer === host));
+    const dot = el('i', { className: 'dot ' + dotCls });
+    const name = el('span', { className: 'sb-server-name', text: label });
+    const right = el('span', { className: 'sb-server-meta', text: badge });
+    btn.append(dot, name, right);
+    if (isSSHOnly) {
+      const setupBtn = el('span', { className: 'sb-item-rename', text: '↗', title: 'Настроить HTTPS-узел (Smart Onboarding)' });
+      setupBtn.onclick = e => { e.stopPropagation(); openAddServerModal(host, host); };
+      btn.append(setupBtn);
+    }
+    return btn;
+  };
+
+  for (const s of panelServers) {
+    const dotCls = s.waiting_count > 0 ? 'waiting' : s.reachable ? 'ready' : '';
+    const badge = s.is_node
+      ? (s.sessions_count ? s.sessions_count + ' сес.' : (s.latency_ms ? s.latency_ms + 'ms' : 'node'))
+      : 'SSH';
+    items.push(makeServerBtn(s.host, s.host, badge, dotCls, !s.is_node));
+  }
+  items.push(makeServerBtn('local-pc', 'Локальный ПК', 'PTY', 'ready', false));
+  box.replaceChildren(...items);
+}
+
+async function switchServer(host) {
+  if (!panelMode || !host || host === activeServer) return;
+  activeServer = host;
+  save('activeServer', host);
+  renderFleetSidebar();
+
+  // Clear current server state & pool cleanly
+  disconnectEvents();
+  closeSplitPane();
+  for (const id of Array.from(termPool.keys())) disposePoolEntry(id);
+  active = '';
+  sessions = [];
+  grants = [];
+  grantsLoaded = false;
+  openTabs = [];
+  sidebarSignature = '';
+  boardSignature = '';
+  grantsSignature = '';
+  filesPath = '~';
+
+  try {
+    catalog = await api('catalog');
+    const owner = isOwner();
+    $('nav-access').hidden = !owner && !panelMode;
+    $('access-toggle').hidden = !owner && !panelMode;
+    awaitingSession = false;
+    await refresh();
+    if (owner) fetchGrants(true).catch(() => {});
+    if (activeServer !== 'local-pc') connectEvents();
+    renderWorkspaceTabbar();
+    pollHostStats();
+    if (appMode === 'files') renderFilesView('~');
+    if (appMode === 'access') renderAccess(true);
+  } catch (e) {
+    notice('Сервер ' + host + ': ' + (e.message || 'недоступен'));
+    renderSidebar();
+    renderStatus();
+    if (appMode === 'access') renderAccess(true);
+  }
+}
+
+// Host CPU / RAM / Disk telemetry bar
+async function pollHostStats() {
+  const box = $('sb-host-stats');
+  if (!box) return;
+  if (!isOwner() || activeServer === 'local-pc') {
+    box.hidden = true;
+    return;
+  }
+  try {
+    const st = await apiReq('GET', 'system/stats');
+    if (!st || !st.mem_total_mb) { box.hidden = true; return; }
+    const ramPct = Math.round((st.mem_used_mb / st.mem_total_mb) * 100);
+    const diskPct = st.disk_total_gb ? Math.round((st.disk_used_gb / st.disk_total_gb) * 100) : 0;
+    box.hidden = false;
+    box.replaceChildren(
+      el('span', { text: `CPU ${st.load1.toFixed(1)}/${st.cpu_cores}` }),
+      el('span', { text: `RAM ${ramPct}%` }),
+      el('span', { text: `Disk ${diskPct}%` })
+    );
+  } catch {
+    box.hidden = true;
+  }
+}
+
+function startHostStatsPolling() {
+  clearInterval(hostStatsTimer);
+  pollHostStats();
+  hostStatsTimer = setInterval(() => {
+    if (!document.hidden) pollHostStats();
+  }, 15000);
+}
+
+// =====================================================================
+// MobaXterm-style Workspace Tab Bar & Side-by-Side Split Pane
+// =====================================================================
+function syncOpenTabs() {
+  const liveIds = new Set(sessions.map(s => s.id));
+  openTabs = openTabs.filter(id => liveIds.has(id));
+  if (active && liveIds.has(active) && !openTabs.includes(active)) {
+    openTabs.push(active);
+  }
+  if (splitSessionId && !liveIds.has(splitSessionId)) {
+    closeSplitPane();
+  }
+}
+
+function renderWorkspaceTabbar() {
+  const bar = $('ws-tabbar');
+  if (!bar) return;
+  syncOpenTabs();
+  if (appMode !== 'terminal' || sessions.length === 0) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const list = openTabs.length ? openTabs : sessions.slice(0, 8).map(s => s.id);
+  const nodes = list.map(id => {
+    const s = sessions.find(x => x.id === id);
+    if (!s) return null;
+    const tab = el('div', { className: 'ws-tab', dataset: { active: String(id === active), split: String(id === splitSessionId) } });
+    const btn = button('', () => select(id));
+    btn.className = 'ws-tab-btn';
+    btn.append(el('i', { className: dotClass(status(s)) }), el('span', { text: title(s) }));
+    const closeBtn = el('button', {
+      type: 'button',
+      className: 'ws-tab-x',
+      text: '×',
+      title: 'Скрыть вкладку',
+      onclick(e) {
+        e.stopPropagation();
+        openTabs = openTabs.filter(x => x !== id);
+        if (splitSessionId === id) closeSplitPane();
+        renderWorkspaceTabbar();
+      }
+    });
+    tab.append(btn, closeBtn);
+    return tab;
+  }).filter(Boolean);
+
+  const addBtn = button('＋', () => {
+    if (activeServer === 'local-pc') {
+      startSession('local', '~', 'shell');
+    } else {
+      newSession(false);
+    }
+  });
+  addBtn.className = 'ws-tab-action';
+  addBtn.title = 'Новая сессия';
+
+  const splitBtn = button(splitSessionId ? '1 панель' : 'Сплит', () => toggleSplitPane());
+  splitBtn.className = 'ws-tab-action';
+  splitBtn.title = 'Разделить экран на 2 терминала';
+
+  const cmdBtn = button('⌘K', () => openCommandPalette());
+  cmdBtn.className = 'ws-tab-action';
+  cmdBtn.title = 'Командная палитра (Ctrl+K)';
+
+  const spacer = el('div', { className: 'ws-tab-spacer' });
+  bar.replaceChildren(...nodes, addBtn, spacer, splitBtn, cmdBtn);
+}
+
+function closeSplitPane() {
+  const slot = $('terminal-split');
+  if (splitTermEntry) {
+    const park = $('term-park');
+    if (park && splitTermEntry.container.parentNode === slot) {
+      park.append(splitTermEntry.container);
+    }
+    splitTermEntry = null;
+  }
+  splitSessionId = '';
+  if (slot) slot.hidden = true;
+  $('terminal-view')?.classList.remove('is-split');
+  if (typeof syncSize === 'function') setTimeout(() => syncSize(true), 40);
+}
+
+function toggleSplitPane() {
+  if (splitSessionId) {
+    closeSplitPane();
+    renderWorkspaceTabbar();
+    return;
+  }
+  const other = sessions.find(s => s.id !== active);
+  if (!other) {
+    notice('Откройте вторую сессию, чтобы разделить экран');
+    return;
+  }
+  splitSessionId = other.id;
+  const slot = $('terminal-split');
+  if (!slot) return;
+  let entry = termPool.get(other.id);
+  if (!entry) entry = createPoolEntry(other.id);
+  splitTermEntry = entry;
+  slot.replaceChildren(entry.container);
+  slot.hidden = false;
+  $('terminal-view')?.classList.add('is-split');
+  if (!entry.socket || entry.socket.readyState === WebSocket.CLOSED) connectEntry(entry);
+  renderWorkspaceTabbar();
+  if (typeof syncSize === 'function') setTimeout(() => syncSize(true), 60);
+}
+
+// =====================================================================
+// Quick Command Palette (Ctrl+K / Cmd+K)
+// =====================================================================
+function openCommandPalette() {
+  const input = el('input', {
+    type: 'text',
+    placeholder: 'Найти сервер, сессию, действие…',
+    autocomplete: 'off',
+    'aria-label': 'Командная палитра'
+  });
+  const listEl = el('div', { className: 'palette-list' });
+
+  const buildItems = () => {
+    const items = [];
+    for (const s of sessions) {
+      items.push({
+        label: '● ' + title(s),
+        sub: (s.worker ? '@' + s.worker + ' · ' : '') + s.dir + ' · ' + status(s),
+        run() { dialog.close(); setMode('terminal'); select(s.id); }
+      });
+    }
+    if (panelMode) {
+      for (const srv of panelServers) {
+        items.push({
+          label: '⇄ Сервер: ' + srv.host,
+          sub: (srv.is_node ? 'HTTPS-узел' : 'SSH') + (srv.os ? ' · ' + srv.os : ''),
+          run() { dialog.close(); switchServer(srv.host); }
+        });
+      }
+      items.push({ label: 'Локальный терминал ПК', sub: 'local-pc', run() { dialog.close(); switchServer('local-pc'); } });
+      items.push({ label: '+ Подключить новый сервер (Smart Onboarding)', sub: 'SSH probe + автонастройка', run() { openAddServerModal(); } });
+    }
+    items.push({ label: '+ Новая сессия агента', sub: 'Запустить агента на текущем сервере', run() { newSession(false); } });
+    const cur = current();
+    if (cur && !cur.read_only) {
+      items.push({ label: 'Переименовать текущую сессию', sub: title(cur), run() { renameSessionModal(cur); } });
+    }
+    items.push({ label: 'Переключить сплит-экран', sub: '2 терминала рядом', run() { dialog.close(); toggleSplitPane(); } });
+    items.push({ label: 'Сетка превью сессий', sub: 'Все агенты на одном экране', run() { dialog.close(); setMode('grid'); } });
+    items.push({ label: 'Файловый менеджер', sub: 'Просмотр и загрузка файлов', run() { dialog.close(); setMode('files'); } });
+    if (isOwner() || panelMode) {
+      items.push({ label: 'Панель доступов', sub: 'Управление работниками и правами', run() { dialog.close(); setMode('access'); } });
+    }
+    return items;
+  };
+
+  const allItems = buildItems();
+  let filtered = allItems;
+
+  function paint() {
+    const q = input.value.trim().toLowerCase();
+    filtered = q
+      ? allItems.filter(it => (it.label + ' ' + it.sub).toLowerCase().includes(q))
+      : allItems;
+    listEl.replaceChildren(...filtered.slice(0, 14).map(it => {
+      const btn = button('', it.run);
+      btn.className = 'palette-item';
+      btn.append(el('strong', { text: it.label }), el('small', { text: it.sub }));
+      return btn;
+    }));
+    if (!filtered.length) {
+      listEl.replaceChildren(el('div', { className: 'sb-empty-hint', text: 'Ничего не найдено' }));
+    }
+  }
+
+  input.oninput = paint;
+  input.onkeydown = e => {
+    if (e.key === 'Enter' && filtered.length) {
+      e.preventDefault();
+      filtered[0].run();
+    }
+  };
+  paint();
+  pane('Командная палитра (Ctrl+K)', [input, listEl], 'palette', 'modal');
+  requestAnimationFrame(() => input.focus());
+}
+
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K' || e.key === 'л' || e.key === 'Л')) {
+    e.preventDefault();
+    openCommandPalette();
+  }
+});

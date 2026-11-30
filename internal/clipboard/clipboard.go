@@ -16,10 +16,49 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
+
+const maxOSC52Bytes = 4 << 20
 
 func OSC52(s string) string {
 	return "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(s)) + "\x07"
+}
+
+// DecodeOSC52 parses the body of an OSC 52 sequence ("52;<sel>;<base64>") and
+// returns the decoded UTF-8 text. Queries ("?"), empty/oversized payloads,
+// invalid base64, NUL bytes, and invalid UTF-8 are rejected.
+func DecodeOSC52(data []byte) (string, bool) {
+	if len(data) > maxOSC52Bytes {
+		return "", false
+	}
+	cmd, rest, ok := strings.Cut(string(data), ";")
+	if !ok || cmd != "52" {
+		return "", false
+	}
+	_, payload, ok := strings.Cut(rest, ";")
+	if !ok || payload == "" || payload == "?" {
+		return "", false
+	}
+	if strings.ContainsAny(payload, " \t\r\n") {
+		payload = strings.Map(func(r rune) rune {
+			if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+				return -1
+			}
+			return r
+		}, payload)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(payload)
+		if err != nil {
+			return "", false
+		}
+	}
+	if len(decoded) == 0 || len(decoded) > maxOSC52Bytes || bytes.IndexByte(decoded, 0) >= 0 || !utf8.Valid(decoded) {
+		return "", false
+	}
+	return string(decoded), true
 }
 func platformArgs(kind string) [][]string {
 	var result [][]string
@@ -93,6 +132,9 @@ func read(kind string) ([]byte, error) {
 			continue
 		}
 		data := sink.Bytes()
+		if kind == "read" && (bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data)) {
+			continue
+		}
 		if kind == "png" {
 			switch a[0] {
 			case "powershell.exe":
@@ -115,15 +157,44 @@ func read(kind string) ([]byte, error) {
 }
 func PNG() ([]byte, error)  { return read("png") }
 func Text() (string, error) { b, e := read("read"); return string(b), e }
+// PrimaryText reads the X11 PRIMARY selection when DISPLAY is set.
+func PrimaryText() (string, error) {
+	if os.Getenv("DISPLAY") == "" {
+		return "", nil
+	}
+	s, err := command.Run(2*time.Second, nil, "xclip", "-selection", "primary", "-t", "UTF8_STRING", "-o")
+	if err != nil || strings.ContainsRune(s, 0) || !utf8.ValidString(s) {
+		return "", err
+	}
+	return s, nil
+}
+
+// Paste reads CLIPBOARD text first, then CLIPBOARD PNG, falling back to X11
+// PRIMARY only when CLIPBOARD holds neither text nor an image.
+func Paste() (string, []byte, error) {
+	text, err := Text()
+	if err == nil && text != "" {
+		return text, nil, nil
+	}
+	if pngData, pngErr := PNG(); pngErr == nil {
+		return "", pngData, nil
+	}
+	if primary, e := PrimaryText(); e == nil && primary != "" {
+		return primary, nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	return "", nil, errors.New("Буфер обмена пуст")
+}
+
 func PasteText() (string, error) {
 	text, err := Text()
 	if err == nil && text != "" {
 		return text, nil
 	}
-	if os.Getenv("DISPLAY") != "" {
-		if primary, e := command.Run(2*time.Second, nil, "xclip", "-selection", "primary", "-t", "UTF8_STRING", "-o"); e == nil && primary != "" {
-			return primary, nil
-		}
+	if primary, e := PrimaryText(); e == nil && primary != "" {
+		return primary, nil
 	}
 	if err != nil {
 		return "", err

@@ -40,7 +40,7 @@ func (m Model) drawBoard(c *canvas) {
 		}
 		c.put(1, 2, label)
 		footer := "N Новая сессия   Alt+P Полный выбор   Esc Назад"
-		if m.hasNodeServer() {
+		if m.hasAdminNode() {
 			footer = "N Новая сессия   G Доступы   Alt+P Полный выбор   Esc Назад"
 			c.put(1, c.h-1, footer)
 			c.target(rect{0, c.h - 1, 16, 1}, Ref{Area: "new-session-row"})
@@ -68,7 +68,12 @@ func (m Model) drawBoard(c *canvas) {
 		s, _ := m.session(o.Target)
 		x, y := startX+(i-page)%cols*(width+1), top+(i-page)/cols*height
 		r := rect{x, y, width, height}
-		name := command.Clean(projectName(s.Dir) + " · " + s.Agent)
+		baseName := command.Clean(projectName(s.Dir) + " · " + s.Agent)
+		customName := command.Clean(strings.TrimSpace(s.Name))
+		name := baseName
+		if customName != "" {
+			name = customName
+		}
 		borderColor := ""
 		if s.Waiting {
 			borderColor = c.p.Warn
@@ -95,7 +100,11 @@ func (m Model) drawBoard(c *canvas) {
 			}
 			metaParts = append(metaParts, badge)
 		}
-		metaParts = append(metaParts, theme.Paint(o.Hint+" · "+o.Target.Host, c.p.Muted))
+		if customName != "" {
+			metaParts = append(metaParts, theme.Paint(baseName+" · "+o.Hint+" · "+o.Target.Host, c.p.Muted))
+		} else {
+			metaParts = append(metaParts, theme.Paint(o.Hint+" · "+o.Target.Host, c.p.Muted))
+		}
 		if y+2 > r.y && y+2 < r.y+r.h-1 {
 			c.put(r.x+2, y+2, ansi.Truncate(strings.Join(metaParts, " "), max(0, r.w-4), "…"))
 		}
@@ -105,7 +114,7 @@ func (m Model) drawBoard(c *canvas) {
 	}
 	target := rows[selected].Target
 	session, _ := m.session(target)
-	if m.hasNodeServer() {
+	if m.hasAdminNode() {
 		prefix := fmt.Sprintf("▸ %d/%d  %s · %s   1–9 Открыть   ↑↓←→ Выбор   Enter   ", selected+1, len(rows), target.Host, compactPath(command.Clean(session.Dir), max(8, c.w-74)))
 		c.put(1, c.h-1, prefix)
 		gx := 1 + ansi.StringWidth(prefix)
@@ -126,7 +135,7 @@ func (m *Model) boardKey(e tea.KeyMsg) tea.Cmd {
 	if k == "esc" || k == "q" || k == "ctrl+c" {
 		return tea.Quit
 	}
-	if strings.ToLower(k) == "g" && m.hasNodeServer() {
+	if strings.ToLower(k) == "g" && m.hasAdminNode() {
 		host := m.accessHost(m.selected())
 		if len(rows) > 0 {
 			host = m.accessHost(rows[m.boardIndex(rows)].Target)
@@ -156,6 +165,9 @@ func (m *Model) boardKey(e tea.KeyMsg) tea.Cmd {
 	switch k {
 	case "enter":
 		return m.openSessions(rows[i].Target, "tab")
+	case "e", "E", "f2":
+		m.openRenameSession(rows[i].Target)
+		return nil
 	case "up", "k":
 		i -= m.gridColumns(len(rows))
 	case "down", "j":

@@ -226,8 +226,9 @@ function openInviteModal(g) {
   }
 
   const qrVer = encodeURIComponent(String(g.token_version || g.updated_at || Date.now()));
+  const qrPrefix = typeof apiPrefix === 'function' ? apiPrefix() : 'api/';
   const qrImg = el('img', {
-    src: `api/admin/grants/${encodeURIComponent(g.id)}/qr.svg?v=${qrVer}`,
+    src: `${qrPrefix}admin/grants/${encodeURIComponent(g.id)}/qr.svg?v=${qrVer}`,
     alt: 'QR-код для входа ' + g.id,
     width: 196,
     height: 196
@@ -329,6 +330,7 @@ function openGrantFormModal(existing = null) {
     allow_shell: existing ? !!existing.allow_shell : false,
     all_agents: existing ? existing.allowed_agents == null : true,
     selected_agents: new Set(Array.isArray(existing?.allowed_agents) ? existing.allowed_agents : agents.map(a => a.id)),
+    isolated_agents: new Set(Array.isArray(existing?.isolated_agents) ? existing.isolated_agents : []),
     allowed_dirs: Array.isArray(existing?.allowed_dirs) ? [...existing.allowed_dirs] : [],
     max_sessions: existing ? (existing.max_sessions || 0) : 0,
     memory_mb: existing ? (existing.memory_mb || 0) : 0,
@@ -435,9 +437,40 @@ function openGrantFormModal(existing = null) {
   const cpuInput = el('input', { type: 'number', min: 0, max: 3200, step: 25, placeholder: 'без лимита' });
   const maxSessInput = el('input', { type: 'number', min: 0, max: 64, step: 1, placeholder: 'без лимита' });
   const agentPicker = el('div', { className: 'pill-picker' });
+  const isolatedPicker = el('div', { className: 'pill-picker' });
 
   function paintPresets() {
     for (const { key, btn } of presetBtns) btn.setAttribute('aria-pressed', String(key === activePreset));
+  }
+
+  function paintIsolatedPills() {
+    const pills = [
+      el('button', {
+        type: 'button',
+        className: 'toggle-pill',
+        text: 'Всё моё (по умолчанию)',
+        'aria-pressed': String(state.isolated_agents.size === 0),
+        onclick() {
+          state.isolated_agents.clear();
+          paintIsolatedPills();
+        }
+      })
+    ];
+    for (const a of agents) {
+      const pressed = state.isolated_agents.has(a.id);
+      pills.push(el('button', {
+        type: 'button',
+        className: 'toggle-pill',
+        text: a.name,
+        'aria-pressed': String(pressed),
+        onclick() {
+          if (state.isolated_agents.has(a.id)) state.isolated_agents.delete(a.id);
+          else state.isolated_agents.add(a.id);
+          paintIsolatedPills();
+        }
+      }));
+    }
+    isolatedPicker.replaceChildren(...pills);
   }
 
   function paintAgentPills() {
@@ -494,6 +527,7 @@ function openGrantFormModal(existing = null) {
     cpuInput.value = state.cpu_percent ? String(state.cpu_percent) : '';
     maxSessInput.value = state.max_sessions ? String(state.max_sessions) : '';
     paintAgentPills();
+    paintIsolatedPills();
     paintPresets();
   }
 
@@ -584,7 +618,121 @@ function openGrantFormModal(existing = null) {
     if (e.key === 'Enter') { e.preventDefault(); addDir(); }
   };
   const dirAddBtn = el('button', { type: 'button', text: 'Добавить', onclick: addDir });
+
+  // Inline visual directory picker (preserves all typed form fields)
+  const dirBrowser = el('div', { className: 'inline-dir-browser', hidden: true });
+  let browseTicket = 0;
+  let browseCur = '/';
+
+  async function loadInlineDirs(p) {
+    const seq = ++browseTicket;
+    dirBrowser.hidden = false;
+    dirBrowser.replaceChildren(el('div', { className: 'sb-empty-hint', text: 'Загрузка ' + p + '…' }));
+    try {
+      const res = await apiReq('GET', 'dirs?' + new URLSearchParams({ host: 'local', path: p }));
+      if (seq !== browseTicket) return;
+      browseCur = res.path || p;
+      const topRow = el('div', { className: 'inline-dir-head' },
+        el('code', { text: browseCur }),
+        Object.assign(button('✓ Добавить текущую', () => {
+          if (!state.allowed_dirs.includes(browseCur)) state.allowed_dirs.push(browseCur);
+          paintDirs();
+          dirBrowser.hidden = true;
+        }), { className: 'primary' }),
+        Object.assign(button('×', () => { dirBrowser.hidden = true; }), { className: 'secondary' })
+      );
+      const quickRoots = el('div', { className: 'inline-dir-roots' },
+        ...['/', '~', '/opt', '/srv', '/var/www', '/home'].map(r => button(r, () => loadInlineDirs(r)))
+      );
+      const list = el('div', { className: 'inline-dir-list' });
+      if (res.parent && res.parent !== browseCur) {
+        list.append(button('↑ ' + res.parent, () => loadInlineDirs(res.parent)));
+      }
+      for (const d of (res.dirs || [])) {
+        const next = (browseCur === '/' ? '' : browseCur.replace(/\/$/, '')) + '/' + d;
+        list.append(button(d + '/', () => loadInlineDirs(next)));
+      }
+      if (!list.childNodes.length) {
+        list.append(el('div', { className: 'sb-empty-hint', text: 'Подпапок нет' }));
+      }
+      dirBrowser.replaceChildren(topRow, quickRoots, list);
+    } catch (err) {
+      if (seq !== browseTicket) return;
+      dirBrowser.replaceChildren(el('div', { className: 'form-error', text: err.message || 'Не удалось прочитать каталог' }));
+    }
+  }
+
+  const dirBrowseBtn = el('button', {
+    type: 'button',
+    className: 'secondary',
+    text: 'Обзор',
+    onclick() {
+      if (!dirBrowser.hidden) { dirBrowser.hidden = true; return; }
+      loadInlineDirs(state.allowed_dirs[0] || '/');
+    }
+  });
   paintDirs();
+
+  // Clone permissions from an existing worker (new worker only)
+  let cloneSection = null;
+  if (!isEdit && grants.length > 0) {
+    const cloneSel = el('select', { 'aria-label': 'Скопировать права с воркера' },
+      el('option', { value: '', text: '— выбрать шаблон воркера —' }),
+      ...grants.map(g => el('option', { value: g.id, text: (g.label ? g.label + ' (@' + g.id + ')' : '@' + g.id) }))
+    );
+    cloneSel.onchange = () => {
+      const src = grants.find(x => x.id === cloneSel.value);
+      if (!src) return;
+      state.read_only = !!src.read_only;
+      state.allow_desktop = src.allow_desktop !== false;
+      state.allow_web = src.allow_web !== false;
+      state.allow_shell = !!src.allow_shell;
+      state.all_agents = src.allowed_agents == null;
+      state.selected_agents = new Set(Array.isArray(src.allowed_agents) ? src.allowed_agents : agents.map(a => a.id));
+      state.isolated_agents = new Set(Array.isArray(src.isolated_agents) ? src.isolated_agents : []);
+      state.allowed_dirs = Array.isArray(src.allowed_dirs) ? [...src.allowed_dirs] : [];
+      state.max_sessions = src.max_sessions || 0;
+      state.memory_mb = src.memory_mb || 0;
+      state.cpu_percent = src.cpu_percent || 0;
+      activePreset = '';
+      syncControlsFromState();
+      paintDirs();
+      notice('Права скопированы с «' + (src.label || src.id) + '»');
+    };
+    cloneSection = el('div', { className: 'form-section' },
+      el('label', { className: 'form-label', text: 'Скопировать права с существующего воркера' }),
+      cloneSel
+    );
+  }
+
+  // Multi-server grant checkboxes (panel mode, new worker only)
+  const extraHosts = new Set();
+  let multiServerSection = null;
+  if (!isEdit && typeof panelMode !== 'undefined' && panelMode && Array.isArray(panelServers)) {
+    const otherNodes = panelServers.filter(s => s.is_node && s.host !== activeServer);
+    if (otherNodes.length > 0) {
+      const pills = el('div', { className: 'pill-picker' });
+      for (const srv of otherNodes) {
+        const pill = el('button', {
+          type: 'button',
+          className: 'toggle-pill',
+          text: srv.host,
+          'aria-pressed': 'false',
+          onclick() {
+            if (extraHosts.has(srv.host)) extraHosts.delete(srv.host);
+            else extraHosts.add(srv.host);
+            pill.setAttribute('aria-pressed', String(extraHosts.has(srv.host)));
+          }
+        });
+        pills.append(pill);
+      }
+      multiServerSection = el('div', { className: 'form-section' },
+        el('span', { className: 'form-label', text: 'Выдать доступ также на других серверах' }),
+        pills,
+        el('span', { className: 'form-hint', text: 'Создаст такого же воркера на отмеченных HTTPS-узлах.' })
+      );
+    }
+  }
 
   // Limits
   const limitsRow = el('div', { className: 'form-grid-3' },
@@ -650,6 +798,7 @@ function openGrantFormModal(existing = null) {
       allow_web: state.allow_web,
       allow_shell: state.allow_shell,
       allowed_agents: state.all_agents ? null : Array.from(state.selected_agents),
+      isolated_agents: Array.from(state.isolated_agents),
       allowed_dirs: state.allowed_dirs,
       max_sessions: state.max_sessions,
       memory_mb: state.memory_mb,
@@ -669,7 +818,20 @@ function openGrantFormModal(existing = null) {
         payload.id = slug;
         result = await apiReq('POST', 'admin/grants', payload);
         upsertLocalGrant(result);
-        notice(`Доступ «${result.label || result.id}» создан`);
+        const extraOk = [];
+        const extraErr = [];
+        for (const h of extraHosts) {
+          try {
+            await serverApiReq(h, 'POST', 'admin/grants', payload);
+            extraOk.push(h);
+          } catch (ex) {
+            extraErr.push(h + ': ' + (ex.message || 'ошибка'));
+          }
+        }
+        let msg = `Доступ «${result.label || result.id}» создан`;
+        if (extraOk.length) msg += ' (+ ' + extraOk.join(', ') + ')';
+        if (extraErr.length) msg += ' · Ошибки: ' + extraErr.join('; ');
+        notice(msg);
         openInviteModal(result);
       }
     } catch (err) {
@@ -682,6 +844,7 @@ function openGrantFormModal(existing = null) {
   form.append(
     errorBox,
     idRow,
+    cloneSection,
     el('div', { className: 'form-section' },
       el('span', { className: 'form-label', text: 'Быстрые пресеты роли' }),
       presetRow
@@ -691,13 +854,19 @@ function openGrantFormModal(existing = null) {
       agentPicker
     ),
     el('div', { className: 'form-section' },
+      el('span', { className: 'form-label', text: 'Отдельные тулы (изолировать от твоих)' }),
+      isolatedPicker,
+      el('span', { className: 'form-hint', text: 'По умолчанию все агенты используют твои конфиги и токены. Отметь только те, кому нужна своя среда.' })
+    ),
+    el('div', { className: 'form-section' },
       el('span', { className: 'form-label', text: 'Каналы и права' }),
       switches
     ),
     el('div', { className: 'form-section' },
       el('span', { className: 'form-label', text: 'Дополнительные папки' }),
       dirChips,
-      el('div', { className: 'dir-add-row' }, dirInput, dirAddBtn)
+      el('div', { className: 'dir-add-row' }, dirInput, dirBrowseBtn, dirAddBtn),
+      dirBrowser
     ),
     el('div', { className: 'form-section' },
       el('span', { className: 'form-label', text: 'Квоты и лимиты (0 — без ограничения)' }),
@@ -707,6 +876,7 @@ function openGrantFormModal(existing = null) {
       el('label', { className: 'form-label', text: 'Срок действия' }),
       expirySelect
     ),
+    multiServerSection,
     el('div', { className: 'modal-actions' }, cancelBtn, submitBtn)
   );
 
@@ -799,6 +969,9 @@ function buildWorkerCard(g) {
       chips.append(el('span', { className: 'chip accent', text: a }));
     }
   }
+  if (Array.isArray(g.isolated_agents) && g.isolated_agents.length > 0) {
+    chips.append(el('span', { className: 'chip warn', text: 'Отдельно: ' + g.isolated_agents.join(', ') }));
+  }
 
   chips.append(el('span', { className: 'chip mono', text: '~' }));
   if (Array.isArray(g.allowed_dirs)) {
@@ -810,6 +983,32 @@ function buildWorkerCard(g) {
     chips.append(el('span', { className: 'chip', text: 'До ' + formatExpiry(g.expires_at) }));
   }
   card.append(chips);
+
+  // Live named sessions of this worker (1-click open, rename, close)
+  if (liveList.length > 0) {
+    const liveBox = el('div', { className: 'wc-live-sessions' });
+    for (const s of liveList) {
+      const openRow = button('', () => { setMode('terminal'); select(s.id); });
+      openRow.className = 'wc-live-open';
+      openRow.append(
+        el('i', { className: dotClass(status(s)) }),
+        el('span', { className: 'wc-live-name', text: title(s) }),
+        el('small', { text: s.dir.split('/').filter(Boolean).pop() || s.dir })
+      );
+      const renBtn = button('✎', () => renameSessionModal(s));
+      renBtn.className = 'wc-btn';
+      renBtn.title = 'Переименовать сессию';
+      const killBtn = button('✕', async () => {
+        await api(target('close', s.id), {});
+        disposePoolEntry(s.id);
+        await refresh();
+      });
+      killBtn.className = 'wc-btn danger';
+      killBtn.title = 'Закрыть сессию';
+      liveBox.append(el('div', { className: 'wc-live-row' }, openRow, renBtn, killBtn));
+    }
+    card.append(liveBox);
+  }
 
   // 1-click actions bar
   const isPaused = g.status !== 'active';
@@ -845,10 +1044,11 @@ function pluralSessions(n) {
 
 function renderAccess(force = false) {
   const root = $('access-view');
-  if (!root || !isOwner()) return;
+  const inPanel = typeof panelMode !== 'undefined' && panelMode;
+  if (!root || (!isOwner() && !inPanel)) return;
 
-  const liveCounts = Object.fromEntries(grants.map(g => [g.id, workerLiveSessions(g.id).length]));
-  const sig = JSON.stringify([grantsLoaded, grants, liveCounts]);
+  const liveKey = grants.map(g => [g.id, workerLiveSessions(g.id).map(s => [s.id, s.name || '', status(s)])]);
+  const sig = JSON.stringify([inPanel ? activeServer : '', grantsLoaded, grants, liveKey, inPanel ? panelServers.map(s => [s.host, s.is_node, s.reachable]) : []]);
   if (!force && sig === grantsSignature) return;
   grantsSignature = sig;
 
@@ -858,6 +1058,39 @@ function renderAccess(force = false) {
 
   const wrap = el('div', { className: 'access-wrap' });
 
+  // Multi-server switcher bar in srv panel mode
+  if (inPanel) {
+    const bar = el('div', { className: 'access-server-bar' });
+    for (const s of panelServers) {
+      const btn = button(s.host + (s.is_node ? '' : ' · SSH'), () => switchServer(s.host));
+      btn.className = 'toggle-pill';
+      btn.setAttribute('aria-pressed', String(s.host === activeServer));
+      bar.append(btn);
+    }
+    const addSrv = button('＋ Подключить сервер', () => openAddServerModal());
+    addSrv.className = 'secondary';
+    bar.append(addSrv);
+    wrap.append(bar);
+  }
+
+  if (inPanel && !isOwner()) {
+    const curSrv = panelServers.find(s => s.host === activeServer);
+    const cta = button(
+      curSrv && !curSrv.is_node ? 'Настроить HTTPS-узел на ' + curSrv.host : '+ Подключить сервер',
+      () => openAddServerModal(curSrv ? curSrv.host : '', curSrv ? curSrv.host : '')
+    );
+    cta.className = 'primary';
+    wrap.append(el('div', { className: 'access-empty' },
+      el('div', { className: 'access-empty-icon' }, svgIcon(['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'])),
+      el('h2', { text: activeServer === 'local-pc' ? 'Выберите сервер для управления доступами' : 'Этот сервер пока в режиме SSH-only' }),
+      el('p', { text: 'Управление работниками, QR-инвайтами и лимитами RAM/CPU доступно на HTTPS-узлах SRV. Настройте узел в 1 клик через Smart Onboarding.' }),
+      cta
+    ));
+    root.replaceChildren(wrap);
+    root.scrollTop = keepScroll;
+    return;
+  }
+
   const newBtn = button('＋ Новый доступ', () => openGrantFormModal(null));
   newBtn.className = 'primary';
   const refreshBtn = button('↻ Обновить', () => fetchGrants(true));
@@ -865,7 +1098,7 @@ function renderAccess(force = false) {
 
   const header = el('div', { className: 'access-header' },
     el('div', { className: 'access-title-group' },
-      el('h1', { text: 'Управление доступами' }),
+      el('h1', { text: 'Управление доступами' + (inPanel && activeServer ? ' · ' + activeServer : '') }),
       el('div', { className: 'access-stats' },
         el('span', { className: 'stat-pill ok' }, document.createTextNode('Активных воркеров: '), el('strong', { text: `${activeWorkers} / ${grants.length}` })),
         el('span', { className: 'stat-pill' }, document.createTextNode('Сессий команды: '), el('strong', { text: String(totalLive) }))

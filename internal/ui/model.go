@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
+	"net/url"
 	"path"
 	"slices"
 	"sort"
+	"srv.local/launcher/internal/agents"
 	"srv.local/launcher/internal/command"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/launcher"
 	"srv.local/launcher/internal/nodeclient"
+	"srv.local/launcher/internal/setup"
 	"srv.local/launcher/internal/ssh"
 	"strconv"
 	"strings"
@@ -31,6 +34,8 @@ type Live struct {
 type modal struct {
 	kind, title, input, body   string
 	fields                     [4]string
+	addNode                    bool
+	addErr                     string
 	field, index, scroll, x, y int
 	options                    []Option
 	target                     Ref
@@ -40,10 +45,12 @@ type modal struct {
 	access                     *AccessModel
 }
 type snap struct {
-	meta     ssh.Meta
-	inv      ssh.Inventory
-	nodeDirs []config.Project
-	err      string
+	meta       ssh.Meta
+	inv        ssh.Inventory
+	nodeDirs   []config.Project
+	catalog    nodeclient.Catalog
+	hasCatalog bool
+	err        string
 }
 type refreshed struct {
 	nodes map[string]snap
@@ -51,9 +58,11 @@ type refreshed struct {
 	err   error
 }
 type nodeDirsLoaded struct {
-	host     string
-	projects []config.Project
-	err      error
+	host       string
+	projects   []config.Project
+	catalog    nodeclient.Catalog
+	hasCatalog bool
+	err        error
 }
 type tick time.Time
 type result struct {
@@ -63,9 +72,10 @@ type result struct {
 	cfg         *config.Config
 	scannedHost string
 	scannedDirs []config.Project
+	removedHost string
 }
 type Model struct {
-	board                                       bool
+	board, newTab                               bool
 	motion                                      motion
 	cfg                                         config.Config
 	path                                        string
@@ -111,7 +121,7 @@ func Picker() Model {
 }
 func (m Model) Exit() int { return m.exit }
 func clock() tea.Cmd      { return tea.Tick(8*time.Second, func(t time.Time) tea.Msg { return tick(t) }) }
-func mergeNodeProjects(h config.Server, home string, dirs []string) []config.Project {
+func mergeNodeProjects(h config.Server, home string, roots, dirs []string, includeHome bool) []config.Project {
 	seen := map[string]bool{}
 	for _, dir := range h.Hidden {
 		seen[config.RemoteHomeKey(dir, home)] = true
@@ -124,12 +134,34 @@ func mergeNodeProjects(h config.Server, home string, dirs []string) []config.Pro
 			seen[key] = true
 		}
 	}
-	add(config.Project{Name: "Домашняя папка", Dir: "~"})
+	if includeHome {
+		add(config.Project{Name: "Домашняя папка", Dir: "~"})
+	}
+	for _, root := range roots {
+		if root == "" || root == "~" || !config.Valid(root) {
+			continue
+		}
+		if path.IsAbs(root) || strings.HasPrefix(root, "~/") {
+			add(config.Project{Name: path.Base(root), Dir: root})
+		}
+	}
 	for _, dir := range h.Pinned {
+		if !includeHome && config.RemoteHomeKey(dir, home) == "~" {
+			continue
+		}
 		add(config.Project{Name: path.Base(dir), Dir: dir})
 	}
-	for _, p := range h.Repos() {
-		add(p)
+	if includeHome {
+		for _, p := range h.Repos() {
+			add(p)
+		}
+	} else {
+		for _, p := range h.Projects {
+			if config.RemoteHomeKey(p.Dir, home) == "~" {
+				continue
+			}
+			add(p)
+		}
 	}
 	for _, dir := range dirs {
 		if (path.IsAbs(dir) || strings.HasPrefix(dir, "~/")) && config.Valid(dir) {
@@ -139,34 +171,70 @@ func mergeNodeProjects(h config.Server, home string, dirs []string) []config.Pro
 	return out
 }
 
-func scanNodeDirs(ctx context.Context, h config.Server, configPath string) ([]config.Project, error) {
-	listing, err := nodeclient.For(h).ListDirs(ctx, "")
-	if err != nil {
-		return nil, err
+func joinRemotePath(base, name string) string {
+	base = strings.TrimRight(base, "/")
+	if base == "" {
+		return "/" + name
 	}
-	base := strings.TrimRight(listing.Path, "/")
+	return base + "/" + name
+}
+
+func scanNodeDirs(ctx context.Context, h config.Server, configPath string) ([]config.Project, nodeclient.Catalog, bool, error) {
+	client := nodeclient.For(h)
+	cat, catErr := client.Catalog(ctx)
+	hasCat := catErr == nil
+
+	queryRoots := []string{""}
+	var explicitRoots []string
+	includeHome := true
+	if hasCat && len(cat.Hosts["local"]) > 0 {
+		queryRoots = cat.Hosts["local"]
+		explicitRoots = cat.Hosts["local"]
+		if !cat.IsAdmin && !cat.CanInvite && cat.Role != "owner" {
+			includeHome = slices.Contains(cat.Hosts["local"], "~")
+		}
+	}
+
+	var homePath string
 	var dirs []string
-	for _, name := range listing.Dirs {
-		if name == "" || !config.Valid(name) {
+	seenDir := map[string]bool{}
+	var firstErr error
+	listedAny := false
+	for _, root := range queryRoots {
+		listing, err := client.ListDirs(ctx, root)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
-		dir := name
-		if !path.IsAbs(dir) && !strings.HasPrefix(dir, "~/") {
-			if base == "" || base == "/" {
-				dir = "/" + name
-			} else {
-				dir = base + "/" + name
+		listedAny = true
+		if listing.Path != "" && (homePath == "" || root == "" || root == "~") {
+			homePath = listing.Path
+		}
+		base := strings.TrimRight(listing.Path, "/")
+		for _, name := range listing.Dirs {
+			if name == "" || !config.Valid(name) {
+				continue
+			}
+			dir := name
+			if !path.IsAbs(dir) && !strings.HasPrefix(dir, "~/") {
+				dir = joinRemotePath(base, name)
+			}
+			if (path.IsAbs(dir) || strings.HasPrefix(dir, "~/")) && config.Valid(dir) && !seenDir[dir] {
+				seenDir[dir] = true
+				dirs = append(dirs, dir)
 			}
 		}
-		if (path.IsAbs(dir) || strings.HasPrefix(dir, "~/")) && config.Valid(dir) {
-			dirs = append(dirs, dir)
-		}
+	}
+	if !listedAny {
+		return nil, cat, hasCat, firstErr
 	}
 	sort.Strings(dirs)
-	if configPath != "" && listing.Path != "" {
-		_ = ssh.SaveProjectCache(configPath, h.Host, listing.Path, dirs)
+	if configPath != "" && homePath != "" {
+		_ = ssh.SaveProjectCache(configPath, h.Host, homePath, dirs)
 	}
-	return mergeNodeProjects(h, listing.Path, dirs), nil
+	return mergeNodeProjects(h, homePath, explicitRoots, dirs, includeHome), cat, hasCat, nil
 }
 
 func snapshot(c config.Config) tea.Cmd {
@@ -188,8 +256,9 @@ func snapshot(c config.Config) tea.Cmd {
 				if h.IsNode() {
 					start := time.Now()
 					ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-					projects, e := scanNodeDirs(ctx, h, "")
+					projects, cat, hasCat, e := scanNodeDirs(ctx, h, "")
 					cancel()
+					n.catalog, n.hasCatalog = cat, hasCat
 					if e != nil {
 						n.meta = ssh.Meta{Mark: "○", Address: h.URL}
 						n.err = e.Error()
@@ -356,6 +425,9 @@ func (m *Model) launch(where string) tea.Cmd {
 	if where != "" {
 		p.Placement = where
 	}
+	if m.newTab {
+		p.Placement = "tab"
+	}
 	if m.busy {
 		return nil
 	}
@@ -436,10 +508,14 @@ func (m *Model) action(r Ref) tea.Cmd {
 		m.serverSelection = r
 	case "new-session":
 		return m.newSession()
+	case "attach-tab":
+		return m.openSessions(r, "tab")
 	case "attach-split":
 		return m.openSessions(r, "split")
 	case "attach-current":
 		return m.openSessions(r, "current")
+	case "rename-session":
+		m.openRenameSession(r)
 	case "project":
 		m.step = folderStep
 		m.folder = r
@@ -470,7 +546,14 @@ func (m *Model) action(r Ref) tea.Cmd {
 		return m.storeFolder(r.Key, false)
 	case "create-folder":
 		return m.createAndStoreFolder(r.Key)
+	case "browse-dir":
+		return m.openBrowseDir(r.Key)
+	case "remove-server":
+		return m.confirmRemoveServer(r.Host)
 	case "layout":
+		if m.newTab && r.Key == "Current" {
+			return nil
+		}
 		m.layout = r.Key
 	case "cycle-layout":
 		if len(m.marked) > 1 {
@@ -479,7 +562,11 @@ func (m *Model) action(r Ref) tea.Cmd {
 		}
 		for i, l := range launcher.Layouts {
 			if l == m.layout {
-				m.layout = launcher.Layouts[(i+1)%len(launcher.Layouts)]
+				next := launcher.Layouts[(i+1)%len(launcher.Layouts)]
+				if m.newTab && next == "Current" {
+					next = launcher.Layouts[(i+2)%len(launcher.Layouts)]
+				}
+				m.layout = next
 				break
 			}
 		}
@@ -539,7 +626,7 @@ func (m *Model) action(r Ref) tea.Cmd {
 				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 				defer cancel()
 				var err error
-				scanned, err = scanNodeDirs(ctx, h, cfgPath)
+				scanned, _, _, err = scanNodeDirs(ctx, h, cfgPath)
 				return "", err
 			})
 			if cmd == nil {
@@ -581,13 +668,17 @@ func (m *Model) action(r Ref) tea.Cmd {
 		s := m.preview()
 		return m.job("Copy", false, func() (string, error) { return "Команда скопирована", launcher.Copy(s) })
 	case "add":
-		m.modal = &modal{kind: "add", title: "Quick Add", fields: [4]string{"", "PROD", "#a6adc8", "~"}, x: -1}
+		m.modal = &modal{kind: "add", title: "Добавить сервер", addNode: true, fields: [4]string{"", "", "", ""}, x: -1}
 	case "exec":
 		m.modal = &modal{kind: "exec", title: "Exec · " + m.host, body: m.repo().Dir, x: -1}
 	case "access":
 		host := r.Host
 		if host == "" {
 			host = m.accessHost(m.selected())
+		}
+		if host == "" || !m.canManageAccess(host) {
+			m.status = "Доступы доступны только владельцу сервера"
+			return nil
 		}
 		am, err := newAccessModel(m.cfg, host, false)
 		if err != nil {
@@ -624,6 +715,138 @@ func (m *Model) save(h *config.Server, t string) tea.Cmd {
 		return result{title: "Config", body: body, cfg: &c, err: e}
 	}
 }
+
+func (m *Model) confirmRemoveServer(host string) tea.Cmd {
+	if host == "" {
+		return nil
+	}
+	if len(m.cfg.Servers) <= 1 {
+		m.status = "Нельзя удалить последний сервер — сначала добавьте другой"
+		return nil
+	}
+	srv, ok := m.cfg.Host(host)
+	if !ok {
+		return nil
+	}
+	body := "Убрать из списка серверов в config.yaml"
+	if srv.IsNode() {
+		body = srv.URL
+	}
+	m.modal = &modal{
+		kind:  "confirm",
+		title: "Удалить сервер · " + host,
+		body:  body,
+		x:     -1,
+		options: []Option{
+			{Label: "Отмена", Target: Ref{Area: "cancel"}},
+			{Label: "Удалить", Target: Ref{Area: "confirmed-remove-server", Host: host}},
+		},
+	}
+	return nil
+}
+
+func (m *Model) removeServer(host string) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	m.busy = true
+	cfgPath := m.path
+	return func() tea.Msg {
+		c, e := config.RemoveServer(cfgPath, host)
+		return result{title: "Удалён сервер", body: host, cfg: &c, err: e, removedHost: host}
+	}
+}
+
+func (m *Model) saveNode(alias, baseURL, token string) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	m.busy = true
+	cfgPath := m.path
+	srv := config.Server{Host: alias, URL: baseURL, Token: token}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if _, err := nodeclient.For(srv).Catalog(ctx); err != nil {
+			return result{title: "Подключение", body: alias, err: fmt.Errorf("проверка %s: %w", baseURL, err)}
+		}
+		if err := config.UpsertNode(cfgPath, srv); err != nil {
+			return result{title: "Сервер", body: alias, err: err}
+		}
+		c, err := config.Load(cfgPath)
+		return result{title: "Сервер", body: alias, cfg: &c, err: err}
+	}
+}
+
+func (m *Model) saveSSH(alias, target, group, dir string) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	m.busy = true
+	cfgPath := m.path
+	if group == "" {
+		group = "PROD"
+	}
+	if dir == "" {
+		dir = "~"
+	}
+	srv := config.Server{
+		Host:     alias,
+		Group:    group,
+		Color:    "#a6adc8",
+		Projects: []config.Project{{Name: projectName(dir), Dir: dir}},
+	}
+	return func() tea.Msg {
+		if target != "" {
+			if err := setup.AddSSHHost(alias, target); err != nil {
+				return result{title: "SSH", body: alias, err: err}
+			}
+		}
+		c, err := config.Edit(cfgPath, &srv, "")
+		return result{title: "Сервер", body: alias, cfg: &c, err: err}
+	}
+}
+
+func parseAddNodeFields(fields [4]string) (alias, baseURL, token string, err error) {
+	raw0 := strings.TrimSpace(fields[0])
+	rawTok := strings.TrimSpace(fields[1])
+	rawAlias := strings.TrimSpace(fields[2])
+	if raw0 == "" {
+		return "", "", "", fmt.Errorf("введите ссылку srv join или https:// URL")
+	}
+	if u, tok, defAlias, perr := nodeclient.ParseJoinLink(raw0); perr == nil {
+		baseURL = u
+		token = rawTok
+		if token == "" {
+			token = tok
+		}
+		alias = rawAlias
+		if alias == "" {
+			alias = defAlias
+		}
+	} else {
+		u, uerr := url.Parse(raw0)
+		if uerr != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return "", "", "", fmt.Errorf("ожидается ссылка https://host/?key=... или URL https://host")
+		}
+		baseURL = u.Scheme + "://" + u.Host
+		token = rawTok
+		if token == "" {
+			return "", "", "", fmt.Errorf("укажите токен или вставьте полную ссылку с ?key=")
+		}
+		alias = rawAlias
+		if alias == "" {
+			alias = nodeclient.DeriveAlias(u.Hostname())
+		}
+	}
+	if !config.Alias.MatchString(alias) {
+		return "", "", "", fmt.Errorf("некорректный алиас %q", alias)
+	}
+	if !config.Valid(token) {
+		return "", "", "", fmt.Errorf("некорректный токен")
+	}
+	return alias, baseURL, token, nil
+}
 func (m Model) palette() []Option {
 	var a []Option
 	add := func(label, hint, area, h, k string) { a = append(a, Option{label, hint, Ref{area, h, k}}) }
@@ -652,7 +875,7 @@ func (m Model) palette() []Option {
 	for _, v := range []struct{ s, k string }{{"Launch selected", "launch"}, {"Scan repositories", "scan"}, {"Quick Add", "add"}, {"Quick Exec", "exec"}, {"Refresh fleet", "refresh"}, {"Copy command", "copy"}, {"Full command preview", "preview"}, {"Isolated worktree · toggle", "tree"}} {
 		add(v.s, "action", v.k, m.host, "")
 	}
-	if m.hasNodeServer() {
+	if m.hasAdminNode() {
 		add("Доступы (Access Control)", "access", "access", m.accessHost(m.selected()), "")
 	}
 	for _, l := range launcher.Layouts {
@@ -721,6 +944,90 @@ func (m Model) nodeServerCount() int {
 	return n
 }
 
+func (m Model) canManageAccess(host string) bool {
+	h, ok := m.cfg.Host(host)
+	if !ok || !h.IsNode() {
+		return false
+	}
+	n, ok := m.nodes[host]
+	if !ok || !n.hasCatalog {
+		return true
+	}
+	return n.catalog.IsAdmin || n.catalog.CanInvite || n.catalog.Role == "owner"
+}
+
+func (m Model) hasAdminNode() bool {
+	for _, h := range m.cfg.Servers {
+		if m.canManageAccess(h.Host) {
+			return true
+		}
+	}
+	return false
+}
+
+type indexedPreset struct {
+	index  int
+	preset config.Preset
+}
+
+func presetMatchesCatalogAgent(p config.Preset, allowed []agents.Agent) bool {
+	if len(p.Command) == 0 {
+		for _, a := range allowed {
+			if strings.EqualFold(a.ID, "shell") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, a := range allowed {
+		if p.Agent != "" && (strings.EqualFold(p.Agent, a.ID) || strings.EqualFold(p.Agent, a.Name)) {
+			return true
+		}
+		if strings.EqualFold(p.Name, a.Name) || strings.EqualFold(p.Name, a.ID) {
+			return true
+		}
+		if strings.EqualFold(p.Command[0], a.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m Model) visiblePresets() []indexedPreset {
+	all := make([]indexedPreset, 0, len(m.cfg.Presets))
+	for i, p := range m.cfg.Presets {
+		all = append(all, indexedPreset{index: i, preset: p})
+	}
+	h := m.server()
+	if !h.IsNode() {
+		return all
+	}
+	n, ok := m.nodes[m.host]
+	if !ok || !n.hasCatalog || n.catalog.IsAdmin || n.catalog.CanInvite || n.catalog.Role == "owner" {
+		return all
+	}
+	out := make([]indexedPreset, 0, len(all))
+	for _, ip := range all {
+		if presetMatchesCatalogAgent(ip.preset, n.catalog.Agents) {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func (m *Model) syncAgentSelection() {
+	vp := m.visiblePresets()
+	if len(vp) == 0 {
+		return
+	}
+	for _, ip := range vp {
+		if ip.index == m.agent {
+			return
+		}
+	}
+	m.agent = vp[0].index
+}
+
 func (m Model) hasBusySession() bool {
 	now := time.Now()
 	for _, h := range m.cfg.Servers {
@@ -753,21 +1060,19 @@ func (m *Model) ensureAmbient() tea.Cmd {
 
 func (m Model) accessHost(r Ref) string {
 	if m.step == folderStep {
-		if m.server().IsNode() {
+		if m.canManageAccess(m.host) {
 			return m.host
 		}
 		return ""
 	}
-	if r.Host != "" {
-		if h, ok := m.cfg.Host(r.Host); ok && h.IsNode() {
-			return r.Host
-		}
+	if r.Host != "" && m.canManageAccess(r.Host) {
+		return r.Host
 	}
-	if m.server().IsNode() {
+	if m.canManageAccess(m.host) {
 		return m.host
 	}
 	for _, h := range m.cfg.Servers {
-		if h.IsNode() {
+		if m.canManageAccess(h.Host) {
 			return h.Host
 		}
 	}
@@ -816,16 +1121,27 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.mouse(v)
 	case tea.KeyMsg:
 		cmd = m.key(v)
-	case accessLoadedMsg, accessMutatedMsg, accessCopiedMsg:
+	case accessLoadedMsg, accessMutatedMsg, accessCopiedMsg, accessDirBrowseMsg:
 		if m.modal != nil && m.modal.access != nil {
 			cmd = m.modal.access.handleMsg(v)
 		}
 	case nodeDirsLoaded:
+		if v.hasCatalog {
+			n := m.nodes[v.host]
+			n.catalog = v.catalog
+			n.hasCatalog = true
+			m.nodes[v.host] = n
+			if v.host == m.host {
+				m.syncAgentSelection()
+			}
+		}
 		if v.err == nil && len(v.projects) > 0 {
 			m.catalog[v.host] = v.projects
 		} else if v.host == m.host && m.step == folderStep && v.err != nil {
 			m.status = "Папки недоступны · " + command.Clean(v.err.Error())
 		}
+	case browseDirMsg:
+		m.handleBrowseDir(v)
 	case foldersConnected:
 		if v.host == m.host && m.step == folderStep && v.err != nil {
 			m.status = "Фоновые сессии недоступны · " + command.Clean(v.err.Error())
@@ -840,12 +1156,22 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case refreshed:
 		m.socket = v.err == nil
 		m.wins = v.wins
+		for host, n := range v.nodes {
+			if !n.hasCatalog {
+				if prev, ok := m.nodes[host]; ok && prev.hasCatalog {
+					n.catalog = prev.catalog
+					n.hasCatalog = true
+					v.nodes[host] = n
+				}
+			}
+		}
 		m.nodes = v.nodes
 		for host, n := range v.nodes {
 			if len(n.nodeDirs) > 0 {
 				m.catalog[host] = n.nodeDirs
 			}
 		}
+		m.syncAgentSelection()
 		m.polling = false
 		if v.err != nil {
 			m.status = v.err.Error()
@@ -868,8 +1194,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		if v.err != nil {
 			m.status = command.Clean(v.err.Error())
-			if v.detail || len([]rune(m.status)) > 48 {
-				if m.pathInput == nil && (m.modal == nil || m.modal.kind != "add") {
+			if m.modal != nil && m.modal.kind == "add" {
+				m.modal.addErr = m.status
+			} else if v.detail || len([]rune(m.status)) > 48 {
+				if m.pathInput == nil {
 					m.modal = &modal{kind: "result", title: v.title, body: strings.TrimSpace(v.body + "\n" + m.status), x: -1}
 				}
 			}
@@ -904,9 +1232,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if v.cfg != nil {
 				m.modal = nil
+				if v.removedHost != "" {
+					delete(m.sessions, v.removedHost)
+					delete(m.nodes, v.removedHost)
+					delete(m.catalog, v.removedHost)
+				}
 				m.applyConfig(*v.cfg)
-				if _, ok := m.cfg.Host(v.body); ok {
-					m.selectHost(v.body)
+				if v.removedHost == "" {
+					if _, ok := m.cfg.Host(v.body); ok {
+						m.selectHost(v.body)
+					}
 				}
 			}
 		}
@@ -947,6 +1282,12 @@ func RunBoard(c config.Config, path string) (int, error) {
 	m := New(c, path)
 	m.board = true
 	m.ambientPending = !AnimDisabled()
+	return runModel(m)
+}
+func RunTab(c config.Config, path string) (int, error) {
+	m := New(c, path)
+	m.newTab = true
+	m.polling = true
 	return runModel(m)
 }
 func runModel(m Model) (int, error) {

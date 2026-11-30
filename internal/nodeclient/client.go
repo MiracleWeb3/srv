@@ -47,6 +47,7 @@ type CreateRequest struct {
 	Host      string   `json:"host"`
 	Dir       string   `json:"dir"`
 	Agent     string   `json:"agent"`
+	Name      string   `json:"name,omitempty"`
 	Cols      int      `json:"cols,omitempty"`
 	Rows      int      `json:"rows,omitempty"`
 	Args      []string `json:"args,omitempty"`
@@ -61,60 +62,63 @@ type WorkerStats struct {
 }
 
 type GrantView struct {
-	ID            string       `json:"id"`
-	Label         string       `json:"label,omitempty"`
-	Token         string       `json:"token"`
-	TokenVersion  int          `json:"token_version"`
-	Status        string       `json:"status"`
-	ReadOnly      bool         `json:"read_only"`
-	AllowDesktop  bool         `json:"allow_desktop"`
-	AllowWeb      bool         `json:"allow_web"`
-	AllowShell    bool         `json:"allow_shell"`
-	AllowedAgents []string     `json:"allowed_agents"`
-	AllowedDirs   []string     `json:"allowed_dirs,omitempty"`
-	MaxSessions   int          `json:"max_sessions,omitempty"`
-	MemoryMB      int          `json:"memory_mb,omitempty"`
-	CPUPercent    int          `json:"cpu_percent,omitempty"`
-	Socket        string       `json:"socket,omitempty"`
-	CreatedAt     int64        `json:"created_at,omitempty"`
-	UpdatedAt     int64        `json:"updated_at,omitempty"`
-	ExpiresAt     int64        `json:"expires_at,omitempty"`
-	WebURL        string       `json:"web_url,omitempty"`
-	JoinCmd       string       `json:"join_cmd,omitempty"`
-	InstallCmd    string       `json:"install_cmd,omitempty"`
-	InstallWinCmd string       `json:"install_win_cmd,omitempty"`
-	Sessions      int          `json:"sessions"`
-	Stats         *WorkerStats `json:"stats,omitempty"`
+	ID             string       `json:"id"`
+	Label          string       `json:"label,omitempty"`
+	Token          string       `json:"token"`
+	TokenVersion   int          `json:"token_version"`
+	Status         string       `json:"status"`
+	ReadOnly       bool         `json:"read_only"`
+	AllowDesktop   bool         `json:"allow_desktop"`
+	AllowWeb       bool         `json:"allow_web"`
+	AllowShell     bool         `json:"allow_shell"`
+	AllowedAgents  []string     `json:"allowed_agents"`
+	IsolatedAgents []string     `json:"isolated_agents,omitempty"`
+	AllowedDirs    []string     `json:"allowed_dirs,omitempty"`
+	MaxSessions    int          `json:"max_sessions,omitempty"`
+	MemoryMB       int          `json:"memory_mb,omitempty"`
+	CPUPercent     int          `json:"cpu_percent,omitempty"`
+	Socket         string       `json:"socket,omitempty"`
+	CreatedAt      int64        `json:"created_at,omitempty"`
+	UpdatedAt      int64        `json:"updated_at,omitempty"`
+	ExpiresAt      int64        `json:"expires_at,omitempty"`
+	WebURL         string       `json:"web_url,omitempty"`
+	JoinCmd        string       `json:"join_cmd,omitempty"`
+	InstallCmd     string       `json:"install_cmd,omitempty"`
+	InstallWinCmd  string       `json:"install_win_cmd,omitempty"`
+	Sessions       int          `json:"sessions"`
+	Stats          *WorkerStats `json:"stats,omitempty"`
 }
 
 type CreateGrantRequest struct {
-	ID            string    `json:"id"`
-	Label         string    `json:"label,omitempty"`
-	ReadOnly      *bool     `json:"read_only,omitempty"`
-	AllowDesktop  *bool     `json:"allow_desktop,omitempty"`
-	AllowWeb      *bool     `json:"allow_web,omitempty"`
-	AllowShell    *bool     `json:"allow_shell,omitempty"`
-	AllowedAgents *[]string `json:"allowed_agents,omitempty"`
-	AllowedDirs   []string  `json:"allowed_dirs,omitempty"`
-	MaxSessions   int       `json:"max_sessions,omitempty"`
-	MemoryMB      int       `json:"memory_mb,omitempty"`
-	CPUPercent    int       `json:"cpu_percent,omitempty"`
-	ExpiresAt     int64     `json:"expires_at,omitempty"`
+	ID             string    `json:"id"`
+	Label          string    `json:"label,omitempty"`
+	ReadOnly       *bool     `json:"read_only,omitempty"`
+	AllowDesktop   *bool     `json:"allow_desktop,omitempty"`
+	AllowWeb       *bool     `json:"allow_web,omitempty"`
+	AllowShell     *bool     `json:"allow_shell,omitempty"`
+	AllowedAgents  *[]string `json:"allowed_agents,omitempty"`
+	IsolatedAgents []string  `json:"isolated_agents,omitempty"`
+	AllowedDirs    []string  `json:"allowed_dirs,omitempty"`
+	MaxSessions    int       `json:"max_sessions,omitempty"`
+	MemoryMB       int       `json:"memory_mb,omitempty"`
+	CPUPercent     int       `json:"cpu_percent,omitempty"`
+	ExpiresAt      int64     `json:"expires_at,omitempty"`
 }
 
 type UpdateGrantRequest struct {
-	Label         *string   `json:"label,omitempty"`
-	Status        *string   `json:"status,omitempty"`
-	ReadOnly      *bool     `json:"read_only,omitempty"`
-	AllowDesktop  *bool     `json:"allow_desktop,omitempty"`
-	AllowWeb      *bool     `json:"allow_web,omitempty"`
-	AllowShell    *bool     `json:"allow_shell,omitempty"`
-	AllowedAgents *[]string `json:"allowed_agents,omitempty"`
-	AllowedDirs   *[]string `json:"allowed_dirs,omitempty"`
-	MaxSessions   *int      `json:"max_sessions,omitempty"`
-	MemoryMB      *int      `json:"memory_mb,omitempty"`
-	CPUPercent    *int      `json:"cpu_percent,omitempty"`
-	ExpiresAt     *int64    `json:"expires_at,omitempty"`
+	Label          *string   `json:"label,omitempty"`
+	Status         *string   `json:"status,omitempty"`
+	ReadOnly       *bool     `json:"read_only,omitempty"`
+	AllowDesktop   *bool     `json:"allow_desktop,omitempty"`
+	AllowWeb       *bool     `json:"allow_web,omitempty"`
+	AllowShell     *bool     `json:"allow_shell,omitempty"`
+	AllowedAgents  *[]string `json:"allowed_agents,omitempty"`
+	IsolatedAgents *[]string `json:"isolated_agents,omitempty"`
+	AllowedDirs    *[]string `json:"allowed_dirs,omitempty"`
+	MaxSessions    *int      `json:"max_sessions,omitempty"`
+	MemoryMB       *int      `json:"memory_mb,omitempty"`
+	CPUPercent     *int      `json:"cpu_percent,omitempty"`
+	ExpiresAt      *int64    `json:"expires_at,omitempty"`
 }
 
 type APIError struct {
@@ -307,6 +311,18 @@ func (c *Client) ChangeSession(ctx context.Context, id, op string) error {
 
 func (c *Client) KillSession(ctx context.Context, id string) error {
 	return c.ChangeSession(ctx, id, "close")
+}
+
+func (c *Client) RenameSession(ctx context.Context, id, name string) error {
+	if !sessionIDPattern.MatchString(id) {
+		return errors.New("неверный ID сессии")
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/sessions/"+id+"/name", map[string]string{"name": name}, nil)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+		return errors.New("для переименования сессий обновите srv на сервере")
+	}
+	return err
 }
 
 func (c *Client) ResizeSession(ctx context.Context, id string, size ptyio.Size) error {

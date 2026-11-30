@@ -94,6 +94,37 @@ func Init(in io.Reader, out io.Writer) error {
 	return nil
 }
 
+// AddSSHHost parses target ("[user@]host[:port]") and registers alias in ~/.ssh/srv-hosts.conf.
+func AddSSHHost(alias, target string) error {
+	alias = strings.TrimSpace(alias)
+	target = strings.TrimSpace(target)
+	if !config.Alias.MatchString(alias) {
+		return fmt.Errorf("некорректный SSH-алиас %q", alias)
+	}
+	username, address, hasUser := strings.Cut(target, "@")
+	if !hasUser {
+		address = target
+		username = ""
+		if cur, err := user.Current(); err == nil && sshUser.MatchString(cur.Username) {
+			username = cur.Username
+		}
+	}
+	username = strings.TrimSpace(username)
+	address = strings.TrimSpace(address)
+	if !sshUser.MatchString(username) {
+		return errors.New("укажите SSH-пользователя в формате user@host[:port]")
+	}
+	host, port, ok := sshAddress(address)
+	if !ok {
+		return fmt.Errorf("некорректный адрес %q (ожидается user@host[:port])", target)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	return writeSSHHost(home, alias, host, port, username)
+}
+
 func sshAddress(value string) (host, port string, ok bool) {
 	host, port = value, "22"
 	if name, number, err := net.SplitHostPort(value); err == nil {

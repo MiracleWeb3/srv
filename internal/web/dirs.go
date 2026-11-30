@@ -224,6 +224,30 @@ func suggestWithinAllowed(home, rawPath string, allowed []string) string {
 			}
 		}
 	}
+	// Workers often type "/" or "/project" thinking "/" is their own sandbox root.
+	// If their home directory is allowed, suggest it (or an existing subdir inside it)
+	// without ever granting access to host "/".
+	if strings.HasPrefix(rawPath, "/") && pathAllowed(home, home, allowed) {
+		if abs == "/" {
+			if resolvedHome, ok := resolveAllowedPath(home, home, allowed); ok {
+				if st, err := os.Stat(resolvedHome); err == nil && st.IsDir() {
+					return resolvedHome
+				}
+			}
+		} else {
+			cand := filepath.Join(home, strings.TrimPrefix(abs, "/"))
+			if resolved, ok := resolveAllowedPath(home, cand, allowed); ok {
+				if st, err := os.Stat(resolved); err == nil && st.IsDir() {
+					return resolved
+				}
+				if sug := suggestSimilarPath(resolved); sug != "" && pathAllowed(home, sug, allowed) {
+					if st, err := os.Stat(sug); err == nil && st.IsDir() {
+						return sug
+					}
+				}
+			}
+		}
+	}
 	return ""
 }
 

@@ -15,6 +15,7 @@ func Size(cols, rows int) Input {
 
 type Info struct {
 	ID      string   `json:"id"`
+	Name    string   `json:"name,omitempty"`
 	Host    string   `json:"host"`
 	Dir     string   `json:"dir"`
 	Agent   string   `json:"agent"`

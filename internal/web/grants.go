@@ -29,11 +29,21 @@ func grantsPath() string {
 }
 
 type GrantPolicy struct {
-	ReadOnly      bool     `json:"read_only"`
-	AllowShell    bool     `json:"allow_shell"`
-	AllowedAgents []string `json:"allowed_agents"`
-	AllowedDirs   []string `json:"allowed_dirs,omitempty"`
-	MaxSessions   int      `json:"max_sessions,omitempty"`
+	ReadOnly       bool     `json:"read_only"`
+	AllowShell     bool     `json:"allow_shell"`
+	AllowedAgents  []string `json:"allowed_agents"`
+	IsolatedAgents []string `json:"isolated_agents,omitempty"`
+	AllowedDirs    []string `json:"allowed_dirs,omitempty"`
+	MaxSessions    int      `json:"max_sessions,omitempty"`
+}
+
+func (p GrantPolicy) isIsolatedAgent(name string) bool {
+	for _, iso := range p.IsolatedAgents {
+		if strings.EqualFold(iso, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p GrantPolicy) allowsAgent(a agents.Agent) bool {
@@ -90,24 +100,25 @@ func (p GrantPolicy) allowsLaunch(agentsList []agents.Agent, agentName string, a
 }
 
 type Grant struct {
-	ID            string   `json:"id"`
-	Label         string   `json:"label,omitempty"`
-	Token         string   `json:"token"`
-	TokenVersion  int      `json:"token_version"`
-	Status        string   `json:"status"`
-	ReadOnly      bool     `json:"read_only"`
-	AllowDesktop  bool     `json:"allow_desktop"`
-	AllowWeb      bool     `json:"allow_web"`
-	AllowShell    bool     `json:"allow_shell"`
-	AllowedAgents []string `json:"allowed_agents"`
-	AllowedDirs   []string `json:"allowed_dirs,omitempty"`
-	MaxSessions   int      `json:"max_sessions,omitempty"`
-	MemoryMB      int      `json:"memory_mb,omitempty"`
-	CPUPercent    int      `json:"cpu_percent,omitempty"`
-	Socket        string   `json:"socket,omitempty"`
-	CreatedAt     int64    `json:"created_at,omitempty"`
-	UpdatedAt     int64    `json:"updated_at,omitempty"`
-	ExpiresAt     int64    `json:"expires_at,omitempty"`
+	ID             string   `json:"id"`
+	Label          string   `json:"label,omitempty"`
+	Token          string   `json:"token"`
+	TokenVersion   int      `json:"token_version"`
+	Status         string   `json:"status"`
+	ReadOnly       bool     `json:"read_only"`
+	AllowDesktop   bool     `json:"allow_desktop"`
+	AllowWeb       bool     `json:"allow_web"`
+	AllowShell     bool     `json:"allow_shell"`
+	AllowedAgents  []string `json:"allowed_agents"`
+	IsolatedAgents []string `json:"isolated_agents,omitempty"`
+	AllowedDirs    []string `json:"allowed_dirs,omitempty"`
+	MaxSessions    int      `json:"max_sessions,omitempty"`
+	MemoryMB       int      `json:"memory_mb,omitempty"`
+	CPUPercent     int      `json:"cpu_percent,omitempty"`
+	Socket         string   `json:"socket,omitempty"`
+	CreatedAt      int64    `json:"created_at,omitempty"`
+	UpdatedAt      int64    `json:"updated_at,omitempty"`
+	ExpiresAt      int64    `json:"expires_at,omitempty"`
 }
 
 func (g Grant) Active(now time.Time) bool {
@@ -116,16 +127,18 @@ func (g Grant) Active(now time.Time) bool {
 
 func (g Grant) Policy() GrantPolicy {
 	return GrantPolicy{
-		ReadOnly:      g.ReadOnly,
-		AllowShell:    g.AllowShell,
-		AllowedAgents: slices.Clone(g.AllowedAgents),
-		AllowedDirs:   slices.Clone(g.AllowedDirs),
-		MaxSessions:   g.MaxSessions,
+		ReadOnly:       g.ReadOnly,
+		AllowShell:     g.AllowShell,
+		AllowedAgents:  slices.Clone(g.AllowedAgents),
+		IsolatedAgents: slices.Clone(g.IsolatedAgents),
+		AllowedDirs:    slices.Clone(g.AllowedDirs),
+		MaxSessions:    g.MaxSessions,
 	}
 }
 
 func cloneGrant(g Grant) Grant {
 	g.AllowedAgents = slices.Clone(g.AllowedAgents)
+	g.IsolatedAgents = slices.Clone(g.IsolatedAgents)
 	g.AllowedDirs = slices.Clone(g.AllowedDirs)
 	return g
 }

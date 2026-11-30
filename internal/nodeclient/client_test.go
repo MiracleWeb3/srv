@@ -580,6 +580,9 @@ func TestAccessCLILifecycle(t *testing.T) {
 				if req.AllowedAgents != nil {
 					gv.AllowedAgents = *req.AllowedAgents
 				}
+				if req.IsolatedAgents != nil {
+					gv.IsolatedAgents = *req.IsolatedAgents
+				}
 				if req.AllowedDirs != nil {
 					gv.AllowedDirs = *req.AllowedDirs
 				}
@@ -645,11 +648,11 @@ func TestAccessCLILifecycle(t *testing.T) {
 
 	// 3. set
 	out.Reset()
-	if err := AccessCLI([]string{"set", "vasya", "--host", "srv1", "--memory", "4096", "--shell", "--agents", "claude"}, cfgPath, &out); err != nil {
+	if err := AccessCLI([]string{"set", "vasya", "--host", "srv1", "--memory", "4096", "--shell", "--agents", "claude", "--isolated-agents", "agy"}, cfgPath, &out); err != nil {
 		t.Fatalf("access set: %v", err)
 	}
 	mu.Lock()
-	if grants["vasya"].MemoryMB != 4096 || !grants["vasya"].AllowShell || len(grants["vasya"].AllowedAgents) != 1 {
+	if grants["vasya"].MemoryMB != 4096 || !grants["vasya"].AllowShell || len(grants["vasya"].AllowedAgents) != 1 || len(grants["vasya"].IsolatedAgents) != 1 || grants["vasya"].IsolatedAgents[0] != "agy" {
 		t.Fatalf("after set, grant = %+v", grants["vasya"])
 	}
 	mu.Unlock()
@@ -823,5 +826,111 @@ func TestAttachExitsCleanlyOnExitedFrameAndAltHistory(t *testing.T) {
 	s := string(all)
 	if !strings.Contains(s, "\x1b[?2026h\x1b[?1049l") || !strings.Contains(s, "scrolled-row") || !strings.Contains(s, "\x1b[?1049hBYE") {
 		t.Fatalf("unexpected alt-screen delta frame: %q", s)
+	}
+}
+
+func TestAttachSessionAutoReconnectsAfterAbnormalClose(t *testing.T) {
+	const sessID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var (
+		mu       sync.Mutex
+		attempts int
+		resizes  int
+		gotInput string
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/sessions/"+sessID+"/resize" {
+			mu.Lock()
+			resizes++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mu.Lock()
+		attempts++
+		n := attempts
+		mu.Unlock()
+
+		// Attempt 2 simulates transient 502 Bad Gateway during network blip / gateway restart.
+		if n == 2 {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if n == 1 {
+			_ = conn.WriteJSON(map[string]any{"snapshot": true, "data": "\x1bcFIRST_CONN", "cols": 80, "rows": 24})
+			// Abruptly close underlying TCP socket without WS close frame -> client sees 1006 unexpected EOF.
+			_ = conn.UnderlyingConn().Close()
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{"snapshot": true, "data": "\x1bcRECONNECTED", "cols": 80, "rows": 24})
+		_, msg, err := conn.ReadMessage()
+		if err == nil {
+			mu.Lock()
+			gotInput = string(msg)
+			mu.Unlock()
+		}
+		_ = conn.WriteJSON(map[string]any{"data": "DONE", "cols": 80, "rows": 24, "exited": true})
+	}))
+	defer ts.Close()
+
+	c := New(ts.URL, "tok", ts.Client())
+	att, err := c.AttachSession(sessID, ptyio.Size{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("AttachSession: %v", err)
+	}
+
+	var buf bytes.Buffer
+	gotReconnect := make(chan struct{})
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		tmp := make([]byte, 4096)
+		signaled := false
+		for {
+			n, err := att.Read(tmp)
+			if n > 0 {
+				buf.Write(tmp[:n])
+				if !signaled && strings.Contains(buf.String(), "RECONNECTED") {
+					signaled = true
+					close(gotReconnect)
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-gotReconnect:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for auto-reconnect; read so far: %q", buf.String())
+	}
+
+	if _, err := att.Write([]byte("hello-after-reconnect")); err != nil {
+		t.Fatalf("Write after reconnect: %v", err)
+	}
+
+	select {
+	case <-readDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for session exit")
+	}
+	if err := att.Wait(); err != nil {
+		t.Fatalf("Wait returned error after clean reconnect + exit: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts < 3 || resizes < 2 || gotInput != "hello-after-reconnect" {
+		t.Fatalf("attempts=%d resizes=%d gotInput=%q, want >=3, >=2, hello-after-reconnect", attempts, resizes, gotInput)
+	}
+	if !strings.Contains(buf.String(), "FIRST_CONN") || !strings.Contains(buf.String(), "RECONNECTED") || !strings.Contains(buf.String(), "DONE") {
+		t.Fatalf("unexpected stream output: %q", buf.String())
 	}
 }

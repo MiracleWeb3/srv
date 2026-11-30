@@ -13,21 +13,26 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
 const (
 	defaultWorkerCgroupBase = `/sys/fs/cgroup/system.slice/system-srv\x2dworker.slice`
 	defaultWorkersRunDir    = "/run/srv-workers"
+	sharedToolsGroup        = "srv-tools"
 )
 
 type linuxProvisioner struct {
-	runFn         func(ctx context.Context, name string, args ...string) ([]byte, error)
-	lookupUIDFn   func(ctx context.Context, username string) (int, error)
-	waitSocketFn  func(ctx context.Context, sockPath string) error
-	removeAllFn   func(path string) error
-	cgroupBase    string
-	workersRunDir string
+	runFn            func(ctx context.Context, name string, args ...string) ([]byte, error)
+	lookupUIDFn      func(ctx context.Context, username string) (int, error)
+	waitSocketFn     func(ctx context.Context, sockPath string) error
+	removeAllFn      func(path string) error
+	syncToolsFn      func(ctx context.Context, full bool) error
+	reconcileLinksFn func(home string, uid int, isolated []string) error
+	cgroupBase       string
+	workersRunDir    string
 }
 
 func newLinuxProvisioner() provisionBackend {
@@ -129,6 +134,12 @@ func (p *linuxProvisioner) EnsureWorker(ctx context.Context, req ProvisionReques
 	if out, err := p.run(ctx, "install", "-d", "-o", usr, "-g", usr, "-m", "0700", home); err != nil {
 		return ProvisionResponse{}, fmt.Errorf("install home %s: %w (%s)", home, err, strings.TrimSpace(string(out)))
 	}
+	if err := p.syncTools(ctx, true); err != nil {
+		return ProvisionResponse{}, fmt.Errorf("sync shared tools: %w", err)
+	}
+	if err := p.reconcileLinks(home, uid, req.IsolatedAgents); err != nil {
+		return ProvisionResponse{}, fmt.Errorf("link shared tools %s: %w", home, err)
+	}
 	if out, err := p.run(ctx, "install", "-d", "-o", "root", "-g", "root", "-m", "0755", defaultWorkersRunDir); err != nil {
 		return ProvisionResponse{}, fmt.Errorf("install workers dir: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -228,7 +239,36 @@ func (p *linuxProvisioner) UpdateWorker(ctx context.Context, req UpdateLimitsReq
 			return fmt.Errorf("setfacl grant %s: %w (%s)", dir, err, strings.TrimSpace(string(out)))
 		}
 	}
+	if uid, err := p.lookupUID(ctx, usr); err == nil && uid > 0 {
+		if err := p.reconcileLinks(home, uid, req.IsolatedAgents); err != nil {
+			return fmt.Errorf("link shared tools %s: %w", home, err)
+		}
+	}
 	return nil
+}
+
+func (p *linuxProvisioner) PrepareTools(ctx context.Context) error {
+	return p.syncTools(ctx, false)
+}
+
+func (p *linuxProvisioner) syncTools(ctx context.Context, full bool) error {
+	if p.syncToolsFn != nil {
+		return p.syncToolsFn(ctx, full)
+	}
+	if p.runFn != nil {
+		return nil
+	}
+	return syncSharedTools(ctx, full)
+}
+
+func (p *linuxProvisioner) reconcileLinks(home string, uid int, isolated []string) error {
+	if p.reconcileLinksFn != nil {
+		return p.reconcileLinksFn(home, uid, isolated)
+	}
+	if p.runFn != nil {
+		return nil
+	}
+	return reconcileWorkerToolLinks(home, ownerToolsHome, uid, uid, isolated)
 }
 
 func (p *linuxProvisioner) FreezeWorker(ctx context.Context, id string) error {
@@ -391,4 +431,308 @@ func (p *linuxProvisioner) WorkerStats(ctx context.Context) (map[string]WorkerSt
 		out[id] = st
 	}
 	return out, nil
+}
+
+type workerToolLink struct {
+	agents []string // empty = always shared across workers
+	rel    string
+	target string
+	isDir  bool
+}
+
+func workerToolLinks(ownerHome string) []workerToolLink {
+	return []workerToolLink{
+		{agents: []string{"jcode"}, rel: ".jcode", target: filepath.Join(ownerHome, ".jcode"), isDir: true},
+		{agents: []string{"jcode"}, rel: ".config/jcode", target: filepath.Join(ownerHome, ".config/jcode"), isDir: true},
+		{agents: []string{"claude"}, rel: ".claude", target: filepath.Join(ownerHome, ".claude"), isDir: true},
+		{agents: []string{"claude"}, rel: ".claude.json", target: filepath.Join(ownerHome, ".claude.json"), isDir: false},
+		{agents: []string{"codex"}, rel: ".codex", target: filepath.Join(ownerHome, ".codex"), isDir: true},
+		{agents: []string{"codex"}, rel: ".config/codex", target: filepath.Join(ownerHome, ".config/codex"), isDir: true},
+		{agents: []string{"agy", "gemini"}, rel: ".gemini", target: filepath.Join(ownerHome, ".gemini"), isDir: true},
+		{agents: []string{"agy", "gemini"}, rel: ".config/antigravity", target: filepath.Join(ownerHome, ".config/antigravity"), isDir: true},
+		{agents: []string{"pi"}, rel: ".pi", target: filepath.Join(ownerHome, ".pi"), isDir: true},
+		{rel: ".omc", target: filepath.Join(ownerHome, ".omc"), isDir: true},
+		{rel: ".config/omc", target: filepath.Join(ownerHome, ".config/omc"), isDir: true},
+		{rel: ".omx", target: filepath.Join(ownerHome, ".omx"), isDir: true},
+		{rel: ".agents", target: filepath.Join(ownerHome, ".agents"), isDir: true},
+		{rel: ".agent", target: filepath.Join(ownerHome, ".agent"), isDir: true},
+		{rel: ".config/ponytail", target: filepath.Join(ownerHome, ".config/ponytail"), isDir: true},
+	}
+}
+
+func isToolLinkIsolated(agents, isolated []string) bool {
+	if len(agents) == 0 || len(isolated) == 0 {
+		return false
+	}
+	for _, a := range agents {
+		for _, iso := range isolated {
+			if strings.EqualFold(a, iso) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ensureWorkerDir(dir string, uid, gid int) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	_ = os.Chown(dir, uid, gid)
+	return os.Chmod(dir, 0700)
+}
+
+func reconcileWorkerToolLinks(home, ownerHome string, uid, gid int, isolated []string) error {
+	for _, link := range workerToolLinks(ownerHome) {
+		dst := filepath.Join(home, link.rel)
+		if isToolLinkIsolated(link.agents, isolated) {
+			fi, err := os.Lstat(dst)
+			if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				if cur, rerr := os.Readlink(dst); rerr == nil && isWithin(cur, ownerHome) {
+					if err := os.Remove(dst); err != nil {
+						return err
+					}
+				}
+			}
+			if link.isDir {
+				if _, err := os.Lstat(dst); os.IsNotExist(err) {
+					if err := ensureWorkerDir(dst, uid, gid); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		if _, err := os.Lstat(link.target); err != nil {
+			continue
+		}
+		if parent := filepath.Dir(dst); parent != home {
+			if err := ensureWorkerDir(parent, uid, gid); err != nil {
+				return err
+			}
+		}
+		if fi, err := os.Lstat(dst); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				if cur, rerr := os.Readlink(dst); rerr == nil && cur == link.target {
+					continue
+				}
+			}
+			if err := os.RemoveAll(dst); err != nil {
+				return err
+			}
+		}
+		if err := os.Symlink(link.target, dst); err != nil {
+			return err
+		}
+		_ = os.Lchown(dst, uid, gid)
+	}
+	return nil
+}
+
+var (
+	sharedToolsMu       sync.Mutex
+	sharedToolsLastSync time.Time
+)
+
+func ensureSharedToolsGroup(ctx context.Context) (int, error) {
+	if g, err := user.LookupGroup(sharedToolsGroup); err == nil {
+		return strconv.Atoi(g.Gid)
+	}
+	if out, err := exec.CommandContext(ctx, "groupadd", "--system", sharedToolsGroup).CombinedOutput(); err != nil {
+		if g, lerr := user.LookupGroup(sharedToolsGroup); lerr == nil {
+			return strconv.Atoi(g.Gid)
+		}
+		return 0, fmt.Errorf("groupadd %s: %w (%s)", sharedToolsGroup, err, strings.TrimSpace(string(out)))
+	}
+	g, err := user.LookupGroup(sharedToolsGroup)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(g.Gid)
+}
+
+func applySharedEntryPerms(path string, info os.FileInfo, gid int, rw bool) {
+	mode := info.Mode()
+	if mode&os.ModeSymlink != 0 {
+		return
+	}
+	isDir := mode.IsDir()
+	if !isDir && !mode.IsRegular() {
+		return
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Gid) != gid {
+		_ = os.Chown(path, -1, gid)
+	}
+	perm := mode & os.ModePerm
+	var want os.FileMode
+	if isDir {
+		if rw {
+			want = perm | 0770
+			if mode&os.ModeSetgid == 0 {
+				_ = os.Chmod(path, want|os.ModeSetgid)
+				return
+			}
+		} else {
+			want = perm | 0750
+		}
+	} else {
+		if rw {
+			want = perm | 0660
+			if perm&0100 != 0 {
+				want |= 0110
+			}
+		} else {
+			want = perm | 0640
+			if perm&0100 != 0 {
+				want |= 0150
+			}
+		}
+	}
+	if want != perm {
+		_ = os.Chmod(path, want|(mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky)))
+	}
+}
+
+func syncSharedTools(ctx context.Context, full bool) error {
+	gid, err := ensureSharedToolsGroup(ctx)
+	if err != nil {
+		return err
+	}
+	if err := syncSharedToolsWithGID(ownerToolsHome, gid, full); err != nil {
+		return err
+	}
+	if full {
+		reconcileExistingWorkers(ownerToolsHome)
+	}
+	return nil
+}
+
+func syncSharedToolsWithGID(ownerHome string, gid int, full bool) error {
+	roPaths := []string{
+		filepath.Join(ownerHome, ".local/bin"),
+		filepath.Join(ownerHome, ".local/lib"),
+		filepath.Join(ownerHome, ".local/share/uv"),
+		filepath.Join(ownerHome, ".local/share/pi-node"),
+		filepath.Join(ownerHome, ".local/share/pi-tools"),
+		filepath.Join(ownerHome, ".agents"),
+		filepath.Join(ownerHome, ".agent"),
+		filepath.Join(ownerHome, ".secrets/claude_code.oauth_token"),
+	}
+	rwPaths := []string{
+		filepath.Join(ownerHome, ".jcode"),
+		filepath.Join(ownerHome, ".config/jcode"),
+		filepath.Join(ownerHome, ".claude"),
+		filepath.Join(ownerHome, ".claude.json"),
+		filepath.Join(ownerHome, ".codex"),
+		filepath.Join(ownerHome, ".config/codex"),
+		filepath.Join(ownerHome, ".gemini"),
+		filepath.Join(ownerHome, ".config/antigravity"),
+		filepath.Join(ownerHome, ".omc"),
+		filepath.Join(ownerHome, ".config/omc"),
+		filepath.Join(ownerHome, ".omx"),
+		filepath.Join(ownerHome, ".pi"),
+		filepath.Join(ownerHome, ".config/ponytail"),
+	}
+
+	// Fast hot path: always fix top-level dirs & auth/config files that tools rewrite with 0600.
+	hotFiles := []string{
+		filepath.Join(ownerHome, ".jcode"),
+		filepath.Join(ownerHome, ".jcode/openai-auth.json"),
+		filepath.Join(ownerHome, ".jcode/auth-refresh-state.json"),
+		filepath.Join(ownerHome, ".jcode/auth-validation.json"),
+		filepath.Join(ownerHome, ".jcode/config.toml"),
+		filepath.Join(ownerHome, ".jcode/mcp.json"),
+		filepath.Join(ownerHome, ".config/jcode"),
+		filepath.Join(ownerHome, ".claude"),
+		filepath.Join(ownerHome, ".claude.json"),
+		filepath.Join(ownerHome, ".claude/settings.json"),
+		filepath.Join(ownerHome, ".codex"),
+		filepath.Join(ownerHome, ".codex/auth.json"),
+		filepath.Join(ownerHome, ".codex/config.toml"),
+		filepath.Join(ownerHome, ".gemini"),
+		filepath.Join(ownerHome, ".gemini/antigravity-cli"),
+		filepath.Join(ownerHome, ".gemini/antigravity-cli/antigravity-oauth-token"),
+		filepath.Join(ownerHome, ".gemini/antigravity-cli/settings.json"),
+		filepath.Join(ownerHome, ".config/antigravity"),
+		filepath.Join(ownerHome, ".omx"),
+		filepath.Join(ownerHome, ".omc"),
+		filepath.Join(ownerHome, ".secrets/claude_code.oauth_token"),
+	}
+	for _, p := range hotFiles {
+		if info, err := os.Lstat(p); err == nil {
+			rw := !strings.HasPrefix(p, filepath.Join(ownerHome, ".secrets"))
+			applySharedEntryPerms(p, info, gid, rw)
+		}
+	}
+	if matches, err := filepath.Glob(filepath.Join(ownerHome, ".config/jcode/*")); err == nil {
+		for _, p := range matches {
+			if info, err := os.Lstat(p); err == nil {
+				applySharedEntryPerms(p, info, gid, true)
+			}
+		}
+	}
+
+	sharedToolsMu.Lock()
+	doWalk := full || time.Since(sharedToolsLastSync) >= 5*time.Second
+	if doWalk {
+		sharedToolsLastSync = time.Now()
+	}
+	sharedToolsMu.Unlock()
+
+	if !doWalk {
+		return nil
+	}
+
+	walkTree := func(root string, rw, skipHeavy bool) {
+		if _, err := os.Lstat(root); err != nil {
+			return
+		}
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if skipHeavy && d.IsDir() {
+				name := d.Name()
+				if name == "node_modules" || name == ".venv" || strings.HasPrefix(p, filepath.Join(ownerHome, ".pi/agent/install")) {
+					info, ierr := d.Info()
+					if ierr == nil {
+						applySharedEntryPerms(p, info, gid, rw)
+					}
+					return filepath.SkipDir
+				}
+			}
+			info, ierr := d.Info()
+			if ierr == nil {
+				applySharedEntryPerms(p, info, gid, rw)
+			}
+			return nil
+		})
+	}
+	for _, p := range roPaths {
+		walkTree(p, false, !full)
+	}
+	for _, p := range rwPaths {
+		walkTree(p, true, !full)
+	}
+	return nil
+}
+
+func reconcileExistingWorkers(ownerHome string) {
+	store, err := NewGrantStore("/var/lib/srv-gate/.config/srv/grants.json")
+	if err != nil {
+		return
+	}
+	for _, gr := range store.List() {
+		usr := workerUsername(gr.ID)
+		u, err := user.Lookup(usr)
+		if err != nil {
+			continue
+		}
+		uid, uerr := strconv.Atoi(u.Uid)
+		gid, gerr := strconv.Atoi(u.Gid)
+		if uerr != nil || gerr != nil || uid <= 0 {
+			continue
+		}
+		_ = reconcileWorkerToolLinks(workerHome(gr.ID), ownerHome, uid, gid, gr.IsolatedAgents)
+	}
 }

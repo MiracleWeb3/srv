@@ -22,6 +22,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"srv.local/launcher/internal/agents"
+	"srv.local/launcher/internal/clipboard"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/sessionwire"
 )
@@ -51,12 +52,13 @@ func Session(args []string) error {
 		l.Host = "local"
 		f.StringVar(&l.Dir, "dir", "~", "папка")
 		f.StringVar(&l.Agent, "agent", "claude", "агент из реестра сервера")
+		f.StringVar(&l.Name, "name", "", "имя сессии")
 		f.IntVar(&l.Cols, "cols", 0, "колонки")
 		f.IntVar(&l.Rows, "rows", 0, "строки")
 		f.BoolVar(&desktop, "desktop", false, "использовать точные аргументы команды после --")
 		f.BoolVar(&createDir, "mkdir", false, "создать рабочую папку при необходимости")
 		jsonOutput = f.Bool("json", false, "JSON")
-	case "attach", "kill", "shell", "restart", "share", "unshare":
+	case "attach", "kill", "shell", "restart", "share", "unshare", "rename":
 		if len(args) == 0 || !sessionID.MatchString(args[0]) {
 			return errors.New("требуется ID из srv session list")
 		}
@@ -65,13 +67,18 @@ func Session(args []string) error {
 			f.IntVar(&l.Cols, "cols", 0, "колонки")
 			f.IntVar(&l.Rows, "rows", 0, "строки")
 		}
+		if verb == "rename" {
+			f.StringVar(&l.Name, "name", "", "новое имя сессии")
+		}
 	default:
 		return fmt.Errorf("неизвестная команда session %q", verb)
 	}
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	if f.NArg() != 0 && (verb != "create" || !desktop) {
+	if verb == "rename" && l.Name == "" && f.NArg() > 0 {
+		l.Name = strings.Join(f.Args(), " ")
+	} else if f.NArg() != 0 && (verb != "create" || !desktop) {
 		return errors.New("лишние аргументы srv session")
 	}
 	if err := ensureSessionDaemon(); err != nil {
@@ -92,7 +99,11 @@ func Session(args []string) error {
 			return encode.Encode(rows)
 		}
 		for _, row := range rows {
-			fmt.Printf("%s  %s  %s\n", row.ID, row.Agent, row.Dir)
+			if row.Name != "" {
+				fmt.Printf("%s  %s  %s  %s\n", row.ID, row.Name, row.Agent, row.Dir)
+			} else {
+				fmt.Printf("%s  %s  %s\n", row.ID, row.Agent, row.Dir)
+			}
 		}
 		return nil
 	case "create":
@@ -111,6 +122,8 @@ func Session(args []string) error {
 		return localCall(http.MethodPost, "sessions/"+id+"/"+verb, struct{}{}, nil)
 	case "share", "unshare":
 		return localCall(http.MethodPost, "sessions/"+id+"/visibility", map[string]bool{"shared": verb == "share"}, nil)
+	case "rename":
+		return localCall(http.MethodPost, "sessions/"+id+"/name", map[string]string{"name": l.Name}, nil)
 	default:
 		return attachFramed(id, l.Cols, l.Rows, os.Stdin, os.Stdout)
 	}
@@ -317,6 +330,9 @@ func writeDesktopFrame(out io.Writer, f frame) error {
 		prefix.WriteString(strings.Repeat("\x1b[2K\r\n", max(0, f.Rows-1)))
 	}
 	prefix.WriteString(data)
+	if f.Clipboard != "" {
+		prefix.WriteString(clipboard.OSC52(f.Clipboard))
+	}
 	_, err := io.WriteString(out, prefix.String())
 	return err
 }

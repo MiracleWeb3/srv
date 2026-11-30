@@ -27,6 +27,9 @@ type Server struct {
 	Host        string    `yaml:"host"`
 	URL         string    `yaml:"url,omitempty"`
 	Token       string    `yaml:"token,omitempty"`
+	Mode        string    `yaml:"mode,omitempty"`
+	OS          string    `yaml:"os,omitempty"`
+	Arch        string    `yaml:"arch,omitempty"`
 	Group       string    `yaml:"group,omitempty"`
 	Color       string    `yaml:"color"`
 	Dir         string    `yaml:"dir,omitempty"`
@@ -216,7 +219,7 @@ func decode(b []byte) (Config, error) {
 	seen := map[string]bool{}
 	for i := range c.Servers {
 		h := &c.Servers[i]
-		if !Alias.MatchString(h.Host) || seen[strings.ToLower(h.Host)] || !rgb.MatchString(h.Color) || !Valid(h.Dir) || !Valid(h.Group) {
+		if !Alias.MatchString(h.Host) || seen[strings.ToLower(h.Host)] || !rgb.MatchString(h.Color) || !Valid(h.Dir) || !Valid(h.Group) || !Valid(h.Mode) || !Valid(h.OS) || !Valid(h.Arch) {
 			return c, fmt.Errorf("проверьте алиас, цвет, группу и уникальность %q", h.Host)
 		}
 		if h.URL != "" && !validNodeURL(h.URL) {
@@ -301,7 +304,148 @@ func Load(path string) (Config, error) {
 	return decode(b)
 }
 
-// Mutate the latest syntax tree under a lock so parallel cockpit windows preserve
+// DefaultPresets returns the built-in agent preset list plus a clean shell.
+func DefaultPresets() []Preset {
+	out := make([]Preset, 0, len(agents.Defaults())+1)
+	for _, a := range agents.Defaults() {
+		out = append(out, Preset{Name: a.Name, Command: a.Command})
+	}
+	return append(out, Preset{Name: "Shell"})
+}
+
+// LoadOrEmpty loads config.yaml or returns a valid empty-fleet Config when the
+// file does not exist yet (for first-run desktop/panel onboarding).
+func LoadOrEmpty(path string) (Config, error) {
+	c, err := Load(path)
+	if os.IsNotExist(err) {
+		return Config{
+			CopyOnSelect: true,
+			Persistent:   true,
+			Theme:        Themes[0],
+			Presets:      DefaultPresets(),
+		}, nil
+	}
+	return c, err
+}
+
+// UpsertServer adds or updates any server entry (HTTPS node, user-node, or SSH host)
+// in config.yaml, creating the file with 0600 permissions if it does not exist yet.
+func UpsertServer(path string, srv Server) error {
+	srv.Host = strings.TrimSpace(srv.Host)
+	srv.URL = strings.TrimRight(strings.TrimSpace(srv.URL), "/")
+	srv.Token = strings.TrimSpace(srv.Token)
+	srv.Mode = strings.TrimSpace(srv.Mode)
+	srv.OS = strings.TrimSpace(srv.OS)
+	srv.Arch = strings.TrimSpace(srv.Arch)
+	if !Alias.MatchString(srv.Host) {
+		return fmt.Errorf("некорректный алиас %q", srv.Host)
+	}
+	if srv.URL != "" && !validNodeURL(srv.URL) {
+		return fmt.Errorf("некорректный URL узла %q", srv.Host)
+	}
+	if !Valid(srv.Token) || !Valid(srv.Mode) || !Valid(srv.OS) || !Valid(srv.Arch) || !Valid(srv.Group) || !Valid(srv.Dir) {
+		return fmt.Errorf("недопустимые символы в параметрах сервера %q", srv.Host)
+	}
+	if srv.Color != "" && !rgb.MatchString(srv.Color) {
+		return fmt.Errorf("некорректный цвет %q", srv.Color)
+	}
+	return WithLock(path, func() error {
+		b, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			if srv.Color == "" {
+				srv.Color = nodePalette[0]
+			}
+			if srv.Group == "" {
+				srv.Group = "PROD"
+			}
+			fresh := Config{
+				CopyOnSelect: true,
+				Persistent:   true,
+				Theme:        Themes[0],
+				Servers:      []Server{srv},
+				Presets:      DefaultPresets(),
+			}
+			out, err := yaml.Marshal(&fresh)
+			if err != nil {
+				return err
+			}
+			if _, err := decode(out); err != nil {
+				return err
+			}
+			return Atomic(path, out)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := decode(b); err != nil {
+			return err
+		}
+		var doc yaml.Node
+		if err := yaml.Unmarshal(b, &doc); err != nil {
+			return err
+		}
+		if len(doc.Content) == 0 {
+			return errors.New("пустой конфиг")
+		}
+		list := field(doc.Content[0], "servers")
+		updated := false
+		for _, node := range list.Content {
+			if node.Kind != yaml.MappingNode {
+				continue
+			}
+			hostNode := lookupField(node, "host")
+			if hostNode == nil || !strings.EqualFold(hostNode.Value, srv.Host) {
+				continue
+			}
+			for _, kv := range [][2]string{
+				{"host", srv.Host},
+				{"url", srv.URL},
+				{"token", srv.Token},
+				{"mode", srv.Mode},
+				{"os", srv.OS},
+				{"arch", srv.Arch},
+				{"group", srv.Group},
+				{"color", srv.Color},
+			} {
+				if kv[1] != "" {
+					if err := field(node, kv[0]).Encode(kv[1]); err != nil {
+						return err
+					}
+				}
+			}
+			if srv.WebSessions {
+				if err := field(node, "web_sessions").Encode(true); err != nil {
+					return err
+				}
+			}
+			updated = true
+			break
+		}
+		if !updated {
+			if srv.Color == "" {
+				srv.Color = nodePalette[len(list.Content)%len(nodePalette)]
+			}
+			if srv.Group == "" {
+				srv.Group = "PROD"
+			}
+			var n yaml.Node
+			if err := n.Encode(srv); err != nil {
+				return err
+			}
+			list.Content = append(list.Content, &n)
+		}
+		out, err := yaml.Marshal(&doc)
+		if err != nil {
+			return err
+		}
+		if _, err := decode(out); err != nil {
+			return err
+		}
+		return Atomic(path, out)
+	})
+}
+
+// Edit mutates the latest syntax tree under a lock so parallel cockpit windows preserve
 // each other's additions, unrelated fields and hand-written YAML comments.
 func Edit(path string, server *Server, theme string) (Config, error) {
 	return mutate(path, func(root *yaml.Node) error {
@@ -316,6 +460,35 @@ func Edit(path string, server *Server, theme string) (Config, error) {
 		if theme != "" {
 			return field(root, "theme").Encode(theme)
 		}
+		return nil
+	})
+}
+
+// RemoveServer deletes a server entry by alias while keeping at least one server.
+func RemoveServer(path, host string) (Config, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return Config{}, errors.New("не указан алиас сервера")
+	}
+	return mutate(path, func(root *yaml.Node) error {
+		list := field(root, "servers")
+		idx := -1
+		for i, node := range list.Content {
+			if node.Kind != yaml.MappingNode {
+				continue
+			}
+			if hn := lookupField(node, "host"); hn != nil && hn.Value == host {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("сервер %s отсутствует в конфиге", host)
+		}
+		if len(list.Content) <= 1 {
+			return errors.New("нельзя удалить последний сервер — сначала добавьте другой")
+		}
+		list.Content = slices.Delete(list.Content, idx, idx+1)
 		return nil
 	})
 }
@@ -430,6 +603,7 @@ func UpsertNode(path string, srv Server) error {
 			for _, a := range agents.Defaults() {
 				fresh.Presets = append(fresh.Presets, Preset{Name: a.Name, Command: a.Command})
 			}
+			fresh.Presets = append(fresh.Presets, Preset{Name: "Shell"})
 			out, err := yaml.Marshal(&fresh)
 			if err != nil {
 				return err

@@ -13,6 +13,8 @@ import (
 	"srv.local/launcher/internal/diagnostic"
 	"srv.local/launcher/internal/launcher"
 	"srv.local/launcher/internal/nodeclient"
+	"srv.local/launcher/internal/onboard"
+	"srv.local/launcher/internal/panel"
 	"srv.local/launcher/internal/ptyio"
 	"srv.local/launcher/internal/setup"
 	"srv.local/launcher/internal/ssh"
@@ -39,11 +41,20 @@ func run(args []string) (int, error) {
 		return 0, web.Deploy(args)
 	case "deploy-node":
 		return 0, web.DeployNode(args)
+	case "add-server":
+		return 0, onboard.RunCLI(args, os.Stdout)
+	case "panel":
+		return 0, panel.RunCLI(args)
 	case "update":
 		return 0, updater.RunManual(os.Stdout)
 	case "join":
 		return 0, nodeclient.Join(args, config.DefaultPath(), os.Stdout)
 	case "access":
+		for _, a := range args {
+			if a == "--web" || a == "-web" {
+				return 0, panel.RunCLI(nil)
+			}
+		}
 		if host, explicitUI, tui := parseAccessTUI(args); tui {
 			tty := term.IsTerminal(os.Stdin.Fd()) && term.IsTerminal(os.Stdout.Fd())
 			if tty {
@@ -181,9 +192,12 @@ func run(args []string) (int, error) {
 		if len(args) == 1 && args[0] == "--grid" {
 			return ui.RunBoard(c, path)
 		}
+		if len(args) == 1 && args[0] == "--tab" {
+			return ui.RunTab(c, path)
+		}
 		return ui.Run(c, path, false)
 	case "--help", "-h":
-		fmt.Println("srv [start] [-- command ...] · init · join <link> [--alias name] · access [ui|list|add|set|pause|resume|kick|rotate|rm] · session list|create|attach|kill · web [setup|pair|ls|new|attach|close] · deploy-web HOST · deploy-node HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
+		fmt.Println("srv [start] [-- command ...] · panel [--listen 127.0.0.1:0] · add-server [user@]host[:port] · init · join <link> [--alias name] · access [ui|--web|list|add|set|pause|resume|kick|rotate|rm] · session list|create|rename|attach|kill · web [setup|pair|ls|new|rename|attach|close] · deploy-web HOST · deploy-node HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
 		return 0, nil
 	}
 	return 1, errors.New("использование: srv [start]")
@@ -219,7 +233,6 @@ func parseAccessTUI(args []string) (host string, explicitUI, ok bool) {
 	return "", false, false
 }
 func main() {
-	updater.MaybeSelfUpdate(os.Args[1:])
 	code, e := run(os.Args[1:])
 	if e != nil {
 		fmt.Fprintln(os.Stderr, "srv:", e)

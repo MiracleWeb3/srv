@@ -1,0 +1,1216 @@
+use anyhow::{anyhow, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+use url::Url;
+
+use crate::config::Server;
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct AgentInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CatalogResponse {
+    #[serde(default)]
+    pub hosts: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub agents: Vec<AgentInfo>,
+    #[serde(default)]
+    pub personal: bool,
+    #[serde(default, rename = "canInvite")]
+    pub can_invite: bool,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default, rename = "isAdmin")]
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub cols: usize,
+    #[serde(default)]
+    pub rows: usize,
+    #[serde(default)]
+    pub worker: String,
+    #[serde(default)]
+    pub started: i64,
+    #[serde(default)]
+    pub updated: i64,
+    #[serde(default)]
+    pub exited: bool,
+    #[serde(default)]
+    pub shell: bool,
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub can_share: bool,
+    #[serde(default)]
+    pub share_read_only: bool,
+    #[serde(default)]
+    pub preview: Vec<String>,
+    #[serde(default)]
+    pub waiting: bool,
+    #[serde(default)]
+    pub revision: String,
+}
+
+impl SessionInfo {
+    pub fn display_title(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.trim().to_string();
+        }
+        let folder = self.short_dir();
+        if !folder.is_empty() && folder != "~" {
+            return folder;
+        }
+        if !self.agent.is_empty() {
+            return self.agent.clone();
+        }
+        self.id.chars().take(8).collect()
+    }
+
+    pub fn short_dir(&self) -> String {
+        let d = self.dir.trim().trim_end_matches('/');
+        if d.is_empty() || d == "/" {
+            return if d == "/" { "/".into() } else { "~".into() };
+        }
+        d.rsplit('/').next().unwrap_or(d).to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateSessionReq {
+    pub host: String,
+    pub dir: String,
+    pub agent: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub cols: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub rows: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub create_dir: bool,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FileEntry {
+    pub name: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub mod_time: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FileListing {
+    pub path: String,
+    pub parent: String,
+    #[serde(default)]
+    pub entries: Vec<FileEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FilePreview {
+    pub path: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub mod_time: i64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default)]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FileWriteResp {
+    pub path: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub mod_time: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum FileWatchEvent {
+    Connected { live_ws: bool },
+    Change(FilePreview),
+    Deleted(#[allow(dead_code)] String),
+    Error(String),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FileUploadResp {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub size: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FolderListing {
+    pub path: String,
+    #[serde(default)]
+    pub parent: String,
+    #[serde(default)]
+    pub dirs: Vec<String>,
+    #[serde(default)]
+    pub missing: bool,
+    #[serde(default)]
+    pub suggestion: String,
+    #[serde(default)]
+    pub can_create: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SystemStats {
+    #[serde(default)]
+    pub load1: f64,
+    #[serde(default)]
+    pub cpu_cores: i32,
+    #[serde(default)]
+    pub mem_used_mb: u64,
+    #[serde(default)]
+    pub mem_total_mb: u64,
+    #[serde(default)]
+    pub disk_used_gb: f64,
+    #[serde(default)]
+    pub disk_total_gb: f64,
+    #[serde(default)]
+    pub uptime_sec: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct WorkerStats {
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub cpu_usec: u64,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub uid: i32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GrantView {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub token_version: i32,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub allow_desktop: bool,
+    #[serde(default)]
+    pub allow_web: bool,
+    #[serde(default)]
+    pub allow_shell: bool,
+    #[serde(default)]
+    pub allowed_agents: Option<Vec<String>>,
+    #[serde(default)]
+    pub isolated_agents: Vec<String>,
+    #[serde(default)]
+    pub allowed_dirs: Vec<String>,
+    #[serde(default)]
+    pub max_sessions: i32,
+    #[serde(default)]
+    pub memory_mb: i32,
+    #[serde(default)]
+    pub cpu_percent: i32,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default)]
+    pub join_cmd: String,
+    #[serde(default)]
+    pub install_cmd: String,
+    #[serde(default)]
+    pub install_win_cmd: String,
+    #[serde(default)]
+    pub sessions: i32,
+    #[serde(default)]
+    pub stats: Option<WorkerStats>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateGrantReq {
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    pub read_only: bool,
+    pub allow_desktop: bool,
+    pub allow_web: bool,
+    pub allow_shell: bool,
+    pub allowed_agents: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub isolated_agents: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_dirs: Vec<String>,
+    pub max_sessions: i32,
+    pub memory_mb: i32,
+    pub cpu_percent: i32,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PatchGrantReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_desktop: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_web: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_shell: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_agents: Option<Option<Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated_agents: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_dirs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamFrame {
+    #[serde(default)]
+    pub r#type: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub snapshot: bool,
+    #[serde(default)]
+    pub history: Vec<String>,
+    #[serde(default)]
+    pub data: String,
+    #[serde(default)]
+    pub clipboard: String,
+    #[serde(default)]
+    pub cols: usize,
+    #[serde(default)]
+    pub rows: usize,
+    #[serde(default)]
+    pub exited: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum TerminalStreamEvent {
+    Connected,
+    Frame(StreamFrame),
+    LatencyMs(u32),
+    Disconnected(String),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum TerminalOutbound {
+    RawBytes(Vec<u8>),
+    TextJson(String),
+    Close,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum NodeEvent {
+    Connected,
+    Sessions(Vec<SessionInfo>),
+    Grants(Vec<GrantView>),
+    Disconnected(String),
+}
+
+#[derive(Clone)]
+pub struct NodeClient {
+    http: reqwest::Client,
+    base_url: Arc<String>,
+    ws_base: Arc<String>,
+    token: Arc<String>,
+    #[allow(dead_code)]
+    host: Arc<String>,
+}
+
+impl NodeClient {
+    pub fn new(server: &Server) -> Result<Self> {
+        if !server.is_node() {
+            return Err(anyhow!("server {} is not an HTTPS node", server.host));
+        }
+        let http = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("failed to build HTTP/2 client")?;
+        Ok(Self {
+            http,
+            base_url: Arc::new(server.base_url()),
+            ws_base: Arc::new(server.ws_base_url()),
+            token: Arc::new(server.token.trim().to_string()),
+            host: Arc::new(server.host.clone()),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    #[allow(dead_code)]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    fn ws_url(&self, path: &str) -> String {
+        format!("{}{}", self.ws_base, path)
+    }
+
+    fn auth_header(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
+    async fn check_error(resp: reqwest::Response) -> Result<reqwest::Response> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let msg = body.trim();
+        if msg.is_empty() {
+            Err(anyhow!("HTTP {}", status.as_u16()))
+        } else {
+            Err(anyhow!("HTTP {}: {}", status.as_u16(), msg))
+        }
+    }
+
+    pub async fn catalog(&self) -> Result<CatalogResponse> {
+        let resp = self
+            .http
+            .get(self.url("/api/catalog"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    #[allow(dead_code)]
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
+        let resp = self
+            .http
+            .get(self.url("/api/sessions?preview=1"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn create_session(&self, req: &CreateSessionReq) -> Result<SessionInfo> {
+        let resp = self
+            .http
+            .post(self.url("/api/sessions"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn rename_session(&self, id: &str, name: &str) -> Result<SessionInfo> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/sessions/{id}/name")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body { name })
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn close_session(&self, id: &str) -> Result<()> {
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/sessions/{id}/close")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        Self::check_error(resp).await?;
+        Ok(())
+    }
+
+    pub async fn resize_session(&self, id: &str, cols: usize, rows: usize) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body {
+            #[serde(rename = "Cols")]
+            cols: usize,
+            #[serde(rename = "Rows")]
+            rows: usize,
+        }
+        let cols = cols.clamp(20, 240);
+        let rows = rows.clamp(6, 240);
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/sessions/{id}/resize")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body { cols, rows })
+            .send()
+            .await?;
+        Self::check_error(resp).await?;
+        Ok(())
+    }
+
+    pub async fn upload_image(&self, id: &str, bytes: Vec<u8>, content_type: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Resp {
+            path: String,
+        }
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/sessions/{id}/png")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        let out: Resp = resp.json().await?;
+        Ok(out.path)
+    }
+
+    pub async fn list_files(&self, path: &str, hidden: bool) -> Result<FileListing> {
+        let mut url = Url::parse(&self.url("/api/files"))?;
+        {
+            let mut q = url.query_pairs_mut();
+            if !path.is_empty() {
+                q.append_pair("path", path);
+            }
+            if hidden {
+                q.append_pair("hidden", "1");
+            }
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn preview_file(&self, path: &str) -> Result<FilePreview> {
+        let mut url = Url::parse(&self.url("/api/files/preview"))?;
+        url.query_pairs_mut().append_pair("path", path);
+        let resp = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn write_file(
+        &self,
+        path: &str,
+        content: &str,
+        expected_mod_time: i64,
+    ) -> Result<FileWriteResp> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            content: &'a str,
+            #[serde(skip_serializing_if = "is_zero_i64")]
+            expected_mod_time: i64,
+        }
+        let mut url = Url::parse(&self.url("/api/files/write"))?;
+        url.query_pairs_mut().append_pair("path", path);
+        let resp = self
+            .http
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body {
+                content,
+                expected_mod_time,
+            })
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    /// Watches a remote file in real time via WebSocket `/api/files/watch?path=...`.
+    /// Automatically falls back to lightweight 1.2s `/api/files/preview` polling if
+    /// the server doesn't expose `/api/files/watch` yet.
+    pub fn spawn_file_watch(
+        &self,
+        rt: &tokio::runtime::Handle,
+        path: String,
+    ) -> (
+        mpsc::UnboundedSender<()>,
+        mpsc::UnboundedReceiver<FileWatchEvent>,
+    ) {
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<()>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<FileWatchEvent>();
+        let client = self.clone();
+
+        rt.spawn(async move {
+            let mut ws_url = match Url::parse(&client.ws_url("/api/files/watch")) {
+                Ok(u) => u,
+                Err(e) => {
+                    let _ = ev_tx.send(FileWatchEvent::Error(e.to_string()));
+                    return;
+                }
+            };
+            ws_url.query_pairs_mut().append_pair("path", &path);
+            let auth = client.auth_header();
+
+            let mut req = match ws_url.as_str().into_client_request() {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = ev_tx.send(FileWatchEvent::Error(e.to_string()));
+                    return;
+                }
+            };
+            if let Ok(hv) = HeaderValue::from_str(&auth) {
+                req.headers_mut().insert("Authorization", hv);
+            }
+
+            if let Ok((ws_stream, _)) =
+                tokio_tungstenite::connect_async_with_config(req, None, true).await
+            {
+                let _ = ev_tx.send(FileWatchEvent::Connected { live_ws: true });
+                let (mut write, mut read) = ws_stream.split();
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.recv() => {
+                            let _ = write.send(Message::Close(None)).await;
+                            return;
+                        }
+                        msg = read.next() => {
+                            match msg {
+                                Some(Ok(Message::Text(txt))) => {
+                                    #[derive(Deserialize)]
+                                    struct RawEv {
+                                        #[serde(default)]
+                                        r#type: String,
+                                        #[serde(default)]
+                                        path: String,
+                                        #[serde(default)]
+                                        size: i64,
+                                        #[serde(default)]
+                                        mod_time: i64,
+                                        #[serde(default)]
+                                        truncated: bool,
+                                        #[serde(default)]
+                                        binary: bool,
+                                        #[serde(default)]
+                                        content: String,
+                                    }
+                                    if let Ok(ev) = serde_json::from_str::<RawEv>(&txt) {
+                                        if ev.r#type == "deleted" {
+                                            if ev_tx.send(FileWatchEvent::Deleted(ev.path)).is_err() {
+                                                return;
+                                            }
+                                        } else if ev_tx.send(FileWatchEvent::Change(FilePreview {
+                                            path: if ev.path.is_empty() { path.clone() } else { ev.path },
+                                            size: ev.size,
+                                            mod_time: ev.mod_time,
+                                            truncated: ev.truncated,
+                                            binary: ev.binary,
+                                            content: ev.content,
+                                        })).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Some(Ok(Message::Ping(p))) => {
+                                    let _ = write.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback polling mode (works seamlessly on older servers or if WS drops).
+            let _ = ev_tx.send(FileWatchEvent::Connected { live_ws: false });
+            let mut last_content: Option<String> = None;
+            let mut last_size: i64 = -1;
+            let mut interval = tokio::time::interval(Duration::from_millis(1200));
+            loop {
+                tokio::select! {
+                    _ = stop_rx.recv() => return,
+                    _ = interval.tick() => {
+                        match client.preview_file(&path).await {
+                            Ok(prev) => {
+                                let changed = last_content.as_deref() != Some(prev.content.as_str())
+                                    || prev.size != last_size;
+                                if changed {
+                                    last_size = prev.size;
+                                    last_content = Some(prev.content.clone());
+                                    if ev_tx.send(FileWatchEvent::Change(prev)).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if msg.contains("HTTP 404") {
+                                    let _ = ev_tx.send(FileWatchEvent::Deleted(path.clone()));
+                                } else {
+                                    let _ = ev_tx.send(FileWatchEvent::Error(msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        (stop_tx, ev_rx)
+    }
+
+    pub async fn upload_file(&self, dir: &str, name: &str, data: Vec<u8>) -> Result<FileUploadResp> {
+        let mut url = Url::parse(&self.url("/api/files/upload"))?;
+        url.query_pairs_mut()
+            .append_pair("dir", dir)
+            .append_pair("name", name);
+        let resp = self
+            .http
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .body(data)
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn delete_file(&self, path: &str) -> Result<()> {
+        let mut url = Url::parse(&self.url("/api/files"))?;
+        url.query_pairs_mut().append_pair("path", path);
+        let resp = self
+            .http
+            .delete(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        Self::check_error(resp).await?;
+        Ok(())
+    }
+
+    pub async fn list_dirs(&self, host: &str, path: &str) -> Result<FolderListing> {
+        let mut url = Url::parse(&self.url("/api/dirs"))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("host", if host.is_empty() { "local" } else { host });
+            if !path.is_empty() {
+                q.append_pair("path", path);
+            }
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn system_stats(&self) -> Result<SystemStats> {
+        let resp = self
+            .http
+            .get(self.url("/api/system/stats"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn list_grants(&self) -> Result<Vec<GrantView>> {
+        let resp = self
+            .http
+            .get(self.url("/api/admin/grants"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn create_grant(&self, req: &CreateGrantReq) -> Result<GrantView> {
+        let resp = self
+            .http
+            .post(self.url("/api/admin/grants"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn update_grant(&self, id: &str, req: &PatchGrantReq) -> Result<GrantView> {
+        let resp = self
+            .http
+            .patch(self.url(&format!("/api/admin/grants/{id}")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn rotate_grant(&self, id: &str) -> Result<GrantView> {
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/admin/grants/{id}/rotate")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn kick_grant(&self, id: &str) -> Result<()> {
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/admin/grants/{id}/kick")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        Self::check_error(resp).await?;
+        Ok(())
+    }
+
+    pub async fn delete_grant(&self, id: &str) -> Result<()> {
+        let resp = self
+            .http
+            .delete(self.url(&format!("/api/admin/grants/{id}")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        Self::check_error(resp).await?;
+        Ok(())
+    }
+
+    /// Opens a direct WebSocket stream to `/api/sessions/{id}/stream?v=2&client=desktop&fps=60`.
+    /// Keystrokes are sent as binary WS frames (`Message::Binary`), and flow-control
+    /// acks are emitted automatically for every received `seq`.
+    pub fn spawn_terminal_stream(
+        &self,
+        rt: &tokio::runtime::Handle,
+        session_id: String,
+    ) -> (
+        mpsc::UnboundedSender<TerminalOutbound>,
+        mpsc::UnboundedReceiver<TerminalStreamEvent>,
+    ) {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<TerminalOutbound>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<TerminalStreamEvent>();
+        let ws_url = self.ws_url(&format!(
+            "/api/sessions/{session_id}/stream?v=2&client=desktop&fps=60"
+        ));
+        let auth = self.auth_header();
+
+        rt.spawn(async move {
+            let mut req = match ws_url.into_client_request() {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = ev_tx.send(TerminalStreamEvent::Disconnected(e.to_string()));
+                    return;
+                }
+            };
+            if let Ok(hv) = HeaderValue::from_str(&auth) {
+                req.headers_mut().insert("Authorization", hv);
+            }
+
+            let (ws_stream, _) =
+                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = ev_tx.send(TerminalStreamEvent::Disconnected(e.to_string()));
+                    return;
+                }
+            };
+
+            let _ = ev_tx.send(TerminalStreamEvent::Connected);
+            let (mut write, mut read) = ws_stream.split();
+
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(6));
+            let mut ping_nonce: u64 = 0;
+            let mut pending_ping: Option<(String, Instant)> = None;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    outbound = out_rx.recv() => {
+                        match outbound {
+                            Some(TerminalOutbound::RawBytes(bytes)) => {
+                                if write.send(Message::Binary(bytes.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(TerminalOutbound::TextJson(text)) => {
+                                if write.send(Message::Text(text.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(TerminalOutbound::Close) | None => {
+                                let _ = write.send(Message::Close(None)).await;
+                                break;
+                            }
+                        }
+                    }
+                    _ = ping_interval.tick() => {
+                        ping_nonce += 1;
+                        let nonce = format!("p{ping_nonce}");
+                        pending_ping = Some((nonce.clone(), Instant::now()));
+                        let payload = format!(r#"{{"type":"ping","text":"{nonce}"}}"#);
+                        if write.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    incoming = read.next() => {
+                        match incoming {
+                            Some(Ok(Message::Text(txt))) => {
+                                if let Ok(frame) = serde_json::from_str::<StreamFrame>(&txt) {
+                                    if frame.r#type == "pong" {
+                                        if let Some((ref expected, sent_at)) = pending_ping {
+                                            if *expected == frame.text {
+                                                let ms = sent_at.elapsed().as_millis().min(9999) as u32;
+                                                let _ = ev_tx.send(TerminalStreamEvent::LatencyMs(ms));
+                                                pending_ping = None;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    if frame.r#type == "ping" {
+                                        let pong = format!(r#"{{"type":"pong","text":"{}"}}"#, frame.text);
+                                        let _ = write.send(Message::Text(pong.into())).await;
+                                        continue;
+                                    }
+                                    if frame.seq > 0 {
+                                        let ack = format!(r#"{{"type":"ack","text":"{}"}}"#, frame.seq);
+                                        let _ = write.send(Message::Text(ack.into())).await;
+                                    }
+                                    let exited = frame.exited;
+                                    if ev_tx.send(TerminalStreamEvent::Frame(frame)).is_err() {
+                                        break;
+                                    }
+                                    if exited {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(payload))) => {
+                                let _ = write.send(Message::Pong(payload)).await;
+                            }
+                            Some(Ok(Message::Close(_))) | None => {
+                                break;
+                            }
+                            Some(Err(e)) => {
+                                let _ = ev_tx.send(TerminalStreamEvent::Disconnected(e.to_string()));
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let _ = ev_tx.send(TerminalStreamEvent::Disconnected("closed".into()));
+        });
+
+        (out_tx, ev_rx)
+    }
+
+    /// Spawns a persistent `/api/events` WebSocket listener that pushes session
+    /// and grant snapshots with automatic reconnection.
+    pub fn spawn_events_stream(
+        &self,
+        rt: &tokio::runtime::Handle,
+    ) -> (
+        mpsc::UnboundedSender<()>,
+        mpsc::UnboundedReceiver<NodeEvent>,
+    ) {
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<()>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<NodeEvent>();
+        let ws_url = self.ws_url("/api/events?preview=1");
+        let auth = self.auth_header();
+
+        rt.spawn(async move {
+            let mut backoff_secs = 1u64;
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    return;
+                }
+                let req = ws_url.clone().into_client_request().ok().map(|mut r| {
+                    if let Ok(hv) = HeaderValue::from_str(&auth) {
+                        r.headers_mut().insert("Authorization", hv);
+                    }
+                    r
+                });
+                let Some(req) = req else {
+                    let _ = ev_tx.send(NodeEvent::Disconnected("invalid ws url".into()));
+                    return;
+                };
+
+                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
+                    Ok((ws_stream, _)) => {
+                        backoff_secs = 1;
+                        let _ = ev_tx.send(NodeEvent::Connected);
+                        let (mut write, mut read) = ws_stream.split();
+                        loop {
+                            tokio::select! {
+                                _ = stop_rx.recv() => {
+                                    let _ = write.send(Message::Close(None)).await;
+                                    return;
+                                }
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(txt))) => {
+                                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                                match val.get("type").and_then(|v| v.as_str()) {
+                                                    Some("sessions") => {
+                                                        if let Some(arr) = val.get("sessions") {
+                                                            if let Ok(list) = serde_json::from_value::<Vec<SessionInfo>>(arr.clone()) {
+                                                                if ev_tx.send(NodeEvent::Sessions(list)).is_err() {
+                                                                    return;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Some("grants") => {
+                                                        if let Some(arr) = val.get("grants") {
+                                                            if let Ok(list) = serde_json::from_value::<Vec<GrantView>>(arr.clone()) {
+                                                                if ev_tx.send(NodeEvent::Grants(list)).is_err() {
+                                                                    return;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(p))) => {
+                                            let _ = write.send(Message::Pong(p)).await;
+                                        }
+                                        Some(Ok(Message::Close(_))) | None => break,
+                                        Some(Err(_)) => break,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        let _ = ev_tx.send(NodeEvent::Disconnected("reconnecting".into()));
+                    }
+                    Err(e) => {
+                        let _ = ev_tx.send(NodeEvent::Disconnected(e.to_string()));
+                    }
+                }
+
+                tokio::select! {
+                    _ = stop_rx.recv() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                }
+                backoff_secs = (backoff_secs * 2).min(8);
+            }
+        });
+
+        (stop_tx, ev_rx)
+    }
+}
+
+pub fn find_srv_binary() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        let local_bin = PathBuf::from(home).join(".local/bin/srv");
+        if local_bin.is_file() {
+            return local_bin;
+        }
+    }
+    PathBuf::from("srv")
+}
+
+#[derive(Debug, Clone)]
+pub enum OnboardOutput {
+    Line(String),
+    Finished(Result<(), String>),
+}
+
+/// Invokes the local `srv add-server` CLI cleanly without duplicating Go onboarding logic.
+pub fn spawn_add_server(
+    rt: &tokio::runtime::Handle,
+    target: String,
+    alias: String,
+    domain: String,
+    mode: String,
+) -> mpsc::UnboundedReceiver<OnboardOutput> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    rt.spawn(async move {
+        let bin = find_srv_binary();
+        let mut args = vec!["add-server".to_string()];
+        if !alias.trim().is_empty() {
+            args.push("--alias".into());
+            args.push(alias.trim().into());
+        }
+        if !domain.trim().is_empty() {
+            args.push("--domain".into());
+            args.push(domain.trim().into());
+        }
+        if !mode.trim().is_empty() {
+            args.push("--mode".into());
+            args.push(mode.trim().into());
+        }
+        args.push(target.trim().into());
+
+        let _ = tx.send(OnboardOutput::Line(format!(
+            "$ {} {}",
+            bin.display(),
+            args.join(" ")
+        )));
+
+        let mut child = match Command::new(&bin)
+            .args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(OnboardOutput::Finished(Err(format!(
+                    "failed to launch {}: {e}",
+                    bin.display()
+                ))));
+                return;
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let tx_out = tx.clone();
+        let out_task = tokio::spawn(async move {
+            if let Some(s) = stdout {
+                let mut lines = BufReader::new(s).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = tx_out.send(OnboardOutput::Line(line));
+                }
+            }
+        });
+        let tx_err = tx.clone();
+        let err_task = tokio::spawn(async move {
+            if let Some(s) = stderr {
+                let mut lines = BufReader::new(s).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = tx_err.send(OnboardOutput::Line(line));
+                }
+            }
+        });
+
+        let status = child.wait().await;
+        let _ = out_task.await;
+        let _ = err_task.await;
+
+        match status {
+            Ok(st) if st.success() => {
+                let _ = tx.send(OnboardOutput::Finished(Ok(())));
+            }
+            Ok(st) => {
+                let _ = tx.send(OnboardOutput::Finished(Err(format!(
+                    "srv add-server exited with status {}",
+                    st.code().unwrap_or(-1)
+                ))));
+            }
+            Err(e) => {
+                let _ = tx.send(OnboardOutput::Finished(Err(e.to_string())));
+            }
+        }
+    });
+    rx
+}

@@ -1,7 +1,11 @@
 'use strict';
 const defaultSnippets=['/compact','/clear','Проверь ошибки','git diff'];
 const sending=new Set(), uploading=new Set();
-let live=false,modelMenu=false;
+const wsEncoder=new TextEncoder();
+const fastImageTypes=new Set(['image/png','image/jpeg','image/webp']);
+const attachmentThumbUrls=new Map();
+let live=false,modelMenu=false,lastDraftVal=null;
+let draftSaveTimer=null,draftPendingId='',draftPendingVal='';
 const slashCommands={
   claude:['/model','/compact','/clear','/resume','/status','/login','/help','/exit'],
   codex:['/model','/compact','/clear','/resume','/status','/help','/exit'],
@@ -13,6 +17,31 @@ function noAutocorrect(el){
   el.setAttribute('autocomplete','off');el.spellcheck=false;
   return el;
 }
+function revokeThumbUrl(id){
+  const prev=attachmentThumbUrls.get(id);
+  if(prev){URL.revokeObjectURL(prev);attachmentThumbUrls.delete(id)}
+}
+function flushDraftSave(){
+  clearTimeout(draftSaveTimer);draftSaveTimer=null;
+  if(draftPendingId){
+    save('draft:'+draftPendingId,draftPendingVal);
+    draftPendingId='';
+  }
+}
+function cancelDraftSave(id){
+  if(draftPendingId===id){
+    clearTimeout(draftSaveTimer);draftSaveTimer=null;
+    draftPendingId='';
+  }
+}
+function scheduleDraftSave(id,val){
+  if(!id)return;
+  if(draftPendingId && draftPendingId!==id)flushDraftSave();
+  draftPendingId=id;draftPendingVal=val;
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer=setTimeout(flushDraftSave,400);
+}
+window.addEventListener('pagehide',flushDraftSave);
 function agentID(){
   const s=current();
   if(!s || s.shell)return '';
@@ -22,11 +51,13 @@ function rawInput(text){
   if(current()?.read_only || ended() || !linkReady || socket?.readyState!==WebSocket.OPEN||socket.bufferedAmount>262144){
     notice('Нет связи с терминалом');return false;
   }
-  socket.send(JSON.stringify({type:'raw',text}));return true;
+  socket.send(wsEncoder.encode(text));return true;
 }
 function sendSlash(text){
   if(!rawInput(text+'\r'))return;
-  modelMenu=false;$('draft').value='';rememberDraft();
+  modelMenu=false;$('draft').value='';
+  if(active){cancelDraftSave(active);save('draft:'+active,'')}
+  composeState();
 }
 function showSlashMenu(){
   const el=$('slash-menu'),draft=$('draft'),id=agentID(),token=draft.value;
@@ -48,32 +79,41 @@ function showSlashMenu(){
 }
 function setLive(on){
   const d=$('draft');
+  flushDraftSave();
   if(on && active)save('draft:'+active,d.value);
   live=on;modelMenu=false;d.value=on?'':prefs('draft:'+active,'');
   d.placeholder=on?'Ввод в терминал…':'Сообщение агенту…';
   $('live-toggle').setAttribute('aria-pressed',String(on));
+  lastDraftVal=null;
   composeState();
 }
 function composeState(){
   const id=active, file=id && prefs('attachment:'+id,null);
   $('attachment').hidden=!file || live;
-  if(file){$('thumb').src=file.thumb;$('filename').textContent=file.name}
-  else $('thumb').removeAttribute('src');
-  const hasText=!!($('draft').value || file);
+  if(file){
+    const validThumb=file.thumb && (!file.thumb.startsWith('blob:') || attachmentThumbUrls.get(id)===file.thumb);
+    if(validThumb)$('thumb').src=file.thumb;
+    else $('thumb').removeAttribute('src');
+    $('filename').textContent=file.name;
+  }else $('thumb').removeAttribute('src');
+  const draft=$('draft');
+  const hasText=!!(draft.value || file);
   $('send').setAttribute('aria-label',hasText?'Отправить':'Enter');
   $('send').disabled=!id || ended() || sending.has(id) || uploading.has(id);
   $('upload').disabled=!id || uploading.has(id) || ended() || live;
   $('slash-toggle').hidden=!live&&!slashCommands[agentID()];
   showSlashMenu();
-  const draft=$('draft');
-  draft.style.height='auto';draft.style.height=draft.scrollHeight+'px';
+  if(draft.value!==lastDraftVal){
+    lastDraftVal=draft.value;
+    draft.style.height='auto';draft.style.height=draft.scrollHeight+'px';
+  }
 }
 function loadComposer(){
   setLive(false);
   setPad(false);
 }
 function rememberDraft(){
-  if(active && !live) save('draft:'+active,$('draft').value);
+  if(active && !live) scheduleDraftSave(active,$('draft').value);
   composeState();
 }
 function showSnippets(open){
@@ -97,6 +137,9 @@ function editSnippets(){
   })]);
 }
 async function readPicture(file){
+  if(fastImageTypes.has(file.type) && file.size<=8*1024*1024){
+    return {png:file,thumb:URL.createObjectURL(file),isBlobUrl:true};
+  }
   const img=new Image(), reader=new FileReader();
   const loaded=new Promise((ok,fail)=>{
     reader.onload=()=>{img.src=reader.result};reader.onerror=fail;
@@ -115,15 +158,53 @@ async function readPicture(file){
     png=await new Promise(resolve=>canvasAt(2600).toBlob(resolve,'image/png'));
   }
   if(!png)throw Error('Не удалось подготовить изображение');
-  return {png,thumb:canvasAt(96).toDataURL('image/jpeg',.75)};
+  return {png,thumb:canvasAt(96).toDataURL('image/jpeg',.75),isBlobUrl:false};
 }
 async function attachFile(file,id){
   if(!file || !id || uploading.has(id))return;
   uploading.add(id);composeState();
   try{
-    const {png,thumb}=await readPicture(file);
+    const {png,thumb,isBlobUrl}=await readPicture(file);
     const {path}=await api(target('png',id),png,true);
-    save('attachment:'+id,{path,name:file.name,thumb});
+    revokeThumbUrl(id);
+    if(isBlobUrl)attachmentThumbUrls.set(id,thumb);
+    save('attachment:'+id,{path,name:file.name||'image',thumb});
+  }finally{uploading.delete(id);composeState()}
+}
+function clipboardImage(dt){
+  if(!dt)return null;
+  if(dt.items){
+    for(const item of dt.items){
+      if(item.kind==='file' && item.type && item.type.startsWith('image/')){
+        const f=item.getAsFile();
+        if(f)return f;
+      }
+    }
+  }
+  if(dt.files){
+    for(const f of dt.files){
+      if(f.type && f.type.startsWith('image/'))return f;
+    }
+  }
+  return null;
+}
+async function pasteImageToTerminal(file,id){
+  if(!file || !id || uploading.has(id))return;
+  uploading.add(id);composeState();
+  const t0=performance.now();
+  notice('Загрузка изображения…');
+  try{
+    const payload=(fastImageTypes.has(file.type) && file.size<=8*1024*1024)
+      ? file
+      : (await readPicture(file)).png;
+    const {path}=await api(target('png',id),payload,true);
+    const entry=typeof termPool!=='undefined' ? termPool.get(id) : null;
+    const ws=entry?.socket || (id===active ? socket : null);
+    if(!ws || ws.readyState!==WebSocket.OPEN)throw Error('Нет связи с терминалом');
+    ws.send(wsEncoder.encode(' '+path+' '));
+    const ms=Math.max(1,Math.round(performance.now()-t0));
+    const kb=Math.max(1,Math.round((payload.size||0)/1024));
+    notice('✓ Загружено '+path+' ('+kb+' КБ · '+ms+' мс)');
   }finally{uploading.delete(id);composeState()}
 }
 async function submit(){
@@ -136,8 +217,9 @@ async function submit(){
   try{
     const text=file?[draft,file.path].filter(Boolean).join(' '):draft;
     enqueue(id,text);
+    cancelDraftSave(id);
     save('draft:'+id,'');if(active===id)$('draft').value='';
-    if(file)save('attachment:'+id,null);
+    if(file){revokeThumbUrl(id);save('attachment:'+id,null)}
     await drainQueue();
   }finally{sending.delete(id);composeState()}
 }
@@ -240,11 +322,18 @@ function installComposer(){
   document.addEventListener('pointerdown',e=>{
     if(!e.target.closest('#snippets,#snip-toggle'))showSnippets(false);
   });
+  document.addEventListener('paste',e=>{
+    if(appMode!=='terminal' || dialog.open || !active || ended() || current()?.read_only)return;
+    const img=clipboardImage(e.clipboardData);
+    if(!img)return;
+    e.preventDefault();
+    pasteImageToTerminal(img,active).catch(err=>notice(err.message||'Ошибка загрузки изображения'));
+  });
   $('upload').onclick=()=>$('file').click();
   $('file').onchange=e=>{
     const file=e.target.files[0];e.target.value='';
     attachFile(file,active).catch(e=>notice(e.message));
   };
-  $('remove-file').onclick=()=>{if(active)save('attachment:'+active,null);composeState()};
+  $('remove-file').onclick=()=>{if(active){revokeThumbUrl(active);save('attachment:'+active,null)}composeState()};
   $('send').onclick=()=>submit().catch(e=>notice(e.message));
 }

@@ -1,0 +1,714 @@
+use gpui::{
+    div, prelude::*, px, App, Context, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, SharedString, Window,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+
+use crate::client::{NodeClient, SessionInfo, TerminalOutbound, TerminalStreamEvent};
+use crate::terminal::clipboard::{self, ClipboardPayload};
+use crate::terminal::element::{RowShapeCache, TerminalElement};
+use crate::terminal::emulator::{self, PredictionState, TerminalEmulator, TerminalSnapshot};
+use crate::theme;
+
+pub struct TerminalPane {
+    pub server_host: String,
+    pub session: SessionInfo,
+    client: NodeClient,
+    rt: Handle,
+    emulator: TerminalEmulator,
+    snapshot: Arc<TerminalSnapshot>,
+    prediction: PredictionState,
+    row_cache: Rc<RefCell<RowShapeCache>>,
+    pub font_size: Pixels,
+    out_tx: Option<mpsc::UnboundedSender<TerminalOutbound>>,
+    pub connected: bool,
+    pub exited: bool,
+    pub latency_ms: Option<u32>,
+    pub status_toast: Option<(String, bool)>,
+    pub focus_handle: FocusHandle,
+    pending_resize: Arc<Mutex<Option<(usize, usize)>>>,
+    resize_tx: mpsc::UnboundedSender<(usize, usize)>,
+    pred_sweep_armed: bool,
+}
+
+impl TerminalPane {
+    pub fn new(
+        server_host: String,
+        session: SessionInfo,
+        client: NodeClient,
+        rt: Handle,
+        font_size: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let cols = if session.cols >= 20 { session.cols } else { 100 };
+        let rows = if session.rows >= 6 { session.rows } else { 32 };
+        let mut emulator = TerminalEmulator::new(cols, rows);
+        let snapshot = Arc::new(emulator.snapshot());
+        let focus_handle = cx.focus_handle();
+        let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<(usize, usize)>();
+
+        let mut pane = Self {
+            server_host,
+            session,
+            client,
+            rt,
+            emulator,
+            snapshot,
+            prediction: PredictionState::default(),
+            row_cache: Rc::new(RefCell::new(RowShapeCache::default())),
+            font_size,
+            out_tx: None,
+            connected: false,
+            exited: false,
+            latency_ms: None,
+            status_toast: None,
+            focus_handle,
+            pending_resize: Arc::new(Mutex::new(None)),
+            resize_tx,
+            pred_sweep_armed: false,
+        };
+
+        pane.connect_stream(cx);
+
+        // Debounced resize worker so window drags never spam HTTP resize calls.
+        let resize_client = pane.client.clone();
+        let resize_sid = pane.session.id.clone();
+        let resize_rt = pane.rt.clone();
+        cx.spawn(async move |this, cx| {
+            while let Some(mut target) = resize_rx.recv().await {
+                // Coalesce burst resize events over 60ms.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                while let Ok(newer) = resize_rx.try_recv() {
+                    target = newer;
+                }
+                let (c, r) = target;
+                let changed = this
+                    .update(cx, |pane, cx| {
+                        let c_changed = pane.emulator.resize(c, r);
+                        if c_changed {
+                            pane.snapshot = Arc::new(pane.emulator.snapshot());
+                            cx.notify();
+                        }
+                        c_changed
+                    })
+                    .unwrap_or(false);
+                if changed {
+                    let client = resize_client.clone();
+                    let sid = resize_sid.clone();
+                    resize_rt.spawn(async move {
+                        let _ = client.resize_session(&sid, c, r).await;
+                    });
+                }
+            }
+        })
+        .detach();
+
+        pane
+    }
+
+    pub fn set_font_size(&mut self, size: Pixels, cx: &mut Context<Self>) {
+        if self.font_size != size {
+            self.font_size = size;
+            self.row_cache.borrow_mut().invalidate();
+            cx.notify();
+        }
+    }
+
+    fn arm_prediction_sweep(&mut self, cx: &mut Context<Self>) {
+        if self.pred_sweep_armed {
+            return;
+        }
+        self.pred_sweep_armed = true;
+        let delay_ms = (self.latency_ms.unwrap_or(500) as u64 + 400).max(1000);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(delay_ms))
+                .await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.pred_sweep_armed = false;
+                if pane.prediction.is_active() {
+                    pane.prediction.reconcile(&pane.snapshot, pane.latency_ms);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn update_session_meta(&mut self, info: SessionInfo, cx: &mut Context<Self>) {
+        self.session = info;
+        if self.session.exited {
+            self.exited = true;
+        }
+        cx.notify();
+    }
+
+    fn connect_stream(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.out_tx.take() {
+            let _ = prev.send(TerminalOutbound::Close);
+        }
+        let (out_tx, mut ev_rx) = self
+            .client
+            .spawn_terminal_stream(&self.rt, self.session.id.clone());
+        self.out_tx = Some(out_tx);
+        self.connected = false;
+
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = ev_rx.recv().await {
+                let alive = this.update(cx, |pane, cx| {
+                    match ev {
+                        TerminalStreamEvent::Connected => {
+                            pane.connected = true;
+                        }
+                        TerminalStreamEvent::LatencyMs(ms) => {
+                            pane.latency_ms = Some(ms);
+                        }
+                        TerminalStreamEvent::Frame(frame) => {
+                            pane.connected = true;
+                            if frame.cols >= 20 && frame.rows >= 6 {
+                                pane.emulator.resize(frame.cols, frame.rows);
+                            }
+                            if !frame.data.is_empty() {
+                                pane.emulator.feed_bytes(frame.data.as_bytes());
+                            }
+                            if !frame.clipboard.is_empty() {
+                                let clip = frame.clipboard;
+                                std::thread::spawn(move || {
+                                    let _ = clipboard::write_clipboard_text(&clip);
+                                });
+                            }
+                            if frame.exited {
+                                pane.exited = true;
+                            }
+                            pane.snapshot = Arc::new(pane.emulator.snapshot());
+                            pane.prediction.reconcile(&pane.snapshot, pane.latency_ms);
+                        }
+                        TerminalStreamEvent::Disconnected(reason) => {
+                            pane.connected = false;
+                            if !pane.exited && reason != "closed" {
+                                pane.status_toast = Some((format!("Disconnected: {reason}"), true));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn reconnect(&mut self, cx: &mut Context<Self>) {
+        self.status_toast = Some(("Reconnecting...".into(), false));
+        self.connect_stream(cx);
+        cx.notify();
+    }
+
+    pub fn send_raw_bytes(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() || self.session.read_only {
+            return;
+        }
+        self.emulator.scroll_to_bottom();
+        if let Some(ref tx) = self.out_tx {
+            let _ = tx.send(TerminalOutbound::RawBytes(bytes));
+        }
+    }
+
+    pub fn send_text_and_enter(&mut self, text: &str) {
+        let mut bytes = clipboard::format_paste_bytes(text, self.emulator.bracketed_paste());
+        bytes.push(b'\r');
+        self.send_raw_bytes(bytes);
+    }
+
+    pub fn insert_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let quoted = if path.contains(' ') {
+            format!("'{path}' ")
+        } else {
+            format!("{path} ")
+        };
+        self.send_raw_bytes(quoted.into_bytes());
+        self.set_toast(format!("Inserted {}", path), false, cx);
+    }
+
+    pub fn set_toast(&mut self, msg: String, is_err: bool, cx: &mut Context<Self>) {
+        self.status_toast = Some((msg.clone(), is_err));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(4))
+                .await;
+            let _ = this.update(cx, |pane, cx| {
+                if pane
+                    .status_toast
+                    .as_ref()
+                    .map(|(m, _)| m == &msg)
+                    .unwrap_or(false)
+                {
+                    pane.status_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads system clipboard on a background tokio task:
+    /// - Image -> fast PNG encode -> POST `/api/sessions/{id}/png` -> sends path into terminal via binary WS!
+    /// - Text -> bracketed paste straight into terminal at 0ms latency!
+    pub fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.session.read_only {
+            self.set_toast("Session is read-only".into(), true, cx);
+            return;
+        }
+        let client = self.client.clone();
+        let sid = self.session.id.clone();
+        let bracketed = self.emulator.bracketed_paste();
+        let out_tx = self.out_tx.clone();
+        let rt = self.rt.clone();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel::<Result<Option<String>, String>>();
+
+        rt.spawn(async move {
+            let started = Instant::now();
+            let payload = tokio::task::spawn_blocking(clipboard::read_clipboard)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+
+            match payload {
+                Ok(ClipboardPayload::Image {
+                    png_bytes,
+                    width,
+                    height,
+                }) => {
+                    let kb = (png_bytes.len() + 1023) / 1024;
+                    match client.upload_image(&sid, png_bytes, "image/png").await {
+                        Ok(remote_path) => {
+                            let ms = started.elapsed().as_millis();
+                            if let Some(tx) = out_tx {
+                                let insert = format!("{remote_path} ");
+                                let _ = tx.send(TerminalOutbound::RawBytes(insert.into_bytes()));
+                            }
+                            let _ = res_tx.send(Ok(Some(format!(
+                                "Uploaded {kb} KB ({width}x{height}) in {ms} ms"
+                            ))));
+                        }
+                        Err(e) => {
+                            let _ = res_tx.send(Err(format!("Image upload failed: {e}")));
+                        }
+                    }
+                }
+                Ok(ClipboardPayload::Text(text)) => {
+                    if let Some(tx) = out_tx {
+                        let bytes = clipboard::format_paste_bytes(&text, bracketed);
+                        let _ = tx.send(TerminalOutbound::RawBytes(bytes));
+                    }
+                    let _ = res_tx.send(Ok(None));
+                }
+                Ok(ClipboardPayload::Empty) => {
+                    let _ = res_tx.send(Ok(Some("Clipboard is empty".into())));
+                }
+                Err(e) => {
+                    let _ = res_tx.send(Err(format!("Clipboard error: {e}")));
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = res_rx.await {
+                let _ = this.update(cx, |pane, cx| match result {
+                    Ok(Some(msg)) => pane.set_toast(msg, false, cx),
+                    Ok(None) => {}
+                    Err(err) => pane.set_toast(err, true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn handle_dropped_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        if self.session.read_only || paths.paths().is_empty() {
+            return;
+        }
+        let files: Vec<std::path::PathBuf> = paths.paths().to_vec();
+        let client = self.client.clone();
+        let sid = self.session.id.clone();
+        let dir = self.session.dir.clone();
+        let out_tx = self.out_tx.clone();
+        let rt = self.rt.clone();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+
+        self.set_toast(format!("Uploading {} file(s)...", files.len()), false, cx);
+
+        rt.spawn(async move {
+            let started = Instant::now();
+            let mut uploaded_paths = Vec::new();
+            let mut total_bytes = 0usize;
+
+            for path in files {
+                let bytes = match tokio::fs::read(&path).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = res_tx.send(Err(format!("Read {}: {e}", path.display())));
+                        return;
+                    }
+                };
+                total_bytes += bytes.len();
+                let remote_path = if let Some(mime) = clipboard::detect_image_mime(&bytes) {
+                    match client.upload_image(&sid, bytes, mime).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = res_tx.send(Err(format!("Image upload: {e}")));
+                            return;
+                        }
+                    }
+                } else {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("upload.bin")
+                        .to_string();
+                    match client.upload_file(&dir, &name, bytes).await {
+                        Ok(resp) => resp.path,
+                        Err(e) => {
+                            let _ = res_tx.send(Err(format!("File upload {name}: {e}")));
+                            return;
+                        }
+                    }
+                };
+                uploaded_paths.push(remote_path);
+            }
+
+            if let Some(tx) = out_tx {
+                let joined = uploaded_paths
+                    .iter()
+                    .map(|p| {
+                        if p.contains(' ') {
+                            format!("'{p}'")
+                        } else {
+                            p.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    + " ";
+                let _ = tx.send(TerminalOutbound::RawBytes(joined.into_bytes()));
+            }
+            let kb = (total_bytes + 1023) / 1024;
+            let ms = started.elapsed().as_millis();
+            let _ = res_tx.send(Ok(format!(
+                "Uploaded {} file(s) ({kb} KB) in {ms} ms",
+                uploaded_paths.len()
+            )));
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = res_rx.await {
+                let _ = this.update(cx, |pane, cx| match result {
+                    Ok(msg) => pane.set_toast(msg, false, cx),
+                    Err(err) => pane.set_toast(err, true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let key = ks.key.to_ascii_lowercase();
+        let mods = ks.modifiers;
+
+        // Let workspace-level global shortcuts bubble up untouched.
+        if (mods.control || mods.platform)
+            && !mods.alt
+            && matches!(key.as_str(), "k" | "b" | "d" | "\\" | "n" | "=" | "+" | "-" | "0")
+        {
+            return;
+        }
+        if key == "f1" && !mods.control && !mods.alt && !mods.shift {
+            return;
+        }
+        if (mods.control || mods.platform) && mods.shift && key == "p" {
+            return;
+        }
+        if mods.alt && !mods.control && key == "r" {
+            return;
+        }
+
+        // Ctrl+V or Ctrl+Shift+V (or Cmd+V): native image/text clipboard paste.
+        if (mods.control || mods.platform) && !mods.alt && key == "v" {
+            cx.stop_propagation();
+            self.paste_from_clipboard(cx);
+            return;
+        }
+
+        // Ctrl+Shift+C: copy visible terminal screen text.
+        if (mods.control || mods.platform) && mods.shift && key == "c" {
+            cx.stop_propagation();
+            let text = self.snapshot.plain_lines().join("\n");
+            let _ = clipboard::write_clipboard_text(text.trim_end());
+            self.set_toast("Copied terminal view".into(), false, cx);
+            return;
+        }
+
+        // Shift+PageUp / Shift+PageDown: local scrollback navigation.
+        if mods.shift && key == "pageup" {
+            cx.stop_propagation();
+            self.emulator.scroll_lines(12);
+            self.snapshot = Arc::new(self.emulator.snapshot());
+            cx.notify();
+            return;
+        }
+        if mods.shift && key == "pagedown" {
+            cx.stop_propagation();
+            self.emulator.scroll_lines(-12);
+            self.snapshot = Arc::new(self.emulator.snapshot());
+            cx.notify();
+            return;
+        }
+
+        if let Some(bytes) = emulator::encode_keystroke(
+            &ks.key,
+            ks.key_char.as_deref(),
+            mods.control,
+            mods.alt,
+            mods.shift,
+            self.emulator.app_cursor(),
+        ) {
+            cx.stop_propagation();
+            if !self.session.read_only {
+                if !mods.control && !mods.alt && key == "backspace" {
+                    if self.prediction.predict_backspace(&self.snapshot) {
+                        self.arm_prediction_sweep(cx);
+                        cx.notify();
+                    }
+                } else if !mods.control && !mods.alt && !mods.platform {
+                    let pred_ch = ks
+                        .key_char
+                        .as_deref()
+                        .and_then(|s| {
+                            let mut it = s.chars();
+                            match (it.next(), it.next()) {
+                                (Some(c), None) if !c.is_control() => Some(c),
+                                _ => None,
+                            }
+                        })
+                        .or_else(|| {
+                            if key == "space" {
+                                Some(' ')
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(ch) = pred_ch {
+                        if self.prediction.predict_char(&self.snapshot, ch) {
+                            self.arm_prediction_sweep(cx);
+                            cx.notify();
+                        }
+                    } else {
+                        self.prediction.reset();
+                    }
+                } else {
+                    self.prediction.reset();
+                }
+            }
+            self.send_raw_bytes(bytes);
+        }
+    }
+
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_lines = match event.delta {
+            ScrollDelta::Lines(pt) => (pt.y * 3.0).round() as i32,
+            ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
+        };
+        if delta_lines != 0 {
+            self.emulator.scroll_lines(delta_lines);
+            self.snapshot = Arc::new(self.emulator.snapshot());
+            cx.notify();
+        }
+    }
+}
+
+impl Drop for TerminalPane {
+    fn drop(&mut self) {
+        if let Some(tx) = self.out_tx.take() {
+            let _ = tx.send(TerminalOutbound::Close);
+        }
+    }
+}
+
+impl Focusable for TerminalPane {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for TerminalPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus_handle.is_focused(window);
+        let resize_tx = self.resize_tx.clone();
+        let pending = self.pending_resize.clone();
+
+        let on_resize: Rc<dyn Fn(usize, usize)> = Rc::new(move |cols, rows| {
+            if let Ok(mut guard) = pending.lock() {
+                if *guard != Some((cols, rows)) {
+                    *guard = Some((cols, rows));
+                    let _ = resize_tx.send((cols, rows));
+                }
+            }
+        });
+
+        let term_el = TerminalElement::new(
+            SharedString::from(format!("term-{}", self.session.id)),
+            self.snapshot.clone(),
+            self.prediction.clone(),
+            self.font_size,
+            self.row_cache.clone(),
+            focused,
+            Some(on_resize),
+        );
+
+        let scrolled = self.snapshot.display_offset;
+
+        div()
+            .id(SharedString::from(format!("pane-{}", self.session.id)))
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.focus_handle.focus(window);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.handle_dropped_paths(paths, cx);
+            }))
+            .relative()
+            .flex_1()
+            .size_full()
+            .bg(theme::bg_canvas())
+            .overflow_hidden()
+            .child(term_el)
+            // Scrollback indicator pill (only when scrolled up)
+            .when(scrolled > 0, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .right(px(12.0))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(2.0))
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_widget())
+                        .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
+                        .text_size(px(11.5))
+                        .text_color(theme::ink_primary())
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.emulator.scroll_to_bottom();
+                                this.snapshot = Arc::new(this.emulator.snapshot());
+                                cx.notify();
+                            }),
+                        )
+                        .child(SharedString::from(format!(
+                            "↑ {scrolled} lines · Jump to bottom"
+                        ))),
+                )
+            })
+            // VS Code style bottom-right notification toast
+            .when_some(self.status_toast.clone(), |el, (msg, is_err)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(10.0))
+                        .right(px(12.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(if is_err {
+                            theme::danger_tint()
+                        } else {
+                            theme::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if is_err {
+                            theme::danger()
+                        } else {
+                            theme::border_widget()
+                        })
+                        .text_size(px(12.0))
+                        .text_color(if is_err {
+                            theme::danger()
+                        } else {
+                            theme::ink_primary()
+                        })
+                        .child(SharedString::from(msg)),
+                )
+            })
+            // Disconnected / Exited overlay bar
+            .when(!self.connected || self.exited, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .left(px(12.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(2.0))
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(if self.exited {
+                            theme::border_widget()
+                        } else {
+                            theme::waiting()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(theme::ink_primary())
+                        .child(SharedString::from(if self.exited {
+                            "Session exited"
+                        } else {
+                            "Connecting stream..."
+                        }))
+                        .when(!self.exited, |bar| {
+                            bar.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(2.0))
+                                    .bg(theme::btn_primary_bg())
+                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .text_color(theme::btn_primary_fg())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.reconnect(cx)),
+                                    )
+                                    .child("Retry"),
+                            )
+                        }),
+                )
+            })
+    }
+}

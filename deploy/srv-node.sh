@@ -40,6 +40,10 @@ esac
 units=/etc/systemd/system
 install -d -m 0755 /etc/srv-zones "$units/srv-web.service.d" /run/srv-workers
 
+if ! getent group srv-tools >/dev/null 2>&1; then
+  groupadd --system srv-tools
+fi
+
 for usr in srv-web srv-gate srv-owner-gate; do
   if ! id "$usr" >/dev/null 2>&1; then
     useradd --system --user-group --create-home --home-dir "/var/lib/$usr" --shell /usr/sbin/nologin "$usr"
@@ -111,6 +115,7 @@ After=srv-team-net.service network.target
 Type=simple
 User=srv-u-%i
 Group=srv-u-%i
+SupplementaryGroups=srv-tools
 WorkingDirectory=/home/srv-u-%i
 Delegate=yes
 MemoryAccounting=yes
@@ -118,11 +123,15 @@ CPUAccounting=yes
 Environment=SRV_PTY_CGROUP=1
 Environment=HOME=/home/srv-u-%i
 Environment=SHELL=/bin/bash
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ProtectProc=invisible
 PrivateTmp=yes
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
-InaccessiblePaths=-/root -/var/lib/srv-gate -/var/lib/srv-owner-gate -/var/lib/srv-personal-settings -/opt -/srv/project-archives
+InaccessiblePaths=-/var/lib/srv-gate -/var/lib/srv-owner-gate -/var/lib/srv-personal-settings -/opt -/srv/project-archives
+TemporaryFileSystem=/root:mode=0711
+BindReadOnlyPaths=-/root/.local/bin -/root/.local/lib -/root/.local/share/uv -/root/.local/share/pi-node -/root/.local/share/pi-tools -/root/.agents -/root/.agent -/root/.secrets/claude_code.oauth_token
+BindPaths=-/root/.jcode -/root/.config/jcode -/root/.claude -/root/.claude.json -/root/.codex -/root/.config/codex -/root/.gemini -/root/.config/antigravity -/root/.omc -/root/.config/omc -/root/.omx -/root/.pi -/root/.config/ponytail
 ExecStartPre=+/usr/bin/install -d -o root -g root -m 0755 /run/srv-workers
 ExecStartPre=+/usr/bin/install -d -o srv-u-%i -g srv-gate -m 2750 /run/srv-workers/%i
 ExecStartPre=+/bin/sh -c 'uid=\$(id -u srv-u-%i); /usr/sbin/nft add element inet srv_team_local blocked_uids { "\$uid" } 2>/dev/null || true'
@@ -225,7 +234,16 @@ chmod 0644 \
   "$units/srv-public.service" \
   "$units/srv-team-net.service"
 
+if [ -d /etc/needrestart/conf.d ]; then
+  cat > /etc/needrestart/conf.d/99-srv-no-restart.conf <<'EOF'
+# Do not auto-restart SRV PTY/session services on apt upgrades; restarting them kills live agent PTYs.
+$nrconf{override_rc}{qr(^srv-)} = 0;
+EOF
+  chmod 0644 /etc/needrestart/conf.d/99-srv-no-restart.conf
+fi
+
 systemctl daemon-reload
+"$bin" web sync-tools >/dev/null 2>&1 || true
 systemctl enable srv-team-net.service srv-web.service srv-personal.service srv-public.service >/dev/null
 systemctl restart srv-team-net.service
 systemctl restart srv-web.service

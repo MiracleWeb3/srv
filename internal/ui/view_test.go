@@ -12,6 +12,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/launcher"
+	"srv.local/launcher/internal/sessionwire"
 )
 
 func fixture(t *testing.T) Model {
@@ -251,5 +252,36 @@ func TestAnimatedStepNeverConsumesNextKey(t *testing.T) {
 	m.Update(frameMsg{at: m.motion.transition.Add(151 * time.Millisecond)})
 	if !m.motion.transition.IsZero() {
 		t.Fatal("transition exceeded its duration")
+	}
+}
+
+func TestNewTabWizardUsesTabPlacement(t *testing.T) {
+	m := fixture(t)
+	m.newTab = true
+	m.layout = "Current"
+	m.action(Ref{Area: "cycle-layout"})
+	if m.layout != "Split 65/35" {
+		t.Fatalf("cycle-layout in newTab mode = %q, want Split 65/35", m.layout)
+	}
+	m.action(Ref{Area: "cycle-layout"})
+	if m.layout != "Single" {
+		t.Fatalf("cycle-layout must skip Current in newTab mode, got %q", m.layout)
+	}
+
+	m.step = serverStep
+	sess := Ref{Area: "managed", Host: m.host, Key: "sess-1"}
+	m.sessions[m.host] = serverSessions{rows: []sessionwire.Info{{ID: "sess-1", Dir: "~", Agent: "Agy"}}}
+	m.serverSelection = sess
+	if m.selected() != sess {
+		t.Fatalf("selected = %+v, want %+v", m.selected(), sess)
+	}
+	if cmd := m.advance(); cmd == nil || !m.busy {
+		t.Fatalf("expected managed advance to start attach job, got cmd=%v busy=%v", cmd != nil, m.busy)
+	}
+	// Context menu in newTab mode must offer opening in a new tab without
+	// current-tab/split choices.
+	m.context(sess, 10, 5)
+	if m.modal == nil || len(m.modal.options) != 3 || m.modal.options[0].Target.Area != "attach-tab" || m.modal.options[1].Target.Area != "rename-session" {
+		t.Fatalf("unexpected managed context options in newTab mode: %+v", m.modal)
 	}
 }

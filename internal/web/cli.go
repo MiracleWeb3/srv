@@ -114,6 +114,11 @@ func Run(args []string) error {
 			}
 			fmt.Println(address)
 			return nil
+		case "sync-tools":
+			if len(args) != 1 {
+				return errors.New("srv web sync-tools")
+			}
+			return syncSharedTools(context.Background(), true)
 		case "ls":
 			var rows []Info
 			if e := localCall("GET", "sessions", nil, &rows); e != nil {
@@ -126,6 +131,7 @@ func Run(args []string) error {
 			f.StringVar(&l.Host, "host", "local", "сервер")
 			f.StringVar(&l.Dir, "dir", "~", "каталог")
 			f.StringVar(&l.Agent, "agent", "claude", "агент")
+			f.StringVar(&l.Name, "name", "", "имя сессии")
 			attach := f.Bool("attach", false, "открыть в этом терминале")
 			if e := f.Parse(args[1:]); e != nil {
 				return e
@@ -152,6 +158,12 @@ func Run(args []string) error {
 				return attachSession(args[1])
 			}
 			return localCall("POST", "sessions/"+args[1]+"/close", nil, nil)
+		case "rename":
+			if len(args) < 2 || !sessionID.MatchString(args[1]) {
+				return errors.New("использование: srv web rename ID [имя]")
+			}
+			name := strings.TrimSpace(strings.Join(args[2:], " "))
+			return localCall("POST", "sessions/"+args[1]+"/name", map[string]string{"name": name}, nil)
 		}
 	}
 	f := flag.NewFlagSet("srv web", flag.ContinueOnError)
@@ -347,7 +359,7 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 				return
 			}
 			if !private && z.workerSocket != "" {
-				if r.URL.Path == "/api/catalog" || r.URL.Path == "/api/dirs" || r.URL.Path == "/api/sessions" || r.URL.Path == "/api/visible-sessions" || strings.HasPrefix(r.URL.Path, "/api/sessions/") || strings.HasPrefix(r.URL.Path, "/api/session-access/") {
+				if r.URL.Path == "/api/catalog" || r.URL.Path == "/api/dirs" || r.URL.Path == "/api/files" || strings.HasPrefix(r.URL.Path, "/api/files/") || r.URL.Path == "/api/system/stats" || r.URL.Path == "/api/sessions" || r.URL.Path == "/api/visible-sessions" || strings.HasPrefix(r.URL.Path, "/api/sessions/") || strings.HasPrefix(r.URL.Path, "/api/session-access/") {
 					v := workerViewer(r)
 					r = withViewer(r, v)
 					if !z.personal && v.role == "owner" && r.Header.Get("X-Srv-Share") == "1" {

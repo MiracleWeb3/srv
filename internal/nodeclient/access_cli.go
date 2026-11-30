@@ -120,24 +120,25 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 	fs := flag.NewFlagSet("srv access "+verb, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var (
-		subHost     string
-		jsonOut     bool
-		label       string
-		status      string
-		agentsCSV   string
-		dirsCSV     string
-		shellFlag   bool
-		readOnly    bool
-		desktop     bool
-		web         bool
-		noDesktop   bool
-		noWeb       bool
-		maxSessions int
-		memoryMB    int
-		ramMB       int
-		cpuPct      int
-		purge       bool
-		expiresIn   time.Duration
+		subHost           string
+		jsonOut           bool
+		label             string
+		status            string
+		agentsCSV         string
+		isolatedAgentsCSV string
+		dirsCSV           string
+		shellFlag         bool
+		readOnly          bool
+		desktop           bool
+		web               bool
+		noDesktop         bool
+		noWeb             bool
+		maxSessions       int
+		memoryMB          int
+		ramMB             int
+		cpuPct            int
+		purge             bool
+		expiresIn         time.Duration
 	)
 	fs.StringVar(&subHost, "host", hostAlias, "node alias")
 	boolFlags := map[string]bool{"json": true}
@@ -149,6 +150,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		fs.BoolVar(&jsonOut, "json", false, "JSON")
 		fs.StringVar(&label, "label", "", "label")
 		fs.StringVar(&agentsCSV, "agents", "", "comma-separated agents")
+		fs.StringVar(&isolatedAgentsCSV, "isolated-agents", "", "comma-separated isolated agents")
 		fs.StringVar(&dirsCSV, "dirs", "", "comma-separated dirs")
 		fs.BoolVar(&shellFlag, "shell", false, "allow shell")
 		fs.BoolVar(&readOnly, "read-only", false, "read-only")
@@ -169,6 +171,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		fs.StringVar(&label, "label", "", "label")
 		fs.StringVar(&status, "status", "", "status")
 		fs.StringVar(&agentsCSV, "agents", "", "comma-separated agents")
+		fs.StringVar(&isolatedAgentsCSV, "isolated-agents", "", "comma-separated isolated agents")
 		fs.StringVar(&dirsCSV, "dirs", "", "comma-separated dirs")
 		fs.BoolVar(&shellFlag, "shell", false, "allow shell")
 		fs.BoolVar(&readOnly, "read-only", false, "read-only")
@@ -250,6 +253,9 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 					agentsStr = strings.Join(g.AllowedAgents, ",")
 				}
 			}
+			if len(g.IsolatedAgents) > 0 {
+				agentsStr += " [iso:" + strings.Join(g.IsolatedAgents, ",") + "]"
+			}
 			dirsStr := "~"
 			if len(g.AllowedDirs) > 0 {
 				dirsStr = strings.Join(g.AllowedDirs, ",")
@@ -291,6 +297,9 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if visited["agents"] {
 			list := splitCSV(agentsCSV)
 			req.AllowedAgents = &list
+		}
+		if visited["isolated-agents"] {
+			req.IsolatedAgents = splitCSV(isolatedAgentsCSV)
 		}
 		if visited["dirs"] {
 			req.AllowedDirs = splitCSV(dirsCSV)
@@ -341,6 +350,10 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if visited["agents"] {
 			list := splitCSV(agentsCSV)
 			req.AllowedAgents = &list
+		}
+		if visited["isolated-agents"] {
+			list := splitCSV(isolatedAgentsCSV)
+			req.IsolatedAgents = &list
 		}
 		if visited["dirs"] {
 			list := splitCSV(dirsCSV)

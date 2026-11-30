@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +13,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"srv.local/launcher/internal/agents"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/sessionwire"
 	"srv.local/launcher/internal/ssh"
@@ -201,5 +204,207 @@ func TestNodeScanAndInspect(t *testing.T) {
 	}
 	if closeHits != 1 {
 		t.Fatalf("closeHits = %d, want 1", closeHits)
+	}
+}
+
+func TestWorkerCatalogFiltersAccessDirsAgentsAndBrowse(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	const tok = "worker-tok-xyz"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/catalog":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hosts":     map[string][]string{"local": {"/srv/shared/work", "/srv/shared/api"}},
+				"agents":    []agents.Agent{{ID: "claude", Name: "Claude Code"}, {ID: "shell", Name: "Обычный терминал"}},
+				"isAdmin":   false,
+				"canInvite": false,
+				"role":      "team",
+			})
+		case "/api/dirs":
+			p := r.URL.Query().Get("path")
+			switch p {
+			case "", "/srv/shared/work":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"path":   "/srv/shared/work",
+					"parent": "/srv/shared/work",
+					"dirs":   []string{"site"},
+				})
+			case "/srv/shared/work/site":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"path":   "/srv/shared/work/site",
+					"parent": "/srv/shared/work",
+					"dirs":   []string{"frontend"},
+				})
+			case "/srv/shared/api":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"path":   "/srv/shared/api",
+					"parent": "/srv/shared/api",
+					"dirs":   []string{},
+				})
+			default:
+				http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.UpsertNode(cfgPath, config.Server{Host: "srv", URL: ts.URL, Token: tok}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Presets = []config.Preset{
+		{Name: "OpenCode", Command: []string{"opencode"}},
+		{Name: "Claude Code", Command: []string{"claude"}},
+		{Name: "Aider", Command: []string{"aider"}},
+		{Name: "Shell"},
+	}
+
+	m := New(cfg, cfgPath)
+	m.w, m.h = 110, 30
+	m.Update(snapshot(m.cfg)())
+
+	// Worker must not see G Доступы and pressing G must not open AccessModel.
+	screen := ansi.Strip(m.View())
+	if strings.Contains(screen, "G Доступы") {
+		t.Fatalf("worker serverStep should hide G Доступы:\n%s", screen)
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")})
+	if m.modal != nil {
+		t.Fatalf("worker pressing G should not open access modal")
+	}
+
+	// Folder step lists both allowed roots + subdir, and omits disallowed ~.
+	m.step = folderStep
+	var dirs []string
+	for _, p := range m.projects("srv") {
+		dirs = append(dirs, p.Dir)
+	}
+	joined := strings.Join(dirs, ",")
+	if strings.Contains(joined, "~") {
+		t.Fatalf("worker restricted to /srv/shared/* should not see ~: %v", dirs)
+	}
+	if !strings.Contains(joined, "/srv/shared/work") || !strings.Contains(joined, "/srv/shared/api") || !strings.Contains(joined, "/srv/shared/work/site") {
+		t.Fatalf("expected allowed roots & subdirs, got %v", dirs)
+	}
+
+	// Interactive subfolder browse via 'o': open /srv/shared/work -> drill into site -> Space selects.
+	m.action(Ref{Area: "project", Host: "srv", Key: "/srv/shared/work"})
+	cmd := m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("o")})
+	if cmd == nil {
+		t.Fatal("expected browse command on 'o'")
+	}
+	m.Update(cmd())
+	if m.modal == nil || m.modal.kind != "browse-dir" {
+		t.Fatalf("expected browse-dir modal, got %+v", m.modal)
+	}
+	// Move down to "▸ site" (index 1 since Parent == Path) and Enter to drill down.
+	m.modal.index = 1
+	drillCmd := m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if drillCmd == nil {
+		t.Fatal("expected drill-down ListDirs cmd")
+	}
+	m.Update(drillCmd())
+	if m.modal == nil || m.modal.body != "/srv/shared/work/site" {
+		t.Fatalf("expected browse modal at /srv/shared/work/site, got %+v", m.modal)
+	}
+	// Press Space to pick current folder.
+	pickCmd := m.key(tea.KeyMsg{Type: tea.KeySpace})
+	if pickCmd == nil {
+		t.Fatal("expected storeFolder cmd on Space")
+	}
+	m.Update(pickCmd())
+	if m.step != agentStep || m.project != "/srv/shared/work/site" {
+		t.Fatalf("after browse pick: step=%v project=%q", m.step, m.project)
+	}
+
+	// Agent step filters presets to only Claude Code and Shell.
+	agentItems := m.items()
+	if len(agentItems) != 2 {
+		t.Fatalf("worker visible agents = %+v, want 2 (Claude Code, Shell)", agentItems)
+	}
+	if !strings.Contains(agentItems[0].Label, "Claude Code") || !strings.Contains(agentItems[1].Label, "Shell") {
+		t.Fatalf("unexpected filtered agents: %+v", agentItems)
+	}
+}
+
+func TestServerAddAndRemoveInTUI(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	const tok = "join-tok-999"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/catalog" && r.Header.Get("Authorization") == "Bearer "+tok {
+			_ = json.NewEncoder(w).Encode(map[string]any{"isAdmin": true, "role": "owner", "hosts": map[string][]string{"local": {"~"}}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	initial := "theme: auto\nservers:\n  - host: work\n    color: \"#909090\"\npresets:\n  - name: Shell\n"
+	if err := os.WriteFile(cfgPath, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := New(cfg, cfgPath)
+	m.w, m.h = 110, 30
+	m.serverSelection = Ref{Area: "fleet", Host: "work"}
+
+	// Cannot delete the last remaining server.
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	if m.modal != nil || !strings.Contains(m.status, "последний сервер") {
+		t.Fatalf("expected refusal on last server delete, modal=%v status=%q", m.modal, m.status)
+	}
+
+	// Press 'n' to open Add Server modal (defaults to HTTPS node), paste join link, submit.
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})
+	if m.modal == nil || m.modal.kind != "add" || !m.modal.addNode {
+		t.Fatalf("expected add node modal, got %+v", m.modal)
+	}
+	joinLink := ts.URL + "/?key=" + tok
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(joinLink)})
+	if m.modal.fields[1] != tok || m.modal.fields[2] == "" {
+		t.Fatalf("expected auto-parsed token and alias, got fields=%q", m.modal.fields)
+	}
+	m.modal.fields[2] = "srv-new"
+	saveCmd := m.key(tea.KeyMsg{Type: tea.KeyCtrlS})
+	if saveCmd == nil {
+		t.Fatal("expected async saveNode command")
+	}
+	m.Update(saveCmd())
+	if _, ok := m.cfg.Host("srv-new"); !ok {
+		t.Fatalf("srv-new not added to config: %+v", m.cfg.Servers)
+	}
+
+	// Now delete stale "work" server via 'x' + confirm.
+	m.serverSelection = Ref{Area: "fleet", Host: "work"}
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	if m.modal == nil || m.modal.kind != "confirm" {
+		t.Fatalf("expected confirm modal for deleting work, got %+v", m.modal)
+	}
+	m.modal.index = 1 // "Удалить"
+	rmCmd := m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if rmCmd == nil {
+		t.Fatal("expected removeServer cmd")
+	}
+	m.Update(rmCmd())
+	if _, ok := m.cfg.Host("work"); ok {
+		t.Fatalf("work was not removed from config: %+v", m.cfg.Servers)
+	}
+	if len(m.cfg.Servers) != 1 || m.cfg.Servers[0].Host != "srv-new" {
+		t.Fatalf("remaining servers = %+v, want [srv-new]", m.cfg.Servers)
 	}
 }

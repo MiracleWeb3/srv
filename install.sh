@@ -1,6 +1,13 @@
 #!/bin/sh
 set -eu
 
+install_desktop=false
+for arg in "$@"; do
+    case "$arg" in
+        --desktop) install_desktop=true ;;
+    esac
+done
+
 release=https://get.95.133.236.222.sslip.io
 case "$(uname -s)" in
     Linux) os=linux ;;
@@ -102,6 +109,21 @@ if "$interactive" && [ ! -e "$cfg" ] && [ ! -L "$cfg" ]; then
 fi
 
 printf '\n◆ srv установлен в %s\n' "$dest"
+if "$install_desktop"; then
+    printf 'Запуск десктоп-панели доступен командой: srv panel\n'
+    if [ "$os" = "linux" ] && [ "$arch" = "amd64" ]; then
+        desktop_asset="SRV_0.1.0_amd64.AppImage"
+        desktop_dest="$bin/srv-desktop.AppImage"
+        if fetch "$release/$desktop_asset" -o "$desktop_dest" 2>/dev/null; then
+            chmod 755 "$desktop_dest"
+            printf '◆ SRV Desktop установлен: %s\n' "$desktop_dest"
+        else
+            printf 'Десктоп-пакет %s пока не опубликован — используйте srv panel для запуска локального пульта.\n' "$desktop_asset"
+        fi
+    elif [ "$os" = "darwin" ]; then
+        printf 'Для macOS скачайте SRV.dmg из релиза или запускайте локальную панель командой: srv panel\n'
+    fi
+fi
 if ! "$dest" doctor; then
     printf 'srv doctor сообщил о проблеме в настройках.\n' >&2
 fi

@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/launcher"
+	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/ssh"
 	"strconv"
 	"strings"
@@ -90,8 +91,8 @@ func (m Model) items() []Option {
 			list = append(list, Option{"↗ " + l.Name, l.Detail, Ref{"live-select", m.host, l.Key}})
 		}
 	case agentStep:
-		for i, p := range m.cfg.Presets {
-			list = append(list, Option{fmt.Sprintf("%d  %s", i+1, presetLabel(p)), "", Ref{"agent", m.host, strconv.Itoa(i)}})
+		for i, ip := range m.visiblePresets() {
+			list = append(list, Option{fmt.Sprintf("%d  %s", i+1, presetLabel(ip.preset)), "", Ref{"agent", m.host, strconv.Itoa(ip.index)}})
 		}
 	}
 	return list
@@ -120,7 +121,13 @@ func (m Model) cursor(list []Option) int {
 			}
 		}
 	case agentStep:
-		return m.agent
+		want := strconv.Itoa(m.agent)
+		for i, v := range list {
+			if v.Target.Key == want {
+				return i
+			}
+		}
+		return 0
 	}
 	return 0
 }
@@ -159,15 +166,19 @@ func (m *Model) advance() tea.Cmd {
 			return func() tea.Msg {
 				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 				defer cancel()
-				projects, err := scanNodeDirs(ctx, h, cfgPath)
-				return nodeDirsLoaded{host: h.Host, projects: projects, err: err}
+				projects, cat, hasCat, err := scanNodeDirs(ctx, h, cfgPath)
+				return nodeDirsLoaded{host: h.Host, projects: projects, catalog: cat, hasCatalog: hasCat, err: err}
 			}
 		}
 		if ssh.SupportsControlMaster() && m.nodes[host].meta.PID == 0 {
 			return func() tea.Msg { return foldersConnected{host, ssh.Ensure(host)} }
 		}
 	case "managed":
-		return m.openSessions(r, "current")
+		where := "current"
+		if m.newTab {
+			where = "tab"
+		}
+		return m.openSessions(r, where)
 	case "new-session-row":
 		return m.newSession()
 	case "project":
@@ -177,6 +188,7 @@ func (m *Model) advance() tea.Cmd {
 		}
 		m.folder = r
 		m.step = agentStep
+		m.syncAgentSelection()
 	case "manual-row":
 		return m.action(Ref{Area: "type-path"})
 	case "live-select":
@@ -213,9 +225,20 @@ func (m *Model) context(r Ref, x, y int) {
 	}
 	switch r.Area {
 	case "managed":
-		add("Подключиться в текущей вкладке", "attach-current", r.Key)
-		add("Подключиться в сплите", "attach-split", r.Key)
+		add("Открыть в новой вкладке", "attach-tab", r.Key)
+		if !m.newTab {
+			add("Подключиться в текущей вкладке", "attach-current", r.Key)
+			add("Подключиться в сплите", "attach-split", r.Key)
+		}
+		add("✎ Переименовать сессию", "rename-session", r.Key)
 		add("Завершить серверную сессию", "delete", r.Key)
+	case "fleet":
+		add("Выбрать папку проекта", "next", "")
+		add("Добавить сервер", "add", "")
+		if len(m.cfg.Servers) > 1 {
+			add("Удалить сервер", "remove-server", r.Host)
+		}
+		add("Найти проекты", "scan", "")
 	case "new-session-row":
 		add("Новая сессия", "new-session", "")
 	case "manual-row":
@@ -231,11 +254,16 @@ func (m *Model) context(r Ref, x, y int) {
 		p.options = append(p.options, Option{"Применить", "", r})
 	default:
 		if r.Area == "project" {
+			if m.server().IsNode() {
+				add("Открыть подпапки", "browse-dir", r.Key)
+			}
 			add("Скрыть папку", "hide-folder", r.Key)
 		}
 		add("Открыть в новой вкладке", "launch", "tab")
-		add("В текущей · вертикальный сплит", "launch", "vsplit")
-		add("В текущей · горизонтальный сплит", "launch", "hsplit")
+		if !m.newTab {
+			add("В текущей · вертикальный сплит", "launch", "vsplit")
+			add("В текущей · горизонтальный сплит", "launch", "hsplit")
+		}
 		add("Скопировать команду", "copy", "")
 		add("Команда в проекте…", "exec", "")
 		add("Найти проекты", "scan", "")
@@ -252,6 +280,9 @@ func (m *Model) choose(i int) tea.Cmd {
 	m.modal = nil
 	if r.Area == "confirmed" {
 		return m.remove(p.frozen, r.Host)
+	}
+	if r.Area == "confirmed-remove-server" {
+		return m.removeServer(r.Host)
 	}
 	if r.Area == "cancel" {
 		return nil
@@ -340,12 +371,19 @@ func (m *Model) mouse(e tea.MouseMsg) tea.Cmd {
 			n, _ := strconv.Atoi(r.Key)
 			return m.choose(n)
 		}
+		if r.Area == "add-mode" && m.modal.kind == "add" {
+			wantNode := r.Key == "node"
+			if m.modal.addNode != wantNode {
+				m.switchAddMode(wantNode)
+			}
+			return nil
+		}
 		if r.Area == "field" {
 			m.modal.field, _ = strconv.Atoi(r.Key)
 		}
 		if r.Area == "submit" {
 			if m.modal.kind == "add" {
-				m.modal.field = 3
+				return m.submitAddModal()
 			}
 			return m.modalKey(tea.KeyMsg{Type: tea.KeyEnter})
 		}
@@ -435,21 +473,66 @@ func (m *Model) modalKey(e tea.KeyMsg) tea.Cmd {
 	}
 	switch p.kind {
 	case "add":
+		fieldCount := 4
+		if p.addNode {
+			fieldCount = 3
+		}
 		switch k {
+		case "ctrl+t":
+			m.switchAddMode(!p.addNode)
 		case "tab", "down":
-			p.field = cycle(p.field, 1, 4)
+			p.field = cycle(p.field, 1, fieldCount)
 		case "shift+tab", "up":
-			p.field = cycle(p.field, -1, 4)
+			p.field = cycle(p.field, -1, fieldCount)
+		case "ctrl+s":
+			return m.submitAddModal()
 		case "enter":
-			if p.field < 3 {
+			if p.field < fieldCount-1 {
 				p.field++
 			} else {
-				h := config.Server{Host: strings.TrimSpace(p.fields[0]), Group: p.fields[1], Color: p.fields[2], Projects: []config.Project{{Name: projectName(p.fields[3]), Dir: p.fields[3]}}}
-				return m.save(&h, "")
+				return m.submitAddModal()
 			}
 		default:
-			edit(&p.fields[p.field], e)
+			if edit(&p.fields[p.field], e) {
+				p.addErr = ""
+				if p.addNode && p.field == 0 {
+					if _, tok, defAlias, err := nodeclient.ParseJoinLink(p.fields[0]); err == nil {
+						if strings.TrimSpace(p.fields[1]) == "" {
+							p.fields[1] = tok
+						}
+						if strings.TrimSpace(p.fields[2]) == "" {
+							p.fields[2] = defAlias
+						}
+					}
+				}
+			}
 		}
+		return nil
+	case "browse-dir":
+		if k == "backspace" || k == "left" {
+			for _, o := range p.options {
+				if o.Label == "↑ .." {
+					return m.openBrowseDir(o.Target.Key)
+				}
+			}
+			m.modal = nil
+			return nil
+		}
+		if k == " " || k == "s" || k == "S" {
+			dir := p.body
+			if dir != "" && dir != "Загрузка…" {
+				m.modal = nil
+				return m.storeFolder(dir, false)
+			}
+			return nil
+		}
+	case "rename":
+		if k == "enter" {
+			target, nextName := p.target, strings.TrimSpace(p.input)
+			m.modal = nil
+			return m.renameSession(target, nextName)
+		}
+		edit(&p.input, e)
 		return nil
 	case "exec":
 		if k == "enter" && strings.TrimSpace(p.input) != "" {
@@ -512,6 +595,46 @@ func (m *Model) modalKey(e tea.KeyMsg) tea.Cmd {
 	}
 	return nil
 }
+func (m *Model) switchAddMode(toNode bool) {
+	if m.modal == nil || m.modal.kind != "add" {
+		return
+	}
+	m.modal.addNode = toNode
+	m.modal.field = 0
+	m.modal.addErr = ""
+	if toNode {
+		m.modal.fields = [4]string{"", "", "", ""}
+	} else {
+		m.modal.fields = [4]string{"", "", "PROD", "~"}
+	}
+}
+
+func (m *Model) submitAddModal() tea.Cmd {
+	p := m.modal
+	if p == nil || p.kind != "add" {
+		return nil
+	}
+	if p.addNode {
+		alias, baseURL, token, err := parseAddNodeFields(p.fields)
+		if err != nil {
+			p.addErr = err.Error()
+			return nil
+		}
+		p.addErr = ""
+		return m.saveNode(alias, baseURL, token)
+	}
+	alias := strings.TrimSpace(p.fields[0])
+	target := strings.TrimSpace(p.fields[1])
+	group := strings.TrimSpace(p.fields[2])
+	dir := strings.TrimSpace(p.fields[3])
+	if !config.Alias.MatchString(alias) {
+		p.addErr = "некорректный SSH-алиас"
+		return nil
+	}
+	p.addErr = ""
+	return m.saveSSH(alias, target, group, dir)
+}
+
 func projectName(dir string) string {
 	parts := strings.Split(strings.TrimRight(dir, "/"), "/")
 	s := parts[len(parts)-1]
@@ -569,6 +692,9 @@ func (m *Model) key(e tea.KeyMsg) tea.Cmd {
 		return m.action(Ref{Area: "persist"})
 	case "s":
 		if r := m.selected(); r.Area == "managed" {
+			if m.newTab {
+				return m.openSessions(r, "tab")
+			}
 			return m.openSessions(r, "split")
 		}
 		return m.action(Ref{Area: "cycle-layout"})
@@ -599,17 +725,40 @@ func (m *Model) key(e tea.KeyMsg) tea.Cmd {
 	case "v":
 		return m.action(Ref{Area: "preview"})
 	case "g":
-		if m.step == serverStep && m.hasNodeServer() {
+		if m.step == serverStep && m.hasAdminNode() {
 			return m.action(Ref{Area: "access", Host: m.accessHost(m.selected())})
 		}
+		if m.step == serverStep && m.hasNodeServer() {
+			m.status = "Доступы доступны только владельцу сервера"
+		}
 		if m.step == folderStep {
-			if m.server().IsNode() {
+			if m.canManageAccess(m.host) {
 				return m.action(Ref{Area: "access", Host: m.host})
 			}
-			m.status = "Доступы доступны только для HTTPS-узлов"
+			if m.server().IsNode() {
+				m.status = "Доступы доступны только владельцу сервера"
+			} else {
+				m.status = "Доступы доступны только для HTTPS-узлов"
+			}
+		}
+	case "o":
+		if m.step == folderStep && m.server().IsNode() {
+			dir := ""
+			if r := m.selected(); r.Area == "project" {
+				dir = r.Key
+			}
+			return m.openBrowseDir(dir)
+		}
+	case "e", "f2":
+		if r := m.selected(); r.Area == "managed" {
+			m.openRenameSession(r)
+			return nil
 		}
 	case "x", "delete":
 		r := m.selected()
+		if r.Area == "fleet" {
+			return m.confirmRemoveServer(r.Host)
+		}
 		if r.Area == "managed" {
 			r.Area = "delete"
 			return m.action(r)
@@ -626,8 +775,9 @@ func (m *Model) key(e tea.KeyMsg) tea.Cmd {
 	default:
 		if m.step == agentStep && len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
 			n := int(k[0] - '1')
-			if n < len(m.cfg.Presets) {
-				m.agent = n
+			vp := m.visiblePresets()
+			if n < len(vp) {
+				m.agent = vp[n].index
 				return m.launch("")
 			}
 		}

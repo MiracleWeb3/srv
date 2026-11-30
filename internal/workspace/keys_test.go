@@ -47,13 +47,13 @@ func TestClientDetachKeysDoNotReachPane(t *testing.T) {
 
 func TestPasteKeysRouteThroughSystemClipboard(t *testing.T) {
 	for _, key := range []string{"\x16", "\x1b[118;5u", "\x1b[86;6u", "\x1b[1084;5u", "\x1b[27;6;118~"} {
-		p := &pane{id: 8, input: make(chan []byte, 1)}
+		p := &pane{id: 8, input: make(chan []byte, 1), spec: terminal.Spec{Host: "srv1"}}
 		m := &engine{tabs: []*tab{{panes: []*pane{p}}}, clipRequests: make(chan clipRequest, 1)}
 		m.keys.Feed([]byte(key), m.key)
 		select {
 		case request := <-m.clipRequests:
-			if request.pane != p.id || len(p.input) != 0 {
-				t.Fatalf("%q did not target the focused pane", key)
+			if request.pane != p.id || !request.remote || len(p.input) != 0 {
+				t.Fatalf("%q did not target the focused remote pane", key)
 			}
 		default:
 			t.Fatalf("%q was not handled as paste", key)
@@ -84,12 +84,12 @@ func TestWizardToggleAltPAndPassThroughAltS(t *testing.T) {
 		return m, p
 	}
 
-	// Alt+S must pass straight through to the active pane (for agy swarm board) and NOT toggle wizard.
-	for _, seq := range []string{"\x1bs", "\x1b[115;3u"} {
+	// Alt+S and Alt+M must pass straight through to the active pane (for agy) and NOT toggle wizard/menu.
+	for _, seq := range []string{"\x1bs", "\x1b[115;3u", "\x1bm", "\x1b[109;3u"} {
 		m, p := newEngine()
 		m.keys.Feed([]byte(seq), m.key)
-		if m.showWizard {
-			t.Fatalf("%q toggled wizard; Alt+S must pass through to pane", seq)
+		if m.showWizard || m.menu != nil {
+			t.Fatalf("%q opened srv UI; Alt+S/Alt+M must pass through to pane", seq)
 		}
 		if len(p.input) != 1 {
 			t.Fatalf("%q did not reach active pane (queue=%d)", seq, len(p.input))
@@ -99,19 +99,35 @@ func TestWizardToggleAltPAndPassThroughAltS(t *testing.T) {
 		}
 	}
 
-	// Alt+P must toggle the wizard open and closed without leaking bytes to the active pane.
+	// Alt+P must toggle the wizard open in new-tab mode and closed without leaking bytes to the active pane.
 	for _, seq := range []string{"\x1bp", "\x1b[112;3u"} {
 		m, p := newEngine()
 		m.keys.Feed([]byte(seq), m.key)
-		if !m.showWizard {
-			t.Fatalf("%q did not open wizard", seq)
+		if !m.showWizard || !m.newTab {
+			t.Fatalf("%q did not open new-tab wizard (show=%v newTab=%v)", seq, m.showWizard, m.newTab)
 		}
 		if len(p.input) != 0 {
 			t.Fatalf("%q leaked input to active pane", seq)
 		}
 		m.keys.Feed([]byte(seq), m.key)
-		if m.showWizard {
-			t.Fatalf("second %q did not close wizard", seq)
+		if m.showWizard || m.newTab {
+			t.Fatalf("second %q did not close wizard (show=%v newTab=%v)", seq, m.showWizard, m.newTab)
 		}
 	}
+
+	// Launching from Alt+P must open a new tab even when Replace is requested.
+	m, _ := newEngine()
+	m.keys.Feed([]byte("\x1bp"), m.key)
+	reply := m.handle(terminal.Request{
+		Op:      "launch",
+		Replace: true,
+		Specs:   []terminal.Spec{{Title: "srv1 · Shell", Args: []string{"/bin/sh", "-c", "sleep 1"}}},
+	})
+	if reply.Error != "" {
+		t.Fatalf("launch after Alt+P failed: %s", reply.Error)
+	}
+	if len(m.tabs) != 2 || m.current != 1 {
+		t.Fatalf("Alt+P launch replaced active tab instead of opening new tab: tabs=%d current=%d", len(m.tabs), m.current)
+	}
+	m.tabs[1].panes[0].stop()
 }

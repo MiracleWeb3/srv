@@ -10,10 +10,10 @@ import (
 )
 
 type Job struct {
-	Host, Dir, Name, Attach string
-	Persistent              bool
-	CreateDir               bool
-	Args                    []string
+	Host, Dir, Name, SessionName, Attach string
+	Persistent                           bool
+	CreateDir                            bool
+	Args                                 []string
 }
 
 func (j Job) Socket() string {

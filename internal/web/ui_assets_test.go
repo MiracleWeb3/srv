@@ -46,7 +46,7 @@ func TestWebAssetsServedAndProtected(t *testing.T) {
 	}
 
 	// Unauthenticated requests to protected JS assets must receive 404.
-	for _, assetName := range []string{"access.js", "app.js"} {
+	for _, assetName := range []string{"access.js", "app.js", "panel.js", "files.js", "onboard.js"} {
 		w := call(http.MethodGet, assetName, nil, nil)
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("unauthenticated GET %s = %d, want 404", assetName, w.Code)
@@ -108,6 +108,9 @@ func TestWebJSNoSyntaxErrors(t *testing.T) {
 	files := []string{
 		"app.js",
 		"access.js",
+		"panel.js",
+		"files.js",
+		"onboard.js",
 		"controls.js",
 		"composer.js",
 		"geometry.js",
@@ -128,7 +131,7 @@ func TestWebJSNoSyntaxErrors(t *testing.T) {
 }
 
 func TestWebAssetsNoUnsafeInnerHTML(t *testing.T) {
-	for _, name := range []string{"assets/app.js", "assets/access.js"} {
+	for _, name := range []string{"app.js", "access.js", "panel.js", "files.js", "onboard.js"} {
 		b, err := assets.ReadFile(name)
 		if err != nil {
 			t.Fatalf("read embedded %s: %v", name, err)

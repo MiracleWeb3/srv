@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <!-- Concept B: Modular 3-Node Multiplexed Grid (two upper server nodes multiplexing into a unified lower bus with opposing 45-degree geometric cuts) -->
+  <rect x="32" y="32" width="84" height="84" fill="#000000"/>
+  <path fill="#000000" d="M 140 32 H 182 L 224 74 V 116 H 140 Z"/>
+  <path fill="#000000" d="M 32 140 H 224 V 224 H 74 L 32 182 Z"/>
+</svg>

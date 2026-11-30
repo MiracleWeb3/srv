@@ -1,0 +1,451 @@
+use alacritty_terminal::vte::ansi::CursorShape;
+use gpui::{
+    fill, outline, point, px, relative, size, App, Bounds, Element, ElementId, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString, StrikethroughStyle,
+    Style, TextRun, UnderlineStyle, Window,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::terminal::emulator::{CellStyle, PredictionState, SnapshotCell, TerminalSnapshot};
+use crate::theme;
+
+struct BgSpan {
+    row: usize,
+    col_start: usize,
+    col_len: usize,
+    color: (u8, u8, u8),
+}
+
+/// Per-pane GPU text shaping cache: only rows whose hash changed get re-shaped.
+#[derive(Default)]
+pub struct RowShapeCache {
+    font_size_bits: u32,
+    cell_width: Pixels,
+    line_height: Pixels,
+    rows: Vec<Option<(u64, ShapedLine)>>,
+}
+
+impl RowShapeCache {
+    pub fn invalidate(&mut self) {
+        self.font_size_bits = 0;
+        self.rows.clear();
+    }
+}
+
+pub fn hash_row(row: &[SnapshotCell], last_non_blank: usize) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, last_non_blank as u64);
+    for cell in &row[..last_non_blank] {
+        mix(&mut h, cell.c as u64);
+        let style_bits = ((cell.style.fg.0 as u64) << 24)
+            | ((cell.style.fg.1 as u64) << 16)
+            | ((cell.style.fg.2 as u64) << 8)
+            | ((cell.style.bold as u64) << 4)
+            | ((cell.style.italic as u64) << 3)
+            | ((cell.style.underline as u64) << 2)
+            | ((cell.style.strikeout as u64) << 1)
+            | (cell.wide_spacer as u64);
+        mix(&mut h, style_bits);
+    }
+    h
+}
+
+pub struct TerminalPrepaint {
+    cell_width: Pixels,
+    line_height: Pixels,
+    pad_x: Pixels,
+    pad_y: Pixels,
+    bg_spans: Vec<BgSpan>,
+    shaped_rows: Vec<(usize, ShapedLine)>,
+    cursor_col: usize,
+}
+
+/// Custom GPU-accelerated `gpui::Element` rendering an `alacritty_terminal`
+/// grid with batched background quads, per-row `ShapedLine` caching, and
+/// Mosh-style predictive local echo overlay.
+pub struct TerminalElement {
+    id: ElementId,
+    snapshot: Arc<TerminalSnapshot>,
+    prediction: PredictionState,
+    font_size: Pixels,
+    row_cache: Rc<RefCell<RowShapeCache>>,
+    focused: bool,
+    on_resize: Option<Rc<dyn Fn(usize, usize)>>,
+}
+
+impl TerminalElement {
+    pub fn new(
+        id: impl Into<ElementId>,
+        snapshot: Arc<TerminalSnapshot>,
+        prediction: PredictionState,
+        font_size: Pixels,
+        row_cache: Rc<RefCell<RowShapeCache>>,
+        focused: bool,
+        on_resize: Option<Rc<dyn Fn(usize, usize)>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            snapshot,
+            prediction,
+            font_size,
+            row_cache,
+            focused,
+            on_resize,
+        }
+    }
+}
+
+impl IntoElement for TerminalElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for TerminalElement {
+    type RequestLayoutState = ();
+    type PrepaintState = TerminalPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        style.flex_grow = 1.0;
+        style.flex_shrink = 1.0;
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let pad_x = px(8.0);
+        let pad_y = px(6.0);
+        let font_bits = f32::from(self.font_size).to_bits();
+
+        let mut cache = self.row_cache.borrow_mut();
+        if cache.font_size_bits != font_bits {
+            let base_font = theme::mono_font(false, false);
+            let sample = "MMMMMMMMMM";
+            let sample_run = TextRun {
+                len: sample.len(),
+                font: base_font,
+                color: theme::ink_primary().into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped_sample = window.text_system().shape_line(
+                SharedString::from(sample),
+                self.font_size,
+                &[sample_run],
+                None,
+            );
+            cache.cell_width = (shaped_sample.width / 10.0).max(px(5.0));
+            cache.line_height = px((f32::from(self.font_size) * 1.30).round().max(11.0));
+            cache.font_size_bits = font_bits;
+            cache.rows.clear();
+        }
+        if cache.rows.len() != self.snapshot.rows_data.len() {
+            cache.rows.resize(self.snapshot.rows_data.len(), None);
+        }
+
+        let cell_width = cache.cell_width;
+        let line_height = cache.line_height;
+
+        let inner_w = (f32::from(bounds.size.width) - f32::from(pad_x) * 2.0).max(0.0);
+        let inner_h = (f32::from(bounds.size.height) - f32::from(pad_y) * 2.0).max(0.0);
+        let target_cols = (inner_w / f32::from(cell_width)).floor().clamp(20.0, 240.0) as usize;
+        let target_rows = (inner_h / f32::from(line_height)).floor().clamp(6.0, 240.0) as usize;
+
+        if let Some(ref cb) = self.on_resize {
+            if inner_w > 40.0
+                && inner_h > 40.0
+                && (target_cols != self.snapshot.cols || target_rows != self.snapshot.rows)
+            {
+                cb(target_cols, target_rows);
+            }
+        }
+
+        let default_bg = theme::terminal_default_bg();
+        let mut bg_spans = Vec::new();
+        let mut shaped_rows = Vec::with_capacity(self.snapshot.rows);
+
+        for (row_idx, raw_row) in self.snapshot.rows_data.iter().enumerate() {
+            let overlay = self.prediction.apply_to_row(row_idx, raw_row);
+            let row: &[SnapshotCell] = overlay.as_deref().unwrap_or(raw_row.as_slice());
+
+            // 1. Batch contiguous non-default background cells into minimal quads.
+            let mut col = 0;
+            while col < row.len() {
+                let bg = row[col].style.bg;
+                if bg == default_bg {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                while col < row.len() && row[col].style.bg == bg {
+                    col += 1;
+                }
+                bg_spans.push(BgSpan {
+                    row: row_idx,
+                    col_start: start,
+                    col_len: col - start,
+                    color: bg,
+                });
+            }
+
+            // Trim trailing plain spaces so idle/empty rows cost zero text shaping.
+            let mut last_non_blank = 0;
+            for (i, cell) in row.iter().enumerate() {
+                if !cell.wide_spacer
+                    && (cell.c != ' ' || cell.style.underline || cell.style.strikeout)
+                {
+                    last_non_blank = i + 1;
+                }
+            }
+            if last_non_blank == 0 {
+                cache.rows[row_idx] = None;
+                continue;
+            }
+
+            let row_hash = hash_row(row, last_non_blank);
+            if let Some((cached_hash, ref cached_line)) = cache.rows[row_idx] {
+                if cached_hash == row_hash {
+                    shaped_rows.push((row_idx, cached_line.clone()));
+                    continue;
+                }
+            }
+
+            // 2. Build row text and batched TextRuns for consecutive same-style cells.
+            let mut text = String::with_capacity(last_non_blank);
+            let mut runs: Vec<TextRun> = Vec::with_capacity(8);
+            let mut current_style: Option<CellStyle> = None;
+            let mut current_byte_len = 0usize;
+
+            for cell in &row[..last_non_blank] {
+                if cell.wide_spacer {
+                    continue;
+                }
+                let ch = if cell.c == '\n' || cell.c == '\r' || cell.c == '\0' {
+                    ' '
+                } else {
+                    cell.c
+                };
+                let ch_len = ch.len_utf8();
+                let style_key = CellStyle {
+                    bg: default_bg,
+                    ..cell.style
+                };
+                if current_style == Some(style_key) {
+                    text.push(ch);
+                    current_byte_len += ch_len;
+                } else {
+                    if let Some(prev) = current_style.take() {
+                        if current_byte_len > 0 {
+                            runs.push(make_text_run(prev, current_byte_len));
+                        }
+                    }
+                    text.push(ch);
+                    current_style = Some(style_key);
+                    current_byte_len = ch_len;
+                }
+            }
+            if let Some(prev) = current_style {
+                if current_byte_len > 0 {
+                    runs.push(make_text_run(prev, current_byte_len));
+                }
+            }
+
+            if !text.is_empty() && !runs.is_empty() {
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(text),
+                    self.font_size,
+                    &runs,
+                    None,
+                );
+                cache.rows[row_idx] = Some((row_hash, shaped.clone()));
+                shaped_rows.push((row_idx, shaped));
+            }
+        }
+
+        let cursor_col = self
+            .prediction
+            .predicted_cursor_col(self.snapshot.cursor.col, self.snapshot.cols);
+
+        TerminalPrepaint {
+            cell_width,
+            line_height,
+            pad_x,
+            pad_y,
+            bg_spans,
+            shaped_rows,
+            cursor_col,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.paint_quad(fill(bounds, theme::bg_canvas()));
+
+        let origin_x = bounds.origin.x + prepaint.pad_x;
+        let origin_y = bounds.origin.y + prepaint.pad_y;
+
+        for span in &prepaint.bg_spans {
+            let x = origin_x + prepaint.cell_width * (span.col_start as f32);
+            let y = origin_y + prepaint.line_height * (span.row as f32);
+            let w = prepaint.cell_width * (span.col_len as f32);
+            let h = prepaint.line_height;
+            if y + h > bounds.origin.y + bounds.size.height {
+                continue;
+            }
+            let color = theme::hsla_from_rgb(span.color.0, span.color.1, span.color.2);
+            window.paint_quad(fill(Bounds::new(point(x, y), size(w, h)), color));
+        }
+
+        for (row_idx, shaped) in &prepaint.shaped_rows {
+            let y = origin_y + prepaint.line_height * (*row_idx as f32);
+            if y + prepaint.line_height > bounds.origin.y + bounds.size.height {
+                continue;
+            }
+            let _ = shaped.paint(point(origin_x, y), prepaint.line_height, window, cx);
+        }
+
+        let cursor = self.snapshot.cursor;
+        if cursor.visible {
+            let cx_pos = origin_x + prepaint.cell_width * (prepaint.cursor_col as f32);
+            let cy_pos = origin_y + prepaint.line_height * (cursor.row as f32);
+            if cy_pos + prepaint.line_height <= bounds.origin.y + bounds.size.height {
+                let cursor_color = if self.focused {
+                    theme::terminal_cursor()
+                } else {
+                    theme::ink_muted()
+                };
+                match (self.focused, cursor.shape) {
+                    (false, _) | (true, CursorShape::HollowBlock) => {
+                        let rect = Bounds::new(
+                            point(cx_pos, cy_pos),
+                            size(prepaint.cell_width, prepaint.line_height),
+                        );
+                        window.paint_quad(outline(rect, cursor_color, gpui::BorderStyle::Solid));
+                    }
+                    (true, CursorShape::Beam) => {
+                        let rect = Bounds::new(
+                            point(cx_pos, cy_pos),
+                            size(px(2.0), prepaint.line_height),
+                        );
+                        window.paint_quad(fill(rect, cursor_color));
+                    }
+                    (true, CursorShape::Underline) => {
+                        let rect = Bounds::new(
+                            point(cx_pos, cy_pos + prepaint.line_height - px(2.0)),
+                            size(prepaint.cell_width, px(2.0)),
+                        );
+                        window.paint_quad(fill(rect, cursor_color));
+                    }
+                    (true, CursorShape::Block) => {
+                        let rect = Bounds::new(
+                            point(cx_pos, cy_pos),
+                            size(prepaint.cell_width, prepaint.line_height),
+                        );
+                        let mut c: gpui::Hsla = cursor_color.into();
+                        c.a = 0.35;
+                        window.paint_quad(fill(rect, c));
+                        window.paint_quad(outline(rect, cursor_color, gpui::BorderStyle::Solid));
+                    }
+                    (true, CursorShape::Hidden) => {}
+                }
+            }
+        }
+    }
+}
+
+fn make_text_run(style: CellStyle, len: usize) -> TextRun {
+    let fg = theme::hsla_from_rgb(style.fg.0, style.fg.1, style.fg.2);
+    TextRun {
+        len,
+        font: theme::mono_font(style.bold, style.italic),
+        color: fg,
+        background_color: None,
+        underline: if style.underline {
+            Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(fg),
+                wavy: false,
+            })
+        } else {
+            None
+        },
+        strikethrough: if style.strikeout {
+            Some(StrikethroughStyle {
+                thickness: px(1.0),
+                color: Some(fg),
+            })
+        } else {
+            None
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_hash_detects_text_and_style_changes() {
+        let base_style = CellStyle {
+            fg: (204, 204, 204),
+            bg: (31, 31, 31),
+            bold: false,
+            italic: false,
+            underline: false,
+            strikeout: false,
+        };
+        let row_a = vec![
+            SnapshotCell { c: 'a', style: base_style, wide_spacer: false },
+            SnapshotCell { c: 'b', style: base_style, wide_spacer: false },
+        ];
+        let mut row_b = row_a.clone();
+        row_b[1].c = 'c';
+        let mut row_c = row_a.clone();
+        row_c[0].style.underline = true;
+
+        assert_eq!(hash_row(&row_a, 2), hash_row(&row_a, 2));
+        assert_ne!(hash_row(&row_a, 2), hash_row(&row_b, 2));
+        assert_ne!(hash_row(&row_a, 2), hash_row(&row_c, 2));
+    }
+}

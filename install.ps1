@@ -102,6 +102,15 @@
     }
 
     Write-Host "srv installed at $destination"
+    if ($env:SRV_DESKTOP -eq '1' -or $args -contains '-Desktop' -or $args -contains '--desktop') {
+        $desktopDest = Join-Path $directory 'SRV-Desktop-Setup.exe'
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "$release/SRV_0.1.0_x64-setup.exe" -OutFile $desktopDest
+            Write-Host "SRV Desktop installer downloaded to $desktopDest"
+        } catch {
+            Write-Host 'SRV Desktop installer not yet published; launch the local control plane anytime with: srv panel'
+        }
+    }
     & $destination doctor
     if ($LASTEXITCODE -ne 0) {
         Write-Warning 'srv doctor reported a configuration issue.'

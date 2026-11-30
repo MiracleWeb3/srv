@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"srv.local/launcher/internal/agents"
+	"srv.local/launcher/internal/clipboard"
 	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/ptyio"
 	"srv.local/launcher/internal/ssh"
@@ -44,6 +45,8 @@ type pane struct {
 	syncTimer        *time.Timer
 	syncGeneration   uint64
 	modes            map[int]bool
+	lastCopy         string
+	pendingCopy      string
 	stopped          bool
 	sessionAction    bool
 }
@@ -60,8 +63,36 @@ type output struct {
 	err  error
 }
 
-// osc52 is a clipboard write from the child, forwarded to the host terminal.
-type osc52 string
+func (p *pane) takeCopy() string {
+	text := p.pendingCopy
+	p.pendingCopy = ""
+	return text
+}
+
+func (p *pane) encodeMouse(b, x, y int, release bool) []byte {
+	a := p.area
+	xx, yy := max(0, min(a.w-1, x-a.x)), max(0, min(a.h-1, y-a.y))
+	if p.modes[1006] {
+		end := 'M'
+		if release {
+			end = 'm'
+		}
+		return fmt.Appendf(nil, "\x1b[<%d;%d;%d%c", b, xx+1, yy+1, end)
+	}
+	if xx < 223 && yy < 223 {
+		if release {
+			b = 3
+		}
+		return []byte{27, '[', 'M', byte(b + 32), byte(xx + 33), byte(yy + 33)}
+	}
+	return nil
+}
+
+func (p *pane) forwardMouse(b, x, y int, release bool) {
+	if seq := p.encodeMouse(b, x, y, release); len(seq) > 0 {
+		p.Write(seq)
+	}
+}
 
 func (m *engine) spawn(s terminal.Spec) (*pane, error) {
 	if len(s.Args) == 0 && s.SessionID == "" {
@@ -100,6 +131,15 @@ func (m *engine) spawn(s terminal.Spec) (*pane, error) {
 			case <-p.halted:
 				return
 			case data := <-p.input:
+				for len(data) < 24<<10 {
+					select {
+					case more := <-p.input:
+						data = append(data, more...)
+					default:
+						goto writeInput
+					}
+				}
+			writeInput:
 				if _, err := pt.Write(data); err != nil {
 					return
 				}
@@ -246,9 +286,12 @@ func (p *pane) configureVT(emit func(any)) {
 		return false // let the VT apply ED3
 	})
 	// The VT consumes unknown OSC sequences instead of replaying them, so an
-	// agent's own OSC 52 copy never reaches the host terminal on its own.
+	// agent's own OSC 52 copy never reaches the host clipboard on its own.
 	p.vt.RegisterOscHandler(52, func(data []byte) bool {
-		emit(osc52("\x1b]" + string(data) + "\x07"))
+		if text, ok := clipboard.DecodeOSC52(data); ok {
+			p.pendingCopy = text
+			p.lastCopy = text
+		}
 		return true
 	})
 	// Report support before the first transaction, and report reset after timeout.

@@ -44,6 +44,14 @@ type request struct {
 	reply chan terminal.Reply
 }
 type note string
+type wheelBatch struct {
+	pane  int
+	b     int
+	x, y  int
+	count int
+	due   time.Time
+}
+
 type engine struct {
 	title                        string
 	events                       chan any
@@ -54,12 +62,16 @@ type engine struct {
 	wizard, overlay              *pane
 	gridWizard                   bool
 	overlayOwner                 int
-	showWizard, add, quit, dirty bool
+	showWizard, add, newTab, quit, dirty bool
 	menu                         *popup
+	rename                       *renamePrompt
 	highlight                    int
 	hit                          []target
 	drag                         *divider
 	selection                    *selection
+	agentDrag                    int
+	wheel                        wheelBatch
+	wheelUntil                   time.Time
 	keys                         keyseq.Stream
 	lastKey                      time.Time
 	message, stats, statsHost    string
@@ -74,6 +86,7 @@ type engine struct {
 	copyOnSelect                 bool
 	clipRequests                 chan clipRequest
 	copySequence                 uint64
+	openURLFn                    func(string) error
 	palette                      palette
 }
 
@@ -112,6 +125,8 @@ func (m *engine) hideWizard() {
 	m.dirty = m.dirty || m.showWizard
 	m.showWizard = false
 	m.gridWizard = false
+	m.add = false
+	m.newTab = false
 	if m.wizard != nil {
 		m.wizard.stop()
 		m.wizard = nil
@@ -132,9 +147,13 @@ func (m *engine) toggleWizard(grid bool) {
 		args := []string{m.bin, "wizard"}
 		if grid {
 			args = append(args, "--grid")
+		} else if m.newTab {
+			args = append(args, "--tab")
 		}
 		p, e := m.spawn(terminal.Spec{Title: "SRV", Args: args})
 		if e != nil {
+			m.add = false
+			m.newTab = false
 			m.notice(e.Error())
 			return
 		}
@@ -142,6 +161,7 @@ func (m *engine) toggleWizard(grid bool) {
 	}
 	m.drag = nil
 	m.selection = nil
+	m.agentDrag = 0
 	m.showWizard = true
 	m.gridWizard = grid
 	m.wizard.resize(m.wizardArea())
@@ -196,6 +216,7 @@ func (m *engine) open(specs []terminal.Spec, split, replace bool, ratio float64)
 	m.hideWizard()
 	m.add = false
 	m.selection = nil
+	m.agentDrag = 0
 	m.layout()
 	m.dirty = true
 	return added[0].id, nil
@@ -258,6 +279,7 @@ func (m *engine) move(p *pane, dst *tab) error {
 	m.current = slices.Index(m.tabs, dst)
 	m.hideWizard()
 	m.selection = nil
+	m.agentDrag = 0
 	m.layout()
 	return nil
 }
@@ -356,7 +378,9 @@ func (m *engine) handle(r terminal.Request) (out terminal.Reply) {
 			out.Tabs = append(out.Tabs, v)
 		}
 	case "launch":
-		out.ID, e = m.open(r.Specs, r.Split || m.add, r.Replace && !m.add, r.Ratio)
+		split := (r.Split || m.add) && !m.newTab
+		replace := r.Replace && !m.add && !m.newTab
+		out.ID, e = m.open(r.Specs, split, replace, r.Ratio)
 	case "focus":
 		if t == nil {
 			t = dest
@@ -607,6 +631,9 @@ func run(spec *terminal.Spec) error {
 		if s := m.selection; s != nil && !s.nextScroll.IsZero() {
 			earliest(s.nextScroll)
 		}
+		if m.wheel.count > 0 && !m.wheel.due.IsZero() {
+			earliest(m.wheel.due)
+		}
 		if !next.Equal(scheduled) {
 			frame.Stop()
 			frames = nil
@@ -639,6 +666,9 @@ func run(spec *terminal.Spec) error {
 			frames = nil
 			now := time.Now()
 			m.scrollSelection(now)
+			if m.wheel.count > 0 && !now.Before(m.wheel.due) {
+				m.flushWheel(now)
+			}
 			if now.Sub(m.lastKey) > 35*time.Millisecond {
 				m.keys.FlushEscape(m.key)
 			}
@@ -672,8 +702,13 @@ func run(spec *terminal.Spec) error {
 						m.notice(v.err.Error())
 						break
 					}
+					if v.image {
+						m.uploadImage(p.id)
+						break
+					}
 					p.scroll = 0
 					m.selection = nil
+					m.agentDrag = 0
 					if err := p.bracket(v.text); err != nil {
 						m.notice(err.Error())
 					}
@@ -683,8 +718,6 @@ func run(spec *terminal.Spec) error {
 				m.finishSessionAction(v)
 			case note:
 				m.notice(string(v))
-			case osc52:
-				m.terminalControl(string(v))
 			case clipResult:
 				m.clipboardResult(v)
 			case network:
@@ -706,6 +739,9 @@ func run(spec *terminal.Spec) error {
 					selected := m.selection != nil && m.selection.pane == p.id
 					frozen := p.syncFrame
 					shift := p.writeOutput(v.data, selected && m.selection.dragging)
+					if text := p.takeCopy(); text != "" && p == m.visible() {
+						m.copyText(text)
+					}
 					if selected && shift != 0 {
 						// The child cleared scrollback (Claude Code does it on every
 						// repaint): keep the drag, move its endpoints with the text.

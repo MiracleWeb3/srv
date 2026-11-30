@@ -1,11 +1,11 @@
 <!doctype html>
 <html lang="ru"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#11121a"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#181818"><meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="icon" href="icon.svg"><link rel="apple-touch-icon" href="icon-192.png"><link rel="manifest" href="manifest.json">
 <link rel="stylesheet" href="vendor/xterm.css"><link rel="stylesheet" href="style.css"><script defer src="viewport.js"></script><title>SRV · Рабочее пространство</title>
 <script defer src="vendor/xterm.js"></script><script defer src="vendor/addon-web-links.js"></script>
-<script defer src="reader.js"></script><script defer src="controls.js"></script><script defer src="composer.js"></script><script defer src="outbox.js"></script><script defer src="geometry.js"></script><script defer src="access.js"></script><script defer src="app.js"></script>
+<script defer src="reader.js"></script><script defer src="controls.js"></script><script defer src="composer.js"></script><script defer src="outbox.js"></script><script defer src="geometry.js"></script><script defer src="panel.js"></script><script defer src="files.js"></script><script defer src="onboard.js"></script><script defer src="access.js"></script><script defer src="app.js"></script>
 </head><body class="workspace">
 <div id="app">
 <div class="workspace-shell">
@@ -18,6 +18,7 @@
     </div>
     <button id="sb-new-session" class="sb-icon-btn" aria-label="Новая сессия" title="Новая сессия" disabled><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
   </div>
+  <div id="sidebar-fleet" class="sb-section sb-fleet" hidden></div>
   <nav class="sb-nav" aria-label="Режимы панели">
     <button id="nav-terminal" class="sb-tab" aria-pressed="true">
       <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -27,6 +28,10 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
       <span>Сетка</span>
     </button>
+    <button id="nav-files" class="sb-tab" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+      <span>Файлы</span>
+    </button>
     <button id="nav-access" class="sb-tab" aria-pressed="false" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
       <span>Доступы</span>
@@ -34,6 +39,7 @@
     </button>
   </nav>
   <div id="sidebar-sessions" class="sb-sessions" aria-label="Список сессий"></div>
+  <div id="sb-host-stats" class="sb-host-stats" hidden></div>
   <div class="sb-foot">
     <button id="sb-settings" class="sb-foot-btn">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -52,23 +58,25 @@
   <button id="hdr-mode-terminal" aria-pressed="true">Терминал</button>
   <button id="hdr-mode-reader" aria-pressed="false">Поток</button>
 </div>
-<button id="grid-toggle" class="header-action grid-toggle" aria-label="Сетка сессий" aria-pressed="false">⊞ <span>Сетка</span></button>
+<button id="grid-toggle" class="header-action grid-toggle" aria-label="Сетка сессий" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span>Сетка</span></button>
 <button id="access-toggle" class="header-action access-toggle" aria-label="Управление доступами" aria-pressed="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>Доступы</span></button>
 <button id="new-session" class="header-action" aria-label="Новая сессия" aria-haspopup="dialog" disabled><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
 <button id="menu" class="header-action" aria-label="Действия сессии" aria-haspopup="dialog"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg></button></div></header>
+<div id="ws-tabbar" class="ws-tabbar" role="tablist" aria-label="Вкладки терминалов" hidden></div>
 <main id="stage">
 <section id="session-grid" aria-label="Сетка сессий" hidden></section>
-<div id="terminal-view"><div id="terminal"></div><div id="term-park" aria-hidden="true"></div></div>
+<div id="terminal-view"><div id="terminal"></div><div id="terminal-split" hidden></div><div id="term-park" aria-hidden="true"></div></div>
 <span id="connection" role="status" class="net-state">Подключение</span>
 <article id="reader" aria-label="Поток вывода" hidden></article>
-<div id="empty" hidden><img src="icon.svg" width="50" height="50" alt=""><h1>Сессий пока нет</h1><button class="primary" id="first" aria-label="Запустить агента">＋ Запустить агента</button></div>
+<div id="empty" hidden><img src="icon.svg" width="48" height="48" alt=""><h1>Сессий пока нет</h1><button class="primary" id="first" aria-label="Запустить агента">+ Запустить агента</button></div>
 <div id="pad" hidden><button id="trackpad" aria-label="Трекпад: свайп — стрелка, тап — Enter, двойной тап — Esc">
-  <svg class="pad-gesture" viewBox="0 0 144 96" aria-hidden="true"><defs><linearGradient id="trail" x2="1" y2=".7" gradientUnits="objectBoundingBox"><stop stop-color="#e2dcfc" stop-opacity=".55"/><stop offset="1" stop-color="#89839d" stop-opacity=".05"/></linearGradient></defs>
+  <svg class="pad-gesture" viewBox="0 0 144 96" aria-hidden="true"><defs><linearGradient id="trail" x2="1" y2=".7" gradientUnits="objectBoundingBox"><stop stop-color="#F0F2F5" stop-opacity=".45"/><stop offset="1" stop-color="#636B78" stop-opacity=".05"/></linearGradient></defs>
     <path d="M12 67C40 41 63 28 100 31" fill="none" stroke="url(#trail)" stroke-width="2" stroke-linecap="round"/>
     <path d="m117 93-25-12-20-18q-5-5-1-9 3-4 9-1l11 7-25-35q-4-6 1-9 5-4 9 2l24 28-6-11q-2-5 2-7 4-2 7 3l8 13-4-9q-2-5 2-7 4-1 7 4l6 11q-1-6 3-7 3-1 6 5l9 20 2 13" fill="url(#trail)"/>
   </svg><span class="pad-cross" aria-hidden="true"></span>
 </button></div>
 </main>
+<section id="files-view" aria-label="Файловый менеджер" hidden></section>
 <section id="access-view" aria-label="Управление доступами" hidden></section>
 <button id="queue" hidden></button><footer id="composer" hidden>
 <div id="snippets" class="popup" aria-label="Быстрые промпты" hidden></div>

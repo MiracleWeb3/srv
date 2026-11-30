@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"sort"
 	"srv.local/launcher/internal/agents"
 	"srv.local/launcher/internal/command"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -21,10 +24,19 @@ type Launch struct {
 	Host      string   `json:"host"`
 	Dir       string   `json:"dir"`
 	Agent     string   `json:"agent"`
+	Name      string   `json:"name,omitempty"`
 	Cols      int      `json:"cols,omitempty"`
 	Rows      int      `json:"rows,omitempty"`
 	Args      []string `json:"args,omitempty"`
 	CreateDir bool     `json:"create_dir,omitempty"`
+}
+
+func validateSessionName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(name) > 80 || !config.Valid(name) {
+		return "", errors.New("имя сессии: до 80 символов без управляющих знаков")
+	}
+	return name, nil
 }
 
 type desktopLaunch struct {
@@ -97,9 +109,9 @@ func newHub(c config.Config) *hub {
 	return h
 }
 func (h *hub) command(l Launch, desktop *desktopLaunch) (*exec.Cmd, error) {
-	return h.commandWithPolicy(l, desktop, false, false)
+	return h.commandWithPolicy(l, desktop, false, false, nil)
 }
-func (h *hub) commandWithPolicy(l Launch, desktop *desktopLaunch, noShell, strictDir bool) (*exec.Cmd, error) {
+func (h *hub) commandWithPolicy(l Launch, desktop *desktopLaunch, noShell, strictDir bool, isolatedAgents []string) (*exec.Cmd, error) {
 	if _, ok := h.hosts[l.Host]; !ok {
 		return nil, errors.New("неизвестный сервер")
 	}
@@ -137,6 +149,9 @@ func (h *hub) commandWithPolicy(l Launch, desktop *desktopLaunch, noShell, stric
 create_dir=$2
 desktop=$3
 shift 3
+if [ -n "${SRV_TOOLS_BIN:-}" ] && [ -d "$SRV_TOOLS_BIN" ]; then
+  case ":$PATH:" in *":$SRV_TOOLS_BIN:"*) ;; *) PATH="$SRV_TOOLS_BIN:$PATH"; export PATH;; esac
+fi
 (umask 077; mkdir -p -- "$HOME/.omx/instances")
 if [ "$create_dir" = yes ]; then mkdir -p -- "$dir" || exit 1; fi
 if ! cd -- "$dir"; then
@@ -202,6 +217,9 @@ finish_shell`
 	}
 	cmd.Dir = home
 	cmd.Env = append(os.Environ(), "SHELL="+loginShell(), "TERM=xterm-256color", "COLORTERM=truecolor", "SSH_AUTH_SOCK="+agentSocket())
+	if os.Getenv("SRV_PTY_CGROUP") == "1" && os.Geteuid() != 0 {
+		cmd.Env = applySharedToolEnv(cmd.Env, isolatedAgents, ownerToolsHome)
+	}
 	if noShell {
 		cmd.Env = append(cmd.Env, "SRV_NO_FALLBACK_SHELL=1")
 	}
@@ -210,6 +228,59 @@ finish_shell`
 	}
 	return cmd, nil
 }
+
+func isAgentIsolated(isolated []string, names ...string) bool {
+	for _, iso := range isolated {
+		for _, name := range names {
+			if strings.EqualFold(iso, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func applySharedToolEnv(env, isolatedAgents []string, ownerHome string) []string {
+	filtered := make([]string, 0, len(env)+6)
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "JCODE_HOME", "CODEX_HOME", "CLAUDE_CODE_OAUTH_TOKEN", "ANTIGRAVITY_APP_DATA_DIR", "SRV_TOOLS_BIN":
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	toolsBin := filepath.Join(ownerHome, ".local/bin")
+	if st, err := os.Stat(toolsBin); err == nil && st.IsDir() {
+		filtered = append(filtered, "SRV_TOOLS_BIN="+toolsBin)
+	}
+	if !isAgentIsolated(isolatedAgents, "jcode") {
+		p := filepath.Join(ownerHome, ".jcode")
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			filtered = append(filtered, "JCODE_HOME="+p)
+		}
+	}
+	if !isAgentIsolated(isolatedAgents, "codex") {
+		p := filepath.Join(ownerHome, ".codex")
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			filtered = append(filtered, "CODEX_HOME="+p)
+		}
+	}
+	if !isAgentIsolated(isolatedAgents, "agy", "gemini") {
+		p := filepath.Join(ownerHome, ".gemini/antigravity-cli")
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			filtered = append(filtered, "ANTIGRAVITY_APP_DATA_DIR="+p)
+		}
+	}
+	if !isAgentIsolated(isolatedAgents, "claude") {
+		if b, err := os.ReadFile(filepath.Join(ownerHome, ".secrets/claude_code.oauth_token")); err == nil {
+			if tok := strings.TrimSpace(string(b)); tok != "" {
+				filtered = append(filtered, "CLAUDE_CODE_OAUTH_TOKEN="+tok)
+			}
+		}
+	}
+	return filtered
+}
 func (h *hub) start(l Launch) (*session, error) {
 	return h.startSession(l, nil)
 }
@@ -217,11 +288,15 @@ func (h *hub) startSession(l Launch, desktop *desktopLaunch) (*session, error) {
 	return h.startOwned(l, desktop, "")
 }
 func (h *hub) startOwned(l Launch, desktop *desktopLaunch, owner string) (*session, error) {
-	return h.startPolicy(l, desktop, owner, false, false, 0)
+	return h.startPolicy(l, desktop, owner, false, false, 0, nil)
 }
-func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShell, strictDir bool, maxSessions int) (*session, error) {
+func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShell, strictDir bool, maxSessions int, isolatedAgents []string) (*session, error) {
 	if l.Dir == "" {
 		l.Dir = "~"
+	}
+	var err error
+	if l.Name, err = validateSessionName(l.Name); err != nil {
+		return nil, err
 	}
 	if l.Cols == 0 {
 		l.Cols = 90
@@ -232,7 +307,7 @@ func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShel
 	if l.Cols < 20 || l.Cols > 240 || l.Rows < 6 || l.Rows > 240 {
 		return nil, errors.New("неверный размер PTY")
 	}
-	cmd, e := h.commandWithPolicy(l, desktop, noShell, strictDir)
+	cmd, e := h.commandWithPolicy(l, desktop, noShell, strictDir, isolatedAgents)
 	if e != nil {
 		return nil, e
 	}
@@ -261,6 +336,7 @@ func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShel
 		s.owner = owner
 		s.noShell = noShell
 		s.strictDir = strictDir
+		s.isolatedAgents = slices.Clone(isolatedAgents)
 		h.sessions[s.info.ID] = s
 		go h.forgetFinished(s.info.ID, s)
 	}
@@ -282,7 +358,7 @@ func (h *hub) changeAgentWithPolicy(old *session, shell, noShell bool) (*session
 		launch.Agent, desktop = "shell", nil
 	}
 	noShell = noShell && !shell
-	cmd, err := h.commandWithPolicy(launch, desktop, noShell, old.strictDir)
+	cmd, err := h.commandWithPolicy(launch, desktop, noShell, old.strictDir, old.isolatedAgents)
 	if err != nil {
 		return nil, err
 	}
@@ -291,9 +367,9 @@ func (h *hub) changeAgentWithPolicy(old *session, shell, noShell bool) (*session
 		return nil, err
 	}
 	next.desktop, next.owner = old.desktop, old.owner
-	next.noShell, next.strictDir = noShell, old.strictDir
+	next.noShell, next.strictDir, next.isolatedAgents = noShell, old.strictDir, slices.Clone(old.isolatedAgents)
 	next.mu.Lock()
-	next.info.Agent, next.info.Shared, next.info.Started = info.Agent, info.Shared, info.Started
+	next.info.Agent, next.info.Name, next.info.Shared, next.info.Started = info.Agent, info.Name, info.Shared, info.Started
 	next.mu.Unlock()
 	h.sessions[info.ID] = next
 	go h.forgetFinished(info.ID, next)
@@ -337,6 +413,18 @@ func (h *hub) setVisibility(p *session, shared bool) bool {
 		return false
 	}
 	p.info.Shared = shared
+	p.signal()
+	return true
+}
+func (h *hub) setName(p *session, name string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if h.sessions[p.info.ID] != p {
+		return false
+	}
+	p.info.Name = name
 	p.signal()
 	return true
 }

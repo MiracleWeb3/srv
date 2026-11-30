@@ -3,11 +3,13 @@ package ui
 import (
 	"context"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"srv.local/launcher/internal/command"
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/nodeclient"
 	"srv.local/launcher/internal/ssh"
@@ -84,6 +86,86 @@ type folderMissing struct {
 	path       string
 	suggestion string
 	canCreate  bool
+}
+
+type browseDirMsg struct {
+	host    string
+	reqDir  string
+	listing nodeclient.FolderListing
+	err     error
+}
+
+func (m *Model) openBrowseDir(dir string) tea.Cmd {
+	srv := m.server()
+	if !srv.IsNode() {
+		m.status = "Обзор подпапок доступен для HTTPS-узлов"
+		return nil
+	}
+	host := m.host
+	body := dir
+	if body == "" {
+		body = "Загрузка…"
+	}
+	m.modal = &modal{
+		kind:  "browse-dir",
+		title: "Подпапки · " + host,
+		body:  body,
+		x:     -1,
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		listing, err := nodeclient.For(srv).ListDirs(ctx, dir)
+		return browseDirMsg{host: host, reqDir: dir, listing: listing, err: err}
+	}
+}
+
+func (m *Model) handleBrowseDir(v browseDirMsg) {
+	if m.modal == nil || m.modal.kind != "browse-dir" || m.host != v.host {
+		return
+	}
+	if v.err != nil {
+		m.status = command.Clean(v.err.Error())
+		m.modal = nil
+		return
+	}
+	if v.listing.Missing {
+		m.promptMissingFolder(folderMissing{
+			host:       v.host,
+			path:       v.listing.Path,
+			suggestion: v.listing.Suggestion,
+			canCreate:  v.listing.CanCreate,
+		})
+		return
+	}
+	p := m.modal
+	p.body = v.listing.Path
+	p.index = 0
+	p.scroll = 0
+	opts := []Option{{
+		Label:  "✓ Выбрать эту папку",
+		Hint:   "Space",
+		Target: Ref{Area: "use-folder", Host: v.host, Key: v.listing.Path},
+	}}
+	if v.listing.Parent != "" && v.listing.Parent != v.listing.Path {
+		opts = append(opts, Option{
+			Label:  "↑ ..",
+			Hint:   v.listing.Parent,
+			Target: Ref{Area: "browse-dir", Host: v.host, Key: v.listing.Parent},
+		})
+	}
+	dirs := append([]string(nil), v.listing.Dirs...)
+	sort.Strings(dirs)
+	for _, name := range dirs {
+		if name == "" || !config.Valid(name) {
+			continue
+		}
+		opts = append(opts, Option{
+			Label:  "▸ " + name,
+			Target: Ref{Area: "browse-dir", Host: v.host, Key: joinRemotePath(v.listing.Path, name)},
+		})
+	}
+	p.options = opts
 }
 
 func (m *Model) storeFolder(dir string, hide bool) tea.Cmd {
@@ -256,6 +338,7 @@ func (m *Model) folderSaved(v folderStored) tea.Cmd {
 		m.project = v.dir
 		m.folder = Ref{"project", v.host, v.dir}
 		m.step = agentStep
+		m.syncAgentSelection()
 		m.status = "Сохранено в " + v.host + " · " + v.dir
 	}
 	return m.refresh()

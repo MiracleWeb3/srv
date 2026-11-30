@@ -3,11 +3,11 @@
 package web
 
 import (
+	"compress/flate"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -30,10 +30,10 @@ import (
 
 	"github.com/gorilla/websocket"
 	"srv.local/launcher/internal/agents"
+	webassets "srv.local/launcher/internal/web/assets"
 )
 
-//go:embed assets
-var assets embed.FS
+var assets = webassets.FS
 
 func secret(n int) string {
 	b := make([]byte, n)
@@ -423,7 +423,7 @@ func (s *server) handler(private bool) http.Handler {
 				case "login.js", "viewport.js", "style.css", "icon.svg", "icon-192.png", "icon-512.png", "manifest.json", "sw.js":
 					asset(w, route)
 					return
-				case "app.js", "access.js", "reader.js", "controls.js", "composer.js", "outbox.js", "geometry.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
+				case "app.js", "access.js", "reader.js", "controls.js", "composer.js", "outbox.js", "geometry.js", "panel.js", "files.js", "onboard.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
 					if authed {
 						asset(w, route)
 					} else {
@@ -443,12 +443,16 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		parts := strings.Split(route, "/")
-		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isAdminRoute(r, parts)
+		isFilesRoute := parts[0] == "files" && (len(parts) == 1 && (r.Method == http.MethodGet || r.Method == http.MethodDelete) ||
+			len(parts) == 2 && ((parts[1] == "download" || parts[1] == "preview" || parts[1] == "watch") && r.Method == http.MethodGet ||
+				(parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write") && r.Method == http.MethodPost))
+		isStatsRoute := route == "system/stats" && r.Method == http.MethodGet && role == "owner"
+		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isStatsRoute || isAdminRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream":
 				known = r.Method == "GET"
-			case "input", "png", "close", "restart", "resize", "redraw", "shell", "visibility":
+			case "input", "png", "close", "restart", "resize", "redraw", "shell", "visibility", "name":
 				known = r.Method == "POST"
 			}
 		}
@@ -541,6 +545,14 @@ func (s *server) handler(private bool) http.Handler {
 			s.h.folders(w, r, v)
 			return
 		}
+		if parts[0] == "files" {
+			s.h.handleFiles(w, r, parts, v)
+			return
+		}
+		if route == "system/stats" && role == "owner" {
+			jsonOut(w, readSystemStats())
+			return
+		}
 		if route == "sessions" {
 			switch r.Method {
 			case "GET":
@@ -585,7 +597,7 @@ func (s *server) handler(private bool) http.Handler {
 					} else if isShell {
 						l.Agent = "shell"
 					}
-					sess, e := s.h.startPolicy(l, desktop, v.id, !v.policy.AllowShell, true, v.policy.MaxSessions)
+					sess, e := s.h.startPolicy(l, desktop, v.id, !v.policy.AllowShell, true, v.policy.MaxSessions, v.policy.IsolatedAgents)
 					if errors.Is(e, errSessionLimit) {
 						http.Error(w, e.Error(), http.StatusTooManyRequests)
 						return
@@ -604,6 +616,7 @@ func (s *server) handler(private bool) http.Handler {
 				ownerID := v.id
 				noShell := false
 				strictDir := false
+				var isolatedAgents []string
 				if private && !s.personal && role == "owner" {
 					if target := r.Header.Get("X-Srv-Share-For"); ValidWorkerID(target) {
 						ownerID = target
@@ -612,6 +625,7 @@ func (s *server) handler(private bool) http.Handler {
 							var p GrantPolicy
 							if json.Unmarshal([]byte(raw), &p) == nil {
 								noShell = !p.AllowShell
+								isolatedAgents = p.IsolatedAgents
 							}
 						}
 					}
@@ -625,9 +639,10 @@ func (s *server) handler(private bool) http.Handler {
 						ownerID = gr.ID
 						noShell = !gr.AllowShell
 						strictDir = true
+						isolatedAgents = gr.IsolatedAgents
 					}
 				}
-				sess, e := s.h.startPolicy(l, desktop, ownerID, noShell, strictDir, 0)
+				sess, e := s.h.startPolicy(l, desktop, ownerID, noShell, strictDir, 0, isolatedAgents)
 				if e != nil {
 					http.Error(w, e.Error(), 400)
 				} else {
@@ -658,6 +673,24 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		switch parts[2] {
+		case "name":
+			var req struct {
+				Name string `json:"name"`
+			}
+			if !decode(w, r, &req) {
+				return
+			}
+			name, err := validateSessionName(req.Name)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if !s.h.setName(sess, name) {
+				http.Error(w, "сессия уже изменилась", 409)
+				return
+			}
+			s.notifyEvents()
+			jsonOut(w, s.sessionInfo(sess, v, false))
 		case "visibility":
 			if !s.canShare(sess, v) {
 				missing(w)
@@ -702,6 +735,9 @@ func (s *server) handler(private bool) http.Handler {
 			noShell := sess.noShell && parts[2] != "shell"
 			if v.policy != nil {
 				noShell = !v.policy.AllowShell && parts[2] != "shell"
+				sess.mu.Lock()
+				sess.isolatedAgents = slices.Clone(v.policy.IsolatedAgents)
+				sess.mu.Unlock()
 			}
 			next, err := s.h.changeAgentWithPolicy(sess, parts[2] == "shell", noShell)
 			if err != nil {
@@ -764,7 +800,7 @@ func sameOrigin(r *http.Request) bool {
 	return e == nil && u.Scheme == "https" && strings.EqualFold(u.Host, r.Host)
 }
 func asset(w http.ResponseWriter, name string) {
-	b, e := fs.ReadFile(assets, "assets/"+name)
+	b, e := fs.ReadFile(assets, name)
 	if e != nil {
 		missing(w)
 		return
@@ -824,24 +860,31 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 		}()
 	}
 	// Public Origin and session cookie were checked before the upgrade.
-	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }, HandshakeTimeout: 5 * time.Second}
+	upgrader := websocket.Upgrader{
+		CheckOrigin:       func(*http.Request) bool { return true },
+		HandshakeTimeout:  5 * time.Second,
+		EnableCompression: true,
+	}
 	conn, e := upgrader.Upgrade(w, r, nil)
 	if e != nil {
 		return
 	}
 	defer conn.Close()
+	conn.EnableWriteCompression(true)
+	_ = conn.SetCompressionLevel(flate.BestSpeed)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	mobile := r.URL.Query().Get("v") == "2"
-	desktop := mobile && r.URL.Query().Get("client") == "desktop" && (private || vScope.channel == "desktop")
+	desktop := mobile && r.URL.Query().Get("client") == "desktop"
 	replies := make(chan string, 1)
+	acks := make(chan uint64, 1)
 	var screen *streamScreen
 	if mobile {
-		screen = &streamScreen{desktop: desktop}
+		screen = &streamScreen{desktop: desktop, noClipboard: !s.writable(p, vScope)}
 	}
 	conn.SetReadLimit(160 << 10)
-	conn.SetReadDeadline(time.Now().Add(70 * time.Second))
-	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(70 * time.Second)) })
+	conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(90 * time.Second)) })
 	go func() {
 		defer cancel()
 		for {
@@ -849,6 +892,7 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 			if e != nil {
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 			var v input
 			if typ == websocket.BinaryMessage {
 				v = input{"raw", string(b)}
@@ -866,6 +910,23 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				}
 				continue
 			}
+			if desktop && v.Type == "ack" {
+				if n, err := strconv.ParseUint(v.Text, 10, 64); err == nil {
+					select {
+					case acks <- n:
+					default:
+						select {
+						case <-acks:
+						default:
+						}
+						select {
+						case acks <- n:
+						default:
+						}
+					}
+				}
+				continue
+			}
 			if !s.writable(p, vScope) || p.write(v) != nil {
 				return
 			}
@@ -874,6 +935,25 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	var seq uint64
+	var frameSeq, ackedSeq uint64
+	var hasAck bool
+	const (
+		maxInFlight = 2
+		ackWaitMax  = 2 * time.Second
+	)
+	drainAcks := func() {
+		for {
+			select {
+			case n := <-acks:
+				if n > ackedSeq {
+					ackedSeq = n
+				}
+				hasAck = true
+			default:
+				return
+			}
+		}
+	}
 	first := true
 	fast := desktop || r.URL.Query().Get("fps") == "60"
 	interval := 40 * time.Millisecond
@@ -887,8 +967,12 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 		f, next, change := p.screenFrame(seq, first, screen)
 		first = false
 		seq = next
+		if desktop {
+			frameSeq++
+			f.Seq = frameSeq
+		}
 		nextFrame := time.Now().Add(interval)
-		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		if conn.WriteJSON(f) != nil || f.Exited {
 			return
 		}
@@ -899,12 +983,17 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				return
 			case <-grantRetire:
 				return
+			case n := <-acks:
+				if n > ackedSeq {
+					ackedSeq = n
+				}
+				hasAck = true
 			case <-change:
 				break wait
 			case <-ctx.Done():
 				return
 			case nonce := <-replies:
-				conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 				if conn.WriteJSON(map[string]string{"type": "pong", "text": nonce}) != nil {
 					return
 				}
@@ -921,12 +1010,12 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				}
 				armExpire(gr)
 				if mobile {
-					conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 					if conn.WriteJSON(map[string]string{"type": "ping"}) != nil {
 						return
 					}
 				}
-				if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(4*time.Second)) != nil {
+				if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(15*time.Second)) != nil {
 					return
 				}
 			}
@@ -956,6 +1045,55 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				timer.Stop()
 				return
 			}
+		}
+		drainAcks()
+		if desktop && hasAck && frameSeq-ackedSeq >= maxInFlight {
+			ackTimer := time.NewTimer(ackWaitMax)
+		waitAck:
+			for frameSeq-ackedSeq >= maxInFlight {
+				select {
+				case n := <-acks:
+					if n > ackedSeq {
+						ackedSeq = n
+					}
+				case <-ackTimer.C:
+					break waitAck
+				case <-retire:
+					ackTimer.Stop()
+					return
+				case <-grantRetire:
+					ackTimer.Stop()
+					return
+				case <-ctx.Done():
+					ackTimer.Stop()
+					return
+				case nonce := <-replies:
+					conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+					if conn.WriteJSON(map[string]string{"type": "pong", "text": nonce}) != nil {
+						ackTimer.Stop()
+						return
+					}
+				case <-expireCh:
+					gr, ok := grantAllowed()
+					if !ok {
+						ackTimer.Stop()
+						return
+					}
+					armExpire(gr)
+				case <-ticker.C:
+					gr, ok := grantAllowed()
+					if !ok {
+						ackTimer.Stop()
+						return
+					}
+					armExpire(gr)
+					if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(15*time.Second)) != nil {
+						ackTimer.Stop()
+						return
+					}
+				}
+			}
+			ackTimer.Stop()
 		}
 	}
 }
