@@ -68,13 +68,34 @@ fn default_font_size() -> f32 {
     10.5
 }
 fn default_term_font() -> String {
-    "SFMono Nerd Font".to_string()
+    #[cfg(windows)]
+    {
+        "Cascadia Mono".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "SFMono Nerd Font".to_string()
+    }
 }
 fn default_editor_font() -> String {
-    "Monocraft".to_string()
+    #[cfg(windows)]
+    {
+        "Cascadia Mono".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "Monocraft".to_string()
+    }
 }
 fn default_ui_font() -> String {
-    "Inter".to_string()
+    #[cfg(windows)]
+    {
+        "Segoe UI".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "Inter".to_string()
+    }
 }
 fn default_true() -> bool {
     true
@@ -165,31 +186,26 @@ impl DesktopSettings {
 
     pub fn resolved_download_dir(&self) -> PathBuf {
         let trimmed = self.download_dir.trim();
-        if let Some(rest) = trimmed.strip_prefix("~/") {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            return PathBuf::from(home).join(rest);
+        let home = || {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".to_string())
+        };
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            return PathBuf::from(home()).join(rest);
         }
         if trimmed == "~" {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            return PathBuf::from(home);
+            return PathBuf::from(home());
         }
         PathBuf::from(trimmed)
     }
 }
 
 pub fn default_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("srv").join("desktop.json");
-        }
-    }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".config")
-        .join("srv")
-        .join("desktop.json")
+    crate::config::default_config_dir().join("desktop.json")
 }
 
 pub fn load_or_default(path: &Path) -> DesktopSettings {

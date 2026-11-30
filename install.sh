@@ -1,14 +1,75 @@
 #!/bin/sh
 set -eu
 
-install_desktop=false
+install_desktop=true
 for arg in "$@"; do
     case "$arg" in
         --desktop) install_desktop=true ;;
+        --cli-only|--no-desktop) install_desktop=false ;;
     esac
 done
 
-release=https://get.95.133.236.222.sslip.io
+primary_release="${SRV_RELEASE_URL:-https://github.com/MiracleWeb3/srv/releases/latest/download}"
+fallback_release="https://get.95.133.236.222.sslip.io"
+
+fetch() {
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 "$@"
+}
+
+release="${primary_release%/}"
+if ! manifest="$(fetch "$release/SHA256SUMS" 2>/dev/null)"; then
+    if [ -z "${SRV_RELEASE_URL:-}" ] && manifest="$(fetch "$fallback_release/SHA256SUMS" 2>/dev/null)"; then
+        release="$fallback_release"
+    else
+        printf 'srv: не удалось скачать SHA256SUMS из %s\n' "$release" >&2
+        exit 1
+    fi
+fi
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+parse_sum() {
+    printf '%s\n' "$1" | awk -v asset="$2" '{
+        f = $2; sub(/^\*/, "", f);
+        if (f == asset) { print tolower($1); exit }
+    }'
+}
+
+verify_and_install() {
+    _asset="$1"
+    _dest="$2"
+    _manifest="$3"
+    _expected="$(parse_sum "$_manifest" "$_asset")"
+    case "$_expected" in
+        ''|*[!0-9a-f]*) printf 'srv: нет корректной контрольной суммы для %s.\n' "$_asset" >&2; exit 1 ;;
+    esac
+    if [ "${#_expected}" -ne 64 ]; then
+        printf 'srv: неверная длина SHA-256 для %s.\n' "$_asset" >&2
+        exit 1
+    fi
+    _tmp="$(mktemp "$(dirname "$_dest")/.srv-dl.XXXXXXXX")"
+    fetch "$release/$_asset" -o "$_tmp"
+    _actual="$(sha256_of "$_tmp")"
+    if [ "$_actual" != "$_expected" ]; then
+        rm -f "$_tmp"
+        printf 'srv: контрольная сумма %s не совпала.\n' "$_asset" >&2
+        exit 1
+    fi
+    chmod 755 "$_tmp"
+    mv -f "$_tmp" "$_dest"
+}
+
+umask 022
+bin="$HOME/.local/bin"
+dest="$bin/srv"
+mkdir -p "$bin"
+
 case "$(uname -s)" in
     Linux) os=linux ;;
     Darwin) os=darwin ;;
@@ -19,54 +80,92 @@ case "$(uname -m)" in
     arm64|aarch64) arch=arm64 ;;
     *) printf 'srv: поддерживаются x86-64 и ARM64.\n' >&2; exit 1 ;;
 esac
-asset=srv-$os-$arch
 
-fetch() {
-    curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 "$@"
-}
+asset="srv-$os-$arch"
+printf '◆ Загрузка %s…\n' "$asset"
+verify_and_install "$asset" "$dest" "$manifest"
 
-umask 077
-bin=$HOME/.local/bin
-dest=$bin/srv
-mkdir -p "$bin"
-download=$(mktemp "$bin/.srv-install.XXXXXXXX")
-trap 'rm -f "$download"' EXIT
-trap 'exit 1' HUP INT TERM
-
-printf 'Загрузка %s…\n' "$asset"
-manifest=$(fetch "$release/SHA256SUMS")
-expected=$(printf '%s\n' "$manifest" | awk -v asset="$asset" '$2 == asset {print $1}')
-case "$expected" in
-    ''|*[!0-9a-f]*) printf 'srv: для пакета нет корректной контрольной суммы.\n' >&2; exit 1 ;;
-esac
-if [ "${#expected}" -ne 64 ]; then
-    printf 'srv: неверная длина SHA-256.\n' >&2
-    exit 1
+# Install native SRV Desktop + app/desktop icons on supported desktop platforms
+desktop_installed=false
+desktop_asset=""
+if "$install_desktop"; then
+    if [ "$os" = "linux" ] && [ "$arch" = "amd64" ]; then
+        desktop_asset="srv-desktop-linux-amd64"
+    elif [ "$os" = "darwin" ] && [ "$arch" = "arm64" ]; then
+        desktop_asset="srv-desktop-darwin-arm64"
+    fi
 fi
-fetch "$release/$asset" -o "$download"
-if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$download")
-else
-    actual=$(shasum -a 256 "$download")
-fi
-if [ "${actual%% *}" != "$expected" ]; then
-    printf 'srv: контрольная сумма скачанного файла не совпала.\n' >&2
-    exit 1
-fi
-chmod 755 "$download"
-mv -f "$download" "$dest"
-trap - EXIT
 
+if [ -n "$desktop_asset" ]; then
+    printf '◆ Загрузка %s…\n' "$desktop_asset"
+    if d_manifest="$(fetch "$release/$desktop_asset.sha256" 2>/dev/null)"; then
+        verify_and_install "$desktop_asset" "$bin/srv-desktop" "$d_manifest"
+        desktop_installed=true
+    else
+        printf 'srv: %s пока недоступен в релизе, установлен только CLI.\n' "$desktop_asset" >&2
+    fi
+fi
+
+# Install Linux desktop entry, hicolor icons, and ~/Desktop shortcut
+if "$desktop_installed" && [ "$os" = "linux" ]; then
+    icon_png_dir="$HOME/.local/share/icons/hicolor/512x512/apps"
+    icon_svg_dir="$HOME/.local/share/icons/hicolor/scalable/apps"
+    pixmap_dir="$HOME/.local/share/pixmaps"
+    app_dir="$HOME/.local/share/applications"
+    mkdir -p "$icon_png_dir" "$icon_svg_dir" "$pixmap_dir" "$app_dir"
+
+    icon_value="srv-desktop"
+    if fetch "$release/srv-desktop.png" -o "$icon_png_dir/srv-desktop.png" 2>/dev/null; then
+        cp -f "$icon_png_dir/srv-desktop.png" "$pixmap_dir/srv-desktop.png"
+        icon_value="$icon_png_dir/srv-desktop.png"
+    fi
+    fetch "$release/srv-desktop.svg" -o "$icon_svg_dir/srv-desktop.svg" 2>/dev/null || true
+
+    desktop_file="$app_dir/srv-desktop.desktop"
+    cat > "$desktop_file" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=SRV
+GenericName=Remote AI Agent Workspace
+Comment=Native GPU Workspace for Remote AI Agents, Code Editing & SSH Servers
+Exec=$bin/srv-desktop
+Icon=$icon_value
+Terminal=false
+Categories=Development;System;TerminalEmulator;
+StartupWMClass=srv-desktop
+StartupNotify=true
+Keywords=ssh;terminal;ai;agent;remote;ide;srv;
+EOF
+    chmod 644 "$desktop_file"
+
+    if [ -d "$HOME/Desktop" ]; then
+        cp -f "$desktop_file" "$HOME/Desktop/srv-desktop.desktop"
+        chmod 755 "$HOME/Desktop/srv-desktop.desktop"
+        if command -v gio >/dev/null 2>&1; then
+            gio set "$HOME/Desktop/srv-desktop.desktop" metadata::trusted true 2>/dev/null || true
+        fi
+    fi
+
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q "$app_dir" >/dev/null 2>&1 || true
+    fi
+fi
+
+# Ensure ~/.local/bin is on PATH
 # shellcheck disable=SC2016
 path_line='export PATH="$HOME/.local/bin:$PATH"'
 for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
-    if ! grep -Fqx "$path_line" "$rc" 2>/dev/null; then
+    if [ -f "$rc" ] && ! grep -Fqx "$path_line" "$rc" 2>/dev/null; then
         printf '\n%s\n' "$path_line" >> "$rc"
     fi
 done
 
 interactive=false
-if ( : </dev/tty ) 2>/dev/null; then
+if [ "${SRV_NONINTERACTIVE:-0}" != "1" ] && ( : </dev/tty ) 2>/dev/null; then
     interactive=true
 fi
 
@@ -76,11 +175,10 @@ if [ -n "${SRV_JOIN_URL:-}" ]; then
     if "$interactive"; then
         exec "$dest" </dev/tty >/dev/tty
     fi
-    printf 'Запуск: %s или команда srv в новом терминале.\n' "$dest"
     exit 0
 fi
 
-key=$HOME/.ssh/id_ed25519
+key="$HOME/.ssh/id_ed25519"
 if [ ! -e "$key" ] && [ ! -L "$key" ]; then
     if "$interactive" && command -v ssh-keygen >/dev/null 2>&1 && [ ! -e "$key.pub" ] && [ ! -L "$key.pub" ]; then
         printf 'Создать SSH-ключ Ed25519? [y/N] ' >/dev/tty
@@ -88,46 +186,26 @@ if [ ! -e "$key" ] && [ ! -L "$key" ]; then
             case "$answer" in
                 [Yy]|[Yy][Ee][Ss]|[Дд]|[Дд][Аа])
                     mkdir -p "$HOME/.ssh"
-                    if ssh-keygen -t ed25519 -f "$key" </dev/tty >/dev/tty 2>&1; then
-                        printf 'Публичный ключ: %s.pub\n' "$key"
-                    else
-                        printf 'SSH-ключ не создан. Можно продолжить с уже настроенным доступом.\n' >&2
-                    fi
+                    chmod 700 "$HOME/.ssh"
+                    ssh-keygen -t ed25519 -f "$key" </dev/tty >/dev/tty 2>&1 || true
                     ;;
             esac
         fi
-    else
-        printf 'Ключ %s отсутствует. При необходимости создайте его командой ssh-keygen -t ed25519.\n' "$key"
     fi
 fi
 
-cfg=${XDG_CONFIG_HOME:-$HOME/.config}/srv/config.yaml
-first=false
-if "$interactive" && [ ! -e "$cfg" ] && [ ! -L "$cfg" ]; then
-    "$dest" init </dev/tty >/dev/tty
-    first=true
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}/srv/config.yaml"
+if "$interactive" && [ ! -e "$cfg" ] && [ ! -L "$cfg" ] && ! "$desktop_installed"; then
+    "$dest" init </dev/tty >/dev/tty || true
 fi
 
-printf '\n◆ srv установлен в %s\n' "$dest"
-if "$install_desktop"; then
-    printf 'Запуск десктоп-панели доступен командой: srv panel\n'
-    if [ "$os" = "linux" ] && [ "$arch" = "amd64" ]; then
-        desktop_asset="SRV_0.1.0_amd64.AppImage"
-        desktop_dest="$bin/srv-desktop.AppImage"
-        if fetch "$release/$desktop_asset" -o "$desktop_dest" 2>/dev/null; then
-            chmod 755 "$desktop_dest"
-            printf '◆ SRV Desktop установлен: %s\n' "$desktop_dest"
-        else
-            printf 'Десктоп-пакет %s пока не опубликован — используйте srv panel для запуска локального пульта.\n' "$desktop_asset"
-        fi
+printf '\n◆ srv CLI установлен:     %s\n' "$dest"
+if "$desktop_installed"; then
+    printf '◆ SRV Desktop установлен: %s\n' "$bin/srv-desktop"
+    if [ "$os" = "linux" ]; then
+        printf '◆ Ярлык и иконка добавлены в меню приложений и на рабочий стол.\n'
     elif [ "$os" = "darwin" ]; then
-        printf 'Для macOS скачайте SRV.dmg из релиза или запускайте локальную панель командой: srv panel\n'
+        printf '◆ Для установки в /Applications также доступен SRV-Desktop-macos-arm64.dmg в Releases.\n'
     fi
 fi
-if ! "$dest" doctor; then
-    printf 'srv doctor сообщил о проблеме в настройках.\n' >&2
-fi
-if "$first"; then
-    exec "$dest" </dev/tty >/dev/tty
-fi
-printf 'Запуск: %s или команда srv в новом терминале.\n' "$dest"
+printf 'Запуск: srv-desktop (GUI) или srv (CLI/TUI)\n'

@@ -221,19 +221,38 @@ pub fn default_presets() -> Vec<Preset> {
     ]
 }
 
-pub fn default_path() -> PathBuf {
+pub fn default_config_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("srv").join("config.yaml");
+            return PathBuf::from(xdg).join("srv");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                let win_dir = PathBuf::from(appdata).join("srv");
+                if win_dir.join("config.yaml").is_file() {
+                    return win_dir;
+                }
+                if let Ok(home) = std::env::var("USERPROFILE") {
+                    let dot = PathBuf::from(home).join(".config").join("srv");
+                    if dot.join("config.yaml").is_file() {
+                        return dot;
+                    }
+                }
+                return win_dir;
+            }
         }
     }
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".config")
-        .join("srv")
-        .join("config.yaml")
+    PathBuf::from(home).join(".config").join("srv")
+}
+
+pub fn default_path() -> PathBuf {
+    default_config_dir().join("config.yaml")
 }
 
 pub fn parse_yaml(raw: &str) -> Result<Config> {

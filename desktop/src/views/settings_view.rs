@@ -69,7 +69,11 @@ pub fn render_settings_view(
                                 .font_family(theme::mono_font_family())
                                 .text_size(theme::st(10.5))
                                 .text_color(theme::ink_muted())
-                                .child("~/.config/srv/desktop.json"),
+                                .child(if cfg!(windows) {
+                                    "%APPDATA%\\srv\\desktop.json"
+                                } else {
+                                    "~/.config/srv/desktop.json"
+                                }),
                         ),
                 )
                 .child(
@@ -160,12 +164,21 @@ pub fn render_settings_view(
                         choice_row(
                             "Terminal Font Family",
                             &settings.terminal_font_family,
-                            &[
-                                ("SF Mono", "SFMono Nerd Font"),
-                                ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-                                ("Fira Code", "FiraCode Nerd Font Mono"),
-                                ("Monocraft", "Monocraft"),
-                            ],
+                            if cfg!(windows) {
+                                &[
+                                    ("Cascadia Mono", "Cascadia Mono"),
+                                    ("Consolas", "Consolas"),
+                                    ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+                                    ("Monocraft", "Monocraft"),
+                                ]
+                            } else {
+                                &[
+                                    ("SF Mono", "SFMono Nerd Font"),
+                                    ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+                                    ("Fira Code", "FiraCode Nerd Font Mono"),
+                                    ("Monocraft", "Monocraft"),
+                                ]
+                            },
                             {
                                 let cb = on_action.clone();
                                 move |val, w, cx| cb(SettingsAction::SetTerminalFont(val), w, cx)
@@ -174,12 +187,21 @@ pub fn render_settings_view(
                         choice_row(
                             "Code Editor Font Family",
                             &settings.editor_font_family,
-                            &[
-                                ("Monocraft", "Monocraft"),
-                                ("SF Mono", "SFMono Nerd Font"),
-                                ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-                                ("Fira Code", "FiraCode Nerd Font Mono"),
-                            ],
+                            if cfg!(windows) {
+                                &[
+                                    ("Cascadia Mono", "Cascadia Mono"),
+                                    ("Consolas", "Consolas"),
+                                    ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+                                    ("Monocraft", "Monocraft"),
+                                ]
+                            } else {
+                                &[
+                                    ("Monocraft", "Monocraft"),
+                                    ("SF Mono", "SFMono Nerd Font"),
+                                    ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+                                    ("Fira Code", "FiraCode Nerd Font Mono"),
+                                ]
+                            },
                             {
                                 let cb = on_action.clone();
                                 move |val, w, cx| cb(SettingsAction::SetEditorFont(val), w, cx)
@@ -188,7 +210,11 @@ pub fn render_settings_view(
                         choice_row(
                             "UI Font Family",
                             &settings.ui_font_family,
-                            &[("Inter", "Inter"), ("SF Pro Text", "SF Pro Text")],
+                            if cfg!(windows) {
+                                &[("Segoe UI", "Segoe UI"), ("Inter", "Inter")]
+                            } else {
+                                &[("Inter", "Inter"), ("SF Pro Text", "SF Pro Text")]
+                            },
                             {
                                 let cb = on_action.clone();
                                 move |val, w, cx| cb(SettingsAction::SetUiFont(val), w, cx)

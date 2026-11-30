@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod client;
 mod config;
 mod icons;
@@ -8,6 +13,7 @@ mod theme;
 mod transfer;
 mod updater;
 mod views;
+mod window_icon;
 
 use gpui::{
     px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
@@ -38,6 +44,7 @@ fn main() {
                         appears_transparent: false,
                         traffic_light_position: None,
                     }),
+                    app_id: Some("srv-desktop".into()),
                     focus: true,
                     show: true,
                     ..Default::default()
@@ -45,6 +52,7 @@ fn main() {
                 move |window, cx| cx.new(|cx| Workspace::new(rt_clone, window, cx)),
             )
             .expect("failed to open SRV window");
+            window_icon::apply();
             cx.activate(true);
             #[cfg(target_os = "linux")]
             unsafe {

@@ -11,42 +11,91 @@
         throw 'This srv build requires Windows x64.'
     }
 
-    $release = 'https://get.95.133.236.222.sslip.io'
-    $asset = 'srv-windows-amd64.exe'
-    $directory = Join-Path $env:LOCALAPPDATA 'srv'
-    $destination = Join-Path $directory 'srv.exe'
-    $download = Join-Path $directory ('.srv-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $cliOnly = ($env:SRV_CLI_ONLY -eq '1') -or ($args -contains '-CliOnly') -or ($args -contains '--cli-only')
+    $primaryRelease = $env:SRV_RELEASE_URL
+    if (-not $primaryRelease) {
+        $primaryRelease = 'https://github.com/MiracleWeb3/srv/releases/latest/download'
+    }
+    $fallbackRelease = 'https://get.95.133.236.222.sslip.io'
+    $release = $primaryRelease.TrimEnd('/')
+
+    $directory = Join-Path $env:LOCALAPPDATA 'SRV'
     [void][IO.Directory]::CreateDirectory($directory)
 
-    Write-Host "Downloading $asset..."
-    try {
-        $sums = (Invoke-WebRequest -UseBasicParsing -Uri "$release/SHA256SUMS").Content
-        if ($sums -is [byte[]]) {
-            $sums = [Text.Encoding]::UTF8.GetString($sums)
-        }
-        $match = [regex]::Match($sums, '(?m)^([0-9a-fA-F]{64})[ \t]+\*?srv-windows-amd64\.exe\r?$')
+    function Install-VerifiedAsset([string]$AssetName, [string]$DestPath, [string]$ManifestText) {
+        $escaped = [regex]::Escape($AssetName)
+        $match = [regex]::Match($ManifestText, "(?m)^([0-9a-fA-F]{64})[ \t]+\*?$escaped\r?$")
         if (-not $match.Success) {
-            throw 'SHA256SUMS does not contain the Windows package.'
+            throw "Checksum manifest does not contain $AssetName."
         }
-        Invoke-WebRequest -UseBasicParsing -Uri "$release/$asset" -OutFile $download
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $download).Hash -ne $match.Groups[1].Value) {
-            throw 'The downloaded srv.exe did not match SHA256SUMS.'
+        $expected = $match.Groups[1].Value.ToLowerInvariant()
+        $download = Join-Path $directory ('.dl-' + [Guid]::NewGuid().ToString('N') + '.exe')
+        try {
+            Write-Host "Downloading $AssetName..."
+            Invoke-WebRequest -UseBasicParsing -Uri "$release/$AssetName" -OutFile $download
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $download).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+                throw "SHA-256 mismatch for $AssetName."
+            }
+            if ([IO.File]::Exists($DestPath)) {
+                $old = "$DestPath.old"
+                if ([IO.File]::Exists($old)) { [IO.File]::Delete($old) }
+                [IO.File]::Move($DestPath, $old)
+                try {
+                    [IO.File]::Move($download, $DestPath)
+                    [IO.File]::Delete($old)
+                } catch {
+                    [IO.File]::Move($old, $DestPath)
+                    throw
+                }
+            } else {
+                [IO.File]::Move($download, $DestPath)
+            }
+        } finally {
+            if ([IO.File]::Exists($download)) {
+                [IO.File]::Delete($download)
+            }
         }
-        if ([IO.File]::Exists($destination)) {
-            [IO.File]::Replace($download, $destination, [NullString]::Value)
+    }
+
+    function Read-RemoteText([string]$Url) {
+        $content = (Invoke-WebRequest -UseBasicParsing -Uri $Url).Content
+        if ($content -is [byte[]]) {
+            return [Text.Encoding]::UTF8.GetString($content)
+        }
+        return [string]$content
+    }
+
+    $cliDest = Join-Path $directory 'srv.exe'
+    $sums = $null
+    try {
+        $sums = Read-RemoteText "$release/SHA256SUMS"
+    } catch {
+        if (-not $env:SRV_RELEASE_URL) {
+            $release = $fallbackRelease
+            $sums = Read-RemoteText "$release/SHA256SUMS"
         } else {
-            [IO.File]::Move($download, $destination)
+            throw
         }
-    } finally {
-        if ([IO.File]::Exists($download)) {
-            [IO.File]::Delete($download)
+    }
+    Install-VerifiedAsset 'srv-windows-amd64.exe' $cliDest $sums
+
+    $desktopDest = Join-Path $directory 'srv-desktop.exe'
+    $desktopInstalled = $false
+    if (-not $cliOnly) {
+        try {
+            $dSums = Read-RemoteText "$release/srv-desktop-windows-amd64.exe.sha256"
+            Install-VerifiedAsset 'srv-desktop-windows-amd64.exe' $desktopDest $dSums
+            $desktopInstalled = $true
+        } catch {
+            Write-Warning "SRV Desktop download failed ($($_.Exception.Message)); CLI installed."
         }
     }
 
     function Contains-SrvPath([string]$PathValue) {
         foreach ($entry in ($PathValue -split ';')) {
             $expanded = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
-            if ($expanded.TrimEnd([char[]]@('\', '/')) -eq $directory.TrimEnd([char[]]@('\', '/'))) {
+            if ($expanded.TrimEnd([char[]]@('\', '/')) -ieq $directory.TrimEnd([char[]]@('\', '/'))) {
                 return $true
             }
         }
@@ -62,14 +111,34 @@
         $env:Path = $directory + ';' + $env:Path
     }
 
+    if ($desktopInstalled) {
+        try {
+            $shell = New-Object -ComObject WScript.Shell
+            $desktopDir = [Environment]::GetFolderPath('Desktop')
+            $programsDir = [Environment]::GetFolderPath('Programs')
+            foreach ($lnkPath in @(
+                (Join-Path $desktopDir 'SRV.lnk'),
+                (Join-Path $programsDir 'SRV.lnk')
+            )) {
+                $sc = $shell.CreateShortcut($lnkPath)
+                $sc.TargetPath = $desktopDest
+                $sc.WorkingDirectory = $directory
+                $sc.IconLocation = "$desktopDest,0"
+                $sc.Description = 'SRV - Native GPU Remote AI Agent Workspace'
+                $sc.Save()
+            }
+            Write-Host 'Created Desktop and Start Menu shortcuts for SRV.'
+        } catch {
+            Write-Warning "Could not create shortcuts: $($_.Exception.Message)"
+        }
+    }
+
     if ($env:SRV_JOIN_URL) {
-        Write-Host "srv installed at $destination"
-        & $destination join $env:SRV_JOIN_URL
+        Write-Host "srv installed at $cliDest"
+        & $cliDest join $env:SRV_JOIN_URL
         if ($LASTEXITCODE -ne 0) {
             throw "srv join failed with exit code $LASTEXITCODE."
         }
-        $completion = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('0JPQvtGC0L7QstC+ISDQl9Cw0L/Rg9GB0YLQuNGC0LU6IHNydg=='))
-        Write-Host $completion
         return
     }
 
@@ -80,7 +149,6 @@
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $key))
             $start = [Diagnostics.ProcessStartInfo]::new()
             $start.FileName = $env:ComSpec
-            # Pass the command line intact so Windows PowerShell preserves -N "".
             $start.Arguments = '/d /v:off /s /c ""%SRV_KEYGEN_EXE%" -t ed25519 -N "" -f "%USERPROFILE%\.ssh\id_ed25519" -q"'
             $start.UseShellExecute = $false
             $start.RedirectStandardInput = $true
@@ -90,37 +158,17 @@
             try {
                 $process.StandardInput.Close()
                 $process.WaitForExit()
-                if ($process.ExitCode -ne 0) {
-                    Write-Warning "ssh-keygen exited with code $($process.ExitCode)."
-                }
             } finally {
                 $process.Dispose()
             }
-        } else {
-            Write-Host 'Install the Windows OpenSSH Client to use SSH and ssh-keygen.'
         }
     }
 
-    Write-Host "srv installed at $destination"
-    if ($env:SRV_DESKTOP -eq '1' -or $args -contains '-Desktop' -or $args -contains '--desktop') {
-        $desktopDest = Join-Path $directory 'SRV-Desktop-Setup.exe'
-        try {
-            Invoke-WebRequest -UseBasicParsing -Uri "$release/SRV_0.1.0_x64-setup.exe" -OutFile $desktopDest
-            Write-Host "SRV Desktop installer downloaded to $desktopDest"
-        } catch {
-            Write-Host 'SRV Desktop installer not yet published; launch the local control plane anytime with: srv panel'
-        }
+    Write-Host "SRV CLI installed:     $cliDest"
+    if ($desktopInstalled) {
+        Write-Host "SRV Desktop installed: $desktopDest"
+        Write-Host 'Launch SRV from Desktop, Start Menu, or run: srv-desktop'
+    } else {
+        Write-Host 'Launch with: srv'
     }
-    & $destination doctor
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning 'srv doctor reported a configuration issue.'
-    }
-    if ((Test-Path -LiteralPath $key -PathType Leaf) -and (Test-Path -LiteralPath "$key.pub" -PathType Leaf)) {
-        Write-Host ((Get-Content -LiteralPath "$key.pub" -Raw -Encoding UTF8).TrimEnd())
-    } elseif (Test-Path -LiteralPath $key -PathType Leaf) {
-        Write-Warning "Public key file is missing: $key.pub"
-    }
-    # Keep the source ASCII for Windows PowerShell's HTTP text decoder.
-    $completion = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('0JPQvtGC0L7QstC+ISDQl9Cw0L/Rg9GB0YLQuNGC0LU6IHNydg=='))
-    Write-Host $completion
 }

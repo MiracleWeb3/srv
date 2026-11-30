@@ -2808,9 +2808,9 @@ impl Workspace {
             .active_tab()
             .and_then(|t| self.render_tab_breadcrumbs(t, cx));
 
-        // Block Header / Tab Strip
+        // Block Header / Tab Strip (clean 1:1 VS Code — no block label pill)
         let tab_strip = div()
-            .h(theme::s(36.0))
+            .h(theme::s(35.0))
             .bg(theme::bg_rail())
             .flex()
             .items_center()
@@ -2824,77 +2824,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .overflow_hidden()
-                    // Draggable Block Role Handle (`CODE` / `AGENT`) — drag onto the other block to swap!
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("blk-handle-{slot}")))
-                            .h_full()
-                            .px(theme::s(9.0))
-                            .border_r_1()
-                            .border_b_1()
-                            .border_color(theme::border_subtle())
-                            .bg(if is_focused_group {
-                                theme::bg_surface()
-                            } else {
-                                theme::bg_rail()
-                            })
-                            .hover(|s| s.bg(theme::bg_elevated()))
-                            .cursor(CursorStyle::OpenHand)
-                            .on_drag(
-                                DragBlock {
-                                    from_slot: slot,
-                                    title: format!("{role_label} Block"),
-                                    icon: role_icon,
-                                },
-                                move |d, _, _, cx| {
-                                    let lbl = d.title.clone();
-                                    let ic = d.icon;
-                                    cx.new(|_| DragGhost {
-                                        icon: ic,
-                                        label: lbl,
-                                    })
-                                },
-                            )
-                            .drag_over::<DragBlock>(|s, _, _, _| {
-                                s.bg(theme::bg_list_active()).border_color(theme::accent())
-                            })
-                            .on_drop(cx.listener(move |ws, dragged: &DragBlock, _, cx| {
-                                cx.stop_propagation();
-                                if dragged.from_slot != slot {
-                                    ws.swap_blocks(cx);
-                                }
-                            }))
-                            .on_click(cx.listener(move |ws, _, _, cx| {
-                                ws.active_group = slot;
-                                cx.notify();
-                            }))
-                            .flex()
-                            .items_center()
-                            .gap(theme::s(5.0))
-                            .flex_shrink_0()
-                            .child(icons::icon(
-                                role_icon,
-                                12.5,
-                                if is_focused_group {
-                                    theme::accent_link()
-                                } else {
-                                    theme::ink_muted()
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_size(theme::st(10.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(if is_focused_group {
-                                        theme::ink_bright()
-                                    } else {
-                                        theme::ink_muted()
-                                    })
-                                    .child(role_label),
-                            ),
-                    )
-                    // Draggable Tabs belonging to this block
+                    // Draggable Tabs belonging to this group
                     .children(group.tabs.iter().enumerate().map(|(idx, tab)| {
                         let is_active = active_idx == Some(idx);
                         let (tab_icon, dot, title, is_dirty) = match &tab.kind {
@@ -2927,7 +2857,6 @@ impl Workspace {
                             .relative()
                             .h_full()
                             .px(theme::s(11.0))
-                            .rounded_t(theme::s(6.0))
                             .bg(if is_active {
                                 theme::bg_canvas()
                             } else {
@@ -2996,10 +2925,9 @@ impl Workspace {
                                     div()
                                         .absolute()
                                         .top_0()
-                                        .left(theme::s(6.0))
-                                        .right(theme::s(6.0))
-                                        .h(px(2.5))
-                                        .rounded_b(px(2.0))
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(2.0))
                                         .bg(if is_focused_group {
                                             theme::accent()
                                         } else {
@@ -3079,7 +3007,41 @@ impl Workspace {
                                     )),
                             )
                     }))
-                    // Trailing Tab Bar Drop Zone (append DragTab or swap DragBlock)
+                    // Inline `+` right next to the last tab to start a new session without crossing the screen
+                    .when(role == GroupRole::Agent || !show_both, |row| {
+                        row.child(
+                            div()
+                                .h_full()
+                                .px(theme::s(4.0))
+                                .border_b_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("tab-add-{slot}")))
+                                        .w(theme::s(24.0))
+                                        .h(theme::s(24.0))
+                                        .rounded(theme::s(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_elevated()))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|ws, _, window, cx| {
+                                                cx.stop_propagation();
+                                                ws.open_new_session_modal(window, cx);
+                                            }),
+                                        )
+                                        .child(icons::icon(icons::ADD, 13.5, theme::ink_primary())),
+                                ),
+                        )
+                    })
+                    // Trailing Tab Bar Zone: drag empty bar to swap groups, or drop a tab to append
                     .child(
                         div()
                             .id(SharedString::from(format!("tab-trail-{slot}")))
@@ -3087,6 +3049,22 @@ impl Workspace {
                             .h_full()
                             .border_b_1()
                             .border_color(theme::border_subtle())
+                            .when(show_both, |el| el.cursor(CursorStyle::OpenHand))
+                            .on_drag(
+                                DragBlock {
+                                    from_slot: slot,
+                                    title: format!("{role_label} Group"),
+                                    icon: role_icon,
+                                },
+                                move |d, _, _, cx| {
+                                    let lbl = d.title.clone();
+                                    let ic = d.icon;
+                                    cx.new(|_| DragGhost {
+                                        icon: ic,
+                                        label: lbl,
+                                    })
+                                },
+                            )
                             .drag_over::<DragTab>(|s, _, _, _| {
                                 s.bg(theme::bg_elevated()).border_color(theme::accent())
                             })
@@ -3526,6 +3504,7 @@ impl Workspace {
         let agent = pr.session.agent.clone();
         let lat_str = pr.latency_ms.map(|ms| format!("{ms}ms")).unwrap_or_default();
 
+        let show_dir = !short_dir.is_empty() && short_dir != title;
         Some(
             div()
                 .h(theme::s(24.0))
@@ -3555,16 +3534,18 @@ impl Workspace {
                                 .text_color(theme::ink_secondary())
                                 .child(SharedString::from(host)),
                         )
-                        .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.5))
-                                .text_color(theme::ink_secondary())
-                                .child(SharedString::from(short_dir)),
-                        )
+                        .when(show_dir, |el| {
+                            el.child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(theme::st(10.5))
+                                        .text_color(theme::ink_secondary())
+                                        .child(SharedString::from(short_dir)),
+                                )
+                        })
                         .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
                         .child(
                             div()

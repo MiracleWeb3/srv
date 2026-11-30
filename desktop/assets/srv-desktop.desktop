@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=SRV
+GenericName=Remote AI Agent Workspace
+Comment=Native GPU Workspace for Remote AI Agents, Code Editing & SSH Servers
+Exec=srv-desktop
+Icon=srv-desktop
+Terminal=false
+Categories=Development;System;TerminalEmulator;
+StartupWMClass=srv-desktop
+StartupNotify=true
+Keywords=ssh;terminal;ai;agent;remote;ide;srv;

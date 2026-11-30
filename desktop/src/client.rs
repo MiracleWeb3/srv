@@ -1279,13 +1279,31 @@ impl NodeClient {
 }
 
 pub fn find_srv_binary() -> PathBuf {
+    let exe_name = if cfg!(windows) { "srv.exe" } else { "srv" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        for sub in ["SRV", "srv"] {
+            let cand = PathBuf::from(&local).join(sub).join("srv.exe");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
-        let local_bin = PathBuf::from(home).join(".local/bin/srv");
+        let local_bin = PathBuf::from(home).join(".local/bin").join(exe_name);
         if local_bin.is_file() {
             return local_bin;
         }
     }
-    PathBuf::from("srv")
+    PathBuf::from(exe_name)
 }
 
 #[derive(Debug, Clone)]
@@ -1326,12 +1344,16 @@ pub fn spawn_add_server(
             args.join(" ")
         )));
 
-        let mut child = match Command::new(&bin)
-            .args(&args)
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
         {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let _ = tx.send(OnboardOutput::Finished(Err(format!(
