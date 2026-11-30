@@ -57,7 +57,7 @@ func (j Job) child() string {
 	}
 	script := `srv_socket=$1
 if ! { ` + enter + `; }; then
-  printf '%s\n' 'Папка недоступна. Открываю терминал в домашней папке.' >&2
+  printf '%s\n' 'Directory unavailable. Opening terminal in home directory.' >&2
   cd -- "$HOME"
   exec "$SHELL" -l
 fi
@@ -78,7 +78,7 @@ terminal() {
 	}
 	return script + "set -- " + command.Line(j.Args...) + `
 if ! command -v "$1" >/dev/null 2>&1; then
-  printf 'Команда %s не найдена в PATH на %s. Открываю обычный терминал в выбранной папке...\n' "$1" ` + command.Quote(j.Host) + ` >&2
+  printf 'Command %s not found in PATH on %s. Opening a shell in the selected directory...\n' "$1" ` + command.Quote(j.Host) + ` >&2
   terminal
 fi
 "$@"
@@ -104,11 +104,11 @@ var interactiveOptions = []string{"-oTCPKeepAlive=yes", "-oCompression=no", "-oC
 
 func (j Job) transport(nonce, resume string) ([]string, error) {
 	if !config.Alias.MatchString(j.Host) || !config.Valid(j.Name) || !config.Valid(j.Dir) || j.Attach != "" && !SocketID.MatchString(j.Attach) {
-		return nil, errors.New("некорректное назначение SSH")
+		return nil, errors.New("invalid SSH target")
 	}
 	for _, a := range j.Args {
 		if !config.Valid(a) {
-			return nil, errors.New("некорректный argv")
+			return nil, errors.New("invalid argv")
 		}
 	}
 	args := append(ClientArgs(), interactiveOptions...)
@@ -169,7 +169,7 @@ fi
 if [ -S "$socket" ] && command -v dtach >/dev/null; then
 ` + watch + `exec dtach -a "$socket" -E -z -r winch
 fi
-printf '%s\n' 'Фоновая сессия недоступна.' >&2
+printf '%s\n' 'Background session unavailable.' >&2
 exit 42
 `
 		line = `exec "$SHELL" -lic ` + command.Quote(setup)

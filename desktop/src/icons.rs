@@ -42,6 +42,9 @@ pub const PLUG: &str = "icons/plug.svg";
 pub const PERSON: &str = "icons/person.svg";
 pub const SETTINGS_GEAR: &str = "icons/settings-gear.svg";
 pub const CLOUD_DOWNLOAD: &str = "icons/cloud-download.svg";
+pub const NEW_FILE: &str = "icons/new-file.svg";
+pub const NEW_FOLDER: &str = "icons/new-folder.svg";
+pub const COPY: &str = "icons/copy.svg";
 
 pub const ALL_ICONS: &[&str] = &[
     SRV_MARK,
@@ -81,6 +84,9 @@ pub const ALL_ICONS: &[&str] = &[
     PERSON,
     SETTINGS_GEAR,
     CLOUD_DOWNLOAD,
+    NEW_FILE,
+    NEW_FOLDER,
+    COPY,
 ];
 
 pub fn icon(path: &'static str, size_px: f32, color: Rgba) -> Svg {
@@ -318,6 +324,25 @@ pub fn lookup_svg(path: &str) -> Option<&'static [u8]> {
         CLOUD_DOWNLOAD => Some(
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
   <path fill-rule="evenodd" clip-rule="evenodd" d="M8.5 11.293V5h-1v6.293L5.354 9.146l-.708.708 3 3h.708l3-3-.708-.708L8.5 11.293zM4.5 11H4a3 3 0 0 1-.4-5.97A4.5 4.5 0 0 1 12.43 6H12.5a2.5 2.5 0 0 1 0 5h-1v-1h1a1.5 1.5 0 0 0 0-3h-.95l-.05-.5A3.5 3.5 0 0 0 4.56 5.8l-.14.48-.5.07A2 2 0 0 0 4 10h.5v1z"/>
+</svg>"##,
+        ),
+        // Codicon: new-file
+        NEW_FILE => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M9.5 1.1l3.4 3.5.1.4v2h-1V6H8V2H3v11h4v1H2.5l-.5-.5v-12l.5-.5h6.7l.3.1zM9 2v3h2.9L9 2zm4 14h-1v-3H9v-1h3V9h1v3h3v1h-3v3z"/>
+</svg>"##,
+        ),
+        // Codicon: new-folder
+        NEW_FOLDER => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M14.5 3H7.71l-.85-.85L6.51 2h-5l-.5.5v11l.5.5H7v-1H1.99V3h4.29l.85.85.36.15H14v3h1V3.5l-.5-.5zM13 16h-1v-3H9v-1h3V9h1v3h3v1h-3v3z"/>
+</svg>"##,
+        ),
+        // Codicon: copy
+        COPY => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M4 4l1-1h5.414L14 6.586V14l-1 1H5l-1-1V4zm9 3l-3-3H5v10h8V7z"/>
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M3 1L2 2v10l1 1V2h6.414l-1-1H3z"/>
 </svg>"##,
         ),
         _ => None,

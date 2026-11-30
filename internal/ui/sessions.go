@@ -107,11 +107,11 @@ func (m Model) activeOptions() []Option {
 			if m.sessionMarks[r] {
 				mark = "✓ "
 			}
-			status := "✓ Готово"
+			status := "✓ Ready"
 			if s.Waiting {
-				status = "⚠ Ждёт ответа"
+				status = "⚠ Waiting"
 			} else if now.Sub(time.UnixMilli(s.Updated)) < 4*time.Second {
-				status = "● Работает"
+				status = "● Running"
 			}
 			uptime := now.Sub(time.UnixMilli(s.Started))
 			uptime = max(0, uptime).Truncate(time.Second)
@@ -143,14 +143,14 @@ func (m Model) sessionNote() string {
 	for _, h := range m.cfg.Servers {
 		s := m.sessions[h.Host]
 		if s.pending && len(s.rows) == 0 {
-			return "Загрузка сессий…"
+			return "Loading sessions…"
 		}
 		if s.err != nil {
 			failed = append(failed, h.Host)
 		}
 	}
 	if len(failed) > 0 {
-		return "Сессии недоступны · " + strings.Join(failed, ", ") + " · R повторить"
+		return "Sessions unavailable · " + strings.Join(failed, ", ") + " · R retry"
 	}
 	return ""
 }
@@ -187,23 +187,23 @@ func (m *Model) openSessions(r Ref, where string) tea.Cmd {
 		plans = append(plans, p)
 	}
 	if len(plans) == 0 {
-		m.status = "Сессия уже закрыта"
+		m.status = "Session already closed"
 		return nil
 	}
 	p := plans[0]
 	p.Extra = plans[1:]
-	return m.job("Подключение", false, func() (string, error) { return "", p.Run() })
+	return m.job("Attach", false, func() (string, error) { return "", p.Run() })
 }
 
 func (m *Model) openRenameSession(r Ref) {
 	s, ok := m.session(r)
 	if !ok {
-		m.status = "Сессия уже закрыта"
+		m.status = "Session already closed"
 		return
 	}
 	m.modal = &modal{
 		kind:   "rename",
-		title:  "Имя сессии · " + r.Host,
+		title:  "Session name · " + r.Host,
 		input:  command.Clean(s.Name),
 		body:   projectName(s.Dir) + " · " + s.Agent + " (" + s.Dir + ")",
 		target: r,
@@ -214,11 +214,11 @@ func (m *Model) openRenameSession(r Ref) {
 func (m *Model) renameSession(r Ref, name string) tea.Cmd {
 	h, ok := m.cfg.Host(r.Host)
 	if !ok {
-		m.status = "Сервер не найден"
+		m.status = "Server not found"
 		return nil
 	}
 	id := r.Key
-	cmd := m.job("Переименование", false, func() (string, error) {
+	cmd := m.job("Rename", false, func() (string, error) {
 		if h.IsNode() {
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			defer cancel()
@@ -231,9 +231,9 @@ func (m *Model) renameSession(r Ref, name string) tea.Cmd {
 			}
 		}
 		if name == "" {
-			return "Имя сессии сброшено", nil
+			return "Session name cleared", nil
 		}
-		return "Имя сессии: " + name, nil
+		return "Session name: " + name, nil
 	})
 	if cmd == nil {
 		return nil

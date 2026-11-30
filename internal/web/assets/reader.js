@@ -61,8 +61,8 @@ function readerBlock(block) {
   }
   const section=document.createElement('section'), header=document.createElement('div');
   const pre=document.createElement('pre'), code=document.createElement('code'), label=document.createElement('span');
-  section.className='code-block'; header.className='code-head'; label.textContent=block.language || 'Код';
-  header.append(label,button('Копировать',()=>copyText(block.text)));
+  section.className='code-block'; header.className='code-head'; label.textContent=block.language || 'Code';
+  header.append(label,button('Copy',()=>copyText(block.text)));
   code.append(highlight(block.text)); pre.append(code); section.append(header,pre); return section;
 }
 

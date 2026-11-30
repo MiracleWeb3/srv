@@ -84,7 +84,7 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 		grantRetire = s.grants.RetireChan(v.id)
 		gr, ok := s.grants.Get(v.id)
 		if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) {
-			http.Error(w, "Войдите снова", http.StatusUnauthorized)
+			http.Error(w, "Please sign in again", http.StatusUnauthorized)
 			return
 		}
 	}

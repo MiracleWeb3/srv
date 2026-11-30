@@ -25,10 +25,10 @@ func selectNode(configPath, hostAlias string) (config.Server, error) {
 	if hostAlias != "" {
 		h, ok := cfg.Host(hostAlias)
 		if !ok {
-			return config.Server{}, fmt.Errorf("сервер %q не найден в конфиге", hostAlias)
+			return config.Server{}, fmt.Errorf("server %q not found in config", hostAlias)
 		}
 		if !h.IsNode() {
-			return config.Server{}, fmt.Errorf("сервер %q не подключён как HTTPS-узел (выполните srv join)", hostAlias)
+			return config.Server{}, fmt.Errorf("server %q is not connected as an HTTPS node (run srv join)", hostAlias)
 		}
 		return h, nil
 	}
@@ -37,7 +37,7 @@ func selectNode(configPath, hostAlias string) (config.Server, error) {
 			return h, nil
 		}
 	}
-	return config.Server{}, errors.New("нет подключённых HTTPS-узлов; сначала выполните srv join <link>")
+	return config.Server{}, errors.New("no connected HTTPS nodes; run srv join <link> first")
 }
 
 // reorderFlags moves flags ahead of positional args so flags like --host or --purge
@@ -95,7 +95,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if len(rest) == 0 {
 			if arg == "--host" || arg == "-host" {
 				if i+1 >= len(args) {
-					return errors.New("флагу --host требуется значение")
+					return errors.New("flag --host requires a value")
 				}
 				i++
 				hostAlias = strings.TrimSpace(args[i])
@@ -113,7 +113,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		rest = append(rest, arg)
 	}
 	if len(rest) == 0 {
-		return errors.New("использование: srv access list|add|set|pause|resume|kick|rotate|rm [--host alias]")
+		return errors.New("usage: srv access list|add|set|pause|resume|kick|rotate|rm [--host alias]")
 	}
 	verb, subArgs := rest[0], rest[1:]
 
@@ -195,7 +195,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		fs.BoolVar(&purge, "purge", false, "purge worker files")
 		boolFlags["purge"] = true
 	default:
-		return fmt.Errorf("неизвестная команда access %q", verb)
+		return fmt.Errorf("unknown access command %q", verb)
 	}
 
 	if err := fs.Parse(reorderFlags(subArgs, boolFlags)); err != nil {
@@ -217,11 +217,11 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 
 	requireID := func() (string, error) {
 		if fs.NArg() != 1 {
-			return "", fmt.Errorf("использование: srv access %s <id>", verb)
+			return "", fmt.Errorf("usage: srv access %s <id>", verb)
 		}
 		id := fs.Arg(0)
 		if !workerIDPattern.MatchString(id) {
-			return "", fmt.Errorf("недопустимый идентификатор воркера %q", id)
+			return "", fmt.Errorf("invalid worker ID %q", id)
 		}
 		return id, nil
 	}
@@ -229,7 +229,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 	switch verb {
 	case "list":
 		if fs.NArg() != 0 {
-			return errors.New("использование: srv access list [--host alias] [--json]")
+			return errors.New("usage: srv access list [--host alias] [--json]")
 		}
 		grants, err := client.ListGrants(ctx)
 		if err != nil {
@@ -239,7 +239,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 			return json.NewEncoder(out).Encode(grants)
 		}
 		if len(grants) == 0 {
-			fmt.Fprintln(out, "Нет доступов")
+			fmt.Fprintln(out, "No access grants")
 			return nil
 		}
 		tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
@@ -314,7 +314,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if jsonOut {
 			return json.NewEncoder(out).Encode(g)
 		}
-		printGrantInvite(out, "Создан доступ", g)
+		printGrantInvite(out, "Access grant created", g)
 		return nil
 
 	case "set":
@@ -384,7 +384,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if jsonOut {
 			return json.NewEncoder(out).Encode(g)
 		}
-		fmt.Fprintf(out, "Обновлён доступ %s (статус: %s)\n", g.ID, g.Status)
+		fmt.Fprintf(out, "Updated access grant %s (status: %s)\n", g.ID, g.Status)
 		return nil
 
 	case "pause", "resume":
@@ -403,7 +403,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if jsonOut {
 			return json.NewEncoder(out).Encode(g)
 		}
-		fmt.Fprintf(out, "Доступ %s: %s\n", g.ID, g.Status)
+		fmt.Fprintf(out, "Access grant %s: %s\n", g.ID, g.Status)
 		return nil
 
 	case "kick":
@@ -414,7 +414,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if err := client.KickGrant(ctx, id); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "Сессии %s отключены\n", id)
+		fmt.Fprintf(out, "Sessions for %s disconnected\n", id)
 		return nil
 
 	case "rotate":
@@ -429,7 +429,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if jsonOut {
 			return json.NewEncoder(out).Encode(g)
 		}
-		printGrantInvite(out, "Токен перевыпущен", g)
+		printGrantInvite(out, "Token rotated", g)
 		return nil
 
 	case "rm":
@@ -440,20 +440,20 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if err := client.DeleteGrant(ctx, id, purge); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "Доступ %s удалён\n", id)
+		fmt.Fprintf(out, "Access grant %s removed\n", id)
 		return nil
 	}
 	return nil
 }
 
 func printGrantInvite(out io.Writer, heading string, g GrantView) {
-	fmt.Fprintf(out, "%s: %s (статус: %s)\n", heading, g.ID, g.Status)
+	fmt.Fprintf(out, "%s: %s (status: %s)\n", heading, g.ID, g.Status)
 	if g.WebURL != "" {
-		fmt.Fprintf(out, "Веб: %s\n", g.WebURL)
+		fmt.Fprintf(out, "Web: %s\n", g.WebURL)
 	}
 	if g.JoinCmd != "" {
-		fmt.Fprintf(out, "ПК:  %s\n", g.JoinCmd)
+		fmt.Fprintf(out, "CLI: %s\n", g.JoinCmd)
 	} else if g.Token != "" {
-		fmt.Fprintf(out, "Токен: %s\n", g.Token)
+		fmt.Fprintf(out, "Token: %s\n", g.Token)
 	}
 }

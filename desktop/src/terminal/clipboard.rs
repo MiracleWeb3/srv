@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use std::io::Cursor;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
 pub enum ClipboardPayload {
@@ -10,6 +11,39 @@ pub enum ClipboardPayload {
     },
     Text(String),
     Empty,
+}
+
+/// Keeps a single process-wide `arboard::Clipboard` instance alive so X11 selection
+/// ownership persists after `write_clipboard_text` returns (dropping `Clipboard` on
+/// X11 immediately loses ownership unless a clipboard manager grabs it first).
+fn shared_clipboard() -> &'static Mutex<Option<arboard::Clipboard>> {
+    static INSTANCE: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+    INSTANCE.get_or_init(|| Mutex::new(None))
+}
+
+fn with_clipboard<T>(mut f: impl FnMut(&mut arboard::Clipboard) -> Result<T>) -> Result<T> {
+    let mut guard = shared_clipboard()
+        .lock()
+        .map_err(|_| anyhow!("clipboard lock poisoned"))?;
+    if guard.is_none() {
+        *guard = Some(arboard::Clipboard::new().context("failed to open system clipboard")?);
+    }
+    let cb = guard
+        .as_mut()
+        .ok_or_else(|| anyhow!("clipboard unavailable"))?;
+    match f(cb) {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            // Re-open clipboard handle once in case the display connection reset.
+            if let Ok(fresh) = arboard::Clipboard::new() {
+                *guard = Some(fresh);
+                if let Some(cb2) = guard.as_mut() {
+                    return f(cb2);
+                }
+            }
+            Err(first_err)
+        }
+    }
 }
 
 /// Encodes raw RGBA8 pixel buffer into a fast-compressed PNG in memory.
@@ -44,33 +78,131 @@ pub fn encode_rgba_to_png(rgba: &[u8], width: usize, height: usize) -> Result<Ve
     Ok(out)
 }
 
-/// Reads the OS clipboard via `arboard`, preferring image data first (for instant
-/// screenshot pasting into remote AI agents) and falling back to UTF-8 text.
+#[cfg(target_os = "linux")]
+fn read_png_dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
+    // PNG IHDR width (bytes 16..20) and height (bytes 20..24), big-endian u32.
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_cli_png() -> Option<(Vec<u8>, usize, usize)> {
+    use std::process::{Command, Stdio};
+
+    // Wayland first when WAYLAND_DISPLAY is active.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Ok(out) = Command::new("wl-paste")
+            .args(["--no-newline", "--type", "image/png"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Some((w, h)) = read_png_dimensions(&out.stdout) {
+                    return Some((out.stdout, w, h));
+                }
+            }
+        }
+    }
+
+    // X11 fast path: grab raw image/png directly without RGBA decode/re-encode.
+    if std::env::var_os("DISPLAY").is_some() {
+        if let Ok(targets) = Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if targets.status.success() {
+                let list = String::from_utf8_lossy(&targets.stdout);
+                if list.lines().any(|l| l.trim() == "image/png") {
+                    if let Ok(out) = Command::new("xclip")
+                        .args(["-selection", "clipboard", "-t", "image/png", "-o"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                    {
+                        if out.status.success() {
+                            if let Some((w, h)) = read_png_dimensions(&out.stdout) {
+                                return Some((out.stdout, w, h));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads the OS clipboard, preferring image data first (for instant screenshot
+/// pasting into remote AI agents) and falling back to UTF-8 text.
 pub fn read_clipboard() -> Result<ClipboardPayload> {
-    let mut cb = arboard::Clipboard::new().context("failed to open system clipboard")?;
-    if let Ok(img) = cb.get_image() {
-        if img.width > 0 && img.height > 0 && !img.bytes.is_empty() {
-            let png_bytes = encode_rgba_to_png(&img.bytes, img.width, img.height)?;
-            return Ok(ClipboardPayload::Image {
-                png_bytes,
-                width: img.width,
-                height: img.height,
-            });
+    // On Linux, try direct zero-reencode PNG fetch first (handles xclip/Flameshot/Chrome).
+    #[cfg(target_os = "linux")]
+    if let Some((png_bytes, width, height)) = read_linux_cli_png() {
+        return Ok(ClipboardPayload::Image {
+            png_bytes,
+            width,
+            height,
+        });
+    }
+
+    let res = with_clipboard(|cb| {
+        if let Ok(img) = cb.get_image() {
+            if img.width > 0 && img.height > 0 && !img.bytes.is_empty() {
+                let png_bytes = encode_rgba_to_png(&img.bytes, img.width, img.height)?;
+                return Ok(ClipboardPayload::Image {
+                    png_bytes,
+                    width: img.width,
+                    height: img.height,
+                });
+            }
+        }
+        if let Ok(text) = cb.get_text() {
+            if !text.is_empty() {
+                return Ok(ClipboardPayload::Text(text));
+            }
+        }
+        Ok(ClipboardPayload::Empty)
+    });
+
+    if let Ok(payload) = res {
+        return Ok(payload);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Command, Stdio};
+        if let Ok(out) = Command::new("xclip")
+            .args(["-selection", "clipboard", "-o"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !text.is_empty() {
+                    return Ok(ClipboardPayload::Text(text));
+                }
+            }
         }
     }
-    if let Ok(text) = cb.get_text() {
-        if !text.is_empty() {
-            return Ok(ClipboardPayload::Text(text));
-        }
-    }
-    Ok(ClipboardPayload::Empty)
+
+    res
 }
 
 pub fn write_clipboard_text(text: &str) -> Result<()> {
-    let mut cb = arboard::Clipboard::new().context("failed to open system clipboard")?;
-    cb.set_text(text.to_string())
-        .context("failed to set system clipboard text")?;
-    Ok(())
+    with_clipboard(|cb| {
+        cb.set_text(text.to_string())
+            .context("failed to set system clipboard text")
+    })
 }
 
 /// Formats pasted text for a VT terminal, using bracketed paste (`\x1b[200~...\x1b[201~`)

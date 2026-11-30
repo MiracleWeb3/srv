@@ -7,7 +7,7 @@ import (
 	"errors"
 )
 
-var errProvisionUnsupported = errors.New("управление воркерами поддерживается только на Linux")
+var errProvisionUnsupported = errors.New("worker provisioning is supported on Linux only")
 
 type unsupportedProvisioner struct{}
 

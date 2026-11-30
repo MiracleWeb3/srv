@@ -66,7 +66,7 @@ func (h *localHub) start(dir, name string, cols, rows int) (sessionwire.Info, er
 	}
 	name = strings.TrimSpace(name)
 	if utf8.RuneCountInString(name) > 80 || !config.Valid(name) {
-		return sessionwire.Info{}, errors.New("некорректное имя сессии")
+		return sessionwire.Info{}, errors.New("invalid session name")
 	}
 	if cols < 20 || cols > 240 {
 		cols = 100
@@ -153,7 +153,7 @@ func (ls *localSession) status() sessionwire.Info {
 func (ls *localSession) rename(name string) (sessionwire.Info, error) {
 	name = strings.TrimSpace(name)
 	if utf8.RuneCountInString(name) > 80 || !config.Valid(name) {
-		return sessionwire.Info{}, errors.New("некорректное имя сессии")
+		return sessionwire.Info{}, errors.New("invalid session name")
 	}
 	ls.mu.Lock()
 	ls.info.Name = name
@@ -211,7 +211,7 @@ func (s *Server) handleLocalAPI(w http.ResponseWriter, r *http.Request, rest str
 		home, _ := os.UserHomeDir()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"hosts":     map[string][]string{"local": {home}},
-			"agents":    []map[string]string{{"id": "shell", "name": "Локальный терминал"}},
+			"agents":    []map[string]string{{"id": "shell", "name": "Local terminal"}},
 			"personal":  true,
 			"canInvite": false,
 			"role":      "owner",
@@ -228,7 +228,7 @@ func (s *Server) handleLocalAPI(w http.ResponseWriter, r *http.Request, rest str
 			Rows int    `json:"rows"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			http.Error(w, "некорректный JSON", http.StatusBadRequest)
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
 		info, err := s.local.start(req.Dir, req.Name, req.Cols, req.Rows)
@@ -250,7 +250,7 @@ func (s *Server) handleLocalAPI(w http.ResponseWriter, r *http.Request, rest str
 				Name string `json:"name"`
 			}
 			if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&req); err != nil {
-				http.Error(w, "некорректный JSON", http.StatusBadRequest)
+				http.Error(w, "invalid JSON", http.StatusBadRequest)
 				return
 			}
 			info, err := ls.rename(req.Name)
@@ -263,7 +263,7 @@ func (s *Server) handleLocalAPI(w http.ResponseWriter, r *http.Request, rest str
 		case "resize":
 			var sz struct{ Cols, Rows int }
 			if err := json.NewDecoder(io.LimitReader(r.Body, 2<<10)).Decode(&sz); err != nil {
-				http.Error(w, "некорректный JSON", http.StatusBadRequest)
+				http.Error(w, "invalid JSON", http.StatusBadRequest)
 				return
 			}
 			if sz.Cols >= 20 && sz.Cols <= 240 && sz.Rows >= 6 && sz.Rows <= 240 {
@@ -279,7 +279,7 @@ func (s *Server) handleLocalAPI(w http.ResponseWriter, r *http.Request, rest str
 				Text string `json:"text"`
 			}
 			if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
-				http.Error(w, "некорректный JSON", http.StatusBadRequest)
+				http.Error(w, "invalid JSON", http.StatusBadRequest)
 				return
 			}
 			if in.Text != "" {

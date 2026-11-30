@@ -43,8 +43,8 @@ function manualFont(value){
 function fontRow(){
   const row=document.createElement('div'),size=document.createElement('output'),label=document.createElement('span');
   const slider=document.createElement('input');slider.type='range';slider.min=5;slider.max=20;slider.step=.5;
-  slider.setAttribute('aria-label','Размер шрифта терминала');
-  row.className='setting-row';label.textContent='Размер шрифта';
+  slider.setAttribute('aria-label','Terminal font size');
+  row.className='setting-row';label.textContent='Font size';
   function update(){const px=widthMode?geometry().pixels:font;size.textContent=px+' px';slider.value=px}
   $('width-mode').onchange=e=>{selectWidth(Number(e.target.value));update()};
   const set=value=>{manualFont(value);update()};

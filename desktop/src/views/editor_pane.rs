@@ -4,6 +4,7 @@ use gpui::{
     ScrollWheelEvent, SharedString, UniformListScrollHandle, Window,
 };
 use std::collections::HashSet;
+use std::rc::Rc;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
@@ -393,6 +394,7 @@ pub struct EditorPane {
     pub font_family: String,
     pub status_toast: Option<(String, bool)>,
     pub focus_handle: FocusHandle,
+    on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
 }
 
 impl EditorPane {
@@ -443,9 +445,34 @@ impl EditorPane {
             font_family,
             status_toast: None,
             focus_handle,
+            on_context_menu: None,
         };
         pane.start_watch(cx);
         pane
+    }
+
+    pub fn set_on_context_menu(
+        &mut self,
+        cb: impl Fn(gpui::Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_context_menu = Some(Rc::new(cb));
+    }
+
+    pub fn copy_all(&mut self, cx: &mut Context<Self>) {
+        let content = self.lines.join("\n");
+        let _ = clipboard::write_clipboard_text(&content);
+        self.set_toast(format!("Copied {} lines", self.lines.len()), false, cx);
+    }
+
+    pub fn open_search(&mut self, cx: &mut Context<Self>) {
+        self.search_open = true;
+        cx.notify();
+    }
+
+    pub fn rename_path(&mut self, new_path: String, cx: &mut Context<Self>) {
+        self.path = new_path;
+        self.start_watch(cx);
+        cx.notify();
     }
 
     pub fn file_name(&self) -> String {
@@ -1161,6 +1188,16 @@ impl Render for EditorPane {
                 cx.listener(|this, _, window, cx| {
                     this.focus_handle.focus(window);
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_handle.focus(window);
+                    if let Some(cb) = this.on_context_menu.clone() {
+                        cb(ev.position, window, cx);
+                    }
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))

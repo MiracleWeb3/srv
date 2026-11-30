@@ -9,8 +9,8 @@ async function login(credentials) {
     });
     if (response.ok) { location.replace(response.headers.get("Location") || location.pathname); return; }
     message.textContent = credentials.pair && response.status === 401
-      ? 'Ссылка использована или истекла. Введите ключ доступа.' : await response.text();
-  } catch { message.textContent = 'Нет связи с сервером'; }
+      ? 'Link already used or expired. Enter your access key.' : await response.text();
+  } catch { message.textContent = 'Cannot reach server'; }
   finally { button.disabled = false; }
 }
 form.onsubmit = e => { e.preventDefault(); login({key:document.querySelector('#key').value}); };

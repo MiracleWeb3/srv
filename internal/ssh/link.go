@@ -174,11 +174,11 @@ var socketIdentity = regexp.MustCompile("^[0-9a-f]{64}$")
 func (l *link) mark(kind string) {
 	switch {
 	case kind == "setup":
-		l.stage = "Проверка dtach и запуск сессии"
+		l.stage = "Checking dtach and starting session"
 		return
 	case kind == "gone" && l.attempt > 0:
 		l.gone = true
-		l.notice = "Исходная сессия завершена · R новый вход с черновиком · Ctrl+] выход"
+		l.notice = "Original session ended · R reconnect with draft · Ctrl+] exit"
 		l.showPanel()
 		return
 	case strings.HasPrefix(kind, "dtach:") && socketIdentity.MatchString(kind[6:]):
@@ -203,7 +203,7 @@ func (l *link) mark(kind string) {
 	if l.edit == nil && l.draft != nil && len(l.draft.text) > 0 {
 		l.edit = l.draft
 		if l.recoverDraft != "" {
-			l.notice = "Ctrl+R · вернуть текст с неизвестным статусом доставки"
+			l.notice = "Ctrl+R · recover text with unknown delivery status"
 		}
 		l.draft = nil
 		l.showPanel()
@@ -244,7 +244,7 @@ func (l *link) key(b []byte, pasted bool) {
 		l.paste = false
 		l.notice = ""
 		l.loading = true
-		l.stage = "Новое SSH-соединение"
+		l.stage = "New SSH connection"
 		fmt.Print("\x1b[?25l")
 		if e := l.start(); e != nil {
 			l.disconnected(e)
@@ -377,12 +377,12 @@ func (l *link) disconnected(err error) error {
 		l.stopLoader()
 		l.gone = true
 		l.attempt = 1
-		l.notice = "Соединение закрыто · R новый вход · Ctrl+] выход"
+		l.notice = "Connection closed · R reconnect · Ctrl+] exit"
 		l.showPanel()
 		return nil
 	}
 	if wasReady {
-		l.notice = "Ввод перед обрывом мог дойти · после подключения проверьте экран"
+		l.notice = "Input before disconnect may have arrived · check screen after reconnecting"
 	}
 	l.attempt++
 	wait := time.Second << min(l.attempt-1, 3)
@@ -475,7 +475,7 @@ func (l *link) loop() error {
 						fmt.Fprintf(os.Stderr, "\r\n[srv] %s\r\n", e.err)
 					}
 					if l.edit != nil {
-						l.notice = "Черновик сохранён · Alt+Space открыть"
+						l.notice = "Draft saved · Alt+Space to open"
 						l.editHidden()
 					}
 				}
@@ -514,7 +514,7 @@ func (j Job) Run() error {
 		return err
 	}
 	if !term.IsTerminal(os.Stdin.Fd()) || !term.IsTerminal(os.Stdout.Fd()) {
-		return errors.New("srv run требует интерактивный терминал")
+		return errors.New("srv run requires an interactive terminal")
 	}
 	ws, e := ptyio.ScreenSize()
 	if e != nil {
@@ -526,7 +526,7 @@ func (j Job) Run() error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	l := &link{job: j, ctx: ctx, events: make(chan any, 48), ws: ws, nonce: hex.EncodeToString(secret[:]), stage: "SSH · соединение и аутентификация"}
+	l := &link{job: j, ctx: ctx, events: make(chan any, 48), ws: ws, nonce: hex.EncodeToString(secret[:]), stage: "SSH · connecting and authenticating"}
 	l.markers.prefix = []byte("\x1b]777;srv-" + l.nonce + ";")
 	l.parser = ansi.NewParser()
 	l.parser.SetDataSize(256)

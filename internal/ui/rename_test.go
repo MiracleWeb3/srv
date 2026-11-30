@@ -21,7 +21,7 @@ func TestSessionNameShownInOptionsAndBoardAndRenameModal(t *testing.T) {
 	m.sessions["srv1"] = serverSessions{
 		rows: []sessionwire.Info{{
 			ID:      "0123456789abcdef0123456789abcdef",
-			Name:    "фикс оплаты",
+			Name:    "billing fix",
 			Host:    "local",
 			Dir:     "/opt/app",
 			Agent:   "claude",
@@ -31,19 +31,19 @@ func TestSessionNameShownInOptionsAndBoardAndRenameModal(t *testing.T) {
 	}
 
 	opts := m.activeOptions()
-	if len(opts) != 1 || !strings.Contains(opts[0].Label, "фикс оплаты") {
+	if len(opts) != 1 || !strings.Contains(opts[0].Label, "billing fix") {
 		t.Fatalf("activeOptions did not render session name: %+v", opts)
 	}
 
 	m.board = true
 	view := m.View()
-	if !strings.Contains(view, "фикс оплаты") {
+	if !strings.Contains(view, "billing fix") {
 		t.Fatalf("board view missing custom session name:\n%s", view)
 	}
 
 	// Pressing 'e' in board opens rename modal prefilled with current session name.
 	m.boardKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
-	if m.modal == nil || m.modal.kind != "rename" || m.modal.input != "фикс оплаты" {
+	if m.modal == nil || m.modal.kind != "rename" || m.modal.input != "billing fix" {
 		t.Fatalf("expected rename modal prefilled, got %+v", m.modal)
 	}
 }

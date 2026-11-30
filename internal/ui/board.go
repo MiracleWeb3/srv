@@ -28,20 +28,20 @@ func (m Model) boardIndex(rows []Option) int {
 }
 func (m Model) drawBoard(c *canvas) {
 	rows := m.activeOptions()
-	header := AnimatedCrest("⊞ Сетка сессий", float64(m.motion.ambient)*0.18, c.p)
+	header := AnimatedCrest("⊞ Session grid", float64(m.motion.ambient)*0.18, c.p)
 	if c.auto {
-		header = theme.Bold("⊞ Сетка сессий", c.p.Accent)
+		header = theme.Bold("⊞ Session grid", c.p.Accent)
 	}
 	c.put(1, 0, header)
 	if len(rows) == 0 {
 		label := m.sessionNote()
 		if label == "" {
-			label = "Активных сессий пока нет"
+			label = "No active sessions yet"
 		}
 		c.put(1, 2, label)
-		footer := "N Новая сессия   Alt+P Полный выбор   Esc Назад"
+		footer := "N New session   Alt+P Full picker   Esc Back"
 		if m.hasAdminNode() {
-			footer = "N Новая сессия   G Доступы   Alt+P Полный выбор   Esc Назад"
+			footer = "N New session   G Access   Alt+P Full picker   Esc Back"
 			c.put(1, c.h-1, footer)
 			c.target(rect{0, c.h - 1, 16, 1}, Ref{Area: "new-session-row"})
 			c.target(rect{18, c.h - 1, 9, 1}, Ref{Area: "access", Host: m.accessHost(m.selected())})
@@ -115,17 +115,17 @@ func (m Model) drawBoard(c *canvas) {
 	target := rows[selected].Target
 	session, _ := m.session(target)
 	if m.hasAdminNode() {
-		prefix := fmt.Sprintf("▸ %d/%d  %s · %s   1–9 Открыть   ↑↓←→ Выбор   Enter   ", selected+1, len(rows), target.Host, compactPath(command.Clean(session.Dir), max(8, c.w-74)))
+		prefix := fmt.Sprintf("▸ %d/%d  %s · %s   1–9 Open   ↑↓←→ Select   Enter   ", selected+1, len(rows), target.Host, compactPath(command.Clean(session.Dir), max(8, c.w-74)))
 		c.put(1, c.h-1, prefix)
 		gx := 1 + ansi.StringWidth(prefix)
 		if gx+9 < c.w {
-			gx = c.button(gx, c.h-1, c.w-1, "G Доступы", Ref{Area: "access", Host: m.accessHost(target)}) + 3
+			gx = c.button(gx, c.h-1, c.w-1, "G Access", Ref{Area: "access", Host: m.accessHost(target)}) + 3
 		}
 		if gx+9 <= c.w {
-			c.put(gx, c.h-1, "Esc Назад")
+			c.put(gx, c.h-1, "Esc Back")
 		}
 	} else {
-		c.put(1, c.h-1, fmt.Sprintf("▸ %d/%d  %s · %s   1–9 Открыть   ↑↓←→ Выбор   Enter   Esc Назад", selected+1, len(rows), target.Host, compactPath(command.Clean(session.Dir), max(8, c.w-62))))
+		c.put(1, c.h-1, fmt.Sprintf("▸ %d/%d  %s · %s   1–9 Open   ↑↓←→ Select   Enter   Esc Back", selected+1, len(rows), target.Host, compactPath(command.Clean(session.Dir), max(8, c.w-62))))
 	}
 }
 

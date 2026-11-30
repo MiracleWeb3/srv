@@ -279,7 +279,7 @@ func TestAccessModelLifecycle(t *testing.T) {
 	api := newMockGrantAPI(t, tok,
 		nodeclient.GrantView{
 			ID:            "vasya",
-			Label:         "Вася Dev",
+			Label:         "Vasya Dev",
 			Status:        "active",
 			AllowDesktop:  true,
 			AllowWeb:      true,
@@ -301,7 +301,7 @@ func TestAccessModelLifecycle(t *testing.T) {
 		},
 		nodeclient.GrantView{
 			ID:            "petya",
-			Label:         "Петя QA",
+			Label:         "Petya QA",
 			Status:        "paused",
 			AllowDesktop:  true,
 			AllowWeb:      true,
@@ -342,24 +342,24 @@ func TestAccessModelLifecycle(t *testing.T) {
 	// 1. Verify master-detail (w=120) render: crest, pill, summary, roster + inspector details.
 	view := ansi.Strip(am.View())
 	for _, want := range []string{
-		"SRV · ДОСТУПЫ",
+		"SRV · ACCESS",
 		"[prod-node ●]",
 		"1/2",
-		"640 МБ",
-		"vasya (Вася Dev)",
-		"● Активен",
+		"640 MB",
+		"vasya (Vasya Dev)",
+		"● Active",
 		"UID 1042",
-		"2/4 сес.",
-		"512 МБ/2 ГБ",
-		"13с (150%)",
-		"[✓ ПК]",
-		"[✓ Веб]",
+		"2/4 sess.",
+		"512 MB/2 GB",
+		"13s (150%)",
+		"[✓ CLI]",
+		"[✓ Web]",
 		"[✕ Shell]",
 		"claude",
 		"codex",
 		"└─ /srv/app",
 		"[q] QR",
-		"petya (Петя QA)",
+		"petya (Petya QA)",
 	} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("master-detail view (w=120) missing %q:\n%s", want, view)
@@ -388,7 +388,7 @@ func TestAccessModelLifecycle(t *testing.T) {
 	if am.form.preset != 1 || am.form.ram != "0" {
 		t.Fatalf("preset switch failed: preset=%d ram=%q", am.form.preset, am.form.ram)
 	}
-	sendKey(tea.KeyLeft) // back to Агенты (claude/codex)
+	sendKey(tea.KeyLeft) // back to Agents (claude/codex)
 	if am.form.preset != 0 || am.form.ram != "0" {
 		t.Fatalf("preset switch back failed: preset=%d ram=%q", am.form.preset, am.form.ram)
 	}
@@ -429,7 +429,7 @@ func TestAccessModelLifecycle(t *testing.T) {
 	if am.grants[am.index].Status != "paused" {
 		t.Fatalf("expected kolya paused, got %q", am.grants[am.index].Status)
 	}
-	if !strings.Contains(ansi.Strip(am.View()), "⏸ Пауза") {
+	if !strings.Contains(ansi.Strip(am.View()), "⏸ Paused") {
 		t.Fatal("paused status not rendered")
 	}
 	sendRunes("p")
@@ -530,7 +530,7 @@ func TestAccessModelMasterDetailVsNarrow(t *testing.T) {
 	api := newMockGrantAPI(t, "tok",
 		nodeclient.GrantView{
 			ID:            "vasya",
-			Label:         "Вася",
+			Label:         "Vasya",
 			Status:        "active",
 			AllowDesktop:  true,
 			AllowWeb:      true,
@@ -563,7 +563,7 @@ func TestAccessModelMasterDetailVsNarrow(t *testing.T) {
 	// Wide (w=120): master-detail with vertical divider, inspector folder tree & capability pills.
 	am.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	wide := ansi.Strip(am.View())
-	for _, want := range []string{"UID 1010", "[✓ ПК]", "[✓ Веб]", "[✓ Shell]", "├─ /srv/app", "└─ /srv/api", "[q] QR"} {
+	for _, want := range []string{"UID 1010", "[✓ CLI]", "[✓ Web]", "[✓ Shell]", "├─ /srv/app", "└─ /srv/api", "[q] QR"} {
 		if !strings.Contains(wide, want) {
 			t.Fatalf("wide view (w=120) missing %q:\n%s", want, wide)
 		}
@@ -572,7 +572,7 @@ func TestAccessModelMasterDetailVsNarrow(t *testing.T) {
 	// Narrow (w=72): single-pane fallback without inspector folder tree.
 	am.Update(tea.WindowSizeMsg{Width: 72, Height: 24})
 	narrow := ansi.Strip(am.View())
-	for _, want := range []string{"vasya (Вася)", "● Активен", "claude,codex", "/srv/app"} {
+	for _, want := range []string{"vasya (Vasya)", "● Active", "claude,codex", "/srv/app"} {
 		if !strings.Contains(narrow, want) {
 			t.Fatalf("narrow view (w=72) missing %q:\n%s", want, narrow)
 		}
@@ -587,7 +587,7 @@ func TestAccessModelInlineEdit(t *testing.T) {
 	api := newMockGrantAPI(t, "tok",
 		nodeclient.GrantView{
 			ID:            "vasya",
-			Label:         "Вася",
+			Label:         "Vasya",
 			Status:        "active",
 			AllowDesktop:  true,
 			AllowWeb:      true,
@@ -627,7 +627,7 @@ func TestAccessModelInlineEdit(t *testing.T) {
 		t.Fatalf("expected accessModeEdit, got %v", am.mode)
 	}
 	editView := ansi.Strip(am.View())
-	if !strings.Contains(editView, "Редактирование") || !strings.Contains(editView, "Shell") {
+	if !strings.Contains(editView, "Edit") || !strings.Contains(editView, "Shell") {
 		t.Fatalf("edit view missing expected labels:\n%s", editView)
 	}
 
@@ -706,7 +706,7 @@ func TestAccessModelQRModal(t *testing.T) {
 	api := newMockGrantAPI(t, "tok",
 		nodeclient.GrantView{
 			ID:      "vasya",
-			Label:   "Вася",
+			Label:   "Vasya",
 			Status:  "active",
 			WebURL:  "https://srv.example.com/?key=secret123",
 			JoinCmd: "srv join 'https://srv.example.com/?key=secret123'",
@@ -738,7 +738,7 @@ func TestAccessModelQRModal(t *testing.T) {
 
 	tallView := ansi.Strip(am.View())
 	for _, want := range []string{
-		"QR и подключение",
+		"QR & Connect",
 		"https://srv.example.com/?key=secret123",
 		"srv join 'https://srv.example.com/?key=secret123'",
 		"[1] Linux",
@@ -814,16 +814,16 @@ func TestAccessModelMultiNodeSwitchAndPresets(t *testing.T) {
 	_, cmd := am.Update(tea.KeyMsg{Type: tea.KeyTab})
 	runAccessCmd(am, cmd)
 	viewB := ansi.Strip(am.View())
-	if am.currentHost() != "node-b" || !strings.Contains(viewB, "worker2") || !strings.Contains(viewB, "✕ Отозван") {
+	if am.currentHost() != "node-b" || !strings.Contains(viewB, "worker2") || !strings.Contains(viewB, "✕ Revoked") {
 		t.Fatalf("Tab did not switch to node-b:\n%s", viewB)
 	}
 
-	// Create with "Просмотр" preset on node-b.
+	// Create with "Viewer" preset on node-b.
 	_, cmd = am.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})
 	runAccessCmd(am, cmd)
 	am.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("viewer")})
 	am.Update(tea.KeyMsg{Type: tea.KeyTab})
-	am.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")}) // Просмотр
+	am.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")}) // Viewer
 	am.Update(tea.KeyMsg{Type: tea.KeyTab})
 	am.Update(tea.KeyMsg{Type: tea.KeyTab})
 	_, cmd = am.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -836,7 +836,7 @@ func TestAccessModelMultiNodeSwitchAndPresets(t *testing.T) {
 	}
 	req := api2.created[0]
 	if req.ReadOnly == nil || !*req.ReadOnly || req.AllowShell == nil || *req.AllowShell || req.AllowedAgents == nil || len(*req.AllowedAgents) != 0 {
-		t.Fatalf("Просмотр preset payload wrong: %+v", req)
+		t.Fatalf("Viewer preset payload wrong: %+v", req)
 	}
 }
 
@@ -865,10 +865,10 @@ func TestModelOpensAccessControlWithGKey(t *testing.T) {
 	m := New(cfg, "")
 	m.w, m.h = 110, 32
 
-	// On serverStep, footer hints G Доступы when at least one IsNode() server exists.
+	// On serverStep, footer hints G Access when at least one IsNode() server exists.
 	serverScreen := ansi.Strip(m.View())
-	if !strings.Contains(serverScreen, "G Доступы") {
-		t.Fatalf("serverStep footer missing G Доступы:\n%s", serverScreen)
+	if !strings.Contains(serverScreen, "G Access") {
+		t.Fatalf("serverStep footer missing G Access:\n%s", serverScreen)
 	}
 
 	// Press 'g' on serverStep -> opens Access Control modal.
@@ -877,7 +877,7 @@ func TestModelOpensAccessControlWithGKey(t *testing.T) {
 		t.Fatalf("g did not open access modal on serverStep: %+v", m.modal)
 	}
 	modalView := ansi.Strip(m.View())
-	if !strings.Contains(modalView, "dana (Dana)") || !strings.Contains(modalView, "● Активен") || !strings.Contains(modalView, "256 МБ/1 ГБ") {
+	if !strings.Contains(modalView, "dana (Dana)") || !strings.Contains(modalView, "● Active") || !strings.Contains(modalView, "256 MB/1 GB") {
 		t.Fatalf("access modal missing grant details:\n%s", modalView)
 	}
 
@@ -892,18 +892,18 @@ func TestModelOpensAccessControlWithGKey(t *testing.T) {
 		}
 	}
 
-	// On folderStep for SSH server, G Доступы is not shown.
+	// On folderStep for SSH server, G Access is not shown.
 	m.selectHost("ssh1")
 	m.step = folderStep
-	if strings.Contains(ansi.Strip(m.View()), "G Доступы") {
-		t.Fatal("folderStep for SSH server should not advertise G Доступы")
+	if strings.Contains(ansi.Strip(m.View()), "G Access") {
+		t.Fatal("folderStep for SSH server should not advertise G Access")
 	}
 
-	// On folderStep for IsNode() server, G Доступы is shown and 'G' opens modal.
+	// On folderStep for IsNode() server, G Access is shown and 'G' opens modal.
 	m.selectHost("node1")
 	m.step = folderStep
-	if !strings.Contains(ansi.Strip(m.View()), "G Доступы") {
-		t.Fatal("folderStep for node server missing G Доступы")
+	if !strings.Contains(ansi.Strip(m.View()), "G Access") {
+		t.Fatal("folderStep for node server missing G Access")
 	}
 	runModelCmd(&m, m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("G")}))
 	if m.modal == nil || m.modal.kind != "access" {

@@ -22,7 +22,7 @@ const (
 	ownerToolsHome      = "/root"
 )
 
-var errInvalidProvision = errors.New("некорректные параметры воркера")
+var errInvalidProvision = errors.New("invalid worker parameters")
 
 var protectedProvisionPrefixes = []string{
 	"/root",
@@ -122,16 +122,16 @@ func workerHome(id string) string { return "/home/srv-u-" + id }
 
 func expandWorkerPath(workerID, raw string) (string, error) {
 	if raw == "" || len(raw) > 4096 || !config.Valid(raw) {
-		return "", fmt.Errorf("%w: недопустимый путь %q", errInvalidProvision, raw)
+		return "", fmt.Errorf("%w: invalid path %q", errInvalidProvision, raw)
 	}
 	for _, part := range strings.Split(raw, "/") {
 		if part == ".." {
-			return "", fmt.Errorf("%w: запрещён переход .. в %q", errInvalidProvision, raw)
+			return "", fmt.Errorf("%w: parent traversal .. is forbidden in %q", errInvalidProvision, raw)
 		}
 	}
 	if strings.HasPrefix(raw, "~") {
 		if !ValidWorkerID(workerID) {
-			return "", fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision)
+			return "", fmt.Errorf("%w: invalid worker ID", errInvalidProvision)
 		}
 		home := workerHome(workerID)
 		switch {
@@ -140,11 +140,11 @@ func expandWorkerPath(workerID, raw string) (string, error) {
 		case strings.HasPrefix(raw, "~/"):
 			raw = home + raw[1:]
 		default:
-			return "", fmt.Errorf("%w: недопустимый путь %q", errInvalidProvision, raw)
+			return "", fmt.Errorf("%w: invalid path %q", errInvalidProvision, raw)
 		}
 	}
 	if !filepath.IsAbs(raw) {
-		return "", fmt.Errorf("%w: требуется абсолютный путь %q", errInvalidProvision, raw)
+		return "", fmt.Errorf("%w: absolute path required for %q", errInvalidProvision, raw)
 	}
 	return filepath.Clean(raw), nil
 }
@@ -174,11 +174,11 @@ func validateProvisionPath(workerID, raw string) (string, error) {
 		return "", err
 	}
 	if isProtectedProvisionPath(clean) {
-		return "", fmt.Errorf("%w: защищённый путь %q", errInvalidProvision, clean)
+		return "", fmt.Errorf("%w: protected path %q", errInvalidProvision, clean)
 	}
 	resolved, ok := resolveWalk(clean, 0, nil)
 	if !ok || isProtectedProvisionPath(resolved) {
-		return "", fmt.Errorf("%w: путь ведёт в защищённый каталог %q", errInvalidProvision, raw)
+		return "", fmt.Errorf("%w: path resolves to protected directory %q", errInvalidProvision, raw)
 	}
 	return clean, nil
 }
@@ -204,17 +204,17 @@ func validateProvisionDirs(workerID string, dirs []string) ([]string, error) {
 
 func validateWorkerLimits(memoryMB, cpuPercent int) error {
 	if memoryMB < 0 || memoryMB > maxWorkerMemoryMB {
-		return fmt.Errorf("%w: memory_mb вне допустимого диапазона", errInvalidProvision)
+		return fmt.Errorf("%w: memory_mb out of allowed range", errInvalidProvision)
 	}
 	if cpuPercent < 0 || cpuPercent > maxWorkerCPUPercent {
-		return fmt.Errorf("%w: cpu_percent вне допустимого диапазона", errInvalidProvision)
+		return fmt.Errorf("%w: cpu_percent out of allowed range", errInvalidProvision)
 	}
 	return nil
 }
 
 func validateProvisionRequest(req ProvisionRequest) (ProvisionRequest, error) {
 	if !ValidWorkerID(req.ID) {
-		return ProvisionRequest{}, fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision)
+		return ProvisionRequest{}, fmt.Errorf("%w: invalid worker ID", errInvalidProvision)
 	}
 	if err := validateWorkerLimits(req.MemoryMB, req.CPUPercent); err != nil {
 		return ProvisionRequest{}, err
@@ -229,7 +229,7 @@ func validateProvisionRequest(req ProvisionRequest) (ProvisionRequest, error) {
 
 func validateUpdateRequest(req UpdateLimitsRequest) (UpdateLimitsRequest, error) {
 	if !ValidWorkerID(req.ID) {
-		return UpdateLimitsRequest{}, fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision)
+		return UpdateLimitsRequest{}, fmt.Errorf("%w: invalid worker ID", errInvalidProvision)
 	}
 	if err := validateWorkerLimits(req.MemoryMB, req.CPUPercent); err != nil {
 		return UpdateLimitsRequest{}, err
@@ -249,7 +249,7 @@ func validateUpdateRequest(req UpdateLimitsRequest) (UpdateLimitsRequest, error)
 
 func validateDeleteRequest(req DeleteWorkerRequest) (DeleteWorkerRequest, error) {
 	if !ValidWorkerID(req.ID) {
-		return DeleteWorkerRequest{}, fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision)
+		return DeleteWorkerRequest{}, fmt.Errorf("%w: invalid worker ID", errInvalidProvision)
 	}
 	prev, err := validateProvisionDirs(req.ID, req.PreviousDirs)
 	if err != nil {
@@ -263,14 +263,14 @@ func decodeAdminJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if ct := r.Header.Get("Content-Type"); ct != "" {
 		typ, _, _ := mime.ParseMediaType(ct)
 		if typ != "application/json" {
-			http.Error(w, "Ожидается JSON", http.StatusUnsupportedMediaType)
+			http.Error(w, "JSON expected", http.StatusUnsupportedMediaType)
 			return false
 		}
 	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
 	d.DisallowUnknownFields()
 	if err := d.Decode(dst); err != nil || d.Decode(new(any)) != io.EOF {
-		http.Error(w, "Некорректный JSON", http.StatusBadRequest)
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		return false
 	}
 	return true
@@ -343,7 +343,7 @@ func adminHandler(b provisionBackend) http.Handler {
 				return
 			}
 			if !ValidWorkerID(req.ID) {
-				writeAdminError(w, fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision))
+				writeAdminError(w, fmt.Errorf("%w: invalid worker ID", errInvalidProvision))
 				return
 			}
 			if err := b.FreezeWorker(r.Context(), req.ID); err != nil {
@@ -362,7 +362,7 @@ func adminHandler(b provisionBackend) http.Handler {
 				return
 			}
 			if !ValidWorkerID(req.ID) {
-				writeAdminError(w, fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision))
+				writeAdminError(w, fmt.Errorf("%w: invalid worker ID", errInvalidProvision))
 				return
 			}
 			if err := b.UnfreezeWorker(r.Context(), req.ID); err != nil {
@@ -381,7 +381,7 @@ func adminHandler(b provisionBackend) http.Handler {
 				return
 			}
 			if !ValidWorkerID(req.ID) {
-				writeAdminError(w, fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision))
+				writeAdminError(w, fmt.Errorf("%w: invalid worker ID", errInvalidProvision))
 				return
 			}
 			if err := b.KickWorker(r.Context(), req.ID); err != nil {

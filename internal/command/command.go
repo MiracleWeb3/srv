@@ -74,7 +74,7 @@ func Run(timeout time.Duration, input io.Reader, args ...string) (string, error)
 		return out.String(), err
 	}
 	if out.Truncated {
-		return out.String(), errors.New("лимит вывода 2 MiB")
+		return out.String(), errors.New("output limit of 2 MiB exceeded")
 	}
 	return out.String(), nil
 }

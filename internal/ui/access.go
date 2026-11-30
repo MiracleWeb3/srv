@@ -50,24 +50,24 @@ type accessPreset struct {
 
 var accessPresets = []accessPreset{
 	{
-		name:         "Агенты (claude/codex)",
-		summary:      "claude, codex · без shell · без лимитов",
+		name:         "Agents (claude/codex)",
+		summary:      "claude, codex · no shell · unlimited",
 		allAgents:    false,
 		agents:       []string{"claude", "codex"},
 		defaultRAMMB: 0,
 		maxSessions:  0,
 	},
 	{
-		name:         "Полный",
-		summary:      "все агенты · shell разрешён · без лимитов",
+		name:         "Full",
+		summary:      "all agents · shell allowed · unlimited",
 		allAgents:    true,
 		allowShell:   true,
 		defaultRAMMB: 0,
 		maxSessions:  0,
 	},
 	{
-		name:         "Просмотр",
-		summary:      "только просмотр (read-only) · без запуска",
+		name:         "Viewer",
+		summary:      "read-only · no launches",
 		allAgents:    false,
 		agents:       []string{},
 		readOnly:     true,
@@ -104,9 +104,9 @@ func (f *accessForm) setPreset(idx int) {
 func (f accessForm) toRequest() (nodeclient.CreateGrantRequest, error) {
 	id := strings.ToLower(strings.TrimSpace(f.id))
 	if !accessWorkerIDPattern.MatchString(id) {
-		return nodeclient.CreateGrantRequest{}, errors.New("ID: 2–21 символ [a-z0-9_-], начинается с буквы")
+		return nodeclient.CreateGrantRequest{}, errors.New("ID: 2–21 chars [a-z0-9_-], must start with a letter")
 	}
-	ramMB, err := parseNonNegInt(f.ram, "RAM (МБ)")
+	ramMB, err := parseNonNegInt(f.ram, "RAM (MB)")
 	if err != nil {
 		return nodeclient.CreateGrantRequest{}, err
 	}
@@ -198,7 +198,7 @@ func (f *accessEditForm) toggleField(idx int) bool {
 }
 
 func (f accessEditForm) toRequest() (nodeclient.UpdateGrantRequest, error) {
-	ramMB, err := parseNonNegInt(f.memoryMB, "RAM (МБ)")
+	ramMB, err := parseNonNegInt(f.memoryMB, "RAM (MB)")
 	if err != nil {
 		return nodeclient.UpdateGrantRequest{}, err
 	}
@@ -206,7 +206,7 @@ func (f accessEditForm) toRequest() (nodeclient.UpdateGrantRequest, error) {
 	if err != nil {
 		return nodeclient.UpdateGrantRequest{}, err
 	}
-	maxSess, err := parseNonNegInt(f.maxSessions, "Макс. сессий")
+	maxSess, err := parseNonNegInt(f.maxSessions, "Max sessions")
 	if err != nil {
 		return nodeclient.UpdateGrantRequest{}, err
 	}
@@ -233,7 +233,7 @@ func (f accessEditForm) toRequest() (nodeclient.UpdateGrantRequest, error) {
 				continue
 			}
 			if !config.Valid(ag) {
-				return nodeclient.UpdateGrantRequest{}, errors.New("Недопустимый символ в имени агента")
+				return nodeclient.UpdateGrantRequest{}, errors.New("Invalid character in agent name")
 			}
 			agentsSlice = append(agentsSlice, ag)
 		}
@@ -270,7 +270,7 @@ func parseCSVAgents(raw string) ([]string, error) {
 			continue
 		}
 		if !config.Valid(ag) {
-			return nil, errors.New("Недопустимый символ в имени агента")
+			return nil, errors.New("Invalid character in agent name")
 		}
 		list = append(list, ag)
 	}
@@ -284,7 +284,7 @@ func parseNonNegInt(raw, label string) (int, error) {
 	}
 	v, err := strconv.Atoi(s)
 	if err != nil || v < 0 {
-		return 0, fmt.Errorf("%s должен быть целым числом >= 0", label)
+		return 0, fmt.Errorf("%s must be an integer >= 0", label)
 	}
 	return v, nil
 }
@@ -300,7 +300,7 @@ func parseCSVDirs(raw string) ([]string, error) {
 			continue
 		}
 		if !config.Valid(dir) {
-			return nil, errors.New("Недопустимый символ в пути папки")
+			return nil, errors.New("Invalid character in directory path")
 		}
 		dirs = append(dirs, dir)
 	}
@@ -337,7 +337,7 @@ type accessDirBrowseMsg struct {
 	err     error
 }
 
-// AccessModel implements the interactive Bubble Tea «Доступы» Access Control TUI.
+// AccessModel implements the interactive Bubble Tea Access Control TUI.
 // It runs standalone via RunAccess or embedded inside Model as an overlay modal.
 type AccessModel struct {
 	nodes          []config.Server
@@ -392,16 +392,16 @@ func nodeServers(c config.Config) []config.Server {
 func newAccessModel(c config.Config, host string, standalone bool) (*AccessModel, error) {
 	nodes := nodeServers(c)
 	if len(nodes) == 0 {
-		return nil, errors.New("нет подключённых HTTPS-узлов; сначала выполните srv join <link>")
+		return nil, errors.New("no connected HTTPS nodes; run srv join <link> first")
 	}
 	idx := 0
 	if host != "" {
 		srv, ok := c.Host(host)
 		if !ok {
-			return nil, fmt.Errorf("сервер %q не найден в конфиге", host)
+			return nil, fmt.Errorf("server %q not found in config", host)
 		}
 		if !srv.IsNode() {
-			return nil, fmt.Errorf("сервер %q не подключён как HTTPS-узел (выполните srv join)", host)
+			return nil, fmt.Errorf("server %q is not connected as an HTTPS node (run srv join)", host)
 		}
 		for i, n := range nodes {
 			if n.Host == host {
@@ -648,7 +648,7 @@ func (a *AccessModel) copyFunc() func(string) error {
 func (a *AccessModel) copyGrantCmd(g nodeclient.GrantView) tea.Cmd {
 	joinCmd := grantJoinCmd(g)
 	if joinCmd == "" {
-		a.status = "Команда srv join недоступна для этого доступа"
+		a.status = "srv join command is unavailable for this grant"
 		a.setToast(a.status, true)
 		return nil
 	}
@@ -660,7 +660,7 @@ func (a *AccessModel) copyGrantCmd(g nodeclient.GrantView) tea.Cmd {
 
 func (a *AccessModel) copyGrantWebURL(g nodeclient.GrantView) tea.Cmd {
 	if g.WebURL == "" {
-		a.status = "Web URL недоступен для этого доступа"
+		a.status = "Web URL is unavailable for this grant"
 		a.setToast(a.status, true)
 		return nil
 	}
@@ -727,7 +727,7 @@ func (a *AccessModel) submitCreate() tea.Cmd {
 		return nil
 	}
 	a.form.err = ""
-	return a.grantActionCmd("create", req.ID, "Создание доступа…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
+	return a.grantActionCmd("create", req.ID, "Creating access grant…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
 		return c.CreateGrant(ctx, req)
 	}, true)
 }
@@ -743,7 +743,7 @@ func (a *AccessModel) submitEdit() tea.Cmd {
 	}
 	a.editForm.err = ""
 	id := a.editForm.id
-	return a.grantActionCmd("edit", id, "Сохранение настроек…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
+	return a.grantActionCmd("edit", id, "Saving settings…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
 		return c.UpdateGrant(ctx, id, req)
 	}, false)
 }
@@ -757,7 +757,7 @@ func (a *AccessModel) togglePause() tea.Cmd {
 	if g.Status != "active" {
 		nextStatus = "active"
 	}
-	return a.grantActionCmd("toggle", g.ID, "Обновление статуса…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
+	return a.grantActionCmd("toggle", g.ID, "Updating status…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
 		return c.UpdateGrant(ctx, g.ID, nodeclient.UpdateGrantRequest{Status: &nextStatus})
 	}, false)
 }
@@ -767,7 +767,7 @@ func (a *AccessModel) kickSelected() tea.Cmd {
 		return nil
 	}
 	g := a.grants[a.index]
-	return a.grantActionCmd("kick", g.ID, "Отключение сессий…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
+	return a.grantActionCmd("kick", g.ID, "Disconnecting sessions…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
 		return nodeclient.GrantView{}, c.KickGrant(ctx, g.ID)
 	}, false)
 }
@@ -777,7 +777,7 @@ func (a *AccessModel) rotateSelected() tea.Cmd {
 		return nil
 	}
 	g := a.grants[a.index]
-	return a.grantActionCmd("rotate", g.ID, "Перевыпуск токена…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
+	return a.grantActionCmd("rotate", g.ID, "Rotating token…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
 		return c.RotateGrant(ctx, g.ID)
 	}, true)
 }
@@ -798,7 +798,7 @@ func (a *AccessModel) submitDelete() tea.Cmd {
 		return nil
 	}
 	id, purge := a.confirmID, a.confirmPurge
-	return a.grantActionCmd("delete", id, "Удаление доступа…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
+	return a.grantActionCmd("delete", id, "Deleting access grant…", func(ctx context.Context, c *nodeclient.Client) (nodeclient.GrantView, error) {
 		return nodeclient.GrantView{}, c.DeleteGrant(ctx, id, purge)
 	}, false)
 }
@@ -813,7 +813,7 @@ func (a *AccessModel) handleMsg(msg tea.Msg) tea.Cmd {
 		if v.err != nil {
 			var apiErr *nodeclient.APIError
 			if errors.As(v.err, &apiErr) && apiErr.StatusCode == 404 {
-				a.err = "Доступы доступны только владельцу сервера (нужен owner-токен)"
+				a.err = "Access control is only available to the server owner (owner token required)"
 			} else {
 				a.err = command.Clean(v.err.Error())
 			}
@@ -862,52 +862,52 @@ func (a *AccessModel) handleMsg(msg tea.Msg) tea.Cmd {
 			a.inviteShowQR = false
 			a.mode = accessModeInvite
 			if v.copyAttempted && v.copyErr == nil {
-				a.inviteCopyNote = "✓ Команда srv join скопирована в буфер"
+				a.inviteCopyNote = "✓ srv join command copied to clipboard"
 			} else if v.copyAttempted {
-				a.inviteCopyNote = "Нажмите c чтобы скопировать команду srv join"
+				a.inviteCopyNote = "Press c to copy the srv join command"
 			} else {
 				a.inviteCopyNote = ""
 			}
 			if v.op == "create" {
-				a.status = fmt.Sprintf("✓ Доступ «%s» создан", v.grant.ID)
+				a.status = fmt.Sprintf("✓ Grant %q created", v.grant.ID)
 			} else {
-				a.status = fmt.Sprintf("✓ Токен «%s» перевыпущен", v.grant.ID)
+				a.status = fmt.Sprintf("✓ Token for %q rotated", v.grant.ID)
 			}
 			a.setToast(a.status, false)
 		case "edit":
 			a.mode = accessModeList
-			a.status = fmt.Sprintf("✓ Настройки «%s» сохранены", v.grant.ID)
+			a.status = fmt.Sprintf("✓ Settings for %q saved", v.grant.ID)
 			a.setToast(a.status, false)
 		case "toggle":
 			if v.grant.Status == "active" {
-				a.status = fmt.Sprintf("✓ Доступ «%s» включён", v.grant.ID)
+				a.status = fmt.Sprintf("✓ Grant %q enabled", v.grant.ID)
 			} else {
-				a.status = fmt.Sprintf("⏸ Доступ «%s» на паузе", v.grant.ID)
+				a.status = fmt.Sprintf("⏸ Grant %q paused", v.grant.ID)
 			}
 			a.setToast(a.status, false)
 		case "kick":
-			a.status = fmt.Sprintf("✓ Сессии «%s» отключены", v.id)
+			a.status = fmt.Sprintf("✓ Sessions for %q disconnected", v.id)
 			a.setToast(a.status, false)
 			return a.loadGrants()
 		case "delete":
 			a.removeGrant(v.id)
 			a.mode = accessModeList
-			a.status = fmt.Sprintf("✓ Доступ «%s» удалён", v.id)
+			a.status = fmt.Sprintf("✓ Grant %q deleted", v.id)
 			a.setToast(a.status, false)
 		}
 	case accessCopiedMsg:
 		if v.err != nil {
-			a.status = "Буфер недоступен · " + command.Clean(v.err.Error())
+			a.status = "Clipboard unavailable · " + command.Clean(v.err.Error())
 			a.setToast(a.status, true)
 			if a.mode == accessModeInvite || a.mode == accessModeQR {
-				a.inviteCopyNote = "Буфер недоступен — скопируйте вручную"
+				a.inviteCopyNote = "Clipboard unavailable — copy manually"
 			}
 			return nil
 		}
-		a.status = "✓ Скопировано: " + v.text
-		a.setToast("✓ Скопировано ("+v.label+")", false)
+		a.status = "✓ Copied: " + v.text
+		a.setToast("✓ Copied ("+v.label+")", false)
 		if a.mode == accessModeInvite || a.mode == accessModeQR {
-			a.inviteCopyNote = "✓ " + v.label + " скопировано в буфер"
+			a.inviteCopyNote = "✓ " + v.label + " copied to clipboard"
 		}
 	case accessDirBrowseMsg:
 		a.browseLoading = false
@@ -916,7 +916,7 @@ func (a *AccessModel) handleMsg(msg tea.Msg) tea.Cmd {
 		}
 		if v.err != nil {
 			a.err = command.Clean(v.err.Error())
-			a.setToast("Ошибка каталога: "+a.err, true)
+			a.setToast("Directory error: "+a.err, true)
 			return nil
 		}
 		a.err = ""
@@ -999,7 +999,7 @@ func (a *AccessModel) browseDirKey(e tea.KeyMsg) tea.Cmd {
 		}
 	case " ", "ctrl+s":
 		a.appendBrowsedDir(a.browsePath)
-		a.setToast("✓ Добавлена папка "+a.browsePath, false)
+		a.setToast("✓ Added directory "+a.browsePath, false)
 		a.mode = a.browseReturn
 		return nil
 	case "enter", "right", "l":
@@ -1032,13 +1032,13 @@ func (a *AccessModel) drawBrowseDir(c *canvas, box rect, top, bottom int) {
 	end := box.x + box.w - 2
 	row := top
 
-	c.put(left, row, theme.Bold(ansi.Truncate("📂 Выбор папки · "+a.browsePath, inner, "…"), c.p.Accent))
+	c.put(left, row, theme.Bold(ansi.Truncate("📂 Select folder · "+a.browsePath, inner, "…"), c.p.Accent))
 	row += 2
 
 	listBottom := bottom - 2
 	if a.browseLoading {
 		if row < listBottom {
-			c.put(left, row, theme.Paint(BrailleSpinner(c.motion.ambient)+" Загрузка каталогов…", c.p.Muted))
+			c.put(left, row, theme.Paint(BrailleSpinner(c.motion.ambient)+" Loading directories…", c.p.Muted))
 		}
 	} else {
 		hasParent := a.browseParent != "" && a.browseParent != a.browsePath
@@ -1050,7 +1050,7 @@ func (a *AccessModel) drawBrowseDir(c *canvas, box rect, top, bottom int) {
 			entries = append(entries, "▸ "+d)
 		}
 		if len(entries) == 0 && row < listBottom {
-			c.put(left, row, theme.Paint("Подпапок нет — нажмите Space чтобы выбрать "+a.browsePath, c.p.Muted))
+			c.put(left, row, theme.Paint("No subfolders — press Space to select "+a.browsePath, c.p.Muted))
 		} else {
 			capRows := max(1, listBottom-row)
 			start := offset(a.browseIndex, len(entries), capRows)
@@ -1067,7 +1067,7 @@ func (a *AccessModel) drawBrowseDir(c *canvas, box rect, top, bottom int) {
 	}
 
 	fy := bottom - 1
-	c.put(left, fy, theme.Paint(ansi.Truncate("Enter открыть  Space выбрать текущую ("+a.browsePath+")  ← вверх  Esc назад", end-left, "…"), c.p.Muted))
+	c.put(left, fy, theme.Paint(ansi.Truncate("Enter open  Space select current ("+a.browsePath+")  ← up  Esc back", end-left, "…"), c.p.Muted))
 }
 
 func (a *AccessModel) handleKey(e tea.KeyMsg) (closeModal bool, cmd tea.Cmd) {
@@ -1092,9 +1092,9 @@ func (a *AccessModel) handleKey(e tea.KeyMsg) (closeModal bool, cmd tea.Cmd) {
 				a.mode = accessModeList
 			}
 		case "1", "i", "I":
-			return false, a.copyTextCmd(grantInstallCmd(a.invite), "Установка (Linux/macOS)")
+			return false, a.copyTextCmd(grantInstallCmd(a.invite), "Install (Linux/macOS)")
 		case "2", "w", "W":
-			return false, a.copyTextCmd(grantInstallWinCmd(a.invite), "Установка (Windows)")
+			return false, a.copyTextCmd(grantInstallWinCmd(a.invite), "Install (Windows)")
 		case "3", "c", "C":
 			return false, a.copyGrantCmd(a.invite)
 		case "4", "u", "U":
@@ -1343,9 +1343,9 @@ func (a *AccessModel) handleMouse(r Ref) (closeModal bool, cmd tea.Cmd) {
 	case "access-invite-url":
 		return false, a.copyGrantWebURL(a.invite)
 	case "access-invite-install":
-		return false, a.copyTextCmd(grantInstallCmd(a.invite), "Установка (Linux/macOS)")
+		return false, a.copyTextCmd(grantInstallCmd(a.invite), "Install (Linux/macOS)")
 	case "access-invite-win":
-		return false, a.copyTextCmd(grantInstallWinCmd(a.invite), "Установка (Windows)")
+		return false, a.copyTextCmd(grantInstallWinCmd(a.invite), "Install (Windows)")
 	case "access-invite-qr":
 		a.inviteShowQR = !a.inviteShowQR
 	case "access-invite-stdout":
@@ -1382,14 +1382,14 @@ func dangerColor(p theme.Palette) string {
 func grantBadge(g nodeclient.GrantView, p theme.Palette) (text, color string) {
 	switch g.Status {
 	case "paused":
-		return "⏸ Пауза", p.Warn
+		return "⏸ Paused", p.Warn
 	case "revoked":
-		return "✕ Отозван", dangerColor(p)
+		return "✕ Revoked", dangerColor(p)
 	}
 	if g.ExpiresAt > 0 && time.Now().Unix() >= g.ExpiresAt {
-		return "✕ Истёк", p.Warn
+		return "✕ Expired", p.Warn
 	}
-	return "● Активен", p.Good
+	return "● Active", p.Good
 }
 
 func grantStatusOrb(g nodeclient.GrantView, tick int, p theme.Palette) (glyph, color string) {
@@ -1410,16 +1410,16 @@ func grantStatusOrb(g nodeclient.GrantView, tick int, p theme.Palette) (glyph, c
 
 func formatBytes(b uint64) string {
 	if b == 0 {
-		return "0 МБ"
+		return "0 MB"
 	}
 	mb := float64(b) / (1024 * 1024)
 	if mb >= 1024 {
-		return fmt.Sprintf("%.1f ГБ", mb/1024)
+		return fmt.Sprintf("%.1f GB", mb/1024)
 	}
 	if mb >= 10 {
-		return fmt.Sprintf("%d МБ", int(math.Round(mb)))
+		return fmt.Sprintf("%d MB", int(math.Round(mb)))
 	}
-	return fmt.Sprintf("%.1f МБ", mb)
+	return fmt.Sprintf("%.1f MB", mb)
 }
 
 func formatLimitMB(mb int) string {
@@ -1427,31 +1427,31 @@ func formatLimitMB(mb int) string {
 		return ""
 	}
 	if mb >= 1024 && mb%1024 == 0 {
-		return fmt.Sprintf("%d ГБ", mb/1024)
+		return fmt.Sprintf("%d GB", mb/1024)
 	}
 	if mb >= 1024 {
-		return fmt.Sprintf("%.1f ГБ", float64(mb)/1024)
+		return fmt.Sprintf("%.1f GB", float64(mb)/1024)
 	}
-	return fmt.Sprintf("%d МБ", mb)
+	return fmt.Sprintf("%d MB", mb)
 }
 
 func formatCPUTime(usec uint64) string {
 	if usec == 0 {
-		return "0с"
+		return "0s"
 	}
 	sec := float64(usec) / 1e6
 	if sec < 10 {
-		return fmt.Sprintf("%.1fс", sec)
+		return fmt.Sprintf("%.1fs", sec)
 	}
 	if sec < 60 {
-		return fmt.Sprintf("%dс", int(math.Round(sec)))
+		return fmt.Sprintf("%ds", int(math.Round(sec)))
 	}
 	min := int(sec) / 60
 	rem := int(math.Round(sec)) % 60
 	if min < 60 {
-		return fmt.Sprintf("%dм %dс", min, rem)
+		return fmt.Sprintf("%dm %ds", min, rem)
 	}
-	return fmt.Sprintf("%dч %dм", min/60, min%60)
+	return fmt.Sprintf("%dh %dm", min/60, min%60)
 }
 
 func grantRAMUsedMB(g nodeclient.GrantView) float64 {
@@ -1470,7 +1470,7 @@ func formatGrantRAM(g nodeclient.GrantView) string {
 		return "RAM " + used
 	}
 	if g.MemoryMB > 0 {
-		return "RAM лим." + formatLimitMB(g.MemoryMB)
+		return "RAM lim." + formatLimitMB(g.MemoryMB)
 	}
 	return "RAM —"
 }
@@ -1484,7 +1484,7 @@ func formatGrantRAMShort(g nodeclient.GrantView) string {
 		return used
 	}
 	if g.MemoryMB > 0 {
-		return "лим." + formatLimitMB(g.MemoryMB)
+		return "lim." + formatLimitMB(g.MemoryMB)
 	}
 	return "—"
 }
@@ -1506,14 +1506,14 @@ func formatGrantCPU(g nodeclient.GrantView) string {
 func formatGrantAgents(g nodeclient.GrantView) string {
 	var base string
 	if g.AllowedAgents == nil {
-		base = "все"
+		base = "all"
 	} else if len(g.AllowedAgents) == 0 {
-		base = "нет"
+		base = "none"
 	} else {
 		base = strings.Join(g.AllowedAgents, ",")
 	}
 	if g.ReadOnly {
-		base = "[просмотр] " + base
+		base = "[read-only] " + base
 	}
 	if g.AllowShell {
 		base += "+shell"
@@ -1536,7 +1536,7 @@ func grantDisplayName(id, label string) string {
 }
 
 func (a *AccessModel) frameTitle() string {
-	title := "Доступы · " + a.currentHost()
+	title := "Access · " + a.currentHost()
 	if a.mode == accessModeList && len(a.grants) > 0 {
 		title += fmt.Sprintf("   %d/%d", a.index+1, len(a.grants))
 	}
@@ -1551,7 +1551,7 @@ func (a *AccessModel) draw(c *canvas) {
 		height = min(c.h-2, 42)
 	}
 	if width < 24 || height < 8 {
-		c.put(0, 0, theme.Paint("Увеличьте окно для управления доступами", c.p.Muted))
+		c.put(0, 0, theme.Paint("Enlarge the window to manage access grants", c.p.Muted))
 		return
 	}
 	x := (c.w - width) / 2
@@ -1582,10 +1582,10 @@ func (a *AccessModel) draw(c *canvas) {
 	if totalLimitMB > 0 {
 		ramSummary += "/" + formatLimitMB(totalLimitMB)
 	}
-	summary := fmt.Sprintf("%d/%d акт. · %d сес. · RAM %s", activeCount, len(a.grants), totalSessions, ramSummary)
+	summary := fmt.Sprintf("%d/%d active · %d sess. · RAM %s", activeCount, len(a.grants), totalSessions, ramSummary)
 
 	// Row 1 inside frame: AnimatedCrest + server pills + summary.
-	crest := AnimatedCrest("SRV · ДОСТУПЫ", float64(tick)*0.18, c.p)
+	crest := AnimatedCrest("SRV · ACCESS", float64(tick)*0.18, c.p)
 	crestW := ansi.StringWidth(crest)
 	nx := left
 	if crestW+14 <= inner {
@@ -1622,7 +1622,7 @@ func (a *AccessModel) draw(c *canvas) {
 	case a.busy:
 		c.put(left, statusY, theme.Paint(ansi.Truncate(BrailleSpinner(tick)+" "+a.status, inner, "…"), c.p.Accent))
 	case a.loading:
-		c.put(left, statusY, theme.Paint(ansi.Truncate(BrailleSpinner(tick)+" Загрузка доступов…", inner, "…"), c.p.Muted))
+		c.put(left, statusY, theme.Paint(ansi.Truncate(BrailleSpinner(tick)+" Loading access grants…", inner, "…"), c.p.Muted))
 	case !summaryPlaced:
 		c.put(left, statusY, theme.Paint(ansi.Truncate(summary, inner, "…"), c.p.Muted))
 	default:
@@ -1670,13 +1670,13 @@ func (a *AccessModel) drawList(c *canvas, box rect, top, bottom int) {
 	if len(a.grants) == 0 {
 		if listH > 0 {
 			if a.loading {
-				c.put(left, top, theme.Paint(BrailleSpinner(c.motion.ambient)+" Загрузка списка воркеров…", c.p.Muted))
+				c.put(left, top, theme.Paint(BrailleSpinner(c.motion.ambient)+" Loading workers…", c.p.Muted))
 			} else if a.err != "" {
-				c.put(left, top, theme.Paint("Нажмите R чтобы повторить запрос", c.p.Muted))
+				c.put(left, top, theme.Paint("Press R to retry", c.p.Muted))
 			} else {
-				c.put(left, top, theme.Paint("Доступы пока не выданы", c.p.Muted))
+				c.put(left, top, theme.Paint("No access grants yet", c.p.Muted))
 				if listH > 2 {
-					c.button(left, top+2, end, "[n] Создать первый доступ", Ref{Area: "access-act", Key: "n"})
+					c.button(left, top+2, end, "[n] Create first grant", Ref{Area: "access-act", Key: "n"})
 				}
 			}
 		}
@@ -1714,7 +1714,7 @@ func (a *AccessModel) drawMasterDetail(c *canvas, left, top, inner, listBottom i
 		ry := top + (idx-start)*rowH
 		sel := idx == a.index
 		orb, orbColor := grantStatusOrb(g, tick, c.p)
-		sessText := fmt.Sprintf("%d сес.", g.Sessions)
+		sessText := fmt.Sprintf("%d sess.", g.Sessions)
 		sessW := ansi.StringWidth(sessText)
 		nameMax := max(8, leftW-sessW-6)
 		name := ansi.Truncate(command.Clean(grantDisplayName(g.ID, g.Label)), nameMax, "…")
@@ -1772,9 +1772,9 @@ func (a *AccessModel) drawMasterDetail(c *canvas, left, top, inner, listBottom i
 		if g.TokenVersion > 0 {
 			metaParts = append(metaParts, fmt.Sprintf("v%d", g.TokenVersion))
 		}
-		sessLabel := fmt.Sprintf("%d сес.", g.Sessions)
+		sessLabel := fmt.Sprintf("%d sess.", g.Sessions)
 		if g.MaxSessions > 0 {
-			sessLabel = fmt.Sprintf("%d/%d сес.", g.Sessions, g.MaxSessions)
+			sessLabel = fmt.Sprintf("%d/%d sess.", g.Sessions, g.MaxSessions)
 		}
 		bars := ActivityBars(a.index, tick, g.Sessions > 0 && isGrantActive(g), c.p)
 		line := theme.Paint(strings.Join(metaParts, " · ")+" · ", c.p.Muted) + bars + " " + theme.Paint(sessLabel, c.p.Text)
@@ -1806,7 +1806,7 @@ func (a *AccessModel) drawMasterDetail(c *canvas, left, top, inner, listBottom i
 	if iy < listBottom {
 		cpuLine := formatGrantCPU(g)
 		if g.MaxSessions > 0 {
-			cpuLine += fmt.Sprintf("  ·  Лимит: %d сес.", g.MaxSessions)
+			cpuLine += fmt.Sprintf("  ·  Limit: %d sess.", g.MaxSessions)
 		}
 		c.put(rightX, iy, theme.Paint(ansi.Truncate(cpuLine, rightW, "…"), c.p.Muted))
 		iy++
@@ -1821,8 +1821,8 @@ func (a *AccessModel) drawMasterDetail(c *canvas, left, top, inner, listBottom i
 			return theme.Paint("[✕ "+name+"]", c.p.Muted)
 		}
 		pills := []string{
-			capPill(g.AllowDesktop, "ПК"),
-			capPill(g.AllowWeb, "Веб"),
+			capPill(g.AllowDesktop, "CLI"),
+			capPill(g.AllowWeb, "Web"),
 			capPill(g.AllowShell, "Shell"),
 		}
 		if g.ReadOnly {
@@ -1836,18 +1836,18 @@ func (a *AccessModel) drawMasterDetail(c *canvas, left, top, inner, listBottom i
 	if iy < listBottom {
 		var chips []string
 		if g.AllowedAgents == nil {
-			chips = append(chips, theme.Badge("все", c.p.Good, c.p.Dim))
+			chips = append(chips, theme.Badge("all", c.p.Good, c.p.Dim))
 		} else if len(g.AllowedAgents) == 0 {
-			chips = append(chips, theme.Badge("нет", c.p.Muted, c.p.Dim))
+			chips = append(chips, theme.Badge("none", c.p.Muted, c.p.Dim))
 		} else {
 			for _, ag := range g.AllowedAgents {
 				chips = append(chips, theme.Badge(ag, c.p.Secondary, c.p.Dim))
 			}
 		}
 		for _, ag := range g.IsolatedAgents {
-			chips = append(chips, theme.Badge("отд:"+ag, c.p.Warn, c.p.Dim))
+			chips = append(chips, theme.Badge("iso:"+ag, c.p.Warn, c.p.Dim))
 		}
-		line := theme.Paint("Агенты: ", c.p.Muted) + strings.Join(chips, " ")
+		line := theme.Paint("Agents: ", c.p.Muted) + strings.Join(chips, " ")
 		c.put(rightX, iy, ansi.Truncate(line, rightW, "…"))
 		iy++
 	}
@@ -1855,7 +1855,7 @@ func (a *AccessModel) drawMasterDetail(c *canvas, left, top, inner, listBottom i
 	// Folder tree (reserve bottom line of inspector for quick hint).
 	hintRow := listBottom - 1
 	if iy < hintRow {
-		c.put(rightX, iy, theme.Paint("Папки:", c.p.Muted))
+		c.put(rightX, iy, theme.Paint("Folders:", c.p.Muted))
 		iy++
 		dirs := g.AllowedDirs
 		if len(dirs) == 0 {
@@ -1887,7 +1887,7 @@ func (a *AccessModel) drawMasterDetail(c *canvas, left, top, inner, listBottom i
 		if hx+3 < endRight {
 			c.put(hx, hintRow, theme.Paint(" · ", c.p.Muted))
 			hx += 3
-			c.button(hx, hintRow, endRight, "[e] Изменить", Ref{Area: "access-act", Key: "e"})
+			c.button(hx, hintRow, endRight, "[e] Edit", Ref{Area: "access-act", Key: "e"})
 		}
 	}
 }
@@ -1908,7 +1908,7 @@ func (a *AccessModel) drawNarrowList(c *canvas, box rect, top, listBottom int) {
 		ry := top + (idx-start)*rowH
 		sel := idx == a.index
 		badgeText, badgeColor := grantBadge(g, c.p)
-		sessText := fmt.Sprintf("%d сес.", g.Sessions)
+		sessText := fmt.Sprintf("%d sess.", g.Sessions)
 		ramText := formatGrantRAM(g)
 		cpuText := formatGrantCPU(g)
 		metricsSuffix := sessText + "  " + ramText + "  " + cpuText
@@ -1927,7 +1927,7 @@ func (a *AccessModel) drawNarrowList(c *canvas, box rect, top, listBottom int) {
 			c.put(box.x+1, ry, theme.Paint(" ", c.p.Text)+theme.Paint(orb, orbColor)+theme.Paint(" "+title+"  ", c.p.Text)+theme.Paint(badgeText, badgeColor)+theme.Paint("  "+ansi.Truncate(metricsSuffix, availSuffix, "…"), c.p.Muted))
 		}
 		if rowH == 2 && ry+1 < listBottom {
-			sub := "    Агенты: " + formatGrantAgents(g) + "  ·  Папки: " + formatGrantDirs(g)
+			sub := "    Agents: " + formatGrantAgents(g) + "  ·  Folders: " + formatGrantDirs(g)
 			subColor := c.p.Muted
 			if sel {
 				subColor = c.p.Secondary
@@ -1939,20 +1939,20 @@ func (a *AccessModel) drawNarrowList(c *canvas, box rect, top, listBottom int) {
 }
 
 func (a *AccessModel) drawListFooter(c *canvas, left, end, fy, bottom int) {
-	pauseLabel := "p Пауза"
+	pauseLabel := "p Pause"
 	if len(a.grants) > 0 && a.index >= 0 && a.index < len(a.grants) && a.grants[a.index].Status != "active" {
-		pauseLabel = "p Включить"
+		pauseLabel = "p Resume"
 	}
 	actions := []struct{ label, key string }{
-		{"n Новый", "n"},
-		{"e Изменить", "e"},
+		{"n New", "n"},
+		{"e Edit", "e"},
 		{pauseLabel, "p"},
-		{"k Кик", "k"},
-		{"r Токен", "r"},
+		{"k Kick", "k"},
+		{"r Rotate", "r"},
 		{"q QR", "q"},
-		{"c Копировать", "c"},
-		{"x Удалить", "x"},
-		{"R Обновить", "R"},
+		{"c Copy", "c"},
+		{"x Delete", "x"},
+		{"R Refresh", "R"},
 		{"Esc", "esc"},
 	}
 	fx := left
@@ -1969,7 +1969,7 @@ func (a *AccessModel) drawListFooter(c *canvas, left, end, fy, bottom int) {
 		fx = c.button(fx, fy, end, act.label, Ref{Area: "access-act", Key: act.key}) + 2
 	}
 	if len(a.nodes) > 1 && fy < bottom {
-		tabHint := "Tab Сервер"
+		tabHint := "Tab Server"
 		if fx+ansi.StringWidth(tabHint) <= end {
 			c.put(fx, fy, theme.Paint(tabHint, c.p.Muted))
 		}
@@ -1982,7 +1982,7 @@ func (a *AccessModel) drawCreate(c *canvas, box rect, top, bottom int) {
 	end := box.x + box.w - 2
 
 	row := top
-	c.put(left, row, theme.Bold("+ Новый доступ · "+a.currentHost(), c.p.Accent))
+	c.put(left, row, theme.Bold("+ New grant · "+a.currentHost(), c.p.Accent))
 	row += 2
 
 	drawField := func(idx int, label, value, placeholder string) {
@@ -2015,9 +2015,9 @@ func (a *AccessModel) drawCreate(c *canvas, box rect, top, bottom int) {
 	// Field 1: Preset selector pills.
 	if row < bottom-2 {
 		focused := a.form.field == 1
-		prefix := "  Пресет    "
+		prefix := "  Preset    "
 		if focused {
-			prefix = "▸ Пресет    "
+			prefix = "▸ Preset    "
 		}
 		px := box.x + 1
 		if focused {
@@ -2046,14 +2046,14 @@ func (a *AccessModel) drawCreate(c *canvas, box rect, top, bottom int) {
 		row++
 	}
 
-	drawField(2, "Папки", a.form.dirs, "/srv/app, ~ (пусто = только ~)")
-	drawField(3, "RAM MB", a.form.ram, "0 = без лимита")
+	drawField(2, "Folders", a.form.dirs, "/srv/app, ~ (empty = ~ only)")
+	drawField(3, "RAM MB", a.form.ram, "0 = unlimited")
 
 	if row < bottom-1 {
 		row++
 	}
 	if row < bottom-1 {
-		c.put(left, row, theme.Paint(ansi.Truncate("Профиль: "+accessPresets[a.form.preset].summary, inner, "…"), c.p.Muted))
+		c.put(left, row, theme.Paint(ansi.Truncate("Profile: "+accessPresets[a.form.preset].summary, inner, "…"), c.p.Muted))
 		row++
 	}
 	if a.form.err != "" && row < bottom-1 {
@@ -2061,10 +2061,10 @@ func (a *AccessModel) drawCreate(c *canvas, box rect, top, bottom int) {
 	}
 
 	fy := bottom - 1
-	nx := c.button(left, fy, end, "[ Создать ]", Ref{Area: "access-submit"}) + 3
-	nx = c.button(nx, fy, end, "[ Esc Отмена ]", Ref{Area: "access-cancel"}) + 3
+	nx := c.button(left, fy, end, "[ Create ]", Ref{Area: "access-submit"}) + 3
+	nx = c.button(nx, fy, end, "[ Esc Cancel ]", Ref{Area: "access-cancel"}) + 3
 	if nx+12 <= end {
-		c.put(nx, fy, theme.Paint(ansi.Truncate("Tab поле  ←/→ пресет  Ctrl+B папки  Enter далее", end-nx, "…"), c.p.Muted))
+		c.put(nx, fy, theme.Paint(ansi.Truncate("Tab field  ←/→ preset  Ctrl+B folders  Enter next", end-nx, "…"), c.p.Muted))
 	}
 }
 
@@ -2074,7 +2074,7 @@ func (a *AccessModel) drawEdit(c *canvas, box rect, top, bottom int) {
 	end := box.x + box.w - 2
 
 	row := top
-	c.put(left, row, theme.Bold("✎ Редактирование · "+grantDisplayName(a.editForm.id, a.editForm.label), c.p.Accent))
+	c.put(left, row, theme.Bold("✎ Edit · "+grantDisplayName(a.editForm.id, a.editForm.label), c.p.Accent))
 	row += 2
 
 	drawToggle := func(idx int, label string, val bool, hint string) {
@@ -2125,43 +2125,43 @@ func (a *AccessModel) drawEdit(c *canvas, box rect, top, bottom int) {
 		row++
 	}
 
-	drawToggle(0, "ПК (Desktop)", a.editForm.allowDesktop, "Space переключить")
-	drawToggle(1, "Веб (Web)", a.editForm.allowWeb, "Space переключить")
-	drawToggle(2, "Shell", a.editForm.allowShell, "Space переключить")
-	drawToggle(3, "ReadOnly", a.editForm.readOnly, "Space переключить")
-	drawText(4, "Агенты", a.editForm.agents, "пусто = все, - = нет, claude,codex")
-	drawText(5, "Отд. тулы", a.editForm.isolatedAgents, "пусто = всё твоё, напр. agy")
-	drawText(6, "Папки", a.editForm.dirs, "/srv/app, ~ (пусто = только ~)")
-	drawText(7, "RAM MB", a.editForm.memoryMB, "0 = без лимита")
-	drawText(8, "CPU %", a.editForm.cpuPercent, "0 = без лимита")
-	drawText(9, "Макс. сессий", a.editForm.maxSessions, "0 = без лимита")
+	drawToggle(0, "Desktop (CLI)", a.editForm.allowDesktop, "Space toggle")
+	drawToggle(1, "Web", a.editForm.allowWeb, "Space toggle")
+	drawToggle(2, "Shell", a.editForm.allowShell, "Space toggle")
+	drawToggle(3, "ReadOnly", a.editForm.readOnly, "Space toggle")
+	drawText(4, "Agents", a.editForm.agents, "empty = all, - = none, claude,codex")
+	drawText(5, "Iso. tools", a.editForm.isolatedAgents, "empty = shared, e.g. agy")
+	drawText(6, "Folders", a.editForm.dirs, "/srv/app, ~ (empty = ~ only)")
+	drawText(7, "RAM MB", a.editForm.memoryMB, "0 = unlimited")
+	drawText(8, "CPU %", a.editForm.cpuPercent, "0 = unlimited")
+	drawText(9, "Max sessions", a.editForm.maxSessions, "0 = unlimited")
 
 	if a.editForm.err != "" && row < bottom-1 {
 		c.put(left, row, theme.Paint(ansi.Truncate("✕ "+a.editForm.err, inner, "…"), dangerColor(c.p)))
 	}
 
 	fy := bottom - 1
-	nx := c.button(left, fy, end, "[ Сохранить ]", Ref{Area: "access-edit-submit"}) + 3
-	nx = c.button(nx, fy, end, "[ Esc Отмена ]", Ref{Area: "access-edit-cancel"}) + 3
+	nx := c.button(left, fy, end, "[ Save ]", Ref{Area: "access-edit-submit"}) + 3
+	nx = c.button(nx, fy, end, "[ Esc Cancel ]", Ref{Area: "access-edit-cancel"}) + 3
 	if nx+12 <= end {
-		c.put(nx, fy, theme.Paint(ansi.Truncate("Tab поле  Space вкл/выкл  Ctrl+B папки  Ctrl+S сохр.", end-nx, "…"), c.p.Muted))
+		c.put(nx, fy, theme.Paint(ansi.Truncate("Tab field  Space toggle  Ctrl+B folders  Ctrl+S save", end-nx, "…"), c.p.Muted))
 	}
 }
 
 func formatPlainInvite(g nodeclient.GrantView) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n◆ Подключение: %s\n", grantDisplayName(g.ID, g.Label))
+	fmt.Fprintf(&b, "\n◆ Connect: %s\n", grantDisplayName(g.ID, g.Label))
 	if s := grantInstallCmd(g); s != "" {
-		fmt.Fprintf(&b, "\n# Linux / macOS (установка + вход):\n%s\n", s)
+		fmt.Fprintf(&b, "\n# Linux / macOS (install + login):\n%s\n", s)
 	}
 	if s := grantInstallWinCmd(g); s != "" {
-		fmt.Fprintf(&b, "\n# Windows PowerShell (установка + вход):\n%s\n", s)
+		fmt.Fprintf(&b, "\n# Windows PowerShell (install + login):\n%s\n", s)
 	}
 	if s := grantJoinCmd(g); s != "" {
-		fmt.Fprintf(&b, "\n# Если srv уже установлен:\n%s\n", s)
+		fmt.Fprintf(&b, "\n# If srv is already installed:\n%s\n", s)
 	}
 	if g.WebURL != "" {
-		fmt.Fprintf(&b, "\n# Телефон / браузер:\n%s\n", g.WebURL)
+		fmt.Fprintf(&b, "\n# Phone / browser:\n%s\n", g.WebURL)
 	}
 	b.WriteByte('\n')
 	return b.String()
@@ -2173,15 +2173,15 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 	end := box.x + box.w - 2
 
 	row := top
-	titlePrefix := "Подключение · "
+	titlePrefix := "Connect · "
 	if a.mode == accessModeQR || a.inviteShowQR {
-		titlePrefix = "QR и подключение · "
+		titlePrefix = "QR & Connect · "
 	}
 	c.put(left, row, theme.Bold(ansi.Truncate(titlePrefix+grantDisplayName(a.invite.ID, a.invite.Label), inner, "…"), c.p.Accent))
 	row += 2
 
 	if a.invite.Status != "active" && row < bottom-2 {
-		c.put(left, row, theme.Paint(ansi.Truncate("⏸ Доступ сейчас на паузе — нажмите p в списке, чтобы включить", inner, "…"), c.p.Warn))
+		c.put(left, row, theme.Paint(ansi.Truncate("⏸ Grant is currently paused — press p in the list to resume", inner, "…"), c.p.Warn))
 		row += 2
 	}
 
@@ -2203,7 +2203,7 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 		}
 		startY := row
 		headLeft := theme.Bold("["+keyHint+"] ", c.p.Accent) + theme.Paint(title, c.p.Muted)
-		copyTag := "[Копировать]"
+		copyTag := "[Copy]"
 		c.put(left, row, headLeft)
 		if inner >= ansi.StringWidth(title)+len(copyTag)+8 {
 			c.put(end-len(copyTag), row, theme.Paint(copyTag, c.p.Secondary))
@@ -2232,18 +2232,18 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 			c.put(qx, row+i, line)
 		}
 		row += min(qrH, max(0, bottom-5-row)) + 1
-		drawCard("3 / c", "Команда srv join", grantJoinCmd(a.invite), "access-invite-copy")
-		drawCard("4 / u", "Телефон / браузер", a.invite.WebURL, "access-invite-url")
+		drawCard("3 / c", "srv join command", grantJoinCmd(a.invite), "access-invite-copy")
+		drawCard("4 / u", "Phone / browser", a.invite.WebURL, "access-invite-url")
 	} else {
-		drawCard("1 / i", "Linux / macOS (установка + вход в 1 команду)", grantInstallCmd(a.invite), "access-invite-install")
-		drawCard("2 / w", "Windows PowerShell (установка + вход)", grantInstallWinCmd(a.invite), "access-invite-win")
-		drawCard("3 / c", "Уже есть srv", grantJoinCmd(a.invite), "access-invite-copy")
-		drawCard("4 / u", "Телефон / браузер", a.invite.WebURL, "access-invite-url")
+		drawCard("1 / i", "Linux / macOS (1-command install + login)", grantInstallCmd(a.invite), "access-invite-install")
+		drawCard("2 / w", "Windows PowerShell (install + login)", grantInstallWinCmd(a.invite), "access-invite-win")
+		drawCard("3 / c", "Already have srv", grantJoinCmd(a.invite), "access-invite-copy")
+		drawCard("4 / u", "Phone / browser", a.invite.WebURL, "access-invite-url")
 	}
 
 	if a.inviteCopyNote != "" && row < bottom-1 {
 		color := c.p.Good
-		if strings.Contains(a.inviteCopyNote, "недоступен") || strings.Contains(a.inviteCopyNote, "Нажмите") {
+		if strings.Contains(a.inviteCopyNote, "unavailable") || strings.Contains(a.inviteCopyNote, "Press") {
 			color = c.p.Muted
 		}
 		c.put(left, row, theme.Paint(ansi.Truncate(a.inviteCopyNote, inner, "…"), color))
@@ -2256,13 +2256,13 @@ func (a *AccessModel) drawInvite(c *canvas, box rect, top, bottom int) {
 	nx = c.button(nx, fy, end, "[4] Web", Ref{Area: "access-invite-url"}) + 2
 	qrBtn := "[q] QR"
 	if a.inviteShowQR {
-		qrBtn = "[q] Команды"
+		qrBtn = "[q] Commands"
 	}
 	nx = c.button(nx, fy, end, qrBtn, Ref{Area: "access-invite-qr"}) + 2
 	if a.standalone {
-		nx = c.button(nx, fy, end, "[s] В консоль", Ref{Area: "access-invite-stdout"}) + 2
+		nx = c.button(nx, fy, end, "[s] Print", Ref{Area: "access-invite-stdout"}) + 2
 	}
-	c.button(nx, fy, end, "[Esc] Готово", Ref{Area: "access-invite-done"})
+	c.button(nx, fy, end, "[Esc] Done", Ref{Area: "access-invite-done"})
 }
 
 func grantInstallCmd(g nodeclient.GrantView) string {
@@ -2305,10 +2305,10 @@ func (a *AccessModel) drawConfirmDelete(c *canvas, box rect, top, bottom int) {
 	end := box.x + box.w - 2
 
 	row := top
-	c.put(left, row, theme.Bold(ansi.Truncate("Удалить доступ «"+grantDisplayName(a.confirmID, a.confirmLabel)+"»?", inner, "…"), dangerColor(c.p)))
+	c.put(left, row, theme.Bold(ansi.Truncate("Delete grant \""+grantDisplayName(a.confirmID, a.confirmLabel)+"\"?", inner, "…"), dangerColor(c.p)))
 	row += 2
 	if row < bottom-2 {
-		c.put(left, row, theme.Paint(ansi.Truncate("Активные сессии воркера будут закрыты, токен перестанет работать.", inner, "…"), c.p.Muted))
+		c.put(left, row, theme.Paint(ansi.Truncate("Active worker sessions will be closed and the token will stop working.", inner, "…"), c.p.Muted))
 		row += 2
 	}
 	if row < bottom-1 {
@@ -2316,12 +2316,12 @@ func (a *AccessModel) drawConfirmDelete(c *canvas, box rect, top, bottom int) {
 		if a.confirmPurge {
 			mark = "[✓] "
 		}
-		lbl := mark + "Space — также удалить файлы воркера (purge=1)"
+		lbl := mark + "Space — also delete worker files (purge=1)"
 		c.put(left, row, theme.Paint(ansi.Truncate(lbl, inner, "…"), c.p.Text))
 		c.target(rect{left, row, min(inner, ansi.StringWidth(lbl)), 1}, Ref{Area: "access-purge"})
 	}
 
 	fy := bottom - 1
-	nx := c.button(left, fy, end, "[y / Enter] Удалить", Ref{Area: "access-confirm-del"}) + 3
-	c.button(nx, fy, end, "[n / Esc] Отмена", Ref{Area: "access-confirm-cancel"})
+	nx := c.button(left, fy, end, "[y / Enter] Delete", Ref{Area: "access-confirm-del"}) + 3
+	c.button(nx, fy, end, "[n / Esc] Cancel", Ref{Area: "access-confirm-cancel"})
 }

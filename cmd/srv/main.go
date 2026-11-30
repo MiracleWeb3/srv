@@ -65,7 +65,7 @@ func run(args []string) (int, error) {
 				return 0, ui.RunAccess(c, host)
 			}
 			if explicitUI {
-				return 1, errors.New("интерактивный режим srv access ui требует терминал")
+				return 1, errors.New("interactive mode srv access ui requires a terminal")
 			}
 		}
 		return 0, nodeclient.AccessCLI(args, config.DefaultPath(), os.Stdout)
@@ -97,7 +97,7 @@ func run(args []string) (int, error) {
 		if len(args) == 0 {
 			if _, err := os.Lstat(config.DefaultPath()); errors.Is(err, os.ErrNotExist) {
 				if !term.IsTerminal(os.Stdin.Fd()) {
-					return 1, errors.New("откройте терминал и выполните srv init")
+					return 1, errors.New("open a terminal and run srv init")
 				}
 				if err := setup.Init(os.Stdin, os.Stdout); err != nil {
 					return 1, err
@@ -147,7 +147,7 @@ func run(args []string) (int, error) {
 			return 0, j.Run()
 		}
 		if !config.Alias.MatchString(j.Host) {
-			return 1, errors.New("srv run: требуется SSH-алиас (-host)")
+			return 1, errors.New("srv run: SSH alias (-host) is required")
 		}
 		if j.Name == "Shell" && len(j.Args) > 0 {
 			j.Name = path.Base(j.Args[0])
@@ -200,7 +200,7 @@ func run(args []string) (int, error) {
 		fmt.Println("srv [start] [-- command ...] · panel [--listen 127.0.0.1:0] · add-server [user@]host[:port] · init · join <link> [--alias name] · access [ui|--web|list|add|set|pause|resume|kick|rotate|rm] · session list|create|rename|attach|kill · web [setup|pair|ls|new|rename|attach|close] · deploy-web HOST · deploy-node HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
 		return 0, nil
 	}
-	return 1, errors.New("использование: srv [start]")
+	return 1, errors.New("usage: srv [start]")
 }
 
 func parseAccessTUI(args []string) (host string, explicitUI, ok bool) {

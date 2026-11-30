@@ -43,24 +43,24 @@ type popup struct {
 }
 
 func (m *engine) showMenu(x, y int) {
-	a := []item{{"Копировать выделенное", "copy", 0}, {"Вставить текст", "paste", 0}, {"Вставить PNG на сервер     Alt+V", "image", 0}, {"Развернуть / вернуть       Alt+Z", "zoom", 0}}
+	a := []item{{"Copy selection", "copy", 0}, {"Paste text", "paste", 0}, {"Paste PNG to server        Alt+V", "image", 0}, {"Zoom / restore             Alt+Z", "zoom", 0}}
 	if t := m.activeTab(); t != nil {
 		if len(t.panes) > 1 {
-			a = append(a, item{"↗ Вынести в отдельную вкладку", "detach", 0})
+			a = append(a, item{"↗ Detach to new tab", "detach", 0})
 		}
 		if len(m.tabs) > 1 {
-			a = append(a, item{"⊞ Перенести в другую вкладку…", "move", 0})
+			a = append(a, item{"⊞ Move to another tab…", "move", 0})
 		}
 	}
-	a = append(a, item{"＋ Добавить проект в сплит", "add", 0}, item{"Отсоединить клиент · Ctrl+Q", "quit-client", 0})
+	a = append(a, item{"＋ Add project to split", "add", 0}, item{"Detach client · Ctrl+Q", "quit-client", 0})
 	if p := m.activeTab().active(); p != nil {
-		a = append(a, item{"✎ Переименовать            Alt+R", "rename", 0})
-		a = append(a, item{"✕ Закрыть панель", "close-pane", 0})
+		a = append(a, item{"✎ Rename                   Alt+R", "rename", 0})
+		a = append(a, item{"✕ Close pane", "close-pane", 0})
 	}
 	if p := m.activeTab().active(); p != nil && p.spec.SessionID != "" {
-		a = append(a, item{"↩ Выйти в шелл", "shell", 0}, item{"↻ Перезапустить агента", "restart", 0},
-			item{"⏻ Завершить сессию на сервере", "kill", 0},
-			item{"🔒 Только я", "unshare", 0}, item{"👥 Доступна команде", "share", 0})
+		a = append(a, item{"↩ Drop to shell", "shell", 0}, item{"↻ Restart agent", "restart", 0},
+			item{"⏻ Stop server session", "kill", 0},
+			item{"🔒 Only me", "unshare", 0}, item{"👥 Shared with team", "share", 0})
 	}
 	m.popup(x, y, a, false)
 }
@@ -211,9 +211,9 @@ func (m *engine) finishSessionAction(result sessionActionDone) {
 		m.focusAfterExit()
 		m.layout()
 	case "share":
-		m.notice("👥 Доступна команде")
+		m.notice("👥 Shared with team")
 	case "unshare":
-		m.notice("🔒 Только я")
+		m.notice("🔒 Only me")
 	}
 }
 
@@ -254,9 +254,9 @@ func (m *engine) commitRename() {
 	if rp.sessionID == "" {
 		t.name = name
 		if name == "" {
-			m.notice("Имя вкладки сброшено")
+			m.notice("Tab name cleared")
 		} else {
-			m.notice("✓ Вкладка: " + name)
+			m.notice("✓ Tab: " + name)
 		}
 		return
 	}
@@ -277,7 +277,7 @@ func (m *engine) commitRename() {
 		p.spec.Title = fallback
 	}
 	t.name = ""
-	m.notice("Сохраняю имя…")
+	m.notice("Saving name…")
 	go func(host, id, nextName string) {
 		var err error
 		if h, ok := lookupNodeServer(host); ok {
@@ -288,13 +288,13 @@ func (m *engine) commitRename() {
 			err = ssh.RenameSession(host, id, nextName)
 		}
 		if err != nil {
-			m.emit(note("Имя: " + err.Error()))
+			m.emit(note("Name: " + err.Error()))
 			return
 		}
 		if nextName == "" {
-			m.emit(note("✓ Имя сессии сброшено"))
+			m.emit(note("✓ Session name cleared"))
 		} else {
-			m.emit(note("✓ Имя: " + nextName))
+			m.emit(note("✓ Name: " + nextName))
 		}
 	}(rp.host, rp.sessionID, name)
 }
@@ -344,14 +344,14 @@ type pasteEvent struct {
 func (m *engine) image() {
 	p := m.activeTab().active()
 	if p == nil || p.spec.Host == "" {
-		m.notice("Для PNG выберите SSH-проект")
+		m.notice("Select an SSH project to paste PNG")
 		return
 	}
 	m.uploadImage(p.id)
 }
 
 func (m *engine) uploadImage(id int) {
-	m.notice("Загружаю PNG…")
+	m.notice("Uploading PNG…")
 	go func() {
 		cmd := exec.Command(m.bin, "paste-img", strconv.Itoa(id))
 		cmd.Env = append(os.Environ(), "SRV_WORKSPACE_SOCKET="+m.socket)
@@ -359,7 +359,7 @@ func (m *engine) uploadImage(id int) {
 		if e != nil {
 			m.emit(note(strings.TrimSpace(string(b))))
 		} else {
-			m.emit(note("Путь к PNG вставлен"))
+			m.emit(note("PNG path pasted"))
 		}
 	}()
 }
@@ -485,7 +485,7 @@ func (m *engine) key(raw []byte, pasted bool) {
 				m.dismissPane(p)
 				m.focusAfterExit()
 				m.layout()
-				m.notice("✕ Панель закрыта")
+				m.notice("✕ Pane closed")
 			}
 			return
 		case (code == 'c' || code == 'C') && mod == 5:
@@ -910,14 +910,14 @@ func (m *engine) copyOutput() {
 			m.copyText(text)
 			return
 		}
-		m.notice("Нет вывода для копирования")
+		m.notice("No output to copy")
 	}
 }
 func isCopyKey(code int) bool {
-	return code == 'c' || code == 'C' || code == 'с' || code == 'С'
+	return code == 'c' || code == 'C' || code == '\u0441' || code == '\u0421'
 }
 func isPasteKey(code int) bool {
-	return code == 'v' || code == 'V' || code == 'м' || code == 'М'
+	return code == 'v' || code == 'V' || code == '\u043c' || code == '\u041c'
 }
 
 func (m *engine) pasteClipboard(p *pane) {
@@ -927,7 +927,7 @@ func (m *engine) pasteClipboard(p *pane) {
 	select {
 	case m.clipRequests <- clipRequest{pane: p.id, remote: p.spec.Host != ""}:
 	default:
-		m.notice("Буфер занят")
+		m.notice("Clipboard busy")
 	}
 }
 
@@ -966,7 +966,7 @@ func (m *engine) copySelection() {
 		}
 	}
 	if text == "" {
-		m.notice("Сначала выделите текст мышью")
+		m.notice("Select text with the mouse first")
 		return
 	}
 	m.copyText(text)
@@ -979,9 +979,9 @@ func (m *engine) copyText(text string) {
 	select {
 	case m.clipRequests <- request:
 		m.copySequence = request.id
-		m.notice("Копирую…")
+		m.notice("Copying…")
 	default:
-		m.notice("Буфер занят")
+		m.notice("Clipboard busy")
 	}
 }
 
@@ -1043,10 +1043,10 @@ func (m *engine) clipboardResult(result clipResult) {
 	}
 	if result.err != nil {
 		m.terminalControl(clipboard.OSC52(result.text))
-		m.notice("Запрос отправлен терминалу · буфер не подтверждён")
+		m.notice("Request sent to terminal · clipboard not confirmed")
 		return
 	}
-	m.notice("✓ Скопировано")
+	m.notice("✓ Copied")
 	m.messageUntil = time.Now().Add(2 * time.Second)
 }
 func (m *engine) notify(s string) {

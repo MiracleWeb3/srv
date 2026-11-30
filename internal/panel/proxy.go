@@ -36,7 +36,7 @@ func (s *Server) handleServerProxy(w http.ResponseWriter, r *http.Request, tail 
 	}
 	srv, found := cfg.Host(host)
 	if !found {
-		http.Error(w, "сервер не найден в config.yaml", http.StatusNotFound)
+		http.Error(w, "server not found in config.yaml", http.StatusNotFound)
 		return
 	}
 	if srv.IsNode() {
@@ -49,7 +49,7 @@ func (s *Server) handleServerProxy(w http.ResponseWriter, r *http.Request, tail 
 func (s *Server) proxyToNode(w http.ResponseWriter, r *http.Request, srv config.Server, rest string) {
 	target, err := url.Parse(strings.TrimRight(srv.URL, "/"))
 	if err != nil {
-		http.Error(w, "некорректный URL узла", http.StatusBadGateway)
+		http.Error(w, "invalid node URL", http.StatusBadGateway)
 		return
 	}
 	if websocket.IsWebSocketUpgrade(r) {
@@ -68,7 +68,7 @@ func (s *Server) proxyToNode(w http.ResponseWriter, r *http.Request, srv config.
 			req.Header.Set("Authorization", "Bearer "+srv.Token)
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, e error) {
-			http.Error(rw, "узел "+srv.Host+" недоступен: "+e.Error(), http.StatusBadGateway)
+			http.Error(rw, "node "+srv.Host+" unavailable: "+e.Error(), http.StatusBadGateway)
 		},
 	}
 	proxy.ServeHTTP(w, r)
@@ -98,7 +98,7 @@ func (s *Server) proxyNodeWS(w http.ResponseWriter, r *http.Request, target *url
 			code = resp.StatusCode
 			_ = resp.Body.Close()
 		}
-		http.Error(w, "WS узла недоступен: "+err.Error(), code)
+		http.Error(w, "node WS unavailable: "+err.Error(), code)
 		return
 	}
 	defer upstream.Close()
@@ -141,7 +141,7 @@ func (s *Server) handleSSHBridge(w http.ResponseWriter, r *http.Request, cfg con
 			dirs = append(dirs, p.Dir)
 		}
 		agentList := agents.Defaults()
-		agentList = append(agentList, agents.Agent{ID: "shell", Name: "Обычный терминал"})
+		agentList = append(agentList, agents.Agent{ID: "shell", Name: "Shell terminal"})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"hosts":     map[string][]string{"local": dirs},
 			"agents":    agentList,
@@ -176,7 +176,7 @@ func (s *Server) handleSSHBridge(w http.ResponseWriter, r *http.Request, cfg con
 			Rows  int    `json:"rows"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
-			http.Error(w, "некорректный JSON", http.StatusBadRequest)
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
 		if req.Dir == "" {
@@ -197,7 +197,7 @@ func (s *Server) handleSSHBridge(w http.ResponseWriter, r *http.Request, cfg con
 			Name string `json:"name"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&req); err != nil {
-			http.Error(w, "некорректный JSON", http.StatusBadRequest)
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
 		if err := ssh.RenameSession(srv.Host, parts[1], req.Name); err != nil {
@@ -222,7 +222,7 @@ func (s *Server) handleSSHBridge(w http.ResponseWriter, r *http.Request, cfg con
 	case rest == "events" && websocket.IsWebSocketUpgrade(r):
 		s.streamSSHEvents(w, r, srv.Host)
 	default:
-		http.Error(w, "для этой функции разверните HTTPS-узел (Smart Onboarding) на "+srv.Host, http.StatusNotImplemented)
+		http.Error(w, "deploy an HTTPS node (Smart Onboarding) to use this feature on "+srv.Host, http.StatusNotImplemented)
 	}
 }
 

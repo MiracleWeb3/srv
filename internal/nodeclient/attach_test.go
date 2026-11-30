@@ -14,7 +14,7 @@ import (
 )
 
 func TestWriteDesktopFrameEmitsOSC52Clipboard(t *testing.T) {
-	const copied = "плохо: top\nШаг 4."
+	const copied = "note: top\nStep 4."
 	var out bytes.Buffer
 	err := writeDesktopFrame(&out, desktopFrame{
 		Data:      "\x1b[1;1Hhello\x1b[?2026l",

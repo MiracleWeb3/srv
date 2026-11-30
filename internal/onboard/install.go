@@ -59,69 +59,69 @@ func Install(ctx context.Context, cfgPath string, req InstallRequest, emit func(
 	}
 	req.Target = strings.TrimSpace(req.Target)
 	if req.Target == "" {
-		return config.Server{}, errors.New("укажите адрес сервера (user@host[:port] или SSH-алиас)")
+		return config.Server{}, errors.New("specify server address (user@host[:port] or SSH alias)")
 	}
 	alias := strings.TrimSpace(req.Alias)
 	if alias == "" {
 		alias = DeriveAlias(req.Target)
 	}
 	if !config.Alias.MatchString(alias) {
-		return config.Server{}, fmt.Errorf("некорректный алиас %q", alias)
+		return config.Server{}, fmt.Errorf("invalid alias %q", alias)
 	}
 	if req.Domain != "" && !domainValidRe.MatchString(strings.TrimSpace(req.Domain)) {
-		return config.Server{}, errors.New("некорректное доменное имя")
+		return config.Server{}, errors.New("invalid domain name")
 	}
 
 	// 1. Optional one-time SSH key bootstrap if password provided.
 	if req.Password != "" {
-		emit(ProgressEvent{Step: "ssh-key", Label: "Установка SSH-ключа", Status: "running", Detail: "Генерация/копирование Ed25519 ключа"})
+		emit(ProgressEvent{Step: "ssh-key", Label: "Installing SSH key", Status: "running", Detail: "Generating/copying Ed25519 key"})
 		if err := bootstrapSSHKey(ctx, req.Target, req.Password); err != nil {
-			emit(ProgressEvent{Step: "ssh-key", Label: "Установка SSH-ключа", Status: "error", Detail: err.Error()})
+			emit(ProgressEvent{Step: "ssh-key", Label: "Installing SSH key", Status: "error", Detail: err.Error()})
 			return config.Server{}, err
 		}
-		emit(ProgressEvent{Step: "ssh-key", Label: "Установка SSH-ключа", Status: "done", Detail: "Ключ установлен в authorized_keys"})
+		emit(ProgressEvent{Step: "ssh-key", Label: "Installing SSH key", Status: "done", Detail: "Key installed in authorized_keys"})
 	}
 
 	// 2. Register SSH alias in ~/.ssh/srv-hosts.conf if target is host/user@host[:port].
 	sshDest := req.Target
 	if strings.Contains(req.Target, "@") || strings.Contains(req.Target, ":") || net.ParseIP(req.Target) != nil || req.Target != alias {
-		emit(ProgressEvent{Step: "ssh-config", Label: "Регистрация SSH-алиаса", Status: "running", Detail: alias})
+		emit(ProgressEvent{Step: "ssh-config", Label: "Registering SSH alias", Status: "running", Detail: alias})
 		if err := setup.AddSSHHost(alias, req.Target); err != nil {
 			// Already-defined alias is fine; keep going using the alias or target.
-			if !strings.Contains(err.Error(), "уже задан") {
-				emit(ProgressEvent{Step: "ssh-config", Label: "Регистрация SSH-алиаса", Status: "warn", Detail: err.Error()})
+			if !strings.Contains(err.Error(), "already exists") {
+				emit(ProgressEvent{Step: "ssh-config", Label: "Registering SSH alias", Status: "warn", Detail: err.Error()})
 			} else {
-				emit(ProgressEvent{Step: "ssh-config", Label: "Регистрация SSH-алиаса", Status: "done", Detail: "Алиас " + alias + " уже настроен"})
+				emit(ProgressEvent{Step: "ssh-config", Label: "Registering SSH alias", Status: "done", Detail: "Alias " + alias + " already configured"})
 			}
 		} else {
 			sshDest = alias
-			emit(ProgressEvent{Step: "ssh-config", Label: "Регистрация SSH-алиаса", Status: "done", Detail: alias + " → " + req.Target})
+			emit(ProgressEvent{Step: "ssh-config", Label: "Registering SSH alias", Status: "done", Detail: alias + " → " + req.Target})
 		}
 	}
 
 	// 3. Probe system.
-	emit(ProgressEvent{Step: "probe", Label: "Анализ сервера", Status: "running", Detail: "Определение ОС, архитектуры и сервисов"})
+	emit(ProgressEvent{Step: "probe", Label: "Probing server", Status: "running", Detail: "Detecting OS, architecture, and services"})
 	probe, err := Probe(ctx, sshDest, alias)
 	if err != nil {
-		emit(ProgressEvent{Step: "probe", Label: "Анализ сервера", Status: "error", Detail: err.Error()})
+		emit(ProgressEvent{Step: "probe", Label: "Probing server", Status: "error", Detail: err.Error()})
 		return config.Server{}, err
 	}
 	mode := ResolveMode(probe, req.Mode)
 	emit(ProgressEvent{
 		Step:   "probe",
-		Label:  "Анализ сервера",
+		Label:  "Probing server",
 		Status: "done",
-		Detail: fmt.Sprintf("%s (%s) · %d CPU · %d MB RAM · режим %s", probe.OSPretty, probe.Arch, probe.CPUs, probe.MemTotalMB, mode),
+		Detail: fmt.Sprintf("%s (%s) · %d CPU · %d MB RAM · mode %s", probe.OSPretty, probe.Arch, probe.CPUs, probe.MemTotalMB, mode),
 	})
 
 	// 4. Acquire matching Linux binary.
 	if probe.Kernel != "Linux" || (probe.Arch != "amd64" && probe.Arch != "arm64") {
-		return config.Server{}, fmt.Errorf("сервер %s (%s/%s): поддерживаются Linux amd64 и arm64", alias, probe.Kernel, probe.Arch)
+		return config.Server{}, fmt.Errorf("server %s (%s/%s): only Linux amd64 and arm64 are supported", alias, probe.Kernel, probe.Arch)
 	}
-	emit(ProgressEvent{Step: "binary", Label: fmt.Sprintf("Подготовка бинарника srv (linux/%s)", probe.Arch), Status: "running"})
+	emit(ProgressEvent{Step: "binary", Label: fmt.Sprintf("Preparing srv binary (linux/%s)", probe.Arch), Status: "running"})
 	binPath, cleanupBin, err := acquireLinuxBinary(ctx, probe.Arch)
 	if err != nil {
-		emit(ProgressEvent{Step: "binary", Label: "Подготовка бинарника", Status: "error", Detail: err.Error()})
+		emit(ProgressEvent{Step: "binary", Label: "Preparing binary", Status: "error", Detail: err.Error()})
 		return config.Server{}, err
 	}
 	defer cleanupBin()
@@ -133,48 +133,48 @@ func Install(ctx context.Context, cfgPath string, req InstallRequest, emit func(
 
 	if mode == "full-node" {
 		if !probe.HasSudo || !probe.HasSystemd {
-			return config.Server{}, errors.New("для режима full-node требуются root/sudo и systemd")
+			return config.Server{}, errors.New("full-node mode requires root/sudo and systemd")
 		}
 		if err := uploadBinary(ctx, sshDest, binPath, sudoPrefix, "/usr/local/lib/srv-web/srv"); err != nil {
-			emit(ProgressEvent{Step: "binary", Label: "Загрузка srv на сервер", Status: "error", Detail: err.Error()})
+			emit(ProgressEvent{Step: "binary", Label: "Uploading srv to server", Status: "error", Detail: err.Error()})
 			return config.Server{}, err
 		}
-		emit(ProgressEvent{Step: "binary", Label: "Загрузка srv на сервер", Status: "done", Detail: "/usr/local/lib/srv-web/srv"})
+		emit(ProgressEvent{Step: "binary", Label: "Uploading srv to server", Status: "done", Detail: "/usr/local/lib/srv-web/srv"})
 
 		// 5. Optional dependency installation (caddy, acl, nftables).
 		if req.InstallPackages && (!probe.HasCaddy || !probe.HasNft || !probe.HasSetfacl) {
-			emit(ProgressEvent{Step: "packages", Label: "Установка системных пакетов", Status: "running", Detail: "caddy / nftables / acl"})
+			emit(ProgressEvent{Step: "packages", Label: "Installing system packages", Status: "running", Detail: "caddy / nftables / acl"})
 			if err := installMissingPackages(ctx, sshDest, sudoPrefix, probe); err != nil {
-				emit(ProgressEvent{Step: "packages", Label: "Установка пакетов", Status: "warn", Detail: err.Error()})
+				emit(ProgressEvent{Step: "packages", Label: "Installing packages", Status: "warn", Detail: err.Error()})
 			} else {
-				emit(ProgressEvent{Step: "packages", Label: "Установка системных пакетов", Status: "done"})
+				emit(ProgressEvent{Step: "packages", Label: "Installing system packages", Status: "done"})
 			}
 		}
 
 		// 6. Run embedded deploy/srv-node.sh.
-		emit(ProgressEvent{Step: "bootstrap", Label: "Развёртывание HTTPS-узла", Status: "running", Detail: "srv-personal, srv-public, srv-worker@.service, Caddy"})
+		emit(ProgressEvent{Step: "bootstrap", Label: "Deploying HTTPS node", Status: "running", Detail: "srv-personal, srv-public, srv-worker@.service, Caddy"})
 		remoteCmd := sudoPrefix + "sh -s --"
 		if d := strings.TrimSpace(req.Domain); d != "" {
 			remoteCmd += " " + command.Quote(d)
 		}
 		out, err := runSSHScript(ctx, sshDest, remoteCmd, deploy.NodeScript, 120*time.Second)
 		if err != nil {
-			emit(ProgressEvent{Step: "bootstrap", Label: "Развёртывание HTTPS-узла", Status: "error", Detail: err.Error()})
+			emit(ProgressEvent{Step: "bootstrap", Label: "Deploying HTTPS node", Status: "error", Detail: err.Error()})
 			return config.Server{}, err
 		}
 		joinURL, ok := parseJoinFromOutput(out)
 		if !ok {
-			err := errors.New("скрипт настройки не вернул ссылку подключения SRV_NODE_JOIN_URL")
-			emit(ProgressEvent{Step: "bootstrap", Label: "Развёртывание HTTPS-узла", Status: "error", Detail: err.Error()})
+			err := errors.New("setup script did not return SRV_NODE_JOIN_URL")
+			emit(ProgressEvent{Step: "bootstrap", Label: "Deploying HTTPS node", Status: "error", Detail: err.Error()})
 			return config.Server{}, err
 		}
-		emit(ProgressEvent{Step: "bootstrap", Label: "Развёртывание HTTPS-узла", Status: "done"})
+		emit(ProgressEvent{Step: "bootstrap", Label: "Deploying HTTPS node", Status: "done"})
 
 		// 7. Parse join URL, verify /api/catalog, save to config.yaml.
-		emit(ProgressEvent{Step: "register", Label: "Подключение и проверка узла", Status: "running"})
+		emit(ProgressEvent{Step: "register", Label: "Connecting and verifying node", Status: "running"})
 		baseURL, token, _, err := nodeclient.ParseJoinLink(joinURL)
 		if err != nil {
-			emit(ProgressEvent{Step: "register", Label: "Подключение узла", Status: "error", Detail: err.Error()})
+			emit(ProgressEvent{Step: "register", Label: "Connecting node", Status: "error", Detail: err.Error()})
 			return config.Server{}, err
 		}
 		srv := config.Server{
@@ -191,28 +191,28 @@ func Install(ctx context.Context, cfgPath string, req InstallRequest, emit func(
 		_, catErr := nodeclient.For(srv).Catalog(vctx)
 		vcancel()
 		if catErr != nil {
-			emit(ProgressEvent{Step: "register", Label: "Проверка HTTPS /api/catalog", Status: "warn", Detail: catErr.Error() + " (узел сохранён, проверьте DNS/TLS)"})
+			emit(ProgressEvent{Step: "register", Label: "Checking HTTPS /api/catalog", Status: "warn", Detail: catErr.Error() + " (node saved, check DNS/TLS)"})
 		}
 		if err := config.UpsertServer(cfgPath, srv); err != nil {
-			emit(ProgressEvent{Step: "register", Label: "Сохранение config.yaml", Status: "error", Detail: err.Error()})
+			emit(ProgressEvent{Step: "register", Label: "Saving config.yaml", Status: "error", Detail: err.Error()})
 			return config.Server{}, err
 		}
-		emit(ProgressEvent{Step: "register", Label: "Сервер готов к работе", Status: "done", Detail: baseURL, Server: &srv})
+		emit(ProgressEvent{Step: "register", Label: "Server is ready", Status: "done", Detail: baseURL, Server: &srv})
 		return srv, nil
 	}
 
 	// User-space or SSH-only mode: install to ~/.local/bin/srv.
 	if err := uploadBinary(ctx, sshDest, binPath, "", "$HOME/.local/bin/srv"); err != nil {
-		emit(ProgressEvent{Step: "binary", Label: "Загрузка srv на сервер", Status: "error", Detail: err.Error()})
+		emit(ProgressEvent{Step: "binary", Label: "Uploading srv to server", Status: "error", Detail: err.Error()})
 		return config.Server{}, err
 	}
-	emit(ProgressEvent{Step: "binary", Label: "Загрузка srv на сервер", Status: "done", Detail: "~/.local/bin/srv"})
+	emit(ProgressEvent{Step: "binary", Label: "Uploading srv to server", Status: "done", Detail: "~/.local/bin/srv"})
 
-	emit(ProgressEvent{Step: "verify-ssh", Label: "Проверка серверного демона сессий", Status: "running"})
+	emit(ProgressEvent{Step: "verify-ssh", Label: "Checking server session daemon", Status: "running"})
 	if _, err := runSSHScript(ctx, sshDest, `"$HOME/.local/bin/srv" session list --json >/dev/null`, "", 18*time.Second); err != nil {
-		emit(ProgressEvent{Step: "verify-ssh", Label: "Проверка демона сессий", Status: "warn", Detail: err.Error()})
+		emit(ProgressEvent{Step: "verify-ssh", Label: "Checking session daemon", Status: "warn", Detail: err.Error()})
 	} else {
-		emit(ProgressEvent{Step: "verify-ssh", Label: "Демон сессий запущен", Status: "done"})
+		emit(ProgressEvent{Step: "verify-ssh", Label: "Session daemon running", Status: "done"})
 	}
 
 	srv := config.Server{
@@ -225,10 +225,10 @@ func Install(ctx context.Context, cfgPath string, req InstallRequest, emit func(
 		WebSessions: true,
 	}
 	if err := config.UpsertServer(cfgPath, srv); err != nil {
-		emit(ProgressEvent{Step: "register", Label: "Сохранение config.yaml", Status: "error", Detail: err.Error()})
+		emit(ProgressEvent{Step: "register", Label: "Saving config.yaml", Status: "error", Detail: err.Error()})
 		return config.Server{}, err
 	}
-	emit(ProgressEvent{Step: "register", Label: "Сервер добавлен в config.yaml", Status: "done", Detail: alias + " (" + mode + ")", Server: &srv})
+	emit(ProgressEvent{Step: "register", Label: "Server added to config.yaml", Status: "done", Detail: alias + " (" + mode + ")", Server: &srv})
 	return srv, nil
 }
 
@@ -255,7 +255,7 @@ func acquireLinuxBinary(ctx context.Context, arch string) (string, func(), error
 	}
 	asset, ok := updater.AssetName("linux", arch)
 	if !ok {
-		return "", noop, fmt.Errorf("нет сборки для linux/%s", arch)
+		return "", noop, fmt.Errorf("no build available for linux/%s", arch)
 	}
 	client := &http.Client{Timeout: 60 * time.Second}
 	var lastErr error
@@ -279,7 +279,7 @@ func acquireLinuxBinary(ctx context.Context, arch string) (string, func(), error
 		}
 		wantSum := findChecksum(string(sumsBody), asset)
 		if wantSum == "" {
-			lastErr = fmt.Errorf("%s не найден в SHA256SUMS", asset)
+			lastErr = fmt.Errorf("%s not found in SHA256SUMS", asset)
 			continue
 		}
 		binReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/"+asset, nil)
@@ -308,20 +308,20 @@ func acquireLinuxBinary(ctx context.Context, arch string) (string, func(), error
 		closeErr := tmp.Close()
 		if copyErr != nil || closeErr != nil {
 			os.Remove(tmp.Name())
-			lastErr = fmt.Errorf("загрузка %s: %v", asset, copyErr)
+			lastErr = fmt.Errorf("downloading %s: %v", asset, copyErr)
 			continue
 		}
 		gotSum := hex.EncodeToString(h.Sum(nil))
 		if !strings.EqualFold(gotSum, wantSum) {
 			os.Remove(tmp.Name())
-			lastErr = fmt.Errorf("не совпал SHA-256 для %s", asset)
+			lastErr = fmt.Errorf("SHA-256 mismatch for %s", asset)
 			continue
 		}
 		path := tmp.Name()
 		return path, func() { _ = os.Remove(path) }, nil
 	}
 	if lastErr == nil {
-		lastErr = errors.New("не удалось скачать сборку srv для сервера")
+		lastErr = errors.New("failed to download srv build for server")
 	}
 	return "", noop, lastErr
 }
@@ -366,7 +366,7 @@ func uploadBinary(ctx context.Context, target, localPath, sudoPrefix, remotePath
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		if detail := strings.TrimSpace(command.Clean(stderr.String())); detail != "" {
-			return fmt.Errorf("загрузка бинарника: %s", detail)
+			return fmt.Errorf("binary upload: %s", detail)
 		}
 		return err
 	}
@@ -397,7 +397,7 @@ elif command -v dnf >/dev/null 2>&1; then
 elif command -v pacman >/dev/null 2>&1; then
   %spacman -Sy --noconfirm --needed %s
 else
-  echo "неподдерживаемый пакетный менеджер" >&2
+  echo "unsupported package manager" >&2
   exit 1
 fi
 `, sudoPrefix, sudoPrefix, pkgList, sudoPrefix, pkgList, sudoPrefix, pkgList)
@@ -433,7 +433,7 @@ func runSSHScript(ctx context.Context, target, remoteCmd, stdinScript string, ti
 // to remote ~/.ssh/authorized_keys using an ephemeral SSH_ASKPASS script.
 func bootstrapSSHKey(ctx context.Context, target, password string) error {
 	if runtime.GOOS == "windows" {
-		return errors.New("автоустановка SSH-ключа по паролю пока поддерживается на Linux/macOS; добавьте ключ вручную через ssh-copy-id")
+		return errors.New("password-based SSH key install is currently supported on Linux/macOS; add your key manually with ssh-copy-id")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -446,7 +446,7 @@ func bootstrapSSHKey(ctx context.Context, target, password string) error {
 			return err
 		}
 		if err := exec.CommandContext(ctx, "ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath, "-q").Run(); err != nil {
-			return fmt.Errorf("генерация SSH-ключа: %w", err)
+			return fmt.Errorf("generating SSH key: %w", err)
 		}
 	}
 	pubKeyBytes, err := os.ReadFile(pubPath)
@@ -455,7 +455,7 @@ func bootstrapSSHKey(ctx context.Context, target, password string) error {
 	}
 	pubKey := strings.TrimSpace(string(pubKeyBytes))
 	if pubKey == "" || !config.Valid(pubKey) {
-		return errors.New("некорректный публичный ключ ~/.ssh/id_ed25519.pub")
+		return errors.New("invalid public key ~/.ssh/id_ed25519.pub")
 	}
 	// Ephemeral askpass helper reads password from env var; never written to disk.
 	askpass, err := os.CreateTemp("", "srv-askpass-*")
@@ -511,7 +511,7 @@ func bootstrapSSHKey(ctx context.Context, target, password string) error {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return errors.New("не удалось подключиться по паролю (проверьте логин, пароль и разрешение PasswordAuthentication на сервере)")
+		return errors.New("password authentication failed (check username, password, and PasswordAuthentication on the server)")
 	}
 	return nil
 }
@@ -525,16 +525,16 @@ func RunCLI(args []string, out io.Writer) error {
 	f.SetOutput(io.Discard)
 	var req InstallRequest
 	var noPackages bool
-	f.StringVar(&req.Alias, "alias", "", "алиас сервера в config.yaml")
-	f.StringVar(&req.Domain, "domain", "", "домен для HTTPS (опционально)")
-	f.StringVar(&req.Group, "group", "PROD", "группа сервера")
-	f.StringVar(&req.Mode, "mode", "auto", "режим: auto|full-node|user-node|ssh-only")
-	f.BoolVar(&noPackages, "no-packages", false, "не устанавливать caddy/nftables/acl автоматически")
+	f.StringVar(&req.Alias, "alias", "", "server alias in config.yaml")
+	f.StringVar(&req.Domain, "domain", "", "HTTPS domain (optional)")
+	f.StringVar(&req.Group, "group", "PROD", "server group")
+	f.StringVar(&req.Mode, "mode", "auto", "mode: auto|full-node|user-node|ssh-only")
+	f.BoolVar(&noPackages, "no-packages", false, "do not install caddy/nftables/acl automatically")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 1 {
-		return errors.New("использование: srv add-server [user@]host[:port] [--alias name] [--domain host] [--mode auto|full-node|user-node|ssh-only]")
+		return errors.New("usage: srv add-server [user@]host[:port] [--alias name] [--domain host] [--mode auto|full-node|user-node|ssh-only]")
 	}
 	req.Target = f.Arg(0)
 	req.InstallPackages = !noPackages

@@ -21,7 +21,7 @@ if ! manifest="$(fetch "$release/SHA256SUMS" 2>/dev/null)"; then
     if [ -z "${SRV_RELEASE_URL:-}" ] && manifest="$(fetch "$fallback_release/SHA256SUMS" 2>/dev/null)"; then
         release="$fallback_release"
     else
-        printf 'srv: не удалось скачать SHA256SUMS из %s\n' "$release" >&2
+        printf 'srv: failed to download SHA256SUMS from %s\n' "$release" >&2
         exit 1
     fi
 fi
@@ -47,10 +47,10 @@ verify_and_install() {
     _manifest="$3"
     _expected="$(parse_sum "$_manifest" "$_asset")"
     case "$_expected" in
-        ''|*[!0-9a-f]*) printf 'srv: нет корректной контрольной суммы для %s.\n' "$_asset" >&2; exit 1 ;;
+        ''|*[!0-9a-f]*) printf 'srv: missing valid checksum for %s.\n' "$_asset" >&2; exit 1 ;;
     esac
     if [ "${#_expected}" -ne 64 ]; then
-        printf 'srv: неверная длина SHA-256 для %s.\n' "$_asset" >&2
+        printf 'srv: invalid SHA-256 length for %s.\n' "$_asset" >&2
         exit 1
     fi
     _tmp="$(mktemp "$(dirname "$_dest")/.srv-dl.XXXXXXXX")"
@@ -58,7 +58,7 @@ verify_and_install() {
     _actual="$(sha256_of "$_tmp")"
     if [ "$_actual" != "$_expected" ]; then
         rm -f "$_tmp"
-        printf 'srv: контрольная сумма %s не совпала.\n' "$_asset" >&2
+        printf 'srv: SHA-256 checksum mismatch for %s.\n' "$_asset" >&2
         exit 1
     fi
     chmod 755 "$_tmp"
@@ -73,16 +73,16 @@ mkdir -p "$bin"
 case "$(uname -s)" in
     Linux) os=linux ;;
     Darwin) os=darwin ;;
-    *) printf 'srv: поддерживаются Linux и macOS.\n' >&2; exit 1 ;;
+    *) printf 'srv: supported platforms are Linux and macOS.\n' >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
     x86_64|amd64) arch=amd64 ;;
     arm64|aarch64) arch=arm64 ;;
-    *) printf 'srv: поддерживаются x86-64 и ARM64.\n' >&2; exit 1 ;;
+    *) printf 'srv: supported architectures are x86-64 and ARM64.\n' >&2; exit 1 ;;
 esac
 
 asset="srv-$os-$arch"
-printf '◆ Загрузка %s…\n' "$asset"
+printf 'Downloading %s...\n' "$asset"
 verify_and_install "$asset" "$dest" "$manifest"
 
 # Install native SRV Desktop + app/desktop icons on supported desktop platforms
@@ -97,12 +97,12 @@ if "$install_desktop"; then
 fi
 
 if [ -n "$desktop_asset" ]; then
-    printf '◆ Загрузка %s…\n' "$desktop_asset"
+    printf 'Downloading %s...\n' "$desktop_asset"
     if d_manifest="$(fetch "$release/$desktop_asset.sha256" 2>/dev/null)"; then
         verify_and_install "$desktop_asset" "$bin/srv-desktop" "$d_manifest"
         desktop_installed=true
     else
-        printf 'srv: %s пока недоступен в релизе, установлен только CLI.\n' "$desktop_asset" >&2
+        printf 'srv: %s is not available in this release; installed CLI only.\n' "$desktop_asset" >&2
     fi
 fi
 
@@ -170,7 +170,7 @@ if [ "${SRV_NONINTERACTIVE:-0}" != "1" ] && ( : </dev/tty ) 2>/dev/null; then
 fi
 
 if [ -n "${SRV_JOIN_URL:-}" ]; then
-    printf '\n◆ srv установлен в %s\n' "$dest"
+    printf '\nsrv installed at %s\n' "$dest"
     "$dest" join "$SRV_JOIN_URL"
     if "$interactive"; then
         exec "$dest" </dev/tty >/dev/tty
@@ -181,10 +181,10 @@ fi
 key="$HOME/.ssh/id_ed25519"
 if [ ! -e "$key" ] && [ ! -L "$key" ]; then
     if "$interactive" && command -v ssh-keygen >/dev/null 2>&1 && [ ! -e "$key.pub" ] && [ ! -L "$key.pub" ]; then
-        printf 'Создать SSH-ключ Ed25519? [y/N] ' >/dev/tty
+        printf 'Generate an Ed25519 SSH key? [y/N] ' >/dev/tty
         if IFS= read -r answer </dev/tty; then
             case "$answer" in
-                [Yy]|[Yy][Ee][Ss]|[Дд]|[Дд][Аа])
+                [Yy]|[Yy][Ee][Ss])
                     mkdir -p "$HOME/.ssh"
                     chmod 700 "$HOME/.ssh"
                     ssh-keygen -t ed25519 -f "$key" </dev/tty >/dev/tty 2>&1 || true
@@ -199,13 +199,13 @@ if "$interactive" && [ ! -e "$cfg" ] && [ ! -L "$cfg" ] && ! "$desktop_installed
     "$dest" init </dev/tty >/dev/tty || true
 fi
 
-printf '\n◆ srv CLI установлен:     %s\n' "$dest"
+printf '\nSRV CLI installed:     %s\n' "$dest"
 if "$desktop_installed"; then
-    printf '◆ SRV Desktop установлен: %s\n' "$bin/srv-desktop"
+    printf 'SRV Desktop installed: %s\n' "$bin/srv-desktop"
     if [ "$os" = "linux" ]; then
-        printf '◆ Ярлык и иконка добавлены в меню приложений и на рабочий стол.\n'
+        printf 'Application shortcut and icon installed in menu and Desktop.\n'
     elif [ "$os" = "darwin" ]; then
-        printf '◆ Для установки в /Applications также доступен SRV-Desktop-macos-arm64.dmg в Releases.\n'
+        printf 'For /Applications installation, SRV-Desktop-macos-arm64.dmg is also available in Releases.\n'
     fi
 fi
-printf 'Запуск: srv-desktop (GUI) или srv (CLI/TUI)\n'
+printf 'Launch: srv-desktop (GUI) or srv (CLI/TUI)\n'

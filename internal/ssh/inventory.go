@@ -89,7 +89,7 @@ func Projects(h config.Server) []config.Project {
 			seen[key] = true
 		}
 	}
-	add(config.Project{Name: "Домашняя папка", Dir: "~"})
+	add(config.Project{Name: "Home directory", Dir: "~"})
 	for _, dir := range h.Pinned {
 		add(config.Project{Name: path.Base(dir), Dir: dir})
 	}
@@ -114,7 +114,7 @@ func saveCache(configPath, host string, fresh *projectCache) error {
 		}
 		h, ok := cfg.Host(host)
 		if !ok {
-			return fmt.Errorf("сервер %s отсутствует в конфиге", host)
+			return fmt.Errorf("server %s is not in config", host)
 		}
 		var cache projectCache
 		if fresh == nil {
@@ -178,7 +178,7 @@ done`, args...)
 	}
 	home, paths, ok := strings.Cut(s, "\x00")
 	if !ok || !path.IsAbs(home) || !config.Valid(home) {
-		return errors.New("неверный ответ поиска папок")
+		return errors.New("invalid folder scan response")
 	}
 	var dirs []string
 	for _, d := range strings.Split(paths, "\x00") {
@@ -250,7 +250,7 @@ func Inspect(h config.Server) (Inventory, error) {
 	}
 	fields := strings.Split(data, "\x00")
 	if len(fields)%5 != 1 || fields[len(fields)-1] != "" {
-		return r, errors.New("неверный ответ инвентаризации; проверьте вывод startup-файлов SSH")
+		return r, errors.New("invalid inventory response; check output from SSH startup files")
 	}
 	seen := map[string]bool{}
 	for i := 0; i+4 < len(fields); i += 5 {
@@ -294,7 +294,7 @@ func CreateTree(h, repo, dir, branch string, createBase bool) error {
 	_, e := Script(h, resolve+`set -eu; umask 077
 base=$(resolve "$1")
 if [[ "$4" == true ]]; then mkdir -p -- "$base"; fi
-git -C "$base" rev-parse --verify HEAD >/dev/null || { echo 'Для worktree нужен Git-репозиторий с коммитом. Выключите W для обычного запуска.' >&2; exit 1; }
+git -C "$base" rev-parse --verify HEAD >/dev/null || { echo 'Worktree requires a Git repository with at least one commit. Toggle W off for a normal launch.' >&2; exit 1; }
 mkdir -m700 -- "$2"
 if ! git -C "$base" worktree add -b "$3" "$2" HEAD; then rmdir -- "$2" 2>/dev/null || :; exit 1; fi`, repo, dir, branch, strconv.FormatBool(createBase))
 	return e
@@ -306,14 +306,14 @@ func Delete(h string, s Session) (string, error) {
 	if s.Kind == "worktree" && WTPath.MatchString(s.ID) {
 		return Script(h, resolve+`set -eu
 base=$(resolve "$1"); target=$2; branch=$3
-[[ -O "$target" && ! -L "$target" && -f "$target/.git" && $(stat -c %d:%i "$target") == "$4" ]] || { echo 'Worktree изменился' >&2; exit 1; }
+[[ -O "$target" && ! -L "$target" && -f "$target/.git" && $(stat -c %d:%i "$target") == "$4" ]] || { echo 'Worktree changed' >&2; exit 1; }
 [[ $(git -C "$target" rev-parse --show-toplevel) == "$target" && $(git -C "$target" rev-parse --path-format=absolute --git-common-dir) == "$(git -C "$base" rev-parse --path-format=absolute --git-common-dir)" ]] || exit 1
 actual=$(git -C "$target" symbolic-ref -q --short HEAD || :); [[ "$actual" == "$branch" ]] || exit 1
 changes=$(git -C "$target" status --porcelain --ignored)
-[[ -z "$changes" ]] || { echo 'Сначала сохраните изменения, включая untracked/ignored файлы.' >&2; exit 1; }
-for info in "$HOME"/.srv-dtach/s-*.info; do [[ -f "$info" && -S "${info%.info}" ]] || continue; [[ $(sed -n '2p' "$info") != "$target" ]] || { echo 'Сначала завершите dtach-сессию worktree.' >&2; exit 1; }; done
+[[ -z "$changes" ]] || { echo 'Save or commit changes first, including untracked/ignored files.' >&2; exit 1; }
+for info in "$HOME"/.srv-dtach/s-*.info; do [[ -f "$info" && -S "${info%.info}" ]] || continue; [[ $(sed -n '2p' "$info") != "$target" ]] || { echo 'Stop the worktree dtach session first.' >&2; exit 1; }; done
 git -C "$base" worktree remove -- "$target"
-if [[ "$branch" == wt-* ]]; then git -C "$base" branch -d -- "$branch" || echo "Ветка сохранена: $branch"; fi`, s.Repo, s.ID, s.Name, s.Identity)
+if [[ "$branch" == wt-* ]]; then git -C "$base" branch -d -- "$branch" || echo "Branch kept: $branch"; fi`, s.Repo, s.ID, s.Name, s.Identity)
 	}
 	if s.Kind == "dtach" && SocketID.MatchString(s.ID) {
 		return Script(h, `set -eu
@@ -327,7 +327,7 @@ while read -r num ref protocol flags type state inode path; do
   done
  done
 done < /proc/net/unix
-echo 'Сокет больше не принадлежит работающему dtach.' >&2; exit 1`, s.ID, s.Identity)
+echo 'Socket no longer belongs to a running dtach session.' >&2; exit 1`, s.ID, s.Identity)
 	}
-	return "", fmt.Errorf("неподдерживаемый объект %s", s.Kind)
+	return "", fmt.Errorf("unsupported target %s", s.Kind)
 }

@@ -182,7 +182,7 @@ func (s *Server) Handler() http.Handler {
 		// One-time / URL key exchange for browser & Tauri WebView.
 		if r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.Query().Has("key") {
 			if !s.matchToken(r.URL.Query().Get("key")) {
-				http.Error(w, "Неверный ключ доступа к локальной панели", http.StatusUnauthorized)
+				http.Error(w, "Invalid local panel access key", http.StatusUnauthorized)
 				return
 			}
 			http.SetCookie(w, &http.Cookie{
@@ -201,7 +201,7 @@ func (s *Server) Handler() http.Handler {
 			name := strings.TrimPrefix(r.URL.Path, "/")
 			if name == "" {
 				if !s.authed(r) {
-					http.Error(w, "Откройте панель по ссылке из команды srv panel", http.StatusUnauthorized)
+					http.Error(w, "Open the panel using the link printed by srv panel", http.StatusUnauthorized)
 					return
 				}
 				name = "index.html"
@@ -222,11 +222,11 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		if (r.Method != http.MethodGet || websocket.IsWebSocketUpgrade(r)) && !validLocalOrigin(r) {
-			http.Error(w, "Недопустимый источник", http.StatusForbidden)
+			http.Error(w, "Invalid origin", http.StatusForbidden)
 			return
 		}
 		if !s.authed(r) {
-			http.Error(w, "Требуется авторизация", http.StatusUnauthorized)
+			http.Error(w, "Authentication required", http.StatusUnauthorized)
 			return
 		}
 
@@ -417,7 +417,7 @@ func (s *Server) handleServers(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request) {
 	var req onboard.ProbeRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
-		http.Error(w, "некорректный JSON", http.StatusBadRequest)
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
 	res, err := onboard.Probe(r.Context(), req.Target, req.Alias)
@@ -431,7 +431,7 @@ func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleOnboard(w http.ResponseWriter, r *http.Request) {
 	var req onboard.InstallRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
-		http.Error(w, "некорректный JSON", http.StatusBadRequest)
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -451,19 +451,19 @@ func (s *Server) handleOnboard(w http.ResponseWriter, r *http.Request) {
 
 	srv, err := onboard.Install(r.Context(), s.cfgPath, req, sendEvent)
 	if err != nil {
-		sendEvent(onboard.ProgressEvent{Step: "done", Label: "Ошибка установки", Status: "error", Detail: err.Error()})
+		sendEvent(onboard.ProgressEvent{Step: "done", Label: "Installation failed", Status: "error", Detail: err.Error()})
 		return
 	}
 	safeSrv := srv
 	safeSrv.Token = ""
-	sendEvent(onboard.ProgressEvent{Step: "done", Label: "Готово", Status: "done", Detail: srv.Host, Server: &safeSrv})
+	sendEvent(onboard.ProgressEvent{Step: "done", Label: "Done", Status: "done", Detail: srv.Host, Server: &safeSrv})
 	s.broadcast(map[string]any{"type": "servers_changed"})
 }
 
 func (s *Server) handleRemoveServer(w http.ResponseWriter, r *http.Request, host string) {
 	host = strings.TrimSpace(host)
 	if !config.Alias.MatchString(host) {
-		http.Error(w, "некорректный алиас", http.StatusBadRequest)
+		http.Error(w, "invalid alias", http.StatusBadRequest)
 		return
 	}
 	if _, err := config.RemoveServer(s.cfgPath, host); err != nil {
@@ -565,14 +565,14 @@ func openBrowser(rawURL string) {
 func RunCLI(args []string) error {
 	f := flag.NewFlagSet("srv panel", flag.ContinueOnError)
 	var opts Options
-	f.StringVar(&opts.Listen, "listen", "127.0.0.1:0", "локальный адрес (127.0.0.1:порт)")
-	f.BoolVar(&opts.Desktop, "desktop", false, "режим sidecar для SRV Desktop (JSON handshake)")
-	f.BoolVar(&opts.NoOpen, "no-open", false, "не открывать браузер автоматически")
+	f.StringVar(&opts.Listen, "listen", "127.0.0.1:0", "local listen address (127.0.0.1:port)")
+	f.BoolVar(&opts.Desktop, "desktop", false, "sidecar mode for SRV Desktop (JSON handshake)")
+	f.BoolVar(&opts.NoOpen, "no-open", false, "do not open browser automatically")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 {
-		return errors.New("использование: srv panel [--listen 127.0.0.1:0] [--no-open] [--desktop]")
+		return errors.New("usage: srv panel [--listen 127.0.0.1:0] [--no-open] [--desktop]")
 	}
 	opts.ConfigPath = config.DefaultPath()
 	opts.Stdout = os.Stdout
@@ -586,7 +586,7 @@ func Run(ctx context.Context, opts Options) error {
 		opts.Listen = "127.0.0.1:0"
 	}
 	if !isLoopbackHost(opts.Listen) {
-		return errors.New("srv panel разрешает слушать только loopback-адрес (127.0.0.1 / localhost)")
+		return errors.New("srv panel only allows listening on a loopback address (127.0.0.1 / localhost)")
 	}
 	if opts.Stdout == nil {
 		opts.Stdout = os.Stdout

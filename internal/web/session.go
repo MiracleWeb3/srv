@@ -241,12 +241,12 @@ func (s *session) terminate() {
 
 func (s *session) resize(cols, rows int) error {
 	if cols < 20 || cols > 240 || rows < 6 || rows > 240 {
-		return errors.New("неверный размер PTY")
+		return errors.New("invalid PTY size")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.info.Exited {
-		return errors.New("сессия завершена")
+		return errors.New("session exited")
 	}
 	if cols == s.info.Cols && rows == s.info.Rows {
 		return nil
@@ -268,11 +268,11 @@ func (s *session) redraw() error {
 	s.procMu.Lock()
 	defer s.procMu.Unlock()
 	if s.finished {
-		return errors.New("сессия завершена")
+		return errors.New("session exited")
 	}
 	pg, err := unix.IoctlGetInt(int(s.file.Fd()), unix.TIOCGPGRP)
 	if err != nil || pg <= 0 {
-		return errors.New("нет активной группы PTY")
+		return errors.New("no active PTY process group")
 	}
 	return syscall.Kill(-pg, syscall.SIGWINCH)
 }
@@ -292,25 +292,25 @@ func (s *session) write(in input) error {
 }
 func (s *session) writeOnce(in input, key string) error {
 	if len(in.Text) > 128<<10 {
-		return errors.New("слишком длинный ввод")
+		return errors.New("input too long")
 	}
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
 	var digest [32]byte
 	if key != "" {
 		if !sessionID.MatchString(key) || in.Type != "prompt" {
-			return errors.New("неверный ID промпта")
+			return errors.New("invalid prompt ID")
 		}
 		digest = sha256.Sum256([]byte(in.Text))
 		if prev, ok := s.receipts[key]; ok {
 			if prev != digest {
-				return errors.New("ID промпта уже используется")
+				return errors.New("prompt ID already used")
 			}
 			return nil
 		}
 	}
 	if s.status().Exited {
-		return errors.New("процесс завершён")
+		return errors.New("process exited")
 	}
 	var data string
 	switch in.Type {
@@ -320,15 +320,15 @@ func (s *session) writeOnce(in input, key string) error {
 		var ok bool
 		data, ok = quickKeys[in.Text]
 		if !ok {
-			return errors.New("неизвестная клавиша")
+			return errors.New("unknown key")
 		}
 	case "prompt", "paste":
 		if in.Text == "" || strings.ContainsAny(in.Text, "\x1b\x00") {
-			return errors.New("недопустимый текст")
+			return errors.New("invalid text")
 		}
 		data = "\x1b[200~" + strings.ReplaceAll(in.Text, "\r\n", "\n") + "\x1b[201~"
 	default:
-		return errors.New("неизвестный тип ввода")
+		return errors.New("unknown input type")
 	}
 	if _, e := io.WriteString(s.file, data); e != nil {
 		return e

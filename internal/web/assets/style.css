@@ -802,7 +802,7 @@ html[data-compact] #thumb { height: 26px; }
 .folder-list button, .recent-projects button { overflow-wrap: anywhere; min-width: 0; }
 
 /* =====================================================================
-   Access Control Center («Доступы»)
+   Access Control Center
    ===================================================================== */
 #access-view {
   flex: 1;

@@ -219,7 +219,7 @@ func TestWorkerCatalogFiltersAccessDirsAgentsAndBrowse(t *testing.T) {
 		case "/api/catalog":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"hosts":     map[string][]string{"local": {"/srv/shared/work", "/srv/shared/api"}},
-				"agents":    []agents.Agent{{ID: "claude", Name: "Claude Code"}, {ID: "shell", Name: "Обычный терминал"}},
+				"agents":    []agents.Agent{{ID: "claude", Name: "Claude Code"}, {ID: "shell", Name: "Shell terminal"}},
 				"isAdmin":   false,
 				"canInvite": false,
 				"role":      "team",
@@ -246,7 +246,7 @@ func TestWorkerCatalogFiltersAccessDirsAgentsAndBrowse(t *testing.T) {
 					"dirs":   []string{},
 				})
 			default:
-				http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+				http.Error(w, "Directory forbidden by access policy", http.StatusForbidden)
 			}
 		default:
 			http.NotFound(w, r)
@@ -273,10 +273,10 @@ func TestWorkerCatalogFiltersAccessDirsAgentsAndBrowse(t *testing.T) {
 	m.w, m.h = 110, 30
 	m.Update(snapshot(m.cfg)())
 
-	// Worker must not see G Доступы and pressing G must not open AccessModel.
+	// Worker must not see G Access and pressing G must not open AccessModel.
 	screen := ansi.Strip(m.View())
-	if strings.Contains(screen, "G Доступы") {
-		t.Fatalf("worker serverStep should hide G Доступы:\n%s", screen)
+	if strings.Contains(screen, "G Access") {
+		t.Fatalf("worker serverStep should hide G Access:\n%s", screen)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")})
 	if m.modal != nil {
@@ -365,7 +365,7 @@ func TestServerAddAndRemoveInTUI(t *testing.T) {
 
 	// Cannot delete the last remaining server.
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
-	if m.modal != nil || !strings.Contains(m.status, "последний сервер") {
+	if m.modal != nil || !strings.Contains(m.status, "last server") {
 		t.Fatalf("expected refusal on last server delete, modal=%v status=%q", m.modal, m.status)
 	}
 
@@ -395,7 +395,7 @@ func TestServerAddAndRemoveInTUI(t *testing.T) {
 	if m.modal == nil || m.modal.kind != "confirm" {
 		t.Fatalf("expected confirm modal for deleting work, got %+v", m.modal)
 	}
-	m.modal.index = 1 // "Удалить"
+	m.modal.index = 1 // "Remove"
 	rmCmd := m.key(tea.KeyMsg{Type: tea.KeyEnter})
 	if rmCmd == nil {
 		t.Fatal("expected removeServer cmd")

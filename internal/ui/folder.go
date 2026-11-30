@@ -64,7 +64,7 @@ func (m *Model) pathKey(e tea.KeyMsg) tea.Cmd {
 			runes = []rune{' '}
 		}
 		if !config.Valid(string(runes)) {
-			m.status = "Введите путь одной строкой"
+			m.status = "Enter a single-line path"
 			return nil
 		}
 		tail := append([]rune{}, p.text[p.pos:]...)
@@ -98,17 +98,17 @@ type browseDirMsg struct {
 func (m *Model) openBrowseDir(dir string) tea.Cmd {
 	srv := m.server()
 	if !srv.IsNode() {
-		m.status = "Обзор подпапок доступен для HTTPS-узлов"
+		m.status = "Subfolder browsing is available for HTTPS nodes"
 		return nil
 	}
 	host := m.host
 	body := dir
 	if body == "" {
-		body = "Загрузка…"
+		body = "Loading…"
 	}
 	m.modal = &modal{
 		kind:  "browse-dir",
-		title: "Подпапки · " + host,
+		title: "Subfolders · " + host,
 		body:  body,
 		x:     -1,
 	}
@@ -143,7 +143,7 @@ func (m *Model) handleBrowseDir(v browseDirMsg) {
 	p.index = 0
 	p.scroll = 0
 	opts := []Option{{
-		Label:  "✓ Выбрать эту папку",
+		Label:  "✓ Select this folder",
 		Hint:   "Space",
 		Target: Ref{Area: "use-folder", Host: v.host, Key: v.listing.Path},
 	}}
@@ -173,7 +173,7 @@ func (m *Model) storeFolder(dir string, hide bool) tea.Cmd {
 		return nil
 	}
 	if dir == "" || !config.Valid(dir) {
-		m.status = "Введите путь к папке"
+		m.status = "Enter a folder path"
 		return nil
 	}
 	srv := m.server()
@@ -212,7 +212,7 @@ func (m *Model) saveFolderDirect(dir string, hide bool) tea.Cmd {
 		return nil
 	}
 	if dir == "" || !config.Valid(dir) {
-		m.status = "Введите путь к папке"
+		m.status = "Enter a folder path"
 		return nil
 	}
 	host, path := m.host, m.path
@@ -260,21 +260,21 @@ func (m *Model) promptMissingFolder(v folderMissing) {
 	var opts []Option
 	if v.suggestion != "" {
 		opts = append(opts, Option{
-			Label:  "Возможно, вы имели в виду: " + v.suggestion,
+			Label:  "Did you mean: " + v.suggestion,
 			Target: Ref{Area: "use-folder", Host: v.host, Key: v.suggestion},
 		})
 	}
 	if v.canCreate {
 		opts = append(opts, Option{
-			Label:  "+ Создать папку",
+			Label:  "+ Create folder",
 			Hint:   v.path,
 			Target: Ref{Area: "create-folder", Host: v.host, Key: v.path},
 		})
 	}
-	opts = append(opts, Option{Label: "Отмена", Target: Ref{Area: "cancel"}})
+	opts = append(opts, Option{Label: "Cancel", Target: Ref{Area: "cancel"}})
 	m.modal = &modal{
 		kind:    "missing-dir",
-		title:   "Папка не найдена",
+		title:   "Folder not found",
 		body:    v.path,
 		options: opts,
 		x:       -1,
@@ -321,9 +321,9 @@ func (m *Model) folderSaved(v folderStored) tea.Cmd {
 		return m.refresh()
 	}
 	if v.hide {
-		m.status = "Скрыта папка " + v.dir
+		m.status = "Hidden folder " + v.dir
 		if v.cacheErr != nil {
-			m.status += " · ошибка обновления кэша: " + v.cacheErr.Error()
+			m.status += " · cache update error: " + v.cacheErr.Error()
 		}
 		list = m.items()
 		next := list[min(index, len(list)-1)].Target
@@ -339,7 +339,7 @@ func (m *Model) folderSaved(v folderStored) tea.Cmd {
 		m.folder = Ref{"project", v.host, v.dir}
 		m.step = agentStep
 		m.syncAgentSelection()
-		m.status = "Сохранено в " + v.host + " · " + v.dir
+		m.status = "Saved in " + v.host + " · " + v.dir
 	}
 	return m.refresh()
 }

@@ -30,7 +30,7 @@ func Init(in io.Reader, out io.Writer) error {
 		return err
 	}
 	if exists {
-		fmt.Fprintln(out, "Настройки srv уже готовы:", path)
+		fmt.Fprintln(out, "srv config is already set up:", path)
 		return nil
 	}
 
@@ -48,7 +48,7 @@ func Init(in io.Reader, out io.Writer) error {
 			}
 			line, err := reader.ReadString('\n')
 			if err != nil && (err != io.EOF || len(line) == 0) {
-				return "", fmt.Errorf("настройка прервана: %w", err)
+				return "", fmt.Errorf("setup aborted: %w", err)
 			}
 			answer := strings.TrimSpace(line)
 			if answer == "" {
@@ -57,16 +57,16 @@ func Init(in io.Reader, out io.Writer) error {
 			if answer != "" && valid(answer) {
 				return answer, nil
 			}
-			fmt.Fprintln(out, "Недопустимое значение. Попробуйте ещё раз.")
+			fmt.Fprintln(out, "Invalid value. Please try again.")
 		}
 	}
 
-	fmt.Fprintln(out, "◆ srv · первый сервер")
-	alias, err := ask("SSH-алиас", "work", config.Alias.MatchString)
+	fmt.Fprintln(out, "◆ srv · first server")
+	alias, err := ask("SSH alias", "work", config.Alias.MatchString)
 	if err != nil {
 		return err
 	}
-	address, err := ask("IP или имя хоста", "", func(value string) bool {
+	address, err := ask("IP or hostname", "", func(value string) bool {
 		_, _, ok := sshAddress(value)
 		return ok
 	})
@@ -77,11 +77,11 @@ func Init(in io.Reader, out io.Writer) error {
 	if current, err := user.Current(); err == nil && sshUser.MatchString(current.Username) {
 		defaultUser = current.Username
 	}
-	username, err := ask("SSH-пользователь", defaultUser, sshUser.MatchString)
+	username, err := ask("SSH user", defaultUser, sshUser.MatchString)
 	if err != nil {
 		return err
 	}
-	project, err := ask("Папка проектов на сервере", "~", config.Valid)
+	project, err := ask("Projects directory on server", "~", config.Valid)
 	if err != nil {
 		return err
 	}
@@ -90,7 +90,7 @@ func Init(in io.Reader, out io.Writer) error {
 	if err := initialize(path, home, alias, host, port, username, project); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Готово. Проверить доступ к серверу можно командой ssh %s\n", alias)
+	fmt.Fprintf(out, "Done. Test server access by running: ssh %s\n", alias)
 	return nil
 }
 
@@ -99,7 +99,7 @@ func AddSSHHost(alias, target string) error {
 	alias = strings.TrimSpace(alias)
 	target = strings.TrimSpace(target)
 	if !config.Alias.MatchString(alias) {
-		return fmt.Errorf("некорректный SSH-алиас %q", alias)
+		return fmt.Errorf("invalid SSH alias %q", alias)
 	}
 	username, address, hasUser := strings.Cut(target, "@")
 	if !hasUser {
@@ -112,11 +112,11 @@ func AddSSHHost(alias, target string) error {
 	username = strings.TrimSpace(username)
 	address = strings.TrimSpace(address)
 	if !sshUser.MatchString(username) {
-		return errors.New("укажите SSH-пользователя в формате user@host[:port]")
+		return errors.New("specify SSH user as user@host[:port]")
 	}
 	host, port, ok := sshAddress(address)
 	if !ok {
-		return fmt.Errorf("некорректный адрес %q (ожидается user@host[:port])", target)
+		return fmt.Errorf("invalid address %q (expected user@host[:port])", target)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -159,7 +159,7 @@ func initialize(path, home, alias, host, port, username, project string) error {
 	cfg := config.Config{
 		Theme: "auto", Persistent: true, CopyOnSelect: true, FullAccess: true,
 		Servers: []config.Server{{Host: alias, Color: "#909090", Dir: project,
-			Projects: []config.Project{{Name: "Проекты", Dir: project}}, Roots: []string{project}}},
+			Projects: []config.Project{{Name: "Projects", Dir: project}}, Roots: []string{project}}},
 	}
 	for _, agent := range agents.Defaults() {
 		cfg.Presets = append(cfg.Presets, config.Preset{Agent: agent.ID, Name: agent.Name})
@@ -213,7 +213,7 @@ func writeSSHHost(home, alias, host, port, username string) error {
 		// Keep retries idempotent if writing the application config failed last time.
 		if !strings.HasPrefix(string(hosts), entry+"\n") {
 			if definesAlias(hosts, alias) || definesAlias(current, alias) {
-				return fmt.Errorf("SSH-алиас %q уже задан, выберите другое имя", alias)
+				return fmt.Errorf("SSH alias %q already exists, choose another name", alias)
 			}
 			if err := config.Atomic(managedTarget, append([]byte(entry+"\n"), hosts...)); err != nil {
 				return err
@@ -245,7 +245,7 @@ func sshFile(path string) ([]byte, string, error) {
 		}
 	}
 	if !info.Mode().IsRegular() {
-		return nil, path, fmt.Errorf("%s: ожидается обычный файл", path)
+		return nil, path, fmt.Errorf("%s: expected a regular file", path)
 	}
 	data, err := os.ReadFile(path)
 	return data, path, err

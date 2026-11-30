@@ -148,6 +148,35 @@ impl FileTreeState {
         }
     }
 
+    /// Returns the target directory for New File / New Folder operations:
+    /// - if the selected item is a directory in `self.children`, returns that directory path;
+    /// - if the selected item is a file, returns its parent directory;
+    /// - otherwise returns `fallback`.
+    pub fn selected_target_dir(&self, fallback: &str) -> String {
+        let Some(sel) = self.selected.as_deref().filter(|s| !s.is_empty()) else {
+            return fallback.to_string();
+        };
+        if self.children.contains_key(sel) {
+            return sel.to_string();
+        }
+        let parent = sel
+            .rsplit_once('/')
+            .map(|(p, _)| if p.is_empty() { "/" } else { p });
+        if let Some(p) = parent {
+            if let Some(entries) = self.children.get(p) {
+                if let Some(entry) = entries.iter().find(|e| join_remote_path(p, &e.name) == sel) {
+                    return if entry.is_dir {
+                        sel.to_string()
+                    } else {
+                        p.to_string()
+                    };
+                }
+            }
+            return p.to_string();
+        }
+        fallback.to_string()
+    }
+
     pub fn visible_rows(&self) -> Vec<VisibleTreeRow> {
         let mut out = Vec::new();
         if self.root_path.is_empty() {
@@ -289,8 +318,8 @@ mod tests {
         tree.apply_root_listing(
             "srv1",
             FileListing {
-                path: "/money/qyzdar".into(),
-                parent: "/money".into(),
+                path: "/srv/workspace".into(),
+                parent: "/srv".into(),
                 entries: vec![
                     entry("README.md", false),
                     entry("web", true),
@@ -299,7 +328,7 @@ mod tests {
                 ],
             },
         );
-        assert_eq!(tree.root_display_name(), "QYZDAR");
+        assert_eq!(tree.root_display_name(), "WORKSPACE");
 
         // Folders first (alphabetical), then files (alphabetical).
         let rows = tree.visible_rows();
@@ -307,12 +336,12 @@ mod tests {
         assert_eq!(names, vec!["backend", "web", "app.rs", "README.md"]);
 
         // Expand `backend` -> asks caller to fetch because uncached.
-        assert!(tree.toggle_dir("/money/qyzdar/backend"));
-        assert!(tree.loading.contains("/money/qyzdar/backend"));
+        assert!(tree.toggle_dir("/srv/workspace/backend"));
+        assert!(tree.loading.contains("/srv/workspace/backend"));
 
         tree.apply_child_listing(FileListing {
-            path: "/money/qyzdar/backend".into(),
-            parent: "/money/qyzdar".into(),
+            path: "/srv/workspace/backend".into(),
+            parent: "/srv/workspace".into(),
             entries: vec![entry("main.go", false), entry("api", true)],
         });
         let rows2 = tree.visible_rows();
@@ -329,7 +358,49 @@ mod tests {
         // Collapse all returns to top level immediately while preserving cache.
         tree.collapse_all();
         assert_eq!(tree.visible_rows().len(), 4);
-        assert!(!tree.toggle_dir("/money/qyzdar/backend")); // already cached!
+        assert!(!tree.toggle_dir("/srv/workspace/backend")); // already cached!
         assert_eq!(tree.visible_rows().len(), 6);
+    }
+
+    #[test]
+    fn selected_target_dir_resolves_folder_file_and_fallback() {
+        let mut tree = FileTreeState::default();
+        tree.apply_root_listing(
+            "srv1",
+            FileListing {
+                path: "/srv/workspace".into(),
+                parent: "/srv".into(),
+                entries: vec![entry("src", true), entry("Cargo.toml", false)],
+            },
+        );
+        assert_eq!(tree.selected_target_dir("/srv/workspace"), "/srv/workspace");
+
+        // Selected unexpanded folder returns folder itself.
+        tree.selected = Some("/srv/workspace/src".into());
+        assert_eq!(
+            tree.selected_target_dir("/srv/workspace"),
+            "/srv/workspace/src"
+        );
+
+        // Selected cached folder returns folder itself.
+        tree.apply_child_listing(FileListing {
+            path: "/srv/workspace/src".into(),
+            parent: "/srv/workspace".into(),
+            entries: vec![entry("main.rs", false)],
+        });
+        assert_eq!(
+            tree.selected_target_dir("/srv/workspace"),
+            "/srv/workspace/src"
+        );
+
+        // Selected file returns its parent directory.
+        tree.selected = Some("/srv/workspace/src/main.rs".into());
+        assert_eq!(
+            tree.selected_target_dir("/srv/workspace"),
+            "/srv/workspace/src"
+        );
+
+        tree.selected = Some("/srv/workspace/Cargo.toml".into());
+        assert_eq!(tree.selected_target_dir("/fallback"), "/srv/workspace");
     }
 }

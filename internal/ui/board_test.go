@@ -16,7 +16,7 @@ func TestBoardShowsLivePreviewAndOpensCard(t *testing.T) {
 	id := strings.Repeat("a", 32)
 	m.sessions[m.host] = serverSessions{rows: []sessionwire.Info{{ID: id, Agent: "codex", Dir: "/opt/receiptbot", Started: time.Now().UnixMilli(), Waiting: true, Preview: []string{"latest output"}}}}
 	screen := ansi.Strip(m.View())
-	for _, value := range []string{"receiptbot · codex", "⚠ Ждёт ответа", "latest output"} {
+	for _, value := range []string{"receiptbot · codex", "⚠ Waiting", "latest output"} {
 		if !strings.Contains(screen, value) {
 			t.Fatalf("missing %q in board", value)
 		}
@@ -70,7 +70,7 @@ func TestBoardDigitOpens(t *testing.T) {
 func TestEmptyBoardOffersNewSession(t *testing.T) {
 	m := fixture(t)
 	m.board, m.w, m.h = true, 80, 20
-	if !strings.Contains(ansi.Strip(m.View()), "N Новая сессия") {
+	if !strings.Contains(ansi.Strip(m.View()), "N New session") {
 		t.Fatal("empty board offers no way out")
 	}
 	m.boardKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})

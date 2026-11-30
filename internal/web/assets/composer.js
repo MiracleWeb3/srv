@@ -1,5 +1,5 @@
 'use strict';
-const defaultSnippets=['/compact','/clear','Проверь ошибки','git diff'];
+const defaultSnippets=['/compact','/clear','Check for errors','git diff'];
 const sending=new Set(), uploading=new Set();
 const wsEncoder=new TextEncoder();
 const fastImageTypes=new Set(['image/png','image/jpeg','image/webp']);
@@ -49,7 +49,7 @@ function agentID(){
 }
 function rawInput(text){
   if(current()?.read_only || ended() || !linkReady || socket?.readyState!==WebSocket.OPEN||socket.bufferedAmount>262144){
-    notice('Нет связи с терминалом');return false;
+    notice('Terminal not connected');return false;
   }
   socket.send(wsEncoder.encode(text));return true;
 }
@@ -67,7 +67,7 @@ function showSlashMenu(){
   let choices=[];
   if(modelMenu || /^\/model\s/.test(token)){
     const command=id==='opencode'?'/models':'/model';
-    choices=[button(command+' · список',()=>sendSlash(command))];
+    choices=[button(command+' · list',()=>sendSlash(command))];
     if(id==='claude')for(const model of ['sonnet','opus','haiku']) choices.push(button(model,()=>sendSlash(command+' '+model)));
   }else{
     choices=slashCommands[id].filter(c=>c.startsWith(token)).map(c=>button(c,()=>{
@@ -82,7 +82,7 @@ function setLive(on){
   flushDraftSave();
   if(on && active)save('draft:'+active,d.value);
   live=on;modelMenu=false;d.value=on?'':prefs('draft:'+active,'');
-  d.placeholder=on?'Ввод в терминал…':'Сообщение агенту…';
+  d.placeholder=on?'Type directly to terminal…':'Message agent…';
   $('live-toggle').setAttribute('aria-pressed',String(on));
   lastDraftVal=null;
   composeState();
@@ -98,7 +98,7 @@ function composeState(){
   }else $('thumb').removeAttribute('src');
   const draft=$('draft');
   const hasText=!!(draft.value || file);
-  $('send').setAttribute('aria-label',hasText?'Отправить':'Enter');
+  $('send').setAttribute('aria-label',hasText?'Send':'Enter');
   $('send').disabled=!id || ended() || sending.has(id) || uploading.has(id);
   $('upload').disabled=!id || uploading.has(id) || ended() || live;
   $('slash-toggle').hidden=!live&&!slashCommands[agentID()];
@@ -125,14 +125,14 @@ function showSnippets(open){
     d.setRangeText(text,d.selectionStart,d.selectionEnd,'end');
     rememberDraft();showSnippets(false);
   }));
-  $('snippets').replaceChildren(...choices,button('Изменить промпты…',editSnippets));
+  $('snippets').replaceChildren(...choices,button('Edit prompts…',editSnippets));
 }
 function editSnippets(){
   showSnippets(false);
   const field=noAutocorrect(document.createElement('textarea'));field.rows=6;
   field.value=prefs('snippets',defaultSnippets).join('\n');
-  field.setAttribute('aria-label','По одному промпту на строку');
-  pane('Быстрые промпты',[field,button('Сохранить',()=>{
+  field.setAttribute('aria-label','One prompt per line');
+  pane('Quick Prompts',[field,button('Save',()=>{
     save('snippets',field.value.split('\n').map(s=>s.trim()).filter(Boolean));dialog.close();
   })]);
 }
@@ -143,7 +143,7 @@ async function readPicture(file){
   const img=new Image(), reader=new FileReader();
   const loaded=new Promise((ok,fail)=>{
     reader.onload=()=>{img.src=reader.result};reader.onerror=fail;
-    img.onload=ok;img.onerror=()=>fail(Error('Формат изображения не поддерживается'));
+    img.onload=ok;img.onerror=()=>fail(Error('Unsupported image format'));
   });
   reader.readAsDataURL(file);await loaded;
   function canvasAt(limit){
@@ -157,7 +157,7 @@ async function readPicture(file){
   if(file.type!=='image/png' || file.size>12*1024*1024 || img.naturalWidth*img.naturalHeight>16000000){
     png=await new Promise(resolve=>canvasAt(2600).toBlob(resolve,'image/png'));
   }
-  if(!png)throw Error('Не удалось подготовить изображение');
+  if(!png)throw Error('Failed to prepare image');
   return {png,thumb:canvasAt(96).toDataURL('image/jpeg',.75),isBlobUrl:false};
 }
 async function attachFile(file,id){
@@ -192,7 +192,7 @@ async function pasteImageToTerminal(file,id){
   if(!file || !id || uploading.has(id))return;
   uploading.add(id);composeState();
   const t0=performance.now();
-  notice('Загрузка изображения…');
+  notice('Uploading image…');
   try{
     const payload=(fastImageTypes.has(file.type) && file.size<=8*1024*1024)
       ? file
@@ -200,11 +200,11 @@ async function pasteImageToTerminal(file,id){
     const {path}=await api(target('png',id),payload,true);
     const entry=typeof termPool!=='undefined' ? termPool.get(id) : null;
     const ws=entry?.socket || (id===active ? socket : null);
-    if(!ws || ws.readyState!==WebSocket.OPEN)throw Error('Нет связи с терминалом');
+    if(!ws || ws.readyState!==WebSocket.OPEN)throw Error('Terminal not connected');
     ws.send(wsEncoder.encode(' '+path+' '));
     const ms=Math.max(1,Math.round(performance.now()-t0));
     const kb=Math.max(1,Math.round((payload.size||0)/1024));
-    notice('✓ Загружено '+path+' ('+kb+' КБ · '+ms+' мс)');
+    notice('Uploaded '+path+' ('+kb+' KB · '+ms+' ms)');
   }finally{uploading.delete(id);composeState()}
 }
 async function submit(){
@@ -273,7 +273,7 @@ function installComposer(){
   function keyboardState(){
     const open=document.activeElement===draft;
     $('keyboard').setAttribute('aria-pressed',String(open));
-    $('keyboard').setAttribute('aria-label',open?'Скрыть клавиатуру':'Показать клавиатуру');
+    $('keyboard').setAttribute('aria-label',open?'Hide keyboard':'Show keyboard');
   }
   draft.onfocus=draft.onblur=()=>queueMicrotask(keyboardState);
   // Android's system Back can dismiss the IME while leaving the textarea focused.
@@ -327,7 +327,7 @@ function installComposer(){
     const img=clipboardImage(e.clipboardData);
     if(!img)return;
     e.preventDefault();
-    pasteImageToTerminal(img,active).catch(err=>notice(err.message||'Ошибка загрузки изображения'));
+    pasteImageToTerminal(img,active).catch(err=>notice(err.message||'Image upload failed'));
   });
   $('upload').onclick=()=>$('file').click();
   $('file').onchange=e=>{

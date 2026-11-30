@@ -72,7 +72,7 @@ func (p GrantPolicy) allowsAgentName(name string) bool {
 
 func (p GrantPolicy) allowsLaunch(agentsList []agents.Agent, agentName string, args []string) (isShell bool, errMsg string) {
 	if strings.EqualFold(agentName, "shell") && !p.AllowShell {
-		return false, "Шелл запрещён политикой доступа"
+		return false, "Shell forbidden by access policy"
 	}
 	if len(args) > 0 {
 		for _, a := range agentsList {
@@ -80,7 +80,7 @@ func (p GrantPolicy) allowsLaunch(agentsList []agents.Agent, agentName string, a
 				return false, ""
 			}
 		}
-		return false, "Команда запрещена политикой доступа"
+		return false, "Command forbidden by access policy"
 	}
 	if strings.EqualFold(agentName, "shell") {
 		return true, ""
@@ -88,13 +88,13 @@ func (p GrantPolicy) allowsLaunch(agentsList []agents.Agent, agentName string, a
 	for _, a := range agentsList {
 		if strings.EqualFold(a.ID, agentName) || strings.EqualFold(a.Name, agentName) {
 			if !p.allowsAgent(a) {
-				return false, "Агент запрещён политикой доступа"
+				return false, "Agent forbidden by access policy"
 			}
 			return false, ""
 		}
 	}
 	if !p.allowsAgentName(agentName) {
-		return false, "Агент запрещён политикой доступа"
+		return false, "Agent forbidden by access policy"
 	}
 	return false, ""
 }
@@ -180,7 +180,7 @@ func NewGrantStore(path string) (*GrantStore, error) {
 		return nil, err
 	}
 	if !st.Mode().IsRegular() {
-		return nil, errors.New("grants.json должен быть обычным файлом")
+		return nil, errors.New("grants.json must be a regular file")
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -195,7 +195,7 @@ func NewGrantStore(path string) (*GrantStore, error) {
 	}
 	for _, gr := range data.Grants {
 		if !ValidWorkerID(gr.ID) || !validGrantStatus(gr.Status) {
-			return nil, errors.New("некорректная запись в grants.json")
+			return nil, errors.New("invalid entry in grants.json")
 		}
 		store.grants[gr.ID] = cloneGrant(gr)
 	}
@@ -267,13 +267,13 @@ func (g *GrantStore) MatchToken(token string) (Grant, bool) {
 
 func (g *GrantStore) Upsert(gr Grant) error {
 	if !ValidWorkerID(gr.ID) {
-		return errors.New("недопустимый идентификатор воркера")
+		return errors.New("invalid worker ID")
 	}
 	if gr.Status == "" {
 		gr.Status = "active"
 	}
 	if !validGrantStatus(gr.Status) {
-		return errors.New("недопустимый статус доступа")
+		return errors.New("invalid grant status")
 	}
 	if gr.Token == "" {
 		gr.Token = secret(24)

@@ -24,7 +24,7 @@ func TestCopyOutputUsesWholeRetainedHistory(t *testing.T) {
 	p.vt.SetScrollbackSize(scrollbackLines)
 	var input strings.Builder
 	for i := 0; i < 5100; i++ {
-		fmt.Fprintf(&input, "│ \x1b[32mряд %04d 界\x1b[0m │\r\n", i)
+		fmt.Fprintf(&input, "│ \x1b[32mrow %04d 界\x1b[0m │\r\n", i)
 	}
 	input.WriteString("╰────────╯\r\n    echo 'last line'\r\n")
 	p.writeOutput([]byte(input.String()), false)
@@ -32,8 +32,8 @@ func TestCopyOutputUsesWholeRetainedHistory(t *testing.T) {
 		t.Fatalf("kept %d history rows", n)
 	}
 	out := p.outputText()
-	if !strings.Contains(out, "ряд 0100 界") || !strings.HasSuffix(out, "    echo 'last line'") ||
-		strings.ContainsAny(out, "\x1b│╰─╯") || strings.Contains(out, "ряд 0000") {
+	if !strings.Contains(out, "row 0100 界") || !strings.HasSuffix(out, "    echo 'last line'") ||
+		strings.ContainsAny(out, "\x1b│╰─╯") || strings.Contains(out, "row 0000") {
 		t.Fatalf("copy lost history, Unicode or indentation, or included framing")
 	}
 }
@@ -52,7 +52,7 @@ func TestCopyButtonOnlyCopiesSelection(t *testing.T) {
 			continue
 		}
 		m.mouse(0, hit.x, 0, false)
-		if len(m.clipRequests) != 0 || m.message != "Сначала выделите текст мышью" {
+		if len(m.clipRequests) != 0 || m.message != "Select text with the mouse first" {
 			t.Fatal("the copy button sent text without a selection")
 		}
 		m.selection = &selection{pane: p.id, start: uv.Pos(0, 0), end: uv.Pos(7, 0)}

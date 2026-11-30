@@ -8,7 +8,7 @@ import (
 )
 
 func TestLinkInputFragments(t *testing.T) {
-	raw := []byte("Привет\x1b[13;2u\x03\x1b[A\x1b[<0;4;7M\x1b[200~\a\x1b hello\x1b[201~\x1b[32;3u")
+	raw := []byte("Héllo\x1b[13;2u\x03\x1b[A\x1b[<0;4;7M\x1b[200~\a\x1b hello\x1b[201~\x1b[32;3u")
 	for size := 1; size < 16; size++ {
 		var out bytes.Buffer
 		var stream keyseq.Stream
@@ -29,15 +29,15 @@ func TestLinkInputFragments(t *testing.T) {
 }
 func TestPredictiveLayer(t *testing.T) {
 	now := time.Now()
-	const key = "ш"
+	const key = "é"
 	p := prediction{}
 	p.typed([]byte(key), now)
 	if p.desired(now.Add(time.Second)) != "" {
 		t.Fatal("predicted without evidence of echo")
 	}
 	p.output([]byte(key), now.Add(80*time.Millisecond))
-	p.typed([]byte("и"), now.Add(90*time.Millisecond))
-	if p.desired(now.Add(90*time.Millisecond)) != "и" {
+	p.typed([]byte("ü"), now.Add(90*time.Millisecond))
+	if p.desired(now.Add(90*time.Millisecond)) != "ü" {
 		t.Fatal("slow echo not predicted")
 	}
 	t.Setenv("SRV_WORKSPACE_SOCKET", "")
@@ -63,10 +63,10 @@ func TestProtocolBoundaries(t *testing.T) {
 }
 func TestComposeTransaction(t *testing.T) {
 	l := link{edit: &editor{}, attempt: 1, paste: true}
-	for _, s := range []string{"проект", "\x1b[13;2u", "два!", "\x7f", "\r"} {
+	for _, s := range []string{"café", "\x1b[13;2u", "two!", "\x7f", "\r"} {
 		l.key([]byte(s), false)
 	}
-	if len(l.queue) != 1 || string(l.queue[0].data) != "\x1b[200~проект\nдва\x1b[201~\r" || l.edit != nil {
+	if len(l.queue) != 1 || string(l.queue[0].data) != "\x1b[200~café\ntwo\x1b[201~\r" || l.edit != nil {
 		t.Fatal("compose did not produce one paste")
 	}
 }

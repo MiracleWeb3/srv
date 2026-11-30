@@ -36,7 +36,7 @@ func cycle(n, d, total int) int {
 }
 func presetLabel(p config.Preset) string {
 	if len(p.Command) == 0 && (p.Name == "Clean Shell" || p.Name == "Terminal (zsh/bash)") {
-		return "Обычный терминал"
+		return "Shell terminal"
 	}
 	return p.Name
 }
@@ -46,7 +46,7 @@ func (m Model) items() []Option {
 	switch m.step {
 	case serverStep:
 		list = m.activeOptions()
-		list = append(list, Option{"＋ Новая сессия", "+", Ref{Area: "new-session-row"}})
+		list = append(list, Option{"＋ New session", "+", Ref{Area: "new-session-row"}})
 		for _, h := range m.cfg.Servers {
 			meta := m.nodes[h.Host].meta
 			hint := h.Group
@@ -68,7 +68,7 @@ func (m Model) items() []Option {
 		}
 	case folderStep:
 		if m.pathInput == nil {
-			list = append(list, Option{"[+ Ввести свой путь к папке...]", "/  I", Ref{"manual-row", m.host, ""}})
+			list = append(list, Option{"[+ Enter custom folder path...]", "/  I", Ref{"manual-row", m.host, ""}})
 		}
 		for _, p := range m.projects(m.host) {
 			if !m.pathMatches(p.Dir, p.Name) {
@@ -76,7 +76,7 @@ func (m Model) items() []Option {
 			}
 			label, hint := p.Dir, p.Name
 			if p.Dir == "~" {
-				label = "~ (Домашняя папка)"
+				label = "~ (Home directory)"
 				hint = ""
 			} else if p.Branch != "" && p.Branch != "—" && p.Branch != "…" {
 				hint += "  [" + p.Branch + "]"
@@ -86,7 +86,7 @@ func (m Model) items() []Option {
 		if m.pathInput != nil {
 			return list
 		}
-		list = append(list, Option{"[+ Найти папки проектов на сервере]", "F", Ref{"scan-row", m.host, ""}})
+		list = append(list, Option{"[+ Scan project folders on server]", "F", Ref{"scan-row", m.host, ""}})
 		for _, l := range m.lives(m.host) {
 			list = append(list, Option{"↗ " + l.Name, l.Detail, Ref{"live-select", m.host, l.Key}})
 		}
@@ -225,48 +225,48 @@ func (m *Model) context(r Ref, x, y int) {
 	}
 	switch r.Area {
 	case "managed":
-		add("Открыть в новой вкладке", "attach-tab", r.Key)
+		add("Open in new tab", "attach-tab", r.Key)
 		if !m.newTab {
-			add("Подключиться в текущей вкладке", "attach-current", r.Key)
-			add("Подключиться в сплите", "attach-split", r.Key)
+			add("Attach in current tab", "attach-current", r.Key)
+			add("Attach in split", "attach-split", r.Key)
 		}
-		add("✎ Переименовать сессию", "rename-session", r.Key)
-		add("Завершить серверную сессию", "delete", r.Key)
+		add("✎ Rename session", "rename-session", r.Key)
+		add("Stop server session", "delete", r.Key)
 	case "fleet":
-		add("Выбрать папку проекта", "next", "")
-		add("Добавить сервер", "add", "")
+		add("Select project folder", "next", "")
+		add("Add server", "add", "")
 		if len(m.cfg.Servers) > 1 {
-			add("Удалить сервер", "remove-server", r.Host)
+			add("Remove server", "remove-server", r.Host)
 		}
-		add("Найти проекты", "scan", "")
+		add("Scan projects", "scan", "")
 	case "new-session-row":
-		add("Новая сессия", "new-session", "")
+		add("New session", "new-session", "")
 	case "manual-row":
-		add("Ввести путь", "type-path", "")
+		add("Enter path", "type-path", "")
 	case "live-select":
-		add("Открыть / вернуться", "live", r.Key)
-		add("Завершить / удалить", "delete", r.Key)
+		add("Open / resume", "live", r.Key)
+		add("Stop / delete", "delete", r.Key)
 	case "scan-row":
-		add("Найти папки", "scan", "")
+		add("Scan folders", "scan", "")
 	case "tunnel":
-		add("Переключить :"+r.Key, "tunnel", r.Key)
+		add("Toggle :"+r.Key, "tunnel", r.Key)
 	case "cycle-layout", "ports", "persist", "tree", "next", "previous", "hide-folder", "type-path", "scan":
-		p.options = append(p.options, Option{"Применить", "", r})
+		p.options = append(p.options, Option{"Apply", "", r})
 	default:
 		if r.Area == "project" {
 			if m.server().IsNode() {
-				add("Открыть подпапки", "browse-dir", r.Key)
+				add("Browse subfolders", "browse-dir", r.Key)
 			}
-			add("Скрыть папку", "hide-folder", r.Key)
+			add("Hide folder", "hide-folder", r.Key)
 		}
-		add("Открыть в новой вкладке", "launch", "tab")
+		add("Open in new tab", "launch", "tab")
 		if !m.newTab {
-			add("В текущей · вертикальный сплит", "launch", "vsplit")
-			add("В текущей · горизонтальный сплит", "launch", "hsplit")
+			add("In current · vertical split", "launch", "vsplit")
+			add("In current · horizontal split", "launch", "hsplit")
 		}
-		add("Скопировать команду", "copy", "")
-		add("Команда в проекте…", "exec", "")
-		add("Найти проекты", "scan", "")
+		add("Copy command", "copy", "")
+		add("Run command in project…", "exec", "")
+		add("Scan projects", "scan", "")
 	}
 	m.modal = p
 }
@@ -520,7 +520,7 @@ func (m *Model) modalKey(e tea.KeyMsg) tea.Cmd {
 		}
 		if k == " " || k == "s" || k == "S" {
 			dir := p.body
-			if dir != "" && dir != "Загрузка…" {
+			if dir != "" && dir != "Loading…" {
 				m.modal = nil
 				return m.storeFolder(dir, false)
 			}
@@ -541,7 +541,7 @@ func (m *Model) modalKey(e tea.KeyMsg) tea.Cmd {
 			m.modal = nil
 			if srv.IsNode() {
 				return m.job(h+"  $ "+line, true, func() (string, error) {
-					return "", errors.New("быстрая команда SSH недоступна для HTTPS-узла")
+					return "", errors.New("quick SSH command is unavailable for an HTTPS node")
 				})
 			}
 			return m.job(h+"  $ "+line, true, func() (string, error) { return ssh.Exec(h, dir, line) })
@@ -628,7 +628,7 @@ func (m *Model) submitAddModal() tea.Cmd {
 	group := strings.TrimSpace(p.fields[2])
 	dir := strings.TrimSpace(p.fields[3])
 	if !config.Alias.MatchString(alias) {
-		p.addErr = "некорректный SSH-алиас"
+		p.addErr = "invalid SSH alias"
 		return nil
 	}
 	p.addErr = ""
@@ -729,16 +729,16 @@ func (m *Model) key(e tea.KeyMsg) tea.Cmd {
 			return m.action(Ref{Area: "access", Host: m.accessHost(m.selected())})
 		}
 		if m.step == serverStep && m.hasNodeServer() {
-			m.status = "Доступы доступны только владельцу сервера"
+			m.status = "Access control is only available to the server owner"
 		}
 		if m.step == folderStep {
 			if m.canManageAccess(m.host) {
 				return m.action(Ref{Area: "access", Host: m.host})
 			}
 			if m.server().IsNode() {
-				m.status = "Доступы доступны только владельцу сервера"
+				m.status = "Access control is only available to the server owner"
 			} else {
-				m.status = "Доступы доступны только для HTTPS-узлов"
+				m.status = "Access control is only available for HTTPS nodes"
 			}
 		}
 	case "o":

@@ -146,14 +146,14 @@ func (m Model) preview() string {
 }
 func offset(sel, count, cap int) int { return max(0, min(sel-max(1, cap)+1, count-cap)) }
 
-var stepTitles = [...]string{"Сервер", "Папка проекта", "Запуск агента"}
-var layoutNames = map[string]string{"Single": "Новая вкладка", "Current": "Добавить в текущий экран (Сплит/Сетка)", "Split 65/35": "Сплит: Агент + Терминал (65/35)"}
+var stepTitles = [...]string{"Server", "Project folder", "Launch agent"}
+var layoutNames = map[string]string{"Single": "New tab", "Current": "Add to current view (Split/Grid)", "Split 65/35": "Split: Agent + Shell (65/35)"}
 
 func onOff(v bool) string {
 	if v {
-		return "ВКЛ"
+		return "ON"
 	}
-	return "ВЫКЛ"
+	return "OFF"
 }
 
 func (c *canvas) button(x, y, limit int, label string, r Ref) int {
@@ -161,7 +161,7 @@ func (c *canvas) button(x, y, limit int, label string, r Ref) int {
 	if r.Area == c.motion.button && !c.motion.flash.IsZero() && c.motion.now.Sub(c.motion.flash) < 200*time.Millisecond {
 		color = c.wave(2)
 		phase := max(0, min(3, int(c.motion.now.Sub(c.motion.flash)/(50*time.Millisecond))))
-		if strings.HasSuffix(label, "ВЫКЛ") {
+		if strings.HasSuffix(label, "OFF") {
 			phase = 3 - phase
 		}
 		label = [...]string{"[●──○] ", "[○▸─○] ", "[○─▸○] ", "[○──●] "}[phase] + label
@@ -177,9 +177,9 @@ func (m Model) steps(c *canvas, x, y, width int) {
 	short := width < 78
 	var parts []string
 	for i, title := range stepTitles {
-		s := fmt.Sprintf("[Шаг %d: %s]", i+1, title)
+		s := fmt.Sprintf("[Step %d: %s]", i+1, title)
 		if short {
-			s = fmt.Sprintf("%d %s", i+1, []string{"Сервер", "Папка", "Агент"}[i])
+			s = fmt.Sprintf("%d %s", i+1, []string{"Server", "Folder", "Agent"}[i])
 		}
 		if wizardStep(i) == m.step {
 			s = theme.Bold(s, c.p.Accent)
@@ -210,7 +210,7 @@ func (m Model) steps(c *canvas, x, y, width int) {
 	}
 	if m.step == agentStep {
 		if len(m.marked) > 1 {
-			path += fmt.Sprintf("    ✓ Папок: %d · в одной сетке", len(m.marked))
+			path += fmt.Sprintf("    ✓ Folders: %d · in one grid", len(m.marked))
 		} else {
 			path += "    ✓ " + m.launchPlan().Repo
 		}
@@ -243,16 +243,16 @@ func (c *canvas) accentButton(x, y, limit int, label string, r Ref) int {
 func (m Model) drawOptions(c *canvas, r rect) {
 	x, y, end := r.x, r.y, r.x+r.w
 	if m.step == serverStep {
-		next := c.button(x, y, end, "[+] Новая сессия", Ref{Area: "new-session"})
+		next := c.button(x, y, end, "[+] New session", Ref{Area: "new-session"})
 		if next+14 <= end {
-			next = c.button(next+2, y, end, "[N] + Сервер", Ref{Area: "add"})
+			next = c.button(next+2, y, end, "[N] + Server", Ref{Area: "add"})
 		}
 		if m.hasAdminNode() && next+14 <= end {
-			c.accentButton(next+2, y, end, "[G] Доступы", Ref{Area: "access", Host: m.accessHost(m.selected())})
+			c.accentButton(next+2, y, end, "[G] Access", Ref{Area: "access", Host: m.accessHost(m.selected())})
 		}
 		return
 	}
-	next := c.button(x, y, end, "Фон · на сервере", Ref{Area: "persist"})
+	next := c.button(x, y, end, "Persist · on server", Ref{Area: "persist"})
 	if r.w >= 67 {
 		next += 5
 	} else {
@@ -260,20 +260,20 @@ func (m Model) drawOptions(c *canvas, r rect) {
 		y++
 	}
 	if len(m.marked) > 1 {
-		c.button(next, y, end, fmt.Sprintf("[S] Новая вкладка · сетка из %d окон", len(m.marked)), Ref{Area: "cycle-layout"})
+		c.button(next, y, end, fmt.Sprintf("[S] New tab · %d-pane grid", len(m.marked)), Ref{Area: "cycle-layout"})
 	} else {
-		c.button(next, y, end, "[S] Режим окна: "+layoutNames[m.layout], Ref{Area: "cycle-layout"})
+		c.button(next, y, end, "[S] Layout: "+layoutNames[m.layout], Ref{Area: "cycle-layout"})
 	}
 	y++
-	next = c.button(x, y, end, "[W] Изоляция Git Worktree: "+onOff(m.tree), Ref{Area: "tree"})
+	next = c.button(x, y, end, "[W] Git Worktree isolation: "+onOff(m.tree), Ref{Area: "tree"})
 	if m.step == folderStep && m.canManageAccess(m.host) && next+15 <= end {
-		c.accentButton(next+3, y, end, "[G] Доступы", Ref{Area: "access", Host: m.host})
+		c.accentButton(next+3, y, end, "[G] Access", Ref{Area: "access", Host: m.host})
 	}
 	y++
-	next = c.button(x, y, end, "[P] Порты:", Ref{Area: "ports"}) + 1
+	next = c.button(x, y, end, "[P] Ports:", Ref{Area: "ports"}) + 1
 	ports := m.portOptions()
 	if len(ports) == 0 {
-		c.put(next, y, theme.Paint("не заданы", c.p.Muted))
+		c.put(next, y, theme.Paint("none", c.p.Muted))
 		return
 	}
 	for i, p := range ports {
@@ -283,7 +283,7 @@ func (m Model) drawOptions(c *canvas, r rect) {
 			reserve = 7
 		}
 		if next+ansi.StringWidth(label)+reserve > end {
-			c.button(next, y, end, "[ещё]", Ref{Area: "ports"})
+			c.button(next, y, end, "[more]", Ref{Area: "ports"})
 			break
 		}
 		next = c.button(next, y, end, label, p.Target) + 2
@@ -381,19 +381,19 @@ func (m Model) scene() *canvas {
 	if m.pathInput != nil && rows == 0 {
 		box.h++
 	}
-	title := []string{"Активные сессии", "Выберите папку или активную сессию", "Выберите агента"}[m.step]
+	title := []string{"Active sessions", "Select a folder or active session", "Select an agent"}[m.step]
 	if m.step == serverStep {
 		title += fmt.Sprintf(" · %d", len(m.activeOptions()))
 	}
 	if m.step == folderStep && m.pathInput == nil {
-		title = "Папки и сессии · Space отметить"
+		title = "Folders & sessions · Space select"
 		if len(m.marked) > 0 {
 			title += fmt.Sprintf(" (%d)", len(m.marked))
 		}
 	}
 	sel := m.cursor(list)
 	if m.pathInput != nil {
-		title = "Введите путь к папке"
+		title = "Enter folder path"
 	} else if rows < len(list) {
 		title += fmt.Sprintf("   %d/%d", sel+1, len(list))
 	}
@@ -402,9 +402,9 @@ func (m Model) scene() *canvas {
 	start := offset(sel, len(list), rows)
 	if m.pathInput != nil {
 		start = 0
-		c.put(left, box.y+1, theme.Bold("Путь  "+m.pathInput.view(inner-6), c.p.Accent))
+		c.put(left, box.y+1, theme.Bold("Path  "+m.pathInput.view(inner-6), c.p.Accent))
 		if rows == 0 {
-			c.small(box, box.y+2, "Совпадений нет · Enter примет этот путь")
+			c.small(box, box.y+2, "No matches · Enter uses this path")
 		}
 	}
 	for i, v := range list[start : start+rows] {
@@ -431,8 +431,8 @@ func (m Model) scene() *canvas {
 	}
 	row := y + 3 + maxRows + 2 + 1
 	if m.pathInput != nil {
-		next := c.button(left, row, x+width, "Enter Сохранить путь", Ref{Area: "submit-path"})
-		c.button(next+3, row, x+width, "Esc Отмена", Ref{Area: "cancel-path"})
+		next := c.button(left, row, x+width, "Enter Save path", Ref{Area: "submit-path"})
+		c.button(next+3, row, x+width, "Esc Cancel", Ref{Area: "cancel-path"})
 		c.put(left, row+1, theme.Paint(ansi.Truncate(m.status, inner, "…"), c.p.Muted))
 		if m.modal != nil {
 			m.dialog(c)
@@ -451,25 +451,25 @@ func (m Model) scene() *canvas {
 	}
 	c.put(left, row, theme.Paint(ansi.Truncate(note, inner, "…"), c.p.Muted))
 	row++
-	enter := []string{"Enter Далее", "Enter Далее", "Enter Запуск"}[m.step]
+	enter := []string{"Enter Next", "Enter Next", "Enter Launch"}[m.step]
 	if m.selected().Area == "managed" {
-		enter = "Enter Подключиться"
+		enter = "Enter Attach"
 	}
 	if m.step == folderStep {
 		switch m.selected().Area {
 		case "manual-row":
-			enter = "Enter Ввести путь"
+			enter = "Enter Type path"
 		case "live-select":
-			enter = "Enter Вернуться"
+			enter = "Enter Resume"
 		case "scan-row":
-			enter = "Enter Найти папки"
+			enter = "Enter Scan folders"
 		}
 	}
-	back := "Backspace Назад"
+	back := "Backspace Back"
 	if m.step == serverStep {
-		back = "Backspace Выход"
+		back = "Backspace Quit"
 	}
-	txt := "↑/↓ Выбор   "
+	txt := "↑/↓ Select   "
 	c.put(left, row, theme.Paint(txt, c.p.Muted))
 	next := left + ansi.StringWidth(txt)
 	if m.step == agentStep {
@@ -485,30 +485,30 @@ func (m Model) scene() *canvas {
 		c.button(left, row, x+width, back, Ref{Area: "previous"})
 	}
 	row++
-	help := "S Сплит   W Worktree   P Порты"
+	help := "S Split   W Worktree   P Ports"
 	if m.step == serverStep {
 		if m.selected().Area == "fleet" {
-			help = "N + Сервер   X/Del Удалить   + Новая"
+			help = "N + Server   X/Del Remove   + New"
 		} else {
-			help = "Space Отметить   S Сплит   X/Del Завершить   N Сервер"
+			help = "Space Select   S Split   X/Del Stop   N Server"
 		}
 	}
 	if m.step == agentStep {
 		if nPresets := min(9, len(m.visiblePresets())); nPresets > 0 {
-			help = fmt.Sprintf("1–%d Быстрый старт агента   ", nPresets) + help
+			help = fmt.Sprintf("1–%d Quick launch agent   ", nPresets) + help
 		}
 	}
 	if ansi.StringWidth(help) > inner {
-		help = "S Сплит  W Git  P Порты"
+		help = "S Split  W Git  P Ports"
 		if m.step == serverStep {
 			if m.selected().Area == "fleet" {
-				help = "N + Сервер  X Удалить  + Новая"
+				help = "N + Server  X Remove  + New"
 			} else {
-				help = "Space Выбор  S Сплит  X Стоп  N Сервер"
+				help = "Space Select  S Split  X Stop  N Server"
 			}
 		} else if m.step == agentStep {
 			if nPresets := min(9, len(m.visiblePresets())); nPresets > 0 {
-				help = "1–" + strconv.Itoa(nPresets) + " Старт  " + help
+				help = "1–" + strconv.Itoa(nPresets) + " Launch  " + help
 			}
 		}
 	}
@@ -518,38 +518,38 @@ func (m Model) scene() *canvas {
 		if m.server().IsNode() && inner < 84 {
 			gap = 2
 		}
-		n := c.button(left, row, end, "/ Ввести путь", Ref{Area: "type-path"}) + gap
+		n := c.button(left, row, end, "/ Type path", Ref{Area: "type-path"}) + gap
 		cur := m.selected()
 		if cur.Area == "project" {
-			n = c.button(n, row, end, "X Скрыть папку", Ref{"hide-folder", m.host, cur.Key}) + gap
+			n = c.button(n, row, end, "X Hide folder", Ref{"hide-folder", m.host, cur.Key}) + gap
 		} else {
-			c.put(n, row, theme.Paint("X Скрыть папку", c.p.Muted))
-			n += ansi.StringWidth("X Скрыть папку") + gap
+			c.put(n, row, theme.Paint("X Hide folder", c.p.Muted))
+			n += ansi.StringWidth("X Hide folder") + gap
 		}
 		if m.server().IsNode() && n+10 <= end {
 			dir := ""
 			if cur.Area == "project" {
 				dir = cur.Key
 			}
-			n = c.button(n, row, end, "O Подпапки", Ref{Area: "browse-dir", Host: m.host, Key: dir}) + gap
+			n = c.button(n, row, end, "O Subfolders", Ref{Area: "browse-dir", Host: m.host, Key: dir}) + gap
 		}
 		if n+7 <= end {
-			n = c.button(n, row, end, "F Найти папки", Ref{Area: "scan"}) + gap
+			n = c.button(n, row, end, "F Scan folders", Ref{Area: "scan"}) + gap
 		}
 		if m.canManageAccess(m.host) && n+9 <= end {
-			n = c.button(n, row, end, "G Доступы", Ref{Area: "access", Host: m.host}) + gap
+			n = c.button(n, row, end, "G Access", Ref{Area: "access", Host: m.host}) + gap
 		}
 		if n+12 <= end {
-			c.put(n, row, theme.Paint("Space Отметить", c.p.Secondary))
+			c.put(n, row, theme.Paint("Space Select", c.p.Secondary))
 		}
 	} else if m.step == serverStep && m.hasAdminNode() {
 		end := x + width - 2
 		base := help
 		if ansi.StringWidth(base)+11 <= inner {
 			c.put(left, row, theme.Paint(base, c.p.Muted))
-			c.button(left+ansi.StringWidth(base)+2, row, end, "G Доступы", Ref{Area: "access", Host: m.accessHost(m.selected())})
+			c.button(left+ansi.StringWidth(base)+2, row, end, "G Access", Ref{Area: "access", Host: m.accessHost(m.selected())})
 		} else {
-			c.button(left, row, end, "G Доступы", Ref{Area: "access", Host: m.accessHost(m.selected())})
+			c.button(left, row, end, "G Access", Ref{Area: "access", Host: m.accessHost(m.selected())})
 		}
 	} else {
 		c.put(left, row, theme.Paint(ansi.Truncate(help, inner, "…"), c.p.Muted))
@@ -569,16 +569,16 @@ func (m Model) folderMarker(dir string) string {
 // In a grid the launcher overlay can be smaller than the full wizard.
 func (m Model) compactScene(c *canvas) {
 	if c.w < 20 || c.h < 8 {
-		c.put(0, 0, "Alt+Z · развернуть")
+		c.put(0, 0, "Alt+Z · zoom")
 		return
 	}
-	header := fmt.Sprintf("Шаг %d · %s", m.step+1, stepTitles[m.step])
+	header := fmt.Sprintf("Step %d · %s", m.step+1, stepTitles[m.step])
 	if len(m.marked) > 0 {
 		header += fmt.Sprintf(" · ✓ %d", len(m.marked))
 	}
 	c.put(1, 0, theme.Bold(header, c.p.Accent))
 	box := rect{0, 1, c.w, c.h - 5}
-	c.frame(box, []string{"Активные сессии", "Папки", "Агент"}[m.step], m.modal == nil)
+	c.frame(box, []string{"Active sessions", "Folders", "Agent"}[m.step], m.modal == nil)
 	c.target(box, Ref{Area: "list"})
 	list := m.items()
 	first := box.y + 1
@@ -606,48 +606,48 @@ func (m Model) compactScene(c *canvas) {
 	}
 	y := box.y + box.h
 	if m.pathInput != nil {
-		c.button(1, y, c.w, "Enter Сохранить", Ref{Area: "submit-path"})
-		c.button(1, y+1, c.w, "Esc Отмена", Ref{Area: "cancel-path"})
+		c.button(1, y, c.w, "Enter Save", Ref{Area: "submit-path"})
+		c.button(1, y+1, c.w, "Esc Cancel", Ref{Area: "cancel-path"})
 	} else {
-		mode := map[string]string{"Single": "Новая вкладка", "Current": "В текущий экран", "Split 65/35": "Агент + shell 65/35"}[m.layout]
+		mode := map[string]string{"Single": "New tab", "Current": "Current view", "Split 65/35": "Agent + shell 65/35"}[m.layout]
 		if len(m.marked) > 1 {
-			mode = fmt.Sprintf("Сетка · %d окон", len(m.marked))
+			mode = fmt.Sprintf("Grid · %d panes", len(m.marked))
 		}
 		if r := m.selected(); r.Area == "managed" {
 			r.Area = "attach-split"
-			n := c.button(1, y, c.w, "S Сплит", r)
+			n := c.button(1, y, c.w, "S Split", r)
 			r.Area = "delete"
-			c.button(n+2, y, c.w, "X Завершить", r)
+			c.button(n+2, y, c.w, "X Stop", r)
 		} else if m.step == serverStep {
-			n := c.button(1, y, c.w, "+ Новая сессия", Ref{Area: "new-session"})
+			n := c.button(1, y, c.w, "+ New session", Ref{Area: "new-session"})
 			if n+10 <= c.w {
-				n = c.button(n+2, y, c.w, "N Сервер", Ref{Area: "add"})
+				n = c.button(n+2, y, c.w, "N Server", Ref{Area: "add"})
 			}
 			if m.hasAdminNode() && n+11 <= c.w {
-				c.button(n+2, y, c.w, "G Доступы", Ref{Area: "access", Host: m.accessHost(m.selected())})
+				c.button(n+2, y, c.w, "G Access", Ref{Area: "access", Host: m.accessHost(m.selected())})
 			}
 		} else {
 			c.button(1, y, c.w, "[S] "+mode, Ref{Area: "cycle-layout"})
 		}
 		if m.step != serverStep {
-			n := c.button(1, y+1, c.w, "Фон на сервере", Ref{Area: "persist"}) + 1
+			n := c.button(1, y+1, c.w, "Persist on server", Ref{Area: "persist"}) + 1
 			n = c.button(n, y+1, c.w, "W Git "+onOff(m.tree), Ref{Area: "tree"}) + 1
-			c.button(n, y+1, c.w, "P Порты", Ref{Area: "ports"})
+			c.button(n, y+1, c.w, "P Ports", Ref{Area: "ports"})
 		}
-		label := "Enter Далее"
+		label := "Enter Next"
 		if m.step == agentStep {
-			label = "Enter Запуск"
+			label = "Enter Launch"
 		}
 		n := c.button(1, y+2, c.w, label, Ref{Area: "next"}) + 2
 		if m.step == folderStep {
 			if m.canManageAccess(m.host) && n+9 <= c.w {
-				n = c.button(n, y+2, c.w, "G Доступы", Ref{Area: "access", Host: m.host}) + 2
+				n = c.button(n, y+2, c.w, "G Access", Ref{Area: "access", Host: m.host}) + 2
 			}
 			if n+14 <= c.w {
-				c.put(n, y+2, theme.Paint("Space Отметить", c.p.Secondary))
+				c.put(n, y+2, theme.Paint("Space Select", c.p.Secondary))
 			}
 		} else {
-			c.button(n, y+2, c.w, "Esc Назад", Ref{Area: "previous"})
+			c.button(n, y+2, c.w, "Esc Back", Ref{Area: "previous"})
 		}
 	}
 	c.put(1, c.h-1, theme.Paint(ansi.Truncate(strings.Join(strings.Fields(m.status), " "), c.w-2, "…"), c.p.Muted))
@@ -713,24 +713,24 @@ func (m Model) dialog(c *canvas) {
 			c.put(x+2, row, ansi.Truncate(lines[i], width-4, "…"))
 			row++
 		}
-		c.small(r, y+height-2, "↑↓ прокрутка   y копировать   Esc")
+		c.small(r, y+height-2, "↑↓ scroll   y copy   Esc")
 		return
 	}
 	if p.kind == "add" {
-		nodeLbl, sshLbl := "[● HTTPS-узел]", "[○ SSH-сервер]"
+		nodeLbl, sshLbl := "[● HTTPS node]", "[○ SSH server]"
 		if !p.addNode {
-			nodeLbl, sshLbl = "[○ HTTPS-узел]", "[● SSH-сервер]"
+			nodeLbl, sshLbl = "[○ HTTPS node]", "[● SSH server]"
 		}
 		nx := c.button(x+2, row, x+width-2, nodeLbl, Ref{Area: "add-mode", Key: "node"}) + 2
 		c.button(nx, row, x+width-2, sshLbl, Ref{Area: "add-mode", Key: "ssh"})
 		row += 2
 		var labels, placeholders []string
 		if p.addNode {
-			labels = []string{"Ссылка / URL", "Токен", "Алиас"}
-			placeholders = []string{"https://host/?key=... или https://host", "авто из ссылки или вручную", "авто из домена (опц.)"}
+			labels = []string{"Link / URL", "Token", "Alias"}
+			placeholders = []string{"https://host/?key=... or https://host", "auto from link or manual", "auto from domain (opt.)"}
 		} else {
-			labels = []string{"Алиас", "Адрес SSH", "Группа", "Папка"}
-			placeholders = []string{"prod", "user@ip[:port] (опц., иначе из ~/.ssh)", "PROD", "~"}
+			labels = []string{"Alias", "SSH address", "Group", "Folder"}
+			placeholders = []string{"prod", "user@ip[:port] (opt., else from ~/.ssh)", "PROD", "~"}
 		}
 		for i, label := range labels {
 			v := p.fields[i]
@@ -745,11 +745,11 @@ func (m Model) dialog(c *canvas) {
 		if p.addErr != "" && row < y+height-2 {
 			c.put(x+2, row, theme.Paint(ansi.Truncate("✕ "+p.addErr, width-4, "…"), c.p.Warn))
 		}
-		btn := "[ Подключить ]"
+		btn := "[ Connect ]"
 		if !p.addNode {
-			btn = "[ Сохранить ]"
+			btn = "[ Save ]"
 		}
-		c.small(r, y+height-2, btn+"   Ctrl+T тип   Tab поле   Esc")
+		c.small(r, y+height-2, btn+"   Ctrl+T type   Tab field   Esc")
 		c.target(rect{x + 2, y + height - 2, ansi.StringWidth(btn), 1}, Ref{Area: "submit"})
 		return
 	}
@@ -758,13 +758,13 @@ func (m Model) dialog(c *canvas) {
 		row++
 		if p.kind == "exec" {
 			c.small(r, row, p.body)
-			c.small(r, y+height-2, "[ Выполнить ]   Enter")
+			c.small(r, y+height-2, "[ Run ]   Enter")
 			c.target(rect{x + 2, y + height - 2, 13, 1}, Ref{Area: "submit"})
 			return
 		}
 		if p.kind == "rename" {
 			c.small(r, row, p.body)
-			c.small(r, y+height-2, "[ Сохранить ]   Enter · пусто = сбросить · Esc")
+			c.small(r, y+height-2, "[ Save ]   Enter · empty = clear · Esc")
 			c.target(rect{x + 2, y + height - 2, 13, 1}, Ref{Area: "submit"})
 			return
 		}
@@ -785,16 +785,16 @@ func (m Model) dialog(c *canvas) {
 	}
 	if len(opts) == 0 {
 		if p.kind == "browse-dir" {
-			c.small(r, row, "Загрузка…")
+			c.small(r, row, "Loading…")
 		} else {
-			c.small(r, row, "Нет совпадений")
+			c.small(r, row, "No matches")
 		}
 	}
 	if p.kind == "ports" {
-		c.small(r, y+height-2, "Enter / P переключить   Esc назад")
+		c.small(r, y+height-2, "Enter / P toggle   Esc back")
 	} else if p.kind == "browse-dir" {
-		c.small(r, y+height-2, "Enter открыть   Space выбрать   Backspace вверх   Esc")
+		c.small(r, y+height-2, "Enter open   Space select   Backspace up   Esc")
 	} else {
-		c.small(r, y+height-2, "Enter выбрать   Esc закрыть")
+		c.small(r, y+height-2, "Enter select   Esc close")
 	}
 }

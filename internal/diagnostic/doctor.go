@@ -37,18 +37,18 @@ func Run() error {
 	if !ssh.SupportsControlMaster() {
 		sshLabel = "OpenSSH · Windows"
 	}
-	checks := []check{{"Встроенный PTY · вкладки / сплиты", func() (string, error) {
-		return "доступен", ptyio.Check()
+	checks := []check{{"Built-in PTY · tabs / splits", func() (string, error) {
+		return "available", ptyio.Check()
 	}, false},
-		{"Буфер обмена", func() (string, error) {
+		{"Clipboard", func() (string, error) {
 			read, write := clipboard.Sources("read"), clipboard.Sources("write")
 			if len(read) == 0 || len(write) == 0 {
-				return "", fmt.Errorf("OSC 52 доступен; системный буфер не найден")
+				return "", fmt.Errorf("OSC 52 available; system clipboard not found")
 			}
 			return "OSC 52 · " + strings.Join(write, ", ") + " / " + strings.Join(read, ", "), nil
 		}, true},
 		{"srv web", func() (string, error) { return webHealth(ctx) }, true},
-		{"Реестр ИИ-агентов", func() (string, error) {
+		{"AI agent registry", func() (string, error) {
 			registry := agents.Defaults()
 			var installed []string
 			for _, agent := range registry {
@@ -57,9 +57,9 @@ func Run() error {
 				}
 			}
 			if len(installed) == 0 {
-				return fmt.Sprintf("%d пресетов · команды доступны на SSH-хостах при установке", len(registry)), nil
+				return fmt.Sprintf("%d presets · commands available on SSH hosts once installed", len(registry)), nil
 			}
-			return fmt.Sprintf("%d пресетов · локально: %s", len(registry), strings.Join(installed, ", ")), nil
+			return fmt.Sprintf("%d presets · local: %s", len(registry), strings.Join(installed, ", ")), nil
 		}, false},
 		{sshLabel, func() (string, error) {
 			client := ssh.ClientArgs()
@@ -67,7 +67,7 @@ func Run() error {
 				return "", err
 			}
 			if needsInit {
-				return "", fmt.Errorf("ожидает srv init")
+				return "", fmt.Errorf("waiting for srv init")
 			}
 			if configErr != nil {
 				return "", configErr
@@ -78,15 +78,15 @@ func Run() error {
 				return "", e
 			}
 			if !ssh.SupportsControlMaster() {
-				return host + " · прямое подключение, ServerAliveInterval=3, ServerAliveCountMax=3", nil
+				return host + " · direct connection, ServerAliveInterval=3, ServerAliveCountMax=3", nil
 			}
 			text := string(b)
 			if !(strings.Contains(text, "\ncontrolmaster auto") || strings.Contains(text, "\ncontrolmaster true") || strings.Contains(text, "\ncontrolmaster yes")) || !strings.Contains(text, "\ncontrolpath ") {
-				return "", fmt.Errorf("%s · проверьте ControlMaster и ControlPath", host)
+				return "", fmt.Errorf("%s · check ControlMaster and ControlPath", host)
 			}
 			b, e = exec.CommandContext(ctx, "ssh", "-O", "check", host).CombinedOutput()
 			if e != nil {
-				return host + " · настроен, активного соединения нет", nil
+				return host + " · configured, no active connection", nil
 			}
 			return host + " · " + strings.TrimSpace(string(b)), nil
 		}, needsInit},
@@ -124,7 +124,7 @@ func Run() error {
 	var failed bool
 	for i, r := range out {
 		if r.mark == "" {
-			r = result{checks[i].label, "таймаут 4 с", "×"}
+			r = result{checks[i].label, "4s timeout", "×"}
 			if checks[i].optional {
 				r.mark = "·"
 			}
@@ -133,7 +133,7 @@ func Run() error {
 		failed = failed || r.mark == "×"
 	}
 	if failed {
-		return fmt.Errorf("обнаружена проблема в основной конфигурации")
+		return fmt.Errorf("problem detected in core configuration")
 	}
 	return nil
 }
@@ -142,11 +142,11 @@ func webHealth(ctx context.Context) (string, error) {
 	if raw := os.Getenv("SRV_WEB_URL"); raw != "" {
 		endpoint, err := url.Parse(raw)
 		if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
-			return "", fmt.Errorf("SRV_WEB_URL: укажите HTTPS-адрес входа")
+			return "", fmt.Errorf("SRV_WEB_URL: specify an HTTPS login URL")
 		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 		if err != nil {
-			return "", fmt.Errorf("недействительный адрес srv web")
+			return "", fmt.Errorf("invalid srv web address")
 		}
 		client := http.Client{CheckRedirect: func(next *http.Request, _ []*http.Request) error {
 			if next.URL.Scheme != "https" || next.URL.Host != endpoint.Host {
@@ -156,17 +156,17 @@ func webHealth(ctx context.Context) (string, error) {
 		}}
 		res, err := client.Do(request)
 		if err != nil {
-			return "", fmt.Errorf("HTTPS недоступен (%s)", endpoint.Host)
+			return "", fmt.Errorf("HTTPS unavailable (%s)", endpoint.Host)
 		}
 		defer res.Body.Close()
 		body, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-		if err != nil || res.StatusCode != http.StatusOK || !strings.Contains(string(body), "SRV · Рабочее пространство") {
-			return "", fmt.Errorf("страница входа srv web недоступна (%s)", endpoint.Host)
+		if err != nil || res.StatusCode != http.StatusOK || !strings.Contains(string(body), "<title>SRV") {
+			return "", fmt.Errorf("srv web login page unavailable (%s)", endpoint.Host)
 		}
-		return endpoint.Host + " · HTTPS доступен", nil
+		return endpoint.Host + " · HTTPS available", nil
 	}
 	if err := web.CheckLocal(ctx); err == nil {
-		return "локальный сервис доступен", nil
+		return "local service available", nil
 	}
 	cfg, err := config.Load(config.DefaultPath())
 	if err == nil {
@@ -175,11 +175,11 @@ func webHealth(ctx context.Context) (string, error) {
 				client := ssh.ClientArgs()
 				cmd := exec.CommandContext(ctx, client[0], append(client[1:], "-oBatchMode=yes", host.Host, "~/.local/bin/srv web ls")...)
 				if err := cmd.Run(); err != nil {
-					return "", fmt.Errorf("%s · srv web недоступен по SSH", host.Host)
+					return "", fmt.Errorf("%s · srv web unavailable over SSH", host.Host)
 				}
-				return host.Host + " · сервис доступен по SSH", nil
+				return host.Host + " · service available over SSH", nil
 			}
 		}
 	}
-	return "", fmt.Errorf("локального сервиса нет; для проверки HTTPS задайте SRV_WEB_URL")
+	return "", fmt.Errorf("no local service; set SRV_WEB_URL to check HTTPS")
 }

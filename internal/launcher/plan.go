@@ -85,7 +85,7 @@ func (p Plan) shell() ssh.Job {
 	return ssh.Job{Host: p.Host.Host, Dir: p.Job.Dir, Name: "Shell", Persistent: p.Job.Persistent, CreateDir: p.Job.CreateDir}
 }
 
-var TerminalItems = []string{"Копировать выделенное", "Вставить", "Прервать · Ctrl+C", "Очистить экран", "Новая вкладка", "Разделить окно"}
+var TerminalItems = []string{"Copy selection", "Paste", "Interrupt · Ctrl+C", "Clear screen", "New tab", "Split pane"}
 
 func Notify(msg string) error {
 	if terminal.Socket() != "" {
@@ -129,7 +129,7 @@ func Copy(s string) error {
 			return nil
 		}
 		fmt.Print(clipboard.OSC52(s))
-		return fmt.Errorf("запрос отправлен терминалу, буфер не подтверждён: %w", err)
+		return fmt.Errorf("request sent to terminal, clipboard not confirmed: %w", err)
 	}
 	return nil
 }
@@ -196,7 +196,7 @@ func (p Plan) execute(preview bool) (string, error) {
 			if preview {
 				lines = append(lines, "Git worktree · "+plan.Job.Dir)
 			} else if plan.Host.IsNode() {
-				return "", errors.New("Git worktree через SSH недоступен для HTTPS-узла")
+				return "", errors.New("Git worktree over SSH is unavailable for an HTTPS node")
 			} else if e := ssh.CreateTree(plan.Job.Host, plan.Repo, plan.Job.Dir, plan.Branch, plan.Host.IsPinned(plan.Repo)); e != nil {
 				return "", e
 			}

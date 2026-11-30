@@ -27,7 +27,7 @@ func TestCopyVerifiesNativeClipboard(t *testing.T) {
   -i) /bin/cat > "$SRV_TEST_CLIPBOARD";;
   -o) /bin/cat "$SRV_TEST_CLIPBOARD";;
 esac`)
-	text := "Я выделил это\nSecond line 界"
+	text := "Selected café text\nSecond line 界"
 	if err := Copy(text); err != nil {
 		t.Fatal(err)
 	}

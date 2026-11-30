@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION="${1:-2.0.0}"
+VERSION="${1:-2.1.0}"
 DESKTOP_BIN="${2:?usage: build-deb.sh VERSION DESKTOP_BIN CLI_BIN OUT_DEB}"
 CLI_BIN="${3:?usage: build-deb.sh VERSION DESKTOP_BIN CLI_BIN OUT_DEB}"
 OUT_DEB="${4:?usage: build-deb.sh VERSION DESKTOP_BIN CLI_BIN OUT_DEB}"

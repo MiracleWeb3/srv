@@ -79,7 +79,7 @@ func (m *engine) bar(f frame) {
 	if width >= 34 {
 		label := " ⊞ "
 		if width >= 68 {
-			label = " ⊞ Сетка "
+			label = " ⊞ Grid "
 		}
 		x = button(x, label, "grid", 0, control) + 1
 	}
@@ -91,11 +91,11 @@ func (m *engine) bar(f frame) {
 		status = m.message
 	}
 	if m.rename != nil {
-		status = "✎ Имя: " + string(m.rename.text) + "▏ (Enter / Esc)"
+		status = "✎ Name: " + string(m.rename.text) + "▏ (Enter / Esc)"
 	}
 	end := width
 	if m.activeTab().active() != nil && !m.showWizard && m.rename == nil {
-		label := " [📋 Копировать] "
+		label := " [📋 Copy] "
 		if end-x < ansi.StringWidth(label)+14 {
 			label = " [📋] "
 		}
@@ -324,7 +324,7 @@ func (m *engine) compose(f frame) {
 			}
 		}
 	} else if !m.showWizard && m.height > topBarHeight {
-		f.put(max(0, (m.width-25)/2), max(topBarHeight, m.height/2), "◆ SRV   Alt+P · Проекты", nil, nil)
+		f.put(max(0, (m.width-25)/2), max(topBarHeight, m.height/2), "◆ SRV   Alt+P · Projects", nil, nil)
 	}
 	if m.showWizard && m.wizard != nil {
 		m.paintWizard(f)

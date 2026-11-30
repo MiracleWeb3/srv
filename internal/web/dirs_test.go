@@ -19,16 +19,16 @@ func TestFoldersMissingSuggestAndCreate(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	moneyDir := filepath.Join(home, "Money", "Website")
-	if err := os.MkdirAll(moneyDir, 0o755); err != nil {
+	srvDir := filepath.Join(home, "Srv", "Website")
+	if err := os.MkdirAll(srvDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	h := newHub(config.Config{})
 	owner := viewer{role: "owner", id: "owner"}
 
-	// 1. Wrong casing ("money/website" vs "Money/Website") returns missing=true + suggestion + can_create=true.
-	req := httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("~/money/website"), nil)
+	// 1. Wrong casing ("srv/website" vs "Srv/Website") returns missing=true + suggestion + can_create=true.
+	req := httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("~/srv/website"), nil)
 	rec := httptest.NewRecorder()
 	h.folders(rec, req, owner)
 	if rec.Code != http.StatusOK {
@@ -41,20 +41,20 @@ func TestFoldersMissingSuggestAndCreate(t *testing.T) {
 	if !res.Missing || !res.CanCreate {
 		t.Fatalf("want missing=true can_create=true, got %+v", res)
 	}
-	if res.Suggestion != moneyDir {
-		t.Fatalf("suggestion = %q, want %q", res.Suggestion, moneyDir)
+	if res.Suggestion != srvDir {
+		t.Fatalf("suggestion = %q, want %q", res.Suggestion, srvDir)
 	}
 
-	// 2. Small typo ("Monee") also suggests "Money".
-	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("~/Monee"), nil)
+	// 2. Small typo ("Srvs") also suggests "Srv".
+	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("~/Srvs"), nil)
 	rec = httptest.NewRecorder()
 	h.folders(rec, req, owner)
 	var typo folderListing
 	if err := json.Unmarshal(rec.Body.Bytes(), &typo); err != nil {
 		t.Fatal(err)
 	}
-	if !typo.Missing || typo.Suggestion != filepath.Join(home, "Money") {
-		t.Fatalf("typo suggestion = %+v, want %q", typo, filepath.Join(home, "Money"))
+	if !typo.Missing || typo.Suggestion != filepath.Join(home, "Srv") {
+		t.Fatalf("typo suggestion = %+v, want %q", typo, filepath.Join(home, "Srv"))
 	}
 
 	// 3. Brand new folder inside allowed sandbox returns missing=true, empty suggestion, can_create=true.
@@ -113,9 +113,9 @@ func TestFoldersMissingSuggestAndCreate(t *testing.T) {
 	}
 
 	// 6. Worker typing wrong case of an allowed root gets suggestion with can_create=false.
-	allowedRoot := filepath.Join(home, "Money")
+	allowedRoot := filepath.Join(home, "Srv")
 	caseWorker := viewer{role: "team", id: "cw", policy: &GrantPolicy{AllowedDirs: []string{allowedRoot}}}
-	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape(filepath.Join(home, "money")), nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape(filepath.Join(home, "srv")), nil)
 	rec = httptest.NewRecorder()
 	h.folders(rec, req, caseWorker)
 	if rec.Code != http.StatusOK {
@@ -129,7 +129,7 @@ func TestFoldersMissingSuggestAndCreate(t *testing.T) {
 		t.Fatalf("case-mismatch allowed root = %+v, want suggestion=%q can_create=false", cwRes, allowedRoot)
 	}
 
-	// 7. Worker with home allowed typing "/" or "/Money/Website" gets a safe suggestion inside home.
+	// 7. Worker with home allowed typing "/" or "/Srv/Website" gets a safe suggestion inside home.
 	homeWorker := viewer{role: "team", id: "hw", policy: &GrantPolicy{}}
 	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("/"), nil)
 	rec = httptest.NewRecorder()
@@ -145,18 +145,18 @@ func TestFoldersMissingSuggestAndCreate(t *testing.T) {
 		t.Fatalf("worker root / = %+v, want missing=true suggestion=%q can_create=false", rootRes, home)
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("/money/website"), nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/dirs?host=local&path="+url.QueryEscape("/srv/website"), nil)
 	rec = httptest.NewRecorder()
 	h.folders(rec, req, homeWorker)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("worker /money/website status = %d, want 200 suggestion, body = %s", rec.Code, rec.Body.String())
+		t.Fatalf("worker /srv/website status = %d, want 200 suggestion, body = %s", rec.Code, rec.Body.String())
 	}
 	var subRes folderListing
 	if err := json.Unmarshal(rec.Body.Bytes(), &subRes); err != nil {
 		t.Fatal(err)
 	}
-	if !subRes.Missing || subRes.Suggestion != moneyDir || subRes.CanCreate {
-		t.Fatalf("worker /money/website = %+v, want missing=true suggestion=%q can_create=false", subRes, moneyDir)
+	if !subRes.Missing || subRes.Suggestion != srvDir || subRes.CanCreate {
+		t.Fatalf("worker /srv/website = %+v, want missing=true suggestion=%q can_create=false", subRes, srvDir)
 	}
 
 	// Protected host paths outside home without a matching home subdir remain 403.

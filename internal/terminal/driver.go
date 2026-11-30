@@ -52,7 +52,7 @@ func PaneID() int    { n, _ := strconv.Atoi(os.Getenv("SRV_PANE_ID")); return n 
 func Call(r Request) (Reply, error) {
 	var reply Reply
 	if Socket() == "" {
-		return reply, errors.New("команда доступна внутри рабочего пространства srv")
+		return reply, errors.New("command is only available inside the srv workspace")
 	}
 	conn, e := localipc.Dial(Socket(), time.Second)
 	if e != nil {

@@ -265,7 +265,7 @@ func (s *server) authenticate(w http.ResponseWriter, r *http.Request, key, pair 
 	}
 	deny := func() {
 		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(time.Until(a.until).Seconds())+1)))
-		http.Error(w, "Попробуйте позже", 429)
+		http.Error(w, "Try again later", 429)
 	}
 	if a.count >= 5 {
 		deny()
@@ -310,7 +310,7 @@ func (s *server) authenticate(w http.ResponseWriter, r *http.Request, key, pair 
 		if a.count >= 5 {
 			deny()
 		} else {
-			http.Error(w, "Неверный ключ", 401)
+			http.Error(w, "Invalid key", 401)
 		}
 		return
 	}
@@ -332,13 +332,13 @@ func (s *server) authenticate(w http.ResponseWriter, r *http.Request, key, pair 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if typ != "application/json" {
-		http.Error(w, "Ожидается JSON", 415)
+		http.Error(w, "JSON expected", 415)
 		return false
 	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 768<<10))
 	d.DisallowUnknownFields()
 	if d.Decode(v) != nil || d.Decode(new(any)) != io.EOF {
-		http.Error(w, "Некорректный JSON", 400)
+		http.Error(w, "Invalid JSON", 400)
 		return false
 	}
 	return true
@@ -402,7 +402,7 @@ func (s *server) handler(private bool) http.Handler {
 		if !private {
 			if route == "login" && r.Method == "POST" {
 				if !sameOrigin(r) {
-					http.Error(w, "Недопустимый источник", 403)
+					http.Error(w, "Invalid origin", 403)
 					return
 				}
 				s.login(w, r)
@@ -446,7 +446,7 @@ func (s *server) handler(private bool) http.Handler {
 		isFilesRoute := parts[0] == "files" && (len(parts) == 1 && (r.Method == http.MethodGet || r.Method == http.MethodDelete) ||
 			len(parts) == 2 && (((parts[1] == "download" && (r.Method == http.MethodGet || r.Method == http.MethodHead)) ||
 				((parts[1] == "preview" || parts[1] == "watch" || parts[1] == "hash") && r.Method == http.MethodGet)) ||
-				((parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write" || parts[1] == "upload-init" || parts[1] == "upload-commit" || parts[1] == "p2p-ticket") && r.Method == http.MethodPost) ||
+				((parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write" || parts[1] == "mkdir" || parts[1] == "upload-init" || parts[1] == "upload-commit" || parts[1] == "p2p-ticket") && r.Method == http.MethodPost) ||
 				(parts[1] == "upload-chunk" && r.Method == http.MethodPut) ||
 				(parts[1] == "upload-abort" && r.Method == http.MethodDelete)))
 		isStatsRoute := route == "system/stats" && r.Method == http.MethodGet && role == "owner"
@@ -482,11 +482,11 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		if !private && !hasBearer && (r.Method != "GET" || websocket.IsWebSocketUpgrade(r)) && !sameOrigin(r) {
-			http.Error(w, "Недопустимый источник", 403)
+			http.Error(w, "Invalid origin", 403)
 			return
 		}
 		if !private && (!authed || role == "team" && v.id == "") {
-			http.Error(w, "Войдите снова", 401)
+			http.Error(w, "Please sign in again", 401)
 			return
 		}
 		if v.role == "denied" {
@@ -506,7 +506,7 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		if v.policy != nil && v.policy.ReadOnly && (route == "sessions" || route == "dirs") && r.Method == http.MethodPost {
-			http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+			http.Error(w, "Read-only access", http.StatusForbidden)
 			return
 		}
 		if s.proxy != nil || s.ownerProxy != nil {
@@ -535,7 +535,7 @@ func (s *server) handler(private bool) http.Handler {
 				canInvite = false
 			}
 			if allowShell {
-				catalogAgents = append(catalogAgents, agents.Agent{ID: "shell", Name: "Обычный терминал"})
+				catalogAgents = append(catalogAgents, agents.Agent{ID: "shell", Name: "Shell terminal"})
 			}
 			jsonOut(w, map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite, "role": v.role, "isAdmin": v.role == "owner"})
 			return
@@ -569,11 +569,11 @@ func (s *server) handler(private bool) http.Handler {
 				var desktop *desktopLaunch
 				if v.policy != nil {
 					if v.policy.ReadOnly {
-						http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+						http.Error(w, "Read-only access", http.StatusForbidden)
 						return
 					}
 					if l.Host != "local" {
-						http.Error(w, "Сервер запрещён политикой доступа", http.StatusForbidden)
+						http.Error(w, "Server forbidden by access policy", http.StatusForbidden)
 						return
 					}
 					if l.Dir == "" {
@@ -586,7 +586,7 @@ func (s *server) handler(private bool) http.Handler {
 					home, err := os.UserHomeDir()
 					resolvedDir, ok := resolveAllowedPath(home, l.Dir, v.policy.AllowedDirs)
 					if err != nil || !ok {
-						http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+						http.Error(w, "Directory forbidden by access policy", http.StatusForbidden)
 						return
 					}
 					l.Dir = resolvedDir
@@ -689,7 +689,7 @@ func (s *server) handler(private bool) http.Handler {
 				return
 			}
 			if !s.h.setName(sess, name) {
-				http.Error(w, "сессия уже изменилась", 409)
+				http.Error(w, "session has already changed", 409)
 				return
 			}
 			s.notifyEvents()
@@ -706,7 +706,7 @@ func (s *server) handler(private bool) http.Handler {
 				return
 			}
 			if !s.h.setVisibility(sess, visibility.Shared) {
-				http.Error(w, "сессия уже изменилась", 409)
+				http.Error(w, "session has already changed", 409)
 				return
 			}
 			s.notifyEvents()
@@ -716,11 +716,11 @@ func (s *server) handler(private bool) http.Handler {
 				info := sess.status()
 				home, err := os.UserHomeDir()
 				if err != nil {
-					http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+					http.Error(w, "Directory forbidden by access policy", http.StatusForbidden)
 					return
 				}
 				if _, ok := resolveAllowedPath(home, info.Dir, v.policy.AllowedDirs); !ok {
-					http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+					http.Error(w, "Directory forbidden by access policy", http.StatusForbidden)
 					return
 				}
 				agentName := info.Agent
@@ -757,7 +757,7 @@ func (s *server) handler(private bool) http.Handler {
 			if revision := r.Header.Get("X-Srv-Revision"); in.Type == "prompt" && revision != "" {
 				info := sess.status()
 				if revision != info.Revision || (r.Header.Get("X-Srv-Shell") == "1") != info.Shell {
-					http.Error(w, "Терминал изменился. Промпт оставлен в очереди.", 409)
+					http.Error(w, "Terminal changed. Prompt kept in queue.", 409)
 					return
 				}
 			}
@@ -852,7 +852,7 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 		grantRetire = s.grants.RetireChan(vScope.id)
 		gr, ok := grantAllowed()
 		if !ok {
-			http.Error(w, "Войдите снова", 401)
+			http.Error(w, "Please sign in again", 401)
 			return
 		}
 		armExpire(gr)
@@ -944,7 +944,8 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	var frameSeq, ackedSeq uint64
 	var hasAck bool
 	const (
-		maxInFlight = 2
+		// Allows 60fps streaming over 400ms+ RTT links instead of stalling at 4fps.
+		maxInFlight = 24
 		ackWaitMax  = 2 * time.Second
 	)
 	drainAcks := func() {
@@ -1112,7 +1113,7 @@ func loopback(address string) error {
 	ip := net.ParseIP(h)
 	port, e := strconv.Atoi(p)
 	if e != nil || port < 1 || port > 65535 || ip == nil || !ip.IsLoopback() {
-		return errors.New("--listen должен быть числовым loopback-адресом с портом")
+		return errors.New("--listen must be a numeric loopback address with port")
 	}
 	return nil
 }

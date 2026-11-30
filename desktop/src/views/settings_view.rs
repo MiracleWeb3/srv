@@ -78,6 +78,7 @@ pub fn render_settings_view(
                 )
                 .child(
                     div()
+                        .id("settings-done-btn")
                         .px(theme::s(12.0))
                         .py(theme::s(4.0))
                         .rounded(theme::s(6.0))
@@ -85,6 +86,7 @@ pub fn render_settings_view(
                         .border_1()
                         .border_color(theme::border_strong())
                         .hover(|el| el.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
+                        .active(|s| s.opacity(0.75))
                         .text_size(theme::st(11.5))
                         .text_color(theme::ink_primary())
                         .cursor_pointer()
@@ -367,11 +369,13 @@ pub fn render_settings_view(
                                         .when(is_applied, |row| {
                                             row.child(
                                                 div()
+                                                    .id("settings-restart-update-btn")
                                                     .px(theme::s(12.0))
                                                     .py(theme::s(5.0))
                                                     .rounded(theme::s(6.0))
                                                     .bg(theme::btn_primary_bg())
                                                     .hover(|st| st.bg(theme::btn_primary_hover()))
+                                                    .active(|s| s.opacity(0.75))
                                                     .text_size(theme::st(11.5))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::btn_primary_fg())
@@ -385,6 +389,7 @@ pub fn render_settings_view(
                                         })
                                         .child(
                                             div()
+                                                .id("settings-check-update-btn")
                                                 .px(theme::s(12.0))
                                                 .py(theme::s(5.0))
                                                 .rounded(theme::s(6.0))
@@ -392,6 +397,7 @@ pub fn render_settings_view(
                                                 .border_1()
                                                 .border_color(theme::border_strong())
                                                 .hover(|st| st.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
+                                                .active(|s| s.opacity(0.75))
                                                 .text_size(theme::st(11.5))
                                                 .text_color(theme::ink_primary())
                                                 .cursor_pointer()
@@ -726,7 +732,7 @@ fn stepper_row(
                 .flex()
                 .items_center()
                 .gap(theme::s(6.0))
-                .child(step_btn("−", on_minus))
+                .child(step_btn(label, "−", on_minus))
                 .child(
                     div()
                         .min_w(theme::s(68.0))
@@ -743,19 +749,21 @@ fn stepper_row(
                         .text_color(theme::ink_bright())
                         .child(SharedString::from(value)),
                 )
-                .child(step_btn("+", on_plus))
+                .child(step_btn(label, "+", on_plus))
                 .when_some(on_reset, |row, cb| {
-                    row.child(step_btn("Reset", move |w, cx| cb(w, cx)))
+                    row.child(step_btn(label, "Reset", move |w, cx| cb(w, cx)))
                 }),
         )
         .into_any_element()
 }
 
 fn step_btn(
+    scope: &'static str,
     label: &'static str,
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
+        .id(SharedString::from(format!("step-{scope}-{label}")))
         .px(theme::s(10.0))
         .py(theme::s(4.0))
         .rounded(theme::s(6.0))
@@ -763,6 +771,7 @@ fn step_btn(
         .border_1()
         .border_color(theme::border_strong())
         .hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
+        .active(|s| s.opacity(0.75))
         .text_size(theme::st(11.5))
         .text_color(theme::ink_primary())
         .cursor_pointer()
@@ -802,6 +811,7 @@ fn choice_row(
                     let cb = on_pick.clone();
                     let val_s = (*val).to_string();
                     div()
+                        .id(SharedString::from(format!("choice-{label}-{val}")))
                         .px(theme::s(10.0))
                         .py(theme::s(4.0))
                         .rounded(theme::s(6.0))
@@ -823,6 +833,7 @@ fn choice_row(
                                 s.bg(theme::bg_input_hover())
                             }
                         })
+                        .active(|s| s.opacity(0.75))
                         .text_size(theme::st(11.5))
                         .text_color(if active {
                             theme::ink_bright()
@@ -873,6 +884,7 @@ fn toggle_row(
         )
         .child(
             div()
+                .id(SharedString::from(format!("toggle-{label}")))
                 .px(theme::s(12.0))
                 .py(theme::s(4.5))
                 .rounded(theme::s(6.0))
@@ -894,6 +906,7 @@ fn toggle_row(
                         s.bg(theme::bg_input_hover())
                     }
                 })
+                .active(|s| s.opacity(0.75))
                 .text_size(theme::st(11.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if enabled {

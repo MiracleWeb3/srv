@@ -58,7 +58,7 @@ func TestSessionNamingCreateRenameRestartAndReadOnly(t *testing.T) {
 	}
 
 	// 1. Create session with initial name.
-	w := call(http.MethodPost, "api/sessions", Launch{Host: "local", Dir: dir, Agent: "Probe", Name: "  фикс авторизации  "}, cfg.Key)
+	w := call(http.MethodPost, "api/sessions", Launch{Host: "local", Dir: dir, Agent: "Probe", Name: "  auth fix  "}, cfg.Key)
 	if w.Code != http.StatusOK {
 		t.Fatalf("create named session = %d: %s", w.Code, w.Body.String())
 	}
@@ -67,7 +67,7 @@ func TestSessionNamingCreateRenameRestartAndReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { h.remove(created.ID) })
-	if created.Name != "фикс авторизации" {
+	if created.Name != "auth fix" {
 		t.Fatalf("created.Name = %q, want trimmed name", created.Name)
 	}
 
@@ -75,12 +75,12 @@ func TestSessionNamingCreateRenameRestartAndReadOnly(t *testing.T) {
 	if w := call(http.MethodPost, "api/sessions/"+created.ID+"/name", map[string]string{"name": "bad\x1bname"}, cfg.Key); w.Code != http.StatusBadRequest {
 		t.Fatalf("control char rename = %d, want 400", w.Code)
 	}
-	if w := call(http.MethodPost, "api/sessions/"+created.ID+"/name", map[string]string{"name": strings.Repeat("а", 81)}, cfg.Key); w.Code != http.StatusBadRequest {
+	if w := call(http.MethodPost, "api/sessions/"+created.ID+"/name", map[string]string{"name": strings.Repeat("a", 81)}, cfg.Key); w.Code != http.StatusBadRequest {
 		t.Fatalf("81-rune rename = %d, want 400", w.Code)
 	}
 
 	// 3. Rename succeeds and appears in session list.
-	w = call(http.MethodPost, "api/sessions/"+created.ID+"/name", map[string]string{"name": "релиз v2"}, cfg.Key)
+	w = call(http.MethodPost, "api/sessions/"+created.ID+"/name", map[string]string{"name": "release v2"}, cfg.Key)
 	if w.Code != http.StatusOK {
 		t.Fatalf("rename = %d: %s", w.Code, w.Body.String())
 	}
@@ -88,8 +88,8 @@ func TestSessionNamingCreateRenameRestartAndReadOnly(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &renamed); err != nil {
 		t.Fatal(err)
 	}
-	if renamed.Name != "релиз v2" {
-		t.Fatalf("renamed.Name = %q, want релиз v2", renamed.Name)
+	if renamed.Name != "release v2" {
+		t.Fatalf("renamed.Name = %q, want release v2", renamed.Name)
 	}
 
 	// 4. Share session, verify read-only worker cannot rename it.
@@ -109,8 +109,8 @@ func TestSessionNamingCreateRenameRestartAndReadOnly(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &restarted); err != nil {
 		t.Fatal(err)
 	}
-	if restarted.Name != "релиз v2" {
-		t.Fatalf("restarted.Name = %q, want preserved name релиз v2", restarted.Name)
+	if restarted.Name != "release v2" {
+		t.Fatalf("restarted.Name = %q, want preserved name release v2", restarted.Name)
 	}
 
 	// 6. Empty string clears custom name.

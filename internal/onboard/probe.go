@@ -124,7 +124,7 @@ func DeriveAlias(target string) string {
 func sshTargetArgs(target string) ([]string, error) {
 	target = strings.TrimSpace(target)
 	if target == "" || !config.Valid(target) || strings.HasPrefix(target, "-") {
-		return nil, errors.New("укажите корректный SSH-адрес (user@host[:port] или алиас)")
+		return nil, errors.New("specify a valid SSH address (user@host[:port] or alias)")
 	}
 	userPart, hostPart, hasUser := strings.Cut(target, "@")
 	if !hasUser {
@@ -232,27 +232,27 @@ func ParseProbeOutput(raw, target, alias string) (ProbeResult, error) {
 
 	if res.Kernel != "Linux" {
 		res.Recommended = "ssh-only"
-		res.Warnings = append(res.Warnings, "Полный HTTPS-узел с изоляцией воркеров поддерживается только на Linux")
+		res.Warnings = append(res.Warnings, "Full HTTPS node with worker isolation is supported on Linux only")
 	} else if res.Arch != "amd64" && res.Arch != "arm64" {
 		res.Recommended = "ssh-only"
-		res.Warnings = append(res.Warnings, fmt.Sprintf("Архитектура %q не поддерживается готовыми сборками srv", res.Arch))
+		res.Warnings = append(res.Warnings, fmt.Sprintf("Architecture %q is not supported by prebuilt srv binaries", res.Arch))
 	} else if res.HasSudo && res.HasSystemd {
 		res.Recommended = "full-node"
 		if !res.HasCaddy {
-			res.Warnings = append(res.Warnings, "Caddy не установлен — может быть установлен автоматически для HTTPS")
+			res.Warnings = append(res.Warnings, "Caddy is not installed — can be installed automatically for HTTPS")
 		}
 		if !res.PortsWebFree {
-			res.Warnings = append(res.Warnings, "Порты 80/443 заняты другим процессом — проверьте обратный прокси")
+			res.Warnings = append(res.Warnings, "Ports 80/443 are in use by another process — check your reverse proxy")
 		}
 		if !res.HasNft || !res.HasSetfacl {
-			res.Warnings = append(res.Warnings, "Для изоляции воркеров понадобятся пакеты nftables и acl (setfacl)")
+			res.Warnings = append(res.Warnings, "Worker isolation requires nftables and acl (setfacl) packages")
 		}
 	} else if res.HasUserSystemd {
 		res.Recommended = "user-node"
-		res.Warnings = append(res.Warnings, "Нет прав root/sudo — изоляция воркеров недоступна, будет настроен личный режим")
+		res.Warnings = append(res.Warnings, "No root/sudo privileges — worker isolation unavailable, personal mode will be configured")
 	} else {
 		res.Recommended = "ssh-only"
-		res.Warnings = append(res.Warnings, "systemd недоступен — сервер будет подключён в режиме SSH-сессий")
+		res.Warnings = append(res.Warnings, "systemd unavailable — server will be connected in SSH-only session mode")
 	}
 
 	_, res.Plan = BuildPlan(res, InstallRequest{Mode: "auto", InstallPackages: true})
@@ -274,8 +274,8 @@ func ResolveMode(p ProbeResult, requested string) string {
 func BuildPlan(p ProbeResult, req InstallRequest) (string, []StepPlan) {
 	mode := ResolveMode(p, req.Mode)
 	steps := []StepPlan{
-		{ID: "ssh-config", Label: "Регистрация SSH-алиаса", Description: "Записать хост в ~/.ssh/srv-hosts.conf для быстрого доступа", Enabled: true},
-		{ID: "binary", Label: fmt.Sprintf("Установка srv (linux/%s)", p.Arch), Description: "Скачать/загрузить бинарник srv с проверкой SHA-256", Enabled: true},
+		{ID: "ssh-config", Label: "Register SSH alias", Description: "Write host entry to ~/.ssh/srv-hosts.conf for quick access", Enabled: true},
+		{ID: "binary", Label: fmt.Sprintf("Install srv (linux/%s)", p.Arch), Description: "Download/upload srv binary with SHA-256 verification", Enabled: true},
 	}
 	switch mode {
 	case "full-node":
@@ -293,8 +293,8 @@ func BuildPlan(p ProbeResult, req InstallRequest) (string, []StepPlan) {
 			}
 			steps = append(steps, StepPlan{
 				ID:          "packages",
-				Label:       "Установка пакетов: " + strings.Join(missing, ", "),
-				Description: "Через системный пакетный менеджер (apt/dnf/pacman)",
+				Label:       "Install packages: " + strings.Join(missing, ", "),
+				Description: "Via system package manager (apt/dnf/pacman)",
 				Optional:    true,
 				Enabled:     req.InstallPackages,
 			})
@@ -304,18 +304,18 @@ func BuildPlan(p ProbeResult, req InstallRequest) (string, []StepPlan) {
 			domain = "srv." + p.PublicIP + ".sslip.io"
 		}
 		steps = append(steps,
-			StepPlan{ID: "bootstrap", Label: "Настройка HTTPS-узла и воркеров", Description: "Службы srv-personal, srv-public, srv-worker@.service, nftables и Caddy (" + domain + ")", Enabled: true},
-			StepPlan{ID: "register", Label: "Подключение в config.yaml", Description: "Сохранить URL и owner-токен узла (0600) и проверить /api/catalog", Enabled: true},
+			StepPlan{ID: "bootstrap", Label: "Configure HTTPS node and workers", Description: "Services srv-personal, srv-public, srv-worker@.service, nftables, and Caddy (" + domain + ")", Enabled: true},
+			StepPlan{ID: "register", Label: "Register in config.yaml", Description: "Save node URL and owner token (0600) and verify /api/catalog", Enabled: true},
 		)
 	case "user-node":
 		steps = append(steps,
-			StepPlan{ID: "user-daemon", Label: "Запуск пользовательского демона сессий", Description: "Установить ~/.local/bin/srv и проверить srv session list", Enabled: true},
-			StepPlan{ID: "register", Label: "Сохранение сервера в config.yaml", Description: "Добавить сервер в локальный пульт в пользовательском режиме", Enabled: true},
+			StepPlan{ID: "user-daemon", Label: "Start user session daemon", Description: "Install ~/.local/bin/srv and verify srv session list", Enabled: true},
+			StepPlan{ID: "register", Label: "Save server to config.yaml", Description: "Add server to local panel in user mode", Enabled: true},
 		)
 	default:
 		steps = append(steps,
-			StepPlan{ID: "verify-ssh", Label: "Проверка сессий по SSH", Description: "Проверить работу ~/.local/bin/srv session list по SSH", Enabled: true},
-			StepPlan{ID: "register", Label: "Сохранение сервера в config.yaml", Description: "Добавить сервер в локальный пульт в режиме SSH", Enabled: true},
+			StepPlan{ID: "verify-ssh", Label: "Verify SSH sessions", Description: "Verify ~/.local/bin/srv session list over SSH", Enabled: true},
+			StepPlan{ID: "register", Label: "Save server to config.yaml", Description: "Add server to local panel in SSH mode", Enabled: true},
 		)
 	}
 	return mode, steps

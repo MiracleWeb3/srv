@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::*, px, Animation, AnimationExt, AnyElement, Context, Entity, MouseButton,
-    SharedString, Window,
+    canvas, div, fill, point, prelude::*, px, size, Animation, AnimationExt, AnyElement, Bounds,
+    Context, Entity, MouseButton, SharedString, Window,
 };
 use qrcode::{Color as QrColor, QrCode};
 use std::collections::{BTreeSet, HashMap};
@@ -11,6 +11,7 @@ use crate::config::Server;
 use crate::icons;
 use crate::theme;
 use crate::views::text_input::TextInput;
+use crate::views::tooltip;
 
 pub struct AccessModalState {
     pub open: bool,
@@ -484,6 +485,7 @@ fn render_worker_card(
                 )
                 .child(
                     div()
+                        .id(SharedString::from(format!("grant-acts-{}", gr.id)))
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -721,6 +723,7 @@ fn render_worker_card(
                             )
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("grant-sess-acts-{}", sess.id)))
                                     .flex()
                                     .gap(theme::s(5.0))
                                     .child(card_btn("Open", true, move |w, cx| {
@@ -745,9 +748,11 @@ fn render_worker_card(
         })
 }
 
-/// Renders native GPUI QR code matrix + 1-click copy buttons for invite links & commands.
+/// Renders native GPUI canvas QR code (ISO 4-module quiet zone, exact square pixels)
+/// + full-width non-clipping 1-click copy rows for invite links & commands.
 pub fn render_invite_qr_modal(
     grant: &GrantView,
+    copied_key: Option<&str>,
     on_copy: impl Fn(String, String, &mut Window, &mut gpui::App) + 'static + Clone,
     on_close: impl Fn(&mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
@@ -774,11 +779,13 @@ pub fn render_invite_qr_modal(
         .on_mouse_down(MouseButton::Left, move |_, w, cx| close_bg(w, cx))
         .child(
             div()
-                .w(theme::s(620.0))
+                .w(theme::s(740.0))
+                .max_w(gpui::relative(0.92))
                 .bg(theme::bg_canvas())
                 .border_1()
                 .border_color(theme::border_widget())
                 .rounded(theme::s(12.0))
+                .shadow_lg()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -798,9 +805,13 @@ pub fn render_invite_qr_modal(
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(8.0))
+                                .min_w_0()
+                                .overflow_hidden()
                                 .child(icons::icon(icons::PERSON, 15.0, theme::accent_link()))
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
                                         .text_size(theme::st(13.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::ink_bright())
@@ -809,13 +820,16 @@ pub fn render_invite_qr_modal(
                         )
                         .child(
                             div()
-                                .w(theme::s(24.0))
-                                .h(theme::s(24.0))
+                                .id("qr-close-btn")
+                                .w(theme::s(26.0))
+                                .h(theme::s(26.0))
                                 .rounded(theme::s(6.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip("Close", Some("Esc")))
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                     cx.stop_propagation();
@@ -826,52 +840,179 @@ pub fn render_invite_qr_modal(
                 )
                 .child(
                     div()
-                        .p(theme::s(16.0))
+                        .p(theme::s(18.0))
                         .flex()
-                        .gap(theme::s(16.0))
+                        .gap(theme::s(18.0))
                         .items_start()
-                        .child(qr_el)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(theme::s(6.0))
+                                .child(qr_el)
+                                .child(
+                                    div()
+                                        .text_size(theme::st(10.5))
+                                        .text_color(theme::ink_muted())
+                                        .child("Scan with phone camera"),
+                                ),
+                        )
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(theme::s(10.0))
-                                .children(rows.into_iter().map(|(label, val)| {
-                                    let cb = on_copy.clone();
-                                    let lbl = label.to_string();
-                                    let v = val.clone();
+                                .gap(theme::s(11.0))
+                                .children(rows.into_iter().enumerate().map(|(ridx, (label, val))| {
+                                    let is_copied = copied_key == Some(label);
+                                    let cb_btn = on_copy.clone();
+                                    let cb_box = on_copy.clone();
+                                    let lbl_btn = label.to_string();
+                                    let lbl_box = label.to_string();
+                                    let v_btn = val.clone();
+                                    let v_box = val.clone();
                                     div()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(theme::s(3.0))
+                                        .gap(theme::s(4.0))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
+                                                .gap(theme::s(8.0))
                                                 .child(
                                                     div()
                                                         .text_size(theme::st(11.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme::ink_secondary())
                                                         .child(label),
                                                 )
-                                                .child(card_btn("Copy", true, move |w, cx| {
-                                                    cb(lbl.clone(), v.clone(), w, cx);
-                                                })),
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "qr-copy-btn-{ridx}"
+                                                        )))
+                                                        .px(theme::s(10.0))
+                                                        .py(theme::s(3.0))
+                                                        .rounded(theme::s(6.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(theme::s(4.0))
+                                                        .bg(if is_copied {
+                                                            theme::ready_tint()
+                                                        } else {
+                                                            theme::btn_primary_bg()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_copied {
+                                                            theme::ready()
+                                                        } else {
+                                                            theme::btn_primary_bg()
+                                                        })
+                                                        .hover(move |s| {
+                                                            if is_copied {
+                                                                s.bg(theme::ready_tint())
+                                                            } else {
+                                                                s.bg(theme::btn_primary_hover())
+                                                            }
+                                                        })
+                                                        .active(|s| s.opacity(0.78))
+                                                        .tooltip(tooltip::tip(
+                                                            format!("Copy {label}"),
+                                                            None,
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .text_size(theme::st(11.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if is_copied {
+                                                            theme::ready()
+                                                        } else {
+                                                            theme::btn_primary_fg()
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb_btn(
+                                                                    lbl_btn.clone(),
+                                                                    v_btn.clone(),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )
+                                                        .child(icons::icon(
+                                                            if is_copied {
+                                                                icons::CHECK
+                                                            } else {
+                                                                icons::COPY
+                                                            },
+                                                            11.5,
+                                                            if is_copied {
+                                                                theme::ready()
+                                                            } else {
+                                                                theme::btn_primary_fg()
+                                                            },
+                                                        ))
+                                                        .child(if is_copied {
+                                                            "Copied"
+                                                        } else {
+                                                            "Copy"
+                                                        }),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .px(theme::s(8.0))
-                                                .py(theme::s(5.0))
+                                                .id(SharedString::from(format!(
+                                                    "qr-copy-box-{ridx}"
+                                                )))
+                                                .w_full()
+                                                .min_w_0()
+                                                .px(theme::s(9.0))
+                                                .py(theme::s(6.0))
                                                 .rounded(theme::s(6.0))
-                                                .bg(theme::bg_canvas())
+                                                .bg(theme::bg_rail())
                                                 .border_1()
-                                                .border_color(theme::border_subtle())
+                                                .border_color(if is_copied {
+                                                    theme::ready()
+                                                } else {
+                                                    theme::border_strong()
+                                                })
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_elevated())
+                                                        .border_color(theme::accent())
+                                                })
+                                                .active(|s| s.opacity(0.8))
+                                                .tooltip(tooltip::tip(
+                                                    "Click to copy command",
+                                                    None,
+                                                ))
+                                                .cursor_pointer()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .font_family(theme::mono_font_family())
                                                 .text_size(theme::st(10.5))
                                                 .text_color(theme::ink_primary())
-                                                .overflow_hidden()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_, w, cx| {
+                                                        cx.stop_propagation();
+                                                        cb_box(
+                                                            lbl_box.clone(),
+                                                            v_box.clone(),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )
                                                 .child(SharedString::from(val)),
                                         )
                                 })),
@@ -886,13 +1027,41 @@ pub fn render_invite_qr_modal(
         .into_any_element()
 }
 
+pub fn qr_layout_metrics(module_count: usize) -> (f32, f32, f32) {
+    let cell_px = (188.0 / (module_count.max(1) as f32)).floor().clamp(3.0, 6.0);
+    // ISO/IEC 18004 requires a 4-module white quiet zone around the QR matrix.
+    let quiet_px = cell_px * 4.0;
+    let total_px = (module_count as f32) * cell_px + quiet_px * 2.0;
+    (cell_px, quiet_px, total_px)
+}
+
 fn build_native_qr_element(data: &str) -> AnyElement {
+    if data.trim().is_empty() {
+        return div()
+            .w(px(200.0))
+            .h(px(200.0))
+            .flex_shrink_0()
+            .bg(theme::bg_rail())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.0))
+            .text_color(theme::ink_muted())
+            .child("Invite URL empty")
+            .into_any_element();
+    }
     let Ok(code) = QrCode::new(data.as_bytes()) else {
         return div()
-            .w(px(160.0))
-            .h(px(160.0))
-            .bg(theme::bg_canvas())
-            .rounded(px(6.0))
+            .w(px(200.0))
+            .h(px(200.0))
+            .flex_shrink_0()
+            .bg(theme::bg_rail())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .rounded(px(8.0))
             .flex()
             .items_center()
             .justify_center()
@@ -902,28 +1071,50 @@ fn build_native_qr_element(data: &str) -> AnyElement {
             .into_any_element();
     };
     let width = code.width();
-    let colors = code.to_colors();
-    let cell_px = (172.0 / (width as f32)).floor().clamp(3.0, 6.0);
+    let dark_cells: Vec<bool> = code
+        .to_colors()
+        .into_iter()
+        .map(|c| c == QrColor::Dark)
+        .collect();
+    let (cell_px, quiet_px, total_px) = qr_layout_metrics(width);
 
     div()
-        .p(px(10.0))
-        .rounded(px(6.0))
+        .w(px(total_px))
+        .h(px(total_px))
+        .flex_shrink_0()
+        .rounded(px(8.0))
+        .overflow_hidden()
         .bg(gpui::rgb(0xFFFFFF))
-        .flex()
-        .flex_col()
-        .children((0..width).map(|y| {
-            div().flex().flex_row().children((0..width).map(|x| {
-                let dark = colors[y * width + x] == QrColor::Dark;
-                div()
-                    .w(px(cell_px))
-                    .h(px(cell_px))
-                    .bg(if dark {
-                        gpui::rgb(0x0B0C0E)
-                    } else {
-                        gpui::rgb(0xFFFFFF)
-                    })
-            }))
-        }))
+        .child(
+            canvas(
+                move |_, _, _| (),
+                move |bounds, _, window, _cx| {
+                    window.paint_quad(fill(bounds, gpui::rgb(0xFFFFFF)));
+                    let ox = bounds.origin.x + px(quiet_px);
+                    let oy = bounds.origin.y + px(quiet_px);
+                    let dark = gpui::rgb(0x000000);
+                    for y in 0..width {
+                        let mut x = 0;
+                        while x < width {
+                            if !dark_cells[y * width + x] {
+                                x += 1;
+                                continue;
+                            }
+                            let start = x;
+                            while x < width && dark_cells[y * width + x] {
+                                x += 1;
+                            }
+                            let rect = Bounds::new(
+                                point(ox + px(start as f32 * cell_px), oy + px(y as f32 * cell_px)),
+                                size(px((x - start) as f32 * cell_px), px(cell_px)),
+                            );
+                            window.paint_quad(fill(rect, dark));
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
         .into_any_element()
 }
 
@@ -1590,6 +1781,7 @@ fn card_btn(
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
+        .id(SharedString::from(format!("card-btn-{label}")))
         .px(theme::s(10.0))
         .py(theme::s(4.0))
         .rounded(theme::s(6.0))
@@ -1623,6 +1815,7 @@ fn card_btn(
                 s.bg(theme::bg_input_hover()).text_color(theme::ink_bright())
             }
         })
+        .active(|s| s.opacity(0.78))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
             cx.stop_propagation();
@@ -1636,6 +1829,7 @@ fn danger_btn(
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
+        .id(SharedString::from(format!("danger-btn-{label}")))
         .px(theme::s(10.0))
         .py(theme::s(4.0))
         .rounded(theme::s(6.0))
@@ -1646,10 +1840,25 @@ fn danger_btn(
         .text_size(theme::st(11.5))
         .text_color(theme::danger())
         .hover(|s| s.bg(theme::danger()).text_color(theme::ink_bright()))
+        .active(|s| s.opacity(0.78))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
             cx.stop_propagation();
             on_click(w, cx);
         })
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_metrics_enforce_iso_four_module_quiet_zone() {
+        let code = QrCode::new(b"https://srv.95.133.236.222.sslip.io/?key=0123456789abcdef0123456789abcdef").unwrap();
+        let (cell, quiet, total) = qr_layout_metrics(code.width());
+        assert!(cell >= 3.0 && cell == cell.floor());
+        assert_eq!(quiet, cell * 4.0);
+        assert_eq!(total, code.width() as f32 * cell + quiet * 2.0);
+    }
 }

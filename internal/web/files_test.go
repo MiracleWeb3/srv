@@ -449,3 +449,120 @@ func TestFilesChunkedUploadAndQuicP2P(t *testing.T) {
 		t.Fatalf("p2p chunk bytes mismatch")
 	}
 }
+
+func TestFilesMkdirAndRecursiveDelete(t *testing.T) {
+	allowed := t.TempDir()
+	outside := t.TempDir()
+
+	store, err := NewGrantStore(filepath.Join(t.TempDir(), "grants.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Upsert(Grant{
+		ID:           "worker1",
+		Status:       "active",
+		Token:        "worker1-token-1234567890ab",
+		AllowWeb:     true,
+		AllowDesktop: true,
+		AllowedDirs:  []string{allowed},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Upsert(Grant{
+		ID:           "ro1",
+		Status:       "active",
+		Token:        "ro1-token-1234567890abcdef",
+		ReadOnly:     true,
+		AllowWeb:     true,
+		AllowDesktop: true,
+		AllowedDirs:  []string{allowed},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := settings{Domain: "example.test", Path: "panel", Key: "owner-secret-key-12345", Signing: "signing-secret-files-test-123456"}
+	s := &server{cfg: cfg, h: newHub(config.Config{}), grants: store, failures: map[string]attempt{}, worker: true}
+	handler := s.handler(false)
+
+	call := func(method, route string, body any, token string) *httptest.ResponseRecorder {
+		t.Helper()
+		var reader io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		}
+		r := httptest.NewRequest(method, "https://"+cfg.Domain+"/"+route, reader)
+		r.Header.Set("Authorization", "Bearer "+token)
+		if body != nil {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+
+	nested := filepath.Join(allowed, "sub", "deep")
+
+	// Read-only viewer cannot mkdir.
+	if w := call(http.MethodPost, "api/files/mkdir", map[string]string{"path": nested}, "ro1-token-1234567890abcdef"); w.Code != http.StatusForbidden {
+		t.Fatalf("read-only mkdir = %d, want 403", w.Code)
+	}
+	// Worker cannot mkdir outside AllowedDirs or in protected system paths.
+	if w := call(http.MethodPost, "api/files/mkdir", map[string]string{"path": filepath.Join(outside, "nope")}, "worker1-token-1234567890ab"); w.Code != http.StatusForbidden {
+		t.Fatalf("outside mkdir = %d, want 403", w.Code)
+	}
+	if w := call(http.MethodPost, "api/files/mkdir", map[string]string{"path": "/etc/srv-forbidden"}, cfg.Key); w.Code != http.StatusForbidden {
+		t.Fatalf("protected mkdir = %d, want 403", w.Code)
+	}
+
+	// Worker can mkdir nested directories inside allowed dir.
+	w := call(http.MethodPost, "api/files/mkdir", map[string]string{"path": nested}, "worker1-token-1234567890ab")
+	if w.Code != http.StatusOK {
+		t.Fatalf("mkdir = %d: %s", w.Code, w.Body.String())
+	}
+	var mkResp struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &mkResp); err != nil || mkResp.Path != nested {
+		t.Fatalf("mkdir response = %+v err=%v", mkResp, err)
+	}
+	if st, err := os.Stat(nested); err != nil || !st.IsDir() {
+		t.Fatalf("expected created directory %q: err=%v", nested, err)
+	}
+
+	// Put a file inside the directory so non-recursive DELETE fails and recursive=1 succeeds.
+	parentDir := filepath.Join(allowed, "sub")
+	if err := os.WriteFile(filepath.Join(nested, "child.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if w := call(http.MethodDelete, "api/files?path="+url.QueryEscape(parentDir), nil, "worker1-token-1234567890ab"); w.Code == http.StatusNoContent {
+		t.Fatalf("non-recursive delete of non-empty dir unexpectedly succeeded")
+	}
+	// Read-only viewer cannot recursive delete; root/home/protected paths remain blocked.
+	if w := call(http.MethodDelete, "api/files?path="+url.QueryEscape(parentDir)+"&recursive=1", nil, "ro1-token-1234567890abcdef"); w.Code != http.StatusForbidden {
+		t.Fatalf("read-only recursive delete = %d, want 403", w.Code)
+	}
+	if w := call(http.MethodDelete, "api/files?path="+url.QueryEscape("/")+"&recursive=1", nil, cfg.Key); w.Code != http.StatusForbidden {
+		t.Fatalf("root recursive delete = %d, want 403", w.Code)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if w := call(http.MethodDelete, "api/files?path="+url.QueryEscape(home)+"&recursive=1", nil, cfg.Key); w.Code != http.StatusForbidden {
+			t.Fatalf("home recursive delete = %d, want 403", w.Code)
+		}
+	}
+	if w := call(http.MethodDelete, "api/files?path="+url.QueryEscape("/etc")+"&recursive=1", nil, cfg.Key); w.Code != http.StatusForbidden {
+		t.Fatalf("protected recursive delete = %d, want 403", w.Code)
+	}
+
+	// Recursive delete removes non-empty directory cleanly.
+	if w := call(http.MethodDelete, "api/files?path="+url.QueryEscape(parentDir)+"&recursive=1", nil, "worker1-token-1234567890ab"); w.Code != http.StatusNoContent {
+		t.Fatalf("recursive delete = %d: %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(parentDir); !os.IsNotExist(err) {
+		t.Fatalf("expected %q to be removed, stat err=%v", parentDir, err)
+	}
+	// Deleting a non-existent path with recursive=1 returns 404.
+	if w := call(http.MethodDelete, "api/files?path="+url.QueryEscape(parentDir)+"&recursive=1", nil, "worker1-token-1234567890ab"); w.Code != http.StatusNotFound {
+		t.Fatalf("recursive delete missing = %d, want 404", w.Code)
+	}
+}

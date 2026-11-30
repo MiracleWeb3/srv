@@ -796,6 +796,43 @@ impl NodeClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn rename_file(&self, from: &str, to: &str) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            from: &'a str,
+            to: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.url("/api/files/rename"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body { from, to })
+            .send()
+            .await?;
+        Self::check_error(resp).await?;
+        Ok(())
+    }
+
+    pub async fn create_dir(&self, host: &str, path: &str) -> Result<FolderListing> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            host: &'a str,
+            path: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.url("/api/dirs"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body {
+                host: if host.is_empty() { "local" } else { host },
+                path,
+            })
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn delete_file(&self, path: &str) -> Result<()> {
         let mut url = Url::parse(&self.url("/api/files"))?;
         url.query_pairs_mut().append_pair("path", path);
@@ -1108,10 +1145,8 @@ impl NodeClient {
                                                 if frame.r#type == "ping" {
                                                     continue;
                                                 }
-                                                if frame.seq > 0 {
-                                                    let ack = format!(r#"{{"type":"ack","text":"{}"}}"#, frame.seq);
-                                                    let _ = write.send(Message::Text(ack.into())).await;
-                                                }
+                                                // Omit per-frame acks on healthy streams: servers with maxInFlight=2
+                                                // stall 500ms-RTT harnesses (e.g. Claude Code) down to ~4fps once acks start.
                                                 let exited = frame.exited;
                                                 if ev_tx.send(TerminalStreamEvent::Frame(frame)).is_err() {
                                                     should_stop = true;
@@ -1312,36 +1347,27 @@ pub enum OnboardOutput {
     Finished(Result<(), String>),
 }
 
-/// Invokes the local `srv add-server` CLI cleanly without duplicating Go onboarding logic.
-pub fn spawn_add_server(
+fn redact_invite_url(url: &str) -> String {
+    if let Some(idx) = url.find(['?', '#']) {
+        format!("{}?key=***", &url[..idx])
+    } else {
+        url.to_string()
+    }
+}
+
+fn spawn_srv_cli(
     rt: &tokio::runtime::Handle,
-    target: String,
-    alias: String,
-    domain: String,
-    mode: String,
+    args: Vec<String>,
+    display_args: Vec<String>,
+    subcmd_label: &'static str,
 ) -> mpsc::UnboundedReceiver<OnboardOutput> {
     let (tx, rx) = mpsc::unbounded_channel();
     rt.spawn(async move {
         let bin = find_srv_binary();
-        let mut args = vec!["add-server".to_string()];
-        if !alias.trim().is_empty() {
-            args.push("--alias".into());
-            args.push(alias.trim().into());
-        }
-        if !domain.trim().is_empty() {
-            args.push("--domain".into());
-            args.push(domain.trim().into());
-        }
-        if !mode.trim().is_empty() {
-            args.push("--mode".into());
-            args.push(mode.trim().into());
-        }
-        args.push(target.trim().into());
-
         let _ = tx.send(OnboardOutput::Line(format!(
             "$ {} {}",
             bin.display(),
-            args.join(" ")
+            display_args.join(" ")
         )));
 
         let mut cmd = Command::new(&bin);
@@ -1395,7 +1421,7 @@ pub fn spawn_add_server(
             }
             Ok(st) => {
                 let _ = tx.send(OnboardOutput::Finished(Err(format!(
-                    "srv add-server exited with status {}",
+                    "srv {subcmd_label} exited with status {}",
                     st.code().unwrap_or(-1)
                 ))));
             }
@@ -1405,4 +1431,49 @@ pub fn spawn_add_server(
         }
     });
     rx
+}
+
+/// Invokes the local `srv add-server` CLI cleanly without duplicating Go onboarding logic.
+pub fn spawn_add_server(
+    rt: &tokio::runtime::Handle,
+    target: String,
+    alias: String,
+    domain: String,
+    mode: String,
+) -> mpsc::UnboundedReceiver<OnboardOutput> {
+    let mut args = vec!["add-server".to_string()];
+    if !alias.trim().is_empty() {
+        args.push("--alias".into());
+        args.push(alias.trim().into());
+    }
+    if !domain.trim().is_empty() {
+        args.push("--domain".into());
+        args.push(domain.trim().into());
+    }
+    if !mode.trim().is_empty() {
+        args.push("--mode".into());
+        args.push(mode.trim().into());
+    }
+    args.push(target.trim().into());
+    let display = args.clone();
+    spawn_srv_cli(rt, args, display, "add-server")
+}
+
+/// Invokes the local `srv join <url> [--alias <name>]` CLI cleanly so invited workers can join from GUI.
+pub fn spawn_join_server(
+    rt: &tokio::runtime::Handle,
+    url: String,
+    alias: String,
+) -> mpsc::UnboundedReceiver<OnboardOutput> {
+    let trimmed_url = url.trim().to_string();
+    let mut args = vec!["join".to_string(), trimmed_url.clone()];
+    let mut display = vec!["join".to_string(), redact_invite_url(&trimmed_url)];
+    if !alias.trim().is_empty() {
+        let a = alias.trim().to_string();
+        args.push("--alias".into());
+        args.push(a.clone());
+        display.push("--alias".into());
+        display.push(a);
+    }
+    spawn_srv_cli(rt, args, display, "join")
 }

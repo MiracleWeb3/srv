@@ -24,7 +24,7 @@ func TestPanelAuthOriginProxyAndTokenIsolation(t *testing.T) {
 		case "/api/catalog":
 			_ = json.NewEncoder(w).Encode(map[string]any{"role": "owner", "isAdmin": true, "hosts": map[string][]string{"local": {"~"}}})
 		case "/api/sessions":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "0123456789abcdef0123456789abcdef", "name": "биллинг", "agent": "claude", "dir": "/opt/app"}})
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "0123456789abcdef0123456789abcdef", "name": "billing", "agent": "claude", "dir": "/opt/app"}})
 		case "/api/admin/grants":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "vasya", "status": "active"}})
 		default:
@@ -86,7 +86,7 @@ func TestPanelAuthOriginProxyAndTokenIsolation(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+p.Token())
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "биллинг") {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "billing") {
 		t.Fatalf("proxied sessions = %d: %s", w.Code, w.Body.String())
 	}
 

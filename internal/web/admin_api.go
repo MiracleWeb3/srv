@@ -464,7 +464,7 @@ func (s *server) handleListGrants(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 	if s.grants == nil {
-		http.Error(w, "Хранилище доступов недоступно", http.StatusServiceUnavailable)
+		http.Error(w, "Grant store unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	var req createGrantReq
@@ -472,31 +472,31 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ValidWorkerID(req.ID) {
-		http.Error(w, "Недопустимый идентификатор воркера", http.StatusBadRequest)
+		http.Error(w, "Invalid worker ID", http.StatusBadRequest)
 		return
 	}
 	if _, exists := s.grants.Get(req.ID); exists {
-		http.Error(w, "Доступ с таким именем уже существует", http.StatusConflict)
+		http.Error(w, "Grant with this ID already exists", http.StatusConflict)
 		return
 	}
 	label, ok := validateLabel(req.Label)
 	if !ok {
-		http.Error(w, "Некорректная метка", http.StatusBadRequest)
+		http.Error(w, "Invalid label", http.StatusBadRequest)
 		return
 	}
 	allowedAgents, ok := validateStringList(req.AllowedAgents, 128)
 	if !ok {
-		http.Error(w, "Некорректный список агентов", http.StatusBadRequest)
+		http.Error(w, "Invalid agent list", http.StatusBadRequest)
 		return
 	}
 	isolatedAgents, ok := validateStringList(req.IsolatedAgents, 128)
 	if !ok {
-		http.Error(w, "Некорректный список отдельных агентов", http.StatusBadRequest)
+		http.Error(w, "Invalid isolated agent list", http.StatusBadRequest)
 		return
 	}
 	allowedDirs, ok := validateStringList(req.AllowedDirs, 4096)
 	if !ok {
-		http.Error(w, "Некорректный список папок", http.StatusBadRequest)
+		http.Error(w, "Invalid directory list", http.StatusBadRequest)
 		return
 	}
 	provAllowedDirs, err := expandWorkerDirs(req.ID, allowedDirs)
@@ -505,7 +505,7 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.MaxSessions < 0 || req.MemoryMB < 0 || req.CPUPercent < 0 || req.ExpiresAt < 0 {
-		http.Error(w, "Некорректные лимиты доступа", http.StatusBadRequest)
+		http.Error(w, "Invalid access limits", http.StatusBadRequest)
 		return
 	}
 	status := req.Status
@@ -513,7 +513,7 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 		status = "active"
 	}
 	if !validGrantStatus(status) {
-		http.Error(w, "Недопустимый статус доступа", http.StatusBadRequest)
+		http.Error(w, "Invalid grant status", http.StatusBadRequest)
 		return
 	}
 	allowDesktop := true
@@ -604,14 +604,14 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 	if req.Label != nil {
 		label, ok := validateLabel(*req.Label)
 		if !ok {
-			http.Error(w, "Некорректная метка", http.StatusBadRequest)
+			http.Error(w, "Invalid label", http.StatusBadRequest)
 			return
 		}
 		next.Label = label
 	}
 	if req.Status != nil {
 		if !validGrantStatus(*req.Status) {
-			http.Error(w, "Недопустимый статус доступа", http.StatusBadRequest)
+			http.Error(w, "Invalid grant status", http.StatusBadRequest)
 			return
 		}
 		next.Status = *req.Status
@@ -631,7 +631,7 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 	if req.AllowedAgents.set {
 		agentsList, ok := validateStringList(req.AllowedAgents.value, 128)
 		if !ok {
-			http.Error(w, "Некорректный список агентов", http.StatusBadRequest)
+			http.Error(w, "Invalid agent list", http.StatusBadRequest)
 			return
 		}
 		next.AllowedAgents = agentsList
@@ -639,7 +639,7 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 	if req.IsolatedAgents.set {
 		isolatedList, ok := validateStringList(req.IsolatedAgents.value, 128)
 		if !ok {
-			http.Error(w, "Некорректный список отдельных агентов", http.StatusBadRequest)
+			http.Error(w, "Invalid isolated agent list", http.StatusBadRequest)
 			return
 		}
 		next.IsolatedAgents = isolatedList
@@ -647,35 +647,35 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 	if req.AllowedDirs.set {
 		dirsList, ok := validateStringList(req.AllowedDirs.value, 4096)
 		if !ok {
-			http.Error(w, "Некорректный список папок", http.StatusBadRequest)
+			http.Error(w, "Invalid directory list", http.StatusBadRequest)
 			return
 		}
 		next.AllowedDirs = dirsList
 	}
 	if req.MaxSessions != nil {
 		if *req.MaxSessions < 0 {
-			http.Error(w, "Некорректный лимит сессий", http.StatusBadRequest)
+			http.Error(w, "Invalid session limit", http.StatusBadRequest)
 			return
 		}
 		next.MaxSessions = *req.MaxSessions
 	}
 	if req.MemoryMB != nil {
 		if *req.MemoryMB < 0 {
-			http.Error(w, "Некорректный лимит памяти", http.StatusBadRequest)
+			http.Error(w, "Invalid memory limit", http.StatusBadRequest)
 			return
 		}
 		next.MemoryMB = *req.MemoryMB
 	}
 	if req.CPUPercent != nil {
 		if *req.CPUPercent < 0 {
-			http.Error(w, "Некорректный лимит CPU", http.StatusBadRequest)
+			http.Error(w, "Invalid CPU limit", http.StatusBadRequest)
 			return
 		}
 		next.CPUPercent = *req.CPUPercent
 	}
 	if req.ExpiresAt != nil {
 		if *req.ExpiresAt < 0 {
-			http.Error(w, "Некорректный срок действия", http.StatusBadRequest)
+			http.Error(w, "Invalid expiration time", http.StatusBadRequest)
 			return
 		}
 		next.ExpiresAt = *req.ExpiresAt
@@ -819,7 +819,7 @@ func (s *server) handleGrantQRSVG(w http.ResponseWriter, r *http.Request, id str
 	}
 	qr, err := qrcode.New(s.grantWebURL(gr.Token), qrcode.Medium)
 	if err != nil {
-		http.Error(w, "Не удалось сформировать QR", http.StatusInternalServerError)
+		http.Error(w, "Failed to generate QR code", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "image/svg+xml")

@@ -27,7 +27,7 @@ function shortcutBytes(key){
 }
 function sendKey(key){
   if(!linkReady || !socket || socket.readyState!==WebSocket.OPEN || !active || ended() || current()?.read_only){
-    notice('Сессия недоступна для ввода');return false;
+    notice('Session is not writable');return false;
   }
   socket.send(JSON.stringify({type:'raw',text:shortcutBytes(key)}));clearModifiers();
   if(prefs('haptics',true))navigator.vibrate?.(6);
@@ -98,7 +98,7 @@ function installControls(){
   for(const [name,label] of [['Ctrl','Ctrl'],['Shift','⇧'],['Alt','Alt']]){
     const el=document.createElement('button');el.dataset.mod=name;el.textContent=label;
     el.setAttribute('aria-label',name);el.setAttribute('aria-pressed','false');
-    el.title=name+' · следующая клавиша';
+    el.title=name+' · next key';
     el.onclick=()=>{if(modifiers.has(name))modifiers.delete(name);else modifiers.add(name);paintModifiers()};
     $('mods').append(el);
   }

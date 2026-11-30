@@ -23,7 +23,7 @@ const maxImagePixels = 16_000_000
 var imagePath = regexp.MustCompile(`^/tmp/clip_[0-9]+_[A-Za-z0-9]+\.(png|jpg|webp)$`)
 
 func validateImage(data []byte) (string, error) {
-	const errInvalid = "нужен PNG, JPEG или WebP до 16 мегапикселей и 12 MiB"
+	const errInvalid = "PNG, JPEG, or WebP up to 16 megapixels and 12 MiB required"
 	switch {
 	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")):
 		meta, e := png.DecodeConfig(bytes.NewReader(data))
@@ -111,7 +111,7 @@ func upload(w http.ResponseWriter, r *http.Request, host string) (string, error)
 		out, e := command.Run(30*time.Second, bytes.NewReader(data), "ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", host, remoteCmd)
 		name := strings.TrimSpace(out)
 		if e == nil && (!imagePath.MatchString(name) || !strings.HasSuffix(name, ext)) {
-			e = errors.New("неожиданный ответ сервера")
+			e = errors.New("unexpected server response")
 		}
 		return name, e
 	}

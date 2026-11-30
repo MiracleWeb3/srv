@@ -169,7 +169,7 @@ func (m *engine) toggleWizard(grid bool) {
 }
 func (m *engine) open(specs []terminal.Spec, split, replace bool, ratio float64) (int, error) {
 	if len(specs) == 0 {
-		return 0, errors.New("пустой список проектов")
+		return 0, errors.New("project list is empty")
 	}
 	t := m.activeTab()
 	if (!split && !replace) || t == nil {
@@ -261,11 +261,11 @@ func (m *engine) remove(t *tab, p *pane) {
 }
 func (m *engine) move(p *pane, dst *tab) error {
 	if p == nil {
-		return errors.New("окно закрыто")
+		return errors.New("pane is closed")
 	}
 	src, _ := m.find(p.id)
 	if src == nil || src == dst {
-		return errors.New("выберите другую вкладку")
+		return errors.New("choose another tab")
 	}
 	if dst == nil {
 		m.seq++
@@ -386,7 +386,7 @@ func (m *engine) handle(r terminal.Request) (out terminal.Reply) {
 			t = dest
 		}
 		if t == nil {
-			e = errors.New("вкладка закрыта")
+			e = errors.New("tab is closed")
 			break
 		}
 		m.current = slices.Index(m.tabs, t)
@@ -404,7 +404,7 @@ func (m *engine) handle(r terminal.Request) (out terminal.Reply) {
 		e = m.move(p, nil)
 	case "merge":
 		if dest == nil {
-			e = errors.New("вкладка закрыта")
+			e = errors.New("tab is closed")
 		} else {
 			e = m.move(p, dest)
 		}
@@ -415,7 +415,7 @@ func (m *engine) handle(r terminal.Request) (out terminal.Reply) {
 		}
 	case "paste", "screen", "overlay":
 		if p == nil {
-			e = errors.New("окно закрыто")
+			e = errors.New("pane is closed")
 			break
 		}
 		switch r.Op {
@@ -425,7 +425,7 @@ func (m *engine) handle(r terminal.Request) (out terminal.Reply) {
 			out.Text = p.vt.String()
 		case "overlay":
 			if len(r.Specs) != 1 || m.overlay != nil {
-				e = errors.New("локальная панель уже открыта")
+				e = errors.New("local panel is already open")
 				break
 			}
 			m.overlay, e = m.spawn(r.Specs[0])
@@ -446,7 +446,7 @@ func (m *engine) handle(r terminal.Request) (out terminal.Reply) {
 	case "notify":
 		m.notify(r.Text)
 	default:
-		e = fmt.Errorf("неизвестное действие %q", r.Op)
+		e = fmt.Errorf("unknown action %q", r.Op)
 	}
 	if e != nil {
 		out.Error = e.Error()
@@ -502,7 +502,7 @@ func RunSpec(spec terminal.Spec) error { return run(&spec) }
 func run(spec *terminal.Spec) error {
 	size, e := ptyio.ScreenSize()
 	if e != nil {
-		return fmt.Errorf("srv требует интерактивный терминал: %w", e)
+		return fmt.Errorf("srv requires an interactive terminal: %w", e)
 	}
 	bin, e := os.Executable()
 	if e != nil {

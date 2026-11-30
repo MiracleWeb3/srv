@@ -30,7 +30,7 @@ func prepareSessionGroup(cmd *exec.Cmd) (func(), error) {
 		}
 	}
 	if base == "" {
-		return nil, errors.New("требуется делегированная cgroup v2")
+		return nil, errors.New("delegated cgroup v2 required")
 	}
 	dir, err := os.MkdirTemp(base, "srv-pty-")
 	if err != nil {

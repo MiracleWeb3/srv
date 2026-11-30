@@ -2,6 +2,7 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::{cell::Flags, Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::theme;
@@ -36,11 +37,12 @@ pub struct CellStyle {
     pub strikeout: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotCell {
     pub c: char,
     pub style: CellStyle,
     pub wide_spacer: bool,
+    pub inverse: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,18 +60,34 @@ pub struct TerminalSnapshot {
     #[allow(dead_code)]
     pub generation: u64,
     pub display_offset: usize,
-    pub rows_data: Vec<Vec<SnapshotCell>>,
+    pub rows_data: Vec<Arc<[SnapshotCell]>>,
     pub cursor: SnapshotCursor,
+    /// Detected single-cell inverse-video cursor for TUIs (Claude Code / Ink / Codex)
+    /// that hide the hardware cursor (`CSI ? 25 l`) while rendering their own block cursor.
+    pub virtual_cursor: Option<(usize, usize)>,
 }
 
 impl TerminalSnapshot {
+    /// Returns `(col, row, is_virtual)` for the active typing cursor, supporting both
+    /// hardware cursors (Agy, shells) and inverse-video virtual cursors (Claude Code, Ink).
+    pub fn effective_cursor(&self) -> Option<(usize, usize, bool)> {
+        if self.display_offset > 0 {
+            return None;
+        }
+        if self.cursor.visible {
+            Some((self.cursor.col, self.cursor.row, false))
+        } else {
+            self.virtual_cursor.map(|(c, r)| (c, r, true))
+        }
+    }
+
     /// Extracts visible plain text lines (useful for tests & copy/search).
     pub fn plain_lines(&self) -> Vec<String> {
         self.rows_data
             .iter()
             .map(|row| {
                 let mut s = String::with_capacity(row.len());
-                for cell in row {
+                for cell in row.iter() {
                     if !cell.wide_spacer {
                         s.push(cell.c);
                     }
@@ -80,6 +98,75 @@ impl TerminalSnapshot {
     }
 }
 
+fn hash_snapshot_row(row: &[SnapshotCell]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, row.len() as u64);
+    for cell in row {
+        mix(&mut h, cell.c as u64);
+        let packed = ((cell.style.fg.0 as u64) << 40)
+            | ((cell.style.fg.1 as u64) << 32)
+            | ((cell.style.fg.2 as u64) << 24)
+            | ((cell.style.bg.0 as u64) << 16)
+            | ((cell.style.bg.1 as u64) << 8)
+            | (cell.style.bg.2 as u64);
+        mix(&mut h, packed);
+        let flags = ((cell.style.bold as u64) << 5)
+            | ((cell.style.italic as u64) << 4)
+            | ((cell.style.underline as u64) << 3)
+            | ((cell.style.strikeout as u64) << 2)
+            | ((cell.wide_spacer as u64) << 1)
+            | (cell.inverse as u64);
+        mix(&mut h, flags);
+    }
+    h
+}
+
+/// Detects an unambiguous single-cell inverse-video cursor used by Ink / Claude Code / Codex
+/// when the hardware terminal cursor is hidden.
+fn detect_virtual_cursor(rows: &[Arc<[SnapshotCell]>]) -> Option<(usize, usize)> {
+    let mut prompt_hits: Vec<(usize, usize)> = Vec::new();
+    let mut any_hits: Vec<(usize, usize)> = Vec::new();
+
+    for (r_idx, row) in rows.iter().enumerate() {
+        let len = row.len();
+        let mut c = 0;
+        let mut has_prompt_prefix = false;
+        while c < len {
+            let cell = &row[c];
+            if !cell.inverse {
+                if matches!(cell.c, '❯' | '›' | '>' | '┃' | '│' | '$') && c < 12 {
+                    has_prompt_prefix = true;
+                }
+                c += 1;
+                continue;
+            }
+            let start = c;
+            while c < len && row[c].inverse {
+                c += 1;
+            }
+            let span_len = c - start;
+            if span_len == 1 && !row[start].wide_spacer && !row[start].c.is_control() {
+                if has_prompt_prefix {
+                    prompt_hits.push((start, r_idx));
+                }
+                any_hits.push((start, r_idx));
+            }
+        }
+    }
+
+    if prompt_hits.len() == 1 {
+        return prompt_hits.pop();
+    }
+    if any_hits.len() == 1 {
+        return any_hits.pop();
+    }
+    None
+}
+
 pub struct TerminalEmulator {
     term: Term<VoidListener>,
     processor: Processor,
@@ -87,6 +174,7 @@ pub struct TerminalEmulator {
     rows: usize,
     generation: u64,
     scratch_rows: Vec<Vec<SnapshotCell>>,
+    cached_rows: Vec<(u64, Arc<[SnapshotCell]>)>,
 }
 
 impl TerminalEmulator {
@@ -106,6 +194,7 @@ impl TerminalEmulator {
             rows,
             generation: 1,
             scratch_rows: Vec::new(),
+            cached_rows: Vec::new(),
         }
     }
 
@@ -126,6 +215,7 @@ impl TerminalEmulator {
         self.cols = cols;
         self.rows = rows;
         self.term.resize(TermDimensions { cols, rows });
+        self.cached_rows.clear();
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -170,12 +260,14 @@ impl TerminalEmulator {
             c: ' ',
             style: default_style,
             wide_spacer: false,
+            inverse: false,
         };
 
         if self.scratch_rows.len() != self.rows
             || self.scratch_rows.first().map(|r| r.len()) != Some(self.cols)
         {
             self.scratch_rows = vec![vec![blank_cell.clone(); self.cols]; self.rows];
+            self.cached_rows.clear();
         } else {
             for row in &mut self.scratch_rows {
                 row.fill(blank_cell.clone());
@@ -190,11 +282,18 @@ impl TerminalEmulator {
             }
             let cell = indexed.cell;
             let flags = cell.flags;
+            let inverse = flags.contains(Flags::INVERSE);
 
-            let mut fg = resolve_color(cell.fg, content.colors, default_fg, default_bg, flags.contains(Flags::BOLD));
+            let mut fg = resolve_color(
+                cell.fg,
+                content.colors,
+                default_fg,
+                default_bg,
+                flags.contains(Flags::BOLD),
+            );
             let mut bg = resolve_color(cell.bg, content.colors, default_fg, default_bg, false);
 
-            if flags.contains(Flags::INVERSE) {
+            if inverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
             if flags.contains(Flags::DIM) {
@@ -216,7 +315,30 @@ impl TerminalEmulator {
                     strikeout: flags.contains(Flags::STRIKEOUT),
                 },
                 wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
+                inverse,
             };
+        }
+
+        let mut rows_data = Vec::with_capacity(self.rows);
+        if self.cached_rows.len() != self.rows {
+            self.cached_rows.clear();
+            for row in &self.scratch_rows {
+                let h = hash_snapshot_row(row);
+                let arc: Arc<[SnapshotCell]> = Arc::from(row.as_slice());
+                self.cached_rows.push((h, arc.clone()));
+                rows_data.push(arc);
+            }
+        } else {
+            for (idx, row) in self.scratch_rows.iter().enumerate() {
+                let h = hash_snapshot_row(row);
+                if self.cached_rows[idx].0 == h && self.cached_rows[idx].1.as_ref() == row.as_slice() {
+                    rows_data.push(self.cached_rows[idx].1.clone());
+                } else {
+                    let arc: Arc<[SnapshotCell]> = Arc::from(row.as_slice());
+                    self.cached_rows[idx] = (h, arc.clone());
+                    rows_data.push(arc);
+                }
+            }
         }
 
         let cur_line = content.cursor.point.line.0 + display_offset as i32;
@@ -227,18 +349,25 @@ impl TerminalEmulator {
             && (cur_line as usize) < self.rows
             && cur_col < self.cols;
 
+        let virtual_cursor = if !cursor_visible && display_offset == 0 {
+            detect_virtual_cursor(&rows_data)
+        } else {
+            None
+        };
+
         TerminalSnapshot {
             cols: self.cols,
             rows: self.rows,
             generation: self.generation,
             display_offset,
-            rows_data: self.scratch_rows.clone(),
+            rows_data,
             cursor: SnapshotCursor {
                 col: cur_col.min(self.cols.saturating_sub(1)),
                 row: cur_line.clamp(0, self.rows.saturating_sub(1) as i32) as usize,
                 visible: cursor_visible,
                 shape: content.cursor.shape,
             },
+            virtual_cursor,
         }
     }
 }
@@ -251,7 +380,8 @@ pub struct PredictedChar {
 }
 
 /// Mosh-style predictive local echo: renders typed characters and backspaces at
-/// 0ms over high-RTT links and reconciles/clears seamlessly on remote frames.
+/// 0ms over high-RTT links for both hardware-cursor TUIs (Agy, shells) and
+/// inverse-video virtual-cursor TUIs (Claude Code, Ink, Codex).
 #[derive(Debug, Clone, Default)]
 pub struct PredictionState {
     pub row: Option<usize>,
@@ -259,6 +389,7 @@ pub struct PredictionState {
     pub entries: Vec<PredictedChar>,
     pub backspaces: usize,
     pub suppressed_until: Option<Instant>,
+    pub virtual_mode: bool,
     confirmed_any: bool,
 }
 
@@ -272,6 +403,7 @@ impl PredictionState {
         self.base_col = 0;
         self.entries.clear();
         self.backspaces = 0;
+        self.virtual_mode = false;
         self.confirmed_any = false;
     }
 
@@ -280,7 +412,10 @@ impl PredictionState {
     }
 
     pub fn predict_char_at(&mut self, snap: &TerminalSnapshot, ch: char, now: Instant) -> bool {
-        if !snap.cursor.visible || snap.display_offset > 0 || ch.is_control() {
+        let Some((cur_c, cur_r, is_virt)) = snap.effective_cursor() else {
+            return false;
+        };
+        if ch.is_control() {
             return false;
         }
         if self.suppressed_until.map(|t| now < t).unwrap_or(false) {
@@ -290,17 +425,18 @@ impl PredictionState {
         if (ch as u32) >= 0x2E80 {
             return false;
         }
-        if self.row != Some(snap.cursor.row) {
+        if self.row != Some(cur_r) {
             self.reset();
-            self.row = Some(snap.cursor.row);
-            self.base_col = snap.cursor.col;
+            self.row = Some(cur_r);
+            self.base_col = cur_c;
+            self.virtual_mode = is_virt;
         }
-        let cur_col = self.predicted_cursor_col(snap.cursor.col, snap.cols);
-        if cur_col + 1 >= snap.cols {
+        let next_col = self.predicted_cursor_col(cur_c, snap.cols);
+        if next_col + 1 >= snap.cols {
             return false;
         }
         self.entries.push(PredictedChar {
-            col: cur_col,
+            col: next_col,
             c: ch,
             sent_at: now,
         });
@@ -308,20 +444,22 @@ impl PredictionState {
     }
 
     pub fn predict_backspace(&mut self, snap: &TerminalSnapshot) -> bool {
-        if !snap.cursor.visible || snap.display_offset > 0 {
+        let Some((cur_c, cur_r, is_virt)) = snap.effective_cursor() else {
             return false;
-        }
-        if self.row == Some(snap.cursor.row) && !self.entries.is_empty() {
+        };
+        if self.row == Some(cur_r) && !self.entries.is_empty() {
             self.entries.pop();
             if self.entries.is_empty() && self.backspaces == 0 {
                 self.row = None;
+                self.virtual_mode = false;
             }
             return true;
         }
-        if self.row != Some(snap.cursor.row) {
+        if self.row != Some(cur_r) {
             self.reset();
-            self.row = Some(snap.cursor.row);
-            self.base_col = snap.cursor.col;
+            self.row = Some(cur_r);
+            self.base_col = cur_c;
+            self.virtual_mode = is_virt;
         }
         let eff = self.base_col.saturating_sub(self.backspaces);
         if eff == 0 {
@@ -348,7 +486,11 @@ impl PredictionState {
         let Some(pred_row) = self.row else {
             return;
         };
-        if !snap.cursor.visible || snap.display_offset > 0 || snap.cursor.row != pred_row {
+        let Some((cur_c, cur_r, _)) = snap.effective_cursor() else {
+            self.reset();
+            return;
+        };
+        if cur_r != pred_row {
             self.reset();
             return;
         }
@@ -356,13 +498,11 @@ impl PredictionState {
 
         // 1. Confirm pending backspaces if real cursor moved left.
         if self.backspaces > 0 {
-            if snap.cursor.col < self.base_col {
-                let moved = self.base_col - snap.cursor.col;
+            if cur_c < self.base_col {
+                let moved = self.base_col - cur_c;
                 self.backspaces = self.backspaces.saturating_sub(moved);
-                self.base_col = snap.cursor.col;
+                self.base_col = cur_c;
                 self.confirmed_any = true;
-            } else if self.entries.is_empty() {
-                // Keep base_col anchored until remote moves or times out.
             }
         }
 
@@ -373,9 +513,9 @@ impl PredictionState {
                     .get(front.col)
                     .map(|cell| cell.c == front.c)
                     .unwrap_or(false);
-                if matched_cell && snap.cursor.col > front.col {
+                if matched_cell && cur_c > front.col {
                     self.entries.remove(0);
-                    self.base_col = snap.cursor.col;
+                    self.base_col = cur_c;
                     self.confirmed_any = true;
                 } else {
                     break;
@@ -409,11 +549,26 @@ impl PredictionState {
         let default_fg = theme::terminal_default_fg();
         let default_bg = theme::terminal_default_bg();
 
+        // In virtual-cursor mode, clear the stale inverse block at base_col so the
+        // predicted cursor glides smoothly to the new end of the typed word.
+        if self.virtual_mode {
+            if let Some(base_cell) = patched.get_mut(self.base_col) {
+                if base_cell.inverse {
+                    base_cell.inverse = false;
+                    base_cell.style.fg = default_fg;
+                    base_cell.style.bg = default_bg;
+                }
+            }
+        }
+
         // Blank backspaced cells immediately.
         let bs_start = self.base_col.saturating_sub(self.backspaces);
         for c in bs_start..self.base_col.min(patched.len()) {
             patched[c].c = ' ';
             patched[c].wide_spacer = false;
+            patched[c].inverse = false;
+            patched[c].style.fg = default_fg;
+            patched[c].style.bg = default_bg;
             patched[c].style.underline = false;
         }
 
@@ -422,6 +577,7 @@ impl PredictionState {
             if let Some(cell) = patched.get_mut(pred.col) {
                 cell.c = pred.c;
                 cell.wide_spacer = false;
+                cell.inverse = false;
                 cell.style.fg = default_fg;
                 cell.style.bg = default_bg;
                 cell.style.underline = true;
@@ -705,7 +861,7 @@ mod tests {
         assert_eq!(encode_keystroke("c", None, true, false, false, false), Some(vec![0x03]));
         assert_eq!(encode_keystroke("b", None, false, true, false, false), Some(b"\x1bb".to_vec()));
         assert_eq!(encode_keystroke("delete", None, false, false, false, false), Some(b"\x1b[3~".to_vec()));
-        assert_eq!(encode_keystroke("a", Some("ф"), false, false, false, false), Some("ф".as_bytes().to_vec()));
+        assert_eq!(encode_keystroke("a", Some("π"), false, false, false, false), Some("π".as_bytes().to_vec()));
     }
 
     #[test]
@@ -747,5 +903,36 @@ mod tests {
         pred.reconcile_at(&snap2, Some(400), t0 + Duration::from_millis(1200));
         assert!(!pred.is_active());
         assert!(!pred.predict_char_at(&snap2, 'w', t0 + Duration::from_millis(1300)));
+    }
+
+    #[test]
+    fn claude_code_hidden_cursor_virtual_prediction_and_reconcile() {
+        let mut emu = TerminalEmulator::new(40, 6);
+        // Simulate Ink / Claude Code: hide hardware cursor, draw multi-cell status bar,
+        // and draw prompt `❯ ` with a single-cell inverse block cursor.
+        emu.feed_bytes(
+            b"\x1b[?25l\x1b[1;1H\x1b[7m STATUS BAR \x1b[0m\x1b[3;1H\xe2\x9d\xaf \x1b[7m \x1b[0m",
+        );
+        let snap0 = emu.snapshot();
+        assert!(!snap0.cursor.visible);
+        assert_eq!(snap0.virtual_cursor, Some((2, 2)));
+        assert_eq!(snap0.effective_cursor(), Some((2, 2, true)));
+
+        let t0 = Instant::now();
+        let mut pred = PredictionState::default();
+        assert!(pred.predict_char_at(&snap0, 'h', t0));
+        assert!(pred.predict_char_at(&snap0, 'i', t0));
+        assert!(pred.virtual_mode);
+        let patched = pred.apply_to_row(2, &snap0.rows_data[2]).unwrap();
+        assert_eq!(patched[2].c, 'h');
+        assert_eq!(patched[3].c, 'i');
+        assert!(!patched[2].inverse);
+
+        // Remote Ink redraws `❯ hi█`.
+        emu.feed_bytes(b"\x1b[3;1H\x1b[2K\xe2\x9d\xaf hi\x1b[7m \x1b[0m");
+        let snap1 = emu.snapshot();
+        assert_eq!(snap1.virtual_cursor, Some((4, 2)));
+        pred.reconcile_at(&snap1, Some(500), t0 + Duration::from_millis(250));
+        assert!(!pred.is_active());
     }
 }

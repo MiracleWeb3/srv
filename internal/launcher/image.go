@@ -26,7 +26,7 @@ var (
 func PasteImage(id string, c config.Config) error {
 	n, err := strconv.Atoi(id)
 	if err != nil || n <= 0 {
-		return errors.New("неверный ID окна")
+		return errors.New("invalid window ID")
 	}
 	destination := func() (Window, error) {
 		wins, e := Windows(c)
@@ -38,7 +38,7 @@ func PasteImage(id string, c config.Config) error {
 				return w, nil
 			}
 		}
-		return Window{}, errors.New("Alt+V требует SSH-окно с алиасом из конфига srv")
+		return Window{}, errors.New("Alt+V requires an SSH window with an alias from srv config")
 	}
 	win, e := destination()
 	if e != nil {
@@ -51,7 +51,7 @@ func PasteImage(id string, c config.Config) error {
 	}
 	if srv, ok := c.Host(host); ok && srv.IsNode() {
 		if win.SessionID == "" {
-			return errors.New("Alt+V для HTTPS-узла требует активную сессию")
+			return errors.New("Alt+V for an HTTPS node requires an active session")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
@@ -60,10 +60,10 @@ func PasteImage(id string, c config.Config) error {
 			return e
 		}
 		if current, err := destination(); err != nil || current.Peer != host || current.SessionID != win.SessionID {
-			return fmt.Errorf("окно сменило сессию; PNG сохранён на %s в %s", host, remotePath)
+			return fmt.Errorf("window switched session; PNG saved on %s at %s", host, remotePath)
 		}
 		if e = (terminal.BuiltinMuxDriver{}).SendText(n, remotePath); e != nil {
-			return fmt.Errorf("PNG сохранён на %s в %s: %w", host, remotePath, e)
+			return fmt.Errorf("PNG saved on %s at %s: %w", host, remotePath, e)
 		}
 		return nil
 	}
@@ -88,7 +88,7 @@ func PasteImage(id string, c config.Config) error {
 		return e
 	}
 	if !clipPath.MatchString(path) {
-		return fmt.Errorf("неожиданный ответ mktemp на %s", host)
+		return fmt.Errorf("unexpected mktemp response on %s", host)
 	}
 	scp := append([]string{"scp"}, ssh.ClientArgs()[1:]...)
 	scp = append(scp, "-q", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", f.Name(), host+":"+path)
@@ -97,11 +97,11 @@ func PasteImage(id string, c config.Config) error {
 		return e
 	}
 	if current, err := destination(); err != nil || current.Peer != host {
-		return fmt.Errorf("окно сменило SSH-хост; PNG сохранён на %s в %s", host, path)
+		return fmt.Errorf("window switched SSH host; PNG saved on %s at %s", host, path)
 	}
 	e = (terminal.BuiltinMuxDriver{}).SendText(n, path)
 	if e != nil {
-		return fmt.Errorf("PNG сохранён на %s в %s: %w", host, path, e)
+		return fmt.Errorf("PNG saved on %s at %s: %w", host, path, e)
 	}
 	return nil
 }

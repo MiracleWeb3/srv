@@ -34,7 +34,7 @@ type Launch struct {
 func validateSessionName(raw string) (string, error) {
 	name := strings.TrimSpace(raw)
 	if utf8.RuneCountInString(name) > 80 || !config.Valid(name) {
-		return "", errors.New("имя сессии: до 80 символов без управляющих знаков")
+		return "", errors.New("session name: up to 80 characters without control characters")
 	}
 	return name, nil
 }
@@ -61,7 +61,7 @@ type Info struct {
 	Revision      string   `json:"revision"`
 }
 
-var errSessionLimit = errors.New("достигнут лимит сессий для этого пользователя")
+var errSessionLimit = errors.New("session limit reached for this user")
 type hub struct {
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -121,16 +121,16 @@ func (h *hub) command(l Launch, desktop *desktopLaunch) (*exec.Cmd, error) {
 }
 func (h *hub) commandWithPolicy(l Launch, desktop *desktopLaunch, noShell, strictDir bool, isolatedAgents []string) (*exec.Cmd, error) {
 	if _, ok := h.hosts[l.Host]; !ok {
-		return nil, errors.New("неизвестный сервер")
+		return nil, errors.New("unknown server")
 	}
 	if l.Dir == "" || len(l.Dir) > 4096 || !config.Valid(l.Dir) {
-		return nil, errors.New("неверный путь проекта")
+		return nil, errors.New("invalid project path")
 	}
 	var argv []string
 	createDir := "yes"
 	if desktop != nil {
 		if l.Host != "local" || l.Agent == "" || len(l.Agent) > 256 || !config.Valid(l.Agent) {
-			return nil, errors.New("неверное имя или хост сессии")
+			return nil, errors.New("invalid session name or host")
 		}
 		argv = desktop.Args
 		if !desktop.CreateDir {
@@ -144,12 +144,12 @@ func (h *hub) commandWithPolicy(l Launch, desktop *desktopLaunch, noShell, stric
 			}
 		}
 		if len(argv) == 0 && !strings.EqualFold(l.Agent, "shell") {
-			return nil, errors.New("неизвестный агент")
+			return nil, errors.New("unknown agent")
 		}
 	}
 	for _, arg := range argv {
 		if strings.ContainsRune(arg, 0) {
-			return nil, errors.New("неверный аргумент команды")
+			return nil, errors.New("invalid command argument")
 		}
 	}
 	// Paths and arguments are data, including for the remote login shell.
@@ -164,7 +164,7 @@ fi
 if [ "$create_dir" = yes ]; then mkdir -p -- "$dir" || exit 1; fi
 if ! cd -- "$dir"; then
   if [ "$desktop" != yes ] || [ "${SRV_STRICT_DIR:-}" = 1 ]; then exit 1; fi
-  printf '%s\n' 'Папка недоступна. Открываю терминал в домашней папке.' >&2
+  printf '%s\n' 'Directory unavailable. Opening terminal in home directory.' >&2
   cd -- "$HOME" || exit 1
 fi
 dir=$PWD
@@ -179,7 +179,7 @@ finish_shell() {
 }
 run_agent() {
 if ! command -v "$1" >/dev/null 2>&1; then
-  printf 'Команда %s не найдена в PATH\n' "$1" >&2
+  printf 'Command %s not found in PATH\n' "$1" >&2
   return 127
 fi
 if [ -n "${SRV_JCODE_SOCKET:-}" ] && [ "$#" = 1 ] && [ "$1" = jcode ]; then
@@ -188,7 +188,7 @@ if [ -n "${SRV_JCODE_SOCKET:-}" ] && [ "$#" = 1 ] && [ "$1" = jcode ]; then
   i=0
   while [ ! -S "$SRV_JCODE_SOCKET" ]; do
     if ! kill -0 "$server_pid" 2>/dev/null || [ "$i" -ge 160 ]; then
-      printf 'Сервер jcode не открыл сокет своей сессии\n' >&2; return 1
+      printf 'jcode server did not open its session socket\n' >&2; return 1
     fi
     i=$((i+1)); sleep .05
   done
@@ -313,7 +313,7 @@ func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShel
 		l.Rows = 26
 	}
 	if l.Cols < 20 || l.Cols > 240 || l.Rows < 6 || l.Rows > 240 {
-		return nil, errors.New("неверный размер PTY")
+		return nil, errors.New("invalid PTY size")
 	}
 	cmd, e := h.commandWithPolicy(l, desktop, noShell, strictDir, isolatedAgents)
 	if e != nil {
@@ -322,7 +322,7 @@ func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShel
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.sessions) >= 24 {
-		return nil, errors.New("достигнут лимит сессий, закройте завершённую")
+		return nil, errors.New("session limit reached, close an exited session")
 	}
 	if maxSessions > 0 {
 		owned := 0
@@ -359,7 +359,7 @@ func (h *hub) changeAgentWithPolicy(old *session, shell, noShell bool) (*session
 	defer h.mu.Unlock()
 	info := old.status()
 	if h.sessions[info.ID] != old {
-		return nil, errors.New("сессия уже изменилась")
+		return nil, errors.New("session has already changed")
 	}
 	launch, desktop := info.Launch, old.desktop
 	if shell {

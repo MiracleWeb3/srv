@@ -66,7 +66,7 @@ func profile(path string, data []byte) (string, error) {
 		}
 		return candidate, nil
 	}
-	return "", fmt.Errorf("оба пути заняты пользовательскими профилями в %s", dir)
+	return "", fmt.Errorf("both paths are occupied by user profiles in %s", dir)
 }
 func Run(name string) error {
 	home, e := os.UserHomeDir()

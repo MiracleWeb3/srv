@@ -78,13 +78,13 @@ func validDomain(domain string) bool {
 }
 func (c settings) validate() error {
 	if !validDomain(c.Domain) {
-		return errors.New("некорректное доменное имя")
+		return errors.New("invalid domain name")
 	}
 	if !regexp.MustCompile(`^[a-z0-9]{12,96}$`).MatchString(c.Path) || len(c.Key) < 16 || len(c.Key) > 1024 || !config.Valid(c.Key) || len(c.Signing) < 32 {
-		return errors.New("проверьте секреты web.yaml (ключ от 16 символов)")
+		return errors.New("check web.yaml secrets (key must be at least 16 characters)")
 	}
 	if c.TeamKey != "" && (len(c.TeamKey) < 16 || c.TeamKey == c.Key || !config.Valid(c.TeamKey)) {
-		return errors.New("нужен отдельный team_key от 16 символов")
+		return errors.New("a separate team_key of at least 16 characters is required")
 	}
 	return loopback(c.Listen)
 }
@@ -96,7 +96,7 @@ func loadSettings() (settings, error) {
 		return c, e
 	}
 	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
-		return c, fmt.Errorf("%s должен быть обычным файлом с правами 0600", p)
+		return c, fmt.Errorf("%s must be a regular file with 0600 permissions", p)
 	}
 	b, e := os.ReadFile(p)
 	if e != nil {
@@ -127,7 +127,7 @@ func externalDomain() (string, error) {
 			return "srv." + ip.String() + ".sslip.io", nil
 		}
 	}
-	return "", errors.New("не удалось определить IPv4, укажите --domain")
+	return "", errors.New("failed to detect IPv4, specify --domain")
 }
 func directRun(name string, args ...string) error {
 	c := exec.Command(name, args...)
@@ -141,27 +141,27 @@ func block(domain, listen string) string {
 }
 func setup(args []string) error {
 	f := flag.NewFlagSet("srv web setup", flag.ContinueOnError)
-	teamAccess := f.Bool("team-access", false, "создать отдельные ключи владельца и команды")
-	entry := f.Bool("domain-entry", false, "открывать пульт по корневому адресу сайта")
-	domain := f.String("domain", "", "имя сайта")
-	key := f.String("key", "", "ключ от 16 символов")
-	listen := f.String("listen", "", "loopback-адрес")
-	apply := f.Bool("apply-caddy", false, "проверить, добавить сайт и перезагрузить Caddy")
-	only := f.Bool("config-only", false, "только конфигурация и QR")
+	teamAccess := f.Bool("team-access", false, "create separate owner and team keys")
+	entry := f.Bool("domain-entry", false, "serve workspace at the root URL")
+	domain := f.String("domain", "", "site domain")
+	key := f.String("key", "", "key (at least 16 characters)")
+	listen := f.String("listen", "", "loopback address")
+	apply := f.Bool("apply-caddy", false, "validate, add site, and reload Caddy")
+	only := f.Bool("config-only", false, "config and QR only")
 	if e := f.Parse(args); e != nil {
 		return e
 	}
 	if f.NArg() != 0 {
-		return errors.New("неожиданные аргументы")
+		return errors.New("unexpected arguments")
 	}
 	if *apply && *only {
-		return errors.New("--config-only и --apply-caddy несовместимы")
+		return errors.New("--config-only and --apply-caddy are mutually exclusive")
 	}
 	if runtime.GOOS != "linux" && !*only {
-		return errors.New("служба требует Linux/systemd")
+		return errors.New("service requires Linux/systemd")
 	}
 	if os.Geteuid() == 0 && !*only {
-		return errors.New("запустите setup из аккаунта владельца проектов, с пользовательским systemd")
+		return errors.New("run setup from the project owner account with user systemd")
 	}
 	if e := os.MkdirAll(filepath.Dir(settingsPath()), 0700); e != nil {
 		return e
@@ -233,7 +233,7 @@ func setup(args []string) error {
 			return e
 		}
 		if e = directRun("loginctl", "enable-linger", strconv.Itoa(os.Getuid())); e != nil {
-			return fmt.Errorf("enable-linger (автозапуск без входа): %w", e)
+			return fmt.Errorf("enable-linger (autostart without login): %w", e)
 		}
 		if e = directRun("systemctl", "--user", "daemon-reload"); e != nil {
 			return e
@@ -274,7 +274,7 @@ func printAccessQR(c settings) error {
 }
 func applyProxy(domain, listen string) error {
 	if !validDomain(domain) {
-		return errors.New("некорректный домен")
+		return errors.New("invalid domain")
 	}
 	if e := loopback(listen); e != nil {
 		return e
@@ -295,7 +295,7 @@ func applyProxyFile(name, domain, listen string) error {
 		return e
 	}
 	if !st.Mode().IsRegular() {
-		return errors.New("Caddyfile должен быть обычным файлом")
+		return errors.New("Caddyfile must be a regular file")
 	}
 	before, e := os.ReadFile(name)
 	if e != nil {
@@ -306,7 +306,7 @@ func applyProxyFile(name, domain, listen string) error {
 		return nil
 	}
 	if strings.Contains(string(before), domain) {
-		return errors.New("домен уже упоминается в Caddyfile, проверьте существующий блок")
+		return errors.New("domain already appears in Caddyfile; check the existing block")
 	}
 	tmp, e := os.CreateTemp(filepath.Dir(name), ".srv-caddy-*")
 	if e != nil {
@@ -342,33 +342,33 @@ func applyProxyFile(name, domain, listen string) error {
 	}
 	if e = directRun("caddy", "reload", "--config", name, "--adapter", "caddyfile"); e != nil {
 		if re := os.Rename(backup, name); re != nil {
-			return fmt.Errorf("reload: %v; восстановите %s: %w", e, backup, re)
+			return fmt.Errorf("reload: %v; restore %s: %w", e, backup, re)
 		}
 		return e
 	}
-	fmt.Println("Резервная копия", backup)
+	fmt.Println("Backup saved to", backup)
 	return nil
 }
 func Deploy(args []string) error {
 	if len(args) < 1 || !config.Alias.MatchString(args[0]) {
-		return errors.New("srv deploy-web SSH_ALIAS [--domain имя] [--apply-caddy]")
+		return errors.New("srv deploy-web SSH_ALIAS [--domain name] [--apply-caddy]")
 	}
 	host := args[0]
 	f := flag.NewFlagSet("srv deploy-web", flag.ContinueOnError)
-	binary := f.String("binary", "", "готовая сборка для Linux-сервера")
-	entry := f.Bool("domain-entry", false, "открывать пульт по корневому адресу сайта")
-	domain := f.String("domain", "", "имя сайта")
-	listen := f.String("listen", "", "локальный адрес")
-	apply := f.Bool("apply-caddy", false, "обновить Caddy")
-	only := f.Bool("config-only", false, "подготовить файлы без запуска службы")
+	binary := f.String("binary", "", "prebuilt binary for Linux server")
+	entry := f.Bool("domain-entry", false, "serve workspace at the root URL")
+	domain := f.String("domain", "", "site domain")
+	listen := f.String("listen", "", "local address")
+	apply := f.Bool("apply-caddy", false, "update Caddy")
+	only := f.Bool("config-only", false, "prepare files without starting service")
 	if e := f.Parse(args[1:]); e != nil {
 		return e
 	}
 	if f.NArg() != 0 {
-		return errors.New("неожиданные аргументы")
+		return errors.New("unexpected arguments")
 	}
 	if *domain != "" && !validDomain(*domain) {
-		return errors.New("неверный домен")
+		return errors.New("invalid domain")
 	}
 	if *listen != "" {
 		if e := loopback(*listen); e != nil {
@@ -376,7 +376,7 @@ func Deploy(args []string) error {
 		}
 	}
 	if *only && *apply {
-		return errors.New("--config-only и --apply-caddy несовместимы")
+		return errors.New("--config-only and --apply-caddy are mutually exclusive")
 	}
 	var options []string
 	if *entry {
@@ -402,7 +402,7 @@ func Deploy(args []string) error {
 	}
 	out, e := exec.CommandContext(ctx, "ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", host, probe).Output()
 	if e != nil {
-		return fmt.Errorf("проверьте SSH, пользовательский аккаунт и systemd: %w", e)
+		return fmt.Errorf("check SSH, user account, and systemd: %w", e)
 	}
 	arch := map[string]string{"Linux x86_64": "amd64", "Linux aarch64": "arm64"}[strings.TrimSpace(string(out))]
 	bin := *binary
@@ -421,7 +421,7 @@ func Deploy(args []string) error {
 		target[v.Key] = v.Value
 	}
 	if info.Path != "srv.local/launcher/cmd/srv" || arch == "" || target["GOOS"] != "linux" || target["GOARCH"] != arch {
-		return fmt.Errorf("укажите --binary со сборкой srv для Linux/%s", arch)
+		return fmt.Errorf("specify --binary with an srv build for Linux/%s", arch)
 	}
 	file, e := os.Open(bin)
 	if e != nil {
@@ -459,26 +459,26 @@ func parseNodeJoinLine(output string) (string, bool) {
 // on a root-accessible Linux host via embedded deploy/srv-node.sh.
 func DeployNode(args []string) error {
 	if len(args) < 1 || !config.Alias.MatchString(args[0]) {
-		return errors.New("srv deploy-node SSH_ALIAS [--domain имя] [--binary путь] [--alias имя]")
+		return errors.New("srv deploy-node SSH_ALIAS [--domain name] [--binary path] [--alias name]")
 	}
 	host := args[0]
 	f := flag.NewFlagSet("srv deploy-node", flag.ContinueOnError)
-	binary := f.String("binary", "", "готовая сборка для Linux-сервера")
-	domain := f.String("domain", "", "имя сайта")
-	alias := f.String("alias", "", "локальный алиас узла в config.yaml")
+	binary := f.String("binary", "", "prebuilt binary for Linux server")
+	domain := f.String("domain", "", "site domain")
+	alias := f.String("alias", "", "local node alias in config.yaml")
 	if e := f.Parse(args[1:]); e != nil {
 		return e
 	}
 	if f.NArg() != 0 {
-		return errors.New("неожиданные аргументы")
+		return errors.New("unexpected arguments")
 	}
 	if *domain != "" && !validDomain(*domain) {
-		return errors.New("неверный домен")
+		return errors.New("invalid domain")
 	}
 	localAlias := host
 	if *alias != "" {
 		if !config.Alias.MatchString(*alias) {
-			return errors.New("некорректный --alias")
+			return errors.New("invalid --alias")
 		}
 		localAlias = *alias
 	}
@@ -488,7 +488,7 @@ func DeployNode(args []string) error {
 	probe := `test "$(id -u)" = 0 && command -v systemctl >/dev/null && uname -sm`
 	out, e := exec.CommandContext(ctx, "ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", host, probe).Output()
 	if e != nil {
-		return fmt.Errorf("проверьте SSH от root и systemd на %s: %w", host, e)
+		return fmt.Errorf("check root SSH and systemd on %s: %w", host, e)
 	}
 	arch := map[string]string{"Linux x86_64": "amd64", "Linux aarch64": "arm64"}[strings.TrimSpace(string(out))]
 	bin := *binary
@@ -507,7 +507,7 @@ func DeployNode(args []string) error {
 		target[v.Key] = v.Value
 	}
 	if info.Path != "srv.local/launcher/cmd/srv" || arch == "" || target["GOOS"] != "linux" || target["GOARCH"] != arch {
-		return fmt.Errorf("укажите --binary со сборкой srv для Linux/%s", arch)
+		return fmt.Errorf("specify --binary with an srv build for Linux/%s", arch)
 	}
 
 	file, e := os.Open(bin)
@@ -520,7 +520,7 @@ func DeployNode(args []string) error {
 	upload.Stdin = file
 	upload.Stderr = os.Stderr
 	if e = upload.Run(); e != nil {
-		return fmt.Errorf("загрузка бинарника на %s: %w", host, e)
+		return fmt.Errorf("uploading binary to %s: %w", host, e)
 	}
 
 	remoteCmd := "sh -s --"
@@ -533,7 +533,7 @@ func DeployNode(args []string) error {
 	bootstrap.Stdout = io.MultiWriter(os.Stdout, &stdoutBuf)
 	bootstrap.Stderr = os.Stderr
 	if e = bootstrap.Run(); e != nil {
-		return fmt.Errorf("настройка узла %s: %w", host, e)
+		return fmt.Errorf("configuring node %s: %w", host, e)
 	}
 
 	if joinURL, ok := parseNodeJoinLine(stdoutBuf.String()); ok {
@@ -545,7 +545,7 @@ func DeployNode(args []string) error {
 				return nil
 			}
 		}
-		fmt.Fprintf(os.Stderr, "Узел готов. Для подключения ПК выполните:\n  srv join '%s' --alias %s\n", joinURL, localAlias)
+		fmt.Fprintf(os.Stderr, "Node ready. To connect from desktop run:\n  srv join '%s' --alias %s\n", joinURL, localAlias)
 	}
 	return config.EnableWebSessions(config.DefaultPath(), localAlias)
 }

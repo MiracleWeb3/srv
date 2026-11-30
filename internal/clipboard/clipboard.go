@@ -153,7 +153,7 @@ func read(kind string) ([]byte, error) {
 		}
 		return data, nil
 	}
-	return nil, fmt.Errorf("буфер %s недоступен (%s)", kind, strings.Join(Sources(kind), ", "))
+	return nil, fmt.Errorf("%s clipboard unavailable (%s)", kind, strings.Join(Sources(kind), ", "))
 }
 func PNG() ([]byte, error)  { return read("png") }
 func Text() (string, error) { b, e := read("read"); return string(b), e }
@@ -185,7 +185,7 @@ func Paste() (string, []byte, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	return "", nil, errors.New("Буфер обмена пуст")
+	return "", nil, errors.New("Clipboard is empty")
 }
 
 func PasteText() (string, error) {
@@ -199,7 +199,7 @@ func PasteText() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "", errors.New("Буфер обмена пуст")
+	return "", errors.New("Clipboard is empty")
 }
 
 func readClipboardBack(ctx context.Context, args []string, text string, windows bool) error {
@@ -230,7 +230,7 @@ func readClipboardBack(ctx context.Context, args []string, text string, windows 
 			}
 		}
 		if time.Now().Add(25*time.Millisecond).After(deadline) || ctx.Err() != nil {
-			return errors.New("запись в буфер не подтверждена")
+			return errors.New("clipboard write not confirmed")
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -279,5 +279,5 @@ func Copy(s string) error {
 			return nil
 		}
 	}
-	return errors.New("системный буфер недоступен")
+	return errors.New("system clipboard unavailable")
 }

@@ -19,7 +19,7 @@ func ParseJoinLink(raw string) (baseURL, token, defaultAlias string, err error) 
 	raw = strings.Trim(raw, `"'`)
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return "", "", "", errors.New("ожидается ссылка вида https://host/?key=<token> или https://host/#join=<token>")
+		return "", "", "", errors.New("expected link like https://host/?key=<token> or https://host/#join=<token>")
 	}
 	q := u.Query()
 	token = strings.TrimSpace(q.Get("key"))
@@ -35,7 +35,7 @@ func ParseJoinLink(raw string) (baseURL, token, defaultAlias string, err error) 
 		}
 	}
 	if token == "" || !config.Valid(token) {
-		return "", "", "", errors.New("в ссылке отсутствует корректный токен (?key= или #join=)")
+		return "", "", "", errors.New("link is missing a valid token (?key= or #join=)")
 	}
 	baseURL = u.Scheme + "://" + u.Host
 	defaultAlias = DeriveAlias(u.Hostname())
@@ -80,7 +80,7 @@ func Join(args []string, configPath string, out io.Writer) error {
 		switch {
 		case arg == "--alias" || arg == "-alias":
 			if i+1 >= len(args) {
-				return errors.New("флагу --alias требуется значение")
+				return errors.New("flag --alias requires a value")
 			}
 			i++
 			alias = strings.TrimSpace(args[i])
@@ -89,16 +89,16 @@ func Join(args []string, configPath string, out io.Writer) error {
 		case strings.HasPrefix(arg, "-alias="):
 			alias = strings.TrimSpace(strings.TrimPrefix(arg, "-alias="))
 		case strings.HasPrefix(arg, "-"):
-			return fmt.Errorf("неизвестный флаг %q", arg)
+			return fmt.Errorf("unknown flag %q", arg)
 		default:
 			if link != "" {
-				return errors.New("использование: srv join <link> [--alias name]")
+				return errors.New("usage: srv join <link> [--alias name]")
 			}
 			link = arg
 		}
 	}
 	if link == "" {
-		return errors.New("использование: srv join <link> [--alias name]")
+		return errors.New("usage: srv join <link> [--alias name]")
 	}
 	baseURL, token, defaultAlias, err := ParseJoinLink(link)
 	if err != nil {
@@ -108,7 +108,7 @@ func Join(args []string, configPath string, out io.Writer) error {
 		alias = defaultAlias
 	}
 	if !config.Alias.MatchString(alias) {
-		return fmt.Errorf("некорректный алиас %q", alias)
+		return fmt.Errorf("invalid alias %q", alias)
 	}
 	if configPath == "" {
 		configPath = config.DefaultPath()
@@ -119,7 +119,7 @@ func Join(args []string, configPath string, out io.Writer) error {
 	defer cancel()
 	cat, err := client.Catalog(ctx)
 	if err != nil {
-		return fmt.Errorf("проверка подключения к %s: %w", baseURL, err)
+		return fmt.Errorf("connection check for %s: %w", baseURL, err)
 	}
 	if err := config.UpsertNode(configPath, config.Server{
 		Host:  alias,
@@ -137,7 +137,7 @@ func Join(args []string, configPath string, out io.Writer) error {
 		}
 	}
 	if out != nil {
-		fmt.Fprintf(out, "Подключено: %s (%s, роль: %s)\n", alias, baseURL, role)
+		fmt.Fprintf(out, "Connected: %s (%s, role: %s)\n", alias, baseURL, role)
 	}
 	return nil
 }

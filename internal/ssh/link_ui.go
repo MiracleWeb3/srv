@@ -35,7 +35,7 @@ type localPanel struct {
 func newPanel(ctx context.Context, events chan<- any) (*localPanel, error) {
 	id := terminal.PaneID()
 	if id <= 0 {
-		return nil, fmt.Errorf("локальная панель доступна внутри srv")
+		return nil, fmt.Errorf("local panel is only available inside srv")
 	}
 	dir, e := os.MkdirTemp("", "srv-link-")
 	if e != nil {
@@ -65,7 +65,7 @@ func newPanel(ctx context.Context, events chan<- any) (*localPanel, error) {
 		if snapshot, err := terminal.Call(terminal.Request{Op: "screen", ID: id}); err == nil {
 			send(overlayEvent{panel: p, backdrop: strings.Split(command.Clean(snapshot.Text), "\n")})
 		}
-		_, err := terminal.Call(terminal.Request{Op: "overlay", ID: id, Specs: []terminal.Spec{{Title: "Локальный ввод", Args: []string{bin, "link-panel", addr}}}})
+		_, err := terminal.Call(terminal.Request{Op: "overlay", ID: id, Specs: []terminal.Spec{{Title: "Local compose", Args: []string{bin, "link-panel", addr}}}})
 		if err != nil {
 			send(overlayEvent{panel: p, err: err})
 		}
@@ -151,17 +151,17 @@ func panelFrame(w, h, attempt, queued int, gone bool, notice string, edit *edito
 	lineAt := func(x, y int, s string) string { return textAt(x, y, "\x1b[2K"+s) }
 	width := max(1, w-2)
 	if gone {
-		b.WriteString(lineAt(2, 1, "SRV LINK · Соединение закрыто"))
+		b.WriteString(lineAt(2, 1, "SRV LINK · Connection closed"))
 	} else if attempt > 0 {
 		spin := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[(now.UnixMilli()/90)%10]
-		b.WriteString(lineAt(2, 1, "\x1b[38;2;249;226;175m"+ansi.Truncate(fmt.Sprintf("%c Связь потеряна · dtach · попытка #%d", spin, attempt), width, "…")+"\x1b[0m"))
-		b.WriteString(lineAt(2, 2, ansi.Truncate(fmt.Sprintf("Можно печатать · в очереди %d байт · Ctrl+] выйти", queued), width, "…")))
+		b.WriteString(lineAt(2, 1, "\x1b[38;2;249;226;175m"+ansi.Truncate(fmt.Sprintf("%c Connection lost · dtach · attempt #%d", spin, attempt), width, "…")+"\x1b[0m"))
+		b.WriteString(lineAt(2, 2, ansi.Truncate(fmt.Sprintf("You can keep typing · %d bytes queued · Ctrl+] exit", queued), width, "…")))
 	}
 	if notice != "" {
 		b.WriteString(lineAt(2, 4, ansi.Truncate(notice, width, "…")))
 	}
 	if edit != nil {
-		title := "LOCAL COMPOSE   Enter отправить · Shift+Enter строка · Esc отмена"
+		title := "LOCAL COMPOSE   Enter send · Shift+Enter newline · Esc cancel"
 		// Wrap the editable buffer and keep its insertion point in the visible slice.
 		span := max(128, width*12)
 		before := string(edit.text[max(0, edit.cursor-span):edit.cursor])
@@ -177,7 +177,7 @@ func panelFrame(w, h, attempt, queued int, gone bool, notice string, edit *edito
 			b.WriteString(lineAt(2, y+i+1, rows[start+i]))
 		}
 	} else if attempt > 0 {
-		b.WriteString(lineAt(2, h, "Alt+Space / Ctrl+G · локальный редактор"))
+		b.WriteString(lineAt(2, h, "Alt+Space / Ctrl+G · local editor"))
 	}
 	b.WriteString("\x1b[?2026l")
 	return b.String()
@@ -198,5 +198,5 @@ func loader(w, h int, host, stage string, frame int, elapsed time.Duration) stri
 		}
 	}
 	title := ansi.Truncate(" ✦ SRV LINK · "+host+" ", inner, "…")
-	return "\x1b[38;2;137;180;250m" + textAt(x, y, "╭"+title+strings.Repeat("─", inner-ansi.StringWidth(title))+"╮") + textAt(x, y+1, line("  "+string(bar)+fmt.Sprintf("  TCP LowDelay · %d мс с начала", max(0, elapsed.Milliseconds())))) + textAt(x, y+2, line("  ▸ "+stage)) + textAt(x, y+3, "╰"+strings.Repeat("─", inner)+"╯") + "\x1b[0m"
+	return "\x1b[38;2;137;180;250m" + textAt(x, y, "╭"+title+strings.Repeat("─", inner-ansi.StringWidth(title))+"╮") + textAt(x, y+1, line("  "+string(bar)+fmt.Sprintf("  TCP LowDelay · %d ms elapsed", max(0, elapsed.Milliseconds())))) + textAt(x, y+2, line("  ▸ "+stage)) + textAt(x, y+3, "╰"+strings.Repeat("─", inner)+"╯") + "\x1b[0m"
 }

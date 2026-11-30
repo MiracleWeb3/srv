@@ -107,7 +107,7 @@ func (c *Client) wsURL(path string) (string, error) {
 	case "http":
 		u.Scheme = "ws"
 	default:
-		return "", fmt.Errorf("неподдерживаемая схема %q", u.Scheme)
+		return "", fmt.Errorf("unsupported scheme %q", u.Scheme)
 	}
 	target, err := url.Parse(path)
 	if err != nil {
@@ -161,7 +161,7 @@ func (c *Client) dialWS(ctx context.Context, wsEndpoint string) (*websocket.Conn
 // and returns an Attachment implementing workspace.paneProcess.
 func (c *Client) AttachSession(id string, size ptyio.Size) (*Attachment, error) {
 	if !sessionIDPattern.MatchString(id) {
-		return nil, errors.New("неверный ID сессии")
+		return nil, errors.New("invalid session ID")
 	}
 	if size.Cols > 0 && size.Rows > 0 {
 		// Completed sessions still have a snapshot; an exited PTY may reject resize.
@@ -178,7 +178,7 @@ func (c *Client) AttachSession(id string, size ptyio.Size) (*Attachment, error) 
 	dialCancel()
 	if err != nil {
 		if code != 0 {
-			return nil, fmt.Errorf("сессия %s: %s", id, status)
+			return nil, fmt.Errorf("session %s: %s", id, status)
 		}
 		return nil, err
 	}
@@ -401,7 +401,7 @@ func (a *Attachment) reconnectLoop() (*websocket.Conn, error) {
 		}
 		switch code {
 		case http.StatusUnauthorized, http.StatusForbidden:
-			return nil, fmt.Errorf("сессия %s: %s", a.id, status)
+			return nil, fmt.Errorf("session %s: %s", a.id, status)
 		case http.StatusNotFound:
 			return nil, nil
 		}

@@ -103,7 +103,7 @@ func Run(args []string) error {
 			if len(args) == 3 {
 				return applyProxy(args[1], args[2])
 			}
-			return errors.New("укажите домен и loopback-адрес")
+			return errors.New("specify domain and loopback address")
 		case "pair":
 			if len(args) != 1 {
 				return errors.New("srv web pair")
@@ -128,11 +128,11 @@ func Run(args []string) error {
 		case "new":
 			f := flag.NewFlagSet("srv web new", flag.ContinueOnError)
 			l := Launch{}
-			f.StringVar(&l.Host, "host", "local", "сервер")
-			f.StringVar(&l.Dir, "dir", "~", "каталог")
-			f.StringVar(&l.Agent, "agent", "claude", "агент")
-			f.StringVar(&l.Name, "name", "", "имя сессии")
-			attach := f.Bool("attach", false, "открыть в этом терминале")
+			f.StringVar(&l.Host, "host", "local", "server")
+			f.StringVar(&l.Dir, "dir", "~", "directory")
+			f.StringVar(&l.Agent, "agent", "claude", "agent")
+			f.StringVar(&l.Name, "name", "", "session name")
+			attach := f.Bool("attach", false, "attach in this terminal")
 			if e := f.Parse(args[1:]); e != nil {
 				return e
 			}
@@ -152,7 +152,7 @@ func Run(args []string) error {
 			return nil
 		case "attach", "close":
 			if len(args) != 2 || !sessionID.MatchString(args[1]) {
-				return errors.New("требуется ID из srv web ls")
+				return errors.New("session ID from srv web ls is required")
 			}
 			if args[0] == "attach" {
 				return attachSession(args[1])
@@ -160,21 +160,21 @@ func Run(args []string) error {
 			return localCall("POST", "sessions/"+args[1]+"/close", nil, nil)
 		case "rename":
 			if len(args) < 2 || !sessionID.MatchString(args[1]) {
-				return errors.New("использование: srv web rename ID [имя]")
+				return errors.New("usage: srv web rename ID [name]")
 			}
 			name := strings.TrimSpace(strings.Join(args[2:], " "))
 			return localCall("POST", "sessions/"+args[1]+"/name", map[string]string{"name": name}, nil)
 		}
 	}
 	f := flag.NewFlagSet("srv web", flag.ContinueOnError)
-	listen := f.String("listen", "", "loopback-адрес")
+	listen := f.String("listen", "", "loopback address")
 	var zone zones
-	f.StringVar(&zone.workerSocket, "worker-socket", "", "Unix-сокет общих PTY для шлюза")
-	f.StringVar(&zone.upstream, "upstream", "", "Unix-сокет исполнителя общих PTY")
-	f.StringVar(&zone.ownerUpstream, "owner-upstream", "", "Unix-сокет личных PTY")
-	f.StringVar(&zone.adminSocket, "admin-socket", "", "Unix-сокет управления воркерами")
-	f.StringVar(&zone.adminUpstream, "admin-upstream", "", "Unix-сокет администратора воркеров")
-	f.BoolVar(&zone.personal, "personal", false, "личный исполнитель")
+	f.StringVar(&zone.workerSocket, "worker-socket", "", "Unix socket of shared PTYs for gateway")
+	f.StringVar(&zone.upstream, "upstream", "", "Unix socket of shared PTY worker")
+	f.StringVar(&zone.ownerUpstream, "owner-upstream", "", "Unix socket of personal PTYs")
+	f.StringVar(&zone.adminSocket, "admin-socket", "", "Unix socket for worker provisioning")
+	f.StringVar(&zone.adminUpstream, "admin-upstream", "", "Unix socket of worker admin daemon")
+	f.BoolVar(&zone.personal, "personal", false, "personal worker")
 
 	if e := f.Parse(args); e != nil {
 		return e
@@ -231,11 +231,11 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 		}
 	}
 	if modes > 1 || z.personal && z.workerSocket == "" || (z.adminSocket != "" && z.adminSocket == z.workerSocket) {
-		return errors.New("несовместимые режимы рабочих пространств")
+		return errors.New("incompatible workspace modes")
 	}
 	if (c.TeamKey != "" && (z.ownerUpstream == "" || z.upstream == "" || z.upstream == z.ownerUpstream)) ||
 		(z.ownerUpstream != "" && z.upstream != "" && z.upstream == z.ownerUpstream) {
-		return errors.New("нужны общий сокет и team_key")
+		return errors.New("shared socket and team_key are required")
 	}
 	var grants *GrantStore
 	if z.workerSocket == "" && !z.localOnly {
@@ -273,7 +273,7 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 	}
 	st, e := os.Lstat(dir)
 	if e != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
-		return fmt.Errorf("%s требует права 0700", dir)
+		return fmt.Errorf("%s requires 0700 permissions", dir)
 	}
 	lock, e := os.OpenFile(filepath.Join(dir, lockName), os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
@@ -281,11 +281,11 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 	}
 	defer lock.Close()
 	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
-		return errors.New("srv web уже запущен")
+		return errors.New("srv web is already running")
 	}
 	if st, e := os.Lstat(p); e == nil {
 		if st.Mode()&os.ModeSocket == 0 {
-			return fmt.Errorf("%s занят", p)
+			return fmt.Errorf("%s is in use", p)
 		}
 		if e = os.Remove(p); e != nil {
 			return e
@@ -418,12 +418,12 @@ run:
 			break run
 		case reply := <-reload:
 			if z.localOnly {
-				reply <- errors.New("перезагрузите веб-шлюз для применения настроек")
+				reply <- errors.New("restart the web gateway to apply settings")
 				continue
 			}
 			next, err := loadSettings()
 			if err == nil && next.TeamKey != "" && (z.ownerUpstream == "" || z.upstream == "") {
-				err = errors.New("режим доступа изменён: нужен перезапуск шлюза")
+				err = errors.New("access mode changed: gateway restart required")
 			}
 			if err == nil && next != current.Load().cfg {
 				if z.workerSocket == "" && next.Listen != current.Load().cfg.Listen {

@@ -1,4 +1,5 @@
 pub mod access;
+pub mod context_menu;
 pub mod drag;
 pub mod editor_pane;
 pub mod file_tree;
@@ -8,4 +9,5 @@ pub mod settings_view;
 pub mod sidebar;
 pub mod terminal_pane;
 pub mod text_input;
+pub mod tooltip;
 pub mod workspace;

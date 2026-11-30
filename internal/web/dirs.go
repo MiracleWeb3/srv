@@ -29,7 +29,7 @@ func (h *hub) folders(w http.ResponseWriter, r *http.Request, v viewer) {
 		host = "local"
 	}
 	if v.policy != nil && host != "local" {
-		http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+		http.Error(w, "Directory forbidden by access policy", http.StatusForbidden)
 		return
 	}
 	if path == "" {
@@ -40,7 +40,7 @@ func (h *hub) folders(w http.ResponseWriter, r *http.Request, v viewer) {
 		}
 	}
 	if _, ok := h.hosts[host]; !ok || len(path) > 4096 || !config.Valid(path) {
-		http.Error(w, "Папка недоступна", 400)
+		http.Error(w, "Directory unavailable", 400)
 		return
 	}
 	var home string
@@ -64,7 +64,7 @@ func (h *hub) folders(w http.ResponseWriter, r *http.Request, v viewer) {
 						return
 					}
 				}
-				http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+				http.Error(w, "Directory forbidden by access policy", http.StatusForbidden)
 				return
 			}
 			path, ok = resolved, allowed
@@ -93,7 +93,7 @@ func (h *hub) folders(w http.ResponseWriter, r *http.Request, v viewer) {
 			})
 			return
 		}
-		http.Error(w, "Не удалось прочитать папку", 404)
+		http.Error(w, "Failed to read directory", 404)
 		return
 	}
 	if v.policy != nil {
@@ -123,16 +123,16 @@ func (h *hub) createFolder(w http.ResponseWriter, r *http.Request, v viewer) {
 		req.Host = "local"
 	}
 	if v.policy != nil && v.policy.ReadOnly {
-		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		http.Error(w, "Read-only access", http.StatusForbidden)
 		return
 	}
 	if v.policy != nil && req.Host != "local" {
-		http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+		http.Error(w, "Directory forbidden by access policy", http.StatusForbidden)
 		return
 	}
 	req.Path = strings.TrimSpace(req.Path)
 	if _, ok := h.hosts[req.Host]; !ok || req.Path == "" || len(req.Path) > 4096 || !config.Valid(req.Path) {
-		http.Error(w, "Неверный путь к папке", 400)
+		http.Error(w, "Invalid directory path", 400)
 		return
 	}
 	var home string
@@ -140,20 +140,20 @@ func (h *hub) createFolder(w http.ResponseWriter, r *http.Request, v viewer) {
 		var err error
 		home, err = os.UserHomeDir()
 		if err != nil {
-			http.Error(w, "Не удалось определить домашнюю папку", 500)
+			http.Error(w, "Failed to resolve home directory", 500)
 			return
 		}
 		target := filepath.Clean(absoluteFolder(home, req.Path))
 		if v.policy != nil {
 			resolved, ok := resolveAllowedPath(home, req.Path, v.policy.AllowedDirs)
 			if !ok {
-				http.Error(w, "Папка запрещена политикой доступа", http.StatusForbidden)
+				http.Error(w, "Directory forbidden by access policy", http.StatusForbidden)
 				return
 			}
 			target = resolved
 		}
 		if err := os.MkdirAll(target, 0o755); err != nil {
-			http.Error(w, "Не удалось создать папку", 400)
+			http.Error(w, "Failed to create directory", 400)
 			return
 		}
 		req.Path = target
@@ -161,13 +161,13 @@ func (h *hub) createFolder(w http.ResponseWriter, r *http.Request, v viewer) {
 		program := `case "$1" in '~') p=$HOME;; '~/'*) p=$HOME/${1#??};; /*) p=$1;; *) p=$HOME/$1;; esac
 mkdir -p -- "$p"`
 		if _, err := command.Run(5*time.Second, nil, "ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "--", req.Host, "sh -c "+command.Quote(program)+" srv "+command.Quote(req.Path)); err != nil {
-			http.Error(w, "Не удалось создать папку", 400)
+			http.Error(w, "Failed to create directory", 400)
 			return
 		}
 	}
 	list, err := listFolders(req.Host, req.Path)
 	if err != nil {
-		http.Error(w, "Папка создана, но не удалось её прочитать", 500)
+		http.Error(w, "Directory created, but failed to read it", 500)
 		return
 	}
 	if v.policy != nil {
@@ -396,7 +396,7 @@ done`
 		}
 		parts := strings.Split(text, "\x00")
 		if len(parts) < 2 || !strings.HasPrefix(parts[0], "/") {
-			return out, errors.New("неверный ответ сервера")
+			return out, errors.New("invalid server response")
 		}
 		path = parts[0]
 		for _, name := range parts[1:] {

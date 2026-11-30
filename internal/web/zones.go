@@ -44,23 +44,23 @@ func workerProxy(path string) *httputil.ReverseProxy {
 }
 func openUnixEndpoint(path string, mode os.FileMode) (net.Listener, error) {
 	if !filepath.IsAbs(path) {
-		return nil, errors.New("нужен абсолютный путь сокета")
+		return nil, errors.New("absolute socket path required")
 	}
 	dir, err := os.Stat(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
 	if !dir.IsDir() || dir.Mode().Perm()&0022 != 0 {
-		return nil, errors.New("каталог сокета допускает постороннюю запись")
+		return nil, errors.New("socket directory is writable by others")
 	}
 	if st, err := os.Lstat(path); err == nil {
 		if st.Mode()&os.ModeSocket == 0 {
-			return nil, errors.New("путь занят обычным файлом")
+			return nil, errors.New("path is occupied by a regular file")
 		}
 		conn, err := net.DialTimeout("unix", path, 250*time.Millisecond)
 		if err == nil {
 			conn.Close()
-			return nil, errors.New("сокет уже используется")
+			return nil, errors.New("socket is already in use")
 		}
 		if err = os.Remove(path); err != nil {
 			return nil, err

@@ -44,8 +44,18 @@ func TestQueriesStayResponsiveWhenPaneInputIsFull(t *testing.T) {
 	p.modes = map[int]bool{}
 	p.configureVT(func(any) {})
 	p.input <- []byte("fill")
-	go p.drainReplies()
-	defer p.vt.Close()
+	draining := make(chan struct{})
+	go func() {
+		defer close(draining)
+		p.drainReplies()
+	}()
+	defer func() {
+		if pipe, ok := p.vt.InputPipe().(io.Closer); ok {
+			_ = pipe.Close()
+		}
+		<-draining
+		_ = p.vt.Close()
+	}()
 	done := make(chan struct{})
 	go func() {
 		p.vt.WriteString("\x1b[?u\x1b[?u\x1b[?uDONE")

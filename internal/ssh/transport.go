@@ -131,19 +131,19 @@ func Ensure(host string) error {
 		}
 	}
 	if !hasPath {
-		return fmt.Errorf("у %s нужен ControlPath, см. ssh-mux.conf", host)
+		return fmt.Errorf("%s requires ControlPath, see ssh-mux.conf", host)
 	}
 	// A short session lets OpenSSH arbitrate concurrent clients. A second
 	// client that loses the control-socket race also exits after true.
 	_, e = command.Run(9*time.Second, nil, "ssh", "-nT", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=4", "-oControlMaster=auto", "-oControlPersist=30m", host, "true")
 	if e == nil && Master(host) == 0 {
-		return fmt.Errorf("у %s нужен ControlPath, см. ssh-mux.conf", host)
+		return fmt.Errorf("%s requires ControlPath, see ssh-mux.conf", host)
 	}
 	return e
 }
 func Tunnel(host string, port int) error {
 	if !SupportsControlMaster() {
-		return fmt.Errorf("на Windows для перенаправления порта используйте отдельное подключение ssh.exe -N -L")
+		return fmt.Errorf("on Windows, use a separate ssh.exe -N -L connection for port forwarding")
 	}
 	if e := Ensure(host); e != nil {
 		return e

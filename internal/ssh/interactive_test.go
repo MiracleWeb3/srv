@@ -65,7 +65,7 @@ func TestRemoteLaunchFallbacks(t *testing.T) {
 			if strings.Contains(string(log), "unwanted") || strings.Contains(string(log), "attached") != (tc.auto && tc.installed) {
 				t.Fatalf("calls: %q", log)
 			}
-			if strings.Contains(string(out), "dtach не найден") {
+			if strings.Contains(string(out), "dtach not found") {
 				t.Fatalf("unexpected warning: %s", out)
 			}
 			want := "terminal:" + filepath.Join(home, dir)

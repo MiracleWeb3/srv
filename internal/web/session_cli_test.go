@@ -43,7 +43,7 @@ func TestSessionForwardsOSC52ClipboardToWritableClients(t *testing.T) {
 
 	// New OSC 52 from agent reaches writable clients (and writeDesktopFrame emits OSC 52),
 	// never read-only viewers, and repeats cleanly when copying the same text again.
-	full := "плохо: top\n- Ослабить\nШаг 4."
+	full := "note: top\n- Relax\nStep 4."
 	s.vt.WriteString("\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(full)) + "\x07")
 	f1, seq, _ := s.screenFrame(seq, false, writable)
 	if f1.Clipboard != full {

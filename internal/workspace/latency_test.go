@@ -21,7 +21,7 @@ func BenchmarkWorkspaceTyping(b *testing.B) {
 			}
 			m.layout()
 			for _, p := range t.panes {
-				line := "\x1b[38;2;204;190;155m" + strings.Repeat("код · build result  ", p.area.w/20) + "\x1b[0m\r\n"
+				line := "\x1b[38;2;204;190;155m" + strings.Repeat("code · build result  ", p.area.w/20) + "\x1b[0m\r\n"
 				p.vt.WriteString(strings.Repeat(line, p.area.h-1))
 			}
 			m.renderFrame()

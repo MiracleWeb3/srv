@@ -7,7 +7,7 @@ import (
 )
 
 func TestDecodeOSC52(t *testing.T) {
-	text := "плохо: line 1\n- Ослабить _EVERYDAY_ANCHOR\nШаг 4."
+	text := "note: line 1\n- Relax _EVERYDAY_ANCHOR\nStep 4."
 	enc := base64.StdEncoding.EncodeToString([]byte(text))
 
 	cases := []struct {

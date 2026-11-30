@@ -75,13 +75,13 @@ func (p *Persistence) UnmarshalYAML(n *yaml.Node) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("persistent: ожидается auto или off, получено %q", n.Value)
+	return fmt.Errorf("persistent: expected auto or off, got %q", n.Value)
 }
 func (p Persistence) String() string {
 	if p {
 		return "Auto"
 	}
-	return "ВЫКЛ"
+	return "OFF"
 }
 func (p Persistence) MarshalYAML() (any, error) {
 	if p {
@@ -181,7 +181,7 @@ func decode(b []byte) (Config, error) {
 		return c, e
 	}
 	if e := d.Decode(new(any)); e != io.EOF {
-		return c, errors.New("нужен один документ YAML")
+		return c, errors.New("expected a single YAML document")
 	}
 	if len(c.Presets) == 0 {
 		for _, a := range agents.Defaults() {
@@ -193,7 +193,7 @@ func decode(b []byte) (Config, error) {
 		if p.Agent != "" {
 			a, ok := agents.Lookup(p.Agent)
 			if !ok {
-				return c, fmt.Errorf("неизвестный агент %s", p.Agent)
+				return c, fmt.Errorf("unknown agent %s", p.Agent)
 			}
 			if p.Name == "" {
 				p.Name = a.Name
@@ -204,7 +204,7 @@ func decode(b []byte) (Config, error) {
 		}
 	}
 	if len(c.Servers) == 0 || len(c.Presets) == 0 {
-		return c, errors.New("нужны servers и presets")
+		return c, errors.New("servers and presets are required")
 	}
 	if c.Theme == "" {
 		c.Theme = Themes[0]
@@ -214,19 +214,19 @@ func decode(b []byte) (Config, error) {
 		ok = ok || v == c.Theme
 	}
 	if !ok {
-		return c, fmt.Errorf("неизвестная тема %q", c.Theme)
+		return c, fmt.Errorf("unknown theme %q", c.Theme)
 	}
 	seen := map[string]bool{}
 	for i := range c.Servers {
 		h := &c.Servers[i]
 		if !Alias.MatchString(h.Host) || seen[strings.ToLower(h.Host)] || !rgb.MatchString(h.Color) || !Valid(h.Dir) || !Valid(h.Group) || !Valid(h.Mode) || !Valid(h.OS) || !Valid(h.Arch) {
-			return c, fmt.Errorf("проверьте алиас, цвет, группу и уникальность %q", h.Host)
+			return c, fmt.Errorf("check alias, color, group, and uniqueness for %q", h.Host)
 		}
 		if h.URL != "" && !validNodeURL(h.URL) {
-			return c, fmt.Errorf("некорректный URL узла %q", h.Host)
+			return c, fmt.Errorf("invalid node URL for %q", h.Host)
 		}
 		if h.Token != "" && !Valid(h.Token) {
-			return c, fmt.Errorf("некорректный токен узла %q", h.Host)
+			return c, fmt.Errorf("invalid node token for %q", h.Host)
 		}
 		seen[strings.ToLower(h.Host)] = true
 		if h.Group == "" {
@@ -241,7 +241,7 @@ func decode(b []byte) (Config, error) {
 		ports := map[int]bool{}
 		for _, port := range h.Ports {
 			if port < 1 || port > 65535 || ports[port] {
-				return c, fmt.Errorf("порт %d у %s", port, h.Host)
+				return c, fmt.Errorf("invalid port %d for %s", port, h.Host)
 			}
 			ports[port] = true
 		}
@@ -249,31 +249,31 @@ func decode(b []byte) (Config, error) {
 		for _, group := range [][]string{h.Pinned, h.Hidden} {
 			for _, dir := range group {
 				if dir == "" || !Valid(dir) {
-					return c, fmt.Errorf("недопустимый путь у %s", h.Host)
+					return c, fmt.Errorf("invalid path for %s", h.Host)
 				}
 			}
 		}
 		for _, p := range h.Projects {
 			if p.Dir == "" || p.Name == "" || !Valid(p.Dir) || !Valid(p.Name) || dirs[p.Dir] {
-				return c, fmt.Errorf("проект %q", p.Dir)
+				return c, fmt.Errorf("invalid project %q", p.Dir)
 			}
 			dirs[p.Dir] = true
 		}
 		for _, p := range h.Roots {
 			if p == "" || !Valid(p) {
-				return c, errors.New("пустой или ошибочный scan_root")
+				return c, errors.New("empty or invalid scan_root")
 			}
 		}
 	}
 	seen = map[string]bool{}
 	for _, p := range c.Presets {
 		if p.Name == "" || !Valid(p.Name) || seen[p.Name] || !Valid(p.Dir) {
-			return c, errors.New("проверьте имя и путь пресета")
+			return c, errors.New("check preset name and path")
 		}
 		seen[p.Name] = true
 		for i, a := range p.Command {
 			if !Valid(a) || (i == 0 && (a == "" || strings.HasPrefix(a, "-"))) {
-				return c, errors.New("неверный argv")
+				return c, errors.New("invalid argv")
 			}
 		}
 	}
@@ -338,16 +338,16 @@ func UpsertServer(path string, srv Server) error {
 	srv.OS = strings.TrimSpace(srv.OS)
 	srv.Arch = strings.TrimSpace(srv.Arch)
 	if !Alias.MatchString(srv.Host) {
-		return fmt.Errorf("некорректный алиас %q", srv.Host)
+		return fmt.Errorf("invalid alias %q", srv.Host)
 	}
 	if srv.URL != "" && !validNodeURL(srv.URL) {
-		return fmt.Errorf("некорректный URL узла %q", srv.Host)
+		return fmt.Errorf("invalid node URL for %q", srv.Host)
 	}
 	if !Valid(srv.Token) || !Valid(srv.Mode) || !Valid(srv.OS) || !Valid(srv.Arch) || !Valid(srv.Group) || !Valid(srv.Dir) {
-		return fmt.Errorf("недопустимые символы в параметрах сервера %q", srv.Host)
+		return fmt.Errorf("invalid characters in server settings for %q", srv.Host)
 	}
 	if srv.Color != "" && !rgb.MatchString(srv.Color) {
-		return fmt.Errorf("некорректный цвет %q", srv.Color)
+		return fmt.Errorf("invalid color %q", srv.Color)
 	}
 	return WithLock(path, func() error {
 		b, err := os.ReadFile(path)
@@ -385,7 +385,7 @@ func UpsertServer(path string, srv Server) error {
 			return err
 		}
 		if len(doc.Content) == 0 {
-			return errors.New("пустой конфиг")
+			return errors.New("empty config")
 		}
 		list := field(doc.Content[0], "servers")
 		updated := false
@@ -468,7 +468,7 @@ func Edit(path string, server *Server, theme string) (Config, error) {
 func RemoveServer(path, host string) (Config, error) {
 	host = strings.TrimSpace(host)
 	if host == "" {
-		return Config{}, errors.New("не указан алиас сервера")
+		return Config{}, errors.New("server alias is required")
 	}
 	return mutate(path, func(root *yaml.Node) error {
 		list := field(root, "servers")
@@ -483,10 +483,10 @@ func RemoveServer(path, host string) (Config, error) {
 			}
 		}
 		if idx < 0 {
-			return fmt.Errorf("сервер %s отсутствует в конфиге", host)
+			return fmt.Errorf("server %s is not in config", host)
 		}
 		if len(list.Content) <= 1 {
-			return errors.New("нельзя удалить последний сервер — сначала добавьте другой")
+			return errors.New("cannot remove the last server — add another one first")
 		}
 		list.Content = slices.Delete(list.Content, idx, idx+1)
 		return nil
@@ -508,7 +508,7 @@ func field(parent *yaml.Node, key string) *yaml.Node {
 // entered folder comes first. Typing a hidden folder again restores it.
 func SetFolder(path, host, dir, home string, hide bool) (Config, error) {
 	if dir == "" || !Valid(dir) {
-		return Config{}, errors.New("Введите путь без управляющих символов")
+		return Config{}, errors.New("Enter a path without control characters")
 	}
 	return mutate(path, func(root *yaml.Node) error {
 		for _, node := range field(root, "servers").Content {
@@ -534,7 +534,7 @@ func SetFolder(path, host, dir, home string, hide bool) (Config, error) {
 			}
 			return nil
 		}
-		return fmt.Errorf("сервер %s отсутствует в конфиге", host)
+		return fmt.Errorf("server %s is not in config", host)
 	})
 }
 
@@ -580,13 +580,13 @@ func UpsertNode(path string, srv Server) error {
 	srv.URL = strings.TrimRight(strings.TrimSpace(srv.URL), "/")
 	srv.Token = strings.TrimSpace(srv.Token)
 	if !Alias.MatchString(srv.Host) {
-		return fmt.Errorf("некорректный алиас %q", srv.Host)
+		return fmt.Errorf("invalid alias %q", srv.Host)
 	}
 	if !srv.IsNode() || !validNodeURL(srv.URL) || !Valid(srv.Token) {
-		return fmt.Errorf("для узла %q требуются корректные url и token", srv.Host)
+		return fmt.Errorf("node %q requires valid url and token", srv.Host)
 	}
 	if srv.Color != "" && !rgb.MatchString(srv.Color) {
-		return fmt.Errorf("некорректный цвет %q", srv.Color)
+		return fmt.Errorf("invalid color %q", srv.Color)
 	}
 	return WithLock(path, func() error {
 		b, err := os.ReadFile(path)
@@ -624,7 +624,7 @@ func UpsertNode(path string, srv Server) error {
 			return err
 		}
 		if len(doc.Content) == 0 {
-			return errors.New("пустой конфиг")
+			return errors.New("empty config")
 		}
 		list := field(doc.Content[0], "servers")
 		updated := false

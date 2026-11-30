@@ -10,7 +10,7 @@ import (
 // A child's OSC 52 write must be decoded and copied by srv, while queries (?)
 // and background panes must not touch the clipboard.
 func TestChildOSC52CopiesToClipboard(t *testing.T) {
-	text := "плохо: line 1\n- Ослабить _EVERYDAY_ANCHOR\nШаг 4."
+	text := "note: line 1\n- Relax _EVERYDAY_ANCHOR\nStep 4."
 	seq := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x07"
 
 	p := &pane{id: 1, area: rect{0, topBarHeight, 60, 12}, vt: vt.NewEmulator(60, 12), modes: map[int]bool{}}

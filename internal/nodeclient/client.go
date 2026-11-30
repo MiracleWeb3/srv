@@ -193,7 +193,7 @@ func (c *Client) authHeader() string {
 
 func (c *Client) doRequest(ctx context.Context, method, path string, body io.Reader, contentType string, out any) error {
 	if c.baseURL == "" || c.token == "" {
-		return errors.New("не настроены URL и токен узла")
+		return errors.New("node URL and token are not configured")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -223,7 +223,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 	}
 	if out != nil && resp.StatusCode != http.StatusNoContent {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-			return fmt.Errorf("ответ %s %s: %w", method, path, err)
+			return fmt.Errorf("response %s %s: %w", method, path, err)
 		}
 	}
 	return nil
@@ -286,14 +286,14 @@ func (c *Client) CreateSession(ctx context.Context, req CreateRequest) (sessionw
 	var info sessionwire.Info
 	err := c.doJSON(ctx, http.MethodPost, "/api/sessions", req, &info)
 	if err == nil && !sessionIDPattern.MatchString(info.ID) {
-		return info, errors.New("сервер вернул неверный ID сессии")
+		return info, errors.New("server returned invalid session ID")
 	}
 	return info, err
 }
 
 func (c *Client) ChangeSession(ctx context.Context, id, op string) error {
 	if !sessionIDPattern.MatchString(id) {
-		return errors.New("неверный ID сессии")
+		return errors.New("invalid session ID")
 	}
 	switch op {
 	case "kill", "close":
@@ -305,7 +305,7 @@ func (c *Client) ChangeSession(ctx context.Context, id, op string) error {
 	case "unshare":
 		return c.doJSON(ctx, http.MethodPost, "/api/sessions/"+id+"/visibility", map[string]bool{"shared": false}, nil)
 	default:
-		return fmt.Errorf("неизвестная операция сессии %q", op)
+		return fmt.Errorf("unknown session operation %q", op)
 	}
 }
 
@@ -315,19 +315,19 @@ func (c *Client) KillSession(ctx context.Context, id string) error {
 
 func (c *Client) RenameSession(ctx context.Context, id, name string) error {
 	if !sessionIDPattern.MatchString(id) {
-		return errors.New("неверный ID сессии")
+		return errors.New("invalid session ID")
 	}
 	err := c.doJSON(ctx, http.MethodPost, "/api/sessions/"+id+"/name", map[string]string{"name": name}, nil)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-		return errors.New("для переименования сессий обновите srv на сервере")
+		return errors.New("update srv on the server to rename sessions")
 	}
 	return err
 }
 
 func (c *Client) ResizeSession(ctx context.Context, id string, size ptyio.Size) error {
 	if !sessionIDPattern.MatchString(id) {
-		return errors.New("неверный ID сессии")
+		return errors.New("invalid session ID")
 	}
 	clamped := sessionwire.Size(size.Cols, size.Rows)
 	return c.doJSON(ctx, http.MethodPost, "/api/sessions/"+id+"/resize", struct{ Cols, Rows int }{clamped.Cols, clamped.Rows}, nil)
@@ -335,7 +335,7 @@ func (c *Client) ResizeSession(ctx context.Context, id string, size ptyio.Size) 
 
 func (c *Client) UploadPNG(ctx context.Context, sessionID string, data []byte) (string, error) {
 	if !sessionIDPattern.MatchString(sessionID) {
-		return "", errors.New("неверный ID сессии")
+		return "", errors.New("invalid session ID")
 	}
 	var resp struct {
 		Path string `json:"path"`
@@ -344,7 +344,7 @@ func (c *Client) UploadPNG(ctx context.Context, sessionID string, data []byte) (
 		return "", err
 	}
 	if resp.Path == "" {
-		return "", errors.New("сервер не вернул путь к PNG")
+		return "", errors.New("server did not return PNG path")
 	}
 	return resp.Path, nil
 }
@@ -360,7 +360,7 @@ func (c *Client) ListGrants(ctx context.Context) ([]GrantView, error) {
 
 func (c *Client) CreateGrant(ctx context.Context, req CreateGrantRequest) (GrantView, error) {
 	if !workerIDPattern.MatchString(req.ID) {
-		return GrantView{}, fmt.Errorf("недопустимый идентификатор воркера %q", req.ID)
+		return GrantView{}, fmt.Errorf("invalid worker ID %q", req.ID)
 	}
 	var out GrantView
 	err := c.doJSON(ctx, http.MethodPost, "/api/admin/grants", req, &out)
@@ -369,7 +369,7 @@ func (c *Client) CreateGrant(ctx context.Context, req CreateGrantRequest) (Grant
 
 func (c *Client) UpdateGrant(ctx context.Context, id string, req UpdateGrantRequest) (GrantView, error) {
 	if !workerIDPattern.MatchString(id) {
-		return GrantView{}, fmt.Errorf("недопустимый идентификатор воркера %q", id)
+		return GrantView{}, fmt.Errorf("invalid worker ID %q", id)
 	}
 	var out GrantView
 	err := c.doJSON(ctx, http.MethodPatch, "/api/admin/grants/"+url.PathEscape(id), req, &out)
@@ -378,7 +378,7 @@ func (c *Client) UpdateGrant(ctx context.Context, id string, req UpdateGrantRequ
 
 func (c *Client) RotateGrant(ctx context.Context, id string) (GrantView, error) {
 	if !workerIDPattern.MatchString(id) {
-		return GrantView{}, fmt.Errorf("недопустимый идентификатор воркера %q", id)
+		return GrantView{}, fmt.Errorf("invalid worker ID %q", id)
 	}
 	var out GrantView
 	err := c.doJSON(ctx, http.MethodPost, "/api/admin/grants/"+url.PathEscape(id)+"/rotate", nil, &out)
@@ -387,14 +387,14 @@ func (c *Client) RotateGrant(ctx context.Context, id string) (GrantView, error) 
 
 func (c *Client) KickGrant(ctx context.Context, id string) error {
 	if !workerIDPattern.MatchString(id) {
-		return fmt.Errorf("недопустимый идентификатор воркера %q", id)
+		return fmt.Errorf("invalid worker ID %q", id)
 	}
 	return c.doJSON(ctx, http.MethodPost, "/api/admin/grants/"+url.PathEscape(id)+"/kick", nil, nil)
 }
 
 func (c *Client) DeleteGrant(ctx context.Context, id string, purge bool) error {
 	if !workerIDPattern.MatchString(id) {
-		return fmt.Errorf("недопустимый идентификатор воркера %q", id)
+		return fmt.Errorf("invalid worker ID %q", id)
 	}
 	path := "/api/admin/grants/" + url.PathEscape(id)
 	if purge {

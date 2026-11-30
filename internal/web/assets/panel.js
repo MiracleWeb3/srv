@@ -1,6 +1,6 @@
 'use strict';
 
-// Multi-server Panel Fleet Controller, Host Telemetry, MobaXterm Tabbar & Splits, and Ctrl+K Command Palette.
+// Multi-server Panel Fleet Controller, Host Telemetry, Workspace Tabbar & Splits, and Ctrl+K Command Palette.
 // Strictly uses DOM node creation + textContent for XSS safety.
 
 let panelMode = false;
@@ -23,8 +23,8 @@ async function panelApiReq(method, route, body) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(new URL('api/panel/' + route, base), options);
-  if (response.status === 401) { location.reload(); throw Error('Войдите снова'); }
-  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Запрос недоступен'), { status: response.status });
+  if (response.status === 401) { location.reload(); throw Error('Sign in again'); }
+  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Request unavailable'), { status: response.status });
   if (response.status !== 204) {
     const txt = await response.text();
     return txt ? JSON.parse(txt) : null;
@@ -38,7 +38,7 @@ async function serverApiReq(host, method, route, body) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(new URL('api/s/' + encodeURIComponent(host) + '/' + route, base), options);
-  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Запрос недоступен'), { status: response.status });
+  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Request unavailable'), { status: response.status });
   if (response.status !== 204) {
     const txt = await response.text();
     return txt ? JSON.parse(txt) : null;
@@ -112,9 +112,9 @@ function renderFleetSidebar() {
   const box = $('sidebar-fleet');
   if (!box || !panelMode) return;
   const head = el('div', { className: 'sb-section-head' },
-    el('span', { text: 'Серверы' }),
+    el('span', { text: 'Servers' }),
     el('span', { className: 'sb-section-count', text: String(panelServers.length) }),
-    Object.assign(button('＋', () => openAddServerModal()), { className: 'sb-mini-add', title: 'Подключить сервер (Smart Onboarding)' })
+    Object.assign(button('+', () => openAddServerModal()), { className: 'sb-mini-add', title: 'Add server (Smart Onboarding)' })
   );
   const items = [head];
 
@@ -127,7 +127,7 @@ function renderFleetSidebar() {
     const right = el('span', { className: 'sb-server-meta', text: badge });
     btn.append(dot, name, right);
     if (isSSHOnly) {
-      const setupBtn = el('span', { className: 'sb-item-rename', text: '↗', title: 'Настроить HTTPS-узел (Smart Onboarding)' });
+      const setupBtn = el('span', { className: 'sb-item-rename', text: '↗', title: 'Set up HTTPS node (Smart Onboarding)' });
       setupBtn.onclick = e => { e.stopPropagation(); openAddServerModal(host, host); };
       btn.append(setupBtn);
     }
@@ -137,11 +137,11 @@ function renderFleetSidebar() {
   for (const s of panelServers) {
     const dotCls = s.waiting_count > 0 ? 'waiting' : s.reachable ? 'ready' : '';
     const badge = s.is_node
-      ? (s.sessions_count ? s.sessions_count + ' сес.' : (s.latency_ms ? s.latency_ms + 'ms' : 'node'))
+      ? (s.sessions_count ? s.sessions_count + ' sess.' : (s.latency_ms ? s.latency_ms + 'ms' : 'node'))
       : 'SSH';
     items.push(makeServerBtn(s.host, s.host, badge, dotCls, !s.is_node));
   }
-  items.push(makeServerBtn('local-pc', 'Локальный ПК', 'PTY', 'ready', false));
+  items.push(makeServerBtn('local-pc', 'Local PC', 'PTY', 'ready', false));
   box.replaceChildren(...items);
 }
 
@@ -179,7 +179,7 @@ async function switchServer(host) {
     if (appMode === 'files') renderFilesView('~');
     if (appMode === 'access') renderAccess(true);
   } catch (e) {
-    notice('Сервер ' + host + ': ' + (e.message || 'недоступен'));
+    notice('Server ' + host + ': ' + (e.message || 'unreachable'));
     renderSidebar();
     renderStatus();
     if (appMode === 'access') renderAccess(true);
@@ -219,7 +219,7 @@ function startHostStatsPolling() {
 }
 
 // =====================================================================
-// MobaXterm-style Workspace Tab Bar & Side-by-Side Split Pane
+// Workspace Tab Bar & Side-by-Side Split Pane
 // =====================================================================
 function syncOpenTabs() {
   const liveIds = new Set(sessions.map(s => s.id));
@@ -253,7 +253,7 @@ function renderWorkspaceTabbar() {
       type: 'button',
       className: 'ws-tab-x',
       text: '×',
-      title: 'Скрыть вкладку',
+      title: 'Hide tab',
       onclick(e) {
         e.stopPropagation();
         openTabs = openTabs.filter(x => x !== id);
@@ -265,7 +265,7 @@ function renderWorkspaceTabbar() {
     return tab;
   }).filter(Boolean);
 
-  const addBtn = button('＋', () => {
+  const addBtn = button('+', () => {
     if (activeServer === 'local-pc') {
       startSession('local', '~', 'shell');
     } else {
@@ -273,15 +273,15 @@ function renderWorkspaceTabbar() {
     }
   });
   addBtn.className = 'ws-tab-action';
-  addBtn.title = 'Новая сессия';
+  addBtn.title = 'New session';
 
-  const splitBtn = button(splitSessionId ? '1 панель' : 'Сплит', () => toggleSplitPane());
+  const splitBtn = button(splitSessionId ? 'Single Pane' : 'Split', () => toggleSplitPane());
   splitBtn.className = 'ws-tab-action';
-  splitBtn.title = 'Разделить экран на 2 терминала';
+  splitBtn.title = 'Split into two side-by-side terminals';
 
   const cmdBtn = button('⌘K', () => openCommandPalette());
   cmdBtn.className = 'ws-tab-action';
-  cmdBtn.title = 'Командная палитра (Ctrl+K)';
+  cmdBtn.title = 'Command palette (Ctrl+K)';
 
   const spacer = el('div', { className: 'ws-tab-spacer' });
   bar.replaceChildren(...nodes, addBtn, spacer, splitBtn, cmdBtn);
@@ -310,7 +310,7 @@ function toggleSplitPane() {
   }
   const other = sessions.find(s => s.id !== active);
   if (!other) {
-    notice('Откройте вторую сессию, чтобы разделить экран');
+    notice('Open a second session to split the screen');
     return;
   }
   splitSessionId = other.id;
@@ -333,9 +333,9 @@ function toggleSplitPane() {
 function openCommandPalette() {
   const input = el('input', {
     type: 'text',
-    placeholder: 'Найти сервер, сессию, действие…',
+    placeholder: 'Search servers, sessions, actions…',
     autocomplete: 'off',
-    'aria-label': 'Командная палитра'
+    'aria-label': 'Command palette'
   });
   const listEl = el('div', { className: 'palette-list' });
 
@@ -351,24 +351,24 @@ function openCommandPalette() {
     if (panelMode) {
       for (const srv of panelServers) {
         items.push({
-          label: '⇄ Сервер: ' + srv.host,
-          sub: (srv.is_node ? 'HTTPS-узел' : 'SSH') + (srv.os ? ' · ' + srv.os : ''),
+          label: '⇄ Server: ' + srv.host,
+          sub: (srv.is_node ? 'HTTPS node' : 'SSH') + (srv.os ? ' · ' + srv.os : ''),
           run() { dialog.close(); switchServer(srv.host); }
         });
       }
-      items.push({ label: 'Локальный терминал ПК', sub: 'local-pc', run() { dialog.close(); switchServer('local-pc'); } });
-      items.push({ label: '+ Подключить новый сервер (Smart Onboarding)', sub: 'SSH probe + автонастройка', run() { openAddServerModal(); } });
+      items.push({ label: 'Local PC Terminal', sub: 'local-pc', run() { dialog.close(); switchServer('local-pc'); } });
+      items.push({ label: '+ Add New Server (Smart Onboarding)', sub: 'SSH probe + automated setup', run() { openAddServerModal(); } });
     }
-    items.push({ label: '+ Новая сессия агента', sub: 'Запустить агента на текущем сервере', run() { newSession(false); } });
+    items.push({ label: '+ New Agent Session', sub: 'Launch an agent on the current server', run() { newSession(false); } });
     const cur = current();
     if (cur && !cur.read_only) {
-      items.push({ label: 'Переименовать текущую сессию', sub: title(cur), run() { renameSessionModal(cur); } });
+      items.push({ label: 'Rename Current Session', sub: title(cur), run() { renameSessionModal(cur); } });
     }
-    items.push({ label: 'Переключить сплит-экран', sub: '2 терминала рядом', run() { dialog.close(); toggleSplitPane(); } });
-    items.push({ label: 'Сетка превью сессий', sub: 'Все агенты на одном экране', run() { dialog.close(); setMode('grid'); } });
-    items.push({ label: 'Файловый менеджер', sub: 'Просмотр и загрузка файлов', run() { dialog.close(); setMode('files'); } });
+    items.push({ label: 'Toggle Split View', sub: '2 side-by-side terminals', run() { dialog.close(); toggleSplitPane(); } });
+    items.push({ label: 'Session Preview Grid', sub: 'All agents on one screen', run() { dialog.close(); setMode('grid'); } });
+    items.push({ label: 'File Manager', sub: 'Browse and upload files', run() { dialog.close(); setMode('files'); } });
     if (isOwner() || panelMode) {
-      items.push({ label: 'Панель доступов', sub: 'Управление работниками и правами', run() { dialog.close(); setMode('access'); } });
+      items.push({ label: 'Access Control', sub: 'Manage workers and permissions', run() { dialog.close(); setMode('access'); } });
     }
     return items;
   };
@@ -388,7 +388,7 @@ function openCommandPalette() {
       return btn;
     }));
     if (!filtered.length) {
-      listEl.replaceChildren(el('div', { className: 'sb-empty-hint', text: 'Ничего не найдено' }));
+      listEl.replaceChildren(el('div', { className: 'sb-empty-hint', text: 'No matches' }));
     }
   }
 
@@ -400,12 +400,12 @@ function openCommandPalette() {
     }
   };
   paint();
-  pane('Командная палитра (Ctrl+K)', [input, listEl], 'palette', 'modal');
+  pane('Command Palette (Ctrl+K)', [input, listEl], 'palette', 'modal');
   requestAnimationFrame(() => input.focus());
 }
 
 document.addEventListener('keydown', e => {
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K' || e.key === 'л' || e.key === 'Л')) {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
     e.preventDefault();
     openCommandPalette();
   }

@@ -23,7 +23,7 @@ var managedID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func sessionArgs(host string, args ...string) []string {
 	client := append(ClientArgs(), "-T", "-oBatchMode=yes", "-oConnectTimeout=4", "-oClearAllForwardings=yes", "--", host)
-	remote := `if command -v srv >/dev/null 2>&1; then srv_bin=$(command -v srv); elif [ -x "$HOME/.local/bin/srv" ]; then srv_bin="$HOME/.local/bin/srv"; elif [ -x /usr/local/lib/srv-web/srv ]; then srv_bin=/usr/local/lib/srv-web/srv; else printf 'srv: серверный бинарник не найден\n' >&2; exit 127; fi; exec "$srv_bin" session `
+	remote := `if command -v srv >/dev/null 2>&1; then srv_bin=$(command -v srv); elif [ -x "$HOME/.local/bin/srv" ]; then srv_bin="$HOME/.local/bin/srv"; elif [ -x /usr/local/lib/srv-web/srv ]; then srv_bin=/usr/local/lib/srv-web/srv; else printf 'srv: server binary not found\n' >&2; exit 127; fi; exec "$srv_bin" session `
 	return append(client, remote+command.Line(args...))
 }
 
@@ -50,7 +50,7 @@ func sessionCall(timeout time.Duration, host string, result any, args ...string)
 	}
 	if result != nil {
 		if err := json.Unmarshal(data, result); err != nil {
-			return fmt.Errorf("%s: ответ srv session %s: %w", host, args[0], err)
+			return fmt.Errorf("%s: srv session %s response: %w", host, args[0], err)
 		}
 	}
 	return nil
@@ -71,18 +71,18 @@ func PreviewSessions(host string) ([]sessionwire.Info, error) {
 }
 func ChangeSession(host, id, op string) error {
 	if !managedID.MatchString(id) {
-		return fmt.Errorf("неверный ID сессии")
+		return fmt.Errorf("invalid session ID")
 	}
 	return sessionCall(12*time.Second, host, nil, op, id)
 }
 
 func RenameSession(host, id, name string) error {
 	if !managedID.MatchString(id) {
-		return fmt.Errorf("неверный ID сессии")
+		return fmt.Errorf("invalid session ID")
 	}
 	err := sessionCall(12*time.Second, host, nil, "rename", id, "--name", name)
-	if err != nil && (strings.Contains(err.Error(), "неизвестная команда") || strings.Contains(err.Error(), "404")) {
-		return fmt.Errorf("%s: для переименования сессий обновите srv на сервере", host)
+	if err != nil && (strings.Contains(err.Error(), "unknown session command") || strings.Contains(err.Error(), "404")) {
+		return fmt.Errorf("%s: update srv on the server to rename sessions", host)
 	}
 	return err
 }
@@ -113,14 +113,14 @@ func (j Job) CreateSession(size ptyio.Size) (sessionwire.Info, error) {
 	var row sessionwire.Info
 	err := sessionCall(18*time.Second, j.Host, &row, j.createSessionOptions(size)...)
 	if err == nil && !managedID.MatchString(row.ID) {
-		err = fmt.Errorf("%s: сервер вернул неверный ID сессии", j.Host)
+		err = fmt.Errorf("%s: server returned invalid session ID", j.Host)
 	}
 	return row, err
 }
 
 func KillSession(host, id string) error {
 	if !managedID.MatchString(id) {
-		return fmt.Errorf("неверный ID сессии")
+		return fmt.Errorf("invalid session ID")
 	}
 	return sessionCall(18*time.Second, host, nil, "kill", id)
 }
@@ -141,7 +141,7 @@ type Attachment struct {
 
 func AttachSession(host, id string, initial ptyio.Size) (*Attachment, error) {
 	if !managedID.MatchString(id) {
-		return nil, fmt.Errorf("неверный ID сессии")
+		return nil, fmt.Errorf("invalid session ID")
 	}
 	size := sessionwire.Size(initial.Cols, initial.Rows)
 	argv := sessionArgs(host, "attach", id, "--cols", strconv.Itoa(size.Cols), "--rows", strconv.Itoa(size.Rows))

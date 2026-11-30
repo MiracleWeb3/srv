@@ -135,7 +135,7 @@ func CheckAndApply(ctx context.Context, client *http.Client, bases []string, exe
 	}
 
 	if out != nil {
-		fmt.Fprintf(out, "◆ Обновляю srv (%s)…\n", asset)
+		fmt.Fprintf(out, "◆ Updating srv (%s)…\n", asset)
 	}
 	dlCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
@@ -179,7 +179,7 @@ func CheckAndApply(ctx context.Context, client *http.Client, bases []string, exe
 	}
 	actualSum := hex.EncodeToString(h.Sum(nil))
 	if actualSum != expectedSum {
-		return false, errors.New("контрольная сумма обновления не совпала")
+		return false, errors.New("update checksum mismatch")
 	}
 
 	if err := replaceBinary(exePath, tmpPath); err != nil {
@@ -203,9 +203,9 @@ func RunManual(out io.Writer) error {
 		return err
 	}
 	if updated {
-		fmt.Fprintln(out, "◆ srv обновлён.")
+		fmt.Fprintln(out, "◆ srv updated.")
 	} else {
-		fmt.Fprintln(out, "◆ srv уже актуален.")
+		fmt.Fprintln(out, "◆ srv is already up to date.")
 	}
 	return nil
 }

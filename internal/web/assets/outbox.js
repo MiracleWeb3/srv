@@ -13,10 +13,10 @@ function queued(){
 }
 function queueLabel(){
   const n=queued().length,b=$('queue');
-  b.hidden=!n;b.textContent=n?'⏳ В очереди: '+n:'';
+  b.hidden=!n;b.textContent=n?'Queued: '+n:'';
 }
 function enqueue(session,text){
-  if(new TextEncoder().encode(text).length>128*1024 || /[\x00\x1b]/.test(text))throw Error('Промпт слишком длинный или содержит управляющий символ');
+  if(new TextEncoder().encode(text).length>128*1024 || /[\x00\x1b]/.test(text))throw Error('Prompt is too long or contains a control character');
   const id=crypto.randomUUID().replaceAll('-','');
   const at=Math.max(Date.now(),nextAttempt+1);nextAttempt=at;
   const dest=sessions.find(s=>s.id===session);
@@ -25,7 +25,7 @@ function enqueue(session,text){
 }
 function showQueue(){
   const rows=queued().map(item=>button(item.text,()=>copyText(item.text)));
-  pane('Очередь · нажмите текст для копирования',rows);
+  pane('Queue · tap text to copy',rows);
 }
 async function drainQueue(){
   if(draining || !navigator.onLine || !queued().length)return;

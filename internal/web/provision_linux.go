@@ -76,7 +76,7 @@ func (p *linuxProvisioner) waitSocket(ctx context.Context, sockPath string) erro
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("сокет воркера %s не появился вовремя", sockPath)
+			return fmt.Errorf("worker socket %s did not appear in time", sockPath)
 		}
 		select {
 		case <-ctx.Done():
@@ -89,7 +89,7 @@ func (p *linuxProvisioner) waitSocket(ctx context.Context, sockPath string) erro
 func (p *linuxProvisioner) removeSocketDir(sockDir string) error {
 	clean := filepath.Clean(sockDir)
 	if filepath.Dir(clean) != defaultWorkersRunDir || !strings.HasPrefix(clean, defaultWorkersRunDir+"/") {
-		return fmt.Errorf("%w: небезопасный путь каталога сокета %q", errInvalidProvision, sockDir)
+		return fmt.Errorf("%w: unsafe socket directory path %q", errInvalidProvision, sockDir)
 	}
 	if p.removeAllFn != nil {
 		return p.removeAllFn(clean)
@@ -128,7 +128,7 @@ func (p *linuxProvisioner) EnsureWorker(ctx context.Context, req ProvisionReques
 		_, _ = p.run(ctx, "usermod", "-s", "/bin/bash", usr)
 	}
 	if uid <= 0 {
-		return ProvisionResponse{}, fmt.Errorf("некорректный UID %d для %s", uid, usr)
+		return ProvisionResponse{}, fmt.Errorf("invalid UID %d for %s", uid, usr)
 	}
 
 	if out, err := p.run(ctx, "install", "-d", "-o", usr, "-g", usr, "-m", "0700", home); err != nil {
@@ -273,7 +273,7 @@ func (p *linuxProvisioner) reconcileLinks(home string, uid int, isolated []strin
 
 func (p *linuxProvisioner) FreezeWorker(ctx context.Context, id string) error {
 	if !ValidWorkerID(id) {
-		return fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision)
+		return fmt.Errorf("%w: invalid worker ID", errInvalidProvision)
 	}
 	unit := workerUnit(id)
 	if out, err := p.run(ctx, "systemctl", "freeze", unit); err != nil {
@@ -284,7 +284,7 @@ func (p *linuxProvisioner) FreezeWorker(ctx context.Context, id string) error {
 
 func (p *linuxProvisioner) UnfreezeWorker(ctx context.Context, id string) error {
 	if !ValidWorkerID(id) {
-		return fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision)
+		return fmt.Errorf("%w: invalid worker ID", errInvalidProvision)
 	}
 	unit := workerUnit(id)
 	if out, err := p.run(ctx, "systemctl", "thaw", unit); err != nil {
@@ -295,7 +295,7 @@ func (p *linuxProvisioner) UnfreezeWorker(ctx context.Context, id string) error 
 
 func (p *linuxProvisioner) KickWorker(ctx context.Context, id string) error {
 	if !ValidWorkerID(id) {
-		return fmt.Errorf("%w: недопустимый id воркера", errInvalidProvision)
+		return fmt.Errorf("%w: invalid worker ID", errInvalidProvision)
 	}
 	unit := workerUnit(id)
 	if out, err := p.run(ctx, "systemctl", "restart", unit); err != nil {

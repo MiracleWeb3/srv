@@ -31,7 +31,7 @@ func consoleSize(size Size) windows.Coord {
 
 func newConsole(size Size) (*PTY, error) {
 	if err := windows.NewLazySystemDLL("kernel32.dll").NewProc("CreatePseudoConsole").Find(); err != nil {
-		return nil, fmt.Errorf("ConPTY требует Windows 10 1809 или новее: %w", err)
+		return nil, fmt.Errorf("ConPTY requires Windows 10 1809 or newer: %w", err)
 	}
 	consoleInput, hostInput, err := os.Pipe()
 	if err != nil {
@@ -138,7 +138,7 @@ func launchConsole(cmd *exec.Cmd, console windows.Handle) (windows.ProcessInform
 		windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT,
 		&env[0], dir, &startup.StartupInfo, &info)
 	if err != nil {
-		return info, fmt.Errorf("ConPTY: запуск %s: %w", filepath.Base(path), err)
+		return info, fmt.Errorf("ConPTY: launch %s: %w", filepath.Base(path), err)
 	}
 	return info, nil
 }
@@ -149,7 +149,7 @@ func (p *PTY) waitProcess(process windows.Handle) {
 		var code uint32
 		err = windows.GetExitCodeProcess(process, &code)
 		if err == nil && code != 0 {
-			err = fmt.Errorf("процесс завершился с кодом %d", code)
+			err = fmt.Errorf("process exited with code %d", code)
 		}
 	}
 	windows.CloseHandle(process)

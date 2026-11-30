@@ -57,7 +57,7 @@ func TestDragGoesToAgentWithoutConflictingLocalSelection(t *testing.T) {
 
 	// When the agent emits OSC 52 for the full scrolled selection, srv copies it
 	// and keeps it available for the copy button / Ctrl+Shift+C.
-	full := "плохо: scrolled off top\nШаг 6.\n- Ослабить\nШаг 4."
+	full := "note: scrolled off top\nStep 6.\n- Relax\nStep 4."
 	p.writeOutput([]byte("\x1b]52;c;"+base64.StdEncoding.EncodeToString([]byte(full))+"\x07"), false)
 	if text := p.takeCopy(); text != full {
 		t.Fatalf("agent OSC 52 = %q, want %q", text, full)

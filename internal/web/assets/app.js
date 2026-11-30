@@ -56,8 +56,8 @@ async function apiReq(method, route, body, headers = {}, signal) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(new URL(apiPrefix() + route, base), options);
-  if (response.status === 401) { location.reload(); throw Error('Войдите снова'); }
-  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Запрос недоступен'), { status: response.status });
+  if (response.status === 401) { location.reload(); throw Error('Sign in again'); }
+  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Request unavailable'), { status: response.status });
   if (response.status !== 204) {
     const txt = await response.text();
     return txt ? JSON.parse(txt) : null;
@@ -69,8 +69,8 @@ async function api(route, body, png = false, headers = {}, signal) {
     ? {}
     : { method: 'POST', headers: { 'Content-Type': png ? (body?.type || 'image/png') : 'application/json', ...headers }, signal, body: png ? body : JSON.stringify(body) };
   const response = await fetch(new URL(apiPrefix() + route, base), options);
-  if (response.status === 401) { location.reload(); throw Error('Войдите снова'); }
-  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Сессия недоступна'), { status: response.status });
+  if (response.status === 401) { location.reload(); throw Error('Sign in again'); }
+  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Session unavailable'), { status: response.status });
   if (response.status !== 204) return response.json();
 }
 
@@ -90,23 +90,23 @@ function renameSessionModal(s) {
   input.placeholder = defaultTitle(s);
   input.value = s.name || '';
   input.autocomplete = 'off';
-  input.setAttribute('aria-label', 'Имя сессии');
+  input.setAttribute('aria-label', 'Session name');
   const hint = document.createElement('span');
   hint.className = 'form-hint';
-  hint.textContent = 'Видно всем участникам (веб, телефон, TUI). Оставьте пустым, чтобы вернуть стандартное название.';
+  hint.textContent = 'Visible to all connected clients (desktop, web, mobile, TUI). Leave empty to restore the default name.';
   const section = document.createElement('div');
   section.className = 'form-section';
   const lbl = document.createElement('label');
   lbl.className = 'form-label';
-  lbl.textContent = 'Название инстанции';
+  lbl.textContent = 'Instance name';
   section.append(lbl, input, hint);
-  const cancelBtn = button('Отмена', () => dialog.close());
+  const cancelBtn = button('Cancel', () => dialog.close());
   cancelBtn.type = 'button';
   cancelBtn.className = 'secondary';
   const saveBtn = document.createElement('button');
   saveBtn.type = 'submit';
   saveBtn.className = 'primary';
-  saveBtn.textContent = 'Сохранить';
+  saveBtn.textContent = 'Save';
   const actions = document.createElement('div');
   actions.className = 'modal-actions';
   actions.append(cancelBtn, saveBtn);
@@ -123,31 +123,31 @@ function renameSessionModal(s) {
       if (appMode === 'grid') renderBoard();
       if (appMode === 'access' && isOwner()) renderAccess(true);
       renderStatus();
-      notice(updated?.name ? 'Имя сессии: ' + updated.name : 'Имя сессии сброшено');
+      notice(updated?.name ? 'Session renamed: ' + updated.name : 'Session name reset');
     } catch (err) {
       saveBtn.disabled = false;
-      notice(err.message || 'Не удалось переименовать сессию');
+      notice(err.message || 'Failed to rename session');
     }
   };
-  pane('Переименовать сессию', [form], 'rename', 'modal');
+  pane('Rename Session', [form], 'rename', 'modal');
   requestAnimationFrame(() => { input.focus(); input.select(); });
 }
 function status(s) {
-  return s.exited ? 'Завершён' : s.waiting ? 'Ждёт ответа' : Date.now() - s.updated < 4000 ? 'Работает' : 'Готово';
+  return s.exited ? 'Exited' : s.waiting ? 'Waiting' : Date.now() - s.updated < 4000 ? 'Running' : 'Ready';
 }
 function uptime(s) {
   const minutes = Math.max(0, Math.floor(((s.exited ? s.updated : Date.now()) - s.started) / 60000));
   const hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
-  return days ? days + ' д ' + hours % 24 + ' ч' : hours ? hours + ' ч ' + minutes % 60 + ' мин' : minutes ? minutes + ' мин' : '<1 мин';
+  return days ? days + 'd ' + hours % 24 + 'h' : hours ? hours + 'h ' + minutes % 60 + 'm' : minutes ? minutes + 'm' : '<1m';
 }
 function dotClass(label) {
-  return 'dot ' + (label === 'Ждёт ответа' ? 'waiting' : label === 'Работает' ? 'busy' : label === 'Готово' ? 'ready' : '');
+  return 'dot ' + (label === 'Waiting' ? 'waiting' : label === 'Running' ? 'busy' : label === 'Ready' ? 'ready' : '');
 }
 
 function renderStatus() {
   const s = current(), label = s ? status(s) : '';
   $('signal').className = dotClass(label);
-  $('session-name').textContent = s ? title(s) : (appMode === 'access' ? 'Доступы' : appMode === 'files' ? 'Файлы' : 'Сессии');
+  $('session-name').textContent = s ? title(s) : (appMode === 'access' ? 'Access' : appMode === 'files' ? 'Files' : 'Sessions');
   const wb = $('header-worker-badge');
   if (wb) {
     if (s && s.worker && appMode !== 'access') {
@@ -159,7 +159,7 @@ function renderStatus() {
   }
   const hvs = $('header-view-switch');
   if (hvs) hvs.hidden = appMode !== 'terminal' || !active;
-  $('sessions').title = s ? title(s) + ' · ' + label : 'Сессии';
+  $('sessions').title = s ? title(s) + ' · ' + label : 'Sessions';
   $('sessions').setAttribute('aria-description', label);
   if (dialog.open && sheetKind === 'sessions') fillSessionSheet();
 }
@@ -168,7 +168,7 @@ function updateSyncIndicator() {
   const el = $('sb-sync');
   if (!el) return;
   el.classList.toggle('live', eventsConnected);
-  el.lastElementChild.textContent = eventsConnected ? 'Онлайн · Push' : (navigator.onLine ? 'Резервный опрос' : 'Нет сети');
+  el.lastElementChild.textContent = eventsConnected ? 'Online · Push' : (navigator.onLine ? 'Fallback Poll' : 'Offline');
 }
 
 function applySessions(rawRows) {
@@ -184,7 +184,7 @@ function applySessions(rawRows) {
 
   const previous = current();
   const nextStatus = new Map(rows.map(s => [s.id, status(s)]));
-  if (prefs('vibrate', false) && rows.some(s => recentStatus.get(s.id) === 'Работает' && nextStatus.get(s.id) === 'Готово')) {
+  if (prefs('vibrate', false) && rows.some(s => recentStatus.get(s.id) === 'Running' && nextStatus.get(s.id) === 'Ready')) {
     navigator.vibrate?.(45);
   }
   recentStatus = nextStatus;
@@ -357,14 +357,14 @@ function renderBoard() {
       head.append(chip);
     }
     const meta = document.createElement('small');
-    const state = status(s), mark = s.waiting ? '!' : state === 'Работает' ? '●' : state === 'Готово' ? '✓' : '■';
-    meta.textContent = mark + ' ' + state + ' · ' + uptime(s) + (s.shared ? ' · Команда' : ' · Личная');
+    const state = status(s), mark = s.waiting ? '!' : state === 'Running' ? '●' : state === 'Ready' ? '✓' : '■';
+    meta.textContent = mark + ' ' + state + ' · ' + uptime(s) + (s.shared ? ' · Team' : ' · Personal');
     const preview = document.createElement('pre');
-    preview.textContent = (s.preview || []).slice(-8).join('\n') || 'Вывод пока недоступен';
+    preview.textContent = (s.preview || []).slice(-8).join('\n') || 'Output not available yet';
     card.append(head, meta, preview);
     return card;
   });
-  if (!cards.length) cards.push(button('＋ Новая сессия', () => newSession(false)));
+  if (!cards.length) cards.push(button('+ New Session', () => newSession(false)));
   grid.replaceChildren(...cards);
   grid.scrollTop = keep;
 }
@@ -379,7 +379,7 @@ $('sb-new-session').onclick = () => newSession(false);
 $('sb-settings').onclick = settings;
 
 // =====================================================================
-// Desktop Sidebar Session Tree («Мои (root)» + «Команда» grouped by worker)
+// Desktop Sidebar Session Tree (Personal + Team grouped by worker)
 // =====================================================================
 function makeSidebarItem(s) {
   const st = status(s);
@@ -404,7 +404,7 @@ function makeSidebarItem(s) {
   nameEl.textContent = customName || dirBase;
   const subEl = document.createElement('span');
   subEl.className = 'sb-item-sub';
-  subEl.textContent = (customName ? dirBase + ' · ' : '') + agentName + (s.shared ? ' · команда' : '');
+  subEl.textContent = (customName ? dirBase + ' · ' : '') + agentName + (s.shared ? ' · team' : '');
   body.append(nameEl, subEl);
 
   const meta = document.createElement('div');
@@ -413,16 +413,16 @@ function makeSidebarItem(s) {
     const ren = document.createElement('span');
     ren.className = 'sb-item-rename';
     ren.textContent = '✎';
-    ren.title = 'Переименовать сессию';
+    ren.title = 'Rename session';
     ren.setAttribute('role', 'button');
-    ren.setAttribute('aria-label', 'Переименовать сессию');
+    ren.setAttribute('aria-label', 'Rename session');
     ren.onclick = e => { e.stopPropagation(); renameSessionModal(s); };
     meta.append(ren);
   }
   if (s.waiting) {
     const w = document.createElement('span');
     w.className = 'sb-wait-pill';
-    w.textContent = 'Ждёт';
+    w.textContent = 'Waiting';
     meta.append(w);
   }
   const up = document.createElement('span');
@@ -457,14 +457,14 @@ function renderSidebar() {
   const myHead = document.createElement('div');
   myHead.className = 'sb-section-head';
   const myTitle = document.createElement('span');
-  myTitle.textContent = owner ? 'Мои (root)' : 'Мои сессии';
+  myTitle.textContent = owner ? 'Personal (root)' : 'My Sessions';
   const myCount = document.createElement('span');
   myCount.className = 'sb-section-count';
   myCount.textContent = String(mine.length);
-  const myAdd = button('＋', () => newSession(false));
+  const myAdd = button('+', () => newSession(false));
   myAdd.className = 'sb-mini-add';
-  myAdd.setAttribute('aria-label', 'Новая личная сессия');
-  myAdd.title = 'Новая личная сессия';
+  myAdd.setAttribute('aria-label', 'New personal session');
+  myAdd.title = 'New personal session';
   myHead.append(myTitle, myCount, myAdd);
   mySection.append(myHead);
 
@@ -473,7 +473,7 @@ function renderSidebar() {
   } else {
     const hint = document.createElement('div');
     hint.className = 'sb-empty-hint';
-    hint.textContent = 'Нет активных сессий';
+    hint.textContent = 'No active sessions';
     mySection.append(hint);
   }
   sections.push(mySection);
@@ -495,21 +495,21 @@ function renderSidebar() {
       const teamHead = document.createElement('div');
       teamHead.className = 'sb-section-head';
       const tTitle = document.createElement('span');
-      tTitle.textContent = 'Команда';
+      tTitle.textContent = 'Team';
       const tCount = document.createElement('span');
       tCount.className = 'sb-section-count';
       tCount.textContent = String(teamSessionsCount);
-      const tAdd = button('＋', () => newSession(true));
+      const tAdd = button('+', () => newSession(true));
       tAdd.className = 'sb-mini-add';
-      tAdd.setAttribute('aria-label', 'Запустить сессию для команды');
-      tAdd.title = 'Запустить сессию для команды';
+      tAdd.setAttribute('aria-label', 'Launch session for team');
+      tAdd.title = 'Launch session for team';
       teamHead.append(tTitle, tCount, tAdd);
       teamSection.append(teamHead);
 
       if (byWorker.size === 0) {
         const hint = document.createElement('div');
         hint.className = 'sb-empty-hint';
-        hint.textContent = 'Добавьте воркера в «Доступы»';
+        hint.textContent = 'Add a worker in Access';
         teamSection.append(hint);
       } else {
         for (const [workerId, list] of byWorker.entries()) {
@@ -529,10 +529,10 @@ function renderSidebar() {
             slug.textContent = workerId;
             wHead.append(slug);
           }
-          const wAdd = button('＋', () => newSession(!g && workerId === 'team' ? true : workerId));
+          const wAdd = button('+', () => newSession(!g && workerId === 'team' ? true : workerId));
           wAdd.className = 'sb-mini-add';
-          wAdd.setAttribute('aria-label', 'Запустить для ' + workerId);
-          wAdd.title = 'Запустить сессию для ' + (g?.label || workerId);
+          wAdd.setAttribute('aria-label', 'Launch for ' + workerId);
+          wAdd.title = 'Launch session for ' + (g?.label || workerId);
           wHead.append(wAdd);
           group.append(wHead);
 
@@ -541,7 +541,7 @@ function renderSidebar() {
           } else {
             const empty = document.createElement('div');
             empty.className = 'sb-empty-hint';
-            empty.textContent = g?.status === 'paused' ? 'На паузе' : 'Нет сессий';
+            empty.textContent = g?.status === 'paused' ? 'Paused' : 'No sessions';
             group.append(empty);
           }
           teamSection.append(group);
@@ -674,27 +674,12 @@ function createPoolEntry(id) {
     minimumContrastRatio: 4.5,
     scrollback: 2500,
     theme: {
-      background: '#1F1F1F',
-      foreground: '#CCCCCC',
-      cursor: '#AEAFAD',
-      cursorAccent: '#1F1F1F',
-      selectionBackground: 'rgba(38, 79, 120, 0.72)',
-      black: '#000000',
-      red: '#CD3131',
-      green: '#0DBC79',
-      yellow: '#E5E510',
-      blue: '#2472C8',
-      magenta: '#BC3FBC',
-      cyan: '#11A8CD',
-      white: '#E5E5E5',
-      brightBlack: '#666666',
-      brightRed: '#F14C4C',
-      brightGreen: '#23D18B',
-      brightYellow: '#F5F543',
-      brightBlue: '#3B8EEA',
-      brightMagenta: '#D670D6',
-      brightCyan: '#29B8DB',
-      brightWhite: '#E5E5E5'
+      background: '#0B0C0E',
+      foreground: '#F0F2F5',
+      brightBlack: '#636B78',
+      cursor: '#ECEEF2',
+      cursorAccent: '#0B0C0E',
+      selectionBackground: 'rgba(56, 189, 248, 0.25)'
     }
   });
   t.loadAddon(new WebLinksAddon.WebLinksAddon((_, uri) => {
@@ -817,7 +802,7 @@ function select(id, force = false) {
   if (typeof renderWorkspaceTabbar === 'function') renderWorkspaceTabbar();
   net(entry.netText);
   if (entry.linkReady && entry.latencyMs && !ended()) {
-    $('latency').lastElementChild.textContent = entry.latencyMs + ' мс';
+    $('latency').lastElementChild.textContent = entry.latencyMs + ' ms';
     $('latency').hidden = false;
   } else {
     $('latency').hidden = true;
@@ -929,7 +914,7 @@ document.addEventListener('selectionchange', flushSelection);
 function connectEntry(entry) {
   if (!entry || !termPool.has(entry.id)) return;
   disconnectEntry(entry);
-  entry.netText = '↻ Сеть…';
+  entry.netText = '↻ Reconnecting…';
   if (entry.id === active) net(entry.netText);
 
   const url = new URL(apiPrefix() + target('stream', entry.id), base);
@@ -951,7 +936,7 @@ function connectEntry(entry) {
     entry.heartbeat = setTimeout(() => {
       const sess = sessions.find(x => x.id === entry.id);
       if (entry.socket === ws && !entry.liveEnded && !sess?.exited && entry.id === active) {
-        entry.netText = '↻ Сеть…';
+        entry.netText = '↻ Reconnecting…';
         net(entry.netText);
         connectEntry(entry);
       }
@@ -985,7 +970,7 @@ function connectEntry(entry) {
         linkReady = true;
         net('');
         if (!ended()) {
-          $('latency').lastElementChild.textContent = entry.latencyMs + ' мс';
+          $('latency').lastElementChild.textContent = entry.latencyMs + ' ms';
           $('latency').hidden = false;
         }
         drainQueue();
@@ -1021,7 +1006,7 @@ function connectEntry(entry) {
     if (ws !== entry.socket || !termPool.has(entry.id) || entry.liveEnded) return;
     entry.linkReady = false;
     clearTimeout(entry.heartbeat);
-    entry.netText = '↻ Сеть…';
+    entry.netText = '↻ Reconnecting…';
     if (entry.id === active) {
       linkReady = false;
       net(entry.netText);
@@ -1065,7 +1050,7 @@ window.addEventListener('offline', () => {
   for (const entry of termPool.values()) {
     disconnectEntry(entry);
     if (entry.id === active && !ended()) {
-      entry.netText = '↻ Сеть…';
+      entry.netText = '↻ Reconnecting…';
       net(entry.netText);
     } else if (!entry.liveEnded) {
       entry.needsReconnect = true;
@@ -1081,7 +1066,7 @@ async function updateWake() {
   }
   if (wakeLock && !wakeLock.released) return;
   try { wakeLock = await navigator.wakeLock.request('screen'); }
-  catch { save('wake', false); notice('Удержание экрана недоступно'); }
+  catch { save('wake', false); notice('Screen wake lock is unavailable'); }
 }
 
 // =====================================================================
@@ -1112,12 +1097,12 @@ function fillSessionSheet() {
     dot.className = dotClass(status(s));
     name.textContent = (s.worker ? '[' + s.worker + '] ' : '') + title(s);
     tag.textContent = status(s) + ' · ' + uptime(s);
-    detail.textContent = s.dir + ' · ' + (s.shared ? 'Доступна команде' : 'Только я');
+    detail.textContent = s.dir + ' · ' + (s.shared ? 'Shared with team' : 'Personal');
     label.append(name, detail);
     row.append(dot, label, tag);
     return row;
   });
-  const add = button('＋ Запустить агента', () => newSession(false));
+  const add = button('+ Launch Agent', () => newSession(false));
   add.className = 'primary';
   items.push(add);
   const focused = content.contains(document.activeElement) ? document.activeElement.dataset.id : null;
@@ -1125,7 +1110,7 @@ function fillSessionSheet() {
   if (focused) items.find(b => b.dataset.id === focused)?.focus({ preventScroll: true });
 }
 
-function showSessions() { rowSignature = ''; pane('Активные сессии', [], 'sessions'); fillSessionSheet(); }
+function showSessions() { rowSignature = ''; pane('Active Sessions', [], 'sessions'); fillSessionSheet(); }
 $('sessions').onclick = showSessions;
 $('session-name').ondblclick = e => { const s = current(); if (s && !s.read_only) { e.stopPropagation(); renameSessionModal(s); } };
 $('dismiss').onclick = () => dialog.close();
@@ -1162,13 +1147,13 @@ async function newSession(targetOpt = false) {
   }
   const q = launchQuery();
   launchCatalog = q ? await api('catalog?' + q) : catalog;
-  const items = Object.keys(launchCatalog.hosts).map(h => button(h === 'local' ? 'Этот сервер' : h, () => pickDir(h)));
+  const items = Object.keys(launchCatalog.hosts).map(h => button(h === 'local' ? 'This Server' : h, () => pickDir(h)));
   if (isOwner() && !teamLaunch && !launchWorker) {
-    items.push(button('Запустить для команды', () => newSession(true)));
+    items.push(button('Launch for Team', () => newSession(true)));
   }
   const heading = launchWorker
-    ? 'Запуск для @' + launchWorker
-    : teamLaunch ? 'Запуск для команды' : '1 · Сервер';
+    ? 'Launch for @' + launchWorker
+    : teamLaunch ? 'Launch for Team' : '1 · Server';
   pane(heading, items);
 }
 $('first').onclick = $('new-session').onclick = () => newSession(false);
@@ -1178,7 +1163,7 @@ async function pickDir(host, path = '') {
   const ticket = ++folderRequest;
   const field = noAutocorrect(document.createElement('input'));
   field.placeholder = '~/projects/my-app';
-  field.setAttribute('aria-label', 'Путь к папке');
+  field.setAttribute('aria-label', 'Folder path');
   const next = () => { if (field.value.trim()) pickDir(host, field.value.trim()); };
   field.onkeydown = e => { if (e.key === 'Enter') next(); };
   const saved = prefs('recent:' + launchKey(host), []);
@@ -1187,7 +1172,7 @@ async function pickDir(host, path = '') {
   chips.className = 'recent-projects';
   if (recent.length) {
     const label = document.createElement('strong');
-    label.textContent = 'Недавние проекты';
+    label.textContent = 'Recent Projects';
     chips.append(label, ...recent.map(dir => button(dir, () => startWithDefault(host, dir))));
   }
   const folders = document.createElement('section');
@@ -1196,23 +1181,23 @@ async function pickDir(host, path = '') {
   currentPath.textContent = path;
   const actions = document.createElement('div');
   actions.className = 'folder-actions';
-  const open = button('Открыть здесь', () => startWithDefault(host, currentPath.textContent));
+  const open = button('Open Here', () => startWithDefault(host, currentPath.textContent));
   open.className = 'primary';
-  actions.append(open, button('Выбрать агента', () => pickAgent(host, currentPath.textContent)));
+  actions.append(open, button('Choose Agent', () => pickAgent(host, currentPath.textContent)));
   const manual = document.createElement('details'), summary = document.createElement('summary');
-  summary.textContent = 'Перейти по пути';
-  manual.append(summary, field, button('Перейти', next));
+  summary.textContent = 'Go to path';
+  manual.append(summary, field, button('Go', next));
   const roots = document.createElement('div');
   roots.className = 'folder-actions';
   const rootChoices = isOwner() && !launchWorker && !teamLaunch
     ? ['/', '~', '/opt', '/var/www']
     : (launchCatalog?.hosts?.[host]?.length ? launchCatalog.hosts[host] : ['~']);
   roots.append(...rootChoices.map(dir => button(dir, () => pickDir(host, dir))));
-  pane('2 · Папка проекта', [
+  pane('2 · Project Folder', [
     chips, roots, currentPath, actions, folders,
     ...(launchCatalog.hosts[host] || []).filter(dir => !recent.includes(dir)).map(dir => button(dir, () => pickAgent(host, dir))),
     manual,
-    button('← Серверы', () => newSession(launchWorker || teamLaunch))
+    button('← Servers', () => newSession(launchWorker || teamLaunch))
   ], 'folders');
   try {
     const params = { host, path };
@@ -1225,26 +1210,26 @@ async function pickDir(host, path = '') {
       actions.hidden = true;
       const items = [];
       const info = document.createElement('p');
-      info.textContent = 'Папка не найдена: ' + result.path;
+      info.textContent = 'Folder not found: ' + result.path;
       items.push(info);
       if (result.suggestion) {
         const hint = document.createElement('p');
-        hint.textContent = 'Возможно, вы имели в виду:';
+        hint.textContent = 'Did you mean:';
         const sugBtn = button('▸ ' + result.suggestion, () => pickDir(host, result.suggestion));
         sugBtn.className = 'primary';
         items.push(hint, sugBtn);
       }
       if (result.can_create) {
-        const createBtn = button('+ Создать папку', async () => {
+        const createBtn = button('+ Create Folder', async () => {
           createBtn.disabled = true;
           try {
             const q = launchQuery();
             const created = await api(q ? 'dirs?' + q : 'dirs', { host, path: result.path });
-            notice('Папка создана: ' + created.path);
+            notice('Created folder: ' + created.path);
             pickDir(host, created.path);
           } catch (err) {
             createBtn.disabled = false;
-            notice(err.message || 'Не удалось создать папку');
+            notice(err.message || 'Failed to create folder');
           }
         });
         if (!result.suggestion) createBtn.className = 'primary';
@@ -1291,19 +1276,19 @@ function startWithDefault(host, dir) {
   const id = prefs('agent:' + launchKey(host), '');
   if (id && launchCatalog.agents.some(a => a.id === id)) return startSession(host, dir, id);
   if (launchCatalog.agents.length) return startSession(host, dir, launchCatalog.agents[0].id);
-  notice('Нет доступных агентов');
+  notice('No available agents');
 }
 function pickAgent(host, dir) {
   const nameInput = document.createElement('input');
   nameInput.type = 'text';
   nameInput.maxLength = 80;
-  nameInput.placeholder = 'Название инстанции (опционально, напр. авторизация)';
+  nameInput.placeholder = 'Instance name (optional, e.g. auth-refactor)';
   nameInput.autocomplete = 'off';
-  nameInput.setAttribute('aria-label', 'Название инстанции');
-  pane('3 · Агент', [
+  nameInput.setAttribute('aria-label', 'Instance name');
+  pane('3 · Agent', [
     nameInput,
     ...launchCatalog.agents.map(a => button(a.name, () => startSession(host, dir, a.id, nameInput.value))),
-    button('← Папки', () => pickDir(host, dir))
+    button('← Folders', () => pickDir(host, dir))
   ]);
 }
 
@@ -1323,7 +1308,7 @@ async function copyText(text) {
     document.execCommand('copy');
     ta.remove();
   }
-  notice('Скопировано');
+  notice('Copied');
 }
 
 function outputSelection() {
@@ -1335,14 +1320,14 @@ function outputSelection() {
 function copyOutput(selection) {
   clearModifiers();
   const text = selection || (term && bufferLines(term, true).join('\n'));
-  if (!text) { notice('На экране нет текста'); return; }
-  copyText(text).catch(() => notice('Браузер не разрешил запись в буфер обмена'));
+  if (!text) { notice('No text on screen'); return; }
+  copyText(text).catch(() => notice('Browser denied clipboard access'));
 }
 
 function confirmAction(op) {
   const s = current();
   if (!s) return;
-  const label = op === 'close' ? 'Закрыть' : op === 'shell' ? 'Выйти в шелл' : 'Перезапустить';
+  const label = op === 'close' ? 'Close' : op === 'shell' ? 'Drop to Shell' : 'Restart';
   pane(label + ' ' + title(s) + '?', [
     button(label, async () => {
       const created = await api(target(op, s.id), {});
@@ -1351,42 +1336,42 @@ function confirmAction(op) {
       await refresh();
       if (created && active !== created.id) select(created.id);
     }),
-    button('Отмена', () => dialog.close())
+    button('Cancel', () => dialog.close())
   ]);
 }
 
 function settings() {
   const row = fontRow();
   const wake = button('', async () => { save('wake', !prefs('wake', false)); await updateWake(); wakeLabel(); });
-  const wakeLabel = () => wake.textContent = 'Не гасить экран · ' + (prefs('wake', false) ? 'вкл' : 'выкл');
+  const wakeLabel = () => wake.textContent = 'Keep screen awake · ' + (prefs('wake', false) ? 'on' : 'off');
   wakeLabel();
   const buzz = button('', () => { save('vibrate', !prefs('vibrate', false)); buzzLabel(); });
-  const buzzLabel = () => buzz.textContent = 'Вибрация при готовности · ' + (prefs('vibrate', false) ? 'вкл' : 'выкл');
+  const buzzLabel = () => buzz.textContent = 'Vibrate when ready · ' + (prefs('vibrate', false) ? 'on' : 'off');
   buzzLabel();
 
-  const items = [row, wake, buzz, button('Быстрые промпты…', editSnippets)];
+  const items = [row, wake, buzz, button('Quick Prompts…', editSnippets)];
 
   if (isOwner()) {
-    items.unshift(button('Управление доступами (Доступы)', () => { dialog.close(); setMode('access'); }));
+    items.unshift(button('Access Control', () => { dialog.close(); setMode('access'); }));
   }
 
   const s = current();
   if (s?.can_share) {
-    items.unshift(button(s.shared ? 'Доступна команде' : 'Только я', () => {
-      pane('Видимость сессии', [
-        button('Только я', () => changeVisibility(s.id, false)),
-        button('Доступна команде' + (s.share_read_only ? ' · просмотр' : ''), () => changeVisibility(s.id, true))
+    items.unshift(button(s.shared ? 'Shared with team' : 'Personal only', () => {
+      pane('Session Visibility', [
+        button('Personal only', () => changeVisibility(s.id, false)),
+        button('Shared with team' + (s.share_read_only ? ' · read-only' : ''), () => changeVisibility(s.id, true))
       ]);
     }));
   }
   if (s && !s.read_only) {
-    items.unshift(button('✎ Переименовать сессию', () => renameSessionModal(s)));
-    items.push(button('↻ Перерисовать экран', async () => { await api(target('redraw'), {}); dialog.close(); }));
-    if (!s.shell && !s.exited) items.push(button('↩ Выйти в шелл', () => confirmAction('shell')));
-    items.push(button('Перезапустить агента', () => confirmAction('restart')), button('Закрыть сессию', () => confirmAction('close')));
+    items.unshift(button('✎ Rename session', () => renameSessionModal(s)));
+    items.push(button('↻ Redraw screen', async () => { await api(target('redraw'), {}); dialog.close(); }));
+    if (!s.shell && !s.exited) items.push(button('↩ Drop to shell', () => confirmAction('shell')));
+    items.push(button('Restart agent', () => confirmAction('restart')), button('Close session', () => confirmAction('close')));
   }
-  if (active && term) items.push(button('Копировать весь экран', () => copyText(bufferLines(term, true).join('\n'))));
-  pane('Действия', items, 'settings');
+  if (active && term) items.push(button('Copy entire screen', () => copyText(bufferLines(term, true).join('\n'))));
+  pane('Actions', items, 'settings');
 }
 async function changeVisibility(id, shared) { await api(target('visibility', id), { shared }); dialog.close(); await refresh(); }
 $('menu').onclick = settings;
@@ -1410,7 +1395,7 @@ async function init() {
   } catch (e) {
     if (!panelMode) throw e;
     catalog = { agents: [], hosts: {} };
-    notice('Сервер ' + (activeServer || '') + ': ' + (e.message || 'недоступен'));
+    notice('Server ' + (activeServer || '') + ': ' + (e.message || 'unreachable'));
   }
   $('new-session').disabled = false;
   $('sb-new-session').disabled = false;
@@ -1462,6 +1447,6 @@ async function init() {
 
 init().catch(e => {
   notice(e.message);
-  net('Нет связи');
+  net('Offline');
   setTimeout(() => location.reload(), 4000);
 });

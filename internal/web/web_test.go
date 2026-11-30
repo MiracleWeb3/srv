@@ -161,7 +161,7 @@ cat > capture
 		}
 	}
 	route := base + "api/sessions/" + created.ID + "/"
-	prompt := "первая строка\nвторая строка"
+	prompt := "first line\nsecond line"
 	body, _ := json.Marshal(input{"prompt", prompt})
 	start := time.Now()
 	status(call("POST", route+"input", body, true), 204)

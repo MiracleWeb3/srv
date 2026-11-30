@@ -700,12 +700,24 @@ func TestEventsWebSocketPush(t *testing.T) {
 		t.Fatalf("POST petya status = %d", createRes.StatusCode)
 	}
 
-	typ, raw, err := readEvent(ownerWS, 200*time.Millisecond)
-	if err != nil {
-		t.Fatalf("owner did not receive pushed grants update within 200ms (elapsed %v): %v", time.Since(start), err)
-	}
-	if typ != "grants" {
-		t.Fatalf("expected pushed grants event, got %q", typ)
+	var typ string
+	var raw []byte
+	for {
+		remaining := 200*time.Millisecond - time.Since(start)
+		if remaining <= 0 {
+			t.Fatalf("owner did not receive pushed grants update within 200ms (elapsed %v)", time.Since(start))
+		}
+		var err error
+		typ, raw, err = readEvent(ownerWS, remaining)
+		if err != nil {
+			t.Fatalf("owner did not receive pushed grants update within 200ms (elapsed %v): %v", time.Since(start), err)
+		}
+		if typ == "grants" {
+			break
+		}
+		if typ != "sessions" {
+			t.Fatalf("expected pushed grants event, got %q", typ)
+		}
 	}
 	var pushedGrants struct {
 		Grants []GrantView `json:"grants"`

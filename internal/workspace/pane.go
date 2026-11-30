@@ -96,7 +96,7 @@ func (p *pane) forwardMouse(b, x, y int, release bool) {
 
 func (m *engine) spawn(s terminal.Spec) (*pane, error) {
 	if len(s.Args) == 0 && s.SessionID == "" {
-		return nil, fmt.Errorf("пустая команда")
+		return nil, fmt.Errorf("empty command")
 	}
 	m.seq++
 	p := &pane{id: m.seq, spec: s, modes: map[int]bool{}, area: rect{0, 1, max(1, m.width), max(1, m.height-1)}}
@@ -121,7 +121,7 @@ func (m *engine) spawn(s terminal.Spec) (*pane, error) {
 	p.halted = make(chan struct{})
 	p.warn = func() {
 		select {
-		case m.events <- note("Панель занята: очередь ввода заполнена"):
+		case m.events <- note("Pane busy: input queue is full"):
 		default:
 		}
 	}
@@ -408,7 +408,7 @@ func (p *pane) Write(b []byte) (int, error) {
 		if p.warn != nil {
 			p.warn()
 		}
-		return 0, fmt.Errorf("очередь PTY заполнена")
+		return 0, fmt.Errorf("PTY queue is full")
 	}
 }
 func (p *pane) newline() string {

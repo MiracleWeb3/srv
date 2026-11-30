@@ -61,7 +61,7 @@ type fileListing struct {
 func (h *hub) resolveFilePath(rawPath string, v viewer) (abs string, home string, err error) {
 	home, err = os.UserHomeDir()
 	if err != nil {
-		return "", "", errors.New("не удалось определить домашнюю папку")
+		return "", "", errors.New("failed to resolve home directory")
 	}
 	rawPath = strings.TrimSpace(rawPath)
 	if rawPath == "" {
@@ -72,7 +72,7 @@ func (h *hub) resolveFilePath(rawPath string, v viewer) (abs string, home string
 		}
 	}
 	if len(rawPath) > 4096 || !config.Valid(rawPath) {
-		return "", home, errors.New("недопустимый путь")
+		return "", home, errors.New("invalid path")
 	}
 	if v.policy != nil {
 		resolved, ok := resolveAllowedPath(home, rawPath, v.policy.AllowedDirs)
@@ -84,7 +84,7 @@ func (h *hub) resolveFilePath(rawPath string, v viewer) (abs string, home string
 	return filepath.Clean(absoluteFolder(home, rawPath)), home, nil
 }
 
-var errForbiddenPath = errors.New("путь запрещён политикой доступа")
+var errForbiddenPath = errors.New("path forbidden by access policy")
 
 func writePathError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errForbiddenPath) {
@@ -92,7 +92,7 @@ func writePathError(w http.ResponseWriter, err error) {
 		return
 	}
 	if os.IsNotExist(err) {
-		http.Error(w, "файл или папка не найдены", http.StatusNotFound)
+		http.Error(w, "file or directory not found", http.StatusNotFound)
 		return
 	}
 	http.Error(w, err.Error(), http.StatusBadRequest)
@@ -130,6 +130,8 @@ func (h *hub) handleFiles(w http.ResponseWriter, r *http.Request, parts []string
 		h.issueP2PTicket(w, r, v)
 	case sub == "write" && r.Method == http.MethodPost:
 		h.writeFile(w, r, v)
+	case sub == "mkdir" && r.Method == http.MethodPost:
+		h.mkdirFile(w, r, v)
 	case sub == "rename" && r.Method == http.MethodPost:
 		h.renameFile(w, r, v)
 	default:
@@ -205,7 +207,7 @@ func (h *hub) downloadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	if st.IsDir() {
-		http.Error(w, "нельзя скачать каталог", http.StatusBadRequest)
+		http.Error(w, "cannot download a directory", http.StatusBadRequest)
 		return
 	}
 	f, err := os.Open(abs)
@@ -235,7 +237,7 @@ func (h *hub) hashFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	if st.IsDir() {
-		http.Error(w, "это каталог", http.StatusBadRequest)
+		http.Error(w, "path is a directory", http.StatusBadRequest)
 		return
 	}
 	f, err := os.Open(abs)
@@ -268,7 +270,7 @@ func (h *hub) gcUploadsLocked(now time.Time) {
 
 func (h *hub) uploadInit(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil && v.policy.ReadOnly {
-		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		http.Error(w, "Read-only access", http.StatusForbidden)
 		return
 	}
 	var req struct {
@@ -280,7 +282,7 @@ func (h *hub) uploadInit(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	if req.Size < 0 || req.Size > maxChunkedUploadBytes {
-		http.Error(w, "недопустимый размер файла", http.StatusBadRequest)
+		http.Error(w, "invalid file size", http.StatusBadRequest)
 		return
 	}
 	dirAbs, home, err := h.resolveFilePath(req.Dir, v)
@@ -290,7 +292,7 @@ func (h *hub) uploadInit(w http.ResponseWriter, r *http.Request, v viewer) {
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || !config.Valid(name) || len(name) > 255 {
-		http.Error(w, "недопустимое имя файла", http.StatusBadRequest)
+		http.Error(w, "invalid file name", http.StatusBadRequest)
 		return
 	}
 	dst := filepath.Join(dirAbs, name)
@@ -314,7 +316,7 @@ func (h *hub) uploadInit(w http.ResponseWriter, r *http.Request, v viewer) {
 		if err := tmp.Truncate(req.Size); err != nil {
 			_ = tmp.Close()
 			_ = os.Remove(tmpPath)
-			http.Error(w, "не удалось выделить место: "+err.Error(), http.StatusInternalServerError)
+			http.Error(w, "failed to allocate space: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
@@ -370,27 +372,27 @@ func (h *hub) writeUploadChunkData(uploadID string, offset int64, data []byte) e
 
 func (h *hub) uploadChunk(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil && v.policy.ReadOnly {
-		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		http.Error(w, "Read-only access", http.StatusForbidden)
 		return
 	}
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	offset, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
 	if id == "" || err != nil || offset < 0 {
-		http.Error(w, "неверные параметры чанка", http.StatusBadRequest)
+		http.Error(w, "invalid chunk parameters", http.StatusBadRequest)
 		return
 	}
 	h.mu.Lock()
 	u := h.uploads[id]
 	if u == nil || u.viewerID != v.id {
 		h.mu.Unlock()
-		http.Error(w, "сессия загрузки не найдена", http.StatusNotFound)
+		http.Error(w, "upload session not found", http.StatusNotFound)
 		return
 	}
 	h.mu.Unlock()
 
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxChunkBytes))
 	if err != nil {
-		http.Error(w, "ошибка чтения чанка: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, "failed to read chunk: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if err := h.writeUploadChunkData(id, offset, data); err != nil {
@@ -402,7 +404,7 @@ func (h *hub) uploadChunk(w http.ResponseWriter, r *http.Request, v viewer) {
 
 func (h *hub) uploadCommit(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil && v.policy.ReadOnly {
-		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		http.Error(w, "Read-only access", http.StatusForbidden)
 		return
 	}
 	var req struct {
@@ -416,7 +418,7 @@ func (h *hub) uploadCommit(w http.ResponseWriter, r *http.Request, v viewer) {
 	u := h.uploads[req.ID]
 	if u == nil || u.viewerID != v.id {
 		h.mu.Unlock()
-		http.Error(w, "сессия загрузки не найдена", http.StatusNotFound)
+		http.Error(w, "upload session not found", http.StatusNotFound)
 		return
 	}
 	delete(h.uploads, req.ID)
@@ -434,7 +436,7 @@ func (h *hub) uploadCommit(w http.ResponseWriter, r *http.Request, v viewer) {
 		_ = f.Close()
 		if copyErr != nil || !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), strings.TrimSpace(req.SHA256)) {
 			_ = os.Remove(u.tmpPath)
-			http.Error(w, "контрольная сумма SHA-256 не совпала", http.StatusConflict)
+			http.Error(w, "SHA-256 checksum mismatch", http.StatusConflict)
 			return
 		}
 	}
@@ -496,7 +498,7 @@ func (h *hub) issueP2PTicket(w http.ResponseWriter, r *http.Request, v viewer) {
 			return
 		}
 		if st.IsDir() {
-			http.Error(w, "это каталог", http.StatusBadRequest)
+			http.Error(w, "path is a directory", http.StatusBadRequest)
 			return
 		}
 		tok, port, certHex, err := h.p2p.issueTicket(p2pTicket{
@@ -505,7 +507,7 @@ func (h *hub) issueP2PTicket(w http.ResponseWriter, r *http.Request, v viewer) {
 			expiresAt: time.Now().Add(2 * time.Minute),
 		})
 		if err != nil {
-			http.Error(w, "p2p недоступен: "+err.Error(), http.StatusServiceUnavailable)
+			http.Error(w, "p2p unavailable: "+err.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		jsonOut(w, map[string]any{
@@ -518,14 +520,14 @@ func (h *hub) issueP2PTicket(w http.ResponseWriter, r *http.Request, v viewer) {
 		})
 	case "upload":
 		if v.policy != nil && v.policy.ReadOnly {
-			http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+			http.Error(w, "Read-only access", http.StatusForbidden)
 			return
 		}
 		h.mu.Lock()
 		u := h.uploads[req.UploadID]
 		if u == nil || u.viewerID != v.id {
 			h.mu.Unlock()
-			http.Error(w, "сессия загрузки не найдена", http.StatusNotFound)
+			http.Error(w, "upload session not found", http.StatusNotFound)
 			return
 		}
 		size := u.size
@@ -537,7 +539,7 @@ func (h *hub) issueP2PTicket(w http.ResponseWriter, r *http.Request, v viewer) {
 			expiresAt: time.Now().Add(2 * time.Minute),
 		})
 		if err != nil {
-			http.Error(w, "p2p недоступен: "+err.Error(), http.StatusServiceUnavailable)
+			http.Error(w, "p2p unavailable: "+err.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		jsonOut(w, map[string]any{
@@ -548,7 +550,7 @@ func (h *hub) issueP2PTicket(w http.ResponseWriter, r *http.Request, v viewer) {
 			"expires_in":  120,
 		})
 	default:
-		http.Error(w, "неверное направление", http.StatusBadRequest)
+		http.Error(w, "invalid direction", http.StatusBadRequest)
 	}
 }
 
@@ -564,7 +566,7 @@ func (h *hub) previewFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	if st.IsDir() {
-		http.Error(w, "это каталог", http.StatusBadRequest)
+		http.Error(w, "path is a directory", http.StatusBadRequest)
 		return
 	}
 	f, err := os.Open(abs)
@@ -616,7 +618,7 @@ func readFileSnapshot(abs string) (ev fileWatchEvent, hash [32]byte, exists bool
 		return fileWatchEvent{}, hash, false, 0, err
 	}
 	if st.IsDir() {
-		return fileWatchEvent{}, hash, true, 0, errors.New("это каталог")
+		return fileWatchEvent{}, hash, true, 0, errors.New("path is a directory")
 	}
 	f, err := os.Open(abs)
 	if err != nil {
@@ -658,7 +660,7 @@ func (h *hub) watchFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	if st, err := os.Stat(abs); err == nil && st.IsDir() {
-		http.Error(w, "это каталог", http.StatusBadRequest)
+		http.Error(w, "path is a directory", http.StatusBadRequest)
 		return
 	}
 	upgrader := websocket.Upgrader{
@@ -761,7 +763,7 @@ func (h *hub) watchFile(w http.ResponseWriter, r *http.Request, v viewer) {
 
 func (h *hub) writeFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil && v.policy.ReadOnly {
-		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		http.Error(w, "Read-only access", http.StatusForbidden)
 		return
 	}
 	abs, home, err := h.resolveFilePath(r.URL.Query().Get("path"), v)
@@ -770,7 +772,7 @@ func (h *hub) writeFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	if abs == "/" || abs == home || isProtectedProvisionPath(abs) {
-		http.Error(w, "системный путь защищён", http.StatusForbidden)
+		http.Error(w, "system path is protected", http.StatusForbidden)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxFileWriteBytes+4096)
@@ -779,21 +781,21 @@ func (h *hub) writeFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		ExpectedModTime int64  `json:"expected_mod_time,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "некорректное тело запроса: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if len(req.Content) > maxFileWriteBytes {
-		http.Error(w, "файл превышает лимит 2 МБ", http.StatusRequestEntityTooLarge)
+		http.Error(w, "file exceeds 2 MB limit", http.StatusRequestEntityTooLarge)
 		return
 	}
 	perm := os.FileMode(0o644)
 	if st, statErr := os.Stat(abs); statErr == nil {
 		if st.IsDir() {
-			http.Error(w, "это каталог", http.StatusBadRequest)
+			http.Error(w, "path is a directory", http.StatusBadRequest)
 			return
 		}
 		if req.ExpectedModTime > 0 && st.ModTime().Unix() != req.ExpectedModTime {
-			http.Error(w, "файл был изменён на диске", http.StatusConflict)
+			http.Error(w, "file was modified on disk", http.StatusConflict)
 			return
 		}
 		perm = st.Mode().Perm()
@@ -840,7 +842,7 @@ func (h *hub) writeFile(w http.ResponseWriter, r *http.Request, v viewer) {
 
 func (h *hub) uploadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil && v.policy.ReadOnly {
-		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		http.Error(w, "Read-only access", http.StatusForbidden)
 		return
 	}
 	dirAbs, home, err := h.resolveFilePath(r.URL.Query().Get("dir"), v)
@@ -850,7 +852,7 @@ func (h *hub) uploadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	}
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || !config.Valid(name) || len(name) > 255 {
-		http.Error(w, "недопустимое имя файла", http.StatusBadRequest)
+		http.Error(w, "invalid file name", http.StatusBadRequest)
 		return
 	}
 	dst := filepath.Join(dirAbs, name)
@@ -860,7 +862,7 @@ func (h *hub) uploadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	}
 	tmp, err := os.CreateTemp(dirAbs, ".srv-upload-*")
 	if err != nil {
-		http.Error(w, "не удалось создать файл: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, "failed to create file: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	tmpPath := tmp.Name()
@@ -868,7 +870,7 @@ func (h *hub) uploadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	n, err := io.Copy(tmp, http.MaxBytesReader(w, r.Body, maxFileUploadBytes))
 	closeErr := tmp.Close()
 	if err != nil {
-		http.Error(w, "ошибка загрузки (лимит 100 МБ): "+err.Error(), http.StatusBadRequest)
+		http.Error(w, "upload failed (100 MB limit): "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if closeErr != nil {
@@ -888,7 +890,7 @@ func (h *hub) uploadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 
 func (h *hub) renameFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil && v.policy.ReadOnly {
-		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		http.Error(w, "Read-only access", http.StatusForbidden)
 		return
 	}
 	var req struct {
@@ -909,7 +911,7 @@ func (h *hub) renameFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	if isProtectedProvisionPath(fromAbs) || isProtectedProvisionPath(toAbs) {
-		http.Error(w, "системный путь защищён", http.StatusForbidden)
+		http.Error(w, "system path is protected", http.StatusForbidden)
 		return
 	}
 	if err := os.Rename(fromAbs, toAbs); err != nil {
@@ -919,9 +921,48 @@ func (h *hub) renameFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	jsonOut(w, map[string]string{"from": fromAbs, "to": toAbs})
 }
 
+func (h *hub) mkdirFile(w http.ResponseWriter, r *http.Request, v viewer) {
+	if v.policy != nil && v.policy.ReadOnly {
+		http.Error(w, "Read-only access", http.StatusForbidden)
+		return
+	}
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rawPath == "" {
+		var req struct {
+			Path string `json:"path"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		rawPath = strings.TrimSpace(req.Path)
+	}
+	if rawPath == "" {
+		http.Error(w, "invalid path", http.StatusBadRequest)
+		return
+	}
+	abs, home, err := h.resolveFilePath(rawPath, v)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	if abs == "/" || abs == home || isProtectedProvisionPath(abs) {
+		http.Error(w, "system path is protected", http.StatusForbidden)
+		return
+	}
+	if v.policy != nil && !pathAllowed(home, abs, v.policy.AllowedDirs) {
+		http.Error(w, errForbiddenPath.Error(), http.StatusForbidden)
+		return
+	}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		writePathError(w, err)
+		return
+	}
+	jsonOut(w, map[string]string{"path": abs})
+}
+
 func (h *hub) deleteFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil && v.policy.ReadOnly {
-		http.Error(w, "Доступ только для чтения", http.StatusForbidden)
+		http.Error(w, "Read-only access", http.StatusForbidden)
 		return
 	}
 	abs, home, err := h.resolveFilePath(r.URL.Query().Get("path"), v)
@@ -930,7 +971,20 @@ func (h *hub) deleteFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	if abs == "/" || abs == home || isProtectedProvisionPath(abs) {
-		http.Error(w, "нельзя удалить корневую или системную папку", http.StatusForbidden)
+		http.Error(w, "cannot delete root or system directory", http.StatusForbidden)
+		return
+	}
+	recursive := r.URL.Query().Get("recursive") == "1" || r.URL.Query().Get("recursive") == "true"
+	if recursive {
+		if _, err := os.Lstat(abs); err != nil {
+			writePathError(w, err)
+			return
+		}
+		if err := os.RemoveAll(abs); err != nil {
+			writePathError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if err := os.Remove(abs); err != nil {

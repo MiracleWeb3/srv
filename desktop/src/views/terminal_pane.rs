@@ -35,6 +35,7 @@ pub struct TerminalPane {
     pending_resize: Arc<Mutex<Option<(usize, usize)>>>,
     resize_tx: mpsc::UnboundedSender<(usize, usize)>,
     pred_sweep_armed: bool,
+    on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
 }
 
 impl TerminalPane {
@@ -74,6 +75,7 @@ impl TerminalPane {
             pending_resize: Arc::new(Mutex::new(None)),
             resize_tx,
             pred_sweep_armed: false,
+            on_context_menu: None,
         };
 
         pane.connect_stream(cx);
@@ -114,6 +116,31 @@ impl TerminalPane {
         .detach();
 
         pane
+    }
+
+    pub fn set_on_context_menu(
+        &mut self,
+        cb: impl Fn(gpui::Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_context_menu = Some(Rc::new(cb));
+    }
+
+    pub fn copy_screen(&mut self, cx: &mut Context<Self>) {
+        let text = self.snapshot.plain_lines().join("\n");
+        let _ = clipboard::write_clipboard_text(text.trim_end());
+        self.set_toast("Copied terminal view".into(), false, cx);
+    }
+
+    pub fn send_ctrl_c(&mut self, cx: &mut Context<Self>) {
+        self.prediction.reset();
+        self.send_raw_bytes(vec![0x03]);
+        self.set_toast("Sent Ctrl+C".into(), false, cx);
+    }
+
+    pub fn clear_redraw(&mut self, cx: &mut Context<Self>) {
+        self.prediction.reset();
+        self.send_raw_bytes(vec![0x0c]);
+        self.set_toast("Redrawn terminal".into(), false, cx);
     }
 
     pub fn set_font(&mut self, size: Pixels, family: String, cx: &mut Context<Self>) {
@@ -171,47 +198,62 @@ impl TerminalPane {
         self.connected = false;
 
         cx.spawn(async move |this, cx| {
-            while let Some(ev) = ev_rx.recv().await {
+            while let Some(first_ev) = ev_rx.recv().await {
+                // Coalesce burst WebSocket frames into a single snapshot & GPU paint.
+                let mut batch = Vec::with_capacity(8);
+                batch.push(first_ev);
+                while batch.len() < 64 {
+                    match ev_rx.try_recv() {
+                        Ok(more) => batch.push(more),
+                        Err(_) => break,
+                    }
+                }
                 let alive = this.update(cx, |pane, cx| {
-                    match ev {
-                        TerminalStreamEvent::Connected => {
-                            pane.connected = true;
-                            if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
-                                pane.status_toast = None;
+                    let mut got_frame = false;
+                    for ev in batch {
+                        match ev {
+                            TerminalStreamEvent::Connected => {
+                                pane.connected = true;
+                                if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
+                                    pane.status_toast = None;
+                                }
+                            }
+                            TerminalStreamEvent::LatencyMs(ms) => {
+                                pane.latency_ms = Some(ms);
+                            }
+                            TerminalStreamEvent::Frame(frame) => {
+                                got_frame = true;
+                                pane.connected = true;
+                                if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
+                                    pane.status_toast = None;
+                                }
+                                if frame.cols >= 20 && frame.rows >= 6 {
+                                    pane.emulator.resize(frame.cols, frame.rows);
+                                }
+                                if !frame.data.is_empty() {
+                                    pane.emulator.feed_bytes(frame.data.as_bytes());
+                                }
+                                if !frame.clipboard.is_empty() {
+                                    let clip = frame.clipboard;
+                                    std::thread::spawn(move || {
+                                        let _ = clipboard::write_clipboard_text(&clip);
+                                    });
+                                }
+                                if frame.exited {
+                                    pane.exited = true;
+                                }
+                            }
+                            TerminalStreamEvent::Disconnected(reason) => {
+                                pane.connected = false;
+                                if !pane.exited && reason != "closed" && reason != "reconnecting" {
+                                    pane.set_toast(format!("Reconnecting: {reason}"), true, cx);
+                                }
                             }
                         }
-                        TerminalStreamEvent::LatencyMs(ms) => {
-                            pane.latency_ms = Some(ms);
-                        }
-                        TerminalStreamEvent::Frame(frame) => {
-                            pane.connected = true;
-                            if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
-                                pane.status_toast = None;
-                            }
-                            if frame.cols >= 20 && frame.rows >= 6 {
-                                pane.emulator.resize(frame.cols, frame.rows);
-                            }
-                            if !frame.data.is_empty() {
-                                pane.emulator.feed_bytes(frame.data.as_bytes());
-                            }
-                            if !frame.clipboard.is_empty() {
-                                let clip = frame.clipboard;
-                                std::thread::spawn(move || {
-                                    let _ = clipboard::write_clipboard_text(&clip);
-                                });
-                            }
-                            if frame.exited {
-                                pane.exited = true;
-                            }
-                            pane.snapshot = Arc::new(pane.emulator.snapshot());
-                            pane.prediction.reconcile(&pane.snapshot, pane.latency_ms);
-                        }
-                        TerminalStreamEvent::Disconnected(reason) => {
-                            pane.connected = false;
-                            if !pane.exited && reason != "closed" && reason != "reconnecting" {
-                                pane.set_toast(format!("Reconnecting: {reason}"), true, cx);
-                            }
-                        }
+                    }
+                    if got_frame {
+                        pane.snapshot = Arc::new(pane.emulator.snapshot());
+                        pane.prediction.reconcile(&pane.snapshot, pane.latency_ms);
                     }
                     cx.notify();
                 });
@@ -608,6 +650,16 @@ impl Render for TerminalPane {
                 cx.listener(|this, _ev, window, cx| {
                     this.focus_handle.focus(window);
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_handle.focus(window);
+                    if let Some(cb) = this.on_context_menu.clone() {
+                        cb(ev.position, window, cx);
+                    }
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))

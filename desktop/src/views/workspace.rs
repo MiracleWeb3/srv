@@ -1,6 +1,7 @@
 use gpui::{
     div, prelude::*, px, Animation, AnimationExt, AnyElement, App, Context, CursorStyle,
-    DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString, Window,
+    DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Point,
+    SharedString, Window,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,17 +27,19 @@ use crate::updater::{self, UpdateStatus};
 use crate::views::access::{
     self, AccessAction, AccessModalAction, AccessModalState,
 };
+use crate::views::context_menu::{self, ContextEntry, ContextMenuState};
 use crate::views::drag::{
     DragBlock, DragGhost, DragSidebar, DragSplitter, DragTab, EmptyDrag,
 };
 use crate::views::editor_pane::EditorPane;
-use crate::views::file_tree::{self, FileTreeState};
-use crate::views::onboard::{self, OnboardState};
+use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
+use crate::views::onboard::{self, OnboardState, OnboardTab};
 use crate::views::palette::{self, PaletteAction, PaletteItem, PaletteState};
 use crate::views::settings_view::{self, SettingsAction};
 use crate::views::sidebar::{self, SidebarAction, SidebarProps, SidebarSection};
 use crate::views::terminal_pane::TerminalPane;
 use crate::views::text_input::TextInput;
+use crate::views::tooltip;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -249,6 +252,22 @@ struct RenameModal {
     input: Entity<TextInput>,
 }
 
+#[derive(Debug, Clone)]
+enum FilePromptKind {
+    NewFile { dir: String },
+    NewFolder { dir: String },
+    Rename { old_path: String },
+}
+
+struct FilePromptModal {
+    open: bool,
+    server_host: String,
+    kind: FilePromptKind,
+    input: Entity<TextInput>,
+    submitting: bool,
+    error: Option<String>,
+}
+
 pub struct Workspace {
     config: Config,
     config_path: PathBuf,
@@ -284,6 +303,10 @@ pub struct Workspace {
     composer_input: Entity<TextInput>,
 
     file_tree: FileTreeState,
+    path_editing: bool,
+    path_input: Entity<TextInput>,
+    file_prompt_modal: FilePromptModal,
+    context_menu: ContextMenuState,
     palette: PaletteState,
     onboard: OnboardState,
 
@@ -295,7 +318,10 @@ pub struct Workspace {
     access_server: String,
     access_modal: AccessModalState,
     invite_modal: Option<GrantView>,
+    qr_copied_key: Option<String>,
     access_toast: Option<String>,
+    global_toast: Option<(String, bool, u64)>,
+    toast_seq: u64,
 
     new_session_modal: NewSessionModal,
     rename_modal: RenameModal,
@@ -369,6 +395,47 @@ impl Workspace {
             }),
         };
 
+        let ws_path_sub = cx.entity().clone();
+        let ws_path_esc = cx.entity().clone();
+        let path_input = cx.new(|cx| {
+            TextInput::new("/path/on/server", cx)
+                .with_monospace(true)
+                .on_submit(move |_, w, cx| {
+                    ws_path_sub.update(cx, |ws, cx| {
+                        ws.handle_sidebar_action(SidebarAction::SubmitPathEdit, w, cx);
+                    });
+                })
+                .on_escape(move |w, cx| {
+                    ws_path_esc.update(cx, |ws, cx| {
+                        ws.handle_sidebar_action(SidebarAction::CancelPathEdit, w, cx);
+                    });
+                })
+        });
+
+        let ws_fp_sub = cx.entity().clone();
+        let ws_fp_esc = cx.entity().clone();
+        let file_prompt_modal = FilePromptModal {
+            open: false,
+            server_host: String::new(),
+            kind: FilePromptKind::NewFile { dir: "~".into() },
+            input: cx.new(|cx| {
+                TextInput::new("Name...", cx)
+                    .with_monospace(true)
+                    .on_submit(move |_, w, cx| {
+                        ws_fp_sub.update(cx, |ws, cx| ws.submit_file_prompt(w, cx));
+                    })
+                    .on_escape(move |w, cx| {
+                        ws_fp_esc.update(cx, |ws, cx| {
+                            ws.file_prompt_modal.open = false;
+                            ws.restore_focus(w, cx);
+                            cx.notify();
+                        });
+                    })
+            }),
+            submitting: false,
+            error: None,
+        };
+
         let palette = PaletteState::new(cx);
         let onboard = OnboardState::new(cx);
         let access_modal = AccessModalState::new(cx);
@@ -416,6 +483,10 @@ impl Workspace {
             composer_open: false,
             composer_input,
             file_tree: FileTreeState::default(),
+            path_editing: false,
+            path_input,
+            file_prompt_modal,
+            context_menu: ContextMenuState::default(),
             palette,
             onboard,
             view_anim_seq: 0,
@@ -425,7 +496,10 @@ impl Workspace {
             access_server,
             access_modal,
             invite_modal: None,
+            qr_copied_key: None,
             access_toast: None,
+            global_toast: None,
+            toast_seq: 0,
             new_session_modal,
             rename_modal,
             root_focus,
@@ -1154,6 +1228,17 @@ impl Workspace {
         let pane = cx.new(|cx| {
             TerminalPane::new(host.clone(), session, client, rt_handle, font_sz, font_fam, cx)
         });
+        let ws_ctx = cx.entity().clone();
+        let pane_for_ctx = pane.clone();
+        pane.update(cx, |p, _| {
+            p.set_on_context_menu(move |pos, w, cx| {
+                let p_c = pane_for_ctx.clone();
+                let ws_c = ws_ctx.clone();
+                w.defer(cx, move |w, cx| {
+                    ws_c.update(cx, |ws, cx| ws.show_terminal_menu(p_c, pos, w, cx));
+                });
+            });
+        });
         let target = if into_other_block {
             1 - self.active_group
         } else {
@@ -1208,6 +1293,17 @@ impl Workspace {
         let pane = cx.new(|cx| {
             EditorPane::new(host.clone(), path.clone(), client, rt_handle, font_sz, font_fam, cx)
         });
+        let ws_ctx = cx.entity().clone();
+        let ed_for_ctx = pane.clone();
+        pane.update(cx, |e, _| {
+            e.set_on_context_menu(move |pos, w, cx| {
+                let e_c = ed_for_ctx.clone();
+                let ws_c = ws_ctx.clone();
+                w.defer(cx, move |w, cx| {
+                    ws_c.update(cx, |ws, cx| ws.show_editor_menu(e_c, pos, w, cx));
+                });
+            });
+        });
         let target = if into_other_block {
             1 - self.active_group
         } else {
@@ -1260,6 +1356,343 @@ impl Workspace {
             self.active_group = 1 - group_idx;
         }
         cx.notify();
+    }
+
+    fn close_other_tabs(&mut self, group_idx: usize, keep_idx: usize, cx: &mut Context<Self>) {
+        if group_idx >= 2 || keep_idx >= self.groups[group_idx].tabs.len() {
+            return;
+        }
+        let kept = self.groups[group_idx].tabs.remove(keep_idx);
+        self.groups[group_idx].tabs.clear();
+        self.groups[group_idx].tabs.push(kept);
+        self.groups[group_idx].active_idx = Some(0);
+        cx.notify();
+    }
+
+    fn close_all_tabs(&mut self, group_idx: usize, cx: &mut Context<Self>) {
+        if group_idx >= 2 {
+            return;
+        }
+        self.groups[group_idx].tabs.clear();
+        self.groups[group_idx].active_idx = None;
+        if !self.groups[1 - group_idx].is_empty() {
+            self.split_open = false;
+            self.active_group = 1 - group_idx;
+        }
+        cx.notify();
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, is_err: bool, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.global_toast = Some((msg.into(), is_err, seq));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws
+                    .global_toast
+                    .as_ref()
+                    .map(|(_, _, s)| *s == seq)
+                    .unwrap_or(false)
+                {
+                    ws.global_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_qr_copied(&mut self, key: String, cx: &mut Context<Self>) {
+        self.qr_copied_key = Some(key.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.qr_copied_key.as_deref() == Some(key.as_str()) {
+                    ws.qr_copied_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn copy_to_clipboard(&mut self, label: &str, text: &str, cx: &mut Context<Self>) {
+        match clipboard::write_clipboard_text(text) {
+            Ok(()) => self.show_toast(format!("Copied {label}"), false, cx),
+            Err(e) => self.show_toast(format!("Copy failed: {e}"), true, cx),
+        }
+    }
+
+    fn refresh_tree_parent(&mut self, host: &str, dir: &str, cx: &mut Context<Self>) {
+        if dir == self.file_tree.root_path || self.file_tree.root_path.is_empty() {
+            self.load_tree_root(host, dir, cx);
+        } else {
+            self.file_tree.expanded.insert(dir.to_string());
+            self.load_tree_dir(host, dir, cx);
+        }
+    }
+
+    fn reveal_in_explorer(&mut self, host: &str, path: &str, cx: &mut Context<Self>) {
+        let parent = path
+            .rsplit_once('/')
+            .map(|(p, _)| if p.is_empty() { "/" } else { p })
+            .unwrap_or("~");
+        self.sidebar_open = true;
+        self.files_expanded = true;
+        self.settings.show_files_in_explorer = true;
+        self.file_tree.selected = Some(path.to_string());
+        self.load_tree_root(host, parent, cx);
+        cx.notify();
+    }
+
+    fn open_file_prompt(
+        &mut self,
+        server_host: String,
+        kind: FilePromptKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = match &kind {
+            FilePromptKind::NewFile { .. } | FilePromptKind::NewFolder { .. } => String::new(),
+            FilePromptKind::Rename { old_path } => old_path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string(),
+        };
+        let placeholder = match &kind {
+            FilePromptKind::NewFile { .. } => "filename.rs",
+            FilePromptKind::NewFolder { .. } => "folder-name",
+            FilePromptKind::Rename { .. } => "new-name",
+        };
+        self.file_prompt_modal.open = true;
+        self.file_prompt_modal.server_host = server_host;
+        self.file_prompt_modal.kind = kind;
+        self.file_prompt_modal.submitting = false;
+        self.file_prompt_modal.error = None;
+        self.file_prompt_modal.input.update(cx, |i, cx| {
+            i.placeholder = placeholder.into();
+            i.set_value(initial, cx);
+        });
+        self.file_prompt_modal
+            .input
+            .read(cx)
+            .focus_handle
+            .focus(window);
+        cx.notify();
+    }
+
+    fn submit_file_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_prompt_modal.submitting {
+            return;
+        }
+        let raw_name = self.file_prompt_modal.input.read(cx).value.trim().to_string();
+        if raw_name.is_empty() || raw_name == "." || raw_name == ".." || raw_name.contains('/') {
+            self.file_prompt_modal.error =
+                Some("Enter a valid name without path separators".into());
+            cx.notify();
+            return;
+        }
+        let host = self.file_prompt_modal.server_host.clone();
+        let Some(client) = self.clients.get(&host).cloned() else {
+            self.file_prompt_modal.error = Some("Server client unavailable".into());
+            cx.notify();
+            return;
+        };
+        self.file_prompt_modal.submitting = true;
+        self.file_prompt_modal.error = None;
+        cx.notify();
+
+        let kind = self.file_prompt_modal.kind.clone();
+        let win_handle = window.window_handle();
+
+        match kind {
+            FilePromptKind::NewFile { dir } => {
+                let full = file_tree::join_remote_path(&dir, &raw_name);
+                let full_req = full.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        client
+                            .write_file(&full_req, "", 0)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
+                    );
+                });
+                let ws_entity = cx.entity().clone();
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let mut should_open = false;
+                        let _ = this.update(cx, |ws, cx| {
+                            ws.file_prompt_modal.submitting = false;
+                            match res {
+                                Ok(()) => {
+                                    ws.file_prompt_modal.open = false;
+                                    ws.file_tree.selected = Some(full.clone());
+                                    ws.refresh_tree_parent(&host, &dir, cx);
+                                    ws.show_toast(format!("Created {raw_name}"), false, cx);
+                                    should_open = true;
+                                }
+                                Err(e) => ws.file_prompt_modal.error = Some(e),
+                            }
+                            cx.notify();
+                        });
+                        if should_open {
+                            let _ = win_handle.update(cx, |_, window, app_cx| {
+                                ws_entity.update(app_cx, |ws, cx| {
+                                    ws.open_editor_tab(&host, full.clone(), false, window, cx);
+                                });
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+            FilePromptKind::NewFolder { dir } => {
+                let full = file_tree::join_remote_path(&dir, &raw_name);
+                let full_req = full.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        client
+                            .create_dir("local", &full_req)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
+                    );
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |ws, cx| {
+                            ws.file_prompt_modal.submitting = false;
+                            match res {
+                                Ok(()) => {
+                                    ws.file_prompt_modal.open = false;
+                                    ws.file_tree.selected = Some(full.clone());
+                                    ws.refresh_tree_parent(&host, &dir, cx);
+                                    ws.show_toast(format!("Created folder {raw_name}"), false, cx);
+                                }
+                                Err(e) => ws.file_prompt_modal.error = Some(e),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            FilePromptKind::Rename { old_path } => {
+                let parent = old_path
+                    .trim_end_matches('/')
+                    .rsplit_once('/')
+                    .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                    .unwrap_or("~")
+                    .to_string();
+                let new_path = file_tree::join_remote_path(&parent, &raw_name);
+                if new_path == old_path {
+                    self.file_prompt_modal.submitting = false;
+                    self.file_prompt_modal.open = false;
+                    cx.notify();
+                    return;
+                }
+                let old_req = old_path.clone();
+                let new_req = new_path.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        client
+                            .rename_file(&old_req, &new_req)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    );
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |ws, cx| {
+                            ws.file_prompt_modal.submitting = false;
+                            match res {
+                                Ok(()) => {
+                                    ws.file_prompt_modal.open = false;
+                                    // Update any open editor tab referencing this file.
+                                    for group in &mut ws.groups {
+                                        for tab in &mut group.tabs {
+                                            if tab.server_host == host {
+                                                if let TabKind::Editor { path, pane } = &mut tab.kind
+                                                {
+                                                    if *path == old_path {
+                                                        *path = new_path.clone();
+                                                        pane.update(cx, |ed, cx| {
+                                                            ed.rename_path(new_path.clone(), cx);
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ws.file_tree.selected = Some(new_path.clone());
+                                    ws.refresh_tree_parent(&host, &parent, cx);
+                                    ws.show_toast(format!("Renamed to {raw_name}"), false, cx);
+                                }
+                                Err(e) => ws.file_prompt_modal.error = Some(e),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn duplicate_file(&mut self, server_host: &str, src_path: String, cx: &mut Context<Self>) {
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            return;
+        };
+        let host = server_host.to_string();
+        let (parent, name) = match src_path.rsplit_once('/') {
+            Some((p, n)) => (if p.is_empty() { "/" } else { p }.to_string(), n.to_string()),
+            None => ("~".to_string(), src_path.clone()),
+        };
+        let copy_name = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => format!("{stem}.copy.{ext}"),
+            _ => format!("{name}.copy"),
+        };
+        let dst_path = file_tree::join_remote_path(&parent, &copy_name);
+        let dst_req = dst_path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = match client.preview_file(&src_path).await {
+                Ok(prev) if prev.binary => Err("Cannot duplicate binary file in place".into()),
+                Ok(prev) => client
+                    .write_file(&dst_req, &prev.content, 0)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| match res {
+                    Ok(()) => {
+                        ws.file_tree.selected = Some(dst_path.clone());
+                        ws.refresh_tree_parent(&host, &parent, cx);
+                        ws.show_toast(format!("Duplicated to {copy_name}"), false, cx);
+                    }
+                    Err(e) => ws.show_toast(format!("Duplicate failed: {e}"), true, cx),
+                });
+            }
+        })
+        .detach();
     }
 
     fn toggle_split(&mut self, cx: &mut Context<Self>) {
@@ -1386,10 +1819,7 @@ impl Workspace {
                 }
             }
             SidebarAction::OpenOnboard => {
-                self.onboard.reset(cx);
-                self.onboard.open = true;
-                self.onboard.target_input.read(cx).focus_handle.focus(window);
-                cx.notify();
+                self.open_onboard_modal(OnboardTab::Join, window, cx);
             }
             SidebarAction::OpenSession(sid) => {
                 let host = self.active_server.clone();
@@ -1432,6 +1862,56 @@ impl Workspace {
             SidebarAction::SetTreeRoot(path) => {
                 self.load_tree_root(&resolved_file_host, &path, cx);
             }
+            SidebarAction::StartPathEdit => {
+                let cur = if self.file_tree.root_path.is_empty() {
+                    "~".to_string()
+                } else {
+                    self.file_tree.root_path.clone()
+                };
+                self.path_editing = true;
+                self.path_input.update(cx, |i, cx| i.set_value(cur, cx));
+                self.path_input.read(cx).focus_handle.focus(window);
+                cx.notify();
+            }
+            SidebarAction::SubmitPathEdit => {
+                let target = self.path_input.read(cx).value.trim().to_string();
+                self.path_editing = false;
+                if !target.is_empty() {
+                    self.load_tree_root(&resolved_file_host, &target, cx);
+                    self.show_toast(format!("Opened {target}"), false, cx);
+                }
+                self.restore_focus(window, cx);
+                cx.notify();
+            }
+            SidebarAction::CancelPathEdit => {
+                self.path_editing = false;
+                self.restore_focus(window, cx);
+                cx.notify();
+            }
+            SidebarAction::PromptNewFile(dir) => {
+                self.open_file_prompt(
+                    resolved_file_host,
+                    FilePromptKind::NewFile { dir },
+                    window,
+                    cx,
+                );
+            }
+            SidebarAction::PromptNewFolder(dir) => {
+                self.open_file_prompt(
+                    resolved_file_host,
+                    FilePromptKind::NewFolder { dir },
+                    window,
+                    cx,
+                );
+            }
+            SidebarAction::PromptRenameFile(path) => {
+                self.open_file_prompt(
+                    resolved_file_host,
+                    FilePromptKind::Rename { old_path: path },
+                    window,
+                    cx,
+                );
+            }
             SidebarAction::RefreshTree => self.refresh_file_tree(cx),
             SidebarAction::CollapseAllTree => {
                 self.file_tree.collapse_all();
@@ -1459,6 +1939,19 @@ impl Workspace {
             }
             SidebarAction::DropFiles(paths, dir) => {
                 self.start_files_upload(&resolved_file_host, paths, dir, cx);
+            }
+            SidebarAction::ContextServer(host, pos) => {
+                self.show_server_menu(host, pos, cx);
+            }
+            SidebarAction::ContextSession(sess, pos) => {
+                self.show_session_menu(sess, pos, cx);
+            }
+            SidebarAction::ContextTreeRow(row, pos) => {
+                self.file_tree.selected = Some(row.path.clone());
+                self.show_tree_row_menu(resolved_file_host, row, pos, cx);
+            }
+            SidebarAction::ContextTreeEmpty(pos) => {
+                self.show_tree_empty_menu(resolved_file_host, pos, cx);
             }
         }
     }
@@ -1503,16 +1996,669 @@ impl Workspace {
             .server_by_host(&self.active_server)
             .map(|s| s.default_dir())
             .unwrap_or_else(|| "~".into());
+        self.open_new_session_modal_in_dir(default_dir, window, cx);
+    }
+
+    fn open_new_session_modal_in_dir(
+        &mut self,
+        dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.new_session_modal.open = true;
         self.new_session_modal.creating = false;
         self.new_session_modal.error = None;
         self.new_session_modal
             .dir_input
-            .update(cx, |i, cx| i.set_value(default_dir, cx));
+            .update(cx, |i, cx| i.set_value(dir, cx));
         self.new_session_modal
             .name_input
             .update(cx, |i, cx| i.clear(cx));
-        self.new_session_modal.name_input.read(cx).focus_handle.focus(window);
+        self.new_session_modal
+            .name_input
+            .read(cx)
+            .focus_handle
+            .focus(window);
+        cx.notify();
+    }
+
+    fn show_tree_row_menu(
+        &mut self,
+        host: String,
+        row: VisibleTreeRow,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = cx.entity().clone();
+        let root_prefix = self.file_tree.root_path.trim_end_matches('/').to_string();
+        let rel_path = row
+            .path
+            .strip_prefix(&format!("{root_prefix}/"))
+            .unwrap_or(&row.path)
+            .to_string();
+
+        let items = if !row.is_dir {
+            let h1 = host.clone();
+            let p1 = row.path.clone();
+            let w1 = ws.clone();
+            let h2 = host.clone();
+            let p2 = row.path.clone();
+            let w2 = ws.clone();
+            let h3 = host.clone();
+            let p3 = row.path.clone();
+            let w3 = ws.clone();
+            let h4 = host.clone();
+            let p4 = row.path.clone();
+            let w4 = ws.clone();
+            let p5 = row.path.clone();
+            let w5 = ws.clone();
+            let p6 = rel_path;
+            let w6 = ws.clone();
+            let p7 = row.path.clone();
+            let w7 = ws.clone();
+            let h8 = host.clone();
+            let p8 = row.path.clone();
+            let w8 = ws.clone();
+            let h9 = host;
+            let p9 = row.path;
+            let w9 = ws;
+
+            vec![
+                ContextEntry::item(icons::FILE_CODE, "Open", None, move |w, cx| {
+                    w1.update(cx, |ws, cx| ws.open_editor_tab(&h1, p1.clone(), false, w, cx));
+                }),
+                ContextEntry::item(
+                    icons::SPLIT_HORIZONTAL,
+                    "Open to the Side",
+                    None,
+                    move |w, cx| {
+                        w2.update(cx, |ws, cx| ws.open_editor_tab(&h2, p2.clone(), true, w, cx));
+                    },
+                ),
+                ContextEntry::Divider,
+                ContextEntry::item(icons::EDIT, "Rename...", None, move |w, cx| {
+                    w3.update(cx, |ws, cx| {
+                        ws.open_file_prompt(
+                            h3.clone(),
+                            FilePromptKind::Rename {
+                                old_path: p3.clone(),
+                            },
+                            w,
+                            cx,
+                        );
+                    });
+                }),
+                ContextEntry::item(icons::COPY, "Duplicate", None, move |_, cx| {
+                    w4.update(cx, |ws, cx| ws.duplicate_file(&h4, p4.clone(), cx));
+                }),
+                ContextEntry::Divider,
+                ContextEntry::item(icons::COPY, "Copy Path", None, move |_, cx| {
+                    w5.update(cx, |ws, cx| ws.copy_to_clipboard("path", &p5, cx));
+                }),
+                ContextEntry::item(icons::COPY, "Copy Relative Path", None, move |_, cx| {
+                    w6.update(cx, |ws, cx| ws.copy_to_clipboard("relative path", &p6, cx));
+                }),
+                ContextEntry::item(
+                    icons::TERMINAL,
+                    "Insert Path in Terminal",
+                    None,
+                    move |_, cx| {
+                        w7.update(cx, |ws, cx| {
+                            if let Some(pane) = ws.active_pane() {
+                                pane.update(cx, |p, cx| p.insert_path(&p7, cx));
+                            }
+                        });
+                    },
+                ),
+                ContextEntry::Divider,
+                ContextEntry::item(icons::CLOUD_DOWNLOAD, "Download", None, move |_, cx| {
+                    w8.update(cx, |ws, cx| ws.start_file_download(&h8, p8.clone(), cx));
+                }),
+                ContextEntry::danger(icons::TRASH, "Delete", None, move |_, cx| {
+                    w9.update(cx, |ws, cx| {
+                        ws.delete_file(&h9, p9.clone(), cx);
+                        ws.show_toast("Deleted file", false, cx);
+                    });
+                }),
+            ]
+        } else {
+            let exp_label = if row.is_expanded { "Collapse" } else { "Expand" };
+            let exp_icon = if row.is_expanded {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            };
+            let h1 = host.clone();
+            let p1 = row.path.clone();
+            let w1 = ws.clone();
+            let h2 = host.clone();
+            let p2 = row.path.clone();
+            let w2 = ws.clone();
+            let h3 = host.clone();
+            let p3 = row.path.clone();
+            let w3 = ws.clone();
+            let h4 = host.clone();
+            let p4 = row.path.clone();
+            let w4 = ws.clone();
+            let h5 = host.clone();
+            let p5 = row.path.clone();
+            let w5 = ws.clone();
+            let h6 = host.clone();
+            let p6 = row.path.clone();
+            let w6 = ws.clone();
+            let p7 = row.path.clone();
+            let w7 = ws.clone();
+            let p8 = row.path.clone();
+            let w8 = ws.clone();
+            let h9 = host;
+            let p9 = row.path;
+            let w9 = ws;
+
+            vec![
+                ContextEntry::item(exp_icon, exp_label, None, move |_, cx| {
+                    w1.update(cx, |ws, cx| {
+                        if ws.file_tree.toggle_dir(&p1) {
+                            ws.load_tree_dir(&h1, &p1, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    });
+                }),
+                ContextEntry::item(icons::FOLDER_OPENED, "Open as Root", None, move |_, cx| {
+                    w2.update(cx, |ws, cx| ws.load_tree_root(&h2, &p2, cx));
+                }),
+                ContextEntry::Divider,
+                ContextEntry::item(icons::NEW_FILE, "New File...", None, move |w, cx| {
+                    w3.update(cx, |ws, cx| {
+                        ws.open_file_prompt(
+                            h3.clone(),
+                            FilePromptKind::NewFile { dir: p3.clone() },
+                            w,
+                            cx,
+                        );
+                    });
+                }),
+                ContextEntry::item(icons::NEW_FOLDER, "New Folder...", None, move |w, cx| {
+                    w4.update(cx, |ws, cx| {
+                        ws.open_file_prompt(
+                            h4.clone(),
+                            FilePromptKind::NewFolder { dir: p4.clone() },
+                            w,
+                            cx,
+                        );
+                    });
+                }),
+                ContextEntry::item(icons::TERMINAL, "New Session Here", None, move |w, cx| {
+                    w5.update(cx, |ws, cx| {
+                        ws.active_server = h5.clone();
+                        ws.open_new_session_modal_in_dir(p5.clone(), w, cx);
+                    });
+                }),
+                ContextEntry::Divider,
+                ContextEntry::item(icons::EDIT, "Rename...", None, move |w, cx| {
+                    w6.update(cx, |ws, cx| {
+                        ws.open_file_prompt(
+                            h6.clone(),
+                            FilePromptKind::Rename {
+                                old_path: p6.clone(),
+                            },
+                            w,
+                            cx,
+                        );
+                    });
+                }),
+                ContextEntry::item(icons::COPY, "Copy Path", None, move |_, cx| {
+                    w7.update(cx, |ws, cx| ws.copy_to_clipboard("path", &p7, cx));
+                }),
+                ContextEntry::item(
+                    icons::TERMINAL,
+                    "Insert Path in Terminal",
+                    None,
+                    move |_, cx| {
+                        w8.update(cx, |ws, cx| {
+                            if let Some(pane) = ws.active_pane() {
+                                pane.update(cx, |p, cx| p.insert_path(&p8, cx));
+                            }
+                        });
+                    },
+                ),
+                ContextEntry::Divider,
+                ContextEntry::danger(icons::TRASH, "Delete", None, move |_, cx| {
+                    w9.update(cx, |ws, cx| {
+                        ws.delete_file(&h9, p9.clone(), cx);
+                        ws.show_toast("Deleted folder", false, cx);
+                    });
+                }),
+            ]
+        };
+
+        self.context_menu.show(pos, items);
+        cx.notify();
+    }
+
+    fn show_tree_empty_menu(
+        &mut self,
+        host: String,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = cx.entity().clone();
+        let root = if self.file_tree.root_path.is_empty() {
+            "~".to_string()
+        } else {
+            self.file_tree.root_path.clone()
+        };
+        let hidden_label = if self.file_tree.show_hidden {
+            "Hide Dotfiles"
+        } else {
+            "Show Hidden Files"
+        };
+        let h1 = host.clone();
+        let d1 = root.clone();
+        let w1 = ws.clone();
+        let h2 = host;
+        let d2 = root;
+        let w2 = ws.clone();
+        let w3 = ws.clone();
+        let w4 = ws.clone();
+        let w5 = ws.clone();
+        let w6 = ws;
+
+        let items = vec![
+            ContextEntry::item(icons::NEW_FILE, "New File...", None, move |w, cx| {
+                w1.update(cx, |ws, cx| {
+                    ws.open_file_prompt(
+                        h1.clone(),
+                        FilePromptKind::NewFile { dir: d1.clone() },
+                        w,
+                        cx,
+                    );
+                });
+            }),
+            ContextEntry::item(icons::NEW_FOLDER, "New Folder...", None, move |w, cx| {
+                w2.update(cx, |ws, cx| {
+                    ws.open_file_prompt(
+                        h2.clone(),
+                        FilePromptKind::NewFolder { dir: d2.clone() },
+                        w,
+                        cx,
+                    );
+                });
+            }),
+            ContextEntry::item(icons::EDIT, "Go to Path...", None, move |w, cx| {
+                w3.update(cx, |ws, cx| {
+                    ws.handle_sidebar_action(SidebarAction::StartPathEdit, w, cx);
+                });
+            }),
+            ContextEntry::Divider,
+            ContextEntry::item(icons::REFRESH, "Refresh Explorer", None, move |_, cx| {
+                w4.update(cx, |ws, cx| ws.refresh_file_tree(cx));
+            }),
+            ContextEntry::item(icons::EYE, hidden_label, None, move |w, cx| {
+                w5.update(cx, |ws, cx| {
+                    ws.handle_sidebar_action(SidebarAction::ToggleTreeHidden, w, cx);
+                });
+            }),
+            ContextEntry::item(icons::COLLAPSE_ALL, "Collapse All", None, move |_, cx| {
+                w6.update(cx, |ws, cx| {
+                    ws.file_tree.collapse_all();
+                    cx.notify();
+                });
+            }),
+        ];
+        self.context_menu.show(pos, items);
+        cx.notify();
+    }
+
+    fn show_server_menu(&mut self, host: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let ws = cx.entity().clone();
+        let h1 = host.clone();
+        let w1 = ws.clone();
+        let h2 = host.clone();
+        let w2 = ws.clone();
+        let h3 = host.clone();
+        let w3 = ws.clone();
+        let h4 = host;
+        let w4 = ws;
+
+        let items = vec![
+            ContextEntry::item(icons::SERVER, "Switch Server", None, move |w, cx| {
+                w1.update(cx, |ws, cx| {
+                    ws.handle_sidebar_action(SidebarAction::SelectServer(h1.clone()), w, cx);
+                });
+            }),
+            ContextEntry::item(icons::ADD, "New Session Here", Some("Ctrl+N"), move |w, cx| {
+                w2.update(cx, |ws, cx| {
+                    ws.active_server = h2.clone();
+                    ws.open_new_session_modal(w, cx);
+                });
+            }),
+            ContextEntry::item(icons::SHIELD, "Access & Invites", None, move |_, cx| {
+                w3.update(cx, |ws, cx| {
+                    ws.access_server = h3.clone();
+                    ws.refresh_grants(h3.clone(), cx);
+                    ws.set_view_mode(ViewMode::Access, cx);
+                });
+            }),
+            ContextEntry::item(icons::REFRESH, "Refresh Explorer", None, move |_, cx| {
+                w4.update(cx, |ws, cx| {
+                    let dir = ws
+                        .config
+                        .server_by_host(&h4)
+                        .map(|s| s.default_dir())
+                        .unwrap_or_else(|| "~".into());
+                    ws.load_tree_root(&h4, &dir, cx);
+                });
+            }),
+        ];
+        self.context_menu.show(pos, items);
+        cx.notify();
+    }
+
+    fn show_session_menu(&mut self, sess: SessionInfo, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let ws = cx.entity().clone();
+        let host = self.active_server.clone();
+        let h1 = host.clone();
+        let s1 = sess.id.clone();
+        let w1 = ws.clone();
+        let h2 = host.clone();
+        let s2 = sess.clone();
+        let w2 = ws.clone();
+        let h3 = host.clone();
+        let s3 = sess.id.clone();
+        let n3 = sess.name.clone();
+        let w3 = ws.clone();
+        let d4 = sess.dir.clone();
+        let w4 = ws.clone();
+        let s5 = sess.id.clone();
+        let w5 = ws.clone();
+        let h6 = host;
+        let s6 = sess.id;
+        let w6 = ws;
+
+        let items = vec![
+            ContextEntry::item(icons::TERMINAL, "Open / Focus", None, move |w, cx| {
+                w1.update(cx, |ws, cx| ws.open_session_by_id(&h1, &s1, w, cx));
+            }),
+            ContextEntry::item(icons::SPLIT_HORIZONTAL, "Open in Split", None, move |w, cx| {
+                w2.update(cx, |ws, cx| {
+                    ws.open_session_tab(&h2, s2.clone(), true, cx);
+                    if let Some(tab) = ws.active_tab() {
+                        tab.focus(w, cx);
+                    }
+                });
+            }),
+            ContextEntry::item(icons::EDIT, "Rename...", Some("Alt+R"), move |w, cx| {
+                w3.update(cx, |ws, cx| {
+                    ws.open_rename_modal(h3.clone(), s3.clone(), n3.clone(), w, cx);
+                });
+            }),
+            ContextEntry::item(
+                icons::ADD,
+                "New Session in Same Folder",
+                None,
+                move |w, cx| {
+                    w4.update(cx, |ws, cx| {
+                        ws.open_new_session_modal_in_dir(d4.clone(), w, cx);
+                    });
+                },
+            ),
+            ContextEntry::item(icons::COPY, "Copy Session ID", None, move |_, cx| {
+                w5.update(cx, |ws, cx| ws.copy_to_clipboard("session ID", &s5, cx));
+            }),
+            ContextEntry::Divider,
+            ContextEntry::danger(icons::TRASH, "Close Session", None, move |_, cx| {
+                w6.update(cx, |ws, cx| {
+                    ws.close_remote_session(h6.clone(), s6.clone(), cx);
+                    ws.show_toast("Closed session", false, cx);
+                });
+            }),
+        ];
+        self.context_menu.show(pos, items);
+        cx.notify();
+    }
+
+    fn show_tab_menu(
+        &mut self,
+        slot: usize,
+        idx: usize,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.groups.get(slot).and_then(|g| g.tabs.get(idx)) else {
+            return;
+        };
+        let ws = cx.entity().clone();
+        let other = 1 - slot;
+        let host = tab.server_host.clone();
+
+        let mut items = Vec::new();
+        {
+            let w_mv = ws.clone();
+            items.push(ContextEntry::item(
+                icons::SPLIT_HORIZONTAL,
+                "Move to Other Group",
+                Some("Ctrl+\\"),
+                move |w, cx| {
+                    w_mv.update(cx, |ws, cx| {
+                        ws.split_open = true;
+                        ws.move_tab(slot, idx, other, None, w, cx);
+                    });
+                },
+            ));
+        }
+
+        match &tab.kind {
+            TabKind::Terminal { session_id, pane } => {
+                let sid = session_id.clone();
+                let cur_name = pane.read(cx).session.name.clone();
+                let h_ren = host.clone();
+                let w_ren = ws.clone();
+                let w_new = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::EDIT,
+                    "Rename Session...",
+                    Some("Alt+R"),
+                    move |w, cx| {
+                        w_ren.update(cx, |ws, cx| {
+                            ws.open_rename_modal(h_ren.clone(), sid.clone(), cur_name.clone(), w, cx);
+                        });
+                    },
+                ));
+                items.push(ContextEntry::item(
+                    icons::ADD,
+                    "New Session",
+                    Some("Ctrl+N"),
+                    move |w, cx| {
+                        w_new.update(cx, |ws, cx| ws.open_new_session_modal(w, cx));
+                    },
+                ));
+            }
+            TabKind::Editor { path, .. } => {
+                let p_copy = path.clone();
+                let w_copy = ws.clone();
+                let p_rev = path.clone();
+                let h_rev = host;
+                let w_rev = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::COPY,
+                    "Copy Path",
+                    None,
+                    move |_, cx| {
+                        w_copy.update(cx, |ws, cx| ws.copy_to_clipboard("path", &p_copy, cx));
+                    },
+                ));
+                items.push(ContextEntry::item(
+                    icons::FOLDER_OPENED,
+                    "Reveal in Explorer",
+                    None,
+                    move |_, cx| {
+                        w_rev.update(cx, |ws, cx| ws.reveal_in_explorer(&h_rev, &p_rev, cx));
+                    },
+                ));
+            }
+        }
+
+        items.push(ContextEntry::Divider);
+        {
+            let w1 = ws.clone();
+            let w2 = ws.clone();
+            let w3 = ws;
+            items.push(ContextEntry::item(icons::CLOSE, "Close", None, move |_, cx| {
+                w1.update(cx, |ws, cx| ws.close_tab(slot, idx, cx));
+            }));
+            items.push(ContextEntry::item(
+                icons::CLOSE,
+                "Close Others",
+                None,
+                move |_, cx| {
+                    w2.update(cx, |ws, cx| ws.close_other_tabs(slot, idx, cx));
+                },
+            ));
+            items.push(ContextEntry::item(
+                icons::CLOSE,
+                "Close All",
+                None,
+                move |_, cx| {
+                    w3.update(cx, |ws, cx| ws.close_all_tabs(slot, cx));
+                },
+            ));
+        }
+
+        self.context_menu.show(pos, items);
+        cx.notify();
+    }
+
+    fn show_terminal_menu(
+        &mut self,
+        pane: Entity<TerminalPane>,
+        pos: Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = cx.entity().clone();
+        let (host, dir) = {
+            let p = pane.read(cx);
+            (p.server_host.clone(), p.session.dir.clone())
+        };
+        let p1 = pane.clone();
+        let p2 = pane.clone();
+        let p3 = pane.clone();
+        let p4 = pane;
+        let w5 = ws.clone();
+        let w6 = ws.clone();
+        let d6 = dir.clone();
+        let h6 = host.clone();
+        let w7 = ws;
+        let d7 = dir;
+        let h7 = host;
+
+        let items = vec![
+            ContextEntry::item(icons::CLIPPY, "Paste", Some("Ctrl+V"), move |_, cx| {
+                p1.update(cx, |p, cx| p.paste_from_clipboard(cx));
+            }),
+            ContextEntry::item(
+                icons::COPY,
+                "Copy Screen",
+                Some("Ctrl+Shift+C"),
+                move |_, cx| {
+                    p2.update(cx, |p, cx| p.copy_screen(cx));
+                },
+            ),
+            ContextEntry::Divider,
+            ContextEntry::item(
+                icons::TERMINAL,
+                "Send Ctrl+C",
+                Some("Ctrl+C"),
+                move |_, cx| {
+                    p3.update(cx, |p, cx| p.send_ctrl_c(cx));
+                },
+            ),
+            ContextEntry::item(
+                icons::REFRESH,
+                "Redraw Terminal",
+                Some("Ctrl+L"),
+                move |_, cx| {
+                    p4.update(cx, |p, cx| p.clear_redraw(cx));
+                },
+            ),
+            ContextEntry::Divider,
+            ContextEntry::item(
+                icons::SPLIT_HORIZONTAL,
+                "Toggle Split",
+                Some("Ctrl+\\"),
+                move |_, cx| {
+                    w5.update(cx, |ws, cx| ws.toggle_split(cx));
+                },
+            ),
+            ContextEntry::item(icons::ADD, "New Session Here", None, move |w, cx| {
+                w6.update(cx, |ws, cx| {
+                    ws.active_server = h6.clone();
+                    ws.open_new_session_modal_in_dir(d6.clone(), w, cx);
+                });
+            }),
+            ContextEntry::item(
+                icons::FOLDER_OPENED,
+                "Open Folder in Explorer",
+                None,
+                move |_, cx| {
+                    w7.update(cx, |ws, cx| {
+                        ws.sidebar_open = true;
+                        ws.files_expanded = true;
+                        ws.settings.show_files_in_explorer = true;
+                        ws.load_tree_root(&h7, &d7, cx);
+                    });
+                },
+            ),
+        ];
+        self.context_menu.show(pos, items);
+        cx.notify();
+    }
+
+    fn show_editor_menu(
+        &mut self,
+        pane: Entity<EditorPane>,
+        pos: Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = cx.entity().clone();
+        let path = pane.read(cx).path.clone();
+        let e1 = pane.clone();
+        let e2 = pane.clone();
+        let e3 = pane.clone();
+        let e4 = pane;
+        let w4 = ws.clone();
+        let w5 = ws;
+
+        let items = vec![
+            ContextEntry::item(icons::CHECK, "Save", Some("Ctrl+S"), move |_, cx| {
+                e1.update(cx, |e, cx| e.save(false, cx));
+            }),
+            ContextEntry::item(icons::SEARCH, "Find", Some("Ctrl+F"), move |_, cx| {
+                e2.update(cx, |e, cx| e.open_search(cx));
+            }),
+            ContextEntry::Divider,
+            ContextEntry::item(icons::COPY, "Copy All", None, move |_, cx| {
+                e3.update(cx, |e, cx| e.copy_all(cx));
+            }),
+            ContextEntry::item(icons::COPY, "Copy Path", None, move |_, cx| {
+                w4.update(cx, |ws, cx| ws.copy_to_clipboard("path", &path, cx));
+            }),
+            ContextEntry::Divider,
+            ContextEntry::item(icons::REFRESH, "Reload from Server", None, move |_, cx| {
+                e4.update(cx, |e, cx| e.reload_from_remote(cx));
+            }),
+            ContextEntry::item(
+                icons::SPLIT_HORIZONTAL,
+                "Toggle Split",
+                Some("Ctrl+\\"),
+                move |_, cx| {
+                    w5.update(cx, |ws, cx| ws.toggle_split(cx));
+                },
+            ),
+        ];
+        self.context_menu.show(pos, items);
         cx.notify();
     }
 
@@ -1648,27 +2794,86 @@ impl Workspace {
         });
     }
 
-    fn start_onboard(&mut self, cx: &mut Context<Self>) {
+    fn open_onboard_modal(
+        &mut self,
+        tab: OnboardTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.onboard.reset(cx);
+        self.onboard.tab = tab;
+        self.onboard.open = true;
+        self.onboard.focus_primary_input(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn start_onboard(&mut self, cx: &mut Context<Self>) {
         if self.onboard.running {
             return;
         }
-        let target = self.onboard.target_input.read(cx).value.trim().to_string();
-        if target.is_empty() {
-            self.onboard.error = Some("Enter user@host[:port] or SSH alias".into());
-            cx.notify();
-            return;
-        }
-        let alias = self.onboard.alias_input.read(cx).value.trim().to_string();
-        let domain = self.onboard.domain_input.read(cx).value.trim().to_string();
-        let mode = self.onboard.mode.clone();
+        let alias_input = self.onboard.alias_input.read(cx).value.trim().to_string();
+        let prev_hosts: std::collections::HashSet<String> =
+            self.config.servers.iter().map(|s| s.host.clone()).collect();
+
+        let (mut rx, is_join, alias_hint) = match self.onboard.tab {
+            OnboardTab::Join => {
+                let raw = self.onboard.invite_input.read(cx).value.trim().to_string();
+                let Some(url) = onboard::extract_invite_url(&raw) else {
+                    self.onboard.error = Some(
+                        "Paste a valid https://.../?key=... invite link or `srv join` command"
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                let eff_alias = if alias_input.is_empty() {
+                    onboard::extract_join_alias(&raw).unwrap_or_default()
+                } else {
+                    alias_input
+                };
+                let rx = client::spawn_join_server(self.rt.handle(), url, eff_alias.clone());
+                (rx, true, eff_alias)
+            }
+            OnboardTab::Ssh => {
+                let target = self.onboard.target_input.read(cx).value.trim().to_string();
+                if target.is_empty() {
+                    self.onboard.error =
+                        Some("Enter user@host[:port], SSH alias, or paste an invite link".into());
+                    cx.notify();
+                    return;
+                }
+                // Smart Auto-Detect: if an invite URL or `srv join` command was pasted on the SSH tab, route to join cleanly.
+                if let Some(url) = onboard::extract_invite_url(&target) {
+                    self.onboard.tab = OnboardTab::Join;
+                    let eff_alias = if alias_input.is_empty() {
+                        onboard::extract_join_alias(&target).unwrap_or_default()
+                    } else {
+                        alias_input
+                    };
+                    let rx = client::spawn_join_server(self.rt.handle(), url, eff_alias.clone());
+                    (rx, true, eff_alias)
+                } else {
+                    let domain = self.onboard.domain_input.read(cx).value.trim().to_string();
+                    let mode = self.onboard.mode.clone();
+                    let rx = client::spawn_add_server(
+                        self.rt.handle(),
+                        target,
+                        alias_input.clone(),
+                        domain,
+                        mode,
+                    );
+                    (rx, false, alias_input)
+                }
+            }
+        };
 
         self.onboard.running = true;
         self.onboard.logs.clear();
         self.onboard.error = None;
         self.onboard.done = false;
+        self.onboard.done_message = None;
         cx.notify();
 
-        let mut rx = client::spawn_add_server(self.rt.handle(), target, alias, domain, mode);
         cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.recv().await {
                 let alive = this.update(cx, |ws, cx| {
@@ -1680,6 +2885,37 @@ impl Workspace {
                             ws.onboard.running = false;
                             ws.onboard.done = true;
                             ws.reload_config(cx);
+                            let picked = ws
+                                .config
+                                .servers
+                                .iter()
+                                .find(|s| !prev_hosts.contains(&s.host))
+                                .or_else(|| {
+                                    if alias_hint.is_empty() {
+                                        None
+                                    } else {
+                                        ws.config.server_by_host(&alias_hint)
+                                    }
+                                })
+                                .or_else(|| ws.config.servers.last())
+                                .cloned();
+                            if let Some(srv) = picked {
+                                let host = srv.host.clone();
+                                let default_dir = srv.default_dir();
+                                ws.active_server = host.clone();
+                                ws.access_server = host.clone();
+                                if ws.settings.show_files_in_explorer {
+                                    ws.load_tree_root(&host, &default_dir, cx);
+                                }
+                                let verb = if is_join { "Joined" } else { "Added" };
+                                ws.onboard.done_message = Some(format!("Connected to {host}!"));
+                                ws.onboard.open = false;
+                                ws.show_toast(format!("{verb} server {host}"), false, cx);
+                            } else {
+                                ws.onboard.done_message = Some("Connected!".into());
+                                ws.onboard.open = false;
+                                ws.show_toast("Server added and config reloaded", false, cx);
+                            }
                         }
                         OnboardOutput::Finished(Err(e)) => {
                             ws.onboard.running = false;
@@ -2297,9 +3533,7 @@ impl Workspace {
                 }
             }
             PaletteAction::OpenOnboard => {
-                self.onboard.reset(cx);
-                self.onboard.open = true;
-                self.onboard.target_input.read(cx).focus_handle.focus(window);
+                self.open_onboard_modal(OnboardTab::Join, window, cx);
             }
         }
         cx.notify();
@@ -2329,6 +3563,62 @@ impl Workspace {
         self.composer_input.update(cx, |i, cx| i.clear(cx));
         self.composer_open = false;
         cx.notify();
+    }
+
+    fn dismiss_top_overlay(&mut self) -> bool {
+        if self.context_menu.open {
+            self.context_menu.close();
+            true
+        } else if self.file_prompt_modal.open {
+            self.file_prompt_modal.open = false;
+            true
+        } else if self.path_editing {
+            self.path_editing = false;
+            true
+        } else if self.palette.open {
+            self.palette.open = false;
+            true
+        } else if self.rename_modal.open {
+            self.rename_modal.open = false;
+            true
+        } else if self.new_session_modal.open {
+            self.new_session_modal.open = false;
+            true
+        } else if self.onboard.open {
+            self.onboard.open = false;
+            true
+        } else if self.invite_modal.is_some() {
+            self.invite_modal = None;
+            true
+        } else if self.access_modal.open {
+            self.access_modal.open = false;
+            true
+        } else if self.composer_open {
+            self.composer_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let mods = ks.modifiers;
+        if !mods.control
+            && !mods.alt
+            && !mods.platform
+            && ks.key.eq_ignore_ascii_case("escape")
+            && self.dismiss_top_overlay()
+        {
+            cx.stop_propagation();
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn handle_global_key_down(
@@ -2414,30 +3704,10 @@ impl Workspace {
             }
             return;
         }
-        if key == "escape" {
-            let mut closed = true;
-            if self.palette.open {
-                self.palette.open = false;
-            } else if self.rename_modal.open {
-                self.rename_modal.open = false;
-            } else if self.new_session_modal.open {
-                self.new_session_modal.open = false;
-            } else if self.onboard.open {
-                self.onboard.open = false;
-            } else if self.invite_modal.is_some() {
-                self.invite_modal = None;
-            } else if self.access_modal.open {
-                self.access_modal.open = false;
-            } else if self.composer_open {
-                self.composer_open = false;
-            } else {
-                closed = false;
-            }
-            if closed {
-                cx.stop_propagation();
-                self.restore_focus(window, cx);
-                cx.notify();
-            }
+        if key == "escape" && self.dismiss_top_overlay() {
+            cx.stop_propagation();
+            self.restore_focus(window, cx);
+            cx.notify();
         }
     }
 
@@ -2506,20 +3776,26 @@ impl Workspace {
                             .child(sidebar::render_srv_mark(17.0, theme::accent())),
                     )
                     .child(menubar_item(
+                        "mb-new-session",
                         "New Session",
+                        "Launch a new terminal or AI agent session",
+                        Some("Ctrl+N"),
                         cx.listener(|ws, _, window, cx| ws.open_new_session_modal(window, cx)),
                     ))
                     .child(menubar_item(
+                        "mb-add-server",
                         "Add Server",
+                        "Join via invite link or onboard a remote server over SSH",
+                        None,
                         cx.listener(|ws, _, window, cx| {
-                            ws.onboard.reset(cx);
-                            ws.onboard.open = true;
-                            ws.onboard.target_input.read(cx).focus_handle.focus(window);
-                            cx.notify();
+                            ws.open_onboard_modal(OnboardTab::Join, window, cx);
                         }),
                     ))
                     .child(menubar_item(
+                        "mb-access",
                         "Access",
+                        "Manage team access, limits, and QR invites",
+                        None,
                         cx.listener(|ws, _, _, cx| {
                             if ws.view_mode == ViewMode::Access {
                                 ws.set_view_mode(ViewMode::Terminal, cx);
@@ -2549,7 +3825,8 @@ impl Workspace {
                         theme::border_strong()
                     })
                     .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::border_widget()))
-                    .active(|s| s.opacity(0.84))
+                    .active(|s| s.opacity(0.75))
+                    .tooltip(tooltip::tip("Search servers, sessions & commands", Some("Ctrl+K")))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -2594,6 +3871,9 @@ impl Workspace {
                     .justify_end()
                     .gap(theme::s(2.0))
                     .child(titlebar_icon_btn(
+                        "tb-toggle-sidebar",
+                        "Toggle Primary Side Bar",
+                        Some("Ctrl+B"),
                         if self.settings.sidebar_right {
                             if self.sidebar_open {
                                 icons::LAYOUT_SIDEBAR_RIGHT
@@ -2609,6 +3889,9 @@ impl Workspace {
                         cx.listener(|ws, _, _, cx| ws.toggle_sidebar(cx)),
                     ))
                     .child(titlebar_icon_btn(
+                        "tb-toggle-composer",
+                        "Toggle Prompt Composer Panel",
+                        Some("Ctrl+Shift+P"),
                         if self.composer_open {
                             icons::LAYOUT_PANEL
                         } else {
@@ -2618,6 +3901,13 @@ impl Workspace {
                         cx.listener(|ws, _, window, cx| ws.toggle_composer(window, cx)),
                     ))
                     .child(titlebar_icon_btn(
+                        "tb-dock-sidebar",
+                        if self.settings.sidebar_right {
+                            "Move Side Bar Left"
+                        } else {
+                            "Move Side Bar Right"
+                        },
+                        None,
                         if self.settings.sidebar_right {
                             icons::LAYOUT_SIDEBAR_LEFT_OFF
                         } else {
@@ -2638,6 +3928,9 @@ impl Workspace {
                             .bg(theme::border_subtle()),
                     )
                     .child(titlebar_icon_btn(
+                        "tb-toggle-split",
+                        "Toggle Code | Agent Split",
+                        Some("Ctrl+\\"),
                         icons::SPLIT_HORIZONTAL,
                         self.split_open && !in_access,
                         cx.listener(|ws, _, _, cx| {
@@ -2686,6 +3979,8 @@ impl Workspace {
                     .gap(theme::s(2.0))
                     .child(activity_bar_item(
                         "act-explorer",
+                        "Explorer",
+                        Some("Ctrl+B"),
                         icons::FILES,
                         !in_access && !in_settings && self.sidebar_open,
                         if waiting_cnt > 0 {
@@ -2706,6 +4001,8 @@ impl Workspace {
                     ))
                     .child(activity_bar_item(
                         "act-split",
+                        "Toggle Code | Agent Split",
+                        Some("Ctrl+\\"),
                         icons::SPLIT_HORIZONTAL,
                         !in_access && !in_settings && self.split_open,
                         None,
@@ -2716,6 +4013,8 @@ impl Workspace {
                     ))
                     .child(activity_bar_item(
                         "act-search",
+                        "Command Palette",
+                        Some("Ctrl+K"),
                         icons::SEARCH,
                         self.palette.open,
                         None,
@@ -2723,6 +4022,8 @@ impl Workspace {
                     ))
                     .child(activity_bar_item(
                         "act-access",
+                        "Access Control & Team Invites",
+                        None,
                         icons::SHIELD,
                         in_access,
                         if grants_cnt > 0 {
@@ -2750,6 +4051,8 @@ impl Workspace {
                     .gap(theme::s(2.0))
                     .child(activity_bar_item(
                         "act-new-session",
+                        "New Terminal Session",
+                        Some("Ctrl+N"),
                         icons::ADD,
                         self.new_session_modal.open,
                         None,
@@ -2757,18 +4060,19 @@ impl Workspace {
                     ))
                     .child(activity_bar_item(
                         "act-onboard",
+                        "Add Server / Join with Invite Link",
+                        None,
                         icons::PLUG,
                         self.onboard.open,
                         None,
                         cx.listener(|ws, _, window, cx| {
-                            ws.onboard.reset(cx);
-                            ws.onboard.open = true;
-                            ws.onboard.target_input.read(cx).focus_handle.focus(window);
-                            cx.notify();
+                            ws.open_onboard_modal(OnboardTab::Join, window, cx);
                         }),
                     ))
                     .child(activity_bar_item(
                         "act-settings",
+                        "Settings & Themes",
+                        Some("Ctrl+,"),
                         icons::SETTINGS_GEAR,
                         in_settings,
                         None,
@@ -2920,6 +4224,13 @@ impl Workspace {
                                     ws.close_tab(slot, idx, cx);
                                 }),
                             )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |ws, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.show_tab_menu(slot, idx, ev.position, cx);
+                                }),
+                            )
                             .when(is_active, |el| {
                                 el.child(
                                     div()
@@ -2981,6 +4292,7 @@ impl Workspace {
                             )
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("tab-close-{slot}-{idx}")))
                                     .ml(theme::s(3.0))
                                     .w(theme::s(19.0))
                                     .h(theme::s(19.0))
@@ -2989,6 +4301,8 @@ impl Workspace {
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(theme::bg_elevated()))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip("Close Tab", None))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |ws, _, _, cx| {
@@ -3030,6 +4344,8 @@ impl Workspace {
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme::bg_elevated()))
+                                        .active(|s| s.opacity(0.75))
+                                        .tooltip(tooltip::tip("New Session", Some("Ctrl+N")))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|ws, _, window, cx| {
@@ -3095,11 +4411,17 @@ impl Workspace {
                     .gap(theme::s(2.0))
                     .when(role == GroupRole::Agent, |row| {
                         row.child(titlebar_icon_btn(
+                            SharedString::from(format!("blk-add-{slot}")),
+                            "New Session",
+                            Some("Ctrl+N"),
                             icons::ADD,
                             false,
                             cx.listener(|ws, _, window, cx| ws.open_new_session_modal(window, cx)),
                         ))
                         .child(titlebar_icon_btn(
+                            SharedString::from(format!("blk-paste-{slot}")),
+                            "Paste Clipboard (Image or Text)",
+                            Some("Ctrl+V"),
                             icons::CLIPPY,
                             false,
                             cx.listener(|ws, _, _, cx| {
@@ -3109,6 +4431,9 @@ impl Workspace {
                             }),
                         ))
                         .child(titlebar_icon_btn(
+                            SharedString::from(format!("blk-rename-{slot}")),
+                            "Rename Active Session",
+                            Some("Alt+R"),
                             icons::EDIT,
                             false,
                             cx.listener(|ws, _, window, cx| {
@@ -3132,6 +4457,15 @@ impl Workspace {
                                 theme::bg_rail()
                             })
                             .hover(|s| s.bg(theme::bg_elevated()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip(
+                                if show_both {
+                                    "Swap Left & Right Groups"
+                                } else {
+                                    "Split Code | Agent"
+                                },
+                                Some("Ctrl+\\"),
+                            ))
                             .drag_over::<DragTab>(|s, _, _, _| {
                                 s.bg(theme::bg_list_active())
                                     .border_1()
@@ -3176,6 +4510,9 @@ impl Workspace {
                     )
                     .when(show_both && group.is_empty(), |row| {
                         row.child(titlebar_icon_btn(
+                            SharedString::from(format!("blk-close-empty-{slot}")),
+                            "Close Empty Group",
+                            None,
                             icons::CLOSE,
                             false,
                             cx.listener(move |ws, _, _, cx| {
@@ -3430,6 +4767,7 @@ impl Workspace {
                             .gap(theme::s(4.0))
                             .child(
                                 div()
+                                    .id("ed-follow-edits")
                                     .h(theme::s(19.0))
                                     .px(theme::s(7.0))
                                     .rounded(theme::s(5.0))
@@ -3439,6 +4777,11 @@ impl Workspace {
                                         theme::bg_rail()
                                     })
                                     .hover(|s| s.bg(theme::bg_elevated()))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip(
+                                        "Auto-scroll to live remote edits",
+                                        None,
+                                    ))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -3460,12 +4803,19 @@ impl Workspace {
                                     }),
                             )
                             .when(conflict || dirty, |el| {
-                                el.child(breadcrumb_action("Reload", move |_, _, cx| {
-                                    ed_reload.update(cx, |e, cx| e.reload_from_remote(cx));
-                                }))
+                                el.child(breadcrumb_action(
+                                    "bc-ed-reload",
+                                    "Reload",
+                                    "Reload file from server",
+                                    None,
+                                    move |_, _, cx| {
+                                        ed_reload.update(cx, |e, cx| e.reload_from_remote(cx));
+                                    },
+                                ))
                             })
                             .child(
                                 div()
+                                    .id("ed-save-btn")
                                     .h(theme::s(19.0))
                                     .px(theme::s(8.0))
                                     .rounded(theme::s(5.0))
@@ -3475,6 +4825,8 @@ impl Workspace {
                                         theme::bg_rail()
                                     })
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip("Save file", Some("Ctrl+S")))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -3590,19 +4942,31 @@ impl Workspace {
                         .items_center()
                         .gap(theme::s(2.0))
                         .child(breadcrumb_action(
+                            "bc-compact",
                             "/compact",
+                            "Send /compact to active agent",
+                            None,
                             cx.listener(|ws, _, _, cx| ws.send_quick_action("/compact", cx)),
                         ))
                         .child(breadcrumb_action(
+                            "bc-clear",
                             "/clear",
+                            "Send /clear to active agent",
+                            None,
                             cx.listener(|ws, _, _, cx| ws.send_quick_action("/clear", cx)),
                         ))
                         .child(breadcrumb_action(
+                            "bc-model",
                             "/model",
+                            "Send /model to active agent",
+                            None,
                             cx.listener(|ws, _, _, cx| ws.send_quick_action("/model", cx)),
                         ))
                         .child(breadcrumb_action(
+                            "bc-ctrlc",
                             "^C",
+                            "Send interrupt signal",
+                            Some("Ctrl+C"),
                             cx.listener(|ws, _, _, cx| ws.send_quick_action("^C", cx)),
                         )),
                 )
@@ -3679,6 +5043,9 @@ impl Workspace {
                             .items_center()
                             .gap(theme::s(2.0))
                             .child(titlebar_icon_btn(
+                                "comp-paste",
+                                "Paste Clipboard Image or Text",
+                                Some("Ctrl+V"),
                                 icons::CLIPPY,
                                 false,
                                 cx.listener(|ws, _, _, cx| {
@@ -3688,6 +5055,9 @@ impl Workspace {
                                 }),
                             ))
                             .child(titlebar_icon_btn(
+                                "comp-close",
+                                "Close Prompt Composer",
+                                Some("Esc"),
                                 icons::CLOSE,
                                 false,
                                 cx.listener(|ws, _, window, cx| ws.toggle_composer(window, cx)),
@@ -3705,11 +5075,14 @@ impl Workspace {
                     .child(div().flex_1().child(self.composer_input.clone()))
                     .child(
                         div()
+                            .id("comp-send-btn")
                             .h(theme::s(29.0))
                             .px(theme::s(14.0))
                             .rounded(theme::s(6.0))
                             .bg(theme::btn_primary_bg())
                             .hover(|s| s.bg(theme::btn_primary_hover()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip("Send prompt to terminal", Some("Enter")))
                             .flex()
                             .items_center()
                             .text_size(theme::st(12.0))
@@ -3842,12 +5215,15 @@ impl Workspace {
                     .overflow_hidden()
                     .child(
                         div()
+                            .id("sb-remote-btn")
                             .h_full()
                             .flex_shrink_0()
                             .px(theme::s(10.0))
                             .rounded_r(theme::s(5.0))
                             .bg(theme::accent())
                             .hover(|s| s.bg(theme::accent_hover()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip("Switch server or open command palette", Some("Ctrl+K")))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -3952,10 +5328,13 @@ impl Workspace {
                         |el, upd_txt| {
                             el.child(
                                 div()
+                                    .id("sb-update-btn")
                                     .h_full()
                                     .px(theme::s(8.0))
                                     .bg(theme::ready_tint())
                                     .hover(|s| s.bg(theme::bg_elevated()))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip("Restart SRV Desktop to apply update", None))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -3980,6 +5359,7 @@ impl Workspace {
                     )
                     .when_some(active_transfer_label, |el, xfer_txt| {
                         let pill = div()
+                            .id("sb-xfer-btn")
                             .h_full()
                             .px(theme::s(8.0))
                             .bg(if self.transfers_open {
@@ -3988,6 +5368,8 @@ impl Workspace {
                                 theme::bg_rail()
                             })
                             .hover(|s| s.bg(theme::bg_elevated()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip("Toggle File Transfers HUD", None))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -4032,9 +5414,12 @@ impl Workspace {
                     })
                     .child(
                         div()
+                            .id("sb-font-settings-btn")
                             .h_full()
                             .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip("Open Settings & Themes", Some("Ctrl+,")))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -4072,9 +5457,12 @@ impl Workspace {
                     })
                     .child(
                         div()
+                            .id("sb-composer-btn")
                             .h_full()
                             .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip("Toggle Multi-line Prompt Composer", Some("Ctrl+Shift+P")))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -4096,9 +5484,12 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .id("sb-bell-btn")
                             .h_full()
                             .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip("Waiting Sessions & Command Palette", Some("Ctrl+K")))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -4214,6 +5605,9 @@ impl Workspace {
                                     ),
                             )
                             .child(titlebar_icon_btn(
+                                "ns-close",
+                                "Close",
+                                Some("Esc"),
                                 icons::CLOSE,
                                 false,
                                 cx.listener(|ws, _, _, cx| {
@@ -4447,6 +5841,9 @@ impl Workspace {
                                     .child("Rename Session"),
                             )
                             .child(titlebar_icon_btn(
+                                "ren-close",
+                                "Close",
+                                Some("Esc"),
                                 icons::CLOSE,
                                 false,
                                 cx.listener(|ws, _, _, cx| {
@@ -4475,11 +5872,13 @@ impl Workspace {
                             ))
                             .child(
                                 div()
+                                    .id("rename-modal-save-btn")
                                     .px(theme::s(14.0))
                                     .py(theme::s(5.0))
                                     .rounded(theme::s(6.0))
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .active(|s| s.opacity(0.75))
                                     .text_size(theme::st(12.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::btn_primary_fg())
@@ -4499,6 +5898,231 @@ impl Workspace {
             )
             .into_any_element()
     }
+
+    fn render_file_prompt_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (title, icon, context_line, submit_lbl) = match &self.file_prompt_modal.kind {
+            FilePromptKind::NewFile { dir } => (
+                "New File",
+                icons::NEW_FILE,
+                format!("Create in {dir}"),
+                "Create File",
+            ),
+            FilePromptKind::NewFolder { dir } => (
+                "New Folder",
+                icons::NEW_FOLDER,
+                format!("Create in {dir}"),
+                "Create Folder",
+            ),
+            FilePromptKind::Rename { old_path } => (
+                "Rename",
+                icons::EDIT,
+                format!("Current: {old_path}"),
+                "Rename",
+            ),
+        };
+
+        div()
+            .id("file-prompt-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(theme::bg_overlay())
+            .flex()
+            .justify_center()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, w, cx| {
+                    ws.file_prompt_modal.open = false;
+                    ws.restore_focus(w, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(theme::s(440.0))
+                    .bg(theme::bg_canvas())
+                    .border_1()
+                    .border_color(theme::border_widget())
+                    .rounded(theme::s(12.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(theme::s(38.0))
+                            .px(theme::s(16.0))
+                            .bg(theme::bg_rail())
+                            .border_b_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(8.0))
+                                    .child(icons::icon(icon, 15.0, theme::accent_link()))
+                                    .child(
+                                        div()
+                                            .text_size(theme::st(13.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink_bright())
+                                            .child(title),
+                                    ),
+                            )
+                            .child(titlebar_icon_btn(
+                                "fp-close",
+                                "Close",
+                                Some("Esc"),
+                                icons::CLOSE,
+                                false,
+                                cx.listener(|ws, _, w, cx| {
+                                    ws.file_prompt_modal.open = false;
+                                    ws.restore_focus(w, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .p(theme::s(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(10.5))
+                                    .text_color(theme::ink_muted())
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(SharedString::from(context_line)),
+                            )
+                            .child(self.file_prompt_modal.input.clone())
+                            .when_some(self.file_prompt_modal.error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .px(theme::s(8.0))
+                                        .py(theme::s(5.0))
+                                        .rounded(theme::s(6.0))
+                                        .bg(theme::danger_tint())
+                                        .border_1()
+                                        .border_color(theme::danger())
+                                        .text_size(theme::st(11.0))
+                                        .text_color(theme::danger())
+                                        .child(SharedString::from(err)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px(theme::s(16.0))
+                            .py(theme::s(10.0))
+                            .bg(theme::bg_rail())
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .justify_end()
+                            .gap(theme::s(8.0))
+                            .child(secondary_btn(
+                                "Cancel",
+                                cx.listener(|ws, _, w, cx| {
+                                    ws.file_prompt_modal.open = false;
+                                    ws.restore_focus(w, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id("file-prompt-submit-btn")
+                                    .px(theme::s(14.0))
+                                    .py(theme::s(5.0))
+                                    .rounded(theme::s(6.0))
+                                    .bg(theme::btn_primary_bg())
+                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .active(|s| s.opacity(0.75))
+                                    .text_size(theme::st(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::btn_primary_fg())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|ws, _, w, cx| ws.submit_file_prompt(w, cx)),
+                                    )
+                                    .child(if self.file_prompt_modal.submitting {
+                                        "Working..."
+                                    } else {
+                                        submit_lbl
+                                    }),
+                            ),
+                    )
+                    .with_animation(
+                        "fp-enter",
+                        Animation::new(Duration::from_millis(145)).with_easing(theme::ease_out_cubic),
+                        |el, d| el.mt(px((1.0 - d) * 12.0)).opacity(0.4 + 0.6 * d),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_global_toast(&self) -> Option<AnyElement> {
+        let (msg, is_err, seq) = self.global_toast.as_ref()?;
+        let is_err = *is_err;
+        let seq = *seq;
+        Some(
+            div()
+                .id(SharedString::from(format!("global-toast-{seq}")))
+                .absolute()
+                .bottom(theme::s(34.0))
+                .right(theme::s(14.0))
+                .px(theme::s(12.0))
+                .py(theme::s(7.0))
+                .rounded(theme::s(8.0))
+                .bg(if is_err {
+                    theme::danger_tint()
+                } else {
+                    theme::bg_surface()
+                })
+                .border_1()
+                .border_color(if is_err {
+                    theme::danger()
+                } else {
+                    theme::ready()
+                })
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .gap(theme::s(7.0))
+                .child(icons::icon(
+                    if is_err { icons::CLOSE } else { icons::CHECK },
+                    13.0,
+                    if is_err {
+                        theme::danger()
+                    } else {
+                        theme::ready()
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(theme::st(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if is_err {
+                            theme::danger()
+                        } else {
+                            theme::ink_bright()
+                        })
+                        .child(SharedString::from(msg.clone())),
+                )
+                .with_animation(
+                    SharedString::from(format!("toast-slide-{seq}")),
+                    Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
+                    |el, d| el.mb(px((1.0 - d) * -10.0)).opacity(0.25 + 0.75 * d),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 impl Focusable for Workspace {
@@ -4508,7 +6132,7 @@ impl Focusable for Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_session_id = self
             .active_tab()
             .and_then(|t| t.session_id().map(|s| s.to_string()))
@@ -4539,6 +6163,8 @@ impl Render for Workspace {
                     show_files: self.settings.show_files_in_explorer,
                     files_expanded: self.files_expanded,
                     file_tree: &self.file_tree,
+                    path_editing: self.path_editing,
+                    path_input: &self.path_input,
                     width_px: sidebar_w,
                     docked_right: sidebar_right,
                     section_order: &self.settings.explorer_order,
@@ -4651,27 +6277,105 @@ impl Render for Workspace {
                             .child(watermark_row("Toggle Explorer", "Ctrl+B"))
                             .child(watermark_row("Toggle Prompt Panel", "Ctrl+Shift+P")),
                     )
-                    .child(
-                        div()
-                            .mt(theme::s(4.0))
-                            .px(theme::s(16.0))
-                            .py(theme::s(6.5))
-                            .rounded(theme::s(8.0))
-                            .bg(theme::btn_primary_bg())
-                            .hover(|s| s.bg(theme::btn_primary_hover()))
-                            .text_size(theme::st(12.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::btn_primary_fg())
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|ws, _, window, cx| {
-                                    cx.stop_propagation();
-                                    ws.open_new_session_modal(window, cx);
-                                }),
-                            )
-                            .child("New Terminal Session"),
-                    )
+                    .when(self.config.servers.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(theme::st(12.5))
+                                .text_color(theme::ink_muted())
+                                .child("Join a team server with an invite link or onboard your own over SSH."),
+                        )
+                        .child(
+                            div()
+                                .mt(theme::s(4.0))
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(10.0))
+                                .child(
+                                    div()
+                                        .id("wm-join-invite-btn")
+                                        .px(theme::s(16.0))
+                                        .py(theme::s(7.0))
+                                        .rounded(theme::s(8.0))
+                                        .bg(theme::btn_primary_bg())
+                                        .hover(|s| s.bg(theme::btn_primary_hover()))
+                                        .active(|s| s.opacity(0.75))
+                                        .tooltip(tooltip::tip("Paste an invite link or `srv join` command", None))
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::s(7.0))
+                                        .text_size(theme::st(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::btn_primary_fg())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|ws, _, window, cx| {
+                                                cx.stop_propagation();
+                                                ws.open_onboard_modal(OnboardTab::Join, window, cx);
+                                            }),
+                                        )
+                                        .child(icons::icon(icons::PLUG, 14.0, theme::btn_primary_fg()))
+                                        .child("Join with Invite Link"),
+                                )
+                                .child(
+                                    div()
+                                        .id("wm-add-ssh-btn")
+                                        .px(theme::s(16.0))
+                                        .py(theme::s(7.0))
+                                        .rounded(theme::s(8.0))
+                                        .bg(theme::bg_input())
+                                        .border_1()
+                                        .border_color(theme::border_strong())
+                                        .hover(|s| {
+                                            s.bg(theme::bg_input_hover())
+                                                .text_color(theme::ink_bright())
+                                        })
+                                        .active(|s| s.opacity(0.75))
+                                        .tooltip(tooltip::tip("Deploy SRV to a Linux host via SSH", None))
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::s(7.0))
+                                        .text_size(theme::st(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::ink_primary())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|ws, _, window, cx| {
+                                                cx.stop_propagation();
+                                                ws.open_onboard_modal(OnboardTab::Ssh, window, cx);
+                                            }),
+                                        )
+                                        .child(icons::icon(icons::SERVER, 14.0, theme::ink_primary()))
+                                        .child("Add SSH Server"),
+                                ),
+                        )
+                    })
+                    .when(!self.config.servers.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .id("wm-new-session-btn")
+                                .mt(theme::s(4.0))
+                                .px(theme::s(16.0))
+                                .py(theme::s(6.5))
+                                .rounded(theme::s(8.0))
+                                .bg(theme::btn_primary_bg())
+                                .hover(|s| s.bg(theme::btn_primary_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .text_size(theme::st(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::btn_primary_fg())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|ws, _, window, cx| {
+                                        cx.stop_propagation();
+                                        ws.open_new_session_modal(window, cx);
+                                    }),
+                                )
+                                .child("New Terminal Session"),
+                        )
+                    })
                     .into_any_element()
             } else if self.split_open {
                 let left_el = self.render_block_group(0, true, cx);
@@ -4762,11 +6466,20 @@ impl Render for Workspace {
 
         // Modals
         let onboard_modal = if self.onboard.open {
+            let e_tab = ws_entity.clone();
             let e_mode = ws_entity.clone();
             let e_start = ws_entity.clone();
             let e_cls = ws_entity.clone();
             Some(onboard::render_onboard_modal(
                 &self.onboard,
+                move |tab, w, cx| {
+                    e_tab.update(cx, |ws, cx| {
+                        ws.onboard.tab = tab;
+                        ws.onboard.error = None;
+                        ws.onboard.focus_primary_input(w, cx);
+                        cx.notify();
+                    });
+                },
                 move |m, _, cx| {
                     e_mode.update(cx, |ws, cx| {
                         ws.onboard.mode = m;
@@ -4792,15 +6505,24 @@ impl Render for Workspace {
             let e_cls = ws_entity.clone();
             access::render_invite_qr_modal(
                 gr,
+                self.qr_copied_key.as_deref(),
                 move |label, val, _, cx| {
-                    let _ = clipboard::write_clipboard_text(&val);
-                    e_copy.update(cx, |ws, cx| {
-                        ws.set_access_toast(format!("Copied {label}"), cx);
+                    let res = clipboard::write_clipboard_text(&val);
+                    e_copy.update(cx, |ws, cx| match res {
+                        Ok(()) => {
+                            ws.set_qr_copied(label.clone(), cx);
+                            ws.show_toast(format!("Copied {label}"), false, cx);
+                            ws.set_access_toast(format!("Copied {label}"), cx);
+                        }
+                        Err(e) => {
+                            ws.show_toast(format!("Copy failed: {e}"), true, cx);
+                        }
                     });
                 },
                 move |_, cx| {
                     e_cls.update(cx, |ws, cx| {
                         ws.invite_modal = None;
+                        ws.qr_copied_key = None;
                         cx.notify();
                     });
                 },
@@ -4869,6 +6591,30 @@ impl Render for Workspace {
 
         let rename_modal = if self.rename_modal.open {
             Some(self.render_rename_modal(cx))
+        } else {
+            None
+        };
+
+        let file_prompt_modal = if self.file_prompt_modal.open {
+            Some(self.render_file_prompt_modal(cx))
+        } else {
+            None
+        };
+
+        let global_toast_el = self.render_global_toast();
+
+        let context_menu_el = if self.context_menu.open {
+            let e_cm = ws_entity.clone();
+            Some(context_menu::render_context_menu(
+                &self.context_menu,
+                window.viewport_size(),
+                move |_, cx| {
+                    e_cm.update(cx, |ws, cx| {
+                        ws.context_menu.close();
+                        cx.notify();
+                    });
+                },
+            ))
         } else {
             None
         };
@@ -5099,6 +6845,7 @@ impl Render for Workspace {
         div()
             .id("srv-root")
             .track_focus(&self.root_focus)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_key_down(cx.listener(Self::handle_global_key_down))
             .on_drag_move::<DragSplitter>(cx.listener(
                 |ws, ev: &DragMoveEvent<DragSplitter>, _, cx| match *ev.drag(cx) {
@@ -5153,15 +6900,22 @@ impl Render for Workspace {
             .when_some(access_modal, |root, m| root.child(m))
             .when_some(new_session_modal, |root, m| root.child(m))
             .when_some(rename_modal, |root, m| root.child(m))
+            .when_some(file_prompt_modal, |root, m| root.child(m))
             .when_some(palette_modal, |root, m| root.child(m))
+            .when_some(global_toast_el, |root, t| root.child(t))
+            .when_some(context_menu_el, |root, cm| root.child(cm))
     }
 }
 
 fn menubar_item(
+    id: &'static str,
     label: &'static str,
+    tip_label: &'static str,
+    shortcut: Option<&'static str>,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
+        .id(id)
         .h(theme::s(24.0))
         .px(theme::s(8.0))
         .rounded(theme::s(6.0))
@@ -5172,6 +6926,8 @@ fn menubar_item(
         .text_size(theme::st(12.0))
         .text_color(theme::ink_primary())
         .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
+        .active(|s| s.opacity(0.75))
+        .tooltip(tooltip::tip(tip_label, shortcut))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
             cx.stop_propagation();
@@ -5181,11 +6937,15 @@ fn menubar_item(
 }
 
 fn titlebar_icon_btn(
+    id: impl Into<gpui::ElementId>,
+    tip_label: &'static str,
+    shortcut: Option<&'static str>,
     icon_path: &'static str,
     active: bool,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
+        .id(id)
         .w(theme::s(25.0))
         .h(theme::s(25.0))
         .flex_shrink_0()
@@ -5196,6 +6956,8 @@ fn titlebar_icon_btn(
             theme::bg_rail()
         })
         .hover(|s| s.bg(theme::bg_elevated()))
+        .active(|s| s.opacity(0.75))
+        .tooltip(tooltip::tip(tip_label, shortcut))
         .flex()
         .items_center()
         .justify_center()
@@ -5217,6 +6979,8 @@ fn titlebar_icon_btn(
 
 fn activity_bar_item(
     id: &'static str,
+    tip_label: &'static str,
+    shortcut: Option<&'static str>,
     icon_path: &'static str,
     active: bool,
     badge: Option<usize>,
@@ -5230,6 +6994,8 @@ fn activity_bar_item(
         .flex()
         .items_center()
         .justify_center()
+        .active(|s| s.opacity(0.75))
+        .tooltip(tooltip::tip(tip_label, shortcut))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
             cx.stop_propagation();
@@ -5294,10 +7060,14 @@ fn activity_bar_item(
 }
 
 fn breadcrumb_action(
+    id: &'static str,
     label: &'static str,
+    tip_label: &'static str,
+    shortcut: Option<&'static str>,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
+        .id(id)
         .h(theme::s(19.0))
         .px(theme::s(7.0))
         .rounded(theme::s(5.0))
@@ -5309,6 +7079,8 @@ fn breadcrumb_action(
         .text_size(theme::st(10.0))
         .text_color(theme::ink_muted())
         .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_primary()))
+        .active(|s| s.opacity(0.75))
+        .tooltip(tooltip::tip(tip_label, shortcut))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
             cx.stop_propagation();
@@ -5322,6 +7094,7 @@ fn secondary_btn(
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
+        .id(SharedString::from(format!("sec-btn-{label}")))
         .px(theme::s(12.0))
         .py(theme::s(5.0))
         .rounded(theme::s(6.0))
@@ -5329,6 +7102,7 @@ fn secondary_btn(
         .border_1()
         .border_color(theme::border_strong())
         .hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
+        .active(|s| s.opacity(0.75))
         .text_size(theme::st(12.0))
         .text_color(theme::ink_primary())
         .cursor_pointer()
@@ -5369,7 +7143,7 @@ mod tests {
     fn drag_move_and_reorder_tabs_across_blocks() {
         let mut groups = [
             (vec!["main.go", "schema.sql"], Some(1)),
-            (vec!["qyzdar"], Some(0)),
+            (vec!["app"], Some(0)),
         ];
 
         // Reorder within group 0: move index 1 -> 0
@@ -5381,14 +7155,14 @@ mod tests {
         assert!(move_tab_generic(&mut groups, 0, 0, 1, None));
         assert_eq!(groups[0].0, vec!["main.go"]);
         assert_eq!(groups[0].1, Some(0));
-        assert_eq!(groups[1].0, vec!["qyzdar", "schema.sql"]);
+        assert_eq!(groups[1].0, vec!["app", "schema.sql"]);
         assert_eq!(groups[1].1, Some(1));
 
         // Move last remaining tab from group 0 -> group 1 at index 0
         assert!(move_tab_generic(&mut groups, 0, 0, 1, Some(0)));
         assert!(groups[0].0.is_empty());
         assert_eq!(groups[0].1, None);
-        assert_eq!(groups[1].0, vec!["main.go", "qyzdar", "schema.sql"]);
+        assert_eq!(groups[1].0, vec!["main.go", "app", "schema.sql"]);
         assert_eq!(groups[1].1, Some(0));
     }
 

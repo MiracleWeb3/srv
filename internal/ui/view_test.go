@@ -104,7 +104,7 @@ func TestManualPathPersistence(t *testing.T) {
 			m.Update(cmd())
 		}
 	}
-	const dir = "~/apps/бот's folder"
+	const dir = "~/apps/café's folder"
 	text("/")
 	text(dir)
 	if len(m.items()) != 0 {
@@ -122,7 +122,7 @@ func TestManualPathPersistence(t *testing.T) {
 		t.Fatal(e)
 	}
 	text("i")
-	text("БОТ")
+	text("CAFÉ")
 	if found := m.items(); len(found) != 1 || found[0].Target.Key != dir {
 		t.Fatal(found)
 	}

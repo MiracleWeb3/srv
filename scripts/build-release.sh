@@ -16,13 +16,13 @@ cd "$src"
 for os in linux darwin; do
     for arch in amd64 arm64; do
         asset=srv-$os-$arch
-        printf 'Сборка %s\n' "$asset"
+        printf 'Building %s\n' "$asset"
         CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -mod=readonly -trimpath -ldflags='-s -w' -o "$staging/$asset" ./cmd/srv
     done
 done
 
 asset=srv-windows-amd64.exe
-printf 'Сборка %s\n' "$asset"
+printf 'Building %s\n' "$asset"
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -ldflags='-s -w' -o "$staging/$asset" ./cmd/srv
 
 (
@@ -36,5 +36,5 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -ldflag
 for file in "$staging"/srv-* "$staging/SHA256SUMS"; do
     mv -f "$file" "$output/"
 done
-printf 'Готово: %s\n' "$output"
+printf 'Done: %s\n' "$output"
 

@@ -4,49 +4,49 @@
 
 # SRV
 
-**Нативное GPU-приложение, веб-пульт и TUI-мультиплексор для удалённых AI-агентов и SSH-серверов**
+**Native GPU workspace (Rust + GPUI), web console, and TUI multiplexer for remote AI coding agents and SSH servers**
 
 [![Release](https://img.shields.io/github/v/release/MiracleWeb3/srv?style=flat-square&color=0078D4&label=Release)](https://github.com/MiracleWeb3/srv/releases/latest)
 [![Rust GPUI](https://img.shields.io/badge/Desktop-Rust%20%2B%20GPUI-0078D4?style=flat-square&logo=rust&logoColor=white)](desktop/)
 [![Go](https://img.shields.io/badge/Server%20%26%20CLI-Go%201.24+-00ADD8?style=flat-square&logo=go&logoColor=white)](cmd/srv/main.go)
-[![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20macOS-333333?style=flat-square)](#установка-за-12-клика)
+[![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20macOS-333333?style=flat-square)](#1-click-install)
 
 </div>
 
-`SRV` — это единое рабочее пространство в стиле **VS Code** для работы с удалёнными серверами и живыми PTY-сессиями AI-агентов (**Claude Code**, **Agy**, **OpenCode**, **JCode**, **Codex**, **Gemini**, **Shell**).
+`SRV` is a unified **VS Code-style workspace** for managing remote servers and live PTY sessions of AI coding agents (**Claude Code**, **Agy**, **OpenCode**, **JCode**, **Codex**, **Gemini**, **Shell**).
 
-Внутри — **нативный клиент `srv-desktop` на Rust + GPUI** (~60–80 МБ RAM, GPU-рендеринг через Vulkan / DirectX / Metal, без Electron и WebView), **веб/мобильный пульт** и **консольный TUI-мультиплексор `srv`**.
+It ships with a **native `srv-desktop` client built in Rust + GPUI** (~60–80 MB RAM, hardware GPU rendering via Vulkan / DirectX / Metal, zero Electron or WebView), a **web/mobile control panel**, and the **`srv` terminal TUI multiplexer**.
 
 ---
 
-## Установка за 1–2 клика
+## 1-Click Install
 
-Каждый установщик сразу ставит **оба компонента** — нативный `SRV Desktop` (с иконками на рабочем столе, в меню и панели) и консольный `srv` CLI.
+This repository is public — all installers and binaries download directly from GitHub Releases with no login required. Every installer includes **both** the native `SRV Desktop` app (with desktop, menu, and taskbar icons) and the `srv` CLI.
 
-| Платформа | Установщик (1–2 клика) | Как установить |
+| Platform | Installer (1–2 clicks) | How to install |
 |---|---|---|
-| **Windows (x64)** | [**Скачать `SRV-Desktop-Setup-x64.exe`**](https://github.com/MiracleWeb3/srv/releases/latest/download/SRV-Desktop-Setup-x64.exe) | Запустите `.exe` → «Далее» → готово (без прав администратора, создаёт ярлыки на рабочем столе и в «Пуск», добавляет `srv` в `PATH`). |
-| **Linux (Ubuntu / Debian / Mint)** | [**Скачать `SRV-Desktop-linux-amd64.deb`**](https://github.com/MiracleWeb3/srv/releases/latest/download/SRV-Desktop-linux-amd64.deb) | Двойной клик по `.deb` или `sudo apt install ./SRV-Desktop-linux-amd64.deb`. |
-| **macOS (Apple Silicon)** | [**Скачать `SRV-Desktop-macos-arm64.dmg`**](https://github.com/MiracleWeb3/srv/releases/latest/download/SRV-Desktop-macos-arm64.dmg) | Откройте `.dmg` и перетащите **SRV.app** в `Applications`. |
-| **Все файлы релиза** | [**GitHub Releases**](https://github.com/MiracleWeb3/srv/releases/latest) | Портативные бинарники + контрольные суммы `SHA-256`. |
+| **Windows (x64)** | [**Download `SRV-Desktop-Setup-x64.exe`**](https://github.com/MiracleWeb3/srv/releases/latest/download/SRV-Desktop-Setup-x64.exe) | Run `.exe` → Next → Done (no admin required; creates Desktop & Start Menu shortcuts and adds `srv` to `PATH`). |
+| **Linux (Ubuntu / Debian / Mint)** | [**Download `SRV-Desktop-linux-amd64.deb`**](https://github.com/MiracleWeb3/srv/releases/latest/download/SRV-Desktop-linux-amd64.deb) | Double-click `.deb` or run `sudo apt install ./SRV-Desktop-linux-amd64.deb`. |
+| **macOS (Apple Silicon)** | [**Download `SRV-Desktop-macos-arm64.dmg`**](https://github.com/MiracleWeb3/srv/releases/latest/download/SRV-Desktop-macos-arm64.dmg) | Open `.dmg` and drag **SRV.app** into `Applications`. |
+| **All release assets** | [**GitHub Releases**](https://github.com/MiracleWeb3/srv/releases/latest) | Portable binaries and `SHA-256` checksum manifests. |
 
-### Установка одной командой в терминале
+### One-Line Terminal Install
 
 **Linux / macOS:**
 ```sh
 curl -fsSL https://github.com/MiracleWeb3/srv/releases/latest/download/install.sh | sh
 ```
-Ставит `srv` и `srv-desktop` в `~/.local/bin`, проверяет `SHA-256`, устанавливает иконку и ярлыки в меню приложений и на рабочий стол (`~/Desktop`). Для серверов без GUI добавьте `--cli-only`.
+Installs `srv` and `srv-desktop` to `~/.local/bin`, verifies `SHA-256`, and creates app menu & `~/Desktop` icons on Linux. Pass `--cli-only` on headless servers.
 
 **Windows (PowerShell):**
 ```powershell
 irm https://github.com/MiracleWeb3/srv/releases/latest/download/install.ps1 | iex
 ```
-Ставит `srv.exe` и `srv-desktop.exe` в `%LOCALAPPDATA%\SRV`, проверяет `SHA-256`, добавляет в `PATH` и создаёт ярлыки с иконкой на Рабочем столе и в «Пуск».
+Installs `srv.exe` and `srv-desktop.exe` to `%LOCALAPPDATA%\SRV`, verifies `SHA-256`, adds to `PATH`, and creates Desktop & Start Menu shortcuts.
 
 ---
 
-## Интерфейс
+## Interface
 
 <p align="center">
   <img src="docs/images/srv-workspace.png" alt="SRV Desktop — Code & Agent Split Workspace" width="100%" />
@@ -59,70 +59,70 @@ irm https://github.com/MiracleWeb3/srv/releases/latest/download/install.ps1 | ie
 
 ---
 
-## Возможности
+## Features
 
-- **Нативный Rust + GPUI движок**: один лёгкий процесс с аппаратным рендерингом (Vulkan / DirectX / Metal), ~1% CPU в простое, мгновенный запуск и нативные иконки окна/панели на Windows, Linux (X11 `_NET_WM_ICON` + `WM_CLASS` + `.desktop`) и macOS.
-- **Полностью перетаскиваемый VS Code-интерфейс**:
-  - Вкладки кода и сессий агентов свободно перетаскиваются мышью (внутри группы, между левой и правой панелью, или к правому краю окна для авто-сплита).
-  - Перетаскивайте пустую область полосы вкладок, чтобы поменять местами левый и правый блоки, перетаскивайте **EXPLORER** влево/вправо, меняйте порядок секций `SERVERS` / `SESSIONS` / `FILES`, плавно тяните разделители ширины и высоты. Раскладка сохраняется автоматически.
-- **Вложенное дерево файлов VS Code в Explorer**:
-  - Ленивая подгрузка каталогов, иконки типов файлов, быстрое открытие в редакторе, скачивание, копирование пути, удаление и Drag & Drop файлов с ПК прямо в любую папку сервера.
-- **Живой редактор кода (`EditorPane`)**:
-  - WebSocket `/api/files/watch` показывает правки AI-агента в реальном времени (зелёный/синий/красный diff-gutter + режим `Follow Edits`), подсветка синтаксиса, `Ctrl+F` поиск, атомарное сохранение `Ctrl+S` и плавный горизонтальный скролл (`Shift + колесо`, трекпад, нижний скроллбар, фиксированная колонка номеров строк).
-- **Нулевая задержка ввода на высоком пинге**:
-  - Бинарный WebSocket (`TCP_NODELAY`), автопереподключение, пер-строчный кеш шейпинга шрифтов и Mosh-style **Predictive Local Echo** (0 мс отклик даже при RTT 400–600+ мс).
-- **6 встроенных тем + глобальный UI Scale (`75%–135%`)**:
-  - `Dark Modern`, `Deus Ex: HR`, `Fallout: New Vegas`, `Katana ZERO`, `Half-Life: Black Mesa`, `Warm Obsidian` — переключение мгновенно без перезапуска (`Ctrl+,`). Раздельные шрифты и размеры для UI, терминала и редактора кода.
-- **Многопоточный Rust-движок передачи файлов (`desktop/src/transfer/`)**:
-  - Чанки `1–8 МБ`, work-stealing across `4–16` потоков, позиционная запись `pwrite`/`seek_write` без лишних копий (<16 МБ RAM), докачка `.srvpart` и проверка `SHA-256`.
-  - **Direct QUIC/UDP P2P** (`quinn`, UDP `60000–61000` мимо reverse proxy) с автоматическим фолбэком за `<1.2 с` на **Multi-TCP Parallel HTTP/1.1**.
-- **Автообновления**: фоновая проверка GitHub Releases по `SHA-256` и атомарная замена бинарника для `srv-desktop` и `srv` (`srv update`).
-- **Подключение серверов за 1 команду (`srv add-server`)**: SSH-probe, установка `srv`, настройка Caddy HTTPS и синхронизация конфигов между Linux, Windows (`%APPDATA%\srv\config.yaml`) и macOS.
-- **Управление доступом команды (`srv access`)**: воркеры, квоты CPU/RAM, разрешённые каталоги, QR-инвайты и мгновенный отзыв токенов.
+- **Native Rust + GPUI engine**: single lightweight process with hardware GPU rendering (Vulkan / DirectX / Metal), ~1% idle CPU, instant startup, and native window/taskbar icons on Windows, Linux (X11 `_NET_WM_ICON` + `WM_CLASS` + `.desktop`), and macOS.
+- **Fully draggable VS Code workbench**:
+  - Drag code and agent tabs freely within a group, between left and right panes, or to the right edge for instant auto-split.
+  - Drag the empty tab bar area to swap left and right panes, dock **EXPLORER** left/right, reorder `SERVERS` / `SESSIONS` / `FILES` sections, and smoothly resize width/height splitters. Layout persists automatically.
+- **Nested VS Code file explorer**:
+  - Lazy directory loading, file-type icons, inline editable path bar, New File / New Folder / Rename / Duplicate / Delete actions, context menus, downloads, and drag-and-drop uploads straight into any remote directory.
+- **Live code editor (`EditorPane`)**:
+  - WebSocket `/api/files/watch` streams AI agent edits in real time (green/blue/red diff gutter + `Follow Edits` mode), syntax highlighting, `Ctrl+F` search, atomic `Ctrl+S` save, and smooth horizontal scrolling (`Shift + wheel`, trackpad, bottom scrollbar, fixed line-number gutter).
+- **Zero-latency typing over high ping**:
+  - Binary WebSocket (`TCP_NODELAY`), automatic reconnect, per-row glyph shaping cache, and Mosh-style **Predictive Local Echo** (0 ms visual feedback even at 400–600+ ms RTT).
+- **6 built-in themes + global UI Scale (`75%–135%`)**:
+  - `Dark Modern`, `Deus Ex: HR`, `Fallout: New Vegas`, `Katana ZERO`, `Half-Life: Black Mesa`, `Warm Obsidian` — switch live with no restart (`Ctrl+,`). Independent fonts and sizes for UI, terminal, and editor.
+- **Multi-stream Rust file transfer engine (`desktop/src/transfer/`)**:
+  - `1–8 MB` chunks, work-stealing across `4–16` streams, positional `pwrite`/`seek_write` with low RAM (<16 MB), `.srvpart` resume, and `SHA-256` verification.
+  - **Direct QUIC/UDP P2P** (`quinn`, UDP `60000–61000` bypassing reverse proxies) with automatic `<1.2s` fallback to **Multi-TCP Parallel HTTP/1.1**.
+- **Auto-updates**: background GitHub Releases check with `SHA-256` verification and atomic binary swap for `srv-desktop` and `srv` (`srv update`).
+- **One-command server onboarding (`srv add-server`)**: SSH probe, remote `srv` installation, Caddy HTTPS setup, and config sync across Linux, Windows (`%APPDATA%\srv\config.yaml`), and macOS.
+- **Team access control (`srv access`)**: isolated workers, CPU/RAM quotas, allowed directories, QR invites, and instant token revocation.
 
 ---
 
-## Горячие клавиши `srv-desktop`
+## Keyboard Shortcuts (`srv-desktop`)
 
-| Клавиши | Действие |
+| Shortcut | Action |
 |---|---|
-| `Ctrl+K` / `F1` | Command Center (поиск серверов, сессий и команд) |
-| `Ctrl+N` | Новая сессия AI-агента или shell |
-| `Ctrl+B` | Скрыть / показать Explorer (`SERVERS`, `SESSIONS`, `FILES`) |
-| `Ctrl+\` / `Ctrl+D` | Открыть / закрыть сплит-режим (код рядом с агентом) |
-| `Ctrl+Shift+P` | Нижняя панель многострочного Prompt Composer |
-| `Ctrl+V` | Вставка текста или мгновенная загрузка скриншота из буфера в агента |
-| `Alt+R` | Переименовать активную сессию (синхронизируется везде) |
-| `Ctrl+S` / `Ctrl+Shift+S` | Сохранить открытый файл на сервер |
-| `Ctrl+F` | Поиск внутри открытого файла |
-| `Shift + колесо` | Горизонтальная прокрутка в редакторе кода |
-| `Ctrl+,` | Настройки (темы, UI Scale, шрифты, потоки передачи, автообновления) |
-| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Размер шрифта активного терминала / редактора |
-| `Ctrl+Shift+=` / `Ctrl+Shift+-` | Масштаб всего интерфейса (`75%–135%`) |
+| `Ctrl+K` / `F1` | Command Center (search servers, sessions, and commands) |
+| `Ctrl+N` | Start new AI agent or shell session |
+| `Ctrl+B` | Toggle Explorer (`SERVERS`, `SESSIONS`, `FILES`) |
+| `Ctrl+\` / `Ctrl+D` | Toggle split view (code side-by-side with agent) |
+| `Ctrl+Shift+P` | Toggle bottom multi-line Prompt Composer |
+| `Ctrl+V` | Paste text or instantly upload clipboard screenshot into active agent |
+| `Alt+R` | Rename active session (synced across desktop, web, and TUI) |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save open file to server |
+| `Ctrl+F` | Find in open file |
+| `Shift + wheel` | Horizontal scroll in code editor |
+| `Ctrl+,` | Settings (themes, UI Scale, fonts, transfer streams, auto-updates) |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom active terminal / editor font size |
+| `Ctrl+Shift+=` / `Ctrl+Shift+-` | Adjust global UI scale (`75%–135%`) |
 
 ---
 
-## Основные команды CLI
+## CLI Commands
 
-| Команда | Назначение |
+| Command | Description |
 |---|---|
-| `srv-desktop` | Запустить нативное GPUI-приложение |
-| `srv` | Открыть консольный TUI-мультиплексор |
-| `srv add-server user@host` | Подключить новый удалённый сервер (probe → install → config) |
-| `srv init` | Первичная настройка конфига и SSH-алиасов |
-| `srv panel` | Запустить локальную мульти-серверную веб-панель (`127.0.0.1`) |
-| `srv access --web` | Управление воркерами, квотами и инвайтами |
-| `srv deploy-web srv1 --apply-caddy` | Развернуть `srv web` с Caddy HTTPS на удалённом сервере |
-| `srv update` | Обновить `srv` до последнего релиза по `SHA-256` |
-| `srv doctor` | Диагностика SSH, PTY, буфера обмена и узлов |
+| `srv-desktop` | Launch native GPUI desktop workspace |
+| `srv` | Open terminal TUI multiplexer |
+| `srv add-server user@host` | Onboard a new remote server (probe → install → config) |
+| `srv init` | Initial setup for config and SSH aliases |
+| `srv panel` | Run local multi-server web panel (`127.0.0.1`) |
+| `srv access --web` | Manage workers, quotas, and invites |
+| `srv deploy-web srv1 --apply-caddy` | Deploy `srv web` with Caddy HTTPS on a remote server |
+| `srv update` | Update `srv` to the latest release with `SHA-256` verification |
+| `srv doctor` | Diagnose SSH, PTY, clipboard, and node connectivity |
 
 ---
 
-## Сборка из исходников
+## Building from Source
 
-### Нативный клиент (`srv-desktop`)
+### Native Desktop (`srv-desktop`)
 
-Требуется Rust 1.85+. На Linux дополнительно: `libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan-dev`.
+Requires Rust 1.85+. On Linux also install: `libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan-dev`.
 
 ```sh
 cd desktop
@@ -130,38 +130,38 @@ cargo test
 cargo build --release
 ```
 
-### Go CLI и сервер (`srv`)
+### Go CLI & Server (`srv`)
 
 ```sh
 ./build.sh
-# или кросс-сборка всех платформ в dist/ с SHA256SUMS:
+# or cross-compile all platforms into dist/ with SHA256SUMS:
 ./scripts/build-release.sh
 ```
 
 ---
 
-## Архитектура
+## Architecture
 
 ```text
-cmd/srv/               Точка входа CLI, TUI, panel, web, onboard, update
+cmd/srv/               CLI entry point, TUI, panel, web, onboard, update
 internal/
-  config/              Общий конфиг (~/.config/srv/config.yaml | %APPDATA%\srv\config.yaml)
-  workspace/           Встроенный VT/PTY-мультиплексор (вкладки, сплиты, OSC 52)
-  web/                 HTTPS/WS сервер, PTY-хаб, /api/files/*, QUIC/UDP P2P data-plane
-  onboard/             SSH-probe и автоустановка srv add-server
-  updater/             Автообновление CLI/сервера с проверкой SHA-256
-desktop/               Нативное десктоп-приложение на Rust + GPUI + alacritty_terminal
-  assets/              Иконки (.svg, .png, .ico, .rc, .desktop)
-  src/terminal/        Эмулятор, Predictive Local Echo, кеш шейпинга строк, буфер обмена
+  config/              Shared config (~/.config/srv/config.yaml | %APPDATA%\srv\config.yaml)
+  workspace/           Built-in VT/PTY multiplexer (tabs, splits, OSC 52)
+  web/                 HTTPS/WS server, PTY hub, /api/files/*, QUIC/UDP P2P data-plane
+  onboard/             SSH probe and automated srv add-server setup
+  updater/             CLI/server self-updater with SHA-256 verification
+desktop/               Native desktop app in Rust + GPUI + alacritty_terminal
+  assets/              Icons (.svg, .png, .ico, .rc, .desktop)
+  src/terminal/        Emulator, Predictive Local Echo, row glyph cache, clipboard
   src/transfer/        Multi-TCP parallel + Direct QUIC/UDP P2P (quinn) + positional pwrite/resume
   src/views/           VS Code workbench, TerminalPane, live EditorPane, Settings, Access, Onboard
-  src/window_icon.rs   X11 _NET_WM_ICON и нативная интеграция окна
-packaging/             Сборщики 1-click пакетов: Windows (Inno Setup), Linux (.deb), macOS (.dmg)
+  src/window_icon.rs   X11 _NET_WM_ICON and native window integration
+packaging/             1-click package builders: Windows (Inno Setup), Linux (.deb), macOS (.dmg)
 ```
 
 ---
 
-## Тестирование
+## Testing
 
 ```sh
 go test -race ./internal/web ./internal/config ./internal/updater

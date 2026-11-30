@@ -157,7 +157,7 @@ func (p *pane) linkAt(x, y int) string {
 func openBrowserURL(rawURL string) error {
 	u, ok := validWebURL(rawURL)
 	if !ok {
-		return fmt.Errorf("некорректная ссылка")
+		return fmt.Errorf("invalid link")
 	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -186,7 +186,7 @@ func (m *engine) openLink(rawURL string) {
 	}
 	go func() {
 		if err := fn(u); err != nil {
-			m.emit(note("Не удалось открыть ссылку: " + err.Error()))
+			m.emit(note("Failed to open link: " + err.Error()))
 		}
 	}()
 }

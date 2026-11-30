@@ -47,31 +47,31 @@ func Session(args []string) error {
 	switch verb {
 	case "list":
 		jsonOutput = f.Bool("json", false, "JSON")
-		f.BoolVar(&preview, "preview", false, "добавить последние строки вывода")
+		f.BoolVar(&preview, "preview", false, "include recent output lines")
 	case "create":
 		l.Host = "local"
-		f.StringVar(&l.Dir, "dir", "~", "папка")
-		f.StringVar(&l.Agent, "agent", "claude", "агент из реестра сервера")
-		f.StringVar(&l.Name, "name", "", "имя сессии")
-		f.IntVar(&l.Cols, "cols", 0, "колонки")
-		f.IntVar(&l.Rows, "rows", 0, "строки")
-		f.BoolVar(&desktop, "desktop", false, "использовать точные аргументы команды после --")
-		f.BoolVar(&createDir, "mkdir", false, "создать рабочую папку при необходимости")
+		f.StringVar(&l.Dir, "dir", "~", "directory")
+		f.StringVar(&l.Agent, "agent", "claude", "agent from server registry")
+		f.StringVar(&l.Name, "name", "", "session name")
+		f.IntVar(&l.Cols, "cols", 0, "columns")
+		f.IntVar(&l.Rows, "rows", 0, "rows")
+		f.BoolVar(&desktop, "desktop", false, "use exact command arguments after --")
+		f.BoolVar(&createDir, "mkdir", false, "create working directory if needed")
 		jsonOutput = f.Bool("json", false, "JSON")
 	case "attach", "kill", "shell", "restart", "share", "unshare", "rename":
 		if len(args) == 0 || !sessionID.MatchString(args[0]) {
-			return errors.New("требуется ID из srv session list")
+			return errors.New("session ID from srv session list is required")
 		}
 		id, args = args[0], args[1:]
 		if verb == "attach" {
-			f.IntVar(&l.Cols, "cols", 0, "колонки")
-			f.IntVar(&l.Rows, "rows", 0, "строки")
+			f.IntVar(&l.Cols, "cols", 0, "columns")
+			f.IntVar(&l.Rows, "rows", 0, "rows")
 		}
 		if verb == "rename" {
-			f.StringVar(&l.Name, "name", "", "новое имя сессии")
+			f.StringVar(&l.Name, "name", "", "new session name")
 		}
 	default:
-		return fmt.Errorf("неизвестная команда session %q", verb)
+		return fmt.Errorf("unknown session command %q", verb)
 	}
 	if err := f.Parse(args); err != nil {
 		return err
@@ -79,7 +79,7 @@ func Session(args []string) error {
 	if verb == "rename" && l.Name == "" && f.NArg() > 0 {
 		l.Name = strings.Join(f.Args(), " ")
 	} else if f.NArg() != 0 && (verb != "create" || !desktop) {
-		return errors.New("лишние аргументы srv session")
+		return errors.New("extra arguments to srv session")
 	}
 	if err := ensureSessionDaemon(); err != nil {
 		return err
@@ -140,7 +140,7 @@ func createSession(l Launch, desktop, createDir bool, args []string, row *Info) 
 		// restarted. Never replace a custom command with a different one.
 		a, ok := agents.Lookup(l.Agent)
 		if !ok || !slices.Equal(a.Command, args) {
-			return errors.New("для этой команды требуется обновить серверный менеджер сессий")
+			return errors.New("update the server session manager for this command")
 		}
 		l.Agent = a.ID
 	}
@@ -150,7 +150,7 @@ func createSession(l Launch, desktop, createDir bool, args []string, row *Info) 
 		return err
 	}
 	if err := os.MkdirAll(filepath.Join(home, ".omx", "instances"), 0700); err != nil {
-		return fmt.Errorf("подготовка ~/.omx/instances: %w", err)
+		return fmt.Errorf("preparing ~/.omx/instances: %w", err)
 	}
 	return localCall(http.MethodPost, "sessions", l, row)
 }
@@ -181,7 +181,7 @@ func ensureSessionDaemon() error {
 			return fmt.Errorf("%s: %w: %s", managedUnit, err, strings.TrimSpace(string(out)))
 		}
 	} else if os.Getenv("SRV_WEB_CONTROL") != "" {
-		return fmt.Errorf("сервис сессий недоступен: %s", socketPath())
+		return fmt.Errorf("session service unavailable: %s", socketPath())
 	} else if err := startSessionDaemon(); err != nil {
 		return err
 	}
@@ -192,7 +192,7 @@ func ensureSessionDaemon() error {
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	return fmt.Errorf("демон сессий не открыл %s; см. daemon.log рядом с сокетом", socketPath())
+	return fmt.Errorf("session daemon did not open %s; see daemon.log next to socket", socketPath())
 }
 
 func startSessionDaemon() error {
@@ -205,7 +205,7 @@ func startSessionDaemon() error {
 		return err
 	}
 	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0700 {
-		return fmt.Errorf("%s требует права 0700", dir)
+		return fmt.Errorf("%s requires 0700 permissions", dir)
 	}
 	log, err := os.OpenFile(filepath.Join(dir, "daemon.log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
@@ -253,7 +253,7 @@ func attachFramed(id string, cols, rows int, in io.Reader, out io.Writer) error 
 	if err != nil {
 		if res != nil {
 			res.Body.Close()
-			return fmt.Errorf("сессия %s: %s", id, res.Status)
+			return fmt.Errorf("session %s: %s", id, res.Status)
 		}
 		return err
 	}

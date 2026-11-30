@@ -199,6 +199,7 @@ pub fn render_palette(
                                         s.bg(theme::bg_elevated())
                                     }
                                 })
+                                .active(|s| s.opacity(0.75))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()

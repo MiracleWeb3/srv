@@ -135,7 +135,7 @@ func mergeNodeProjects(h config.Server, home string, roots, dirs []string, inclu
 		}
 	}
 	if includeHome {
-		add(config.Project{Name: "Домашняя папка", Dir: "~"})
+		add(config.Project{Name: "Home directory", Dir: "~"})
 	}
 	for _, root := range roots {
 		if root == "" || root == "~" || !config.Valid(root) {
@@ -342,7 +342,7 @@ func (m Model) repo() config.Project {
 	if len(list) > 0 {
 		return list[0].Project
 	}
-	return config.Project{Name: "Домашняя папка", Dir: "~"}
+	return config.Project{Name: "Home directory", Dir: "~"}
 }
 func (m Model) lives(host string) []Live {
 	var r []Live
@@ -413,7 +413,7 @@ func (m Model) launchPlan() launcher.Plan {
 }
 func (m *Model) job(title string, detail bool, fn func() (string, error)) tea.Cmd {
 	if m.busy {
-		m.status = "Дождитесь текущей операции"
+		m.status = "Wait for the current operation to finish"
 		return nil
 	}
 	m.busy = true
@@ -437,7 +437,7 @@ func (m *Model) launch(where string) tea.Cmd {
 func (m *Model) openLive(ref Ref) tea.Cmd {
 	item, ok := m.lookup(ref)
 	if !ok {
-		m.status = "Объект уже закрыт"
+		m.status = "Target is already closed"
 		return nil
 	}
 	if item.Window.ID != 0 {
@@ -483,7 +483,7 @@ func (m *Model) remove(item Live, host string) tea.Cmd {
 			}
 			for _, w := range ws {
 				if w.Host == host && w.Dir == item.Remote.Dir {
-					return "", fmt.Errorf("сначала закройте окно #%d в этом worktree", w.ID)
+					return "", fmt.Errorf("close pane #%d in this worktree first", w.ID)
 				}
 			}
 		}
@@ -557,7 +557,7 @@ func (m *Model) action(r Ref) tea.Cmd {
 		m.layout = r.Key
 	case "cycle-layout":
 		if len(m.marked) > 1 {
-			m.status = "Для нескольких папок открывается одна вкладка с сеткой"
+			m.status = "Multiple folders open in a single grid tab"
 			return nil
 		}
 		for i, l := range launcher.Layouts {
@@ -571,7 +571,7 @@ func (m *Model) action(r Ref) tea.Cmd {
 			}
 		}
 	case "persist":
-		m.status = "Новые сессии продолжают работать на сервере после отсоединения"
+		m.status = "New sessions keep running on the server after detaching"
 	case "tree":
 		m.tree = !m.tree
 	case "launch":
@@ -582,10 +582,10 @@ func (m *Model) action(r Ref) tea.Cmd {
 			return m.action(opts[0].Target)
 		}
 		if len(opts) == 0 {
-			m.status = "Для этого сервера порты не заданы"
+			m.status = "No ports configured for this server"
 			return nil
 		}
-		m.modal = &modal{kind: "ports", title: "Проброс портов · " + m.host, options: opts, x: -1}
+		m.modal = &modal{kind: "ports", title: "Port forwarding · " + m.host, options: opts, x: -1}
 	case "next":
 		return m.advance()
 	case "previous":
@@ -595,21 +595,21 @@ func (m *Model) action(r Ref) tea.Cmd {
 		if !ok {
 			return nil
 		}
-		verb := "Закрыть окно"
+		verb := "Close pane"
 		if item.Remote.Kind == "worktree" {
-			verb = "Удалить worktree"
+			verb = "Remove worktree"
 		}
 		if item.Remote.Kind == "managed" {
-			verb = "Завершить серверную сессию"
+			verb = "Stop server session"
 		} else if item.Remote.Kind == "dtach" {
-			verb = "Завершить dtach"
+			verb = "Stop dtach"
 		}
-		m.modal = &modal{kind: "confirm", title: verb + " · " + item.Name, body: item.Detail, target: r, frozen: item, x: -1, options: []Option{{Label: "Отмена", Target: Ref{Area: "cancel"}}, {Label: "Подтвердить", Target: Ref{Area: "confirmed", Host: r.Host}}}}
+		m.modal = &modal{kind: "confirm", title: verb + " · " + item.Name, body: item.Detail, target: r, frozen: item, x: -1, options: []Option{{Label: "Cancel", Target: Ref{Area: "cancel"}}, {Label: "Confirm", Target: Ref{Area: "confirmed", Host: r.Host}}}}
 	case "tunnel":
 		port, _ := strconv.Atoi(r.Key)
 		h := m.server()
 		if h.IsNode() {
-			m.status = "SSH-туннель недоступен для HTTPS-узла"
+			m.status = "SSH tunnel is unavailable for an HTTPS node"
 			return nil
 		}
 		for _, v := range h.Ports {
@@ -622,7 +622,7 @@ func (m *Model) action(r Ref) tea.Cmd {
 		cfgPath := m.path
 		if h.IsNode() {
 			var scanned []config.Project
-			cmd := m.job("Поиск папок · "+h.Host, false, func() (string, error) {
+			cmd := m.job("Scanning folders · "+h.Host, false, func() (string, error) {
 				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 				defer cancel()
 				var err error
@@ -641,7 +641,7 @@ func (m *Model) action(r Ref) tea.Cmd {
 				return v
 			}
 		}
-		cmd := m.job("Поиск папок · "+h.Host, false, func() (string, error) { return "", ssh.Scan(h, cfgPath) })
+		cmd := m.job("Scanning folders · "+h.Host, false, func() (string, error) { return "", ssh.Scan(h, cfgPath) })
 		if cmd == nil {
 			return nil
 		}
@@ -666,9 +666,9 @@ func (m *Model) action(r Ref) tea.Cmd {
 		m.modal = &modal{kind: "result", title: "CMD PREVIEW", body: m.launchPlan().Preview(), x: -1}
 	case "copy":
 		s := m.preview()
-		return m.job("Copy", false, func() (string, error) { return "Команда скопирована", launcher.Copy(s) })
+		return m.job("Copy", false, func() (string, error) { return "Command copied", launcher.Copy(s) })
 	case "add":
-		m.modal = &modal{kind: "add", title: "Добавить сервер", addNode: true, fields: [4]string{"", "", "", ""}, x: -1}
+		m.modal = &modal{kind: "add", title: "Add server", addNode: true, fields: [4]string{"", "", "", ""}, x: -1}
 	case "exec":
 		m.modal = &modal{kind: "exec", title: "Exec · " + m.host, body: m.repo().Dir, x: -1}
 	case "access":
@@ -677,7 +677,7 @@ func (m *Model) action(r Ref) tea.Cmd {
 			host = m.accessHost(m.selected())
 		}
 		if host == "" || !m.canManageAccess(host) {
-			m.status = "Доступы доступны только владельцу сервера"
+			m.status = "Access control is only available to the server owner"
 			return nil
 		}
 		am, err := newAccessModel(m.cfg, host, false)
@@ -686,7 +686,7 @@ func (m *Model) action(r Ref) tea.Cmd {
 			return nil
 		}
 		m.motion.skip()
-		m.modal = &modal{kind: "access", title: "Доступы", access: am, x: -1}
+		m.modal = &modal{kind: "access", title: "Access", access: am, x: -1}
 		return tea.Batch(am.Init(), m.ensureAmbient())
 	case "theme":
 		return m.save(nil, r.Key)
@@ -721,25 +721,25 @@ func (m *Model) confirmRemoveServer(host string) tea.Cmd {
 		return nil
 	}
 	if len(m.cfg.Servers) <= 1 {
-		m.status = "Нельзя удалить последний сервер — сначала добавьте другой"
+		m.status = "Cannot remove the last server — add another one first"
 		return nil
 	}
 	srv, ok := m.cfg.Host(host)
 	if !ok {
 		return nil
 	}
-	body := "Убрать из списка серверов в config.yaml"
+	body := "Remove from server list in config.yaml"
 	if srv.IsNode() {
 		body = srv.URL
 	}
 	m.modal = &modal{
 		kind:  "confirm",
-		title: "Удалить сервер · " + host,
+		title: "Remove server · " + host,
 		body:  body,
 		x:     -1,
 		options: []Option{
-			{Label: "Отмена", Target: Ref{Area: "cancel"}},
-			{Label: "Удалить", Target: Ref{Area: "confirmed-remove-server", Host: host}},
+			{Label: "Cancel", Target: Ref{Area: "cancel"}},
+			{Label: "Remove", Target: Ref{Area: "confirmed-remove-server", Host: host}},
 		},
 	}
 	return nil
@@ -753,7 +753,7 @@ func (m *Model) removeServer(host string) tea.Cmd {
 	cfgPath := m.path
 	return func() tea.Msg {
 		c, e := config.RemoveServer(cfgPath, host)
-		return result{title: "Удалён сервер", body: host, cfg: &c, err: e, removedHost: host}
+		return result{title: "Server removed", body: host, cfg: &c, err: e, removedHost: host}
 	}
 }
 
@@ -768,13 +768,13 @@ func (m *Model) saveNode(alias, baseURL, token string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		if _, err := nodeclient.For(srv).Catalog(ctx); err != nil {
-			return result{title: "Подключение", body: alias, err: fmt.Errorf("проверка %s: %w", baseURL, err)}
+			return result{title: "Connect", body: alias, err: fmt.Errorf("checking %s: %w", baseURL, err)}
 		}
 		if err := config.UpsertNode(cfgPath, srv); err != nil {
-			return result{title: "Сервер", body: alias, err: err}
+			return result{title: "Server", body: alias, err: err}
 		}
 		c, err := config.Load(cfgPath)
-		return result{title: "Сервер", body: alias, cfg: &c, err: err}
+		return result{title: "Server", body: alias, cfg: &c, err: err}
 	}
 }
 
@@ -803,7 +803,7 @@ func (m *Model) saveSSH(alias, target, group, dir string) tea.Cmd {
 			}
 		}
 		c, err := config.Edit(cfgPath, &srv, "")
-		return result{title: "Сервер", body: alias, cfg: &c, err: err}
+		return result{title: "Server", body: alias, cfg: &c, err: err}
 	}
 }
 
@@ -812,7 +812,7 @@ func parseAddNodeFields(fields [4]string) (alias, baseURL, token string, err err
 	rawTok := strings.TrimSpace(fields[1])
 	rawAlias := strings.TrimSpace(fields[2])
 	if raw0 == "" {
-		return "", "", "", fmt.Errorf("введите ссылку srv join или https:// URL")
+		return "", "", "", fmt.Errorf("enter an srv join link or https:// URL")
 	}
 	if u, tok, defAlias, perr := nodeclient.ParseJoinLink(raw0); perr == nil {
 		baseURL = u
@@ -827,12 +827,12 @@ func parseAddNodeFields(fields [4]string) (alias, baseURL, token string, err err
 	} else {
 		u, uerr := url.Parse(raw0)
 		if uerr != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-			return "", "", "", fmt.Errorf("ожидается ссылка https://host/?key=... или URL https://host")
+			return "", "", "", fmt.Errorf("expected https://host/?key=... link or https://host URL")
 		}
 		baseURL = u.Scheme + "://" + u.Host
 		token = rawTok
 		if token == "" {
-			return "", "", "", fmt.Errorf("укажите токен или вставьте полную ссылку с ?key=")
+			return "", "", "", fmt.Errorf("enter a token or paste a full link with ?key=")
 		}
 		alias = rawAlias
 		if alias == "" {
@@ -840,10 +840,10 @@ func parseAddNodeFields(fields [4]string) (alias, baseURL, token string, err err
 		}
 	}
 	if !config.Alias.MatchString(alias) {
-		return "", "", "", fmt.Errorf("некорректный алиас %q", alias)
+		return "", "", "", fmt.Errorf("invalid alias %q", alias)
 	}
 	if !config.Valid(token) {
-		return "", "", "", fmt.Errorf("некорректный токен")
+		return "", "", "", fmt.Errorf("invalid token")
 	}
 	return alias, baseURL, token, nil
 }
@@ -876,7 +876,7 @@ func (m Model) palette() []Option {
 		add(v.s, "action", v.k, m.host, "")
 	}
 	if m.hasAdminNode() {
-		add("Доступы (Access Control)", "access", "access", m.accessHost(m.selected()), "")
+		add("Access Control", "access", "access", m.accessHost(m.selected()), "")
 	}
 	for _, l := range launcher.Layouts {
 		add(l, "layout", "layout", m.host, l)
@@ -1138,13 +1138,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if v.err == nil && len(v.projects) > 0 {
 			m.catalog[v.host] = v.projects
 		} else if v.host == m.host && m.step == folderStep && v.err != nil {
-			m.status = "Папки недоступны · " + command.Clean(v.err.Error())
+			m.status = "Folders unavailable · " + command.Clean(v.err.Error())
 		}
 	case browseDirMsg:
 		m.handleBrowseDir(v)
 	case foldersConnected:
 		if v.host == m.host && m.step == folderStep && v.err != nil {
-			m.status = "Фоновые сессии недоступны · " + command.Clean(v.err.Error())
+			m.status = "Background sessions unavailable · " + command.Clean(v.err.Error())
 		}
 		if v.err == nil {
 			cmd = m.refresh()
@@ -1213,7 +1213,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else if h, ok := m.cfg.Host(v.scannedHost); ok {
 					m.catalog[v.scannedHost] = ssh.Projects(h)
 				}
-				m.status = fmt.Sprintf("%s · Доступно папок: %d", v.title, len(m.catalog[v.scannedHost]))
+				m.status = fmt.Sprintf("%s · Folders available: %d", v.title, len(m.catalog[v.scannedHost]))
 				if m.pathInput == nil && m.host == v.scannedHost && m.step == folderStep && m.folder.Area == "scan-row" {
 					known := map[string]bool{}
 					for _, p := range old {
