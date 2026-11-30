@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopSettings {
+    #[serde(default = "default_theme")]
+    pub theme: String,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
     #[serde(default = "default_font_size")]
@@ -31,6 +33,9 @@ pub struct DesktopSettings {
     pub auto_update: bool,
 }
 
+fn default_theme() -> String {
+    "dark-modern".to_string()
+}
 fn default_ui_scale() -> f32 {
     0.92
 }
@@ -68,6 +73,7 @@ fn default_download_dir() -> String {
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
+            theme: default_theme(),
             ui_scale: default_ui_scale(),
             terminal_font_size: default_font_size(),
             editor_font_size: default_font_size(),
@@ -86,6 +92,7 @@ impl Default for DesktopSettings {
 
 impl DesktopSettings {
     pub fn clamp(&mut self) {
+        self.theme = crate::theme::ThemeId::from_key(&self.theme).key().to_string();
         self.ui_scale = self.ui_scale.clamp(0.75, 1.35);
         self.terminal_font_size = self.terminal_font_size.clamp(7.0, 20.0);
         self.editor_font_size = self.editor_font_size.clamp(7.0, 20.0);

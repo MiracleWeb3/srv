@@ -4,7 +4,7 @@ use alacritty_terminal::term::{cell::Flags, Config as TermConfig, Term, TermMode
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use std::time::{Duration, Instant};
 
-use crate::theme::{self, ANSI_16};
+use crate::theme;
 
 #[derive(Debug, Clone, Copy)]
 struct TermDimensions {
@@ -463,31 +463,31 @@ fn resolve_color(
                 NamedColor::Foreground | NamedColor::BrightForeground => default_fg,
                 NamedColor::DimForeground => dim_rgb(default_fg),
                 NamedColor::Background => default_bg,
-                NamedColor::Cursor => (0x38, 0xBD, 0xF8),
-                NamedColor::Black => ANSI_16[if bold_bright { 8 } else { 0 }],
-                NamedColor::Red => ANSI_16[if bold_bright { 9 } else { 1 }],
-                NamedColor::Green => ANSI_16[if bold_bright { 10 } else { 2 }],
-                NamedColor::Yellow => ANSI_16[if bold_bright { 11 } else { 3 }],
-                NamedColor::Blue => ANSI_16[if bold_bright { 12 } else { 4 }],
-                NamedColor::Magenta => ANSI_16[if bold_bright { 13 } else { 5 }],
-                NamedColor::Cyan => ANSI_16[if bold_bright { 14 } else { 6 }],
-                NamedColor::White => ANSI_16[if bold_bright { 15 } else { 7 }],
-                NamedColor::BrightBlack => ANSI_16[8],
-                NamedColor::BrightRed => ANSI_16[9],
-                NamedColor::BrightGreen => ANSI_16[10],
-                NamedColor::BrightYellow => ANSI_16[11],
-                NamedColor::BrightBlue => ANSI_16[12],
-                NamedColor::BrightMagenta => ANSI_16[13],
-                NamedColor::BrightCyan => ANSI_16[14],
-                NamedColor::BrightWhite => ANSI_16[15],
-                NamedColor::DimBlack => dim_rgb(ANSI_16[0]),
-                NamedColor::DimRed => dim_rgb(ANSI_16[1]),
-                NamedColor::DimGreen => dim_rgb(ANSI_16[2]),
-                NamedColor::DimYellow => dim_rgb(ANSI_16[3]),
-                NamedColor::DimBlue => dim_rgb(ANSI_16[4]),
-                NamedColor::DimMagenta => dim_rgb(ANSI_16[5]),
-                NamedColor::DimCyan => dim_rgb(ANSI_16[6]),
-                NamedColor::DimWhite => dim_rgb(ANSI_16[7]),
+                NamedColor::Cursor => theme::terminal_cursor_rgb(),
+                NamedColor::Black => theme::ansi_color(if bold_bright { 8 } else { 0 }),
+                NamedColor::Red => theme::ansi_color(if bold_bright { 9 } else { 1 }),
+                NamedColor::Green => theme::ansi_color(if bold_bright { 10 } else { 2 }),
+                NamedColor::Yellow => theme::ansi_color(if bold_bright { 11 } else { 3 }),
+                NamedColor::Blue => theme::ansi_color(if bold_bright { 12 } else { 4 }),
+                NamedColor::Magenta => theme::ansi_color(if bold_bright { 13 } else { 5 }),
+                NamedColor::Cyan => theme::ansi_color(if bold_bright { 14 } else { 6 }),
+                NamedColor::White => theme::ansi_color(if bold_bright { 15 } else { 7 }),
+                NamedColor::BrightBlack => theme::ansi_color(8),
+                NamedColor::BrightRed => theme::ansi_color(9),
+                NamedColor::BrightGreen => theme::ansi_color(10),
+                NamedColor::BrightYellow => theme::ansi_color(11),
+                NamedColor::BrightBlue => theme::ansi_color(12),
+                NamedColor::BrightMagenta => theme::ansi_color(13),
+                NamedColor::BrightCyan => theme::ansi_color(14),
+                NamedColor::BrightWhite => theme::ansi_color(15),
+                NamedColor::DimBlack => dim_rgb(theme::ansi_color(0)),
+                NamedColor::DimRed => dim_rgb(theme::ansi_color(1)),
+                NamedColor::DimGreen => dim_rgb(theme::ansi_color(2)),
+                NamedColor::DimYellow => dim_rgb(theme::ansi_color(3)),
+                NamedColor::DimBlue => dim_rgb(theme::ansi_color(4)),
+                NamedColor::DimMagenta => dim_rgb(theme::ansi_color(5)),
+                NamedColor::DimCyan => dim_rgb(theme::ansi_color(6)),
+                NamedColor::DimWhite => dim_rgb(theme::ansi_color(7)),
             }
         }
     }
@@ -678,7 +678,7 @@ mod tests {
         let lines = snap.plain_lines();
         assert_eq!(lines[0], "READY SRV");
         assert_eq!(lines[1], "second line");
-        assert_eq!(snap.rows_data[0][0].style.fg, ANSI_16[2]);
+        assert_eq!(snap.rows_data[0][0].style.fg, theme::ansi_color(2));
         assert_eq!(snap.rows_data[0][6].style.fg, (56, 189, 248));
         assert!(snap.cursor.visible);
         assert_eq!(snap.cursor.row, 1);

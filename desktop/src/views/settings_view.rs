@@ -1,12 +1,13 @@
-use gpui::{div, prelude::*, px, AnyElement, MouseButton, SharedString, Window};
+use gpui::{div, prelude::*, rgb, AnyElement, MouseButton, SharedString, Window};
 
 use crate::icons;
 use crate::settings::DesktopSettings;
-use crate::theme;
+use crate::theme::{self, ThemeId, ALL_THEMES};
 use crate::updater::UpdateStatus;
 
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
+    SetTheme(String),
     UiScaleDelta(f32),
     UiScaleReset,
     TerminalSizeDelta(f32),
@@ -29,8 +30,8 @@ pub fn render_settings_view(
     update_status: &UpdateStatus,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
-    let s = settings.ui_scale;
     let act_close = on_action.clone();
+    let active_theme = ThemeId::from_key(&settings.theme);
 
     div()
         .flex_1()
@@ -39,11 +40,11 @@ pub fn render_settings_view(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // Header (VS Code Settings tab header)
+        // Settings Header
         .child(
             div()
-                .h(px(36.0))
-                .px(px(16.0))
+                .h(theme::s(38.0))
+                .px(theme::s(18.0))
                 .bg(theme::bg_rail())
                 .border_b_1()
                 .border_color(theme::border_subtle())
@@ -54,11 +55,11 @@ pub fn render_settings_view(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(theme::s(8.0))
                         .child(icons::icon(icons::SETTINGS_GEAR, 15.0, theme::accent_link()))
                         .child(
                             div()
-                                .text_size(theme::ui_px(13.0, s))
+                                .text_size(theme::st(13.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::ink_bright())
                                 .child("Settings"),
@@ -66,21 +67,21 @@ pub fn render_settings_view(
                         .child(
                             div()
                                 .font_family(theme::mono_font_family())
-                                .text_size(theme::ui_px(10.5, s))
+                                .text_size(theme::st(10.5))
                                 .text_color(theme::ink_muted())
                                 .child("~/.config/srv/desktop.json"),
                         ),
                 )
                 .child(
                     div()
-                        .px(px(10.0))
-                        .py(px(3.0))
-                        .rounded(px(2.0))
+                        .px(theme::s(12.0))
+                        .py(theme::s(4.0))
+                        .rounded(theme::s(6.0))
                         .bg(theme::bg_input())
                         .border_1()
                         .border_color(theme::border_strong())
                         .hover(|el| el.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
-                        .text_size(theme::ui_px(11.5, s))
+                        .text_size(theme::st(11.5))
                         .text_color(theme::ink_primary())
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
@@ -95,22 +96,26 @@ pub fn render_settings_view(
                 .id("settings-scroll")
                 .flex_1()
                 .overflow_y_scroll()
-                .px(px(28.0))
-                .py(px(20.0))
+                .px(theme::s(28.0))
+                .py(theme::s(20.0))
                 .flex()
                 .flex_col()
-                .gap(px(22.0))
+                .gap(theme::s(18.0))
+                // Section 0: Color Themes (Live Instant Game & Studio Themes)
+                .child(section_block(
+                    "Color Theme",
+                    "Instantly switches UI chrome, code editor syntax, and terminal ANSI palette with zero restart.",
+                    vec![render_theme_grid(active_theme, on_action.clone())],
+                ))
                 // Section 1: Typography & Scaling
                 .child(section_block(
                     "Typography & UI Scale",
-                    "Separate sizing for UI chrome, GPU terminal, and Live Code Editor. Shortcuts: Ctrl+=/- (active font), Ctrl+Shift+=/- (UI scale).",
-                    s,
+                    "UI Scale resizes the entire workbench chrome uniformly. Terminal and Code Editor fonts remain independent.",
                     vec![
                         stepper_row(
                             "UI Scale",
-                            "Scales sidebar, tabs, breadcrumbs, status bar, and explorer rows",
+                            "Scales title bar, activity bar, sidebar, file tree, tabs, status bar, and modals",
                             format!("{}%", (settings.ui_scale * 100.0).round() as i32),
-                            s,
                             {
                                 let cb = on_action.clone();
                                 move |w, cx| cb(SettingsAction::UiScaleDelta(-0.05), w, cx)
@@ -126,9 +131,8 @@ pub fn render_settings_view(
                         ),
                         stepper_row(
                             "Terminal Font Size",
-                            "Font size for remote PTY terminal sessions",
+                            "Font size for remote PTY terminal sessions (Ctrl+=/-)",
                             format!("{:.1} px", settings.terminal_font_size),
-                            s,
                             {
                                 let cb = on_action.clone();
                                 move |w, cx| cb(SettingsAction::TerminalSizeDelta(-0.5), w, cx)
@@ -143,7 +147,6 @@ pub fn render_settings_view(
                             "Code Editor Font Size",
                             "Font size for live file editor tabs",
                             format!("{:.1} px", settings.editor_font_size),
-                            s,
                             {
                                 let cb = on_action.clone();
                                 move |w, cx| cb(SettingsAction::EditorSizeDelta(-0.5), w, cx)
@@ -163,7 +166,6 @@ pub fn render_settings_view(
                                 ("Fira Code", "FiraCode Nerd Font Mono"),
                                 ("Monocraft", "Monocraft"),
                             ],
-                            s,
                             {
                                 let cb = on_action.clone();
                                 move |val, w, cx| cb(SettingsAction::SetTerminalFont(val), w, cx)
@@ -178,7 +180,6 @@ pub fn render_settings_view(
                                 ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
                                 ("Fira Code", "FiraCode Nerd Font Mono"),
                             ],
-                            s,
                             {
                                 let cb = on_action.clone();
                                 move |val, w, cx| cb(SettingsAction::SetEditorFont(val), w, cx)
@@ -188,7 +189,6 @@ pub fn render_settings_view(
                             "UI Font Family",
                             &settings.ui_font_family,
                             &[("Inter", "Inter"), ("SF Pro Text", "SF Pro Text")],
-                            s,
                             {
                                 let cb = on_action.clone();
                                 move |val, w, cx| cb(SettingsAction::SetUiFont(val), w, cx)
@@ -199,13 +199,11 @@ pub fn render_settings_view(
                 // Section 2: Explorer & Workspace
                 .child(section_block(
                     "Explorer & File System",
-                    "Keep the remote project filesystem directly inside the left Explorer sidebar for instant file editing and Drag & Drop.",
-                    s,
+                    "Keep the VS Code-style nested remote file tree inside the left Explorer sidebar for instant browsing and Drag & Drop.",
                     vec![toggle_row(
-                        "Show FILES in left Explorer",
+                        "Show File Tree in Left Explorer",
                         "Automatically loads the active server/session directory on startup",
                         settings.show_files_in_explorer,
-                        s,
                         {
                             let cb = on_action.clone();
                             move |w, cx| cb(SettingsAction::ToggleShowFilesInExplorer, w, cx)
@@ -216,13 +214,11 @@ pub fn render_settings_view(
                 .child(section_block(
                     "High-Speed File Transfer (Multi-TCP + Direct QUIC P2P)",
                     "Splits files into chunks with work-stealing across parallel sockets, positional pwrite zero-copy I/O, and resume support.",
-                    s,
                     vec![
                         toggle_row(
                             "Direct QUIC/UDP P2P Fast-Path",
                             "Connects directly over UDP (60000-61000) bypassing reverse proxy; auto-falls back to Multi-TCP in <1.2s if UDP is blocked",
                             settings.transfer_quic_p2p,
-                            s,
                             {
                                 let cb = on_action.clone();
                                 move |w, cx| cb(SettingsAction::ToggleQuicP2P, w, cx)
@@ -232,7 +228,6 @@ pub fn render_settings_view(
                             "Parallel Transfer Streams",
                             &settings.transfer_streams.to_string(),
                             &[("4x", "4"), ("8x", "8"), ("12x", "12"), ("16x", "16")],
-                            s,
                             {
                                 let cb = on_action.clone();
                                 move |val, w, cx| {
@@ -246,7 +241,6 @@ pub fn render_settings_view(
                             "Chunk Size",
                             &settings.transfer_chunk_mb.to_string(),
                             &[("1 MiB", "1"), ("2 MiB", "2"), ("4 MiB", "4")],
-                            s,
                             {
                                 let cb = on_action.clone();
                                 move |val, w, cx| {
@@ -257,38 +251,39 @@ pub fn render_settings_view(
                             },
                         ),
                         div()
-                            .py(px(6.0))
+                            .py(theme::s(6.0))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(theme::s(12.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(theme::s(2.0))
                                     .child(
                                         div()
-                                            .text_size(theme::ui_px(12.5, s))
+                                            .text_size(theme::st(12.5))
                                             .text_color(theme::ink_primary())
                                             .child("Download Folder"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(theme::ui_px(11.0, s))
+                                            .text_size(theme::st(11.0))
                                             .text_color(theme::ink_muted())
                                             .child("Files downloaded from Explorer are saved here"),
                                     ),
                             )
                             .child(
                                 div()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(2.0))
-                                    .bg(theme::bg_rail())
+                                    .px(theme::s(10.0))
+                                    .py(theme::s(4.0))
+                                    .rounded(theme::s(6.0))
+                                    .bg(theme::bg_canvas())
                                     .border_1()
                                     .border_color(theme::border_subtle())
                                     .font_family(theme::mono_font_family())
-                                    .text_size(theme::ui_px(11.0, s))
+                                    .text_size(theme::st(11.0))
                                     .text_color(theme::ink_secondary())
                                     .child(SharedString::from(settings.download_dir.clone())),
                             )
@@ -311,28 +306,26 @@ pub fn render_settings_view(
                     section_block(
                         "Auto-Updates",
                         "Automatically downloads and SHA-256 verifies new srv-desktop releases in the background.",
-                        s,
                         vec![
                             toggle_row(
                                 "Auto-update on startup",
                                 "Silently checks on launch and every 4 hours, replacing the binary atomically",
                                 settings.auto_update,
-                                s,
                                 {
                                     let cb = on_action.clone();
                                     move |w, cx| cb(SettingsAction::ToggleAutoUpdate, w, cx)
                                 },
                             ),
                             div()
-                                .py(px(6.0))
+                                .py(theme::s(6.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(12.0))
+                                .gap(theme::s(12.0))
                                 .child(
                                     div()
                                         .flex_1()
-                                        .text_size(theme::ui_px(11.5, s))
+                                        .text_size(theme::st(11.5))
                                         .text_color(if is_applied {
                                             theme::ready()
                                         } else {
@@ -344,18 +337,18 @@ pub fn render_settings_view(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(theme::s(6.0))
                                         .when(is_applied, |row| {
                                             row.child(
                                                 div()
-                                                    .px(px(11.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(2.0))
+                                                    .px(theme::s(12.0))
+                                                    .py(theme::s(5.0))
+                                                    .rounded(theme::s(6.0))
                                                     .bg(theme::btn_primary_bg())
                                                     .hover(|st| st.bg(theme::btn_primary_hover()))
-                                                    .text_size(theme::ui_px(11.5, s))
+                                                    .text_size(theme::st(11.5))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme::ink_bright())
+                                                    .text_color(theme::btn_primary_fg())
                                                     .cursor_pointer()
                                                     .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                                         cx.stop_propagation();
@@ -366,14 +359,14 @@ pub fn render_settings_view(
                                         })
                                         .child(
                                             div()
-                                                .px(px(11.0))
-                                                .py(px(4.0))
-                                                .rounded(px(2.0))
+                                                .px(theme::s(12.0))
+                                                .py(theme::s(5.0))
+                                                .rounded(theme::s(6.0))
                                                 .bg(theme::bg_input())
                                                 .border_1()
                                                 .border_color(theme::border_strong())
                                                 .hover(|st| st.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
-                                                .text_size(theme::ui_px(11.5, s))
+                                                .text_size(theme::st(11.5))
                                                 .text_color(theme::ink_primary())
                                                 .cursor_pointer()
                                                 .on_mouse_down(MouseButton::Left, move |_, w, cx| {
@@ -393,40 +386,276 @@ pub fn render_settings_view(
         .into_any_element()
 }
 
+fn render_theme_grid(
+    active: ThemeId,
+    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> AnyElement {
+    let mut rows = Vec::new();
+    for pair in ALL_THEMES.chunks(2) {
+        let mut row = div().flex().gap(theme::s(10.0));
+        for meta in pair {
+            let is_sel = meta.id == active;
+            let p = theme::palette_for(meta.id);
+            let cb = on_action.clone();
+            let key = meta.key.to_string();
+
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("theme-card-{}", meta.key)))
+                    .flex_1()
+                    .p(theme::s(10.0))
+                    .rounded(theme::s(9.0))
+                    .bg(if is_sel {
+                        theme::bg_elevated()
+                    } else {
+                        theme::bg_canvas()
+                    })
+                    .border_1()
+                    .border_color(if is_sel {
+                        theme::accent()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .hover(|s| {
+                        s.border_color(if is_sel {
+                            theme::accent()
+                        } else {
+                            theme::border_widget()
+                        })
+                        .bg(theme::bg_elevated())
+                    })
+                    .active(|s| s.opacity(0.85))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(8.0))
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        cx.stop_propagation();
+                        cb(SettingsAction::SetTheme(key.clone()), w, cx);
+                    })
+                    // Mini live-colored workbench thumbnail preview
+                    .child(
+                        div()
+                            .h(theme::s(38.0))
+                            .w_full()
+                            .rounded(theme::s(6.0))
+                            .bg(rgb(p.editor_bg))
+                            .border_1()
+                            .border_color(rgb(p.border_strong))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            // Mini title bar
+                            .child(
+                                div()
+                                    .h(theme::s(9.0))
+                                    .w_full()
+                                    .px(theme::s(6.0))
+                                    .bg(rgb(p.chrome_bg))
+                                    .border_b_1()
+                                    .border_color(rgb(p.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(3.0))
+                                            .child(div().w(theme::s(4.0)).h(theme::s(4.0)).rounded(theme::s(2.0)).bg(rgb(p.danger)))
+                                            .child(div().w(theme::s(4.0)).h(theme::s(4.0)).rounded(theme::s(2.0)).bg(rgb(p.waiting)))
+                                            .child(div().w(theme::s(4.0)).h(theme::s(4.0)).rounded(theme::s(2.0)).bg(rgb(p.ready))),
+                                    )
+                                    .child(div().w(theme::s(36.0)).h(theme::s(4.0)).rounded(theme::s(2.0)).bg(rgb(p.surface))),
+                            )
+                            // Mini body: activity bar + sidebar + code lines
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .flex()
+                                    .child(
+                                        div()
+                                            .w(theme::s(10.0))
+                                            .h_full()
+                                            .bg(rgb(p.chrome_bg))
+                                            .border_r_1()
+                                            .border_color(rgb(p.border_subtle))
+                                            .pt(theme::s(4.0))
+                                            .child(div().w(theme::s(2.0)).h(theme::s(8.0)).bg(rgb(p.accent))),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(theme::s(44.0))
+                                            .h_full()
+                                            .bg(rgb(p.chrome_bg))
+                                            .border_r_1()
+                                            .border_color(rgb(p.border_subtle))
+                                            .p(theme::s(4.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(3.0))
+                                            .child(div().w(theme::s(24.0)).h(theme::s(3.0)).rounded(theme::s(2.0)).bg(rgb(p.folder)))
+                                            .child(div().w(theme::s(30.0)).h(theme::s(3.0)).rounded(theme::s(2.0)).bg(rgb(p.list_active)))
+                                            .child(div().w(theme::s(20.0)).h(theme::s(3.0)).rounded(theme::s(2.0)).bg(rgb(p.ink_muted))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .p(theme::s(5.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(3.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(theme::s(4.0))
+                                                    .child(div().w(theme::s(22.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.syn_keyword)))
+                                                    .child(div().w(theme::s(34.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.syn_type))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(theme::s(4.0))
+                                                    .child(div().w(theme::s(18.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.syn_func)))
+                                                    .child(div().w(theme::s(40.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.syn_string))),
+                                            )
+                                            .child(div().w(theme::s(28.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.accent))),
+                                    ),
+                            ),
+                    )
+                    // Theme name + subtitle + color swatches
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme::s(1.5))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(12.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(if is_sel {
+                                                        theme::ink_bright()
+                                                    } else {
+                                                        theme::ink_primary()
+                                                    })
+                                                    .child(meta.name),
+                                            )
+                                            .when(is_sel, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(theme::s(5.0))
+                                                        .py(theme::s(1.0))
+                                                        .rounded(theme::s(4.0))
+                                                        .bg(theme::accent())
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(theme::s(3.0))
+                                                        .child(icons::icon(
+                                                            icons::CHECK,
+                                                            10.0,
+                                                            theme::accent_fg(),
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(theme::st(9.0))
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(theme::accent_fg())
+                                                                .child("ACTIVE"),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::st(10.5))
+                                            .text_color(theme::ink_muted())
+                                            .child(meta.subtitle),
+                                    ),
+                            )
+                            // 4 palette dots
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(3.0))
+                                    .child(swatch_dot(p.editor_bg, p.border_widget))
+                                    .child(swatch_dot(p.accent, p.border_widget))
+                                    .child(swatch_dot(p.accent_link, p.border_widget))
+                                    .child(swatch_dot(p.ready, p.border_widget)),
+                            ),
+                    ),
+            );
+        }
+        rows.push(row);
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::s(10.0))
+        .children(rows)
+        .into_any_element()
+}
+
+fn swatch_dot(hex: u32, border: u32) -> impl IntoElement {
+    div()
+        .w(theme::s(11.0))
+        .h(theme::s(11.0))
+        .rounded(theme::s(6.0))
+        .bg(rgb(hex))
+        .border_1()
+        .border_color(rgb(border))
+}
+
 fn section_block(
     title: &'static str,
     desc: &'static str,
-    scale: f32,
     rows: Vec<AnyElement>,
 ) -> impl IntoElement {
     div()
-        .max_w(px(760.0))
-        .p(px(16.0))
-        .rounded(px(4.0))
+        .max_w(theme::s(780.0))
+        .p(theme::s(16.0))
+        .rounded(theme::s(10.0))
         .bg(theme::bg_rail())
         .border_1()
         .border_color(theme::border_subtle())
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(theme::s(12.0))
         .child(
             div()
-                .pb(px(8.0))
+                .pb(theme::s(8.0))
                 .border_b_1()
                 .border_color(theme::border_subtle())
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(theme::s(3.0))
                 .child(
                     div()
-                        .text_size(theme::ui_px(13.5, scale))
+                        .text_size(theme::st(13.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::ink_bright())
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_size(theme::ui_px(11.5, scale))
+                        .text_size(theme::st(11.5))
                         .text_color(theme::ink_muted())
                         .child(desc),
                 ),
@@ -438,31 +667,30 @@ fn stepper_row(
     label: &'static str,
     sub: &'static str,
     value: String,
-    scale: f32,
     on_minus: impl Fn(&mut Window, &mut gpui::App) + 'static,
     on_plus: impl Fn(&mut Window, &mut gpui::App) + 'static,
     on_reset: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
 ) -> AnyElement {
     div()
-        .py(px(4.0))
+        .py(theme::s(4.0))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(theme::s(12.0))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(theme::s(2.0))
                 .child(
                     div()
-                        .text_size(theme::ui_px(12.5, scale))
+                        .text_size(theme::st(12.5))
                         .text_color(theme::ink_primary())
                         .child(label),
                 )
                 .child(
                     div()
-                        .text_size(theme::ui_px(11.0, scale))
+                        .text_size(theme::st(11.0))
                         .text_color(theme::ink_muted())
                         .child(sub),
                 ),
@@ -471,27 +699,27 @@ fn stepper_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .child(step_btn("−", scale, on_minus))
+                .gap(theme::s(6.0))
+                .child(step_btn("−", on_minus))
                 .child(
                     div()
-                        .min_w(px(68.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(2.0))
+                        .min_w(theme::s(68.0))
+                        .px(theme::s(8.0))
+                        .py(theme::s(4.0))
+                        .rounded(theme::s(6.0))
                         .bg(theme::bg_canvas())
                         .border_1()
                         .border_color(theme::border_subtle())
                         .flex()
                         .justify_center()
                         .font_family(theme::mono_font_family())
-                        .text_size(theme::ui_px(11.5, scale))
+                        .text_size(theme::st(11.5))
                         .text_color(theme::ink_bright())
                         .child(SharedString::from(value)),
                 )
-                .child(step_btn("+", scale, on_plus))
+                .child(step_btn("+", on_plus))
                 .when_some(on_reset, |row, cb| {
-                    row.child(step_btn("Reset", scale, move |w, cx| cb(w, cx)))
+                    row.child(step_btn("Reset", move |w, cx| cb(w, cx)))
                 }),
         )
         .into_any_element()
@@ -499,18 +727,17 @@ fn stepper_row(
 
 fn step_btn(
     label: &'static str,
-    scale: f32,
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
-        .px(px(9.0))
-        .py(px(3.0))
-        .rounded(px(2.0))
+        .px(theme::s(10.0))
+        .py(theme::s(4.0))
+        .rounded(theme::s(6.0))
         .bg(theme::bg_input())
         .border_1()
         .border_color(theme::border_strong())
         .hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
-        .text_size(theme::ui_px(11.5, scale))
+        .text_size(theme::st(11.5))
         .text_color(theme::ink_primary())
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
@@ -524,19 +751,18 @@ fn choice_row(
     label: &'static str,
     current: &str,
     options: &[(&'static str, &'static str)],
-    scale: f32,
     on_pick: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
     let cur = current.to_string();
     div()
-        .py(px(4.0))
+        .py(theme::s(4.0))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(theme::s(12.0))
         .child(
             div()
-                .text_size(theme::ui_px(12.5, scale))
+                .text_size(theme::st(12.5))
                 .text_color(theme::ink_primary())
                 .child(label),
         )
@@ -544,15 +770,15 @@ fn choice_row(
             div()
                 .flex()
                 .flex_wrap()
-                .gap(px(5.0))
+                .gap(theme::s(5.0))
                 .children(options.iter().map(|(title, val)| {
                     let active = cur == *val;
                     let cb = on_pick.clone();
                     let val_s = (*val).to_string();
                     div()
-                        .px(px(9.0))
-                        .py(px(3.5))
-                        .rounded(px(2.0))
+                        .px(theme::s(10.0))
+                        .py(theme::s(4.0))
+                        .rounded(theme::s(6.0))
                         .bg(if active {
                             theme::bg_list_active()
                         } else {
@@ -571,7 +797,7 @@ fn choice_row(
                                 s.bg(theme::bg_input_hover())
                             }
                         })
-                        .text_size(theme::ui_px(11.5, scale))
+                        .text_size(theme::st(11.5))
                         .text_color(if active {
                             theme::ink_bright()
                         } else {
@@ -592,39 +818,38 @@ fn toggle_row(
     label: &'static str,
     sub: &'static str,
     enabled: bool,
-    scale: f32,
     on_toggle: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     div()
-        .py(px(4.0))
+        .py(theme::s(4.0))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(theme::s(12.0))
         .child(
             div()
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(theme::s(2.0))
                 .child(
                     div()
-                        .text_size(theme::ui_px(12.5, scale))
+                        .text_size(theme::st(12.5))
                         .text_color(theme::ink_primary())
                         .child(label),
                 )
                 .child(
                     div()
-                        .text_size(theme::ui_px(11.0, scale))
+                        .text_size(theme::st(11.0))
                         .text_color(theme::ink_muted())
                         .child(sub),
                 ),
         )
         .child(
             div()
-                .px(px(11.0))
-                .py(px(4.0))
-                .rounded(px(2.0))
+                .px(theme::s(12.0))
+                .py(theme::s(4.5))
+                .rounded(theme::s(6.0))
                 .bg(if enabled {
                     theme::btn_primary_bg()
                 } else {
@@ -636,10 +861,17 @@ fn toggle_row(
                 } else {
                     theme::border_strong()
                 })
-                .text_size(theme::ui_px(11.5, scale))
+                .hover(|s| {
+                    if enabled {
+                        s.bg(theme::btn_primary_hover())
+                    } else {
+                        s.bg(theme::bg_input_hover())
+                    }
+                })
+                .text_size(theme::st(11.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if enabled {
-                    theme::ink_bright()
+                    theme::btn_primary_fg()
                 } else {
                     theme::ink_secondary()
                 })

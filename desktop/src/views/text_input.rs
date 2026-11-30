@@ -317,13 +317,13 @@ impl Render for TextInput {
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .w_full()
-            .px(px(8.0))
-            .py(px(if self.multiline { 6.0 } else { 4.0 }))
+            .px(theme::s(9.0))
+            .py(theme::s(if self.multiline { 6.0 } else { 4.0 }))
             .bg(theme::bg_input())
             .border_1()
             .border_color(border)
-            .rounded(px(2.0))
-            .text_size(px(13.0))
+            .rounded(theme::s(6.0))
+            .text_size(theme::st(12.5))
             .text_color(if is_empty {
                 theme::ink_placeholder()
             } else {
@@ -337,9 +337,9 @@ impl Render for TextInput {
             container = container.font_family(theme::mono_font_family());
         }
         if self.multiline {
-            container = container.min_h(px(64.0)).items_start();
+            container = container.min_h(theme::s(64.0)).items_start();
         } else {
-            container = container.h(px(28.0));
+            container = container.h(theme::s(29.0));
         }
 
         if is_empty {
@@ -352,10 +352,10 @@ impl Render for TextInput {
                         el.child(
                             div()
                                 .w(px(1.5))
-                                .h(px(14.0))
+                                .h(theme::s(14.0))
                                 .flex_shrink_0()
                                 .bg(theme::terminal_cursor())
-                                .mr(px(2.0)),
+                                .mr(theme::s(2.0)),
                         )
                     })
                     .child(SharedString::from(self.placeholder.clone())),
@@ -363,8 +363,8 @@ impl Render for TextInput {
         } else if self.selected_all && focused {
             container.child(
                 div()
-                    .px(px(2.0))
-                    .rounded(px(2.0))
+                    .px(theme::s(3.0))
+                    .rounded(theme::s(3.0))
                     .when(!self.multiline, |el| el.whitespace_nowrap())
                     .bg(theme::selection_tint())
                     .text_color(theme::ink_bright())
@@ -382,7 +382,7 @@ impl Render for TextInput {
                         el.child(
                             div()
                                 .w(px(1.5))
-                                .h(px(14.0))
+                                .h(theme::s(14.0))
                                 .flex_shrink_0()
                                 .bg(theme::terminal_cursor()),
                         )

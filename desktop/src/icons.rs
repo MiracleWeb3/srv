@@ -24,7 +24,12 @@ pub const LAYOUT_PANEL_OFF: &str = "icons/layout-panel-off.svg";
 pub const LAYOUT_SIDEBAR_RIGHT: &str = "icons/layout-sidebar-right.svg";
 pub const LAYOUT_SIDEBAR_RIGHT_OFF: &str = "icons/layout-sidebar-right-off.svg";
 pub const FOLDER: &str = "icons/folder.svg";
+pub const FOLDER_OPENED: &str = "icons/folder-opened.svg";
+pub const COLLAPSE_ALL: &str = "icons/collapse-all.svg";
 pub const FILE: &str = "icons/file.svg";
+pub const FILE_CODE: &str = "icons/file-code.svg";
+pub const FILE_MEDIA: &str = "icons/file-media.svg";
+pub const CHECK: &str = "icons/check.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const REFRESH: &str = "icons/refresh.svg";
 pub const CLOUD_UPLOAD: &str = "icons/cloud-upload.svg";
@@ -58,7 +63,12 @@ pub const ALL_ICONS: &[&str] = &[
     LAYOUT_SIDEBAR_RIGHT,
     LAYOUT_SIDEBAR_RIGHT_OFF,
     FOLDER,
+    FOLDER_OPENED,
+    COLLAPSE_ALL,
     FILE,
+    FILE_CODE,
+    FILE_MEDIA,
+    CHECK,
     ARROW_UP,
     REFRESH,
     CLOUD_UPLOAD,
@@ -74,10 +84,11 @@ pub const ALL_ICONS: &[&str] = &[
 ];
 
 pub fn icon(path: &'static str, size_px: f32, color: Rgba) -> Svg {
+    let sz = px(crate::theme::sf(size_px));
     svg()
         .path(path)
-        .w(px(size_px))
-        .h(px(size_px))
+        .w(sz)
+        .h(sz)
         .flex_shrink_0()
         .text_color(color)
 }
@@ -200,10 +211,41 @@ pub fn lookup_svg(path: &str) -> Option<&'static [u8]> {
   <path fill-rule="evenodd" clip-rule="evenodd" d="M1.5 2.5L2 2h4.2l.35.15L7.9 3.5H14l.5.5v9l-.5.5H2l-.5-.5v-10zm1 .5v9.5h11v-8H7.7l-.35-.15L6 3H2.5z"/>
 </svg>"##,
         ),
+        // Codicon: folder-opened
+        FOLDER_OPENED => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M1.5 2.5L2 2h4.2l.35.15L7.9 3.5H14l.5.5v2.5h-1V4.5H7.7l-.35-.15L6 3H2.5v3.5h12l.48.62-1.5 6-.48.38H2l-.48-.38-1-5.5L1 7h.5V2.5zm.62 5.5l.82 4.5h9.68l1.12-4.5H2.12z"/>
+</svg>"##,
+        ),
+        // Codicon: collapse-all
+        COLLAPSE_ALL => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M9 9H4v1h5V9z"/>
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M5 3l1-1h7l1 1v7l-1 1h-2v2l-1 1H3l-1-1V6l1-1h2V3zm1 2h4l1 1v4h2V3H6v2zm4 1H3v7h7V6z"/>
+</svg>"##,
+        ),
         // Codicon: file
         FILE => Some(
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
   <path fill-rule="evenodd" clip-rule="evenodd" d="M13.71 4.29l-3-3L10 1H4L3 2v12l1 1h9l1-1V5l-.29-.71zM13 14H4V2h5v4h4v8zm-3-9V2.41L12.59 5H10z"/>
+</svg>"##,
+        ),
+        // Codicon: file-code
+        FILE_CODE => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M13.71 4.29l-3-3L10 1H4L3 2v12l1 1h9l1-1V5l-.29-.71zM13 14H4V2h5v4h4v8zm-3-9V2.41L12.59 5H10zM6.85 8.15L5 10l1.85 1.85-.7.7L3.6 10l2.55-2.55.7.7zm2.3 0l.7-.7L12.4 10l-2.55 2.55-.7-.7L11 10 9.15 8.15z"/>
+</svg>"##,
+        ),
+        // Codicon: file-media
+        FILE_MEDIA => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M1.5 2h13l.5.5v11l-.5.5h-13l-.5-.5v-11l.5-.5zM2 3v10h12V3H2zm3.5 2a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM3 12l2.5-3 2 2 2.5-3.5L13 12H3z"/>
+</svg>"##,
+        ),
+        // Codicon: check
+        CHECK => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M14.431 3.323l-8.47 10-.79-.036-3.35-4.77.818-.574 2.978 4.24 8.051-9.506.763.646z"/>
 </svg>"##,
         ),
         // Codicon: arrow-up

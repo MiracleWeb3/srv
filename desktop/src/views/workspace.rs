@@ -1,10 +1,11 @@
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, SharedString, Window,
+    div, prelude::*, px, Animation, AnimationExt, AnyElement, App, Context, Entity, FocusHandle,
+    Focusable, KeyDownEvent, MouseButton, SharedString, Window,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -26,11 +27,12 @@ use crate::views::access::{
     self, AccessAction, AccessModalAction, AccessModalState,
 };
 use crate::views::editor_pane::EditorPane;
+use crate::views::file_tree::FileTreeState;
 use crate::views::files_drawer::{self, FilesDrawerState};
 use crate::views::onboard::{self, OnboardState};
 use crate::views::palette::{self, PaletteAction, PaletteItem, PaletteState};
 use crate::views::settings_view::{self, SettingsAction};
-use crate::views::sidebar::{self, SidebarProps, SidebarSection};
+use crate::views::sidebar::{self, SidebarAction, SidebarProps, SidebarSection};
 use crate::views::terminal_pane::TerminalPane;
 use crate::views::text_input::TextInput;
 
@@ -93,13 +95,19 @@ impl OpenTab {
         }
     }
 
-    fn apply_settings(&self, s: &DesktopSettings, cx: &mut App) {
+    fn apply_settings(&self, s: &DesktopSettings, theme_changed: bool, cx: &mut App) {
         match &self.kind {
             TabKind::Terminal { pane, .. } => pane.update(cx, |p, cx| {
-                p.set_font(px(s.terminal_font_size), s.terminal_font_family.clone(), cx)
+                p.set_font(px(s.terminal_font_size), s.terminal_font_family.clone(), cx);
+                if theme_changed {
+                    p.refresh_theme(cx);
+                }
             }),
             TabKind::Editor { pane, .. } => pane.update(cx, |p, cx| {
-                p.set_font(px(s.editor_font_size), s.editor_font_family.clone(), cx)
+                p.set_font(px(s.editor_font_size), s.editor_font_family.clone(), cx);
+                if theme_changed {
+                    cx.notify();
+                }
             }),
         }
     }
@@ -164,9 +172,16 @@ pub struct Workspace {
     composer_open: bool,
     composer_input: Entity<TextInput>,
 
+    file_tree: FileTreeState,
     files_drawer: FilesDrawerState,
     palette: PaletteState,
     onboard: OnboardState,
+
+    view_anim_seq: u64,
+    sidebar_anim_seq: u64,
+    drawer_anim_seq: u64,
+    composer_anim_seq: u64,
+    tab_anim_seq: u64,
 
     access_server: String,
     access_modal: AccessModalState,
@@ -252,6 +267,7 @@ impl Workspace {
         let root_focus = cx.focus_handle();
         let settings_path = settings::default_path();
         let desktop_settings = settings::load_or_default(&settings_path);
+        theme::apply_settings(&desktop_settings);
         let (transfer_tx, mut transfer_rx) = mpsc::unbounded_channel::<TransferUpdate>();
 
         let mut ws = Self {
@@ -287,9 +303,15 @@ impl Workspace {
             update_status: UpdateStatus::Idle,
             composer_open: false,
             composer_input,
+            file_tree: FileTreeState::default(),
             files_drawer,
             palette,
             onboard,
+            view_anim_seq: 0,
+            sidebar_anim_seq: 0,
+            drawer_anim_seq: 0,
+            composer_anim_seq: 0,
+            tab_anim_seq: 0,
             access_server,
             access_modal,
             invite_modal: None,
@@ -302,7 +324,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             while let Some(upd) = transfer_rx.recv().await {
                 let alive = this.update(cx, |ws, cx| {
-                    let mut finished_upload = false;
+                    let mut finished_upload_dir: Option<String> = None;
                     if let Some(item) = ws.transfers.iter_mut().find(|t| t.id == upd.id) {
                         if let Some(tr) = upd.transport {
                             item.transport = tr;
@@ -314,20 +336,30 @@ impl Workspace {
                             && upd.state == TransferState::Done
                             && item.direction == TransferDir::Upload
                         {
-                            finished_upload = true;
+                            let parent = item
+                                .remote_path
+                                .rsplit_once('/')
+                                .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                                .unwrap_or("~")
+                                .to_string();
+                            finished_upload_dir = Some(parent);
                         }
                         item.state = upd.state;
                         item.error = upd.error;
                     }
-                    if finished_upload {
-                        let cur_dir = ws
-                            .files_drawer
-                            .listing
-                            .as_ref()
-                            .map(|l| l.path.clone())
-                            .unwrap_or_else(|| "~".into());
-                        let host = ws.active_server.clone();
-                        ws.load_files(&host, &cur_dir, cx);
+                    if let Some(up_dir) = finished_upload_dir {
+                        let host = ws
+                            .active_session_info(cx)
+                            .map(|(h, _, _)| h)
+                            .unwrap_or_else(|| ws.active_server.clone());
+                        if up_dir == ws.file_tree.root_path {
+                            ws.load_tree_root(&host, &up_dir, cx);
+                        } else {
+                            ws.load_tree_dir(&host, &up_dir, cx);
+                        }
+                        if ws.files_drawer.open {
+                            ws.load_files(&host, &up_dir, cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -348,7 +380,7 @@ impl Workspace {
                 .server_by_host(&host)
                 .map(|s| s.default_dir())
                 .unwrap_or_else(|| "~".into());
-            ws.load_files(&host, &dir, cx);
+            ws.load_tree_root(&host, &dir, cx);
         }
         ws.root_focus.focus(window);
         ws
@@ -579,11 +611,40 @@ impl Workspace {
             .and_then(|t| t.editor_pane())
     }
 
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.sidebar_anim_seq = self.sidebar_anim_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn toggle_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_open = !self.composer_open;
+        self.composer_anim_seq = self.composer_anim_seq.wrapping_add(1);
+        if self.composer_open {
+            self.composer_input.read(cx).focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
     fn save_and_apply_settings(&mut self, cx: &mut Context<Self>) {
+        let prev_theme = theme::current_theme();
         self.settings.clamp();
+        theme::apply_settings(&self.settings);
+        let theme_changed = theme::current_theme() != prev_theme;
+        if theme_changed {
+            self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+        }
         let _ = settings::save_atomic(&self.settings_path, &self.settings);
         for tab in &self.open_tabs {
-            tab.apply_settings(&self.settings, cx);
+            tab.apply_settings(&self.settings, theme_changed, cx);
         }
         cx.notify();
     }
@@ -610,6 +671,7 @@ impl Workspace {
 
     fn handle_settings_action(&mut self, act: SettingsAction, cx: &mut Context<Self>) {
         match act {
+            SettingsAction::SetTheme(t) => self.settings.theme = t,
             SettingsAction::UiScaleDelta(d) => self.settings.ui_scale += d,
             SettingsAction::UiScaleReset => self.settings.ui_scale = 0.92,
             SettingsAction::TerminalSizeDelta(d) => self.settings.terminal_font_size += d,
@@ -619,9 +681,9 @@ impl Workspace {
             SettingsAction::SetUiFont(f) => self.settings.ui_font_family = f,
             SettingsAction::ToggleShowFilesInExplorer => {
                 self.settings.show_files_in_explorer = !self.settings.show_files_in_explorer;
-                if self.settings.show_files_in_explorer && self.files_drawer.listing.is_none() {
+                if self.settings.show_files_in_explorer && self.file_tree.root_path.is_empty() {
                     let host = self.active_server.clone();
-                    self.load_files(&host, "~", cx);
+                    self.load_tree_root(&host, "~", cx);
                 }
             }
             SettingsAction::SetTransferStreams(n) => self.settings.transfer_streams = n,
@@ -644,8 +706,7 @@ impl Workspace {
                 return;
             }
             SettingsAction::Close => {
-                self.view_mode = ViewMode::Terminal;
-                cx.notify();
+                self.set_view_mode(ViewMode::Terminal, cx);
                 return;
             }
         }
@@ -884,9 +945,13 @@ impl Workspace {
             self.primary_tab_idx = Some(idx);
             self.active_pane_secondary = false;
         }
-        if self.files_drawer.open || self.settings.show_files_in_explorer {
+        if self.settings.show_files_in_explorer {
+            self.load_tree_root(server_host, &dir_for_files, cx);
+        }
+        if self.files_drawer.open {
             self.load_files(server_host, &dir_for_files, cx);
         }
+        self.tab_anim_seq = self.tab_anim_seq.wrapping_add(1);
         cx.notify();
     }
 
@@ -1034,6 +1099,7 @@ impl Workspace {
 
     fn toggle_files_drawer(&mut self, cx: &mut Context<Self>) {
         self.files_drawer.open = !self.files_drawer.open;
+        self.drawer_anim_seq = self.drawer_anim_seq.wrapping_add(1);
         if self.files_drawer.open {
             let (host, dir) = self
                 .active_session_info(cx)
@@ -1042,6 +1108,200 @@ impl Workspace {
             self.load_files(&host, &dir, cx);
         }
         cx.notify();
+    }
+
+    fn load_tree_root(&mut self, server_host: &str, path: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            self.file_tree.error = Some("Select an HTTPS node to browse files".into());
+            cx.notify();
+            return;
+        };
+        let host = server_host.to_string();
+        let req_path = path.to_string();
+        let hidden = self.file_tree.show_hidden;
+        self.file_tree.loading.insert(req_path.clone());
+        self.file_tree.error = None;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.list_files(&req_path, hidden).await.map_err(|e| e.to_string()));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    match res {
+                        Ok(listing) => {
+                            if ws.files_drawer.listing.is_none() {
+                                ws.files_drawer.listing = Some(listing.clone());
+                            }
+                            ws.file_tree.apply_root_listing(&host, listing);
+                        }
+                        Err(e) => {
+                            ws.file_tree.loading.clear();
+                            ws.file_tree.error = Some(e);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_tree_dir(&mut self, server_host: &str, dir_path: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            return;
+        };
+        let req_path = dir_path.to_string();
+        let hidden = self.file_tree.show_hidden;
+        self.file_tree.loading.insert(req_path.clone());
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let req_clone = req_path.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(
+                client
+                    .list_files(&req_clone, hidden)
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.file_tree.loading.remove(&req_path);
+                    match res {
+                        Ok(listing) => ws.file_tree.apply_child_listing(listing),
+                        Err(e) => ws.file_tree.error = Some(e),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_file_tree(&mut self, cx: &mut Context<Self>) {
+        let host = if !self.file_tree.server_host.is_empty() {
+            self.file_tree.server_host.clone()
+        } else {
+            self.active_session_info(cx)
+                .map(|(h, _, _)| h)
+                .unwrap_or_else(|| self.active_server.clone())
+        };
+        let root = if self.file_tree.root_path.is_empty() {
+            "~".to_string()
+        } else {
+            self.file_tree.root_path.clone()
+        };
+        let expanded_dirs: Vec<String> = self.file_tree.expanded.iter().cloned().collect();
+        self.load_tree_root(&host, &root, cx);
+        for d in expanded_dirs {
+            self.load_tree_dir(&host, &d, cx);
+        }
+    }
+
+    fn handle_sidebar_action(
+        &mut self,
+        action: SidebarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved_file_host = if !self.file_tree.server_host.is_empty()
+            && self.file_tree.server_host == self.active_server
+        {
+            self.file_tree.server_host.clone()
+        } else {
+            self.active_session_info(cx)
+                .map(|(h, _, _)| h)
+                .unwrap_or_else(|| self.active_server.clone())
+        };
+        match action {
+            SidebarAction::SelectServer(host) => {
+                self.active_server = host.clone();
+                self.set_view_mode(ViewMode::Terminal, cx);
+                if self.settings.show_files_in_explorer {
+                    self.file_tree.reset_for_server(&host);
+                    let dir = self
+                        .config
+                        .server_by_host(&host)
+                        .map(|s| s.default_dir())
+                        .unwrap_or_else(|| "~".into());
+                    self.load_tree_root(&host, &dir, cx);
+                }
+            }
+            SidebarAction::OpenOnboard => {
+                self.onboard.reset(cx);
+                self.onboard.open = true;
+                self.onboard.target_input.read(cx).focus_handle.focus(window);
+                cx.notify();
+            }
+            SidebarAction::OpenSession(sid) => {
+                let host = self.active_server.clone();
+                self.open_session_by_id(&host, &sid, window, cx);
+            }
+            SidebarAction::RenameSession(sid, cur) => {
+                let host = self.active_server.clone();
+                self.open_rename_modal(host, sid, cur, window, cx);
+            }
+            SidebarAction::CloseSession(sid) => {
+                let host = self.active_server.clone();
+                self.close_remote_session(host, sid, cx);
+            }
+            SidebarAction::NewSession => self.open_new_session_modal(window, cx),
+            SidebarAction::ToggleSection(sec) => {
+                match sec {
+                    SidebarSection::Servers => self.servers_expanded = !self.servers_expanded,
+                    SidebarSection::Personal => self.personal_expanded = !self.personal_expanded,
+                    SidebarSection::Team => self.team_expanded = !self.team_expanded,
+                    SidebarSection::Files => {
+                        self.files_expanded = !self.files_expanded;
+                        if self.files_expanded && self.file_tree.root_path.is_empty() {
+                            let host = self.active_server.clone();
+                            self.load_tree_root(&host, "~", cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            SidebarAction::ToggleTreeDir(path) => {
+                if self.file_tree.toggle_dir(&path) {
+                    self.load_tree_dir(&resolved_file_host, &path, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            SidebarAction::SetTreeRoot(path) => {
+                self.load_tree_root(&resolved_file_host, &path, cx);
+            }
+            SidebarAction::RefreshTree => self.refresh_file_tree(cx),
+            SidebarAction::CollapseAllTree => {
+                self.file_tree.collapse_all();
+                cx.notify();
+            }
+            SidebarAction::ToggleTreeHidden => {
+                self.file_tree.show_hidden = !self.file_tree.show_hidden;
+                self.file_tree.children.clear();
+                self.refresh_file_tree(cx);
+            }
+            SidebarAction::OpenFile(path, to_side) => {
+                self.file_tree.selected = Some(path.clone());
+                self.open_editor_tab(&resolved_file_host, path, to_side, window, cx);
+            }
+            SidebarAction::DownloadFile(path) => {
+                self.start_file_download(&resolved_file_host, path, cx);
+            }
+            SidebarAction::InsertPath(path) => {
+                if let Some(pane) = self.active_pane() {
+                    pane.update(cx, |p, cx| p.insert_path(&path, cx));
+                }
+            }
+            SidebarAction::DropFiles(paths, dir) => {
+                self.start_files_upload(&resolved_file_host, paths, dir, cx);
+            }
+        }
     }
 
     fn load_files(&mut self, server_host: &str, path: &str, cx: &mut Context<Self>) {
@@ -1962,22 +2222,17 @@ impl Workspace {
             }
             PaletteAction::ToggleSplit => self.toggle_split(cx),
             PaletteAction::ToggleFiles => self.toggle_files_drawer(cx),
-            PaletteAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteAction::ToggleAccess => {
-                self.view_mode = if self.view_mode == ViewMode::Access {
-                    ViewMode::Terminal
+                if self.view_mode == ViewMode::Access {
+                    self.set_view_mode(ViewMode::Terminal, cx);
                 } else {
                     self.access_server = self.active_server.clone();
                     self.refresh_grants(self.access_server.clone(), cx);
-                    ViewMode::Access
-                };
-            }
-            PaletteAction::ToggleComposer => {
-                self.composer_open = !self.composer_open;
-                if self.composer_open {
-                    self.composer_input.read(cx).focus_handle.focus(window);
+                    self.set_view_mode(ViewMode::Access, cx);
                 }
             }
+            PaletteAction::ToggleComposer => self.toggle_composer(window, cx),
             PaletteAction::PasteClipboard => {
                 if let Some(pane) = self.active_pane() {
                     pane.update(cx, |p, cx| p.paste_from_clipboard(cx));
@@ -2043,12 +2298,12 @@ impl Workspace {
         }
         if (mods.control || mods.platform) && !mods.alt && key == "," {
             cx.stop_propagation();
-            self.view_mode = if self.view_mode == ViewMode::Settings {
+            let next = if self.view_mode == ViewMode::Settings {
                 ViewMode::Terminal
             } else {
                 ViewMode::Settings
             };
-            cx.notify();
+            self.set_view_mode(next, cx);
             return;
         }
         if (mods.control || mods.platform) && !mods.alt && (key == "=" || key == "+") {
@@ -2086,17 +2341,12 @@ impl Workspace {
         }
         if (mods.control || mods.platform) && !mods.alt && key == "\\" {
             cx.stop_propagation();
-            self.sidebar_open = !self.sidebar_open;
-            cx.notify();
+            self.toggle_sidebar(cx);
             return;
         }
         if (mods.control || mods.platform) && mods.shift && key == "p" {
             cx.stop_propagation();
-            self.composer_open = !self.composer_open;
-            if self.composer_open {
-                self.composer_input.read(cx).focus_handle.focus(window);
-            }
-            cx.notify();
+            self.toggle_composer(window, cx);
             return;
         }
         if (mods.control || mods.platform) && !mods.alt && key == "n" {
@@ -2158,7 +2408,7 @@ impl Workspace {
             .count()
     }
 
-    /// 1:1 VS Code Dark Modern Title Bar (35px) with SRV logo, menubar, Command Center, and Layout Controls.
+    /// Scaled, rounded VS Code Title Bar with SRV logo, menubar, Command Center pill, and Layout Controls.
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_meta = self.active_session_info(cx);
         let cmd_center_label = match &active_meta {
@@ -2174,35 +2424,35 @@ impl Workspace {
         let in_access = self.view_mode == ViewMode::Access;
 
         div()
-            .h(px(35.0))
-            .px(px(10.0))
+            .h(theme::s(36.0))
+            .px(theme::s(10.0))
             .bg(theme::bg_rail())
             .border_b_1()
             .border_color(theme::border_subtle())
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(theme::s(10.0))
             .overflow_hidden()
-            // Left (flex_1, min_w keeps menubar unclipped down to 800px while staying balanced on wide screens)
+            // Left: Logo + Menubar
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(268.0))
+                    .min_w(theme::s(250.0))
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(theme::s(2.0))
                     .overflow_hidden()
                     .child(
                         div()
-                            .w(px(28.0))
-                            .h(px(24.0))
-                            .mr(px(4.0))
+                            .w(theme::s(28.0))
+                            .h(theme::s(24.0))
+                            .mr(theme::s(4.0))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(sidebar::render_srv_mark(17.0, theme::accent_link())),
+                            .child(sidebar::render_srv_mark(17.0, theme::accent())),
                     )
                     .child(menubar_item(
                         "New Session",
@@ -2221,26 +2471,25 @@ impl Workspace {
                         "Access",
                         cx.listener(|ws, _, _, cx| {
                             if ws.view_mode == ViewMode::Access {
-                                ws.view_mode = ViewMode::Terminal;
+                                ws.set_view_mode(ViewMode::Terminal, cx);
                             } else {
                                 ws.access_server = ws.active_server.clone();
                                 ws.refresh_grants(ws.access_server.clone(), cx);
-                                ws.view_mode = ViewMode::Access;
+                                ws.set_view_mode(ViewMode::Access, cx);
                             }
-                            cx.notify();
                         }),
                     )),
             )
-            // Center: Truly centered, responsive VS Code Command Center pill
+            // Center: Rounded VS Code Command Center pill
             .child(
                 div()
                     .id("vscode-command-center")
                     .flex_1()
-                    .min_w(px(150.0))
-                    .max_w(px(460.0))
-                    .h(px(22.0))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
+                    .min_w(theme::s(150.0))
+                    .max_w(theme::s(460.0))
+                    .h(theme::s(24.0))
+                    .px(theme::s(11.0))
+                    .rounded(theme::s(8.0))
                     .bg(theme::bg_surface())
                     .border_1()
                     .border_color(if self.palette.open {
@@ -2248,12 +2497,13 @@ impl Workspace {
                     } else {
                         theme::border_strong()
                     })
-                    .hover(|s| s.bg(theme::bg_elevated()))
+                    .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::border_widget()))
+                    .active(|s| s.opacity(0.84))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.0))
+                    .gap(theme::s(6.0))
                     .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2267,31 +2517,31 @@ impl Workspace {
                         div()
                             .min_w_0()
                             .whitespace_nowrap()
-                            .text_size(px(12.0))
+                            .text_size(theme::st(12.0))
                             .text_color(theme::ink_primary())
                             .overflow_hidden()
                             .child(SharedString::from(cmd_center_label)),
                     )
                     .child(
                         div()
-                            .ml(px(4.0))
+                            .ml(theme::s(4.0))
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .font_family(theme::mono_font_family())
-                            .text_size(px(10.5))
+                            .text_size(theme::st(10.0))
                             .text_color(theme::ink_muted())
                             .child("Ctrl+K"),
                     ),
             )
-            // Right (flex_1 justify_end): Iconic VS Code Layout Controls
+            // Right: Layout Controls
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(120.0))
+                    .min_w(theme::s(120.0))
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(2.0))
+                    .gap(theme::s(2.0))
                     .child(titlebar_icon_btn(
                         if self.sidebar_open {
                             icons::LAYOUT_SIDEBAR_LEFT
@@ -2299,10 +2549,7 @@ impl Workspace {
                             icons::LAYOUT_SIDEBAR_LEFT_OFF
                         },
                         self.sidebar_open,
-                        cx.listener(|ws, _, _, cx| {
-                            ws.sidebar_open = !ws.sidebar_open;
-                            cx.notify();
-                        }),
+                        cx.listener(|ws, _, _, cx| ws.toggle_sidebar(cx)),
                     ))
                     .child(titlebar_icon_btn(
                         if self.composer_open {
@@ -2311,13 +2558,7 @@ impl Workspace {
                             icons::LAYOUT_PANEL_OFF
                         },
                         self.composer_open,
-                        cx.listener(|ws, _, window, cx| {
-                            ws.composer_open = !ws.composer_open;
-                            if ws.composer_open {
-                                ws.composer_input.read(cx).focus_handle.focus(window);
-                            }
-                            cx.notify();
-                        }),
+                        cx.listener(|ws, _, window, cx| ws.toggle_composer(window, cx)),
                     ))
                     .child(titlebar_icon_btn(
                         if self.files_drawer.open && !in_access {
@@ -2327,15 +2568,15 @@ impl Workspace {
                         },
                         self.files_drawer.open && !in_access,
                         cx.listener(|ws, _, _, cx| {
-                            ws.view_mode = ViewMode::Terminal;
+                            ws.set_view_mode(ViewMode::Terminal, cx);
                             ws.toggle_files_drawer(cx);
                         }),
                     ))
                     .child(
                         div()
                             .w(px(1.0))
-                            .h(px(14.0))
-                            .mx(px(4.0))
+                            .h(theme::s(14.0))
+                            .mx(theme::s(4.0))
                             .flex_shrink_0()
                             .bg(theme::border_subtle()),
                     )
@@ -2343,16 +2584,17 @@ impl Workspace {
                         icons::SPLIT_HORIZONTAL,
                         self.split_enabled && !in_access,
                         cx.listener(|ws, _, _, cx| {
-                            ws.view_mode = ViewMode::Terminal;
+                            ws.set_view_mode(ViewMode::Terminal, cx);
                             ws.toggle_split(cx);
                         }),
                     )),
             )
     }
 
-    /// 1:1 VS Code Dark Modern Activity Bar (48px) with 2px left #0078D4 active bar & badges.
+    /// Scaled VS Code Activity Bar with rounded active pill & left accent indicator.
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let in_access = self.view_mode == ViewMode::Access;
+        let in_settings = self.view_mode == ViewMode::Settings;
         let waiting_cnt = self.waiting_sessions_count();
         let grants_cnt = self
             .grants_by_server
@@ -2361,11 +2603,12 @@ impl Workspace {
             .unwrap_or(0);
 
         div()
-            .w(px(48.0))
+            .w(theme::s(48.0))
             .h_full()
             .bg(theme::bg_rail())
             .border_r_1()
             .border_color(theme::border_subtle())
+            .py(theme::s(4.0))
             .flex()
             .flex_col()
             .justify_between()
@@ -2376,10 +2619,11 @@ impl Workspace {
                     .w_full()
                     .flex()
                     .flex_col()
+                    .gap(theme::s(2.0))
                     .child(activity_bar_item(
                         "act-explorer",
                         icons::TERMINAL,
-                        !in_access && self.sidebar_open,
+                        !in_access && !in_settings && self.sidebar_open,
                         if waiting_cnt > 0 {
                             Some(waiting_cnt)
                         } else {
@@ -2387,21 +2631,22 @@ impl Workspace {
                         },
                         cx.listener(|ws, _, _, cx| {
                             if ws.view_mode != ViewMode::Terminal {
-                                ws.view_mode = ViewMode::Terminal;
-                                ws.sidebar_open = true;
+                                ws.set_view_mode(ViewMode::Terminal, cx);
+                                if !ws.sidebar_open {
+                                    ws.toggle_sidebar(cx);
+                                }
                             } else {
-                                ws.sidebar_open = !ws.sidebar_open;
+                                ws.toggle_sidebar(cx);
                             }
-                            cx.notify();
                         }),
                     ))
                     .child(activity_bar_item(
                         "act-files",
                         icons::FILES,
-                        !in_access && self.files_drawer.open,
+                        !in_access && !in_settings && self.files_drawer.open,
                         None,
                         cx.listener(|ws, _, _, cx| {
-                            ws.view_mode = ViewMode::Terminal;
+                            ws.set_view_mode(ViewMode::Terminal, cx);
                             ws.toggle_files_drawer(cx);
                         }),
                     ))
@@ -2423,23 +2668,22 @@ impl Workspace {
                         },
                         cx.listener(|ws, _, _, cx| {
                             if ws.view_mode == ViewMode::Access {
-                                ws.view_mode = ViewMode::Terminal;
+                                ws.set_view_mode(ViewMode::Terminal, cx);
                             } else {
                                 ws.access_server = ws.active_server.clone();
                                 ws.refresh_grants(ws.access_server.clone(), cx);
-                                ws.view_mode = ViewMode::Access;
+                                ws.set_view_mode(ViewMode::Access, cx);
                             }
-                            cx.notify();
                         }),
                     )),
             )
-            // Bottom utility icons (New Session + Add Server + Settings Gear 1:1 VS Code)
+            // Bottom utility icons
             .child(
                 div()
                     .w_full()
-                    .pb(px(4.0))
                     .flex()
                     .flex_col()
+                    .gap(theme::s(2.0))
                     .child(activity_bar_item(
                         "act-new-session",
                         icons::ADD,
@@ -2462,31 +2706,31 @@ impl Workspace {
                     .child(activity_bar_item(
                         "act-settings",
                         icons::SETTINGS_GEAR,
-                        self.view_mode == ViewMode::Settings,
+                        in_settings,
                         None,
                         cx.listener(|ws, _, _, cx| {
-                            ws.view_mode = if ws.view_mode == ViewMode::Settings {
+                            let next = if ws.view_mode == ViewMode::Settings {
                                 ViewMode::Terminal
                             } else {
                                 ViewMode::Settings
                             };
-                            cx.notify();
+                            ws.set_view_mode(next, cx);
                         }),
                     )),
             )
     }
 
-    /// 1:1 VS Code Editor Tab Strip (35px, flush square tabs, #1F1F1F active w/ 2px top #0078D4 bar & seamless bottom merge).
+    /// Scaled VS Code Tab Strip with rounded top corners & animated active top bar.
     fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_idx = self.active_tab_index();
+        let tab_seq = self.tab_anim_seq;
         div()
-            .h(px(35.0))
+            .h(theme::s(36.0))
             .bg(theme::bg_rail())
             .flex()
             .items_center()
             .justify_between()
             .overflow_hidden()
-            // Left: flush square VS Code editor tabs + trailing bordered spacer
             .child(
                 div()
                     .flex_1()
@@ -2522,27 +2766,27 @@ impl Workspace {
                                 } else {
                                     None
                                 };
-                                (icons::FILE, dot, ed.file_name(), ed.dirty)
+                                (icons::FILE_CODE, dot, ed.file_name(), ed.dirty)
                             }
                         };
                         div()
                             .id(SharedString::from(format!("tab-{idx}")))
                             .relative()
                             .h_full()
-                            .px(px(12.0))
+                            .px(theme::s(12.0))
+                            .rounded_t(theme::s(6.0))
                             .bg(if is_active {
                                 theme::bg_canvas()
                             } else {
                                 theme::bg_rail()
                             })
                             .border_r_1()
-                            // Only inactive tabs get a bottom border; active tab merges seamlessly into #1F1F1F
                             .when(!is_active, |el| el.border_b_1())
                             .border_color(theme::border_subtle())
                             .hover(|s| s.bg(theme::bg_canvas()))
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
+                            .gap(theme::s(7.0))
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2553,6 +2797,7 @@ impl Workspace {
                                     } else {
                                         ws.primary_tab_idx = Some(idx);
                                     }
+                                    ws.tab_anim_seq = ws.tab_anim_seq.wrapping_add(1);
                                     if let Some(tab) = ws.open_tabs.get(idx) {
                                         tab.focus(window, cx);
                                     }
@@ -2566,16 +2811,22 @@ impl Workspace {
                                     ws.close_tab(idx, cx);
                                 }),
                             )
-                            // Iconic VS Code 2px top blue active tab indicator (subtle indicator for other visible split tab)
                             .when(is_active, |el| {
                                 el.child(
                                     div()
                                         .absolute()
                                         .top_0()
-                                        .left_0()
-                                        .right_0()
-                                        .h(px(2.0))
-                                        .bg(theme::accent()),
+                                        .left(theme::s(6.0))
+                                        .right(theme::s(6.0))
+                                        .h(px(2.5))
+                                        .rounded_b(px(2.0))
+                                        .bg(theme::accent())
+                                        .with_animation(
+                                            SharedString::from(format!("tab-bar-{idx}-{tab_seq}")),
+                                            Animation::new(Duration::from_millis(160))
+                                                .with_easing(theme::ease_out_cubic),
+                                            |bar, d| bar.opacity(0.2 + 0.8 * d),
+                                        ),
                                 )
                             })
                             .when(is_visible_other, |el| {
@@ -2583,8 +2834,8 @@ impl Workspace {
                                     div()
                                         .absolute()
                                         .top_0()
-                                        .left_0()
-                                        .right_0()
+                                        .left(theme::s(6.0))
+                                        .right(theme::s(6.0))
                                         .h(px(2.0))
                                         .bg(theme::border_widget()),
                                 )
@@ -2601,9 +2852,9 @@ impl Workspace {
                             .when_some(dot, |el, dot_color| {
                                 el.child(
                                     div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded(px(3.0))
+                                        .w(theme::s(6.0))
+                                        .h(theme::s(6.0))
+                                        .rounded(theme::s(3.0))
                                         .flex_shrink_0()
                                         .bg(dot_color),
                                 )
@@ -2611,7 +2862,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .whitespace_nowrap()
-                                    .text_size(px(12.0))
+                                    .text_size(theme::st(12.0))
                                     .text_color(if is_active {
                                         theme::ink_bright()
                                     } else {
@@ -2625,10 +2876,10 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .ml(px(4.0))
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(4.0))
+                                    .ml(theme::s(4.0))
+                                    .w(theme::s(20.0))
+                                    .h(theme::s(20.0))
+                                    .rounded(theme::s(5.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2642,7 +2893,7 @@ impl Workspace {
                                     )
                                     .child(icons::icon(
                                         icons::CLOSE,
-                                        13.0,
+                                        12.5,
                                         if is_active {
                                             theme::ink_primary()
                                         } else {
@@ -2651,7 +2902,6 @@ impl Workspace {
                                     )),
                             )
                     }))
-                    // Trailing filler carries the bottom border after the last tab
                     .child(
                         div()
                             .flex_1()
@@ -2660,16 +2910,16 @@ impl Workspace {
                             .border_color(theme::border_subtle()),
                     ),
             )
-            // Right: VS Code Editor Group Action Icons (+ New, Split Right, Paste Clipboard, Rename)
+            // Right: Editor Group Action Icons
             .child(
                 div()
                     .h_full()
-                    .px(px(8.0))
+                    .px(theme::s(8.0))
                     .border_b_1()
                     .border_color(theme::border_subtle())
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(theme::s(2.0))
                     .child(titlebar_icon_btn(
                         icons::ADD,
                         false,
@@ -2701,7 +2951,7 @@ impl Workspace {
             )
     }
 
-    /// 1:1 VS Code Breadcrumbs Bar (22px, #1F1F1F) for both Terminal & Live Code Editor tabs.
+    /// Scaled VS Code Breadcrumbs Bar for both Terminal & Live Code Editor tabs.
     fn render_breadcrumbs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(editor) = self.active_editor() {
             let ed = editor.read(cx);
@@ -2720,15 +2970,15 @@ impl Workspace {
 
             return Some(
                 div()
-                    .h(px(22.0))
-                    .px(px(12.0))
+                    .h(theme::s(24.0))
+                    .px(theme::s(12.0))
                     .bg(theme::bg_canvas())
                     .border_b_1()
                     .border_color(theme::border_subtle())
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(theme::s(8.0))
                     .overflow_hidden()
                     .child(
                         div()
@@ -2736,14 +2986,14 @@ impl Workspace {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(theme::s(5.0))
                             .overflow_hidden()
                             .child(icons::icon(icons::SERVER, 12.0, theme::ink_muted()))
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .text_size(px(11.0))
+                                    .text_size(theme::st(11.0))
                                     .text_color(theme::ink_secondary())
                                     .child(SharedString::from(host)),
                             )
@@ -2754,19 +3004,19 @@ impl Workspace {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .font_family(theme::mono_font_family())
-                                    .text_size(px(10.5))
+                                    .text_size(theme::st(10.5))
                                     .text_color(theme::ink_primary())
                                     .child(SharedString::from(path)),
                             )
                             .child(
                                 div()
-                                    .ml(px(4.0))
+                                    .ml(theme::s(4.0))
                                     .flex_shrink_0()
-                                    .px(px(5.0))
-                                    .rounded(px(2.0))
+                                    .px(theme::s(6.0))
+                                    .rounded(theme::s(4.0))
                                     .bg(theme::ready_tint())
                                     .font_family(theme::mono_font_family())
-                                    .text_size(px(9.5))
+                                    .text_size(theme::st(9.5))
                                     .text_color(theme::ready())
                                     .child(SharedString::from(format!("● {live_badge}"))),
                             )
@@ -2775,7 +3025,7 @@ impl Workspace {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(theme::mono_font_family())
-                                        .text_size(px(10.0))
+                                        .text_size(theme::st(10.0))
                                         .text_color(theme::diff_added_bar())
                                         .child(SharedString::from(format!("+{added}"))),
                                 )
@@ -2785,7 +3035,7 @@ impl Workspace {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(theme::mono_font_family())
-                                        .text_size(px(10.0))
+                                        .text_size(theme::st(10.0))
                                         .text_color(theme::diff_modified_bar())
                                         .child(SharedString::from(format!("~{modified}"))),
                                 )
@@ -2795,7 +3045,7 @@ impl Workspace {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(theme::mono_font_family())
-                                        .text_size(px(10.0))
+                                        .text_size(theme::st(10.0))
                                         .text_color(theme::diff_deleted_bar())
                                         .child(SharedString::from(format!("-{deleted}"))),
                                 )
@@ -2806,12 +3056,12 @@ impl Workspace {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(theme::s(4.0))
                             .child(
                                 div()
-                                    .h(px(18.0))
-                                    .px(px(6.0))
-                                    .rounded(px(3.0))
+                                    .h(theme::s(19.0))
+                                    .px(theme::s(7.0))
+                                    .rounded(theme::s(5.0))
                                     .bg(if follow {
                                         theme::bg_list_active()
                                     } else {
@@ -2822,7 +3072,7 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .font_family(theme::mono_font_family())
-                                    .text_size(px(10.0))
+                                    .text_size(theme::st(10.0))
                                     .text_color(if follow {
                                         theme::ink_bright()
                                     } else {
@@ -2845,9 +3095,9 @@ impl Workspace {
                             })
                             .child(
                                 div()
-                                    .h(px(18.0))
-                                    .px(px(7.0))
-                                    .rounded(px(3.0))
+                                    .h(theme::s(19.0))
+                                    .px(theme::s(8.0))
+                                    .rounded(theme::s(5.0))
                                     .bg(if dirty {
                                         theme::btn_primary_bg()
                                     } else {
@@ -2858,9 +3108,9 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .font_family(theme::mono_font_family())
-                                    .text_size(px(10.0))
+                                    .text_size(theme::st(10.0))
                                     .text_color(if dirty {
-                                        theme::ink_bright()
+                                        theme::btn_primary_fg()
                                     } else {
                                         theme::ink_muted()
                                     })
@@ -2883,31 +3133,30 @@ impl Workspace {
 
         Some(
             div()
-                .h(px(22.0))
-                .px(px(12.0))
+                .h(theme::s(24.0))
+                .px(theme::s(12.0))
                 .bg(theme::bg_canvas())
                 .border_b_1()
                 .border_color(theme::border_subtle())
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(theme::s(8.0))
                 .overflow_hidden()
-                // Left breadcrumb segments: server > dir > session
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(theme::s(4.0))
                         .overflow_hidden()
                         .child(icons::icon(icons::SERVER, 12.0, theme::ink_muted()))
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .text_size(px(11.5))
+                                .text_size(theme::st(11.0))
                                 .text_color(theme::ink_secondary())
                                 .child(SharedString::from(host)),
                         )
@@ -2917,7 +3166,7 @@ impl Workspace {
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .font_family(theme::mono_font_family())
-                                .text_size(px(11.0))
+                                .text_size(theme::st(10.5))
                                 .text_color(theme::ink_secondary())
                                 .child(SharedString::from(short_dir)),
                         )
@@ -2927,22 +3176,22 @@ impl Workspace {
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_size(px(11.5))
+                                .text_size(theme::st(11.0))
                                 .text_color(theme::ink_primary())
                                 .child(SharedString::from(title)),
                         )
                         .child(
                             div()
-                                .ml(px(6.0))
+                                .ml(theme::s(6.0))
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px(px(5.0))
-                                .rounded(px(2.0))
+                                .px(theme::s(6.0))
+                                .rounded(theme::s(4.0))
                                 .bg(theme::bg_rail())
                                 .border_1()
                                 .border_color(theme::border_subtle())
                                 .font_family(theme::mono_font_family())
-                                .text_size(px(10.0))
+                                .text_size(theme::st(9.5))
                                 .text_color(theme::ink_muted())
                                 .child(SharedString::from(agent)),
                         )
@@ -2952,19 +3201,18 @@ impl Workspace {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .font_family(theme::mono_font_family())
-                                    .text_size(px(10.0))
+                                    .text_size(theme::st(10.0))
                                     .text_color(theme::ink_muted())
                                     .child(SharedString::from(lat_str)),
                             )
                         }),
                 )
-                // Right subtle inline agent actions (zero bulky bottom bar!)
                 .child(
                     div()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
+                        .gap(theme::s(2.0))
                         .child(breadcrumb_action(
                             "/compact",
                             cx.listener(|ws, _, _, cx| ws.send_quick_action("/compact", cx)),
@@ -2986,7 +3234,7 @@ impl Workspace {
         )
     }
 
-    /// 1:1 VS Code Collapsible Bottom Panel (Prompt Composer) — occupies 0px when closed!
+    /// Collapsible Bottom Panel (Prompt Composer) with smooth slide entrance.
     fn render_bottom_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -2994,11 +3242,10 @@ impl Workspace {
             .bg(theme::bg_rail())
             .border_t_1()
             .border_color(theme::border_subtle())
-            // VS Code Panel Tab Header (32px)
             .child(
                 div()
-                    .h(px(32.0))
-                    .px(px(12.0))
+                    .h(theme::s(32.0))
+                    .px(theme::s(12.0))
                     .border_b_1()
                     .border_color(theme::border_subtle())
                     .flex()
@@ -3009,14 +3256,14 @@ impl Workspace {
                             .h_full()
                             .flex()
                             .items_center()
-                            .gap(px(16.0))
+                            .gap(theme::s(16.0))
                             .child(
                                 div()
                                     .relative()
                                     .h_full()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.0))
+                                    .text_size(theme::st(11.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::ink_bright())
                                     .child("PROMPT COMPOSER")
@@ -3026,14 +3273,15 @@ impl Workspace {
                                             .bottom_0()
                                             .left_0()
                                             .right_0()
-                                            .h(px(1.5))
+                                            .h(px(2.0))
+                                            .rounded_t(px(2.0))
                                             .bg(theme::accent()),
                                     ),
                             )
                             .child(
                                 div()
                                     .font_family(theme::mono_font_family())
-                                    .text_size(px(10.5))
+                                    .text_size(theme::st(10.0))
                                     .text_color(theme::ink_muted())
                                     .child("Enter to send · Shift+Enter newline · Ctrl+V image"),
                             ),
@@ -3042,7 +3290,7 @@ impl Workspace {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(2.0))
+                            .gap(theme::s(2.0))
                             .child(titlebar_icon_btn(
                                 icons::CLIPPY,
                                 false,
@@ -3055,31 +3303,27 @@ impl Workspace {
                             .child(titlebar_icon_btn(
                                 icons::CLOSE,
                                 false,
-                                cx.listener(|ws, _, _, cx| {
-                                    ws.composer_open = false;
-                                    cx.notify();
-                                }),
+                                cx.listener(|ws, _, window, cx| ws.toggle_composer(window, cx)),
                             )),
                     ),
             )
-            // Composer input + Send CTA
             .child(
                 div()
-                    .p(px(10.0))
+                    .p(theme::s(10.0))
                     .flex()
                     .items_end()
-                    .gap(px(8.0))
+                    .gap(theme::s(8.0))
                     .child(div().flex_1().child(self.composer_input.clone()))
                     .child(
                         div()
-                            .h(px(28.0))
-                            .px(px(14.0))
-                            .rounded(px(2.0))
+                            .h(theme::s(29.0))
+                            .px(theme::s(14.0))
+                            .rounded(theme::s(6.0))
                             .bg(theme::btn_primary_bg())
                             .hover(|s| s.bg(theme::btn_primary_hover()))
                             .flex()
                             .items_center()
-                            .text_size(px(12.5))
+                            .text_size(theme::st(12.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::btn_primary_fg())
                             .cursor_pointer()
@@ -3092,9 +3336,14 @@ impl Workspace {
                             .child("Send"),
                     ),
             )
+            .with_animation(
+                SharedString::from(format!("comp-anim-{}", self.composer_anim_seq)),
+                Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
+                |el, d| el.opacity(0.35 + 0.65 * d).pt(px((1.0 - d) * 10.0)),
+            )
     }
 
-    /// 1:1 VS Code Bottom Status Bar (22px) with iconic solid #0078D4 left Remote corner!
+    /// Scaled Bottom Status Bar with high-contrast Remote corner & live transfer HUD.
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let online = self
             .online_map
@@ -3130,19 +3379,22 @@ impl Workspace {
             let e = ed.read(cx);
             format!("Ln {}, Col {}", e.cursor_line + 1, e.cursor_col + 1)
         });
+        let theme_name = theme::current_theme().meta().name;
         let font_label = if editor_pos.is_some() {
             format!(
-                "{} {:.1}px",
-                self.settings.editor_font_family, self.settings.editor_font_size
+                "{} {:.1}px · {}",
+                self.settings.editor_font_family, self.settings.editor_font_size, theme_name
             )
         } else {
             format!(
-                "{} {:.1}px · UI {}%",
+                "{} {:.1}px · UI {}% · {}",
                 self.settings.terminal_font_family,
                 self.settings.terminal_font_size,
-                (self.settings.ui_scale * 100.0).round() as i32
+                (self.settings.ui_scale * 100.0).round() as i32,
+                theme_name
             )
         };
+        let any_running_xfer = self.transfers.iter().any(|t| t.state == TransferState::Running);
         let active_transfer_label = self
             .transfers
             .iter()
@@ -3182,7 +3434,7 @@ impl Workspace {
             });
 
         div()
-            .h(px(22.0))
+            .h(theme::s(24.0))
             .w_full()
             .bg(theme::bg_rail())
             .border_t_1()
@@ -3191,7 +3443,6 @@ impl Workspace {
             .items_center()
             .justify_between()
             .overflow_hidden()
-            // Left: Iconic VS Code Remote Window indicator (#0078D4) + connection & session info
             .child(
                 div()
                     .flex_1()
@@ -3204,13 +3455,14 @@ impl Workspace {
                         div()
                             .h_full()
                             .flex_shrink_0()
-                            .px(px(10.0))
+                            .px(theme::s(10.0))
+                            .rounded_r(theme::s(5.0))
                             .bg(theme::accent())
                             .hover(|s| s.bg(theme::accent_hover()))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(theme::s(5.0))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|ws, _, window, cx| {
@@ -3218,13 +3470,13 @@ impl Workspace {
                                     ws.open_palette(window, cx);
                                 }),
                             )
-                            .child(icons::icon(icons::REMOTE, 13.0, theme::ink_bright()))
+                            .child(icons::icon(icons::REMOTE, 13.0, theme::accent_fg()))
                             .child(
                                 div()
                                     .whitespace_nowrap()
-                                    .text_size(px(11.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::ink_bright())
+                                    .text_size(theme::st(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::accent_fg())
                                     .child(SharedString::from(remote_label)),
                             ),
                     )
@@ -3232,16 +3484,16 @@ impl Workspace {
                         div()
                             .h_full()
                             .flex_shrink_0()
-                            .px(px(8.0))
+                            .px(theme::s(8.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(theme::s(5.0))
                             .child(
                                 div()
-                                    .w(px(6.5))
-                                    .h(px(6.5))
-                                    .rounded(px(4.0))
+                                    .w(theme::s(6.5))
+                                    .h(theme::s(6.5))
+                                    .rounded(theme::s(4.0))
                                     .flex_shrink_0()
                                     .bg(if online {
                                         theme::ready()
@@ -3252,7 +3504,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .whitespace_nowrap()
-                                    .text_size(px(11.5))
+                                    .text_size(theme::st(11.0))
                                     .text_color(theme::ink_primary())
                                     .child(if online { "Connected" } else { "Connecting" }),
                             ),
@@ -3262,17 +3514,17 @@ impl Workspace {
                             div()
                                 .h_full()
                                 .min_w_0()
-                                .px(px(8.0))
+                                .px(theme::s(8.0))
                                 .hover(|s| s.bg(theme::bg_elevated()))
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(theme::s(5.0))
                                 .overflow_hidden()
                                 .child(icons::icon(icons::TERMINAL, 12.0, theme::ink_secondary()))
                                 .child(
                                     div()
                                         .whitespace_nowrap()
-                                        .text_size(px(11.5))
+                                        .text_size(theme::st(11.0))
                                         .text_color(theme::ink_primary())
                                         .child(SharedString::from(session_status)),
                                 ),
@@ -3283,26 +3535,26 @@ impl Workspace {
                             div()
                                 .h_full()
                                 .flex_shrink_0()
-                                .px(px(6.0))
+                                .px(theme::s(6.0))
                                 .flex()
                                 .items_center()
                                 .whitespace_nowrap()
                                 .font_family(theme::mono_font_family())
-                                .text_size(px(11.0))
+                                .text_size(theme::st(10.5))
                                 .text_color(theme::ink_secondary())
                                 .child(SharedString::from(latency_label)),
                         )
                     }),
             )
-            // Right: Host Telemetry + Panel/Files quick status items + Notification bell
+            // Right status items
             .child(
                 div()
                     .flex_shrink_0()
                     .h_full()
-                    .pr(px(8.0))
+                    .pr(theme::s(8.0))
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(theme::s(2.0))
                     .when_some(
                         match &self.update_status {
                             UpdateStatus::Applied { .. } => Some("Update ready — Restart"),
@@ -3312,7 +3564,7 @@ impl Workspace {
                             el.child(
                                 div()
                                     .h_full()
-                                    .px(px(8.0))
+                                    .px(theme::s(8.0))
                                     .bg(theme::ready_tint())
                                     .hover(|s| s.bg(theme::bg_elevated()))
                                     .cursor_pointer()
@@ -3320,7 +3572,7 @@ impl Workspace {
                                     .items_center()
                                     .whitespace_nowrap()
                                     .font_family(theme::mono_font_family())
-                                    .text_size(px(10.0))
+                                    .text_size(theme::st(10.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::ready())
                                     .on_mouse_down(
@@ -3338,44 +3590,53 @@ impl Workspace {
                         },
                     )
                     .when_some(active_transfer_label, |el, xfer_txt| {
-                        el.child(
-                            div()
-                                .h_full()
-                                .px(px(8.0))
-                                .bg(if self.transfers_open {
-                                    theme::bg_list_active()
-                                } else {
-                                    theme::bg_rail()
-                                })
-                                .hover(|s| s.bg(theme::bg_elevated()))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .font_family(theme::mono_font_family())
-                                .text_size(px(10.0))
-                                .text_color(theme::ready())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|ws, _, _, cx| {
-                                        cx.stop_propagation();
-                                        ws.transfers_open = !ws.transfers_open;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(SharedString::from(xfer_txt)),
-                        )
+                        let pill = div()
+                            .h_full()
+                            .px(theme::s(8.0))
+                            .bg(if self.transfers_open {
+                                theme::bg_list_active()
+                            } else {
+                                theme::bg_rail()
+                            })
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(10.0))
+                            .text_color(theme::ready())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.transfers_open = !ws.transfers_open;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(SharedString::from(xfer_txt));
+                        if any_running_xfer {
+                            el.child(pill.with_animation(
+                                "xfer-live-pulse",
+                                Animation::new(Duration::from_millis(950))
+                                    .repeat()
+                                    .with_easing(gpui::pulsating_between(0.65, 1.0)),
+                                |p, d| p.opacity(d),
+                            ))
+                        } else {
+                            el.child(pill)
+                        }
                     })
                     .when_some(editor_pos, |el, pos| {
                         el.child(
                             div()
                                 .h_full()
-                                .px(px(7.0))
+                                .px(theme::s(7.0))
                                 .flex()
                                 .items_center()
                                 .whitespace_nowrap()
                                 .font_family(theme::mono_font_family())
-                                .text_size(px(10.5))
+                                .text_size(theme::st(10.5))
                                 .text_color(theme::ink_primary())
                                 .child(SharedString::from(pos)),
                         )
@@ -3383,25 +3644,25 @@ impl Workspace {
                     .child(
                         div()
                             .h_full()
-                            .px(px(7.0))
+                            .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .whitespace_nowrap()
                             .font_family(theme::mono_font_family())
-                            .text_size(px(10.0))
+                            .text_size(theme::st(10.0))
                             .text_color(theme::ink_secondary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|ws, _, _, cx| {
                                     cx.stop_propagation();
-                                    ws.view_mode = if ws.view_mode == ViewMode::Settings {
+                                    let next = if ws.view_mode == ViewMode::Settings {
                                         ViewMode::Terminal
                                     } else {
                                         ViewMode::Settings
                                     };
-                                    cx.notify();
+                                    ws.set_view_mode(next, cx);
                                 }),
                             )
                             .child(SharedString::from(font_label)),
@@ -3410,12 +3671,12 @@ impl Workspace {
                         el.child(
                             div()
                                 .h_full()
-                                .px(px(8.0))
+                                .px(theme::s(8.0))
                                 .flex()
                                 .items_center()
                                 .whitespace_nowrap()
                                 .font_family(theme::mono_font_family())
-                                .text_size(px(10.5))
+                                .text_size(theme::st(10.0))
                                 .text_color(theme::ink_secondary())
                                 .child(SharedString::from(telemetry_text)),
                         )
@@ -3423,13 +3684,13 @@ impl Workspace {
                     .child(
                         div()
                             .h_full()
-                            .px(px(7.0))
+                            .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .whitespace_nowrap()
-                            .text_size(px(11.5))
+                            .text_size(theme::st(11.0))
                             .text_color(if self.composer_open {
                                 theme::ink_bright()
                             } else {
@@ -3439,11 +3700,7 @@ impl Workspace {
                                 MouseButton::Left,
                                 cx.listener(|ws, _, window, cx| {
                                     cx.stop_propagation();
-                                    ws.composer_open = !ws.composer_open;
-                                    if ws.composer_open {
-                                        ws.composer_input.read(cx).focus_handle.focus(window);
-                                    }
-                                    cx.notify();
+                                    ws.toggle_composer(window, cx);
                                 }),
                             )
                             .child("Composer"),
@@ -3451,12 +3708,12 @@ impl Workspace {
                     .child(
                         div()
                             .h_full()
-                            .px(px(7.0))
+                            .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(theme::s(4.0))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|ws, _, window, cx| {
@@ -3476,7 +3733,7 @@ impl Workspace {
                             .when(waiting_cnt > 0, |el| {
                                 el.child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(theme::st(10.5))
                                         .text_color(theme::waiting())
                                         .child(SharedString::from(waiting_cnt.to_string())),
                                 )
@@ -3531,19 +3788,19 @@ impl Workspace {
             )
             .child(
                 div()
-                    .w(px(500.0))
+                    .w(theme::s(500.0))
                     .bg(theme::bg_canvas())
                     .border_1()
                     .border_color(theme::border_widget())
-                    .rounded(px(6.0))
+                    .rounded(theme::s(12.0))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .h(px(38.0))
-                            .px(px(14.0))
+                            .h(theme::s(40.0))
+                            .px(theme::s(16.0))
                             .bg(theme::bg_rail())
                             .border_b_1()
                             .border_color(theme::border_subtle())
@@ -3554,11 +3811,11 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(theme::s(8.0))
                                     .child(icons::icon(icons::TERMINAL, 15.0, theme::accent_link()))
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
+                                            .text_size(theme::st(13.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::ink_bright())
                                             .child(SharedString::from(format!(
@@ -3578,29 +3835,29 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .p(px(16.0))
+                            .p(theme::s(16.0))
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
+                            .gap(theme::s(12.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.0))
+                                    .gap(theme::s(5.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(theme::st(11.5))
                                             .text_color(theme::ink_secondary())
                                             .child("Agent / Shell Profile"),
                                     )
-                                    .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                                    .child(div().flex().flex_wrap().gap(theme::s(6.0)).children(
                                         agents.into_iter().map(|(id, name)| {
                                             let active = self.new_session_modal.selected_agent == id;
                                             let id_c = id.clone();
                                             div()
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(2.0))
+                                                .px(theme::s(10.0))
+                                                .py(theme::s(4.0))
+                                                .rounded(theme::s(6.0))
                                                 .bg(if active {
                                                     theme::bg_list_active()
                                                 } else {
@@ -3619,7 +3876,7 @@ impl Workspace {
                                                         s.bg(theme::bg_input_hover())
                                                     }
                                                 })
-                                                .text_size(px(12.0))
+                                                .text_size(theme::st(12.0))
                                                 .text_color(if active {
                                                     theme::ink_bright()
                                                 } else {
@@ -3642,27 +3899,27 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.0))
+                                    .gap(theme::s(5.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(theme::st(11.5))
                                             .text_color(theme::ink_secondary())
                                             .child("Working Directory"),
                                     )
                                     .child(self.new_session_modal.dir_input.clone())
-                                    .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                    .child(div().flex().flex_wrap().gap(theme::s(4.0)).children(
                                         quick_dirs.into_iter().map(|d| {
                                             let d_c = d.clone();
                                             div()
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(2.0))
+                                                .px(theme::s(7.0))
+                                                .py(theme::s(2.5))
+                                                .rounded(theme::s(5.0))
                                                 .bg(theme::bg_input())
                                                 .border_1()
                                                 .border_color(theme::border_strong())
                                                 .hover(|s| s.bg(theme::bg_input_hover()))
                                                 .font_family(theme::mono_font_family())
-                                                .text_size(px(11.0))
+                                                .text_size(theme::st(11.0))
                                                 .text_color(theme::ink_primary())
                                                 .cursor_pointer()
                                                 .on_mouse_down(
@@ -3682,10 +3939,10 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.0))
+                                    .gap(theme::s(5.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(theme::st(11.5))
                                             .text_color(theme::ink_secondary())
                                             .child("Session Name (optional)"),
                                     )
@@ -3694,13 +3951,13 @@ impl Workspace {
                             .when_some(self.new_session_modal.error.clone(), |el, err| {
                                 el.child(
                                     div()
-                                        .px(px(8.0))
-                                        .py(px(5.0))
-                                        .rounded(px(2.0))
+                                        .px(theme::s(8.0))
+                                        .py(theme::s(5.0))
+                                        .rounded(theme::s(6.0))
                                         .bg(theme::danger_tint())
                                         .border_1()
                                         .border_color(theme::danger())
-                                        .text_size(px(11.5))
+                                        .text_size(theme::st(11.5))
                                         .text_color(theme::danger())
                                         .child(SharedString::from(err)),
                                 )
@@ -3708,14 +3965,14 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .px(px(14.0))
-                            .py(px(10.0))
+                            .px(theme::s(16.0))
+                            .py(theme::s(10.0))
                             .border_t_1()
                             .border_color(theme::border_subtle())
                             .bg(theme::bg_rail())
                             .flex()
                             .justify_end()
-                            .gap(px(8.0))
+                            .gap(theme::s(8.0))
                             .child(secondary_btn(
                                 "Cancel",
                                 cx.listener(|ws, _, _, cx| {
@@ -3725,12 +3982,12 @@ impl Workspace {
                             ))
                             .child(
                                 div()
-                                    .px(px(14.0))
-                                    .py(px(5.0))
-                                    .rounded(px(2.0))
+                                    .px(theme::s(14.0))
+                                    .py(theme::s(5.0))
+                                    .rounded(theme::s(6.0))
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
-                                    .text_size(px(12.5))
+                                    .text_size(theme::st(12.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::btn_primary_fg())
                                     .cursor_pointer()
@@ -3746,6 +4003,11 @@ impl Workspace {
                                         "Launch Session"
                                     }),
                             ),
+                    )
+                    .with_animation(
+                        "new-sess-enter",
+                        Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
+                        |el, d| el.mt(px((1.0 - d) * 14.0)).opacity(0.4 + 0.6 * d),
                     ),
             )
             .into_any_element()
@@ -3769,19 +4031,19 @@ impl Workspace {
             )
             .child(
                 div()
-                    .w(px(420.0))
+                    .w(theme::s(420.0))
                     .bg(theme::bg_canvas())
                     .border_1()
                     .border_color(theme::border_widget())
-                    .rounded(px(6.0))
+                    .rounded(theme::s(12.0))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .h(px(36.0))
-                            .px(px(14.0))
+                            .h(theme::s(38.0))
+                            .px(theme::s(16.0))
                             .bg(theme::bg_rail())
                             .border_b_1()
                             .border_color(theme::border_subtle())
@@ -3790,7 +4052,7 @@ impl Workspace {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(theme::st(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::ink_bright())
                                     .child("Rename Session"),
@@ -3804,17 +4066,17 @@ impl Workspace {
                                 }),
                             )),
                     )
-                    .child(div().p(px(14.0)).child(self.rename_modal.input.clone()))
+                    .child(div().p(theme::s(14.0)).child(self.rename_modal.input.clone()))
                     .child(
                         div()
-                            .px(px(14.0))
-                            .py(px(10.0))
+                            .px(theme::s(16.0))
+                            .py(theme::s(10.0))
                             .bg(theme::bg_rail())
                             .border_t_1()
                             .border_color(theme::border_subtle())
                             .flex()
                             .justify_end()
-                            .gap(px(8.0))
+                            .gap(theme::s(8.0))
                             .child(secondary_btn(
                                 "Cancel",
                                 cx.listener(|ws, _, _, cx| {
@@ -3824,12 +4086,12 @@ impl Workspace {
                             ))
                             .child(
                                 div()
-                                    .px(px(14.0))
-                                    .py(px(5.0))
-                                    .rounded(px(2.0))
+                                    .px(theme::s(14.0))
+                                    .py(theme::s(5.0))
+                                    .rounded(theme::s(6.0))
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
-                                    .text_size(px(12.5))
+                                    .text_size(theme::st(12.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::btn_primary_fg())
                                     .cursor_pointer()
@@ -3839,6 +4101,11 @@ impl Workspace {
                                     )
                                     .child("Save"),
                             ),
+                    )
+                    .with_animation(
+                        "rename-enter",
+                        Animation::new(Duration::from_millis(150)).with_easing(theme::ease_out_cubic),
+                        |el, d| el.mt(px((1.0 - d) * 12.0)).opacity(0.4 + 0.6 * d),
                     ),
             )
             .into_any_element()
@@ -3861,110 +4128,10 @@ impl Render for Workspace {
 
         let ws_entity = cx.entity().clone();
 
-        // Sidebar callbacks
-        let e1 = ws_entity.clone();
-        let on_select_server = move |host: String, _w: &mut Window, cx: &mut App| {
-            e1.update(cx, |ws, cx| {
-                ws.active_server = host;
-                ws.view_mode = ViewMode::Terminal;
-                cx.notify();
-            });
-        };
-        let e2 = ws_entity.clone();
-        let on_open_onboard = move |w: &mut Window, cx: &mut App| {
-            e2.update(cx, |ws, cx| {
-                ws.onboard.reset(cx);
-                ws.onboard.open = true;
-                ws.onboard.target_input.read(cx).focus_handle.focus(w);
-                cx.notify();
-            });
-        };
-        let e3 = ws_entity.clone();
-        let on_open_session = move |sid: String, w: &mut Window, cx: &mut App| {
-            e3.update(cx, |ws, cx| {
-                let host = ws.active_server.clone();
-                ws.open_session_by_id(&host, &sid, w, cx);
-            });
-        };
-        let e4 = ws_entity.clone();
-        let on_rename_session = move |sid: String, cur: String, w: &mut Window, cx: &mut App| {
-            e4.update(cx, |ws, cx| {
-                let host = ws.active_server.clone();
-                ws.open_rename_modal(host, sid, cur, w, cx);
-            });
-        };
-        let e5 = ws_entity.clone();
-        let on_close_session = move |sid: String, _w: &mut Window, cx: &mut App| {
-            e5.update(cx, |ws, cx| {
-                let host = ws.active_server.clone();
-                ws.close_remote_session(host, sid, cx);
-            });
-        };
-        let e6 = ws_entity.clone();
-        let on_new_session = move |w: &mut Window, cx: &mut App| {
-            e6.update(cx, |ws, cx| ws.open_new_session_modal(w, cx));
-        };
-        let e7 = ws_entity.clone();
-        let on_toggle_section = move |sec: SidebarSection, _w: &mut Window, cx: &mut App| {
-            e7.update(cx, |ws, cx| {
-                match sec {
-                    SidebarSection::Servers => ws.servers_expanded = !ws.servers_expanded,
-                    SidebarSection::Personal => ws.personal_expanded = !ws.personal_expanded,
-                    SidebarSection::Team => ws.team_expanded = !ws.team_expanded,
-                    SidebarSection::Files => {
-                        ws.files_expanded = !ws.files_expanded;
-                        if ws.files_expanded && ws.files_drawer.listing.is_none() {
-                            let host = ws.active_server.clone();
-                            ws.load_files(&host, "~", cx);
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        };
-        let e8 = ws_entity.clone();
-        let on_sb_nav_dir = move |path: String, _w: &mut Window, cx: &mut App| {
-            e8.update(cx, |ws, cx| {
-                let host = ws
-                    .active_session_info(cx)
-                    .map(|(h, _, _)| h)
-                    .unwrap_or_else(|| ws.active_server.clone());
-                ws.load_files(&host, &path, cx);
-            });
-        };
-        let e9 = ws_entity.clone();
-        let on_sb_open_file = move |path: String, to_side: bool, w: &mut Window, cx: &mut App| {
-            e9.update(cx, |ws, cx| {
-                let host = ws
-                    .active_session_info(cx)
-                    .map(|(h, _, _)| h)
-                    .unwrap_or_else(|| ws.active_server.clone());
-                ws.open_editor_tab(&host, path, to_side, w, cx);
-            });
-        };
-        let e10 = ws_entity.clone();
-        let on_sb_download = move |path: String, _w: &mut Window, cx: &mut App| {
-            e10.update(cx, |ws, cx| {
-                let host = ws
-                    .active_session_info(cx)
-                    .map(|(h, _, _)| h)
-                    .unwrap_or_else(|| ws.active_server.clone());
-                ws.start_file_download(&host, path, cx);
-            });
-        };
-        let e11 = ws_entity.clone();
-        let on_sb_drop = move |paths: Vec<PathBuf>, dir: String, _w: &mut Window, cx: &mut App| {
-            e11.update(cx, |ws, cx| {
-                let host = ws
-                    .active_session_info(cx)
-                    .map(|(h, _, _)| h)
-                    .unwrap_or_else(|| ws.active_server.clone());
-                ws.start_files_upload(&host, paths, dir, cx);
-            });
-        };
-
-        let sidebar_el = if self.sidebar_open {
-            Some(sidebar::render_sidebar(
+        // Sidebar with single action handler + silky smooth width/opacity glide on toggle
+        let sb_ent = ws_entity.clone();
+        let sidebar_el = if self.sidebar_open || self.sidebar_anim_seq > 0 {
+            let inner = sidebar::render_sidebar(
                 SidebarProps {
                     servers: &self.config.servers,
                     active_server: &self.active_server,
@@ -3977,22 +4144,37 @@ impl Render for Workspace {
                     team_expanded: self.team_expanded,
                     show_files: self.settings.show_files_in_explorer,
                     files_expanded: self.files_expanded,
-                    files_loading: self.files_drawer.loading,
-                    files_listing: self.files_drawer.listing.as_ref(),
-                    ui_scale: self.settings.ui_scale,
+                    file_tree: &self.file_tree,
                 },
-                on_select_server,
-                on_open_onboard,
-                on_open_session,
-                on_rename_session,
-                on_close_session,
-                on_new_session,
-                on_toggle_section,
-                on_sb_nav_dir,
-                on_sb_open_file,
-                on_sb_download,
-                on_sb_drop,
-            ))
+                move |act, w, cx| {
+                    sb_ent.update(cx, |ws, cx| ws.handle_sidebar_action(act, w, cx));
+                },
+            );
+            let target_w = f32::from(theme::s(252.0));
+            let is_open = self.sidebar_open;
+            let seq = self.sidebar_anim_seq;
+            if seq == 0 {
+                Some(inner)
+            } else {
+                Some(
+                    div()
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(inner)
+                        .with_animation(
+                            SharedString::from(format!("sb-glide-{seq}")),
+                            Animation::new(Duration::from_millis(180))
+                                .with_easing(theme::ease_out_cubic),
+                            move |el, d| {
+                                let frac = if is_open { d } else { 1.0 - d };
+                                el.w(px((target_w * frac).round()))
+                                    .opacity(if is_open { 0.35 + 0.65 * d } else { 1.0 - d })
+                            },
+                        )
+                        .into_any_element(),
+                )
+            }
         } else {
             None
         };
@@ -4081,8 +4263,8 @@ impl Render for Workspace {
 
             let breadcrumbs = self.render_breadcrumbs(cx);
 
-            // Secondary Side Bar: Remote Files
-            let drawer_el = if self.files_drawer.open {
+            // Secondary Side Bar: Remote Files with smooth width glide
+            let drawer_el = if self.files_drawer.open || self.drawer_anim_seq > 0 {
                 let f1 = ws_entity.clone();
                 let f2 = ws_entity.clone();
                 let f_dl = ws_entity.clone();
@@ -4094,7 +4276,7 @@ impl Render for Workspace {
                 let f7 = ws_entity.clone();
                 let f8 = ws_entity.clone();
                 let f9 = ws_entity.clone();
-                Some(files_drawer::render_files_drawer(
+                let inner_drawer = files_drawer::render_files_drawer(
                     &self.files_drawer,
                     move |path, _, cx| {
                         f1.update(cx, |ws, cx| {
@@ -4190,12 +4372,34 @@ impl Render for Workspace {
                         });
                     },
                     move |_, cx| {
-                        f9.update(cx, |ws, cx| {
-                            ws.files_drawer.open = false;
-                            cx.notify();
-                        });
+                        f9.update(cx, |ws, cx| ws.toggle_files_drawer(cx));
                     },
-                ))
+                );
+                let target_w = f32::from(theme::s(272.0));
+                let is_open = self.files_drawer.open;
+                let dseq = self.drawer_anim_seq;
+                if dseq == 0 {
+                    Some(inner_drawer)
+                } else {
+                    Some(
+                        div()
+                            .h_full()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(inner_drawer)
+                            .with_animation(
+                                SharedString::from(format!("drawer-glide-{dseq}")),
+                                Animation::new(Duration::from_millis(180))
+                                    .with_easing(theme::ease_out_cubic),
+                                move |el, d| {
+                                    let frac = if is_open { d } else { 1.0 - d };
+                                    el.w(px((target_w * frac).round()))
+                                        .opacity(if is_open { 0.35 + 0.65 * d } else { 1.0 - d })
+                                },
+                            )
+                            .into_any_element(),
+                    )
+                }
             } else {
                 None
             };
@@ -4257,7 +4461,7 @@ impl Render for Workspace {
                                             .child(div().flex_1().w_full().overflow_hidden().child(pane)),
                                     )
                                 })
-                                // Iconic VS Code Empty Editor Watermark
+                                // Iconic Empty Editor Watermark
                                 .when(self.primary_tab_idx.is_none(), |el| {
                                     el.child(
                                         div()
@@ -4268,16 +4472,16 @@ impl Render for Workspace {
                                             .flex_col()
                                             .items_center()
                                             .justify_center()
-                                            .gap(px(24.0))
+                                            .gap(theme::s(24.0))
                                             .child(sidebar::render_srv_mark(
-                                                136.0,
-                                                gpui::rgb(0x262626),
+                                                132.0,
+                                                theme::bg_watermark(),
                                             ))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_col()
-                                                    .gap(px(10.0))
+                                                    .gap(theme::s(10.0))
                                                     .child(watermark_row(
                                                         "Show All Commands",
                                                         "Ctrl+K",
@@ -4298,13 +4502,13 @@ impl Render for Workspace {
                                             )
                                             .child(
                                                 div()
-                                                    .mt(px(4.0))
-                                                    .px(px(16.0))
-                                                    .py(px(6.0))
-                                                    .rounded(px(2.0))
+                                                    .mt(theme::s(4.0))
+                                                    .px(theme::s(16.0))
+                                                    .py(theme::s(6.5))
+                                                    .rounded(theme::s(8.0))
                                                     .bg(theme::btn_primary_bg())
                                                     .hover(|s| s.bg(theme::btn_primary_hover()))
-                                                    .text_size(px(12.5))
+                                                    .text_size(theme::st(12.5))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::btn_primary_fg())
                                                     .cursor_pointer()
@@ -4500,21 +4704,21 @@ impl Render for Workspace {
             Some(
                 div()
                     .absolute()
-                    .bottom(px(28.0))
-                    .right(px(12.0))
-                    .w(px(390.0))
-                    .max_h(px(300.0))
+                    .bottom(theme::s(30.0))
+                    .right(theme::s(12.0))
+                    .w(theme::s(400.0))
+                    .max_h(theme::s(320.0))
                     .bg(theme::bg_rail())
                     .border_1()
                     .border_color(theme::border_widget())
-                    .rounded(px(4.0))
+                    .rounded(theme::s(12.0))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
                     .child(
                         div()
-                            .h(px(28.0))
-                            .px(px(10.0))
+                            .h(theme::s(32.0))
+                            .px(theme::s(12.0))
                             .border_b_1()
                             .border_color(theme::border_subtle())
                             .flex()
@@ -4522,14 +4726,18 @@ impl Render for Workspace {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(theme::st(11.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::ink_bright())
                                     .child("FILE TRANSFERS"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .px(theme::s(6.0))
+                                    .py(theme::s(2.0))
+                                    .rounded(theme::s(4.0))
+                                    .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_primary()))
+                                    .text_size(theme::st(10.5))
                                     .text_color(theme::ink_muted())
                                     .cursor_pointer()
                                     .on_mouse_down(
@@ -4546,12 +4754,13 @@ impl Render for Workspace {
                         div()
                             .id("transfers-list")
                             .overflow_y_scroll()
-                            .p(px(8.0))
+                            .p(theme::s(8.0))
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(theme::s(6.0))
                             .children(items.into_iter().map(|t| {
-                                let pct = (t.progress() * 100.0).round() as i32;
+                                let frac = t.progress().clamp(0.0, 1.0);
+                                let pct = (frac * 100.0).round() as i32;
                                 let arrow = if t.direction == TransferDir::Download {
                                     "↓"
                                 } else {
@@ -4559,6 +4768,11 @@ impl Render for Workspace {
                                 };
                                 let cf = t.cancel_flag.clone();
                                 let is_running = t.state == TransferState::Running;
+                                let bar_color = match t.state {
+                                    TransferState::Done => theme::ready(),
+                                    TransferState::Failed | TransferState::Cancelled => theme::danger(),
+                                    TransferState::Running => theme::accent(),
+                                };
                                 let sub = if let Some(err) = t.error {
                                     err
                                 } else {
@@ -4571,14 +4785,14 @@ impl Render for Workspace {
                                     )
                                 };
                                 div()
-                                    .p(px(6.0))
-                                    .rounded(px(3.0))
+                                    .p(theme::s(8.0))
+                                    .rounded(theme::s(8.0))
                                     .bg(theme::bg_canvas())
                                     .border_1()
                                     .border_color(theme::border_subtle())
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
+                                    .gap(theme::s(4.0))
                                     .child(
                                         div()
                                             .flex()
@@ -4586,7 +4800,7 @@ impl Render for Workspace {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(theme::st(11.5))
                                                     .text_color(theme::ink_primary())
                                                     .child(SharedString::from(format!(
                                                         "{arrow} {} ({pct}%)",
@@ -4596,11 +4810,11 @@ impl Render for Workspace {
                                             .when(is_running, |row| {
                                                 row.child(
                                                     div()
-                                                        .px(px(5.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(2.0))
+                                                        .px(theme::s(6.0))
+                                                        .py(theme::s(1.5))
+                                                        .rounded(theme::s(4.0))
                                                         .bg(theme::danger_tint())
-                                                        .text_size(px(10.0))
+                                                        .text_size(theme::st(10.0))
                                                         .text_color(theme::danger())
                                                         .cursor_pointer()
                                                         .on_mouse_down(
@@ -4618,12 +4832,33 @@ impl Render for Workspace {
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .h(theme::s(4.0))
+                                            .rounded(theme::s(2.0))
+                                            .bg(theme::bg_rail())
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(frac))
+                                                    .rounded(theme::s(2.0))
+                                                    .bg(bar_color),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
                                             .font_family(theme::mono_font_family())
-                                            .text_size(px(9.5))
+                                            .text_size(theme::st(9.5))
                                             .text_color(theme::ink_muted())
                                             .child(SharedString::from(sub)),
                                     )
                             })),
+                    )
+                    .with_animation(
+                        "transfers-pop-enter",
+                        Animation::new(Duration::from_millis(160))
+                            .with_easing(theme::ease_out_cubic),
+                        |el, d| el.mb(px((1.0 - d) * -10.0)).opacity(0.4 + 0.6 * d),
                     )
                     .into_any_element(),
             )
@@ -4632,8 +4867,33 @@ impl Render for Workspace {
         };
 
         let ui_font_fam: SharedString = self.settings.ui_font_family.clone().into();
-        // 1:1 VS Code Workbench Frame:
-        // Title Bar (35px) -> [Activity Bar (48px) | Primary Side Bar (240px) | Editor Stage | Secondary Side Bar] -> Status Bar (22px)
+        let view_seq = self.view_anim_seq;
+        let animated_main = if view_seq == 0 {
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(main_area)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(main_area)
+                .with_animation(
+                    SharedString::from(format!("main-view-{view_seq}")),
+                    Animation::new(Duration::from_millis(150)).with_easing(theme::ease_out_cubic),
+                    |el, d| el.opacity(0.6 + 0.4 * d).pt(px((1.0 - d) * 6.0)),
+                )
+                .into_any_element()
+        };
+
+        // Workbench Frame
         div()
             .id("srv-root")
             .track_focus(&self.root_focus)
@@ -4656,7 +4916,7 @@ impl Render for Workspace {
                     .overflow_hidden()
                     .child(self.render_activity_bar(cx))
                     .when_some(sidebar_el, |row, sb| row.child(sb))
-                    .child(main_area),
+                    .child(animated_main),
             )
             .child(self.render_status_bar(cx))
             .when_some(transfers_popover, |root, p| root.child(p))
@@ -4675,14 +4935,14 @@ fn menubar_item(
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
-        .h(px(22.0))
-        .px(px(8.0))
-        .rounded(px(4.0))
+        .h(theme::s(24.0))
+        .px(theme::s(8.0))
+        .rounded(theme::s(6.0))
         .flex_shrink_0()
         .whitespace_nowrap()
         .flex()
         .items_center()
-        .text_size(px(12.5))
+        .text_size(theme::st(12.0))
         .text_color(theme::ink_primary())
         .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
         .cursor_pointer()
@@ -4699,10 +4959,10 @@ fn titlebar_icon_btn(
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
-        .w(px(24.0))
-        .h(px(24.0))
+        .w(theme::s(25.0))
+        .h(theme::s(25.0))
         .flex_shrink_0()
-        .rounded(px(4.0))
+        .rounded(theme::s(6.0))
         .bg(if active {
             theme::bg_elevated()
         } else {
@@ -4738,9 +4998,8 @@ fn activity_bar_item(
     div()
         .id(id)
         .relative()
-        .w(px(48.0))
-        .h(px(48.0))
-        .hover(|s| s.bg(theme::bg_elevated()))
+        .w(theme::s(48.0))
+        .h(theme::s(42.0))
         .flex()
         .items_center()
         .justify_center()
@@ -4754,38 +5013,54 @@ fn activity_bar_item(
                 div()
                     .absolute()
                     .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(2.0))
+                    .top(theme::s(8.0))
+                    .bottom(theme::s(8.0))
+                    .w(px(3.0))
+                    .rounded_r(px(3.0))
                     .bg(theme::accent()),
             )
         })
-        .child(icons::icon(
-            icon_path,
-            24.0,
-            if active {
-                theme::ink_activity()
-            } else {
-                theme::ink_muted()
-            },
-        ))
+        .child(
+            div()
+                .w(theme::s(34.0))
+                .h(theme::s(34.0))
+                .rounded(theme::s(8.0))
+                .bg(if active {
+                    theme::bg_elevated()
+                } else {
+                    theme::bg_rail()
+                })
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon(
+                    icon_path,
+                    21.0,
+                    if active {
+                        theme::ink_activity()
+                    } else {
+                        theme::ink_muted()
+                    },
+                )),
+        )
         .when_some(badge, |el, n| {
             el.child(
                 div()
                     .absolute()
-                    .right(px(7.0))
-                    .bottom(px(8.0))
-                    .min_w(px(16.0))
-                    .h(px(16.0))
-                    .px(px(4.0))
-                    .rounded(px(8.0))
+                    .right(theme::s(6.0))
+                    .bottom(theme::s(5.0))
+                    .min_w(theme::s(16.0))
+                    .h(theme::s(16.0))
+                    .px(theme::s(4.0))
+                    .rounded(theme::s(8.0))
                     .bg(theme::accent())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(9.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::ink_bright())
+                    .text_size(theme::st(9.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(theme::accent_fg())
                     .child(SharedString::from(n.to_string())),
             )
         })
@@ -4799,8 +5074,8 @@ fn split_pane_header(
 ) -> impl IntoElement {
     div()
         .relative()
-        .h(px(24.0))
-        .px(px(10.0))
+        .h(theme::s(25.0))
+        .px(theme::s(10.0))
         .bg(if focused {
             theme::bg_canvas()
         } else {
@@ -4810,7 +5085,7 @@ fn split_pane_header(
         .border_color(theme::border_subtle())
         .flex()
         .items_center()
-        .gap(px(6.0))
+        .gap(theme::s(6.0))
         .overflow_hidden()
         .when(focused, |el| {
             el.child(
@@ -4834,16 +5109,16 @@ fn split_pane_header(
         ))
         .child(
             div()
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded(px(3.0))
+                .w(theme::s(6.0))
+                .h(theme::s(6.0))
+                .rounded(theme::s(3.0))
                 .flex_shrink_0()
                 .bg(dot_color),
         )
         .child(
             div()
                 .whitespace_nowrap()
-                .text_size(px(11.5))
+                .text_size(theme::st(11.5))
                 .text_color(if focused {
                     theme::ink_bright()
                 } else {
@@ -4855,13 +5130,13 @@ fn split_pane_header(
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(5.0))
-                .rounded(px(2.0))
+                .px(theme::s(6.0))
+                .rounded(theme::s(4.0))
                 .bg(theme::bg_rail())
                 .border_1()
                 .border_color(theme::border_subtle())
                 .font_family(theme::mono_font_family())
-                .text_size(px(10.0))
+                .text_size(theme::st(9.5))
                 .text_color(theme::ink_muted())
                 .child(SharedString::from(agent)),
         )
@@ -4872,15 +5147,15 @@ fn breadcrumb_action(
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
-        .h(px(18.0))
-        .px(px(6.0))
-        .rounded(px(3.0))
+        .h(theme::s(19.0))
+        .px(theme::s(7.0))
+        .rounded(theme::s(5.0))
         .flex_shrink_0()
         .whitespace_nowrap()
         .flex()
         .items_center()
         .font_family(theme::mono_font_family())
-        .text_size(px(10.5))
+        .text_size(theme::st(10.0))
         .text_color(theme::ink_muted())
         .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_primary()))
         .cursor_pointer()
@@ -4896,14 +5171,14 @@ fn secondary_btn(
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
-        .px(px(12.0))
-        .py(px(5.0))
-        .rounded(px(2.0))
+        .px(theme::s(12.0))
+        .py(theme::s(5.0))
+        .rounded(theme::s(6.0))
         .bg(theme::bg_input())
         .border_1()
         .border_color(theme::border_strong())
         .hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
-        .text_size(px(12.5))
+        .text_size(theme::st(12.0))
         .text_color(theme::ink_primary())
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, on_click)
@@ -4912,23 +5187,23 @@ fn secondary_btn(
 
 fn watermark_row(label: &'static str, keys: &'static str) -> impl IntoElement {
     div()
-        .w(px(360.0))
+        .w(theme::s(360.0))
         .flex()
         .items_center()
-        .gap(px(14.0))
+        .gap(theme::s(14.0))
         .child(
             div()
                 .flex_1()
                 .flex()
                 .justify_end()
                 .whitespace_nowrap()
-                .text_size(px(12.5))
+                .text_size(theme::st(12.5))
                 .text_color(theme::ink_secondary())
                 .child(label),
         )
         .child(
             div()
-                .w(px(150.0))
+                .w(theme::s(150.0))
                 .flex()
                 .items_center()
                 .child(palette::render_keybinding_caps(keys, false)),

@@ -1,0 +1,325 @@
+use gpui::{rgb, Rgba};
+use std::collections::{HashMap, HashSet};
+
+use crate::client::{FileEntry, FileListing};
+use crate::icons;
+use crate::theme;
+
+/// VS Code-style nested Explorer tree state with cached lazy-loaded subdirectories.
+#[derive(Default)]
+pub struct FileTreeState {
+    pub server_host: String,
+    pub root_path: String,
+    pub parent_path: String,
+    pub children: HashMap<String, Vec<FileEntry>>,
+    pub expanded: HashSet<String>,
+    pub loading: HashSet<String>,
+    pub selected: Option<String>,
+    pub show_hidden: bool,
+    pub error: Option<String>,
+    pub anim_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleTreeRow {
+    pub path: String,
+    pub parent_dir: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: i64,
+    pub depth: usize,
+    pub is_expanded: bool,
+    pub is_loading: bool,
+    pub is_empty_placeholder: bool,
+}
+
+pub fn join_remote_path(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn sort_vscode_entries(entries: &mut [FileEntry]) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+impl FileTreeState {
+    pub fn reset_for_server(&mut self, host: &str) {
+        if self.server_host != host {
+            self.server_host = host.to_string();
+            self.root_path.clear();
+            self.parent_path.clear();
+            self.children.clear();
+            self.expanded.clear();
+            self.loading.clear();
+            self.selected = None;
+            self.error = None;
+            self.anim_seq = self.anim_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn root_display_name(&self) -> String {
+        if self.root_path.is_empty() || self.root_path == "~" {
+            return "HOME".into();
+        }
+        if self.root_path == "/" {
+            return "/".into();
+        }
+        self.root_path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("FILES")
+            .to_ascii_uppercase()
+    }
+
+    pub fn is_root_loading(&self) -> bool {
+        !self.root_path.is_empty() && self.loading.contains(&self.root_path)
+            || (self.root_path.is_empty() && !self.loading.is_empty())
+    }
+
+    pub fn apply_root_listing(&mut self, host: &str, mut listing: FileListing) {
+        let root_changed = self.server_host != host || self.root_path != listing.path;
+        self.server_host = host.to_string();
+        self.root_path = listing.path.clone();
+        self.parent_path = listing.parent.clone();
+        self.loading.remove(&listing.path);
+        self.loading.remove("~");
+        self.error = None;
+
+        sort_vscode_entries(&mut listing.entries);
+        if root_changed {
+            self.children.clear();
+            self.expanded.clear();
+            self.selected = None;
+        }
+        self.children.insert(listing.path, listing.entries);
+        self.anim_seq = self.anim_seq.wrapping_add(1);
+    }
+
+    pub fn apply_child_listing(&mut self, mut listing: FileListing) {
+        self.loading.remove(&listing.path);
+        self.error = None;
+        sort_vscode_entries(&mut listing.entries);
+        self.children.insert(listing.path, listing.entries);
+        self.anim_seq = self.anim_seq.wrapping_add(1);
+    }
+
+    /// Toggles a directory's expanded state. Returns `true` if children should be fetched.
+    pub fn toggle_dir(&mut self, dir_path: &str) -> bool {
+        self.selected = Some(dir_path.to_string());
+        self.anim_seq = self.anim_seq.wrapping_add(1);
+        if self.expanded.remove(dir_path) {
+            return false;
+        }
+        self.expanded.insert(dir_path.to_string());
+        if !self.children.contains_key(dir_path) {
+            self.loading.insert(dir_path.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn collapse_all(&mut self) {
+        if !self.expanded.is_empty() {
+            self.expanded.clear();
+            self.anim_seq = self.anim_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn visible_rows(&self) -> Vec<VisibleTreeRow> {
+        let mut out = Vec::new();
+        if self.root_path.is_empty() {
+            return out;
+        }
+        self.collect_rows(&self.root_path, 0, &mut out);
+        out
+    }
+
+    fn collect_rows(&self, dir: &str, depth: usize, out: &mut Vec<VisibleTreeRow>) {
+        // Hard depth cap prevents pathological symlink cycles from freezing UI.
+        if depth > 14 {
+            return;
+        }
+        let Some(entries) = self.children.get(dir) else {
+            return;
+        };
+        for entry in entries {
+            let full = join_remote_path(dir, &entry.name);
+            let is_expanded = entry.is_dir && self.expanded.contains(&full);
+            let is_loading = entry.is_dir && self.loading.contains(&full);
+            out.push(VisibleTreeRow {
+                path: full.clone(),
+                parent_dir: dir.to_string(),
+                name: entry.name.clone(),
+                is_dir: entry.is_dir,
+                size: entry.size,
+                depth,
+                is_expanded,
+                is_loading,
+                is_empty_placeholder: false,
+            });
+            if is_expanded {
+                if let Some(sub) = self.children.get(&full) {
+                    if sub.is_empty() {
+                        out.push(VisibleTreeRow {
+                            path: format!("{full}::__empty"),
+                            parent_dir: full.clone(),
+                            name: "(empty)".into(),
+                            is_dir: false,
+                            size: 0,
+                            depth: depth + 1,
+                            is_expanded: false,
+                            is_loading: false,
+                            is_empty_placeholder: true,
+                        });
+                    } else {
+                        self.collect_rows(&full, depth + 1, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Splits the current root path into clickable VS Code breadcrumb segments: `(label, full_path)`.
+    pub fn root_crumbs(&self) -> Vec<(String, String)> {
+        let p = self.root_path.trim();
+        if p.is_empty() || p == "~" {
+            return vec![("~".into(), "~".into())];
+        }
+        if p == "/" {
+            return vec![("/".into(), "/".into())];
+        }
+        let mut crumbs = Vec::new();
+        let mut acc = String::new();
+        for seg in p.split('/').filter(|s| !s.is_empty()) {
+            acc.push('/');
+            acc.push_str(seg);
+            crumbs.push((seg.to_string(), acc.clone()));
+        }
+        // Keep the last 4 segments so deep paths never overflow the narrow Explorer rail.
+        if crumbs.len() > 4 {
+            crumbs.drain(0..crumbs.len() - 4);
+        }
+        crumbs
+    }
+}
+
+/// Returns `(codicon_svg, tint_color)` matching VS Code's colorful file-type recognition.
+pub fn file_icon_and_color(name: &str, is_dir: bool, is_expanded: bool) -> (&'static str, Rgba) {
+    if is_dir {
+        let icon = if is_expanded {
+            icons::FOLDER_OPENED
+        } else {
+            icons::FOLDER
+        };
+        return (icon, theme::folder_tint());
+    }
+
+    let lower = name.to_ascii_lowercase();
+    if lower == "dockerfile" || lower.starts_with("dockerfile.") || lower == "makefile" {
+        return (icons::FILE_CODE, rgb(0x56C288));
+    }
+    if lower == "cargo.toml" || lower == "go.mod" || lower == "package.json" {
+        return (icons::FILE_CODE, rgb(0xE0A84B));
+    }
+
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "rs" => (icons::FILE_CODE, rgb(0xE87E4D)),
+        "go" => (icons::FILE_CODE, rgb(0x4FC3F7)),
+        "ts" | "tsx" | "mts" => (icons::FILE_CODE, rgb(0x4B9CE8)),
+        "js" | "jsx" | "mjs" | "cjs" => (icons::FILE_CODE, rgb(0xE8C958)),
+        "py" | "pyi" => (icons::FILE_CODE, rgb(0x73BF69)),
+        "c" | "h" | "cpp" | "cc" | "hpp" => (icons::FILE_CODE, rgb(0x6BA4E8)),
+        "sh" | "bash" | "zsh" | "fish" => (icons::FILE_CODE, rgb(0x55C48B)),
+        "html" | "htm" => (icons::FILE_CODE, rgb(0xE67E45)),
+        "css" | "scss" | "less" => (icons::FILE_CODE, rgb(0xE06C9F)),
+        "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "env" => {
+            (icons::FILE_CODE, rgb(0xD9A452))
+        }
+        "sql" | "db" | "sqlite" => (icons::FILE_CODE, rgb(0xC988E8)),
+        "md" | "mdx" | "txt" | "rst" => (icons::FILE, rgb(0x7FB6D9)),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" | "bmp" => {
+            (icons::FILE_MEDIA, rgb(0xB88AE8))
+        }
+        "lock" | "sum" | "log" => (icons::FILE, theme::ink_muted()),
+        _ => (icons::FILE, theme::ink_secondary()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, is_dir: bool) -> FileEntry {
+        FileEntry {
+            name: name.into(),
+            is_dir,
+            size: if is_dir { 0 } else { 42 },
+            mod_time: 0,
+            mode: String::new(),
+        }
+    }
+
+    #[test]
+    fn flattens_nested_vscode_tree_with_sorting_and_collapse() {
+        let mut tree = FileTreeState::default();
+        tree.apply_root_listing(
+            "srv1",
+            FileListing {
+                path: "/money/qyzdar".into(),
+                parent: "/money".into(),
+                entries: vec![
+                    entry("README.md", false),
+                    entry("web", true),
+                    entry("backend", true),
+                    entry("app.rs", false),
+                ],
+            },
+        );
+        assert_eq!(tree.root_display_name(), "QYZDAR");
+
+        // Folders first (alphabetical), then files (alphabetical).
+        let rows = tree.visible_rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["backend", "web", "app.rs", "README.md"]);
+
+        // Expand `backend` -> asks caller to fetch because uncached.
+        assert!(tree.toggle_dir("/money/qyzdar/backend"));
+        assert!(tree.loading.contains("/money/qyzdar/backend"));
+
+        tree.apply_child_listing(FileListing {
+            path: "/money/qyzdar/backend".into(),
+            parent: "/money/qyzdar".into(),
+            entries: vec![entry("main.go", false), entry("api", true)],
+        });
+        let rows2 = tree.visible_rows();
+        assert_eq!(rows2[0].name, "backend");
+        assert_eq!(rows2[0].depth, 0);
+        assert!(rows2[0].is_expanded);
+        assert_eq!(rows2[1].name, "api");
+        assert_eq!(rows2[1].depth, 1);
+        assert_eq!(rows2[2].name, "main.go");
+        assert_eq!(rows2[2].depth, 1);
+        assert_eq!(rows2[3].name, "web");
+        assert_eq!(rows2[3].depth, 0);
+
+        // Collapse all returns to top level immediately while preserving cache.
+        tree.collapse_all();
+        assert_eq!(tree.visible_rows().len(), 4);
+        assert!(!tree.toggle_dir("/money/qyzdar/backend")); // already cached!
+        assert_eq!(tree.visible_rows().len(), 6);
+    }
+}

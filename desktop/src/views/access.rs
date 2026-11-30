@@ -1,6 +1,10 @@
-use gpui::{div, prelude::*, px, AnyElement, Context, Entity, MouseButton, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, Animation, AnimationExt, AnyElement, Context, Entity, MouseButton,
+    SharedString, Window,
+};
 use qrcode::{Color as QrColor, QrCode};
 use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
 
 use crate::client::{FolderListing, GrantView, SessionInfo};
 use crate::config::Server;
@@ -217,25 +221,25 @@ pub fn render_access_view(
         // 35px VS Code Editor Header aligned with Explorer / Tab Strip
         .child(
             div()
-                .h(px(35.0))
-                .px(px(14.0))
+                .h(theme::s(38.0))
+                .px(theme::s(16.0))
                 .border_b_1()
                 .border_color(theme::border_subtle())
                 .bg(theme::bg_rail())
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(theme::s(10.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(theme::s(10.0))
                         .child(icons::icon(icons::SHIELD, 15.0, theme::accent_link()))
                         .child(
                             div()
                                 .whitespace_nowrap()
-                                .text_size(px(12.5))
+                                .text_size(theme::st(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::ink_bright())
                                 .child("Access Control"),
@@ -244,15 +248,15 @@ pub fn render_access_view(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(theme::s(5.0))
                                 .children(node_servers.iter().map(|srv| {
                                     let active = srv.host == selected_server;
                                     let host = srv.host.clone();
                                     let act = on_action.clone();
                                     div()
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded(px(2.0))
+                                        .px(theme::s(9.0))
+                                        .py(theme::s(3.0))
+                                        .rounded(theme::s(6.0))
                                         .bg(if active {
                                             theme::bg_list_active()
                                         } else {
@@ -272,7 +276,7 @@ pub fn render_access_view(
                                             }
                                         })
                                         .whitespace_nowrap()
-                                        .text_size(px(11.5))
+                                        .text_size(theme::st(11.5))
                                         .text_color(if active {
                                             theme::ink_bright()
                                         } else {
@@ -291,27 +295,27 @@ pub fn render_access_view(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(theme::s(6.0))
                         .when_some(toast.map(String::from), |el, msg| {
                             el.child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(px(2.0))
+                                    .px(theme::s(8.0))
+                                    .py(theme::s(2.5))
+                                    .rounded(theme::s(6.0))
                                     .bg(theme::ready_tint())
                                     .border_1()
                                     .border_color(theme::ready())
                                     .whitespace_nowrap()
-                                    .text_size(px(11.0))
+                                    .text_size(theme::st(11.0))
                                     .text_color(theme::ready())
                                     .child(SharedString::from(msg)),
                             )
                         })
                         .child(
                             div()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded(px(4.0))
+                                .w(theme::s(25.0))
+                                .h(theme::s(25.0))
+                                .rounded(theme::s(6.0))
                                 .hover(|s| s.bg(theme::bg_elevated()))
                                 .flex()
                                 .items_center()
@@ -325,16 +329,16 @@ pub fn render_access_view(
                         )
                         .child(
                             div()
-                                .h(px(24.0))
-                                .px(px(10.0))
-                                .rounded(px(2.0))
+                                .h(theme::s(25.0))
+                                .px(theme::s(10.0))
+                                .rounded(theme::s(6.0))
                                 .bg(theme::btn_primary_bg())
                                 .hover(|s| s.bg(theme::btn_primary_hover()))
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(theme::s(5.0))
                                 .whitespace_nowrap()
-                                .text_size(px(12.0))
+                                .text_size(theme::st(12.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::btn_primary_fg())
                                 .cursor_pointer()
@@ -353,19 +357,19 @@ pub fn render_access_view(
                 .id("access-cards-scroll")
                 .flex_1()
                 .overflow_y_scroll()
-                .p(px(16.0))
+                .p(theme::s(16.0))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(theme::s(12.0))
                 .when(grants.is_empty(), |el| {
                     el.child(
                         div()
-                            .p(px(20.0))
-                            .rounded(px(4.0))
+                            .p(theme::s(20.0))
+                            .rounded(theme::s(10.0))
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::border_subtle())
-                            .text_size(px(12.5))
+                            .text_size(theme::st(12.5))
                             .text_color(theme::ink_secondary())
                             .child("No worker grants on this node yet. Create one to issue isolated team access with folder & resource limits."),
                     )
@@ -433,14 +437,14 @@ fn render_worker_card(
     let a7 = on_action.clone();
 
     div()
-        .p(px(14.0))
-        .rounded(px(4.0))
+        .p(theme::s(14.0))
+        .rounded(theme::s(10.0))
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(theme::s(10.0))
         // Card Header
         .child(
             div()
@@ -448,18 +452,18 @@ fn render_worker_card(
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(theme::s(8.0))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(7.0))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(status_color))
+                        .gap(theme::s(7.0))
+                        .child(div().w(theme::s(7.0)).h(theme::s(7.0)).rounded(theme::s(4.0)).bg(status_color))
                         .child(
                             div()
                                 .font_family(theme::mono_font_family())
-                                .text_size(px(13.0))
+                                .text_size(theme::st(13.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::ink_bright())
                                 .child(SharedString::from(gr.id.clone())),
@@ -467,7 +471,7 @@ fn render_worker_card(
                         .when(!gr.label.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(theme::st(12.0))
                                     .text_color(theme::ink_secondary())
                                     .child(SharedString::from(gr.label.clone())),
                             )
@@ -483,7 +487,7 @@ fn render_worker_card(
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(theme::s(5.0))
                         .child(card_btn("Invite / QR", true, move |w, cx| {
                             a1(AccessAction::OpenInvite(g_invite.clone()), w, cx);
                         }))
@@ -516,19 +520,19 @@ fn render_worker_card(
             div()
                 .flex()
                 .items_center()
-                .gap(px(16.0))
+                .gap(theme::s(16.0))
                 .child(
                     div()
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(theme::s(4.0))
                         .child(
                             div()
                                 .flex()
                                 .justify_between()
                                 .font_family(theme::mono_font_family())
-                                .text_size(px(10.5))
+                                .text_size(theme::st(10.5))
                                 .text_color(theme::ink_secondary())
                                 .child("RAM")
                                 .child(SharedString::from(format!(
@@ -538,8 +542,8 @@ fn render_worker_card(
                         .child(
                             div()
                                 .w_full()
-                                .h(px(5.0))
-                                .rounded(px(3.0))
+                                .h(theme::s(5.0))
+                                .rounded(theme::s(3.0))
                                 .bg(theme::bg_canvas())
                                 .overflow_hidden()
                                 .child(
@@ -559,13 +563,13 @@ fn render_worker_card(
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(theme::s(4.0))
                         .child(
                             div()
                                 .flex()
                                 .justify_between()
                                 .font_family(theme::mono_font_family())
-                                .text_size(px(10.5))
+                                .text_size(theme::st(10.5))
                                 .text_color(theme::ink_secondary())
                                 .child("CPU")
                                 .child(SharedString::from(format!(
@@ -575,8 +579,8 @@ fn render_worker_card(
                         .child(
                             div()
                                 .w_full()
-                                .h(px(5.0))
-                                .rounded(px(3.0))
+                                .h(theme::s(5.0))
+                                .rounded(theme::s(3.0))
                                 .bg(theme::bg_canvas())
                                 .overflow_hidden()
                                 .child(
@@ -597,7 +601,7 @@ fn render_worker_card(
                     div()
                         .font_family(theme::mono_font_family())
                         .whitespace_nowrap()
-                        .text_size(px(11.0))
+                        .text_size(theme::st(11.0))
                         .text_color(theme::ink_secondary())
                         .child(SharedString::from(format!(
                             "Sessions: {}/{}",
@@ -615,8 +619,8 @@ fn render_worker_card(
             div()
                 .flex()
                 .flex_wrap()
-                .gap(px(6.0))
-                .text_size(px(11.0))
+                .gap(theme::s(6.0))
+                .text_size(theme::st(11.0))
                 .child(
                     div()
                         .text_color(theme::ink_muted())
@@ -632,7 +636,7 @@ fn render_worker_card(
                 })
                 .child(
                     div()
-                        .ml(px(8.0))
+                        .ml(theme::s(8.0))
                         .text_color(theme::ink_muted())
                         .child("Agents:"),
                 )
@@ -649,15 +653,15 @@ fn render_worker_card(
         .when(!worker_sessions.is_empty(), |card| {
             card.child(
                 div()
-                    .pt(px(8.0))
+                    .pt(theme::s(8.0))
                     .border_t_1()
                     .border_color(theme::border_subtle())
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(theme::s(4.0))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::st(10.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::ink_muted())
                             .child("LIVE SESSIONS"),
@@ -671,9 +675,9 @@ fn render_worker_card(
                         let cb2 = on_action.clone();
                         let cb3 = on_action.clone();
                         div()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
+                            .px(theme::s(10.0))
+                            .py(theme::s(6.0))
+                            .rounded(theme::s(7.0))
                             .bg(theme::bg_canvas())
                             .border_1()
                             .border_color(theme::border_subtle())
@@ -684,12 +688,12 @@ fn render_worker_card(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(theme::s(8.0))
                                     .child(
                                         div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded(px(3.0))
+                                            .w(theme::s(6.0))
+                                            .h(theme::s(6.0))
+                                            .rounded(theme::s(3.0))
                                             .bg(if sess.exited {
                                                 theme::ink_muted()
                                             } else if sess.waiting {
@@ -700,14 +704,14 @@ fn render_worker_card(
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(theme::st(12.0))
                                             .text_color(theme::ink_primary())
                                             .child(SharedString::from(sess.display_title())),
                                     )
                                     .child(
                                         div()
                                             .font_family(theme::mono_font_family())
-                                            .text_size(px(10.5))
+                                            .text_size(theme::st(10.5))
                                             .text_color(theme::ink_muted())
                                             .child(SharedString::from(format!(
                                                 "{} · {}",
@@ -718,7 +722,7 @@ fn render_worker_card(
                             .child(
                                 div()
                                     .flex()
-                                    .gap(px(5.0))
+                                    .gap(theme::s(5.0))
                                     .child(card_btn("Open", true, move |w, cx| {
                                         cb1(AccessAction::OpenSession(s_open.clone()), w, cx);
                                     }))
@@ -770,19 +774,19 @@ pub fn render_invite_qr_modal(
         .on_mouse_down(MouseButton::Left, move |_, w, cx| close_bg(w, cx))
         .child(
             div()
-                .w(px(620.0))
+                .w(theme::s(620.0))
                 .bg(theme::bg_canvas())
                 .border_1()
                 .border_color(theme::border_widget())
-                .rounded(px(6.0))
+                .rounded(theme::s(12.0))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .h(px(38.0))
-                        .px(px(14.0))
+                        .h(theme::s(40.0))
+                        .px(theme::s(16.0))
                         .bg(theme::bg_rail())
                         .border_b_1()
                         .border_color(theme::border_subtle())
@@ -793,11 +797,11 @@ pub fn render_invite_qr_modal(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(theme::s(8.0))
                                 .child(icons::icon(icons::PERSON, 15.0, theme::accent_link()))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(theme::st(13.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::ink_bright())
                                         .child(SharedString::from(format!("Invite — {}", grant.id))),
@@ -805,9 +809,9 @@ pub fn render_invite_qr_modal(
                         )
                         .child(
                             div()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded(px(4.0))
+                                .w(theme::s(24.0))
+                                .h(theme::s(24.0))
+                                .rounded(theme::s(6.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -822,9 +826,9 @@ pub fn render_invite_qr_modal(
                 )
                 .child(
                     div()
-                        .p(px(16.0))
+                        .p(theme::s(16.0))
                         .flex()
-                        .gap(px(16.0))
+                        .gap(theme::s(16.0))
                         .items_start()
                         .child(qr_el)
                         .child(
@@ -832,7 +836,7 @@ pub fn render_invite_qr_modal(
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .gap(px(10.0))
+                                .gap(theme::s(10.0))
                                 .children(rows.into_iter().map(|(label, val)| {
                                     let cb = on_copy.clone();
                                     let lbl = label.to_string();
@@ -840,7 +844,7 @@ pub fn render_invite_qr_modal(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.0))
+                                        .gap(theme::s(3.0))
                                         .child(
                                             div()
                                                 .flex()
@@ -848,7 +852,7 @@ pub fn render_invite_qr_modal(
                                                 .justify_between()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
+                                                        .text_size(theme::st(11.0))
                                                         .text_color(theme::ink_secondary())
                                                         .child(label),
                                                 )
@@ -858,20 +862,25 @@ pub fn render_invite_qr_modal(
                                         )
                                         .child(
                                             div()
-                                                .px(px(8.0))
-                                                .py(px(5.0))
-                                                .rounded(px(4.0))
+                                                .px(theme::s(8.0))
+                                                .py(theme::s(5.0))
+                                                .rounded(theme::s(6.0))
                                                 .bg(theme::bg_canvas())
                                                 .border_1()
                                                 .border_color(theme::border_subtle())
                                                 .font_family(theme::mono_font_family())
-                                                .text_size(px(10.5))
+                                                .text_size(theme::st(10.5))
                                                 .text_color(theme::ink_primary())
                                                 .overflow_hidden()
                                                 .child(SharedString::from(val)),
                                         )
                                 })),
                         ),
+                )
+                .with_animation(
+                    "qr-modal-enter",
+                    Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
+                    |el, delta| el.mt(px((1.0 - delta) * 14.0)).opacity(0.4 + 0.6 * delta),
                 ),
         )
         .into_any_element()
@@ -965,21 +974,21 @@ pub fn render_access_modal(
         })
         .child(
             div()
-                .w(px(640.0))
-                .max_h(px(660.0))
+                .w(theme::s(640.0))
+                .max_h(theme::s(660.0))
                 .bg(theme::bg_canvas())
                 .border_1()
                 .border_color(theme::border_widget())
-                .rounded(px(6.0))
+                .rounded(theme::s(12.0))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // 38px VS Code Modal Header
+                // Modal Header
                 .child(
                     div()
-                        .h(px(38.0))
-                        .px(px(14.0))
+                        .h(theme::s(40.0))
+                        .px(theme::s(16.0))
                         .bg(theme::bg_rail())
                         .border_b_1()
                         .border_color(theme::border_subtle())
@@ -990,11 +999,11 @@ pub fn render_access_modal(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(theme::s(8.0))
                                 .child(icons::icon(icons::SHIELD, 15.0, theme::accent_link()))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(theme::st(13.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::ink_bright())
                                         .child(if is_edit {
@@ -1006,9 +1015,9 @@ pub fn render_access_modal(
                         )
                         .child(
                             div()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded(px(4.0))
+                                .w(theme::s(24.0))
+                                .h(theme::s(24.0))
+                                .rounded(theme::s(6.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1027,19 +1036,19 @@ pub fn render_access_modal(
                         .id("access-modal-body")
                         .flex_1()
                         .overflow_y_scroll()
-                        .p(px(16.0))
+                        .p(theme::s(16.0))
                         .flex()
                         .flex_col()
-                        .gap(px(12.0))
+                        .gap(theme::s(12.0))
                         // Presets
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(theme::s(6.0))
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(theme::st(11.0))
                                         .text_color(theme::ink_muted())
                                         .child("Presets:"),
                                 )
@@ -1062,13 +1071,13 @@ pub fn render_access_modal(
                         .child(
                             div()
                                 .flex()
-                                .gap(px(10.0))
+                                .gap(theme::s(10.0))
                                 .child(
                                     div()
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(theme::s(4.0))
                                         .child(field_label("Worker ID"))
                                         .child(state.id_input.clone()),
                                 )
@@ -1077,7 +1086,7 @@ pub fn render_access_modal(
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(theme::s(4.0))
                                         .child(field_label("Label"))
                                         .child(state.label_input.clone()),
                                 ),
@@ -1086,13 +1095,13 @@ pub fn render_access_modal(
                         .child(
                             div()
                                 .flex()
-                                .gap(px(10.0))
+                                .gap(theme::s(10.0))
                                 .child(
                                     div()
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(theme::s(4.0))
                                         .child(field_label("Max Sessions"))
                                         .child(state.max_sessions_input.clone()),
                                 )
@@ -1101,7 +1110,7 @@ pub fn render_access_modal(
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(theme::s(4.0))
                                         .child(field_label("Memory Limit (MB)"))
                                         .child(state.memory_mb_input.clone()),
                                 )
@@ -1110,7 +1119,7 @@ pub fn render_access_modal(
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(theme::s(4.0))
                                         .child(field_label("CPU Cap (%)"))
                                         .child(state.cpu_percent_input.clone()),
                                 ),
@@ -1120,7 +1129,7 @@ pub fn render_access_modal(
                             div()
                                 .flex()
                                 .flex_wrap()
-                                .gap(px(6.0))
+                                .gap(theme::s(6.0))
                                 .child(toggle_pill("Read-Only", state.read_only, {
                                     let cb = on_action.clone();
                                     move |w, cx| cb(AccessModalAction::ToggleReadOnly, w, cx)
@@ -1143,13 +1152,13 @@ pub fn render_access_modal(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(5.0))
+                                .gap(theme::s(5.0))
                                 .child(field_label("Allowed Agents"))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_wrap()
-                                        .gap(px(6.0))
+                                        .gap(theme::s(6.0))
                                         .child(toggle_pill("All Agents", state.all_agents, {
                                             let cb = on_action.clone();
                                             move |w, cx| cb(AccessModalAction::ToggleAllAgents, w, cx)
@@ -1170,12 +1179,12 @@ pub fn render_access_modal(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(theme::s(6.0))
                                 .child(field_label("Allowed Folders"))
                                 .child(
                                     div()
                                         .flex()
-                                        .gap(px(6.0))
+                                        .gap(theme::s(6.0))
                                         .child(div().flex_1().child(state.dir_input.clone()))
                                         .child(card_btn("Add", false, move |w, cx| {
                                             a_add_dir(AccessModalAction::AddDirFromInput, w, cx);
@@ -1185,28 +1194,28 @@ pub fn render_access_modal(
                                         })),
                                 )
                                 .when(!state.allowed_dirs.is_empty(), |el| {
-                                    el.child(div().flex().flex_wrap().gap(px(5.0)).children(
+                                    el.child(div().flex().flex_wrap().gap(theme::s(5.0)).children(
                                         state.allowed_dirs.iter().enumerate().map(|(i, d)| {
                                             let cb = on_action.clone();
                                             div()
-                                                .px(px(7.0))
-                                                .py(px(2.5))
-                                                .rounded(px(2.0))
+                                                .px(theme::s(7.0))
+                                                .py(theme::s(2.5))
+                                                .rounded(theme::s(5.0))
                                                 .bg(theme::bg_input())
                                                 .border_1()
                                                 .border_color(theme::border_strong())
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(theme::s(6.0))
                                                 .font_family(theme::mono_font_family())
-                                                .text_size(px(11.0))
+                                                .text_size(theme::st(11.0))
                                                 .text_color(theme::ink_primary())
                                                 .child(SharedString::from(d.clone()))
                                                 .child(
                                                     div()
-                                                        .w(px(16.0))
-                                                        .h(px(16.0))
-                                                        .rounded(px(2.0))
+                                                        .w(theme::s(16.0))
+                                                        .h(theme::s(16.0))
+                                                        .rounded(theme::s(4.0))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
@@ -1245,18 +1254,18 @@ pub fn render_access_modal(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.0))
+                                    .gap(theme::s(5.0))
                                     .child(field_label("Provision Across Servers"))
-                                    .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                                    .child(div().flex().flex_wrap().gap(theme::s(6.0)).children(
                                         node_servers.iter().map(|srv| {
                                             let checked = state.target_servers.contains(&srv.host);
                                             let host = srv.host.clone();
                                             let cb = on_action.clone();
                                             let label = srv.host.clone();
                                             div()
-                                                .px(px(9.0))
-                                                .py(px(4.0))
-                                                .rounded(px(2.0))
+                                                .px(theme::s(9.0))
+                                                .py(theme::s(4.0))
+                                                .rounded(theme::s(6.0))
                                                 .bg(if checked {
                                                     theme::bg_list_active()
                                                 } else {
@@ -1270,8 +1279,8 @@ pub fn render_access_modal(
                                                 })
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .text_size(px(11.5))
+                                                .gap(theme::s(6.0))
+                                                .text_size(theme::st(11.5))
                                                 .text_color(if checked {
                                                     theme::ink_bright()
                                                 } else {
@@ -1293,9 +1302,9 @@ pub fn render_access_modal(
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(px(12.0))
-                                                        .h(px(12.0))
-                                                        .rounded(px(2.0))
+                                                        .w(theme::s(12.0))
+                                                        .h(theme::s(12.0))
+                                                        .rounded(theme::s(3.0))
                                                         .bg(if checked {
                                                             theme::accent()
                                                         } else {
@@ -1316,11 +1325,11 @@ pub fn render_access_modal(
                         .when_some(state.error.clone(), |el, err| {
                             el.child(
                                 div()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(4.0))
+                                    .px(theme::s(10.0))
+                                    .py(theme::s(6.0))
+                                    .rounded(theme::s(6.0))
                                     .bg(theme::danger_tint())
-                                    .text_size(px(11.5))
+                                    .text_size(theme::st(11.5))
                                     .text_color(theme::danger())
                                     .child(SharedString::from(err)),
                             )
@@ -1329,25 +1338,25 @@ pub fn render_access_modal(
                 // Footer
                 .child(
                     div()
-                        .px(px(14.0))
-                        .py(px(10.0))
+                        .px(theme::s(16.0))
+                        .py(theme::s(10.0))
                         .border_t_1()
                         .border_color(theme::border_subtle())
                         .bg(theme::bg_rail())
                         .flex()
                         .justify_end()
-                        .gap(px(8.0))
+                        .gap(theme::s(8.0))
                         .child(card_btn("Cancel", false, move |w, cx| {
                             a_cancel_btn(AccessModalAction::Close, w, cx);
                         }))
                         .child(
                             div()
-                                .px(px(14.0))
-                                .py(px(5.0))
-                                .rounded(px(2.0))
+                                .px(theme::s(14.0))
+                                .py(theme::s(5.0))
+                                .rounded(theme::s(6.0))
                                 .bg(theme::btn_primary_bg())
                                 .hover(|s| s.bg(theme::btn_primary_hover()))
-                                .text_size(px(12.5))
+                                .text_size(theme::st(12.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::btn_primary_fg())
                                 .cursor_pointer()
@@ -1363,6 +1372,11 @@ pub fn render_access_modal(
                                     "Create Worker"
                                 }),
                         ),
+                )
+                .with_animation(
+                    "access-modal-enter",
+                    Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
+                    |el, delta| el.mt(px((1.0 - delta) * 14.0)).opacity(0.4 + 0.6 * delta),
                 ),
         )
         .into_any_element()
@@ -1385,20 +1399,20 @@ fn render_folder_picker_box(
     let cur_use = cur.clone();
 
     div()
-        .p(px(8.0))
-        .rounded(px(4.0))
+        .p(theme::s(8.0))
+        .rounded(theme::s(8.0))
         .bg(theme::bg_rail())
         .border_1()
         .border_color(theme::border_strong())
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(theme::s(6.0))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(theme::s(6.0))
                 .child(
                     div()
                         .flex_1()
@@ -1406,7 +1420,7 @@ fn render_folder_picker_box(
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .font_family(theme::mono_font_family())
-                        .text_size(px(11.0))
+                        .text_size(theme::st(11.0))
                         .text_color(theme::ink_primary())
                         .child(SharedString::from(cur.clone())),
                 )
@@ -1414,12 +1428,12 @@ fn render_folder_picker_box(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(theme::s(4.0))
                         .child(
                             div()
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(2.0))
+                                .w(theme::s(22.0))
+                                .h(theme::s(22.0))
+                                .rounded(theme::s(5.0))
                                 .bg(theme::bg_input())
                                 .border_1()
                                 .border_color(theme::border_strong())
@@ -1442,11 +1456,11 @@ fn render_folder_picker_box(
         .child(
             div()
                 .id("access-folder-picker-list")
-                .max_h(px(120.0))
+                .max_h(theme::s(120.0))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(px(1.0))
+                .gap(theme::s(1.0))
                 .children(dirs.into_iter().map(|name| {
                     let next = if cur.ends_with('/') {
                         format!("{cur}{name}")
@@ -1457,13 +1471,14 @@ fn render_folder_picker_box(
                     let cb_nav = on_action.clone();
                     let cb_pick = on_action.clone();
                     div()
-                        .h(px(24.0))
-                        .px(px(6.0))
+                        .h(theme::s(24.0))
+                        .px(theme::s(6.0))
+                        .rounded(theme::s(4.0))
                         .hover(|s| s.bg(theme::bg_elevated()))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(theme::s(6.0))
                         .child(
                             div()
                                 .flex_1()
@@ -1471,7 +1486,7 @@ fn render_folder_picker_box(
                                 .overflow_hidden()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(theme::s(6.0))
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                     cx.stop_propagation();
@@ -1482,16 +1497,16 @@ fn render_folder_picker_box(
                                     div()
                                         .whitespace_nowrap()
                                         .font_family(theme::mono_font_family())
-                                        .text_size(px(11.5))
+                                        .text_size(theme::st(11.5))
                                         .text_color(theme::ink_primary())
                                         .child(SharedString::from(name)),
                                 ),
                         )
                         .child(
                             div()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .rounded(px(2.0))
+                                .w(theme::s(20.0))
+                                .h(theme::s(20.0))
+                                .rounded(theme::s(4.0))
                                 .hover(|s| s.bg(theme::bg_input()))
                                 .flex()
                                 .items_center()
@@ -1509,21 +1524,21 @@ fn render_folder_picker_box(
 
 fn field_label(text: &'static str) -> impl IntoElement {
     div()
-        .text_size(px(11.5))
+        .text_size(theme::st(11.5))
         .text_color(theme::ink_secondary())
         .child(text)
 }
 
 fn chip(text: String, color: gpui::Rgba) -> impl IntoElement {
     div()
-        .px(px(6.0))
-        .py(px(1.5))
-        .rounded(px(2.0))
+        .px(theme::s(7.0))
+        .py(theme::s(2.0))
+        .rounded(theme::s(5.0))
         .bg(theme::bg_canvas())
         .border_1()
         .border_color(theme::border_subtle())
         .font_family(theme::mono_font_family())
-        .text_size(px(10.5))
+        .text_size(theme::st(10.5))
         .text_color(color)
         .child(SharedString::from(text))
 }
@@ -1534,9 +1549,9 @@ fn toggle_pill(
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
-        .px(px(9.0))
-        .py(px(4.0))
-        .rounded(px(2.0))
+        .px(theme::s(10.0))
+        .py(theme::s(4.0))
+        .rounded(theme::s(6.0))
         .bg(if active {
             theme::bg_list_active()
         } else {
@@ -1555,7 +1570,7 @@ fn toggle_pill(
                 s.bg(theme::bg_input_hover())
             }
         })
-        .text_size(px(11.5))
+        .text_size(theme::st(11.5))
         .text_color(if active {
             theme::ink_bright()
         } else {
@@ -1575,9 +1590,9 @@ fn card_btn(
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(2.0))
+        .px(theme::s(10.0))
+        .py(theme::s(4.0))
+        .rounded(theme::s(6.0))
         .bg(if primary {
             theme::btn_primary_bg()
         } else {
@@ -1590,7 +1605,7 @@ fn card_btn(
             theme::border_strong()
         })
         .whitespace_nowrap()
-        .text_size(px(11.5))
+        .text_size(theme::st(11.5))
         .font_weight(if primary {
             gpui::FontWeight::MEDIUM
         } else {
@@ -1621,14 +1636,14 @@ fn danger_btn(
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(2.0))
+        .px(theme::s(10.0))
+        .py(theme::s(4.0))
+        .rounded(theme::s(6.0))
         .bg(theme::danger_tint())
         .border_1()
         .border_color(theme::danger())
         .whitespace_nowrap()
-        .text_size(px(11.5))
+        .text_size(theme::st(11.5))
         .text_color(theme::danger())
         .hover(|s| s.bg(theme::danger()).text_color(theme::ink_bright()))
         .cursor_pointer()

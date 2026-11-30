@@ -1,11 +1,13 @@
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Entity, ExternalPaths, MouseButton, SharedString,
-    Window,
+    div, prelude::*, px, Animation, AnimationExt, AnyElement, Context, Entity, ExternalPaths,
+    MouseButton, SharedString, Window,
 };
+use std::time::Duration;
 
 use crate::client::{FileListing, FilePreview};
 use crate::icons;
 use crate::theme;
+use crate::views::file_tree;
 use crate::views::text_input::TextInput;
 
 pub struct FilesDrawerState {
@@ -80,7 +82,7 @@ pub fn render_files_drawer(
     let drop_dir = cur_path.clone();
     let drop_cb = on_drop_files.clone();
     div()
-        .w(px(268.0))
+        .w(theme::s(272.0))
         .h_full()
         .bg(theme::bg_rail())
         .border_l_1()
@@ -91,12 +93,12 @@ pub fn render_files_drawer(
         .on_drop(move |paths: &ExternalPaths, w, cx| {
             drop_cb(paths.paths().to_vec(), drop_dir.clone(), w, cx);
         })
-        // VS Code Secondary Side Bar Header (35px)
+        // Secondary Side Bar Header
         .child(
             div()
-                .h(px(35.0))
-                .pl(px(14.0))
-                .pr(px(6.0))
+                .h(theme::s(36.0))
+                .pl(theme::s(14.0))
+                .pr(theme::s(6.0))
                 .border_b_1()
                 .border_color(theme::border_subtle())
                 .flex()
@@ -104,15 +106,16 @@ pub fn render_files_drawer(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .text_color(theme::ink_primary())
+                        .text_size(theme::st(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::ink_secondary())
                         .child("REMOTE FILES"),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
+                        .gap(theme::s(2.0))
                         .child(drawer_icon_btn(
                             icons::ARROW_UP,
                             false,
@@ -135,15 +138,15 @@ pub fn render_files_drawer(
         // Path bar
         .child(
             div()
-                .h(px(24.0))
-                .px(px(10.0))
+                .h(theme::s(25.0))
+                .px(theme::s(10.0))
                 .border_b_1()
                 .border_color(theme::border_subtle())
                 .bg(theme::bg_canvas())
                 .flex()
                 .items_center()
                 .font_family(theme::mono_font_family())
-                .text_size(px(11.0))
+                .text_size(theme::st(10.5))
                 .text_color(theme::ink_secondary())
                 .overflow_hidden()
                 .child(SharedString::from(cur_path.clone())),
@@ -153,13 +156,13 @@ pub fn render_files_drawer(
             let submit = on_submit_upload.clone();
             el.child(
                 div()
-                    .p(px(8.0))
+                    .p(theme::s(8.0))
                     .border_b_1()
                     .border_color(theme::border_subtle())
                     .bg(theme::bg_surface())
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(theme::s(6.0))
                     .child(state.upload_path_input.clone())
                     .child(
                         div()
@@ -167,12 +170,12 @@ pub fn render_files_drawer(
                             .justify_end()
                             .child(
                                 div()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(2.0))
+                                    .px(theme::s(10.0))
+                                    .py(theme::s(4.0))
+                                    .rounded(theme::s(6.0))
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
-                                    .text_size(px(11.5))
+                                    .text_size(theme::st(11.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::btn_primary_fg())
                                     .cursor_pointer()
@@ -188,31 +191,32 @@ pub fn render_files_drawer(
         .when_some(state.error.clone(), |el, err| {
             el.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(theme::s(10.0))
+                    .py(theme::s(6.0))
                     .bg(theme::danger_tint())
                     .border_b_1()
                     .border_color(theme::danger())
-                    .text_size(px(11.5))
+                    .text_size(theme::st(11.5))
                     .text_color(theme::danger())
                     .child(SharedString::from(err)),
             )
         })
-        // VS Code Explorer tree list (flush 24px rows)
+        // File list
         .child(
             div()
                 .id("files-drawer-list")
                 .flex_1()
                 .overflow_y_scroll()
-                .py(px(4.0))
+                .py(theme::s(4.0))
                 .flex()
                 .flex_col()
+                .gap(theme::s(1.0))
                 .when(state.loading, |el| {
                     el.child(
                         div()
-                            .px(px(14.0))
-                            .py(px(8.0))
-                            .text_size(px(12.0))
+                            .px(theme::s(14.0))
+                            .py(theme::s(8.0))
+                            .text_size(theme::st(12.0))
                             .text_color(theme::ink_muted())
                             .child("Loading directory..."),
                     )
@@ -220,19 +224,17 @@ pub fn render_files_drawer(
                 .when(!state.loading && entries.is_empty(), |el| {
                     el.child(
                         div()
-                            .px(px(14.0))
-                            .py(px(8.0))
-                            .text_size(px(12.0))
+                            .px(theme::s(14.0))
+                            .py(theme::s(8.0))
+                            .text_size(theme::st(12.0))
                             .text_color(theme::ink_muted())
                             .child("Empty directory"),
                     )
                 })
                 .children(entries.into_iter().enumerate().map(|(idx, entry)| {
-                    let full_path = if cur_path.ends_with('/') {
-                        format!("{}{}", cur_path, entry.name)
-                    } else {
-                        format!("{}/{}", cur_path, entry.name)
-                    };
+                    let full_path = file_tree::join_remote_path(&cur_path, &entry.name);
+                    let (icon_svg, icon_color) =
+                        file_tree::file_icon_and_color(&entry.name, entry.is_dir, false);
                     let nav = on_navigate.clone();
                     let open_ed = on_open_editor.clone();
                     let open_side = on_open_editor.clone();
@@ -248,21 +250,22 @@ pub fn render_files_drawer(
 
                     div()
                         .id(SharedString::from(format!("fentry-{idx}")))
-                        .h(px(24.0))
-                        .pl(px(12.0))
-                        .pr(px(6.0))
+                        .h(theme::s(24.0))
+                        .mx(theme::s(6.0))
+                        .px(theme::s(8.0))
+                        .rounded(theme::s(5.0))
                         .hover(|s| s.bg(theme::bg_elevated()))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(4.0))
+                        .gap(theme::s(4.0))
                         .child(
                             div()
                                 .flex_1()
                                 .overflow_hidden()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(theme::s(6.0))
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                     if is_dir {
@@ -271,22 +274,14 @@ pub fn render_files_drawer(
                                         open_ed(click_path.clone(), false, w, cx);
                                     }
                                 })
-                                .child(icons::icon(
-                                    if is_dir { icons::FOLDER } else { icons::FILE },
-                                    14.0,
-                                    if is_dir {
-                                        theme::folder_tint()
-                                    } else {
-                                        theme::ink_secondary()
-                                    },
-                                ))
+                                .child(icons::icon(icon_svg, 14.0, icon_color))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .whitespace_nowrap()
                                         .overflow_hidden()
-                                        .text_size(px(12.0))
+                                        .text_size(theme::st(12.0))
                                         .text_color(if is_dir {
                                             theme::ink_primary()
                                         } else {
@@ -299,21 +294,21 @@ pub fn render_files_drawer(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(2.0))
+                                .gap(theme::s(2.0))
                                 .when(!is_dir, |row| {
                                     row.child(
                                         div()
-                                            .mr(px(2.0))
+                                            .mr(theme::s(2.0))
                                             .font_family(theme::mono_font_family())
-                                            .text_size(px(9.5))
+                                            .text_size(theme::st(9.5))
                                             .text_color(theme::ink_muted())
                                             .child(SharedString::from(format_size(entry.size))),
                                     )
                                     .child(
                                         div()
-                                            .w(px(20.0))
-                                            .h(px(20.0))
-                                            .rounded(px(4.0))
+                                            .w(theme::s(20.0))
+                                            .h(theme::s(20.0))
+                                            .rounded(theme::s(4.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -331,9 +326,9 @@ pub fn render_files_drawer(
                                     )
                                     .child(
                                         div()
-                                            .w(px(20.0))
-                                            .h(px(20.0))
-                                            .rounded(px(4.0))
+                                            .w(theme::s(20.0))
+                                            .h(theme::s(20.0))
+                                            .rounded(theme::s(4.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -352,9 +347,9 @@ pub fn render_files_drawer(
                                 })
                                 .child(
                                     div()
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .rounded(px(4.0))
+                                        .w(theme::s(20.0))
+                                        .h(theme::s(20.0))
+                                        .rounded(theme::s(4.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -373,9 +368,9 @@ pub fn render_files_drawer(
                                 .when(!is_dir, |row| {
                                     row.child(
                                         div()
-                                            .w(px(20.0))
-                                            .h(px(20.0))
-                                            .rounded(px(4.0))
+                                            .w(theme::s(20.0))
+                                            .h(theme::s(20.0))
+                                            .rounded(theme::s(4.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -418,20 +413,20 @@ pub fn render_file_preview_modal(
         .on_mouse_down(MouseButton::Left, move |_, w, cx| close_bg(w, cx))
         .child(
             div()
-                .w(px(760.0))
-                .h(px(560.0))
+                .w(theme::s(760.0))
+                .h(theme::s(560.0))
                 .bg(theme::bg_canvas())
                 .border_1()
                 .border_color(theme::border_widget())
-                .rounded(px(6.0))
+                .rounded(theme::s(12.0))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .h(px(36.0))
-                        .px(px(12.0))
+                        .h(theme::s(38.0))
+                        .px(theme::s(14.0))
                         .bg(theme::bg_rail())
                         .border_b_1()
                         .border_color(theme::border_subtle())
@@ -442,13 +437,13 @@ pub fn render_file_preview_modal(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(theme::s(8.0))
                                 .overflow_hidden()
                                 .child(icons::icon(icons::FILE, 14.0, theme::ink_secondary()))
                                 .child(
                                     div()
                                         .font_family(theme::mono_font_family())
-                                        .text_size(px(12.0))
+                                        .text_size(theme::st(12.0))
                                         .text_color(theme::ink_primary())
                                         .child(SharedString::from(format!(
                                             "{} ({}){}",
@@ -466,15 +461,15 @@ pub fn render_file_preview_modal(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(theme::s(6.0))
                                 .child(
                                     div()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(2.0))
+                                        .px(theme::s(10.0))
+                                        .py(theme::s(4.0))
+                                        .rounded(theme::s(6.0))
                                         .bg(theme::btn_primary_bg())
                                         .hover(|s| s.bg(theme::btn_primary_hover()))
-                                        .text_size(px(11.5))
+                                        .text_size(theme::st(11.5))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::btn_primary_fg())
                                         .cursor_pointer()
@@ -493,16 +488,21 @@ pub fn render_file_preview_modal(
                         .id("preview-body")
                         .flex_1()
                         .overflow_y_scroll()
-                        .p(px(14.0))
+                        .p(theme::s(14.0))
                         .bg(theme::bg_canvas())
                         .font_family(theme::mono_font_family())
-                        .text_size(px(12.5))
+                        .text_size(theme::st(12.0))
                         .text_color(theme::ink_primary())
                         .child(if preview.binary {
                             SharedString::from("Binary file — preview unavailable.")
                         } else {
                             SharedString::from(preview.content.clone())
                         }),
+                )
+                .with_animation(
+                    "preview-enter",
+                    Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
+                    |el, delta| el.mt(px((1.0 - delta) * 14.0)).opacity(0.4 + 0.6 * delta),
                 ),
         )
         .into_any_element()
@@ -514,9 +514,9 @@ fn drawer_icon_btn(
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
-        .w(px(22.0))
-        .h(px(22.0))
-        .rounded(px(4.0))
+        .w(theme::s(23.0))
+        .h(theme::s(23.0))
+        .rounded(theme::s(5.0))
         .bg(if active {
             theme::bg_input()
         } else {

@@ -1,5 +1,5 @@
 use gpui::{
-    div, prelude::*, px, App, Context, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
+    div, prelude::*, App, Context, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
     MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, SharedString, Window,
 };
 use std::cell::RefCell;
@@ -123,6 +123,12 @@ impl TerminalPane {
             self.row_cache.borrow_mut().invalidate();
             cx.notify();
         }
+    }
+
+    pub fn refresh_theme(&mut self, cx: &mut Context<Self>) {
+        self.snapshot = Arc::new(self.emulator.snapshot());
+        self.row_cache.borrow_mut().invalidate();
+        cx.notify();
     }
 
     fn arm_prediction_sweep(&mut self, cx: &mut Context<Self>) {
@@ -614,16 +620,16 @@ impl Render for TerminalPane {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(8.0))
-                        .right(px(12.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(2.0))
+                        .top(theme::s(10.0))
+                        .right(theme::s(12.0))
+                        .px(theme::s(10.0))
+                        .py(theme::s(4.0))
+                        .rounded(theme::s(8.0))
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_widget())
                         .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
-                        .text_size(px(11.5))
+                        .text_size(theme::st(11.5))
                         .text_color(theme::ink_primary())
                         .cursor_pointer()
                         .on_mouse_down(
@@ -639,16 +645,16 @@ impl Render for TerminalPane {
                         ))),
                 )
             })
-            // VS Code style bottom-right notification toast
+            // Floating bottom-right notification toast
             .when_some(self.status_toast.clone(), |el, (msg, is_err)| {
                 el.child(
                     div()
                         .absolute()
-                        .bottom(px(10.0))
-                        .right(px(12.0))
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(3.0))
+                        .bottom(theme::s(12.0))
+                        .right(theme::s(14.0))
+                        .px(theme::s(12.0))
+                        .py(theme::s(6.0))
+                        .rounded(theme::s(8.0))
                         .bg(if is_err {
                             theme::danger_tint()
                         } else {
@@ -660,7 +666,7 @@ impl Render for TerminalPane {
                         } else {
                             theme::border_widget()
                         })
-                        .text_size(px(12.0))
+                        .text_size(theme::st(12.0))
                         .text_color(if is_err {
                             theme::danger()
                         } else {
@@ -669,16 +675,16 @@ impl Render for TerminalPane {
                         .child(SharedString::from(msg)),
                 )
             })
-            // Disconnected / Exited overlay bar
+            // Disconnected / Exited overlay pill
             .when(!self.connected || self.exited, |el| {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(8.0))
-                        .left(px(12.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(2.0))
+                        .top(theme::s(10.0))
+                        .left(theme::s(12.0))
+                        .px(theme::s(12.0))
+                        .py(theme::s(5.0))
+                        .rounded(theme::s(8.0))
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(if self.exited {
@@ -688,8 +694,8 @@ impl Render for TerminalPane {
                         })
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(12.0))
+                        .gap(theme::s(8.0))
+                        .text_size(theme::st(12.0))
                         .text_color(theme::ink_primary())
                         .child(SharedString::from(if self.exited {
                             "Session exited"
@@ -699,9 +705,9 @@ impl Render for TerminalPane {
                         .when(!self.exited, |bar| {
                             bar.child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(px(2.0))
+                                    .px(theme::s(8.0))
+                                    .py(theme::s(2.0))
+                                    .rounded(theme::s(5.0))
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
                                     .text_color(theme::btn_primary_fg())

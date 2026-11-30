@@ -1031,7 +1031,7 @@ impl Render for EditorPane {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Inline Ctrl+F search widget (top-right, 1:1 VS Code)
+            // Inline Ctrl+F search widget (top-right, scaled & rounded)
             .when(self.search_open, |el| {
                 let match_label = if self.search_query.is_empty() {
                     "Type to find...".to_string()
@@ -1042,32 +1042,32 @@ impl Render for EditorPane {
                 };
                 el.child(
                     div()
-                        .h(px(30.0))
-                        .px(px(10.0))
+                        .h(theme::s(32.0))
+                        .px(theme::s(10.0))
                         .bg(theme::bg_surface())
                         .border_b_1()
                         .border_color(theme::border_strong())
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(theme::s(8.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(theme::s(6.0))
                                 .child(icons::icon(icons::SEARCH, 13.0, theme::ink_secondary()))
                                 .child(
                                     div()
-                                        .min_w(px(180.0))
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(2.0))
+                                        .min_w(theme::s(180.0))
+                                        .px(theme::s(7.0))
+                                        .py(theme::s(2.5))
+                                        .rounded(theme::s(5.0))
                                         .bg(theme::bg_input())
                                         .border_1()
                                         .border_color(theme::accent())
                                         .font_family(theme::mono_font_family())
-                                        .text_size(px(11.0))
+                                        .text_size(theme::st(11.0))
                                         .text_color(theme::ink_bright())
                                         .child(SharedString::from(if self.search_query.is_empty() {
                                             "Find...".to_string()
@@ -1078,7 +1078,7 @@ impl Render for EditorPane {
                                 .child(
                                     div()
                                         .font_family(theme::mono_font_family())
-                                        .text_size(px(10.5))
+                                        .text_size(theme::st(10.5))
                                         .text_color(theme::ink_muted())
                                         .child(SharedString::from(match_label)),
                                 ),
@@ -1087,14 +1087,14 @@ impl Render for EditorPane {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(theme::s(4.0))
                                 .child(
                                     div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(2.0))
+                                        .px(theme::s(7.0))
+                                        .py(theme::s(2.5))
+                                        .rounded(theme::s(5.0))
                                         .hover(|s| s.bg(theme::bg_elevated()))
-                                        .text_size(px(10.5))
+                                        .text_size(theme::st(10.5))
                                         .text_color(theme::ink_secondary())
                                         .cursor_pointer()
                                         .on_mouse_down(
@@ -1109,11 +1109,11 @@ impl Render for EditorPane {
                                 )
                                 .child(
                                     div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(2.0))
+                                        .px(theme::s(7.0))
+                                        .py(theme::s(2.5))
+                                        .rounded(theme::s(5.0))
                                         .hover(|s| s.bg(theme::bg_elevated()))
-                                        .text_size(px(10.5))
+                                        .text_size(theme::st(10.5))
                                         .text_color(theme::ink_secondary())
                                         .cursor_pointer()
                                         .on_mouse_down(
@@ -1128,9 +1128,9 @@ impl Render for EditorPane {
                                 )
                                 .child(
                                     div()
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .rounded(px(3.0))
+                                        .w(theme::s(20.0))
+                                        .h(theme::s(20.0))
+                                        .rounded(theme::s(5.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1156,7 +1156,7 @@ impl Render for EditorPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.0))
+                    .text_size(theme::st(12.0))
                     .text_color(theme::ink_muted())
                     .child("Loading remote file...")
                     .into_any_element()
@@ -1166,7 +1166,7 @@ impl Render for EditorPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.0))
+                    .text_size(theme::st(12.0))
                     .text_color(theme::ink_muted())
                     .child("Binary file — text editor unavailable.")
                     .into_any_element()
@@ -1196,8 +1196,8 @@ impl Render for EditorPane {
                             let row_bg = match diff {
                                 LineDiff::Added => Some(theme::diff_added_bg()),
                                 LineDiff::Modified => Some(theme::diff_modified_bg()),
-                                _ if is_match => Some(gpui::rgba(0x264F7855)),
-                                _ if is_cur && focused => Some(gpui::rgb(0x282828)),
+                                _ if is_match => Some(theme::selection_match_tint()),
+                                _ if is_cur && focused => Some(theme::bg_active_line()),
                                 _ => None,
                             };
                             let gutter_bar = match diff {
@@ -1331,11 +1331,11 @@ impl Render for EditorPane {
                 el.child(
                     div()
                         .absolute()
-                        .bottom(px(10.0))
-                        .right(px(12.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(3.0))
+                        .bottom(theme::s(12.0))
+                        .right(theme::s(14.0))
+                        .px(theme::s(12.0))
+                        .py(theme::s(6.0))
+                        .rounded(theme::s(8.0))
                         .bg(if is_err {
                             theme::danger_tint()
                         } else {
@@ -1347,7 +1347,7 @@ impl Render for EditorPane {
                         } else {
                             theme::border_widget()
                         })
-                        .text_size(px(11.5))
+                        .text_size(theme::st(11.5))
                         .text_color(if is_err {
                             theme::danger()
                         } else {

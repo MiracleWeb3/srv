@@ -1,7 +1,8 @@
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Entity, KeyDownEvent, MouseButton, SharedString,
-    Window,
+    div, prelude::*, Animation, AnimationExt, AnyElement, Context, Entity, KeyDownEvent,
+    MouseButton, SharedString, Window,
 };
+use std::time::Duration;
 
 use crate::icons;
 use crate::theme;
@@ -105,11 +106,11 @@ pub fn render_palette(
         .id("palette-backdrop")
         .absolute()
         .inset_0()
-        .bg(gpui::rgba(0x00000044))
+        .bg(gpui::rgba(0x00000054))
         .flex()
         .justify_center()
         .items_start()
-        .pt(px(38.0))
+        .pt(theme::s(42.0))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             close_bg(window, cx);
         })
@@ -139,37 +140,37 @@ pub fn render_palette(
         })
         .child(
             div()
-                .w(px(600.0))
-                .max_h(px(440.0))
+                .w(theme::s(600.0))
+                .max_h(theme::s(450.0))
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_widget())
-                .rounded(px(6.0))
+                .rounded(theme::s(12.0))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                // VS Code Quick Input search header
-                .child(div().p(px(6.0)).child(state.input.clone()))
-                // VS Code Quick Input list
+                // Quick Input search header
+                .child(div().p(theme::s(8.0)).child(state.input.clone()))
+                // Quick Input list
                 .child(
                     div()
                         .id("palette-list")
                         .flex_1()
                         .overflow_y_scroll()
-                        .px(px(6.0))
-                        .pb(px(6.0))
+                        .px(theme::s(8.0))
+                        .pb(theme::s(8.0))
                         .flex()
                         .flex_col()
-                        .gap(px(1.0))
+                        .gap(theme::s(2.0))
                         .when(items.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .px(px(10.0))
-                                    .py(px(12.0))
-                                    .text_size(px(12.5))
+                                    .px(theme::s(10.0))
+                                    .py(theme::s(12.0))
+                                    .text_size(theme::st(12.5))
                                     .text_color(theme::ink_muted())
                                     .child("No matching results"),
                             )
@@ -181,9 +182,9 @@ pub fn render_palette(
                             let cb = on_select.clone();
                             div()
                                 .id(SharedString::from(format!("pal-{idx}")))
-                                .h(px(28.0))
-                                .px(px(8.0))
-                                .rounded(px(3.0))
+                                .h(theme::s(30.0))
+                                .px(theme::s(9.0))
+                                .rounded(theme::s(6.0))
                                 .bg(if is_sel {
                                     theme::bg_list_active()
                                 } else {
@@ -200,7 +201,7 @@ pub fn render_palette(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(10.0))
+                                .gap(theme::s(10.0))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cx.stop_propagation();
                                     cb(act.clone(), window, cx);
@@ -212,7 +213,7 @@ pub fn render_palette(
                                         .overflow_hidden()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(theme::s(8.0))
                                         .child(icons::icon(
                                             icon_path,
                                             15.0,
@@ -226,7 +227,7 @@ pub fn render_palette(
                                             div()
                                                 .flex_shrink_0()
                                                 .whitespace_nowrap()
-                                                .text_size(px(13.0))
+                                                .text_size(theme::st(12.5))
                                                 .text_color(if is_sel {
                                                     theme::ink_bright()
                                                 } else {
@@ -241,7 +242,7 @@ pub fn render_palette(
                                                     .min_w_0()
                                                     .whitespace_nowrap()
                                                     .overflow_hidden()
-                                                    .text_size(px(11.5))
+                                                    .text_size(theme::st(11.0))
                                                     .text_color(if is_sel {
                                                         theme::ink_primary()
                                                     } else {
@@ -261,18 +262,18 @@ pub fn render_palette(
                                             div()
                                                 .flex_shrink_0()
                                                 .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(2.0))
+                                                .px(theme::s(6.0))
+                                                .py(theme::s(1.5))
+                                                .rounded(theme::s(4.0))
                                                 .bg(if is_waiting {
-                                                    gpui::rgba(0xCCA70026)
+                                                    theme::waiting_tint()
                                                 } else if is_sel {
                                                     gpui::rgba(0xFFFFFF18)
                                                 } else {
                                                     theme::bg_rail()
                                                 })
                                                 .font_family(theme::mono_font_family())
-                                                .text_size(px(10.0))
+                                                .text_size(theme::st(10.0))
                                                 .text_color(if is_waiting {
                                                     theme::waiting()
                                                 } else if is_sel {
@@ -285,6 +286,11 @@ pub fn render_palette(
                                     }
                                 })
                         })),
+                )
+                .with_animation(
+                    "palette-enter",
+                    Animation::new(Duration::from_millis(150)).with_easing(theme::ease_out_cubic),
+                    |el, delta| el.mt(gpui::px((1.0 - delta) * -10.0)).opacity(0.4 + 0.6 * delta),
                 ),
         )
         .into_any_element()
@@ -297,12 +303,12 @@ pub fn render_keybinding_caps(combo: &str, selected: bool) -> AnyElement {
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(3.0));
+        .gap(theme::s(3.0));
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             row = row.child(
                 div()
-                    .text_size(px(10.0))
+                    .text_size(theme::st(10.0))
                     .text_color(if selected {
                         theme::ink_primary()
                     } else {
@@ -314,9 +320,9 @@ pub fn render_keybinding_caps(combo: &str, selected: bool) -> AnyElement {
         row = row.child(
             div()
                 .whitespace_nowrap()
-                .px(px(5.0))
-                .py(px(1.5))
-                .rounded(px(3.0))
+                .px(theme::s(6.0))
+                .py(theme::s(1.5))
+                .rounded(theme::s(5.0))
                 .bg(if selected {
                     gpui::rgba(0xFFFFFF1F)
                 } else {
@@ -329,7 +335,7 @@ pub fn render_keybinding_caps(combo: &str, selected: bool) -> AnyElement {
                     theme::border_strong()
                 })
                 .font_family(theme::mono_font_family())
-                .text_size(px(10.5))
+                .text_size(theme::st(10.5))
                 .text_color(if selected {
                     theme::ink_bright()
                 } else {
