@@ -16,6 +16,7 @@ pub enum SettingsAction {
     SetEditorFont(String),
     SetUiFont(String),
     ToggleShowFilesInExplorer,
+    TogglePredictiveEcho,
     SetTransferStreams(usize),
     SetTransferChunkMb(usize),
     ToggleQuicP2P,
@@ -228,15 +229,26 @@ pub fn render_settings_view(
                 .child(section_block(
                     "Explorer & File System",
                     "Keep the VS Code-style nested remote file tree inside the left Explorer sidebar for instant browsing and Drag & Drop.",
-                    vec![toggle_row(
-                        "Show File Tree in Left Explorer",
-                        "Automatically loads the active server/session directory on startup",
-                        settings.show_files_in_explorer,
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::ToggleShowFilesInExplorer, w, cx)
-                        },
-                    )],
+                    vec![
+                        toggle_row(
+                            "Show File Tree in Left Explorer",
+                            "Automatically loads the active server/session directory on startup",
+                            settings.show_files_in_explorer,
+                            {
+                                let cb = on_action.clone();
+                                move |w, cx| cb(SettingsAction::ToggleShowFilesInExplorer, w, cx)
+                            },
+                        ),
+                        toggle_row(
+                            "Predictive Local Echo",
+                            "Displays typed characters immediately over high-latency links before server confirmation",
+                            settings.predictive_echo,
+                            {
+                                let cb = on_action.clone();
+                                move |w, cx| cb(SettingsAction::TogglePredictiveEcho, w, cx)
+                            },
+                        ),
+                    ],
                 ))
                 // Section 3: High-Speed Transfer Engine
                 .child(section_block(

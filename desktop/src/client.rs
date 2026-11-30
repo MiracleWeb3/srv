@@ -1088,7 +1088,7 @@ impl NodeClient {
                         let _ = ev_tx.send(TerminalStreamEvent::Connected);
                         let (mut write, mut read) = ws_stream.split();
 
-                        let mut ping_interval = tokio::time::interval(Duration::from_secs(6));
+                        let mut ping_interval = tokio::time::interval(Duration::from_millis(2500));
                         let mut ping_nonce: u64 = 0;
                         let mut pending_ping: Option<(String, Instant)> = None;
                         let mut should_stop = false;

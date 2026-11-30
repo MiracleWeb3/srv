@@ -182,7 +182,7 @@ impl TerminalEmulator {
         let cols = cols.clamp(20, 240);
         let rows = rows.clamp(6, 240);
         let cfg = TermConfig {
-            scrolling_history: 1000,
+            scrolling_history: 10_000,
             ..TermConfig::default()
         };
         let dims = TermDimensions { cols, rows };
@@ -241,6 +241,18 @@ impl TerminalEmulator {
 
     pub fn app_cursor(&self) -> bool {
         self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    pub fn mouse_mode(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    pub fn sgr_mouse(&self) -> bool {
+        self.term.mode().contains(TermMode::SGR_MOUSE)
+    }
+
+    pub fn alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
     pub fn snapshot(&mut self) -> TerminalSnapshot {
@@ -372,22 +384,90 @@ impl TerminalEmulator {
     }
 }
 
+/// Fast-attack EWMA RTT & jitter estimator (RFC-6298 style) fed by both
+/// WebSocket heartbeats and real keystroke-to-echo confirmations.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkLinkStats {
+    srtt_ms: Option<f64>,
+    jitter_ms: f64,
+}
+
+impl NetworkLinkStats {
+    pub fn observe_rtt(&mut self, sample_ms: u32) {
+        let sample = (sample_ms as f64).clamp(1.0, 15_000.0);
+        match self.srtt_ms {
+            None => {
+                self.srtt_ms = Some(sample);
+                self.jitter_ms = (sample * 0.25).min(250.0);
+            }
+            Some(prev) => {
+                let diff = (sample - prev).abs();
+                if sample > prev {
+                    // Fast-attack on latency spikes: adapt on the very first slow packet.
+                    self.srtt_ms = Some(0.50 * prev + 0.50 * sample);
+                    self.jitter_ms = 0.50 * self.jitter_ms + 0.50 * diff;
+                } else {
+                    // Smooth decay as link recovers.
+                    self.srtt_ms = Some(0.85 * prev + 0.15 * sample);
+                    self.jitter_ms = 0.85 * self.jitter_ms + 0.15 * diff;
+                }
+            }
+        }
+    }
+
+    pub fn srtt_ms(&self) -> Option<u32> {
+        self.srtt_ms.map(|v| v.round() as u32)
+    }
+
+    #[allow(dead_code)]
+    pub fn jitter_ms(&self) -> u32 {
+        self.jitter_ms.round() as u32
+    }
+
+    /// Adaptive timeout: `(srtt + 4 * jitter + 600).clamp(1200, 6000)`.
+    pub fn rto_ms(&self) -> u64 {
+        let srtt = self.srtt_ms.unwrap_or(500.0);
+        (srtt + 4.0 * self.jitter_ms + 600.0)
+            .clamp(1200.0, 6000.0)
+            .round() as u64
+    }
+
+    /// Safe prediction timeout ensuring 2000ms+ spikes never wipe typed text mid-sentence.
+    pub fn prediction_timeout_ms(&self) -> u64 {
+        let srtt = self.srtt_ms.unwrap_or(600.0);
+        let floor = (srtt * 2.0 + 1200.0).round() as u64;
+        self.rto_ms().max(floor).clamp(2800, 6500)
+    }
+
+    /// Mosh-style auto-mode: disables local prediction on fast LAN links (`srtt < 45ms`),
+    /// auto-enables on high-latency links (`srtt >= 45ms`), respecting the Settings override.
+    pub fn should_predict(&self, user_enabled: bool) -> bool {
+        if !user_enabled {
+            return false;
+        }
+        match self.srtt_ms {
+            Some(srtt) => srtt >= 45.0,
+            None => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PredictedChar {
-    pub col: usize,
     pub c: char,
     pub sent_at: Instant,
 }
 
-/// Mosh-style predictive local echo: renders typed characters and backspaces at
-/// 0ms over high-RTT links for both hardware-cursor TUIs (Agy, shells) and
-/// inverse-video virtual-cursor TUIs (Claude Code, Ink, Codex).
+/// Mosh-style predictive local echo: renders typed characters at 0ms over high-RTT
+/// links for both hardware-cursor TUIs (Agy, shells) and inverse-video virtual-cursor
+/// TUIs (Claude Code, Ink, Codex). Entries stay strictly contiguous starting at
+/// `base_col` (`col = base_col + i`) so cursor and characters can never drift apart.
 #[derive(Debug, Clone, Default)]
 pub struct PredictionState {
     pub row: Option<usize>,
     pub base_col: usize,
     pub entries: Vec<PredictedChar>,
-    pub backspaces: usize,
+    pub last_progress_at: Option<Instant>,
     pub suppressed_until: Option<Instant>,
     pub virtual_mode: bool,
     confirmed_any: bool,
@@ -395,14 +475,14 @@ pub struct PredictionState {
 
 impl PredictionState {
     pub fn is_active(&self) -> bool {
-        self.row.is_some() && (!self.entries.is_empty() || self.backspaces > 0)
+        self.row.is_some() && !self.entries.is_empty()
     }
 
     pub fn reset(&mut self) {
         self.row = None;
         self.base_col = 0;
         self.entries.clear();
-        self.backspaces = 0;
+        self.last_progress_at = None;
         self.virtual_mode = false;
         self.confirmed_any = false;
     }
@@ -412,10 +492,7 @@ impl PredictionState {
     }
 
     pub fn predict_char_at(&mut self, snap: &TerminalSnapshot, ch: char, now: Instant) -> bool {
-        let Some((cur_c, cur_r, is_virt)) = snap.effective_cursor() else {
-            return false;
-        };
-        if ch.is_control() {
+        if snap.display_offset > 0 || ch.is_control() {
             return false;
         }
         if self.suppressed_until.map(|t| now < t).unwrap_or(false) {
@@ -425,47 +502,39 @@ impl PredictionState {
         if (ch as u32) >= 0x2E80 {
             return false;
         }
-        if self.row != Some(cur_r) {
-            self.reset();
-            self.row = Some(cur_r);
-            self.base_col = cur_c;
-            self.virtual_mode = is_virt;
+        if let Some((cur_c, cur_r, is_virt)) = snap.effective_cursor() {
+            if self.row != Some(cur_r) {
+                self.reset();
+                self.row = Some(cur_r);
+                self.base_col = cur_c;
+                self.virtual_mode = is_virt;
+            }
+        } else if !self.is_active() {
+            // Do not start a new prediction when cursor is hidden, but allow continuing
+            // an active prediction across transient 1-frame TUI status-bar redraws.
+            return false;
         }
-        let next_col = self.predicted_cursor_col(cur_c, snap.cols);
+        let next_col = self.base_col + self.entries.len();
         if next_col + 1 >= snap.cols {
             return false;
         }
-        self.entries.push(PredictedChar {
-            col: next_col,
-            c: ch,
-            sent_at: now,
-        });
+        if self.entries.is_empty() {
+            self.last_progress_at = Some(now);
+        }
+        self.entries.push(PredictedChar { c: ch, sent_at: now });
         true
     }
 
-    pub fn predict_backspace(&mut self, snap: &TerminalSnapshot) -> bool {
-        let Some((cur_c, cur_r, is_virt)) = snap.effective_cursor() else {
+    /// Undoes the last unconfirmed predicted character at 0ms. Never predicts backspaces
+    /// across already-confirmed remote text so ghost characters can never appear after cursor.
+    pub fn predict_backspace(&mut self, _snap: &TerminalSnapshot) -> bool {
+        if self.entries.is_empty() {
             return false;
-        };
-        if self.row == Some(cur_r) && !self.entries.is_empty() {
-            self.entries.pop();
-            if self.entries.is_empty() && self.backspaces == 0 {
-                self.row = None;
-                self.virtual_mode = false;
-            }
-            return true;
         }
-        if self.row != Some(cur_r) {
+        self.entries.pop();
+        if self.entries.is_empty() {
             self.reset();
-            self.row = Some(cur_r);
-            self.base_col = cur_c;
-            self.virtual_mode = is_virt;
         }
-        let eff = self.base_col.saturating_sub(self.backspaces);
-        if eff == 0 {
-            return false;
-        }
-        self.backspaces += 1;
         true
     }
 
@@ -473,81 +542,124 @@ impl PredictionState {
         if !self.is_active() {
             return real_col;
         }
-        let after_bs = self.base_col.saturating_sub(self.backspaces);
-        let col = after_bs + self.entries.len();
-        col.min(cols.saturating_sub(1))
+        (self.base_col + self.entries.len()).min(cols.saturating_sub(1))
     }
 
-    pub fn reconcile(&mut self, snap: &TerminalSnapshot, rtt_ms: Option<u32>) {
-        self.reconcile_at(snap, rtt_ms, Instant::now());
+    pub fn reconcile(&mut self, snap: &TerminalSnapshot, link: &mut NetworkLinkStats) {
+        self.reconcile_with_stats_at(snap, link, Instant::now());
     }
 
-    pub fn reconcile_at(&mut self, snap: &TerminalSnapshot, rtt_ms: Option<u32>, now: Instant) {
-        let Some(pred_row) = self.row else {
-            return;
-        };
-        let Some((cur_c, cur_r, _)) = snap.effective_cursor() else {
-            self.reset();
-            return;
-        };
-        if cur_r != pred_row {
-            self.reset();
-            return;
+    pub fn reconcile_with_stats_at(
+        &mut self,
+        snap: &TerminalSnapshot,
+        link: &mut NetworkLinkStats,
+        now: Instant,
+    ) {
+        let timeout = Duration::from_millis(link.prediction_timeout_ms());
+        if let Some(echo_ms) = self.reconcile_core(snap, timeout, now) {
+            link.observe_rtt(echo_ms);
         }
-        let timeout = Duration::from_millis((rtt_ms.unwrap_or(500) as u64 + 350).max(950));
+    }
 
-        // 1. Confirm pending backspaces if real cursor moved left.
-        if self.backspaces > 0 {
-            if cur_c < self.base_col {
-                let moved = self.base_col - cur_c;
-                self.backspaces = self.backspaces.saturating_sub(moved);
-                self.base_col = cur_c;
-                self.confirmed_any = true;
+    #[allow(dead_code)]
+    pub fn reconcile_at(&mut self, snap: &TerminalSnapshot, rtt_ms: Option<u32>, now: Instant) {
+        let timeout = Duration::from_millis((rtt_ms.unwrap_or(600) as u64 * 2 + 1200).max(2800));
+        let _ = self.reconcile_core(snap, timeout, now);
+    }
+
+    fn reconcile_core(
+        &mut self,
+        snap: &TerminalSnapshot,
+        timeout: Duration,
+        now: Instant,
+    ) -> Option<u32> {
+        let pred_row = self.row?;
+        if snap.display_offset > 0 {
+            self.reset();
+            return None;
+        }
+        let eff_cur = snap.effective_cursor();
+
+        // If authoritative cursor on our row moved left of base_col (e.g. remote backspace/Ctrl+U), reset.
+        if let Some((cur_c, cur_r, _)) = eff_cur {
+            if cur_r == pred_row && cur_c < self.base_col {
+                self.reset();
+                return None;
             }
         }
 
-        // 2. Confirm leading predicted characters that now match the authoritative screen row.
+        // Confirm leading predicted characters at `base_col`. Never reset merely because
+        // the TUI transiently hid or moved the cursor for a status-bar redraw frame.
+        let mut latest_echo_ms: Option<u32> = None;
         if let Some(screen_row) = snap.rows_data.get(pred_row) {
             while let Some(front) = self.entries.first() {
-                let matched_cell = screen_row
-                    .get(front.col)
-                    .map(|cell| cell.c == front.c)
-                    .unwrap_or(false);
-                if matched_cell && cur_c > front.col {
-                    self.entries.remove(0);
-                    self.base_col = cur_c;
+                let screen_ch = screen_row.get(self.base_col).map(|cell| cell.c);
+                let cur_allows = match eff_cur {
+                    Some((cur_c, cur_r, _)) if cur_r == pred_row => cur_c > self.base_col,
+                    _ => true,
+                };
+                if screen_ch == Some(front.c) && cur_allows {
+                    let confirmed = self.entries.remove(0);
+                    let echo_ms = now
+                        .saturating_duration_since(confirmed.sent_at)
+                        .as_millis()
+                        .clamp(1, 15_000) as u32;
+                    latest_echo_ms = Some(echo_ms);
+                    self.base_col += 1;
                     self.confirmed_any = true;
+                    self.last_progress_at = Some(now);
+                } else if matches!(screen_ch, Some(ch) if ch != ' ' && ch != '\0' && ch != front.c) {
+                    // Authoritative screen shows a different character (e.g. non-echo keybinding).
+                    self.reset();
+                    return latest_echo_ms;
                 } else {
                     break;
                 }
             }
         }
 
-        // 3. Expire unconfirmed predictions (e.g. password prompt or non-echo TUI mode).
-        if let Some(oldest) = self.entries.first() {
-            if now.duration_since(oldest.sent_at) > timeout {
-                let suppress = !self.confirmed_any;
-                self.reset();
-                if suppress {
-                    self.suppressed_until = Some(now + Duration::from_millis(450));
-                }
-                return;
-            }
+        if self.entries.is_empty() {
+            self.reset();
+            return latest_echo_ms;
         }
 
-        if self.entries.is_empty() && self.backspaces == 0 {
+        // Expire only when no progress has arrived within the RTT-scaled timeout window.
+        let since = self
+            .last_progress_at
+            .or_else(|| self.entries.first().map(|e| e.sent_at))
+            .unwrap_or(now);
+        if now.duration_since(since) > timeout {
+            let suppress = !self.confirmed_any;
             self.reset();
+            if suppress {
+                self.suppressed_until = Some(now + Duration::from_millis(450));
+            }
         }
+        latest_echo_ms
     }
 
     /// Applies predicted edits onto a row copy for GPU rendering without mutating emulator state.
+    #[allow(dead_code)]
     pub fn apply_to_row(&self, row_idx: usize, row: &[SnapshotCell]) -> Option<Vec<SnapshotCell>> {
+        self.apply_to_row_at(row_idx, row, Instant::now(), None)
+    }
+
+    /// Applies predicted edits onto a row copy, delaying tentative underlines until a char
+    /// has remained unconfirmed for `> max(150ms, srtt / 2)` so normal typing looks native.
+    pub fn apply_to_row_at(
+        &self,
+        row_idx: usize,
+        row: &[SnapshotCell],
+        now: Instant,
+        srtt_ms: Option<u32>,
+    ) -> Option<Vec<SnapshotCell>> {
         if !self.is_active() || self.row != Some(row_idx) {
             return None;
         }
         let mut patched = row.to_vec();
         let default_fg = theme::terminal_default_fg();
         let default_bg = theme::terminal_default_bg();
+        let underline_delay = Duration::from_millis((srtt_ms.unwrap_or(300) / 2).max(150) as u64);
 
         // In virtual-cursor mode, clear the stale inverse block at base_col so the
         // predicted cursor glides smoothly to the new end of the typed word.
@@ -561,26 +673,16 @@ impl PredictionState {
             }
         }
 
-        // Blank backspaced cells immediately.
-        let bs_start = self.base_col.saturating_sub(self.backspaces);
-        for c in bs_start..self.base_col.min(patched.len()) {
-            patched[c].c = ' ';
-            patched[c].wide_spacer = false;
-            patched[c].inverse = false;
-            patched[c].style.fg = default_fg;
-            patched[c].style.bg = default_bg;
-            patched[c].style.underline = false;
-        }
-
-        // Overlay predicted characters with subtle underline until server confirms.
-        for pred in &self.entries {
-            if let Some(cell) = patched.get_mut(pred.col) {
+        // Overlay predicted characters contiguously starting at `base_col`.
+        for (i, pred) in self.entries.iter().enumerate() {
+            let col = self.base_col + i;
+            if let Some(cell) = patched.get_mut(col) {
                 cell.c = pred.c;
                 cell.wide_spacer = false;
                 cell.inverse = false;
                 cell.style.fg = default_fg;
                 cell.style.bg = default_bg;
-                cell.style.underline = true;
+                cell.style.underline = now.saturating_duration_since(pred.sent_at) > underline_delay;
             }
         }
         Some(patched)
@@ -822,6 +924,60 @@ pub fn encode_keystroke(
     None
 }
 
+/// Encodes mouse wheel scroll events for TUIs with mouse reporting enabled
+/// (SGR 1006: `CSI < 64|65 ; col ; row M`, or X10 fallback: `CSI M Cb Cx Cy`).
+pub fn encode_mouse_wheel(
+    scroll_up: bool,
+    col_1based: usize,
+    row_1based: usize,
+    sgr: bool,
+    repeat: usize,
+) -> Vec<u8> {
+    if repeat == 0 {
+        return Vec::new();
+    }
+    let col = col_1based.max(1);
+    let row = row_1based.max(1);
+    let btn: u8 = if scroll_up { 64 } else { 65 };
+    if sgr {
+        let single = format!("\x1b[<{btn};{col};{row}M");
+        let mut out = Vec::with_capacity(single.len() * repeat);
+        for _ in 0..repeat {
+            out.extend_from_slice(single.as_bytes());
+        }
+        out
+    } else {
+        let cb = 32u8 + btn;
+        let cx = 32u8 + (col.min(223) as u8);
+        let cy = 32u8 + (row.min(223) as u8);
+        let single = [0x1b, b'[', b'M', cb, cx, cy];
+        let mut out = Vec::with_capacity(single.len() * repeat);
+        for _ in 0..repeat {
+            out.extend_from_slice(&single);
+        }
+        out
+    }
+}
+
+/// Encodes alternate-scroll arrow sequences (`CSI A/B` or `SS3 A/B` in `APP_CURSOR` mode)
+/// for alternate-screen TUIs that do not enable mouse reporting.
+pub fn encode_alt_scroll(scroll_up: bool, app_cursor: bool, lines: usize) -> Vec<u8> {
+    if lines == 0 {
+        return Vec::new();
+    }
+    let seq: &[u8] = match (scroll_up, app_cursor) {
+        (true, false) => b"\x1b[A",
+        (false, false) => b"\x1b[B",
+        (true, true) => b"\x1bOA",
+        (false, true) => b"\x1bOB",
+    };
+    let mut out = Vec::with_capacity(seq.len() * lines);
+    for _ in 0..lines {
+        out.extend_from_slice(seq);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,10 +1036,18 @@ mod tests {
         assert_eq!(pred.entries.len(), 2);
         assert_eq!(pred.predicted_cursor_col(snap0.cursor.col, snap0.cols), 4);
 
-        let patched = pred.apply_to_row(0, &snap0.rows_data[0]).unwrap();
-        assert_eq!(patched[2].c, 'l');
-        assert_eq!(patched[3].c, 's');
-        assert!(patched[2].style.underline);
+        let patched_fresh = pred
+            .apply_to_row_at(0, &snap0.rows_data[0], t0 + Duration::from_millis(20), Some(300))
+            .unwrap();
+        assert_eq!(patched_fresh[2].c, 'l');
+        assert_eq!(patched_fresh[3].c, 's');
+        // Freshly typed chars do not flash tentative underlines.
+        assert!(!patched_fresh[2].style.underline);
+        // Once unconfirmed past max(150ms, srtt/2), subtle underline appears.
+        let patched_aged = pred
+            .apply_to_row_at(0, &snap0.rows_data[0], t0 + Duration::from_millis(220), Some(300))
+            .unwrap();
+        assert!(patched_aged[2].style.underline);
 
         // Server confirms 'l' first.
         emu.feed_bytes(b"l");
@@ -898,11 +1062,55 @@ mod tests {
         pred.reconcile_at(&snap2, Some(600), t0 + Duration::from_millis(620));
         assert!(!pred.is_active());
 
-        // Non-echoing password prompt expires cleanly and suppresses briefly.
+        // Non-echoing password prompt expires cleanly after RTT-scaled timeout and suppresses briefly.
         assert!(pred.predict_char_at(&snap2, 'p', t0));
-        pred.reconcile_at(&snap2, Some(400), t0 + Duration::from_millis(1200));
+        pred.reconcile_at(&snap2, Some(400), t0 + Duration::from_millis(3000));
         assert!(!pred.is_active());
-        assert!(!pred.predict_char_at(&snap2, 'w', t0 + Duration::from_millis(1300)));
+        assert!(!pred.predict_char_at(&snap2, 'w', t0 + Duration::from_millis(3100)));
+    }
+
+    #[test]
+    fn predictive_echo_survives_high_rtt_transient_cursor_hide_and_no_ghost_backspace() {
+        let mut emu = TerminalEmulator::new(40, 6);
+        emu.feed_bytes(b"> ");
+        let snap0 = emu.snapshot();
+        let t0 = Instant::now();
+        let mut pred = PredictionState::default();
+
+        // Backspacing with no pending prediction returns false (lets server handle cleanly; no ghosts).
+        assert!(!pred.predict_backspace(&snap0));
+        assert!(!pred.is_active());
+
+        // Type "test" at 2020ms RTT.
+        for ch in ['t', 'e', 's', 't'] {
+            assert!(pred.predict_char_at(&snap0, ch, t0));
+        }
+        assert_eq!(pred.entries.len(), 4);
+
+        // Transient TUI frame: cursor hidden and jumped to status bar at 1900ms — MUST NOT wipe!
+        emu.feed_bytes(b"\x1b[?25l\x1b[5;1Hstatus");
+        let snap_hide = emu.snapshot();
+        assert_eq!(snap_hide.effective_cursor(), None);
+        pred.reconcile_at(&snap_hide, Some(2020), t0 + Duration::from_millis(1900));
+        assert!(pred.is_active());
+        assert_eq!(pred.entries.len(), 4);
+
+        // Server echoes "te" and restores cursor on row 0 at 2050ms; remaining "st" stays intact.
+        emu.feed_bytes(b"\x1b[1;3Hte\x1b[?25h");
+        let snap_partial = emu.snapshot();
+        pred.reconcile_at(&snap_partial, Some(2020), t0 + Duration::from_millis(2050));
+        assert!(pred.is_active());
+        assert_eq!(pred.base_col, 4);
+        assert_eq!(pred.entries.len(), 2);
+        let patched = pred.apply_to_row(0, &snap_partial.rows_data[0]).unwrap();
+        assert_eq!(patched[4].c, 's');
+        assert_eq!(patched[5].c, 't');
+
+        // Server echoes "st" -> prediction finishes cleanly with zero leftover state.
+        emu.feed_bytes(b"st");
+        let snap_done = emu.snapshot();
+        pred.reconcile_at(&snap_done, Some(2020), t0 + Duration::from_millis(2200));
+        assert!(!pred.is_active());
     }
 
     #[test]
@@ -934,5 +1142,86 @@ mod tests {
         assert_eq!(snap1.virtual_cursor, Some((4, 2)));
         pred.reconcile_at(&snap1, Some(500), t0 + Duration::from_millis(250));
         assert!(!pred.is_active());
+    }
+
+    #[test]
+    fn encodes_sgr_x10_mouse_wheel_and_alt_scroll_and_tracks_modes() {
+        let mut emu = TerminalEmulator::new(80, 24);
+        assert!(!emu.alt_screen());
+        assert!(!emu.mouse_mode());
+        assert!(!emu.sgr_mouse());
+
+        // Claude Code / fullscreen TUI enables alt-screen + SGR mouse tracking.
+        emu.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        assert!(emu.alt_screen());
+        assert!(emu.mouse_mode());
+        assert!(emu.sgr_mouse());
+
+        // SGR wheel encoding (up=64, down=65).
+        assert_eq!(
+            encode_mouse_wheel(true, 12, 8, true, 1),
+            b"\x1b[<64;12;8M".to_vec()
+        );
+        assert_eq!(
+            encode_mouse_wheel(false, 12, 8, true, 2),
+            b"\x1b[<65;12;8M\x1b[<65;12;8M".to_vec()
+        );
+
+        // X10 fallback wheel encoding (clamped col/row to 223).
+        assert_eq!(
+            encode_mouse_wheel(true, 5, 3, false, 1),
+            vec![0x1b, b'[', b'M', 32 + 64, 32 + 5, 32 + 3]
+        );
+        assert_eq!(
+            encode_mouse_wheel(false, 500, 300, false, 1),
+            vec![0x1b, b'[', b'M', 32 + 65, 255, 255]
+        );
+
+        // Alternate-scroll arrow encoding (normal and app-cursor modes).
+        assert_eq!(encode_alt_scroll(true, false, 2), b"\x1b[A\x1b[A".to_vec());
+        assert_eq!(encode_alt_scroll(false, false, 1), b"\x1b[B".to_vec());
+        assert_eq!(encode_alt_scroll(true, true, 1), b"\x1bOA".to_vec());
+        assert_eq!(encode_alt_scroll(false, true, 2), b"\x1bOB\x1bOB".to_vec());
+
+        // Disabling modes restores primary-screen scrollback behavior.
+        emu.feed_bytes(b"\x1b[?1000l\x1b[?1006l\x1b[?1049l");
+        assert!(!emu.alt_screen());
+        assert!(!emu.mouse_mode());
+        assert!(!emu.sgr_mouse());
+    }
+
+    #[test]
+    fn adaptive_network_link_stats_fast_attack_rto_and_auto_predict() {
+        let mut link = NetworkLinkStats::default();
+        assert!(link.should_predict(true));
+        assert!(!link.should_predict(false));
+
+        // Fast LAN link -> auto-disables local prediction to keep pure authoritative echo.
+        link.observe_rtt(12);
+        assert_eq!(link.srtt_ms(), Some(12));
+        assert!(!link.should_predict(true));
+        assert!(link.rto_ms() >= 1200);
+
+        // Sudden 2020ms spike -> fast-attack adapts immediately on the very first packet!
+        link.observe_rtt(2020);
+        assert!(link.srtt_ms().unwrap() > 1000);
+        assert!(link.should_predict(true));
+        assert!(!link.should_predict(false));
+        assert!(link.prediction_timeout_ms() >= 2800);
+
+        // Echo confirmation feeds keystroke-to-echo RTT straight into NetworkLinkStats.
+        let mut emu = TerminalEmulator::new(40, 6);
+        emu.feed_bytes(b"$ ");
+        let snap0 = emu.snapshot();
+        let t0 = Instant::now();
+        let mut pred = PredictionState::default();
+        let mut spike_link = NetworkLinkStats::default();
+        spike_link.observe_rtt(80);
+        assert!(pred.predict_char_at(&snap0, 'x', t0));
+        emu.feed_bytes(b"x");
+        let snap1 = emu.snapshot();
+        pred.reconcile_with_stats_at(&snap1, &mut spike_link, t0 + Duration::from_millis(1600));
+        assert!(!pred.is_active());
+        assert!(spike_link.srtt_ms().unwrap() >= 800);
     }
 }

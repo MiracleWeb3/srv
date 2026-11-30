@@ -21,6 +21,8 @@ pub struct DesktopSettings {
     pub ui_font_family: String,
     #[serde(default = "default_true")]
     pub show_files_in_explorer: bool,
+    #[serde(default = "default_true")]
+    pub predictive_echo: bool,
     #[serde(default = "default_streams")]
     pub transfer_streams: usize,
     #[serde(default = "default_chunk_mb")]
@@ -127,6 +129,7 @@ impl Default for DesktopSettings {
             editor_font_family: default_editor_font(),
             ui_font_family: default_ui_font(),
             show_files_in_explorer: true,
+            predictive_echo: true,
             transfer_streams: default_streams(),
             transfer_chunk_mb: default_chunk_mb(),
             transfer_quic_p2p: true,

@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::terminal::emulator::{CellStyle, PredictionState, SnapshotCell, TerminalSnapshot};
 use crate::theme;
@@ -27,7 +28,11 @@ pub struct RowShapeCache {
     font_family: String,
     cell_width: Pixels,
     line_height: Pixels,
-    by_hash: HashMap<u64, ShapedLine>,
+    last_bounds: Bounds<Pixels>,
+    last_pad_x: Pixels,
+    last_pad_y: Pixels,
+    frame_gen: u64,
+    by_hash: HashMap<u64, (u64, ShapedLine)>,
 }
 
 impl RowShapeCache {
@@ -35,6 +40,25 @@ impl RowShapeCache {
         self.font_size_bits = 0;
         self.font_family.clear();
         self.by_hash.clear();
+    }
+
+    /// Maps a window-space pointer position to 1-based terminal `(col, row)` cell coordinates.
+    pub fn cell_coords_1based(
+        &self,
+        pos: gpui::Point<Pixels>,
+        cols: usize,
+        rows: usize,
+    ) -> (usize, usize) {
+        let cw = f32::from(self.cell_width);
+        let lh = f32::from(self.line_height);
+        if cw < 1.0 || lh < 1.0 || f32::from(self.last_bounds.size.width) < 1.0 {
+            return ((cols / 2).max(1), (rows / 2).max(1));
+        }
+        let rel_x = f32::from(pos.x - self.last_bounds.origin.x - self.last_pad_x).max(0.0);
+        let rel_y = f32::from(pos.y - self.last_bounds.origin.y - self.last_pad_y).max(0.0);
+        let col = ((rel_x / cw).floor() as usize + 1).clamp(1, cols.max(1));
+        let row = ((rel_y / lh).floor() as usize + 1).clamp(1, rows.max(1));
+        (col, row)
     }
 }
 
@@ -77,6 +101,7 @@ pub struct TerminalElement {
     id: ElementId,
     snapshot: Arc<TerminalSnapshot>,
     prediction: PredictionState,
+    srtt_ms: Option<u32>,
     font_size: Pixels,
     font_family: String,
     row_cache: Rc<RefCell<RowShapeCache>>,
@@ -90,6 +115,7 @@ impl TerminalElement {
         id: impl Into<ElementId>,
         snapshot: Arc<TerminalSnapshot>,
         prediction: PredictionState,
+        srtt_ms: Option<u32>,
         font_size: Pixels,
         font_family: String,
         row_cache: Rc<RefCell<RowShapeCache>>,
@@ -100,6 +126,7 @@ impl TerminalElement {
             id: id.into(),
             snapshot,
             prediction,
+            srtt_ms,
             font_size,
             font_family,
             row_cache,
@@ -158,6 +185,11 @@ impl Element for TerminalElement {
         let font_bits = f32::from(self.font_size).to_bits();
 
         let mut cache = self.row_cache.borrow_mut();
+        cache.frame_gen = cache.frame_gen.wrapping_add(1);
+        let frame_gen = cache.frame_gen;
+        cache.last_bounds = bounds;
+        cache.last_pad_x = pad_x;
+        cache.last_pad_y = pad_y;
         if cache.font_size_bits != font_bits || cache.font_family != self.font_family {
             let base_font = theme::mono_font_with_family(&self.font_family, false, false);
             let sample = "MMMMMMMMMM";
@@ -181,8 +213,10 @@ impl Element for TerminalElement {
             cache.font_family = self.font_family.clone();
             cache.by_hash.clear();
         }
-        if cache.by_hash.len() > 640 {
-            cache.by_hash.clear();
+        if cache.by_hash.len() > 512 {
+            cache
+                .by_hash
+                .retain(|_, (g, _)| frame_gen.saturating_sub(*g) <= 2);
         }
 
         let cell_width = cache.cell_width;
@@ -203,11 +237,14 @@ impl Element for TerminalElement {
         }
 
         let default_bg = theme::terminal_default_bg();
+        let now = Instant::now();
         let mut bg_spans = Vec::new();
         let mut shaped_rows = Vec::with_capacity(self.snapshot.rows);
 
         for (row_idx, raw_row) in self.snapshot.rows_data.iter().enumerate() {
-            let overlay = self.prediction.apply_to_row(row_idx, raw_row.as_ref());
+            let overlay =
+                self.prediction
+                    .apply_to_row_at(row_idx, raw_row.as_ref(), now, self.srtt_ms);
             let row: &[SnapshotCell] = overlay.as_deref().unwrap_or(raw_row.as_ref());
 
             // 1. Batch contiguous non-default background cells into minimal quads.
@@ -237,6 +274,9 @@ impl Element for TerminalElement {
                     && (cell.c != ' ' || cell.style.underline || cell.style.strikeout)
                 {
                     last_non_blank = i + 1;
+                    if i + 1 < row.len() && row[i + 1].wide_spacer {
+                        last_non_blank = i + 2;
+                    }
                 }
             }
             if last_non_blank == 0 {
@@ -244,22 +284,23 @@ impl Element for TerminalElement {
             }
 
             let row_hash = hash_row(row, last_non_blank);
-            if let Some(cached_line) = cache.by_hash.get(&row_hash) {
+            if let Some((g, cached_line)) = cache.by_hash.get_mut(&row_hash) {
+                *g = frame_gen;
                 shaped_rows.push((row_idx, cached_line.clone()));
                 continue;
             }
 
             // 2. Build row text and batched TextRuns for consecutive same-style cells.
+            // With `force_width: Some(cell_width)`, every character advances by exact `cell_width`
+            // (eliminating cursor drift on Cyrillic/fallback fonts), and emitting `' '` for
+            // `wide_spacer` ensures 2-column emojis/CJK advance by exact `2 * cell_width`.
             let mut text = String::with_capacity(last_non_blank);
             let mut runs: Vec<TextRun> = Vec::with_capacity(8);
             let mut current_style: Option<CellStyle> = None;
             let mut current_byte_len = 0usize;
 
             for cell in &row[..last_non_blank] {
-                if cell.wide_spacer {
-                    continue;
-                }
-                let ch = if cell.c == '\n' || cell.c == '\r' || cell.c == '\0' {
+                let ch = if cell.wide_spacer || cell.c == '\n' || cell.c == '\r' || cell.c == '\0' {
                     ' '
                 } else {
                     cell.c
@@ -294,9 +335,9 @@ impl Element for TerminalElement {
                     SharedString::from(text),
                     self.font_size,
                     &runs,
-                    None,
+                    Some(cell_width),
                 );
-                cache.by_hash.insert(row_hash, shaped.clone());
+                cache.by_hash.insert(row_hash, (frame_gen, shaped.clone()));
                 shaped_rows.push((row_idx, shaped));
             }
         }

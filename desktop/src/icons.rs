@@ -123,7 +123,8 @@ pub fn lookup_svg(path: &str) -> Option<&'static [u8]> {
         // Codicon: search
         SEARCH => Some(
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
-  <path fill-rule="evenodd" clip-rule="evenodd" d="M15.25 14.543l-3.79-3.79a5.5 5.5 0 1 0-.707.707l3.79 3.79.707-.707zM6.5 11a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/>
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M6.5 1.5a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0 1.25a3.75 3.75 0 1 1 0 7.5 3.75 3.75 0 0 1 0-7.5z"/>
+  <path d="M10.45 9.6l4.05 4.05-.85.85-4.05-4.05.85-.85z"/>
 </svg>"##,
         ),
         // Codicon: shield

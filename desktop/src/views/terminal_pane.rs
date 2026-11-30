@@ -12,7 +12,9 @@ use tokio::sync::mpsc;
 use crate::client::{NodeClient, SessionInfo, TerminalOutbound, TerminalStreamEvent};
 use crate::terminal::clipboard::{self, ClipboardPayload};
 use crate::terminal::element::{RowShapeCache, TerminalElement};
-use crate::terminal::emulator::{self, PredictionState, TerminalEmulator, TerminalSnapshot};
+use crate::terminal::emulator::{
+    self, NetworkLinkStats, PredictionState, TerminalEmulator, TerminalSnapshot,
+};
 use crate::theme;
 
 pub struct TerminalPane {
@@ -23,6 +25,7 @@ pub struct TerminalPane {
     emulator: TerminalEmulator,
     snapshot: Arc<TerminalSnapshot>,
     prediction: PredictionState,
+    link_stats: NetworkLinkStats,
     row_cache: Rc<RefCell<RowShapeCache>>,
     pub font_size: Pixels,
     pub font_family: String,
@@ -35,6 +38,8 @@ pub struct TerminalPane {
     pending_resize: Arc<Mutex<Option<(usize, usize)>>>,
     resize_tx: mpsc::UnboundedSender<(usize, usize)>,
     pred_sweep_armed: bool,
+    predictive_echo: bool,
+    scroll_accum_y: f32,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
 }
 
@@ -46,6 +51,7 @@ impl TerminalPane {
         rt: Handle,
         font_size: Pixels,
         font_family: String,
+        predictive_echo: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let cols = if session.cols >= 20 { session.cols } else { 100 };
@@ -63,6 +69,7 @@ impl TerminalPane {
             emulator,
             snapshot,
             prediction: PredictionState::default(),
+            link_stats: NetworkLinkStats::default(),
             row_cache: Rc::new(RefCell::new(RowShapeCache::default())),
             font_size,
             font_family,
@@ -75,6 +82,8 @@ impl TerminalPane {
             pending_resize: Arc::new(Mutex::new(None)),
             resize_tx,
             pred_sweep_armed: false,
+            predictive_echo,
+            scroll_accum_y: 0.0,
             on_context_menu: None,
         };
 
@@ -158,12 +167,22 @@ impl TerminalPane {
         cx.notify();
     }
 
+    pub fn set_predictive_echo(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.predictive_echo != enabled {
+            self.predictive_echo = enabled;
+            if !enabled {
+                self.prediction.reset();
+            }
+            cx.notify();
+        }
+    }
+
     fn arm_prediction_sweep(&mut self, cx: &mut Context<Self>) {
         if self.pred_sweep_armed {
             return;
         }
         self.pred_sweep_armed = true;
-        let delay_ms = (self.latency_ms.unwrap_or(500) as u64 + 400).max(1000);
+        let delay_ms = self.link_stats.prediction_timeout_ms() + 150;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(delay_ms))
@@ -171,7 +190,8 @@ impl TerminalPane {
             let _ = this.update(cx, |pane, cx| {
                 pane.pred_sweep_armed = false;
                 if pane.prediction.is_active() {
-                    pane.prediction.reconcile(&pane.snapshot, pane.latency_ms);
+                    pane.prediction
+                        .reconcile(&pane.snapshot, &mut pane.link_stats);
                     cx.notify();
                 }
             });
@@ -180,11 +200,19 @@ impl TerminalPane {
     }
 
     pub fn update_session_meta(&mut self, info: SessionInfo, cx: &mut Context<Self>) {
+        let changed = self.session.name != info.name
+            || self.session.dir != info.dir
+            || self.session.agent != info.agent
+            || self.session.waiting != info.waiting
+            || self.session.exited != info.exited
+            || self.session.read_only != info.read_only;
         self.session = info;
         if self.session.exited {
             self.exited = true;
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn connect_stream(&mut self, cx: &mut Context<Self>) {
@@ -210,19 +238,29 @@ impl TerminalPane {
                 }
                 let alive = this.update(cx, |pane, cx| {
                     let mut got_frame = false;
+                    let mut dirty = false;
                     for ev in batch {
                         match ev {
                             TerminalStreamEvent::Connected => {
+                                if !pane.connected {
+                                    dirty = true;
+                                }
                                 pane.connected = true;
                                 if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
                                     pane.status_toast = None;
+                                    dirty = true;
                                 }
                             }
                             TerminalStreamEvent::LatencyMs(ms) => {
-                                pane.latency_ms = Some(ms);
+                                pane.link_stats.observe_rtt(ms);
+                                if pane.latency_ms != Some(ms) {
+                                    pane.latency_ms = Some(ms);
+                                    dirty = true;
+                                }
                             }
                             TerminalStreamEvent::Frame(frame) => {
                                 got_frame = true;
+                                dirty = true;
                                 pane.connected = true;
                                 if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
                                     pane.status_toast = None;
@@ -244,18 +282,25 @@ impl TerminalPane {
                                 }
                             }
                             TerminalStreamEvent::Disconnected(reason) => {
+                                if pane.connected {
+                                    dirty = true;
+                                }
                                 pane.connected = false;
                                 if !pane.exited && reason != "closed" && reason != "reconnecting" {
                                     pane.set_toast(format!("Reconnecting: {reason}"), true, cx);
+                                    dirty = true;
                                 }
                             }
                         }
                     }
                     if got_frame {
                         pane.snapshot = Arc::new(pane.emulator.snapshot());
-                        pane.prediction.reconcile(&pane.snapshot, pane.latency_ms);
+                        pane.prediction
+                            .reconcile(&pane.snapshot, &mut pane.link_stats);
                     }
-                    cx.notify();
+                    if dirty {
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -542,7 +587,10 @@ impl TerminalPane {
             self.emulator.app_cursor(),
         ) {
             cx.stop_propagation();
-            if !self.session.read_only {
+            if !self.session.read_only
+                && (self.link_stats.should_predict(self.predictive_echo)
+                    || self.prediction.is_active())
+            {
                 if !mods.control && !mods.alt && key == "backspace" {
                     if self.prediction.predict_backspace(&self.snapshot) {
                         self.arm_prediction_sweep(cx);
@@ -588,10 +636,77 @@ impl TerminalPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delta_lines = match event.delta {
-            ScrollDelta::Lines(pt) => (pt.y * 3.0).round() as i32,
-            ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
+        cx.stop_propagation();
+
+        // Determine raw scroll ticks (positive = scroll up / into history, negative = scroll down).
+        let (delta_lines, wheel_ticks) = match event.delta {
+            ScrollDelta::Lines(pt) => {
+                let y = pt.y;
+                if y == 0.0 {
+                    (0, 0)
+                } else {
+                    let lines = (y * 3.0).round() as i32;
+                    let lines = if lines == 0 { y.signum() as i32 } else { lines };
+                    let ticks = (y.abs().round() as i32).clamp(1, 5) * (y.signum() as i32);
+                    (lines, ticks)
+                }
+            }
+            ScrollDelta::Pixels(pt) => {
+                self.scroll_accum_y += f32::from(pt.y);
+                let step = 16.0;
+                let lines = (self.scroll_accum_y / step).trunc() as i32;
+                if lines != 0 {
+                    self.scroll_accum_y -= (lines as f32) * step;
+                }
+                let ticks = if lines == 0 {
+                    0
+                } else {
+                    lines.clamp(-5, 5)
+                };
+                (lines, ticks)
+            }
         };
+
+        if delta_lines == 0 && wheel_ticks == 0 {
+            return;
+        }
+
+        let scroll_up = if delta_lines != 0 {
+            delta_lines > 0
+        } else {
+            wheel_ticks > 0
+        };
+
+        // 1. Mouse-reporting TUI (e.g. Claude Code with SGR 1006 / X10 1000/1002/1003):
+        //    forward wheel events at the pointer's exact 1-based terminal cell.
+        if self.emulator.mouse_mode() && !(event.modifiers.shift && !self.emulator.alt_screen()) {
+            let repeat = (wheel_ticks.unsigned_abs() as usize).clamp(1, 5);
+            let (col, row) = self.row_cache.borrow().cell_coords_1based(
+                event.position,
+                self.snapshot.cols,
+                self.snapshot.rows,
+            );
+            let bytes = emulator::encode_mouse_wheel(
+                scroll_up,
+                col,
+                row,
+                self.emulator.sgr_mouse(),
+                repeat,
+            );
+            self.send_raw_bytes(bytes);
+            return;
+        }
+
+        // 2. Alternate-screen TUI without mouse reporting (less, vim, htop, Ink alt-screen):
+        //    translate wheel to standard alternate-scroll Up/Down arrow keys.
+        if self.emulator.alt_screen() {
+            let lines = (delta_lines.unsigned_abs() as usize).clamp(1, 12);
+            let bytes = emulator::encode_alt_scroll(scroll_up, self.emulator.app_cursor(), lines);
+            self.send_raw_bytes(bytes);
+            return;
+        }
+
+        // 3. Primary screen (Agy, bash, standard scrollback): scroll local history buffer.
         if delta_lines != 0 {
             self.emulator.scroll_lines(delta_lines);
             self.snapshot = Arc::new(self.emulator.snapshot());
@@ -633,6 +748,7 @@ impl Render for TerminalPane {
             SharedString::from(format!("term-{}", self.session.id)),
             self.snapshot.clone(),
             self.prediction.clone(),
+            self.link_stats.srtt_ms(),
             self.font_size,
             self.font_family.clone(),
             self.row_cache.clone(),

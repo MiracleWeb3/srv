@@ -623,7 +623,7 @@ impl Workspace {
                                 ws.online_map.insert(ev_host.clone(), false);
                             }
                             NodeEvent::Sessions(list) => {
-                                ws.online_map.insert(ev_host.clone(), true);
+                                let was_online = ws.online_map.insert(ev_host.clone(), true);
                                 // Check for agent waiting transitions -> fire OS desktop notification.
                                 let waiting_events = ws.waiting_tracker.update(
                                     &ev_host,
@@ -665,6 +665,27 @@ impl Workspace {
                                     }
                                 }
 
+                                // Skip full Workspace re-render if nothing visible in sidebar/tabs changed
+                                // (ignores rapidly changing `updated` timestamps and `preview` lines).
+                                let visible_changed = was_online != Some(true)
+                                    || ws
+                                        .sessions_by_server
+                                        .get(&ev_host)
+                                        .map(|prev| {
+                                            prev.len() != list.len()
+                                                || prev.iter().zip(list.iter()).any(|(a, b)| {
+                                                    a.id != b.id
+                                                        || a.name != b.name
+                                                        || a.dir != b.dir
+                                                        || a.agent != b.agent
+                                                        || a.worker != b.worker
+                                                        || a.exited != b.exited
+                                                        || a.waiting != b.waiting
+                                                        || a.read_only != b.read_only
+                                                })
+                                        })
+                                        .unwrap_or(true);
+
                                 // Auto-open the first live session on active server if nothing open yet.
                                 let should_auto_open =
                                     ev_host == ws.active_server && ws.total_tabs() == 0;
@@ -678,6 +699,9 @@ impl Workspace {
                                     if let Some(sess) = first_live {
                                         ws.open_session_tab(&ev_host, sess, false, cx);
                                     }
+                                }
+                                if !visible_changed && !should_auto_open {
+                                    return;
                                 }
                             }
                             NodeEvent::Grants(grants) => {
@@ -966,6 +990,17 @@ impl Workspace {
                     self.load_tree_root(&host, "~", cx);
                 }
             }
+            SettingsAction::TogglePredictiveEcho => {
+                self.settings.predictive_echo = !self.settings.predictive_echo;
+                let enabled = self.settings.predictive_echo;
+                for group in &self.groups {
+                    for tab in &group.tabs {
+                        if let Some(pane) = tab.terminal_pane() {
+                            pane.update(cx, |p, cx| p.set_predictive_echo(enabled, cx));
+                        }
+                    }
+                }
+            }
             SettingsAction::SetTransferStreams(n) => self.settings.transfer_streams = n,
             SettingsAction::SetTransferChunkMb(n) => self.settings.transfer_chunk_mb = n,
             SettingsAction::ToggleQuicP2P => {
@@ -1225,8 +1260,18 @@ impl Workspace {
         let dir_for_files = session.dir.clone();
         let font_sz = px(self.settings.terminal_font_size);
         let font_fam = self.settings.terminal_font_family.clone();
+        let pred_echo = self.settings.predictive_echo;
         let pane = cx.new(|cx| {
-            TerminalPane::new(host.clone(), session, client, rt_handle, font_sz, font_fam, cx)
+            TerminalPane::new(
+                host.clone(),
+                session,
+                client,
+                rt_handle,
+                font_sz,
+                font_fam,
+                pred_echo,
+                cx,
+            )
         });
         let ws_ctx = cx.entity().clone();
         let pane_for_ctx = pane.clone();
@@ -3983,6 +4028,7 @@ impl Workspace {
                         Some("Ctrl+B"),
                         icons::FILES,
                         !in_access && !in_settings && self.sidebar_open,
+                        true,
                         if waiting_cnt > 0 {
                             Some(waiting_cnt)
                         } else {
@@ -4005,6 +4051,7 @@ impl Workspace {
                         Some("Ctrl+\\"),
                         icons::SPLIT_HORIZONTAL,
                         !in_access && !in_settings && self.split_open,
+                        false,
                         None,
                         cx.listener(|ws, _, _, cx| {
                             ws.set_view_mode(ViewMode::Terminal, cx);
@@ -4017,6 +4064,7 @@ impl Workspace {
                         Some("Ctrl+K"),
                         icons::SEARCH,
                         self.palette.open,
+                        false,
                         None,
                         cx.listener(|ws, _, window, cx| ws.open_palette(window, cx)),
                     ))
@@ -4026,6 +4074,7 @@ impl Workspace {
                         None,
                         icons::SHIELD,
                         in_access,
+                        true,
                         if grants_cnt > 0 {
                             Some(grants_cnt)
                         } else {
@@ -4055,6 +4104,7 @@ impl Workspace {
                         Some("Ctrl+N"),
                         icons::ADD,
                         self.new_session_modal.open,
+                        false,
                         None,
                         cx.listener(|ws, _, window, cx| ws.open_new_session_modal(window, cx)),
                     ))
@@ -4064,6 +4114,7 @@ impl Workspace {
                         None,
                         icons::PLUG,
                         self.onboard.open,
+                        false,
                         None,
                         cx.listener(|ws, _, window, cx| {
                             ws.open_onboard_modal(OnboardTab::Join, window, cx);
@@ -4075,6 +4126,7 @@ impl Workspace {
                         Some("Ctrl+,"),
                         icons::SETTINGS_GEAR,
                         in_settings,
+                        true,
                         None,
                         cx.listener(|ws, _, _, cx| {
                             let next = if ws.view_mode == ViewMode::Settings {
@@ -6977,12 +7029,14 @@ fn titlebar_icon_btn(
         ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn activity_bar_item(
     id: &'static str,
     tip_label: &'static str,
     shortcut: Option<&'static str>,
     icon_path: &'static str,
     active: bool,
+    show_indicator: bool,
     badge: Option<usize>,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -7001,7 +7055,7 @@ fn activity_bar_item(
             cx.stop_propagation();
             on_click(ev, w, cx);
         })
-        .when(active, |el| {
+        .when(active && show_indicator, |el| {
             el.child(
                 div()
                     .absolute()
