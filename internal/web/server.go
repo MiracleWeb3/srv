@@ -913,6 +913,9 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				}
 				continue
 			}
+			if mobile && v.Type == "pong" {
+				continue
+			}
 			if desktop && v.Type == "ack" {
 				if n, err := strconv.ParseUint(v.Text, 10, 64); err == nil {
 					select {

@@ -1,6 +1,7 @@
 use gpui::{
-    div, prelude::*, px, uniform_list, App, Context, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, Pixels, Rgba, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
+    div, prelude::*, px, uniform_list, App, Context, CursorStyle, DragMoveEvent, FocusHandle,
+    Focusable, KeyDownEvent, MouseButton, Pixels, Rgba, ScrollDelta, ScrollStrategy,
+    ScrollWheelEvent, SharedString, UniformListScrollHandle, Window,
 };
 use std::collections::HashSet;
 use tokio::runtime::Handle;
@@ -10,6 +11,42 @@ use crate::client::{FilePreview, FileWatchEvent, NodeClient};
 use crate::icons;
 use crate::terminal::clipboard;
 use crate::theme;
+use crate::views::drag::EmptyDrag;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragEditorScrollX;
+
+fn expanded_visual_col(line: &str, char_col: usize) -> usize {
+    let mut col = 0usize;
+    for ch in line.chars().take(char_col) {
+        if ch == '\t' {
+            col += 4;
+        } else {
+            col += 1;
+        }
+    }
+    col
+}
+
+fn expanded_line_len(line: &str) -> usize {
+    line.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+}
+
+fn clamp_scroll_x_for_cursor(
+    scroll_x: f32,
+    caret_x: f32,
+    viewport_w: f32,
+    max_scroll: f32,
+) -> f32 {
+    let mut next = scroll_x.clamp(0.0, max_scroll);
+    let pad = 24.0_f32.min(viewport_w * 0.25);
+    if caret_x < next + pad {
+        next = (caret_x - pad).max(0.0);
+    } else if caret_x > next + viewport_w - pad {
+        next = (caret_x - viewport_w + pad).min(max_scroll);
+    }
+    next.clamp(0.0, max_scroll)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineDiff {
@@ -343,6 +380,8 @@ pub struct EditorPane {
 
     pub cursor_line: usize,
     pub cursor_col: usize,
+    scroll_x: f32,
+    max_line_cols: usize,
     scroll_handle: UniformListScrollHandle,
 
     pub search_open: bool,
@@ -393,6 +432,8 @@ impl EditorPane {
             pending_remote: None,
             cursor_line: 0,
             cursor_col: 0,
+            scroll_x: 0.0,
+            max_line_cols: 0,
             scroll_handle: UniformListScrollHandle::new(),
             search_open: false,
             search_query: String::new(),
@@ -531,6 +572,7 @@ impl EditorPane {
                 }
             }
         }
+        self.recompute_max_line_cols();
         self.recompute_search_matches();
     }
 
@@ -662,6 +704,86 @@ impl EditorPane {
             .unwrap_or(s.len())
     }
 
+    fn char_width_px(&self) -> f32 {
+        (f32::from(self.font_size) * 0.72).max(6.5)
+    }
+
+    fn code_viewport_width(&self) -> f32 {
+        let total = f32::from(self.scroll_handle.0.borrow().base_handle.bounds().size.width);
+        let fallback = if total > 60.0 { total } else { 520.0 };
+        (fallback - 48.0).max(120.0)
+    }
+
+    fn content_width_px(&self) -> f32 {
+        (self.max_line_cols as f32) * self.char_width_px() + 64.0
+    }
+
+    fn max_scroll_x(&self) -> f32 {
+        (self.content_width_px() - self.code_viewport_width()).max(0.0)
+    }
+
+    fn recompute_max_line_cols(&mut self) {
+        self.max_line_cols = self
+            .lines
+            .iter()
+            .map(|l| expanded_line_len(l))
+            .max()
+            .unwrap_or(0);
+        let max_x = self.max_scroll_x();
+        self.scroll_x = self.scroll_x.clamp(0.0, max_x);
+    }
+
+    fn scroll_horizontal_by(&mut self, delta_px: f32) -> bool {
+        let max_x = self.max_scroll_x();
+        let next = (self.scroll_x + delta_px).clamp(0.0, max_x);
+        if (next - self.scroll_x).abs() >= 0.5 {
+            self.scroll_x = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ensure_cursor_visible_x(&mut self) {
+        let vis_col = self
+            .lines
+            .get(self.cursor_line)
+            .map(|l| expanded_visual_col(l, self.cursor_col))
+            .unwrap_or(0);
+        let caret_x = vis_col as f32 * self.char_width_px();
+        let vp_w = self.code_viewport_width();
+        let max_x = self.max_scroll_x();
+        self.scroll_x = clamp_scroll_x_for_cursor(self.scroll_x, caret_x, vp_w, max_x);
+    }
+
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let step_px = self.char_width_px() * 4.5;
+        let (dx_px, dy_px) = match event.delta {
+            ScrollDelta::Lines(pt) => (pt.x * step_px, pt.y * step_px),
+            ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
+        };
+        let horiz = if dx_px.abs() > 0.01 {
+            -dx_px
+        } else if event.modifiers.shift && dy_px.abs() > 0.01 {
+            -dy_px
+        } else {
+            0.0
+        };
+        if horiz.abs() > 0.01 {
+            if event.modifiers.shift {
+                cx.stop_propagation();
+            }
+            if self.scroll_horizontal_by(horiz) {
+                cx.notify();
+            }
+        }
+    }
+
     fn mark_local_edit(&mut self) {
         self.dirty = self.lines != self.saved_lines;
         let diff = compute_line_diff(&self.saved_lines, &self.lines);
@@ -669,6 +791,8 @@ impl EditorPane {
         self.added_count = diff.added;
         self.modified_count = diff.modified;
         self.deleted_count = diff.deleted;
+        self.recompute_max_line_cols();
+        self.ensure_cursor_visible_x();
         self.recompute_search_matches();
     }
 
@@ -869,6 +993,7 @@ impl EditorPane {
                     self.cursor_line -= 1;
                     self.cursor_col = self.lines[self.cursor_line].chars().count();
                 }
+                self.ensure_cursor_visible_x();
                 cx.notify();
             }
             "right" => {
@@ -880,16 +1005,19 @@ impl EditorPane {
                     self.cursor_line += 1;
                     self.cursor_col = 0;
                 }
+                self.ensure_cursor_visible_x();
                 cx.notify();
             }
             "home" => {
                 cx.stop_propagation();
                 self.cursor_col = 0;
+                self.ensure_cursor_visible_x();
                 cx.notify();
             }
             "end" => {
                 cx.stop_propagation();
                 self.cursor_col = self.lines[self.cursor_line].chars().count();
+                self.ensure_cursor_visible_x();
                 cx.notify();
             }
             "backspace" if !mods.control && !mods.alt => {
@@ -1011,6 +1139,18 @@ impl Render for EditorPane {
             Some(self.search_query.trim().to_lowercase())
         } else {
             None
+        };
+
+        let max_scroll_x = self.max_scroll_x();
+        let scroll_x = self.scroll_x.clamp(0.0, max_scroll_x);
+        let vp_w = self.code_viewport_width();
+        let content_w = self.content_width_px().max(vp_w);
+        let show_hscroll = !self.loading && !self.binary && max_scroll_x > 0.5;
+        let thumb_frac = (vp_w / content_w).clamp(0.08, 1.0);
+        let thumb_left_frac = if max_scroll_x > 0.0 {
+            (scroll_x / max_scroll_x).clamp(0.0, 1.0) * (1.0 - thumb_frac)
+        } else {
+            0.0
         };
 
         div()
@@ -1212,13 +1352,11 @@ impl Render for EditorPane {
                             let ent = entity.clone();
 
                             let mut line_content = div()
-                                .flex_1()
-                                .min_w_0()
                                 .h_full()
+                                .ml(px(-scroll_x))
                                 .flex()
                                 .items_center()
                                 .whitespace_nowrap()
-                                .overflow_hidden()
                                 .font_family(font_fam.clone())
                                 .text_size(font_sz);
 
@@ -1313,7 +1451,14 @@ impl Render for EditorPane {
                                         })
                                         .child(SharedString::from((idx + 1).to_string())),
                                 )
-                                .child(line_content);
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .overflow_hidden()
+                                        .child(line_content),
+                                );
 
                             rows.push(row);
                         }
@@ -1321,10 +1466,90 @@ impl Render for EditorPane {
                     }),
                 )
                 .track_scroll(self.scroll_handle.clone())
+                .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
                 .flex_1()
                 .h_full()
                 .py(px(6.0))
                 .into_any_element()
+            })
+            // Draggable & clickable VS Code horizontal scrollbar (shown whenever long lines overflow)
+            .when(show_hscroll, |el| {
+                el.child(
+                    div()
+                        .h(px(12.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .bg(theme::bg_canvas())
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(48.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .border_r_1()
+                                .border_color(theme::border_subtle()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ed-hscroll-{}", self.path)))
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .px(px(2.0))
+                                .py(px(2.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let b = this.scroll_handle.0.borrow().base_handle.bounds();
+                                        let track_x = f32::from(b.origin.x) + 48.0;
+                                        let track_w = (f32::from(b.size.width) - 48.0).max(1.0);
+                                        let rel = ((f32::from(ev.position.x) - track_x) / track_w)
+                                            .clamp(0.0, 1.0);
+                                        let max_x = this.max_scroll_x();
+                                        this.scroll_x = (rel * max_x).clamp(0.0, max_x);
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_drag(DragEditorScrollX, |_, _, _, cx| cx.new(|_| EmptyDrag))
+                                .on_drag_move::<DragEditorScrollX>(cx.listener(
+                                    |this, ev: &DragMoveEvent<DragEditorScrollX>, _, cx| {
+                                        let track_w = f32::from(ev.bounds.size.width).max(1.0);
+                                        let rel = (f32::from(
+                                            ev.event.position.x - ev.bounds.origin.x,
+                                        ) / track_w)
+                                            .clamp(0.0, 1.0);
+                                        let max_x = this.max_scroll_x();
+                                        let next = (rel * max_x).clamp(0.0, max_x);
+                                        if (next - this.scroll_x).abs() >= 0.5 {
+                                            this.scroll_x = next;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .size_full()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(gpui::relative(thumb_left_frac))
+                                                .w(gpui::relative(thumb_frac))
+                                                .rounded(px(4.0))
+                                                .bg(theme::border_widget())
+                                                .hover(|s| s.bg(theme::accent())),
+                                        ),
+                                ),
+                        ),
+                )
             })
             // Bottom-right toast notification
             .when_some(self.status_toast.clone(), |el, (msg, is_err)| {
@@ -1386,5 +1611,20 @@ mod tests {
         assert_eq!(del.deleted, 2);
         assert_eq!(del.marks[1], LineDiff::DeletedAbove);
         assert_eq!(del.first_changed, Some(1));
+    }
+
+    #[test]
+    fn horizontal_scroll_clamps_and_follows_cursor() {
+        assert_eq!(expanded_line_len("\tabc"), 7);
+        assert_eq!(expanded_visual_col("\tabc", 2), 5);
+        // Caret moving right past viewport advances scroll_x
+        let s1 = clamp_scroll_x_for_cursor(0.0, 480.0, 300.0, 600.0);
+        assert!((s1 - 204.0).abs() < 0.01);
+        // Caret moving back left brings scroll_x back cleanly
+        let s2 = clamp_scroll_x_for_cursor(s1, 40.0, 300.0, 600.0);
+        assert!((s2 - 16.0).abs() < 0.01);
+        // Never exceeds max_scroll or drops below 0
+        assert_eq!(clamp_scroll_x_for_cursor(0.0, 9999.0, 300.0, 600.0), 600.0);
+        assert_eq!(clamp_scroll_x_for_cursor(200.0, 0.0, 300.0, 600.0), 0.0);
     }
 }

@@ -147,6 +147,7 @@ pub struct FileListing {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct FilePreview {
+    #[allow(dead_code)]
     pub path: String,
     #[serde(default)]
     pub size: i64,
@@ -1031,111 +1032,149 @@ impl NodeClient {
         let auth = self.auth_header();
 
         rt.spawn(async move {
-            let mut req = match ws_url.into_client_request() {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = ev_tx.send(TerminalStreamEvent::Disconnected(e.to_string()));
-                    return;
-                }
-            };
-            if let Ok(hv) = HeaderValue::from_str(&auth) {
-                req.headers_mut().insert("Authorization", hv);
-            }
-
-            let (ws_stream, _) =
-                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = ev_tx.send(TerminalStreamEvent::Disconnected(e.to_string()));
-                    return;
-                }
-            };
-
-            let _ = ev_tx.send(TerminalStreamEvent::Connected);
-            let (mut write, mut read) = ws_stream.split();
-
-            let mut ping_interval = tokio::time::interval(Duration::from_secs(6));
-            let mut ping_nonce: u64 = 0;
-            let mut pending_ping: Option<(String, Instant)> = None;
-
+            let mut backoff_secs = 1u64;
             loop {
-                tokio::select! {
-                    biased;
-                    outbound = out_rx.recv() => {
-                        match outbound {
-                            Some(TerminalOutbound::RawBytes(bytes)) => {
-                                if write.send(Message::Binary(bytes.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(TerminalOutbound::TextJson(text)) => {
-                                if write.send(Message::Text(text.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(TerminalOutbound::Close) | None => {
-                                let _ = write.send(Message::Close(None)).await;
-                                break;
-                            }
-                        }
+                let mut req = match ws_url.clone().into_client_request() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = ev_tx.send(TerminalStreamEvent::Disconnected(e.to_string()));
+                        return;
                     }
-                    _ = ping_interval.tick() => {
-                        ping_nonce += 1;
-                        let nonce = format!("p{ping_nonce}");
-                        pending_ping = Some((nonce.clone(), Instant::now()));
-                        let payload = format!(r#"{{"type":"ping","text":"{nonce}"}}"#);
-                        if write.send(Message::Text(payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    incoming = read.next() => {
-                        match incoming {
-                            Some(Ok(Message::Text(txt))) => {
-                                if let Ok(frame) = serde_json::from_str::<StreamFrame>(&txt) {
-                                    if frame.r#type == "pong" {
-                                        if let Some((ref expected, sent_at)) = pending_ping {
-                                            if *expected == frame.text {
-                                                let ms = sent_at.elapsed().as_millis().min(9999) as u32;
-                                                let _ = ev_tx.send(TerminalStreamEvent::LatencyMs(ms));
-                                                pending_ping = None;
+                };
+                if let Ok(hv) = HeaderValue::from_str(&auth) {
+                    req.headers_mut().insert("Authorization", hv);
+                }
+
+                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
+                    Ok((ws_stream, _)) => {
+                        backoff_secs = 1;
+                        let _ = ev_tx.send(TerminalStreamEvent::Connected);
+                        let (mut write, mut read) = ws_stream.split();
+
+                        let mut ping_interval = tokio::time::interval(Duration::from_secs(6));
+                        let mut ping_nonce: u64 = 0;
+                        let mut pending_ping: Option<(String, Instant)> = None;
+                        let mut should_stop = false;
+                        let mut disconnect_reason = "reconnecting".to_string();
+
+                        loop {
+                            tokio::select! {
+                                biased;
+                                outbound = out_rx.recv() => {
+                                    match outbound {
+                                        Some(TerminalOutbound::RawBytes(bytes)) => {
+                                            if write.send(Message::Binary(bytes.into())).await.is_err() {
+                                                break;
                                             }
                                         }
-                                        continue;
+                                        Some(TerminalOutbound::TextJson(text)) => {
+                                            if write.send(Message::Text(text.into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Some(TerminalOutbound::Close) | None => {
+                                            let _ = write.send(Message::Close(None)).await;
+                                            should_stop = true;
+                                            break;
+                                        }
                                     }
-                                    if frame.r#type == "ping" {
-                                        let pong = format!(r#"{{"type":"pong","text":"{}"}}"#, frame.text);
-                                        let _ = write.send(Message::Text(pong.into())).await;
-                                        continue;
-                                    }
-                                    if frame.seq > 0 {
-                                        let ack = format!(r#"{{"type":"ack","text":"{}"}}"#, frame.seq);
-                                        let _ = write.send(Message::Text(ack.into())).await;
-                                    }
-                                    let exited = frame.exited;
-                                    if ev_tx.send(TerminalStreamEvent::Frame(frame)).is_err() {
-                                        break;
-                                    }
-                                    if exited {
+                                }
+                                _ = ping_interval.tick() => {
+                                    ping_nonce += 1;
+                                    let nonce = format!("p{ping_nonce}");
+                                    pending_ping = Some((nonce.clone(), Instant::now()));
+                                    let payload = format!(r#"{{"type":"ping","text":"{nonce}"}}"#);
+                                    if write.send(Message::Text(payload.into())).await.is_err() {
                                         break;
                                     }
                                 }
+                                incoming = read.next() => {
+                                    match incoming {
+                                        Some(Ok(Message::Text(txt))) => {
+                                            if let Ok(frame) = serde_json::from_str::<StreamFrame>(&txt) {
+                                                if frame.r#type == "pong" {
+                                                    if let Some((ref expected, sent_at)) = pending_ping {
+                                                        if *expected == frame.text {
+                                                            let ms = sent_at.elapsed().as_millis().min(9999) as u32;
+                                                            let _ = ev_tx.send(TerminalStreamEvent::LatencyMs(ms));
+                                                            pending_ping = None;
+                                                        }
+                                                    }
+                                                    continue;
+                                                }
+                                                // Server sends one-way JSON {"type":"ping"} keepalives; replying
+                                                // with JSON "pong" fails older servers' input parser, and our
+                                                // client 6s ping + WS Pong frames already keep the link alive.
+                                                if frame.r#type == "ping" {
+                                                    continue;
+                                                }
+                                                if frame.seq > 0 {
+                                                    let ack = format!(r#"{{"type":"ack","text":"{}"}}"#, frame.seq);
+                                                    let _ = write.send(Message::Text(ack.into())).await;
+                                                }
+                                                let exited = frame.exited;
+                                                if ev_tx.send(TerminalStreamEvent::Frame(frame)).is_err() {
+                                                    should_stop = true;
+                                                    break;
+                                                }
+                                                if exited {
+                                                    should_stop = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(payload))) => {
+                                            let _ = write.send(Message::Pong(payload)).await;
+                                        }
+                                        Some(Ok(Message::Close(_))) | None => {
+                                            break;
+                                        }
+                                        Some(Err(e)) => {
+                                            disconnect_reason = e.to_string();
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
-                            Some(Ok(Message::Ping(payload))) => {
-                                let _ = write.send(Message::Pong(payload)).await;
-                            }
-                            Some(Ok(Message::Close(_))) | None => {
-                                break;
-                            }
-                            Some(Err(e)) => {
-                                let _ = ev_tx.send(TerminalStreamEvent::Disconnected(e.to_string()));
-                                return;
-                            }
-                            _ => {}
+                        }
+
+                        if should_stop {
+                            let _ = ev_tx.send(TerminalStreamEvent::Disconnected("closed".into()));
+                            return;
+                        }
+                        if ev_tx
+                            .send(TerminalStreamEvent::Disconnected(disconnect_reason))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        if ev_tx
+                            .send(TerminalStreamEvent::Disconnected(e.to_string()))
+                            .is_err()
+                        {
+                            return;
                         }
                     }
                 }
+
+                // Backoff before automatic reconnect; abort immediately if tab closed.
+                let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        _ = &mut sleep => break,
+                        outbound = out_rx.recv() => {
+                            if matches!(outbound, Some(TerminalOutbound::Close) | None) {
+                                return;
+                            }
+                        }
+                    }
+                }
+                backoff_secs = (backoff_secs * 2).min(5);
             }
-            let _ = ev_tx.send(TerminalStreamEvent::Disconnected("closed".into()));
         });
 
         (out_tx, ev_rx)

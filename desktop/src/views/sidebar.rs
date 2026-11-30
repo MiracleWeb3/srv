@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::*, px, Animation, AnimationExt, AnyElement, ExternalPaths, MouseButton,
-    SharedString, Window,
+    div, prelude::*, px, Animation, AnimationExt, AnyElement, CursorStyle, ExternalPaths,
+    MouseButton, SharedString, Window,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -10,14 +10,35 @@ use crate::client::SessionInfo;
 use crate::config::Server;
 use crate::icons;
 use crate::theme;
+use crate::views::drag::{DragExplorerSection, DragGhost, DragSidebar};
 use crate::views::file_tree::{self, FileTreeState};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarSection {
     Servers,
     Personal,
     Team,
     Files,
+}
+
+impl SidebarSection {
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "servers" => Some(Self::Servers),
+            "sessions" => Some(Self::Personal),
+            "files" => Some(Self::Files),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Servers => "servers",
+            Self::Personal => "sessions",
+            Self::Team => "team",
+            Self::Files => "files",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +50,10 @@ pub enum SidebarAction {
     CloseSession(String),
     NewSession,
     ToggleSection(SidebarSection),
+    ReorderSection {
+        from: SidebarSection,
+        to: SidebarSection,
+    },
     // VS Code File Explorer actions
     ToggleTreeDir(String),
     SetTreeRoot(String),
@@ -37,6 +62,7 @@ pub enum SidebarAction {
     ToggleTreeHidden,
     OpenFile(String, bool),
     DownloadFile(String),
+    DeleteFile(String),
     InsertPath(String),
     DropFiles(Vec<PathBuf>, String),
 }
@@ -54,6 +80,9 @@ pub struct SidebarProps<'a> {
     pub show_files: bool,
     pub files_expanded: bool,
     pub file_tree: &'a FileTreeState,
+    pub width_px: f32,
+    pub docked_right: bool,
+    pub section_order: &'a [String],
 }
 
 pub fn render_srv_mark(size_px: f32, color: gpui::Rgba) -> impl IntoElement {
@@ -103,295 +132,342 @@ pub fn render_sidebar(
 
     let act_new = on_action.clone();
     let act_add = on_action.clone();
-    let act_srv_tog = on_action.clone();
-    let act_srv_add = on_action.clone();
-    let act_pers_tog = on_action.clone();
-    let act_pers_add = on_action.clone();
-    let act_team_tog = on_action.clone();
-    let act_files_tog = on_action.clone();
-    let act_up = on_action.clone();
-    let act_hid = on_action.clone();
-    let act_ref = on_action.clone();
-    let act_col = on_action.clone();
-    let act_drop_root = on_action.clone();
-    let drop_root_dir = root_path.clone();
 
-    div()
-        .w(theme::s(252.0))
-        .h_full()
-        .bg(theme::bg_rail())
-        .border_r_1()
-        .border_color(theme::border_subtle())
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        // Explorer Header
-        .child(
-            div()
-                .h(theme::s(36.0))
-                .pl(theme::s(14.0))
-                .pr(theme::s(8.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(theme::st(11.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::ink_secondary())
-                        .child("EXPLORER"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(2.0))
-                        .child(sidebar_icon_btn(icons::ADD, false, move |w, cx| {
-                            act_new(SidebarAction::NewSession, w, cx);
-                        }))
-                        .child(sidebar_icon_btn(icons::PLUG, false, move |w, cx| {
-                            act_add(SidebarAction::OpenOnboard, w, cx);
-                        })),
-                ),
-        )
-        // Scrollable Explorer Body
-        .child(
-            div()
-                .id("sidebar-scroll")
-                .flex_1()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                // Section 1: SERVERS
-                .child(section_header(
-                    "SERVERS".into(),
-                    Some(props.servers.len()),
-                    props.servers_expanded,
-                    false,
-                    move |w, cx| act_srv_tog(SidebarAction::ToggleSection(SidebarSection::Servers), w, cx),
-                    vec![sidebar_mini_btn(icons::ADD, false, move |w, cx| {
-                        act_srv_add(SidebarAction::OpenOnboard, w, cx);
-                    })
-                    .into_any_element()],
-                ))
-                .when(props.servers_expanded, |col| {
-                    col.child(
-                        div()
-                            .py(theme::s(3.0))
-                            .flex()
-                            .flex_col()
-                            .gap(theme::s(1.0))
-                            .children(props.servers.iter().enumerate().map(|(idx, srv)| {
-                                let is_active = srv.host == props.active_server;
-                                let is_node = srv.is_node();
-                                let online =
-                                    props.online_map.get(&srv.host).copied().unwrap_or(false);
-                                let count = props
-                                    .sessions_by_server
-                                    .get(&srv.host)
-                                    .map(|v| v.iter().filter(|s| !s.exited).count())
-                                    .unwrap_or(0);
-                                let dot_color = if !is_node {
-                                    theme::ink_muted()
-                                } else if online {
-                                    theme::ready()
-                                } else {
-                                    theme::waiting()
-                                };
-                                let badge = if !is_node {
-                                    "SSH".to_string()
-                                } else if is_active {
-                                    props
-                                        .active_latency_ms
-                                        .map(|ms| format!("{ms}ms"))
-                                        .unwrap_or_else(|| format!("{count}"))
-                                } else {
-                                    format!("{count}")
-                                };
-                                let host = srv.host.clone();
-                                let act = on_action.clone();
-
-                                div()
-                                    .id(SharedString::from(format!("srv-row-{idx}")))
-                                    .h(theme::s(25.0))
-                                    .mx(theme::s(6.0))
-                                    .px(theme::s(8.0))
-                                    .rounded(theme::s(6.0))
-                                    .bg(if is_active {
-                                        theme::bg_list_active()
+    // Build ordered draggable Explorer sections according to persisted `section_order`.
+    let mut rendered_sections: Vec<AnyElement> = Vec::new();
+    for (order_idx, key) in props.section_order.iter().enumerate() {
+        let Some(sec) = SidebarSection::from_key(key) else {
+            continue;
+        };
+        let top_border = order_idx > 0;
+        match sec {
+            SidebarSection::Servers => {
+                let act_tog = on_action.clone();
+                let act_add_s = on_action.clone();
+                let act_reord = on_action.clone();
+                let block = div()
+                    .flex()
+                    .flex_col()
+                    .child(section_header(
+                        SidebarSection::Servers,
+                        "SERVERS".into(),
+                        Some(props.servers.len()),
+                        props.servers_expanded,
+                        top_border,
+                        move |w, cx| {
+                            act_tog(SidebarAction::ToggleSection(SidebarSection::Servers), w, cx)
+                        },
+                        move |from, w, cx| {
+                            act_reord(
+                                SidebarAction::ReorderSection {
+                                    from,
+                                    to: SidebarSection::Servers,
+                                },
+                                w,
+                                cx,
+                            )
+                        },
+                        vec![sidebar_mini_btn(icons::ADD, false, move |w, cx| {
+                            act_add_s(SidebarAction::OpenOnboard, w, cx);
+                        })
+                        .into_any_element()],
+                    ))
+                    .when(props.servers_expanded, |col| {
+                        col.child(
+                            div()
+                                .py(theme::s(3.0))
+                                .flex()
+                                .flex_col()
+                                .gap(theme::s(1.0))
+                                .children(props.servers.iter().enumerate().map(|(idx, srv)| {
+                                    let is_active = srv.host == props.active_server;
+                                    let is_node = srv.is_node();
+                                    let online = props
+                                        .online_map
+                                        .get(&srv.host)
+                                        .copied()
+                                        .unwrap_or(false);
+                                    let count = props
+                                        .sessions_by_server
+                                        .get(&srv.host)
+                                        .map(|v| v.iter().filter(|s| !s.exited).count())
+                                        .unwrap_or(0);
+                                    let dot_color = if !is_node {
+                                        theme::ink_muted()
+                                    } else if online {
+                                        theme::ready()
                                     } else {
-                                        theme::bg_rail()
-                                    })
-                                    .hover(|s| {
-                                        if is_active {
-                                            s.bg(theme::bg_list_active())
+                                        theme::waiting()
+                                    };
+                                    let badge = if !is_node {
+                                        "SSH".to_string()
+                                    } else if is_active {
+                                        props
+                                            .active_latency_ms
+                                            .map(|ms| format!("{ms}ms"))
+                                            .unwrap_or_else(|| format!("{count}"))
+                                    } else {
+                                        format!("{count}")
+                                    };
+                                    let host = srv.host.clone();
+                                    let act = on_action.clone();
+
+                                    div()
+                                        .id(SharedString::from(format!("srv-row-{idx}")))
+                                        .h(theme::s(25.0))
+                                        .mx(theme::s(6.0))
+                                        .px(theme::s(8.0))
+                                        .rounded(theme::s(6.0))
+                                        .bg(if is_active {
+                                            theme::bg_list_active()
                                         } else {
-                                            s.bg(theme::bg_elevated())
-                                        }
-                                    })
-                                    .active(|s| s.opacity(0.82))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(theme::s(6.0))
-                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                        act(SidebarAction::SelectServer(host.clone()), w, cx);
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(theme::s(6.0))
-                                            .overflow_hidden()
-                                            .child(icons::icon(
-                                                icons::SERVER,
-                                                13.5,
-                                                if is_active {
-                                                    theme::ink_bright()
-                                                } else {
-                                                    theme::ink_secondary()
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .w(theme::s(6.0))
-                                                    .h(theme::s(6.0))
-                                                    .rounded(theme::s(3.0))
-                                                    .flex_shrink_0()
-                                                    .bg(dot_color),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .whitespace_nowrap()
-                                                    .text_size(theme::st(12.5))
-                                                    .text_color(if is_active {
+                                            theme::bg_rail()
+                                        })
+                                        .hover(|s| {
+                                            if is_active {
+                                                s.bg(theme::bg_list_active())
+                                            } else {
+                                                s.bg(theme::bg_elevated())
+                                            }
+                                        })
+                                        .active(|s| s.opacity(0.82))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(theme::s(6.0))
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            act(SidebarAction::SelectServer(host.clone()), w, cx);
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::s(6.0))
+                                                .overflow_hidden()
+                                                .child(icons::icon(
+                                                    icons::SERVER,
+                                                    13.5,
+                                                    if is_active {
                                                         theme::ink_bright()
                                                     } else {
-                                                        theme::ink_primary()
-                                                    })
-                                                    .overflow_hidden()
-                                                    .child(SharedString::from(srv.host.clone())),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .font_family(theme::mono_font_family())
-                                            .text_size(theme::st(10.0))
-                                            .text_color(if is_active {
-                                                theme::ink_primary()
-                                            } else {
-                                                theme::ink_muted()
-                                            })
-                                            .child(SharedString::from(badge)),
-                                    )
-                            })),
-                    )
-                })
-                // Section 2: SESSIONS
-                .child(section_header(
-                    "SESSIONS".into(),
-                    Some(personal.len()),
-                    props.personal_expanded,
-                    true,
-                    move |w, cx| act_pers_tog(SidebarAction::ToggleSection(SidebarSection::Personal), w, cx),
-                    vec![sidebar_mini_btn(icons::ADD, false, move |w, cx| {
-                        act_pers_add(SidebarAction::NewSession, w, cx);
-                    })
-                    .into_any_element()],
-                ))
-                .when(props.personal_expanded, |col| {
-                    col.child(
-                        div()
-                            .py(theme::s(3.0))
-                            .flex()
-                            .flex_col()
-                            .gap(theme::s(1.0))
-                            .when(personal.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .pl(theme::s(20.0))
-                                        .py(theme::s(5.0))
-                                        .text_size(theme::st(11.5))
-                                        .text_color(theme::ink_muted())
-                                        .child("No active sessions"),
-                                )
-                            })
-                            .children(personal.iter().map(|s| {
-                                render_session_row(
-                                    s,
-                                    props.active_session_id == Some(s.id.as_str()),
-                                    8.0,
-                                    on_action.clone(),
-                                )
-                            })),
-                    )
-                })
-                // Section 3: TEAM SESSIONS
-                .when(!team_groups.is_empty(), |col| {
-                    col.child(section_header(
-                        "TEAM SESSIONS".into(),
-                        Some(team_total),
-                        props.team_expanded,
-                        true,
-                        move |w, cx| act_team_tog(SidebarAction::ToggleSection(SidebarSection::Team), w, cx),
-                        Vec::new(),
+                                                        theme::ink_secondary()
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .w(theme::s(6.0))
+                                                        .h(theme::s(6.0))
+                                                        .rounded(theme::s(3.0))
+                                                        .flex_shrink_0()
+                                                        .bg(dot_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .whitespace_nowrap()
+                                                        .text_size(theme::st(12.5))
+                                                        .text_color(if is_active {
+                                                            theme::ink_bright()
+                                                        } else {
+                                                            theme::ink_primary()
+                                                        })
+                                                        .overflow_hidden()
+                                                        .child(SharedString::from(
+                                                            srv.host.clone(),
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .font_family(theme::mono_font_family())
+                                                .text_size(theme::st(10.0))
+                                                .text_color(if is_active {
+                                                    theme::ink_primary()
+                                                } else {
+                                                    theme::ink_muted()
+                                                })
+                                                .child(SharedString::from(badge)),
+                                        )
+                                })),
+                        )
+                    });
+                rendered_sections.push(block.into_any_element());
+            }
+            SidebarSection::Personal => {
+                let act_tog = on_action.clone();
+                let act_add_s = on_action.clone();
+                let act_reord = on_action.clone();
+                let act_team_tog = on_action.clone();
+                let act_team_reord = on_action.clone();
+                let block = div()
+                    .flex()
+                    .flex_col()
+                    .child(section_header(
+                        SidebarSection::Personal,
+                        "SESSIONS".into(),
+                        Some(personal.len()),
+                        props.personal_expanded,
+                        top_border,
+                        move |w, cx| {
+                            act_tog(SidebarAction::ToggleSection(SidebarSection::Personal), w, cx)
+                        },
+                        move |from, w, cx| {
+                            act_reord(
+                                SidebarAction::ReorderSection {
+                                    from,
+                                    to: SidebarSection::Personal,
+                                },
+                                w,
+                                cx,
+                            )
+                        },
+                        vec![sidebar_mini_btn(icons::ADD, false, move |w, cx| {
+                            act_add_s(SidebarAction::NewSession, w, cx);
+                        })
+                        .into_any_element()],
                     ))
-                    .when(props.team_expanded, |c| {
-                        c.child(div().py(theme::s(3.0)).flex().flex_col().gap(theme::s(1.0)).children(
-                            team_groups.into_iter().map(|(worker, list)| {
+                    .when(props.personal_expanded, |col| {
+                        col.child(
+                            div()
+                                .py(theme::s(3.0))
+                                .flex()
+                                .flex_col()
+                                .gap(theme::s(1.0))
+                                .when(personal.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .pl(theme::s(20.0))
+                                            .py(theme::s(5.0))
+                                            .text_size(theme::st(11.5))
+                                            .text_color(theme::ink_muted())
+                                            .child("No active sessions"),
+                                    )
+                                })
+                                .children(personal.iter().map(|s| {
+                                    render_session_row(
+                                        s,
+                                        props.active_session_id == Some(s.id.as_str()),
+                                        8.0,
+                                        on_action.clone(),
+                                    )
+                                })),
+                        )
+                    })
+                    .when(!team_groups.is_empty(), |col| {
+                        col.child(section_header(
+                            SidebarSection::Team,
+                            "TEAM SESSIONS".into(),
+                            Some(team_total),
+                            props.team_expanded,
+                            true,
+                            move |w, cx| {
+                                act_team_tog(
+                                    SidebarAction::ToggleSection(SidebarSection::Team),
+                                    w,
+                                    cx,
+                                )
+                            },
+                            move |from, w, cx| {
+                                act_team_reord(
+                                    SidebarAction::ReorderSection {
+                                        from,
+                                        to: SidebarSection::Personal,
+                                    },
+                                    w,
+                                    cx,
+                                )
+                            },
+                            Vec::new(),
+                        ))
+                        .when(props.team_expanded, |c| {
+                            c.child(
                                 div()
+                                    .py(theme::s(3.0))
                                     .flex()
                                     .flex_col()
-                                    .child(
+                                    .gap(theme::s(1.0))
+                                    .children(team_groups.iter().map(|(worker, list)| {
                                         div()
-                                            .h(theme::s(22.0))
-                                            .pl(theme::s(14.0))
-                                            .pr(theme::s(10.0))
                                             .flex()
-                                            .items_center()
-                                            .gap(theme::s(5.0))
-                                            .child(icons::icon(
-                                                icons::PERSON,
-                                                12.5,
-                                                theme::ink_muted(),
-                                            ))
+                                            .flex_col()
                                             .child(
                                                 div()
-                                                    .text_size(theme::st(11.0))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme::ink_secondary())
-                                                    .child(SharedString::from(format!(
-                                                        "{worker} ({})",
-                                                        list.len()
-                                                    ))),
-                                            ),
-                                    )
-                                    .children(list.iter().map(|s| {
-                                        render_session_row(
-                                            s,
-                                            props.active_session_id == Some(s.id.as_str()),
-                                            16.0,
-                                            on_action.clone(),
-                                        )
-                                    }))
-                            }),
-                        ))
-                    })
-                })
-                // Section 4: VS Code Workspace File Explorer Tree
-                .when(props.show_files, |col| {
-                    let up_target = parent_path.clone();
-                    col.child(section_header(
+                                                    .h(theme::s(22.0))
+                                                    .pl(theme::s(14.0))
+                                                    .pr(theme::s(10.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(theme::s(5.0))
+                                                    .child(icons::icon(
+                                                        icons::PERSON,
+                                                        12.5,
+                                                        theme::ink_muted(),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::st(11.0))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme::ink_secondary())
+                                                            .child(SharedString::from(format!(
+                                                                "{worker} ({})",
+                                                                list.len()
+                                                            ))),
+                                                    ),
+                                            )
+                                            .children(list.iter().map(|s| {
+                                                render_session_row(
+                                                    s,
+                                                    props.active_session_id == Some(s.id.as_str()),
+                                                    16.0,
+                                                    on_action.clone(),
+                                                )
+                                            }))
+                                    })),
+                            )
+                        })
+                    });
+                rendered_sections.push(block.into_any_element());
+            }
+            SidebarSection::Files => {
+                if !props.show_files {
+                    continue;
+                }
+                let act_tog = on_action.clone();
+                let act_reord = on_action.clone();
+                let act_up = on_action.clone();
+                let act_hid = on_action.clone();
+                let act_ref = on_action.clone();
+                let act_col = on_action.clone();
+                let act_drop_root = on_action.clone();
+                let up_target = parent_path.clone();
+                let drop_root_dir = root_path.clone();
+
+                let block = div()
+                    .flex()
+                    .flex_col()
+                    .child(section_header(
+                        SidebarSection::Files,
                         root_name.clone(),
                         None,
                         props.files_expanded,
-                        true,
-                        move |w, cx| act_files_tog(SidebarAction::ToggleSection(SidebarSection::Files), w, cx),
+                        top_border,
+                        move |w, cx| {
+                            act_tog(SidebarAction::ToggleSection(SidebarSection::Files), w, cx)
+                        },
+                        move |from, w, cx| {
+                            act_reord(
+                                SidebarAction::ReorderSection {
+                                    from,
+                                    to: SidebarSection::Files,
+                                },
+                                w,
+                                cx,
+                            )
+                        },
                         vec![
                             sidebar_mini_btn(icons::ARROW_UP, false, move |w, cx| {
                                 act_up(SidebarAction::SetTreeRoot(up_target.clone()), w, cx);
@@ -412,6 +488,9 @@ pub fn render_sidebar(
                         ],
                     ))
                     .when(props.files_expanded, |c| {
+                        let crumbs_c = crumbs.clone();
+                        let vis_c = visible_tree.clone();
+                        let anim_id = tree_anim_id.clone();
                         c.child(
                             div()
                                 .flex_1()
@@ -428,7 +507,6 @@ pub fn render_sidebar(
                                         cx,
                                     );
                                 })
-                                // Clickable VS Code-style mini path breadcrumb strip
                                 .child(
                                     div()
                                         .h(theme::s(20.0))
@@ -438,7 +516,7 @@ pub fn render_sidebar(
                                         .items_center()
                                         .gap(theme::s(2.0))
                                         .overflow_hidden()
-                                        .children(crumbs.into_iter().enumerate().flat_map(
+                                        .children(crumbs_c.into_iter().enumerate().flat_map(
                                             |(cidx, (seg, full_p))| {
                                                 let cb = on_action.clone();
                                                 let mut items: Vec<AnyElement> = Vec::new();
@@ -484,7 +562,6 @@ pub fn render_sidebar(
                                             },
                                         )),
                                 )
-                                // Error banner if directory listing failed
                                 .when_some(tree.error.clone(), |el, err| {
                                     el.child(
                                         div()
@@ -499,8 +576,7 @@ pub fn render_sidebar(
                                             .child(SharedString::from(err)),
                                     )
                                 })
-                                // Root loading state
-                                .when(tree.is_root_loading() && visible_tree.is_empty(), |el| {
+                                .when(tree.is_root_loading() && vis_c.is_empty(), |el| {
                                     el.child(
                                         div()
                                             .pl(theme::s(18.0))
@@ -510,10 +586,9 @@ pub fn render_sidebar(
                                             .child("Loading workspace..."),
                                     )
                                 })
-                                // Empty root directory
                                 .when(
                                     !tree.is_root_loading()
-                                        && visible_tree.is_empty()
+                                        && vis_c.is_empty()
                                         && tree.error.is_none(),
                                     |el| {
                                         el.child(
@@ -526,12 +601,11 @@ pub fn render_sidebar(
                                         )
                                     },
                                 )
-                                // Nested VS Code Tree Rows with smooth reveal
                                 .child(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .children(visible_tree.into_iter().enumerate().map(
+                                        .children(vis_c.into_iter().enumerate().map(
                                             |(ridx, row)| {
                                                 let is_sel = tree.selected.as_deref()
                                                     == Some(row.path.as_str());
@@ -544,15 +618,82 @@ pub fn render_sidebar(
                                             },
                                         ))
                                         .with_animation(
-                                            tree_anim_id,
+                                            anim_id,
                                             Animation::new(Duration::from_millis(130))
                                                 .with_easing(theme::ease_out_cubic),
                                             |el, delta| el.opacity(0.65 + 0.35 * delta),
                                         ),
                                 ),
                         )
+                    });
+                rendered_sections.push(block.into_any_element());
+            }
+            SidebarSection::Team => {}
+        }
+    }
+
+    div()
+        .w(px(props.width_px))
+        .h_full()
+        .bg(theme::bg_rail())
+        .when(!props.docked_right, |el| el.border_r_1())
+        .when(props.docked_right, |el| el.border_l_1())
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        // Draggable Explorer Header — drag to opposite window edge to dock Left <-> Right!
+        .child(
+            div()
+                .id("explorer-drag-hdr")
+                .h(theme::s(36.0))
+                .pl(theme::s(14.0))
+                .pr(theme::s(8.0))
+                .cursor(CursorStyle::OpenHand)
+                .on_drag(DragSidebar, |_, _, _, cx| {
+                    cx.new(|_| DragGhost {
+                        icon: icons::FILES,
+                        label: "Explorer Sidebar".into(),
                     })
-                }),
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(5.0))
+                        .child(
+                            div()
+                                .text_size(theme::st(11.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::ink_secondary())
+                                .child("EXPLORER"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(2.0))
+                        .child(sidebar_icon_btn(icons::ADD, false, move |w, cx| {
+                            act_new(SidebarAction::NewSession, w, cx);
+                        }))
+                        .child(sidebar_icon_btn(icons::PLUG, false, move |w, cx| {
+                            act_add(SidebarAction::OpenOnboard, w, cx);
+                        })),
+                ),
+        )
+        // Scrollable Explorer Body with draggable sections
+        .child(
+            div()
+                .id("sidebar-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(rendered_sections),
         )
         .into_any_element()
 }
@@ -595,8 +736,8 @@ fn render_tree_row(
 
     let act_click = on_action.clone();
     let act_drop = on_action.clone();
-    let act_side = on_action.clone();
     let act_dl = on_action.clone();
+    let act_del = on_action.clone();
     let act_ins = on_action.clone();
     let act_root = on_action;
 
@@ -606,8 +747,8 @@ fn render_tree_row(
     } else {
         row.parent_dir.clone()
     };
-    let path_side = row.path.clone();
     let path_dl = row.path.clone();
+    let path_del = row.path.clone();
     let path_ins = row.path.clone();
     let path_root = row.path.clone();
     let is_dir = row.is_dir;
@@ -653,9 +794,7 @@ fn render_tree_row(
                 act_click(SidebarAction::OpenFile(path_click.clone(), false), w, cx);
             }
         })
-        // VS Code vertical indent guide lines for every ancestor depth
         .children((0..row.depth).map(|_| indent_guide(indent_step)))
-        // Twistie chevron (or alignment spacer for files)
         .child(if row.is_dir {
             div()
                 .w(theme::s(15.0))
@@ -697,7 +836,6 @@ fn render_tree_row(
         } else {
             div().w(theme::s(15.0)).flex_shrink_0()
         })
-        // Color-coded VS Code folder/file icon
         .child(
             div()
                 .mr(theme::s(5.0))
@@ -706,7 +844,6 @@ fn render_tree_row(
                 .items_center()
                 .child(icons::icon(icon_svg, 14.0, icon_color)),
         )
-        // Name label
         .child(
             div()
                 .flex_1()
@@ -728,7 +865,7 @@ fn render_tree_row(
                 })
                 .child(SharedString::from(row.name)),
         )
-        // Hover-revealed inline row actions (clean at rest, zero overlap)
+        // Hover-revealed inline row actions (Download, Insert Path, Delete / Open as Root)
         .child(
             div()
                 .absolute()
@@ -744,21 +881,13 @@ fn render_tree_row(
                 .items_center()
                 .gap(theme::s(1.0))
                 .when(!row.is_dir, |actions| {
-                    actions
-                        .child(row_action_btn(
-                            icons::SPLIT_HORIZONTAL,
-                            theme::ink_primary(),
-                            move |w, cx| {
-                                act_side(SidebarAction::OpenFile(path_side.clone(), true), w, cx);
-                            },
-                        ))
-                        .child(row_action_btn(
-                            icons::CLOUD_DOWNLOAD,
-                            theme::accent_link(),
-                            move |w, cx| {
-                                act_dl(SidebarAction::DownloadFile(path_dl.clone()), w, cx);
-                            },
-                        ))
+                    actions.child(row_action_btn(
+                        icons::CLOUD_DOWNLOAD,
+                        theme::accent_link(),
+                        move |w, cx| {
+                            act_dl(SidebarAction::DownloadFile(path_dl.clone()), w, cx);
+                        },
+                    ))
                 })
                 .when(row.is_dir, |actions| {
                     actions.child(row_action_btn(
@@ -775,7 +904,25 @@ fn render_tree_row(
                     move |w, cx| {
                         act_ins(SidebarAction::InsertPath(path_ins.clone()), w, cx);
                     },
-                )),
+                ))
+                .when(!row.is_dir, |actions| {
+                    actions.child(
+                        div()
+                            .w(theme::s(19.0))
+                            .h(theme::s(19.0))
+                            .rounded(theme::s(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme::danger_tint()))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                act_del(SidebarAction::DeleteFile(path_del.clone()), w, cx);
+                            })
+                            .child(icons::icon(icons::TRASH, 11.5, theme::ink_muted())),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -810,15 +957,26 @@ fn row_action_btn(
         .child(icons::icon(icon_path, 12.0, color))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn section_header(
+    section: SidebarSection,
     title: String,
     count: Option<usize>,
     expanded: bool,
     top_border: bool,
     on_toggle: impl Fn(&mut Window, &mut gpui::App) + 'static,
+    on_reorder: impl Fn(SidebarSection, &mut Window, &mut gpui::App) + 'static,
     actions: Vec<AnyElement>,
 ) -> impl IntoElement {
+    let drag_title = title.clone();
+    let drag_icon = match section {
+        SidebarSection::Servers => icons::SERVER,
+        SidebarSection::Personal | SidebarSection::Team => icons::TERMINAL,
+        SidebarSection::Files => icons::FOLDER_OPENED,
+    };
+
     div()
+        .id(SharedString::from(format!("sec-hdr-{}", section.key())))
         .h(theme::s(24.0))
         .pl(theme::s(6.0))
         .pr(theme::s(6.0))
@@ -827,12 +985,34 @@ fn section_header(
         })
         .bg(theme::bg_rail())
         .hover(|s| s.bg(theme::bg_elevated()))
+        .drag_over::<DragExplorerSection>(|s, _, _, _| {
+            s.border_t_2().border_color(theme::accent()).bg(theme::bg_elevated())
+        })
+        .on_drag(
+            DragExplorerSection {
+                section,
+                title: drag_title,
+            },
+            move |d, _, _, cx| {
+                let lbl = d.title.clone();
+                cx.new(|_| DragGhost {
+                    icon: drag_icon,
+                    label: lbl,
+                })
+            },
+        )
+        .on_drop(move |dragged: &DragExplorerSection, w, cx| {
+            cx.stop_propagation();
+            if dragged.section != section {
+                on_reorder(dragged.section, w, cx);
+            }
+        })
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_between()
         .gap(theme::s(4.0))
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| on_toggle(w, cx))
+        .on_click(move |_, w, cx| on_toggle(w, cx))
         .child(
             div()
                 .flex_1()

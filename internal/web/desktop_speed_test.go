@@ -107,6 +107,10 @@ sleep 5
 		}
 	}
 
+	// Client pong replies to server keepalive pings must not close the stream.
+	if err := conn.WriteJSON(map[string]string{"type": "pong", "text": ""}); err != nil {
+		t.Fatal(err)
+	}
 	// Trigger a single-row update via binary frame and verify row-level diffing omits unchanged rows.
 	if err := conn.WriteMessage(websocket.BinaryMessage, []byte("x")); err != nil {
 		t.Fatal(err)

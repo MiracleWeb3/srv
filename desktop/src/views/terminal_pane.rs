@@ -176,12 +176,18 @@ impl TerminalPane {
                     match ev {
                         TerminalStreamEvent::Connected => {
                             pane.connected = true;
+                            if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
+                                pane.status_toast = None;
+                            }
                         }
                         TerminalStreamEvent::LatencyMs(ms) => {
                             pane.latency_ms = Some(ms);
                         }
                         TerminalStreamEvent::Frame(frame) => {
                             pane.connected = true;
+                            if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
+                                pane.status_toast = None;
+                            }
                             if frame.cols >= 20 && frame.rows >= 6 {
                                 pane.emulator.resize(frame.cols, frame.rows);
                             }
@@ -202,8 +208,8 @@ impl TerminalPane {
                         }
                         TerminalStreamEvent::Disconnected(reason) => {
                             pane.connected = false;
-                            if !pane.exited && reason != "closed" {
-                                pane.status_toast = Some((format!("Disconnected: {reason}"), true));
+                            if !pane.exited && reason != "closed" && reason != "reconnecting" {
+                                pane.set_toast(format!("Reconnecting: {reason}"), true, cx);
                             }
                         }
                     }

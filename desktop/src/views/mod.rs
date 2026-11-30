@@ -1,7 +1,7 @@
 pub mod access;
+pub mod drag;
 pub mod editor_pane;
 pub mod file_tree;
-pub mod files_drawer;
 pub mod onboard;
 pub mod palette;
 pub mod settings_view;

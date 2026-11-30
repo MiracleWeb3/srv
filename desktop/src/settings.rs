@@ -31,6 +31,31 @@ pub struct DesktopSettings {
     pub download_dir: String,
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default)]
+    pub sidebar_right: bool,
+    #[serde(default = "default_split_ratio")]
+    pub split_ratio: f32,
+    #[serde(default)]
+    pub swap_blocks: bool,
+    #[serde(default = "default_composer_height")]
+    pub composer_height: f32,
+    #[serde(default = "default_explorer_order")]
+    pub explorer_order: Vec<String>,
+}
+
+fn default_sidebar_width() -> f32 {
+    252.0
+}
+fn default_split_ratio() -> f32 {
+    0.50
+}
+fn default_composer_height() -> f32 {
+    124.0
+}
+fn default_explorer_order() -> Vec<String> {
+    vec!["servers".into(), "sessions".into(), "files".into()]
 }
 
 fn default_theme() -> String {
@@ -86,6 +111,12 @@ impl Default for DesktopSettings {
             transfer_quic_p2p: true,
             download_dir: default_download_dir(),
             auto_update: true,
+            sidebar_width: default_sidebar_width(),
+            sidebar_right: false,
+            split_ratio: default_split_ratio(),
+            swap_blocks: false,
+            composer_height: default_composer_height(),
+            explorer_order: default_explorer_order(),
         }
     }
 }
@@ -98,6 +129,22 @@ impl DesktopSettings {
         self.editor_font_size = self.editor_font_size.clamp(7.0, 20.0);
         self.transfer_streams = self.transfer_streams.clamp(1, 16);
         self.transfer_chunk_mb = self.transfer_chunk_mb.clamp(1, 8);
+        self.sidebar_width = self.sidebar_width.clamp(170.0, 520.0);
+        self.split_ratio = self.split_ratio.clamp(0.22, 0.78);
+        self.composer_height = self.composer_height.clamp(88.0, 360.0);
+        let valid_secs = ["servers", "sessions", "files"];
+        let mut norm: Vec<String> = self
+            .explorer_order
+            .iter()
+            .filter(|s| valid_secs.contains(&s.as_str()))
+            .cloned()
+            .collect();
+        for req in valid_secs {
+            if !norm.iter().any(|s| s == req) {
+                norm.push(req.to_string());
+            }
+        }
+        self.explorer_order = norm;
         if self.terminal_font_family.trim().is_empty() {
             self.terminal_font_family = default_term_font();
         }
