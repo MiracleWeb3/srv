@@ -58,6 +58,19 @@ pub struct SnapshotCursor {
     pub shape: CursorShape,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalLinkKind {
+    Url(String),
+    File { path: String, line: Option<usize> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLink {
+    pub kind: TerminalLinkKind,
+    /// Highlight underline spans in 0-based `(row, col_start, col_end_excl)`.
+    pub spans: Vec<(usize, usize, usize)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TerminalSnapshot {
     pub cols: usize,
@@ -66,6 +79,10 @@ pub struct TerminalSnapshot {
     pub generation: u64,
     pub display_offset: usize,
     pub rows_data: Vec<Arc<[SnapshotCell]>>,
+    /// Sparse per-row OSC 8 hyperlinks: `(col_start, col_end_excl, uri)`.
+    pub row_hyperlinks: Vec<Vec<(usize, usize, String)>>,
+    /// True when the last cell of the row carried `Flags::WRAPLINE` into the next row.
+    pub row_wrapped: Vec<bool>,
     pub cursor: SnapshotCursor,
     /// Detected single-cell inverse-video cursor for TUIs (Claude Code / Ink / Codex)
     /// that hide the hardware cursor (`CSI ? 25 l`) while rendering their own block cursor.
@@ -101,6 +118,330 @@ impl TerminalSnapshot {
             })
             .collect()
     }
+
+    /// Detects an OSC 8 hyperlink, HTTP(S)/file URL, or file path at 1-based `(col, row)`.
+    pub fn link_at(&self, col_1based: usize, row_1based: usize) -> Option<TerminalLink> {
+        let row_0 = row_1based.checked_sub(1)?;
+        let mut col_0 = col_1based.checked_sub(1)?;
+        let row = self.rows_data.get(row_0)?;
+        if col_0 >= row.len() {
+            return None;
+        }
+        if row[col_0].wide_spacer && col_0 > 0 {
+            col_0 -= 1;
+        }
+
+        if let Some(spans_in_row) = self.row_hyperlinks.get(row_0) {
+            if let Some((_, _, uri)) = spans_in_row
+                .iter()
+                .find(|(s, e, _)| col_0 >= *s && col_0 < *e)
+            {
+                let mut spans = Vec::new();
+                for (r_idx, r_links) in self.row_hyperlinks.iter().enumerate() {
+                    for (s, e, u) in r_links {
+                        if u == uri
+                            && (r_idx == row_0
+                                || r_idx + 1 == row_0
+                                || r_idx == row_0 + 1)
+                        {
+                            spans.push((r_idx, *s, *e));
+                        }
+                    }
+                }
+                if spans.is_empty() {
+                    spans.push((row_0, col_0, col_0 + 1));
+                }
+                return Some(TerminalLink {
+                    kind: classify_uri(uri),
+                    spans,
+                });
+            }
+        }
+
+        if row[col_0].c.is_whitespace() || row[col_0].c.is_control() {
+            return None;
+        }
+
+        // Join contiguous wrapped lines (genuine terminal WRAPLINE or TUI pre-wrapped open URL).
+        let mut r_start = row_0;
+        while r_start > 0
+            && row_0 - r_start < 3
+            && rows_soft_wrapped(
+                self.row_wrapped.get(r_start - 1).copied().unwrap_or(false),
+                &self.rows_data[r_start - 1],
+                &self.rows_data[r_start],
+            )
+        {
+            r_start -= 1;
+        }
+        let mut r_end = row_0;
+        while r_end + 1 < self.rows_data.len()
+            && r_end - row_0 < 3
+            && rows_soft_wrapped(
+                self.row_wrapped.get(r_end).copied().unwrap_or(false),
+                &self.rows_data[r_end],
+                &self.rows_data[r_end + 1],
+            )
+        {
+            r_end += 1;
+        }
+
+        let mut flat: Vec<(char, usize, usize)> = Vec::new();
+        let mut hit_idx: Option<usize> = None;
+        for (r_idx, r_cells) in self.rows_data.iter().enumerate().take(r_end + 1).skip(r_start) {
+            for (c_idx, cell) in r_cells.iter().enumerate() {
+                if cell.wide_spacer {
+                    continue;
+                }
+                if r_idx == row_0 && c_idx == col_0 {
+                    hit_idx = Some(flat.len());
+                }
+                flat.push((cell.c, r_idx, c_idx));
+            }
+        }
+        let hit = hit_idx?;
+
+        let mut tok_start = hit;
+        while tok_start > 0 && !flat[tok_start - 1].0.is_whitespace() && !flat[tok_start - 1].0.is_control() {
+            tok_start -= 1;
+        }
+        let mut tok_end = hit + 1;
+        while tok_end < flat.len() && !flat[tok_end].0.is_whitespace() && !flat[tok_end].0.is_control() {
+            tok_end += 1;
+        }
+        let slice = &flat[tok_start..tok_end];
+        let local_hit = hit - tok_start;
+        let tok: String = slice.iter().map(|(ch, _, _)| *ch).collect();
+
+        // Check explicit URL schemes first (handles wrappers like Markdown `[x](url)` or `(url)`).
+        for scheme in ["https://", "http://", "file://"] {
+            if let Some(byte_off) = tok.find(scheme) {
+                let char_start = tok[..byte_off].chars().count();
+                if local_hit < char_start {
+                    continue;
+                }
+                let raw_tail: Vec<char> = tok.chars().skip(char_start).collect();
+                let url_len = trim_url_chars(&raw_tail);
+                if url_len <= scheme.len() || local_hit >= char_start + url_len {
+                    continue;
+                }
+                let uri: String = raw_tail[..url_len].iter().collect();
+                let spans = build_spans(&slice[char_start..char_start + url_len]);
+                return Some(TerminalLink {
+                    kind: classify_uri(&uri),
+                    spans,
+                });
+            }
+        }
+
+        // Otherwise inspect stripped path token (handling optional `flag=/path/to/file:line`).
+        let chars: Vec<char> = tok.chars().collect();
+        let mut s = 0usize;
+        let mut e = chars.len();
+        if let Some(eq_idx) = chars.iter().position(|c| *c == '=') {
+            if local_hit > eq_idx && eq_idx + 1 < e {
+                s = eq_idx + 1;
+            }
+        }
+        while s < e && matches!(chars[s], '(' | '[' | '<' | '"' | '\'' | '`') {
+            s += 1;
+        }
+        while e > s && matches!(chars[e - 1], '"' | '\'' | '`' | '>' | ',' | ';') {
+            e -= 1;
+        }
+        while e > s && matches!(chars[e - 1], ')' | ']') {
+            e -= 1;
+        }
+        if e <= s || local_hit < s || local_hit >= e {
+            return None;
+        }
+        let cleaned: String = chars[s..e].iter().collect();
+        let (clean_path, line) = split_path_and_line(&cleaned)?;
+        if !is_plausible_file_path(&clean_path) {
+            return None;
+        }
+        let spans = build_spans(&slice[s..e]);
+        Some(TerminalLink {
+            kind: TerminalLinkKind::File {
+                path: clean_path,
+                line,
+            },
+            spans,
+        })
+    }
+}
+
+fn rows_soft_wrapped(prev_wrapped: bool, prev: &[SnapshotCell], next: &[SnapshotCell]) -> bool {
+    let Some(last) = prev.iter().rfind(|c| !c.wide_spacer) else {
+        return false;
+    };
+    let Some(first) = next.iter().find(|c| !c.wide_spacer) else {
+        return false;
+    };
+    if last.c.is_whitespace() || first.c.is_whitespace() {
+        return false;
+    }
+    if prev_wrapped {
+        return true;
+    }
+    // TUI frameworks (Ink/Claude) may pre-wrap a long URL via CRLF/cursor positioning without WRAPLINE.
+    if matches!(last.c, ')' | ']' | '>' | '"' | '\'' | ',' | ';') {
+        return false;
+    }
+    let tail: String = prev
+        .iter()
+        .filter(|c| !c.wide_spacer)
+        .rev()
+        .take_while(|c| !c.c.is_whitespace() && !c.c.is_control())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|c| c.c)
+        .collect();
+    tail.contains("http://") || tail.contains("https://")
+}
+
+fn trim_url_chars(chars: &[char]) -> usize {
+    let mut end = chars.len();
+    for (idx, ch) in chars.iter().enumerate() {
+        if matches!(ch, '"' | '\'' | '`' | '<' | '>') {
+            end = idx;
+            break;
+        }
+    }
+    while end > 0 {
+        let last = chars[end - 1];
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ']') {
+            end -= 1;
+        } else if last == ')' {
+            let open_cnt = chars[..end].iter().filter(|&&c| c == '(').count();
+            let close_cnt = chars[..end].iter().filter(|&&c| c == ')').count();
+            if close_cnt > open_cnt {
+                end -= 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn build_spans(chars: &[(char, usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for &(_, r, c) in chars {
+        if let Some(last) = spans.last_mut() {
+            if last.0 == r && c >= last.1 && c <= last.2 + 1 {
+                last.2 = last.2.max(c + 1);
+                continue;
+            }
+        }
+        spans.push((r, c, c + 1));
+    }
+    spans
+}
+
+fn classify_uri(uri: &str) -> TerminalLinkKind {
+    if uri.starts_with("file://") {
+        let (base, line) = split_hash_line(uri);
+        if let Ok(parsed) = url::Url::parse(base) {
+            if let Ok(local_path) = parsed.to_file_path() {
+                return TerminalLinkKind::File {
+                    path: local_path.to_string_lossy().to_string(),
+                    line,
+                };
+            }
+        }
+        let stripped = base
+            .strip_prefix("file://localhost")
+            .or_else(|| base.strip_prefix("file://"))
+            .unwrap_or(base)
+            .to_string();
+        return TerminalLinkKind::File {
+            path: stripped,
+            line,
+        };
+    }
+    TerminalLinkKind::Url(uri.to_string())
+}
+
+fn split_hash_line(s: &str) -> (&str, Option<usize>) {
+    if let Some((base, frag)) = s.split_once('#') {
+        if let Some(rest) = frag.strip_prefix('L') {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                return (base, Some(n));
+            }
+        }
+        return (base, None);
+    }
+    (s, None)
+}
+
+fn split_path_and_line(raw: &str) -> Option<(String, Option<usize>)> {
+    let (without_hash, hash_line) = split_hash_line(raw);
+    let trimmed = without_hash.trim_end_matches('.');
+    if hash_line.is_some() {
+        return (!trimmed.is_empty()).then(|| (trimmed.to_string(), hash_line));
+    }
+    let parts: Vec<&str> = trimmed.rsplitn(3, ':').collect();
+    if parts.len() == 3
+        && parts[0].chars().all(|c| c.is_ascii_digit())
+        && parts[1].chars().all(|c| c.is_ascii_digit())
+        && !parts[2].is_empty()
+    {
+        return Some((parts[2].to_string(), parts[1].parse::<usize>().ok()));
+    }
+    if parts.len() >= 2
+        && !parts[0].is_empty()
+        && parts[0].chars().all(|c| c.is_ascii_digit())
+    {
+        let base = parts[1..].iter().rev().copied().collect::<Vec<_>>().join(":");
+        if !base.is_empty() {
+            return Some((base, parts[0].parse::<usize>().ok()));
+        }
+    }
+    (!trimmed.is_empty()).then(|| (trimmed.to_string(), None))
+}
+
+fn is_plausible_file_path(path: &str) -> bool {
+    if path.len() < 3 || path.contains("://") || path.starts_with('-') {
+        return false;
+    }
+    let b = path.as_bytes();
+    let is_win_abs = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
+    if path.starts_with('/')
+        || path.starts_with("~/")
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || is_win_abs
+    {
+        return path.len() >= 3 && !path.chars().all(|c| c == '/' || c == '.');
+    }
+    if (path.contains('/') || path.contains('\\'))
+        && path
+            .rsplit(['/', '\\'])
+            .next()
+            .map(|n| !n.is_empty())
+            .unwrap_or(false)
+    {
+        return path.contains('.');
+    }
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "go" | "ts" | "tsx" | "js" | "jsx" | "py" | "md" | "toml" | "yaml" | "yml"
+            | "json" | "html" | "htm" | "css" | "scss" | "png" | "jpg" | "jpeg" | "webp"
+            | "gif" | "svg" | "pdf" | "txt" | "log" | "csv" | "sh" | "ps1" | "exe" | "deb"
+            | "dmg" | "doc" | "docx" | "xls" | "xlsx" | "c" | "h" | "cpp" | "hpp" | "java"
+            | "sql"
+    )
 }
 
 fn hash_snapshot_row(row: &[SnapshotCell]) -> u64 {
@@ -370,6 +711,9 @@ impl TerminalEmulator {
             }
         }
 
+        let mut row_hyperlinks: Vec<Vec<(usize, usize, String)>> = vec![Vec::new(); self.rows];
+        let mut row_wrapped: Vec<bool> = vec![false; self.rows];
+
         for indexed in content.display_iter {
             let line_idx = indexed.point.line.0 + display_offset as i32;
             let col_idx = indexed.point.column.0;
@@ -377,7 +721,23 @@ impl TerminalEmulator {
                 continue;
             }
             let cell = indexed.cell;
+            if let Some(hl) = cell.hyperlink() {
+                let uri = hl.uri().to_string();
+                let r_links = &mut row_hyperlinks[line_idx as usize];
+                if let Some(last) = r_links.last_mut() {
+                    if last.1 == col_idx && last.2 == uri {
+                        last.1 = col_idx + 1;
+                    } else {
+                        r_links.push((col_idx, col_idx + 1, uri));
+                    }
+                } else {
+                    r_links.push((col_idx, col_idx + 1, uri));
+                }
+            }
             let flags = cell.flags;
+            if col_idx + 1 == self.cols && flags.contains(Flags::WRAPLINE) {
+                row_wrapped[line_idx as usize] = true;
+            }
             let inverse = flags.contains(Flags::INVERSE);
 
             let mut fg = resolve_color(
@@ -469,6 +829,8 @@ impl TerminalEmulator {
             generation: self.generation,
             display_offset,
             rows_data,
+            row_hyperlinks,
+            row_wrapped,
             cursor: SnapshotCursor {
                 col: cur_col.min(self.cols.saturating_sub(1)),
                 row: cur_line.clamp(0, self.rows.saturating_sub(1) as i32) as usize,
@@ -1498,6 +1860,54 @@ mod tests {
         assert_eq!(
             encode_mouse_button(0, 12, 4, false, false, false, false, false, true),
             b"\x1b[<0;12;4m".to_vec()
+        );
+    }
+
+    #[test]
+    fn detects_urls_wrapped_links_file_paths_and_osc8_hyperlinks() {
+        let mut emu = TerminalEmulator::new(40, 8);
+        emu.feed_bytes(b"see (https://github.com/MiracleWeb3/srv)\r\n");
+        emu.feed_bytes(b"wrap https://example.com/very/long/path/\r\ntoken123\r\n");
+        emu.feed_bytes(b"open src/main.rs:42 and /tmp/clip.png\r\n");
+        emu.feed_bytes(b"\x1b]8;;https://openai.com/docs\x07OpenAI Docs\x1b]8;;\x07 ok");
+
+        let snap = emu.snapshot();
+        // Parentheses trimmed cleanly around URL.
+        let hit_url = snap.link_at(12, 1).unwrap();
+        assert_eq!(
+            hit_url.kind,
+            TerminalLinkKind::Url("https://github.com/MiracleWeb3/srv".into())
+        );
+        assert_eq!(hit_url.spans, vec![(0, 5, 39)]);
+        // Soft-wrapped URL joined across row 2 and row 3.
+        let hit_wrap = snap.link_at(3, 3).unwrap();
+        assert_eq!(
+            hit_wrap.kind,
+            TerminalLinkKind::Url("https://example.com/very/long/path/token123".into())
+        );
+        assert_eq!(hit_wrap.spans, vec![(1, 5, 40), (2, 0, 8)]);
+        // File path with line number and absolute image path.
+        let hit_rs = snap.link_at(9, 4).unwrap();
+        assert_eq!(
+            hit_rs.kind,
+            TerminalLinkKind::File {
+                path: "src/main.rs".into(),
+                line: Some(42)
+            }
+        );
+        let hit_png = snap.link_at(28, 4).unwrap();
+        assert_eq!(
+            hit_png.kind,
+            TerminalLinkKind::File {
+                path: "/tmp/clip.png".into(),
+                line: None
+            }
+        );
+        // OSC 8 hyperlink with space in display text.
+        let hit_osc8 = snap.link_at(8, 5).unwrap();
+        assert_eq!(
+            hit_osc8.kind,
+            TerminalLinkKind::Url("https://openai.com/docs".into())
         );
     }
 }

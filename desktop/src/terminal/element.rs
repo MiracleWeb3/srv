@@ -135,6 +135,7 @@ pub struct TerminalElement {
     font_size: Pixels,
     line_height_mult: f32,
     cursor_shape_override: Option<CursorShape>,
+    link_spans: Vec<(usize, usize, usize)>,
     font_family: String,
     row_cache: Rc<RefCell<RowShapeCache>>,
     focused: bool,
@@ -151,6 +152,7 @@ impl TerminalElement {
         font_size: Pixels,
         line_height_mult: f32,
         cursor_shape_override: Option<CursorShape>,
+        link_spans: Vec<(usize, usize, usize)>,
         font_family: String,
         row_cache: Rc<RefCell<RowShapeCache>>,
         focused: bool,
@@ -164,6 +166,7 @@ impl TerminalElement {
             font_size,
             line_height_mult: line_height_mult.clamp(1.10, 1.60),
             cursor_shape_override,
+            link_spans,
             font_family,
             row_cache,
             focused,
@@ -470,6 +473,23 @@ impl Element for TerminalElement {
                 continue;
             }
             let _ = shaped.paint(point(origin_x, y), prepaint.line_height, window, cx);
+        }
+
+        if !self.link_spans.is_empty() {
+            let link_color = theme::accent_link();
+            for &(row_idx, col_start, col_end) in &self.link_spans {
+                let len = col_end.saturating_sub(col_start);
+                if len == 0 {
+                    continue;
+                }
+                let x = origin_x + prepaint.cell_width * (col_start as f32);
+                let y = origin_y + prepaint.line_height * ((row_idx + 1) as f32) - px(1.5);
+                if y > bounds.origin.y + bounds.size.height {
+                    continue;
+                }
+                let w = prepaint.cell_width * (len as f32);
+                window.paint_quad(fill(Bounds::new(point(x, y), size(w, px(1.2))), link_color));
+            }
         }
 
         let cursor = self.snapshot.cursor;

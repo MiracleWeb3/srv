@@ -1047,6 +1047,34 @@ pub fn restart_self() -> Result<()> {
     std::process::exit(0);
 }
 
+/// Opens a local file or folder with the operating system's default application.
+pub fn open_local_path(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(anyhow!("Local file does not exist: {}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn()?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+        return Ok(());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1168,44 +1196,53 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
                     Ok((mut stream, _)) => {
                         let data = srv_payload.clone();
                         std::thread::spawn(move || {
+                            // BSD/macOS sockets inherit O_NONBLOCK from a nonblocking TcpListener.
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                            let mut buf = [0u8; 4096];
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 2048];
                             loop {
-                                let n = match stream.read(&mut buf) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(n) => n,
-                                };
-                                let req = String::from_utf8_lossy(&buf[..n]);
-                                let range_hdr = req
-                                    .lines()
-                                    .find_map(|l| {
-                                        let lower = l.to_ascii_lowercase();
-                                        lower
-                                            .strip_prefix("range:")
-                                            .map(|v| v.trim().to_string())
-                                    });
-                                let total = data.len();
-                                if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_string)) {
-                                    let (s, e) = rh.split_once('-').unwrap();
-                                    let start: usize = s.parse().unwrap();
-                                    let end: usize = e.parse().unwrap_or(total - 1).min(total - 1);
-                                    let slice = &data[start..=end];
-                                    let hdr = format!(
-                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
-                                        slice.len()
-                                    );
-                                    let _ = stream.write_all(hdr.as_bytes());
+                                match stream.read(&mut chunk) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&chunk[..n]);
+                                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let req = String::from_utf8_lossy(&buf);
+                            let is_head = req.starts_with("HEAD ");
+                            let range_hdr = req.lines().find_map(|l| {
+                                let lower = l.to_ascii_lowercase();
+                                lower.strip_prefix("range:").map(|v| v.trim().to_string())
+                            });
+                            let total = data.len();
+                            if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_string)) {
+                                let (s, e) = rh.split_once('-').unwrap();
+                                let start: usize = s.parse().unwrap();
+                                let end: usize = e.parse().unwrap_or(total - 1).min(total - 1);
+                                let slice = &data[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                if !is_head {
                                     let _ = stream.write_all(slice);
-                                } else {
-                                    let hdr = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
-                                    );
-                                    let _ = stream.write_all(hdr.as_bytes());
+                                }
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                if !is_head {
                                     let _ = stream.write_all(&data);
                                 }
-                                let _ = stream.flush();
-                                break;
                             }
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

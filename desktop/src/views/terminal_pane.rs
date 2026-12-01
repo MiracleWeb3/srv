@@ -1,6 +1,7 @@
 use gpui::{
-    div, prelude::*, px, App, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, SharedString, Window,
+    div, prelude::*, px, App, ClipboardItem, Context, CursorStyle, ExternalPaths, FocusHandle,
+    Focusable, KeyDownEvent, MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, SharedString,
+    Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -15,7 +16,7 @@ use crate::terminal::clipboard::{self, ClipboardPayload};
 use crate::terminal::element::{RowShapeCache, TerminalElement};
 use crate::terminal::emulator::{
     self, encode_mouse_button, normalize_hotkey, CursorShape, NetworkLinkStats, PredictionState,
-    SelectionType, Side, TerminalEmulator, TerminalSnapshot,
+    SelectionType, Side, TerminalEmulator, TerminalLink, TerminalLinkKind, TerminalSnapshot,
 };
 use crate::theme;
 
@@ -162,7 +163,10 @@ pub struct TerminalPane {
     selecting: bool,
     mouse_button_down: Option<(u8, usize, usize)>,
     last_mouse_cell: Option<(usize, usize)>,
-    on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
+    hovered_link: Option<TerminalLink>,
+    pending_link_click: Option<(usize, usize, TerminalLink)>,
+    on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, Option<TerminalLinkKind>, &mut Window, &mut App)>>,
+    on_open_link: Option<Rc<dyn Fn(TerminalLinkKind, bool, &mut Window, &mut App)>>,
     on_exit: Option<Rc<dyn Fn(String, &mut App)>>,
     on_file_hint: Option<Rc<dyn Fn(String, Option<usize>, &mut App)>>,
     last_file_hint: Option<String>,
@@ -220,7 +224,10 @@ impl TerminalPane {
             selecting: false,
             mouse_button_down: None,
             last_mouse_cell: None,
+            hovered_link: None,
+            pending_link_click: None,
             on_context_menu: None,
+            on_open_link: None,
             on_exit: None,
             on_file_hint: None,
             last_file_hint: None,
@@ -268,9 +275,16 @@ impl TerminalPane {
 
     pub fn set_on_context_menu(
         &mut self,
-        cb: impl Fn(gpui::Point<Pixels>, &mut Window, &mut App) + 'static,
+        cb: impl Fn(gpui::Point<Pixels>, Option<TerminalLinkKind>, &mut Window, &mut App) + 'static,
     ) {
         self.on_context_menu = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_open_link(
+        &mut self,
+        cb: impl Fn(TerminalLinkKind, bool, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_open_link = Some(Rc::new(cb));
     }
 
     pub fn set_on_exit(&mut self, cb: impl Fn(String, &mut App) + 'static) {
@@ -1056,6 +1070,13 @@ impl Render for TerminalPane {
             }
         });
 
+        let link_spans = self
+            .hovered_link
+            .as_ref()
+            .map(|l| l.spans.clone())
+            .unwrap_or_default();
+        let has_hover_link = !link_spans.is_empty();
+
         let term_el = TerminalElement::new(
             SharedString::from(format!("term-{}", self.session.id)),
             self.snapshot.clone(),
@@ -1064,6 +1085,7 @@ impl Render for TerminalPane {
             self.font_size,
             self.line_height_mult,
             self.cursor_shape_override,
+            link_spans,
             self.font_family.clone(),
             self.row_cache.clone(),
             focused,
@@ -1075,6 +1097,7 @@ impl Render for TerminalPane {
         div()
             .id(SharedString::from(format!("pane-{}", self.session.id)))
             .track_focus(&self.focus_handle)
+            .when(has_hover_link, |el| el.cursor(CursorStyle::PointingHand))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -1084,10 +1107,34 @@ impl Render for TerminalPane {
                         this.snapshot.cols,
                         this.snapshot.rows,
                     );
+                    let mod_held = ev.modifiers.control || ev.modifiers.platform;
+                    let click_link = if ev.click_count <= 1 {
+                        this.snapshot.link_at(col, row)
+                    } else {
+                        None
+                    };
+                    let direct_url_click = !mod_held
+                        && !this.emulator.mouse_mode()
+                        && !ev.modifiers.shift
+                        && matches!(
+                            click_link.as_ref().map(|l| &l.kind),
+                            Some(TerminalLinkKind::Url(_))
+                        );
+
+                    if mod_held && click_link.is_some() {
+                        this.mouse_button_down = None;
+                        this.last_mouse_cell = Some((col, row));
+                        this.selecting = false;
+                        this.pending_link_click = click_link.map(|l| (col, row, l));
+                        cx.notify();
+                        return;
+                    }
+
                     let forward_tui = this.emulator.mouse_mode()
                         && !ev.modifiers.shift
                         && this.snapshot.display_offset == 0;
                     if forward_tui && ev.click_count <= 1 {
+                        this.pending_link_click = None;
                         this.mouse_button_down = Some((0, col, row));
                         this.last_mouse_cell = Some((col, row));
                         this.selecting = false;
@@ -1109,6 +1156,11 @@ impl Render for TerminalPane {
                             n if n >= 3 => SelectionType::Lines,
                             _ => SelectionType::Simple,
                         };
+                        this.pending_link_click = if direct_url_click {
+                            click_link.map(|l| (col, row, l))
+                        } else {
+                            None
+                        };
                         this.mouse_button_down = None;
                         this.last_mouse_cell = Some((col, row));
                         this.emulator.start_selection(col, row, side, ty);
@@ -1119,14 +1171,31 @@ impl Render for TerminalPane {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                if !ev.dragging() {
-                    return;
-                }
                 let (col, row, side) = this.row_cache.borrow().cell_coords_and_side(
                     ev.position,
                     this.snapshot.cols,
                     this.snapshot.rows,
                 );
+                if !ev.dragging() {
+                    let mod_held = ev.modifiers.control || ev.modifiers.platform;
+                    let candidate = this.snapshot.link_at(col, row).filter(|lnk| match lnk.kind {
+                        TerminalLinkKind::Url(_) => mod_held || !this.emulator.mouse_mode(),
+                        TerminalLinkKind::File { .. } => mod_held,
+                    });
+                    if this.hovered_link != candidate {
+                        this.hovered_link = candidate;
+                        cx.notify();
+                    }
+                    return;
+                }
+                if this
+                    .pending_link_click
+                    .as_ref()
+                    .map(|(dc, dr, _)| (*dc, *dr) != (col, row))
+                    .unwrap_or(false)
+                {
+                    this.pending_link_click = None;
+                }
                 if this.selecting {
                     this.last_mouse_cell = Some((col, row));
                     this.emulator.update_selection(col, row, side);
@@ -1178,12 +1247,22 @@ impl Render for TerminalPane {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, ev: &gpui::MouseUpEvent, _, cx| {
+                cx.listener(|this, ev: &gpui::MouseUpEvent, window, cx| {
                     let (col, row, _) = this.row_cache.borrow().cell_coords_and_side(
                         ev.position,
                         this.snapshot.cols,
                         this.snapshot.rows,
                     );
+                    if let Some((dcol, drow, link)) = this.pending_link_click.take() {
+                        if (col, row) == (dcol, drow) && !this.emulator.has_selection() {
+                            this.selecting = false;
+                            if let Some(cb) = this.on_open_link.clone() {
+                                cb(link.kind, ev.modifiers.shift, window, cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    }
                     if this.selecting {
                         this.selecting = false;
                         if ev.click_count <= 1 && this.last_mouse_cell == Some((col, row)) && !this.emulator.has_selection() {
@@ -1268,8 +1347,14 @@ impl Render for TerminalPane {
                     cx.stop_propagation();
                     this.selecting = false;
                     this.focus_handle.focus(window);
+                    let (col, row, _) = this.row_cache.borrow().cell_coords_and_side(
+                        ev.position,
+                        this.snapshot.cols,
+                        this.snapshot.rows,
+                    );
+                    let link_hit = this.snapshot.link_at(col, row).map(|l| l.kind);
                     if let Some(cb) = this.on_context_menu.clone() {
-                        cb(ev.position, window, cx);
+                        cb(ev.position, link_hit, window, cx);
                     }
                 }),
             )

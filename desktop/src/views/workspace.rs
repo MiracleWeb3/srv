@@ -19,7 +19,10 @@ use crate::config::{self, Config, Server};
 use crate::icons;
 use crate::notifications::{self, WaitingTracker};
 use crate::settings::{self, DesktopSettings};
-use crate::terminal::{clipboard, emulator::normalize_hotkey};
+use crate::terminal::{
+    clipboard,
+    emulator::{normalize_hotkey, TerminalLinkKind},
+};
 use crate::theme;
 use crate::transfer::engine::{
     self as transfer_engine, TransferDir, TransferItem, TransferState, TransferUpdate,
@@ -302,6 +305,7 @@ pub struct Workspace {
     next_transfer_id: u64,
     transfer_tx: mpsc::UnboundedSender<TransferUpdate>,
     transfers_open: bool,
+    pending_open_transfers: HashSet<u64>,
     update_status: UpdateStatus,
     update_cancel: Option<Arc<AtomicBool>>,
 
@@ -560,6 +564,7 @@ impl Workspace {
             next_transfer_id: 1,
             transfer_tx,
             transfers_open: false,
+            pending_open_transfers: HashSet::new(),
             update_status: UpdateStatus::Idle,
             update_cancel: None,
             composer_open: false,
@@ -597,6 +602,8 @@ impl Workspace {
             while let Some(upd) = transfer_rx.recv().await {
                 let alive = this.update(cx, |ws, cx| {
                     let mut finished_upload_dir: Option<String> = None;
+                    let mut open_when_ready: Option<(String, PathBuf)> = None;
+                    let mut open_failed: Option<(String, String)> = None;
                     if let Some(item) = ws.transfers.iter_mut().find(|t| t.id == upd.id) {
                         if let Some(tr) = upd.transport {
                             item.transport = tr;
@@ -604,17 +611,27 @@ impl Workspace {
                         item.bytes_done = upd.bytes_done;
                         item.bytes_total = upd.bytes_total;
                         item.speed_bps = upd.speed_bps;
-                        if item.state != TransferState::Done
-                            && upd.state == TransferState::Done
-                            && item.direction == TransferDir::Upload
+                        if item.state != TransferState::Done && upd.state == TransferState::Done {
+                            if item.direction == TransferDir::Upload {
+                                let parent = item
+                                    .remote_path
+                                    .rsplit_once('/')
+                                    .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                                    .unwrap_or("~")
+                                    .to_string();
+                                finished_upload_dir = Some(parent);
+                            } else if ws.pending_open_transfers.remove(&upd.id) {
+                                open_when_ready = Some((item.name.clone(), item.local_path.clone()));
+                            }
+                        } else if matches!(
+                            upd.state,
+                            TransferState::Failed | TransferState::Cancelled
+                        ) && ws.pending_open_transfers.remove(&upd.id)
                         {
-                            let parent = item
-                                .remote_path
-                                .rsplit_once('/')
-                                .map(|(p, _)| if p.is_empty() { "/" } else { p })
-                                .unwrap_or("~")
-                                .to_string();
-                            finished_upload_dir = Some(parent);
+                            open_failed = Some((
+                                item.name.clone(),
+                                upd.error.clone().unwrap_or_else(|| "cancelled".into()),
+                            ));
                         }
                         item.state = upd.state;
                         item.error = upd.error;
@@ -629,6 +646,14 @@ impl Workspace {
                         } else {
                             ws.load_tree_dir(&host, &up_dir, cx);
                         }
+                    }
+                    if let Some((fname, local_path)) = open_when_ready {
+                        match updater::open_local_path(&local_path) {
+                            Ok(()) => ws.show_toast(format!("Opened {fname} on PC"), false, cx),
+                            Err(e) => ws.show_toast(format!("Failed to open {fname}: {e}"), true, cx),
+                        }
+                    } else if let Some((fname, err)) = open_failed {
+                        ws.show_toast(format!("Cannot open {fname}: {err}"), true, cx);
                     }
                     cx.notify();
                 });
@@ -1606,18 +1631,63 @@ impl Workspace {
     }
 
     fn start_file_download(&mut self, server_host: &str, remote_path: String, cx: &mut Context<Self>) {
-        let Some(client) = self.clients.get(server_host).cloned() else {
-            return;
-        };
         let fname = remote_path
             .rsplit('/')
             .next()
             .filter(|s| !s.is_empty())
+            .unwrap_or("download.bin");
+        let local_target = self.settings.resolved_download_dir().join(fname);
+        self.start_file_download_to(server_host, remote_path, local_target, false, cx);
+    }
+
+    fn open_file_on_pc(&mut self, server_host: &str, remote_path: String, cx: &mut Context<Self>) {
+        if let Some(local) = local_existing_path(&remote_path) {
+            if let Err(e) = updater::open_local_path(&local) {
+                self.show_toast(format!("Failed to open file: {e}"), true, cx);
+            }
+            return;
+        }
+        let fname = remote_path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("file.bin");
+        let safe_host: String = server_host
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let dir = std::env::temp_dir().join("srv-open").join(safe_host);
+        let _ = std::fs::create_dir_all(&dir);
+        let local_target = dir.join(fname);
+        let _ = std::fs::remove_file(&local_target);
+        self.show_toast(format!("Opening {fname} on PC..."), false, cx);
+        self.start_file_download_to(server_host, remote_path, local_target, true, cx);
+    }
+
+    fn start_file_download_to(
+        &mut self,
+        server_host: &str,
+        remote_path: String,
+        local_target: PathBuf,
+        open_on_done: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            if open_on_done {
+                self.show_toast("Server offline — cannot download file", true, cx);
+            }
+            return;
+        };
+        let fname = local_target
+            .file_name()
+            .and_then(|n| n.to_str())
             .unwrap_or("download.bin")
             .to_string();
-        let local_target = self.settings.resolved_download_dir().join(&fname);
         let id = self.next_transfer_id;
         self.next_transfer_id += 1;
+        if open_on_done {
+            self.pending_open_transfers.insert(id);
+        }
         let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.transfers.insert(
             0,
@@ -1648,6 +1718,58 @@ impl Workspace {
             self.transfer_tx.clone(),
         );
         cx.notify();
+    }
+
+    fn handle_terminal_link(
+        &mut self,
+        server_host: &str,
+        session_dir: &str,
+        kind: TerminalLinkKind,
+        prefer_pc: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            TerminalLinkKind::Url(uri) => {
+                cx.open_url(&uri);
+            }
+            TerminalLinkKind::File { path, line } => {
+                if prefer_pc || should_open_on_pc_by_ext(&path) {
+                    if let Some(local) = local_existing_path(&path) {
+                        if let Err(e) = updater::open_local_path(&local) {
+                            self.show_toast(format!("Failed to open file: {e}"), true, cx);
+                        }
+                        return;
+                    }
+                    let home = self
+                        .config
+                        .server_by_host(server_host)
+                        .map(|s| s.default_dir())
+                        .unwrap_or_else(|| "~".into());
+                    let resolved = resolve_hint_path(session_dir, &path, &home);
+                    self.open_file_on_pc(server_host, resolved, cx);
+                } else if self.clients.contains_key(server_host) {
+                    let home = self
+                        .config
+                        .server_by_host(server_host)
+                        .map(|s| s.default_dir())
+                        .unwrap_or_else(|| "~".into());
+                    let resolved = resolve_hint_path(session_dir, &path, &home);
+                    self.open_editor_tab(server_host, resolved.clone(), true, window, cx);
+                    if let Some(ln) = line {
+                        if let Some((g, idx)) = self.find_editor_tab(server_host, &resolved) {
+                            if let Some(ed) = self.groups[g].tabs[idx].editor_pane() {
+                                ed.update(cx, |pane, cx| pane.reveal_agent_line(ln, None, cx));
+                            }
+                        }
+                    }
+                } else if let Some(local) = local_existing_path(&path) {
+                    if let Err(e) = updater::open_local_path(&local) {
+                        self.show_toast(format!("Failed to open file: {e}"), true, cx);
+                    }
+                }
+            }
+        }
     }
 
     fn start_files_upload(
@@ -1788,17 +1910,31 @@ impl Workspace {
             )
         });
         let dir_for_hint = dir_for_files.clone();
+        let dir_for_link = dir_for_files.clone();
         let host_for_cbs = host.clone();
         let ws_ctx = cx.entity().clone();
+        let ws_link = cx.entity().clone();
         let ws_exit = cx.entity().clone();
         let ws_hint = cx.entity().clone();
         let pane_for_ctx = pane.clone();
         pane.update(cx, |p, _| {
-            p.set_on_context_menu(move |pos, w, cx| {
+            p.set_on_context_menu(move |pos, link_hit, w, cx| {
                 let p_c = pane_for_ctx.clone();
                 let ws_c = ws_ctx.clone();
                 w.defer(cx, move |w, cx| {
-                    ws_c.update(cx, |ws, cx| ws.show_terminal_menu(p_c, pos, w, cx));
+                    ws_c.update(cx, |ws, cx| ws.show_terminal_menu(p_c, pos, link_hit, w, cx));
+                });
+            });
+            let h_link = host_for_cbs.clone();
+            let d_link = dir_for_link;
+            p.set_on_open_link(move |kind, prefer_pc, w, cx| {
+                let h = h_link.clone();
+                let d = d_link.clone();
+                let ws_l = ws_link.clone();
+                w.defer(cx, move |w, cx| {
+                    ws_l.update(cx, |ws, cx| {
+                        ws.handle_terminal_link(&h, &d, kind, prefer_pc, w, cx);
+                    });
                 });
             });
             let h_exit = host_for_cbs.clone();
@@ -2796,6 +2932,9 @@ impl Workspace {
             let h8 = host.clone();
             let p8 = row.path.clone();
             let w8 = ws.clone();
+            let h_pc = host.clone();
+            let p_pc = row.path.clone();
+            let w_pc = ws.clone();
             let h9 = host;
             let p9 = row.path;
             let w9 = ws;
@@ -2810,6 +2949,14 @@ impl Workspace {
                     None,
                     move |w, cx| {
                         w2.update(cx, |ws, cx| ws.open_editor_tab(&h2, p2.clone(), true, w, cx));
+                    },
+                ),
+                ContextEntry::item(
+                    icons::CLOUD_DOWNLOAD,
+                    "Open on PC",
+                    None,
+                    move |_, cx| {
+                        w_pc.update(cx, |ws, cx| ws.open_file_on_pc(&h_pc, p_pc.clone(), cx));
                     },
                 ),
                 ContextEntry::Divider,
@@ -3270,6 +3417,7 @@ impl Workspace {
         &mut self,
         pane: Entity<TerminalPane>,
         pos: Point<Pixels>,
+        link_hit: Option<TerminalLinkKind>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3287,11 +3435,100 @@ impl Workspace {
         let w6 = ws.clone();
         let d6 = dir.clone();
         let h6 = host.clone();
-        let w7 = ws;
-        let d7 = dir;
-        let h7 = host;
+        let w7 = ws.clone();
+        let d7 = dir.clone();
+        let h7 = host.clone();
 
-        let items = vec![
+        let mut items = Vec::new();
+        if let Some(lk) = link_hit {
+            match lk {
+                TerminalLinkKind::Url(uri) => {
+                    let u_open = uri.clone();
+                    let u_copy = uri;
+                    let w_copy = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::FILE_CODE,
+                        "Open Link in Browser",
+                        None,
+                        move |_, cx| {
+                            cx.open_url(&u_open);
+                        },
+                    ));
+                    items.push(ContextEntry::item(
+                        icons::COPY,
+                        "Copy Link",
+                        None,
+                        move |_, cx| {
+                            w_copy.update(cx, |ws, cx| ws.copy_to_clipboard("link", &u_copy, cx));
+                        },
+                    ));
+                    items.push(ContextEntry::Divider);
+                }
+                TerminalLinkKind::File { path, line } => {
+                    let h_pc = host.clone();
+                    let d_pc = dir.clone();
+                    let p_pc = path.clone();
+                    let w_pc = ws.clone();
+                    let h_cv = host.clone();
+                    let d_cv = dir;
+                    let p_cv = path.clone();
+                    let w_cv = ws.clone();
+                    let p_cp = path;
+                    let w_cp = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::CLOUD_DOWNLOAD,
+                        "Open on PC",
+                        None,
+                        move |w, cx| {
+                            w_pc.update(cx, |ws, cx| {
+                                ws.handle_terminal_link(
+                                    &h_pc,
+                                    &d_pc,
+                                    TerminalLinkKind::File {
+                                        path: p_pc.clone(),
+                                        line,
+                                    },
+                                    true,
+                                    w,
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                    items.push(ContextEntry::item(
+                        icons::FILE_CODE,
+                        "Open in Code View",
+                        None,
+                        move |w, cx| {
+                            w_cv.update(cx, |ws, cx| {
+                                ws.handle_terminal_link(
+                                    &h_cv,
+                                    &d_cv,
+                                    TerminalLinkKind::File {
+                                        path: p_cv.clone(),
+                                        line,
+                                    },
+                                    false,
+                                    w,
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                    items.push(ContextEntry::item(
+                        icons::COPY,
+                        "Copy File Path",
+                        None,
+                        move |_, cx| {
+                            w_cp.update(cx, |ws, cx| ws.copy_to_clipboard("path", &p_cp, cx));
+                        },
+                    ));
+                    items.push(ContextEntry::Divider);
+                }
+            }
+        }
+
+        items.extend(vec![
             ContextEntry::item(
                 icons::COPY,
                 if has_sel { "Copy" } else { "Copy Selection / View" },
@@ -3360,7 +3597,7 @@ impl Workspace {
                     });
                 },
             ),
-        ];
+        ]);
         self.context_menu.show(pos, items);
         cx.notify();
     }
@@ -3373,13 +3610,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let ws = cx.entity().clone();
-        let path = pane.read(cx).path.clone();
+        let (host, path) = {
+            let e = pane.read(cx);
+            (e.server_host.clone(), e.path.clone())
+        };
         let e_copy = pane.clone();
         let e1 = pane.clone();
         let e2 = pane.clone();
         let e3 = pane.clone();
         let e4 = pane;
-        let w4 = ws.clone();
+        let p_cp = path.clone();
+        let p_pc = path;
+        let w_cp = ws.clone();
+        let w_pc = ws.clone();
         let w5 = ws;
 
         let items = vec![
@@ -3397,9 +3640,12 @@ impl Workspace {
                 e3.update(cx, |e, cx| e.copy_all(cx));
             }),
             ContextEntry::item(icons::COPY, "Copy Path", None, move |_, cx| {
-                w4.update(cx, |ws, cx| ws.copy_to_clipboard("path", &path, cx));
+                w_cp.update(cx, |ws, cx| ws.copy_to_clipboard("path", &p_cp, cx));
             }),
             ContextEntry::Divider,
+            ContextEntry::item(icons::CLOUD_DOWNLOAD, "Open on PC", None, move |_, cx| {
+                w_pc.update(cx, |ws, cx| ws.open_file_on_pc(&host, p_pc.clone(), cx));
+            }),
             ContextEntry::item(icons::REFRESH, "Reload from Server", None, move |_, cx| {
                 e4.update(cx, |e, cx| e.reload_from_remote(cx));
             }),
@@ -7620,6 +7866,9 @@ impl Render for Workspace {
                                 };
                                 let cf = t.cancel_flag.clone();
                                 let is_running = t.state == TransferState::Running;
+                                let is_done_local = t.state == TransferState::Done;
+                                let open_path = t.local_path.clone();
+                                let open_ws = ws_entity.clone();
                                 let bar_color = match t.state {
                                     TransferState::Done => theme::ready(),
                                     TransferState::Failed | TransferState::Cancelled => theme::danger(),
@@ -7679,6 +7928,30 @@ impl Render for Workspace {
                                                             },
                                                         )
                                                         .child("Cancel"),
+                                                )
+                                            })
+                                            .when(is_done_local, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px(theme::s(7.0))
+                                                        .py(theme::s(1.5))
+                                                        .rounded(theme::s(4.0))
+                                                        .bg(theme::ready_tint())
+                                                        .text_size(theme::st(10.0))
+                                                        .text_color(theme::ready())
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            move |_, _, cx| {
+                                                                if let Err(e) = updater::open_local_path(&open_path) {
+                                                                    let msg = e.to_string();
+                                                                    open_ws.update(cx, |ws, cx| {
+                                                                        ws.show_toast(format!("Failed to open: {msg}"), true, cx);
+                                                                    });
+                                                                }
+                                                            },
+                                                        )
+                                                        .child("Open"),
                                                 )
                                             }),
                                     )
@@ -8133,6 +8406,37 @@ fn resolve_hint_path(workdir: &str, raw: &str, tree_root: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), clean_raw)
 }
 
+fn local_existing_path(raw: &str) -> Option<PathBuf> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = clean
+        .strip_prefix("~/")
+        .or_else(|| clean.strip_prefix("~\\"))
+    {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()?;
+        PathBuf::from(home).join(rest)
+    } else {
+        PathBuf::from(clean)
+    };
+    candidate.exists().then_some(candidate)
+}
+
+fn should_open_on_pc_by_ext(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "pdf" | "html"
+            | "htm" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "zip" | "tar"
+            | "gz" | "exe" | "dmg" | "deb" | "mp4" | "mov" | "mp3" | "wav" | "csv"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8228,5 +8532,8 @@ mod tests {
             resolve_hint_path("/root/srv", "/etc/hosts", "/root/srv"),
             "/etc/hosts"
         );
+        assert!(should_open_on_pc_by_ext("/tmp/clip.png"));
+        assert!(should_open_on_pc_by_ext("report.PDF"));
+        assert!(!should_open_on_pc_by_ext("src/main.rs"));
     }
 }
