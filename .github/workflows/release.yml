@@ -45,7 +45,7 @@ jobs:
           ### 1-Click Installers (Desktop + CLI included)
           - **Windows (x64):** Download **\`SRV-Desktop-Setup-x64.exe\`** and run — installs \`SRV\` with Desktop & Start Menu icons and adds \`srv\` to PATH (no admin required).
           - **Linux (Ubuntu / Debian / Mint):** Download **\`SRV-Desktop-linux-amd64.deb\`** and double-click (or \`sudo apt install ./SRV-Desktop-linux-amd64.deb\`).
-          - **Linux / macOS (1-line script):**
+          - **Linux (1-line script):**
             \`\`\`sh
             curl -fsSL https://github.com/MiracleWeb3/srv/releases/latest/download/install.sh | sh
             \`\`\`
@@ -53,13 +53,12 @@ jobs:
             \`\`\`powershell
             irm https://github.com/MiracleWeb3/srv/releases/latest/download/install.ps1 | iex
             \`\`\`
-          - **macOS (Apple Silicon):** Download **\`SRV-Desktop-macos-arm64.dmg\`** and drag **SRV.app** to Applications.
 
           ### What's Included
           - Clean VS Code workbench with draggable tabs, side-by-side Code & Agent split, draggable Explorer docking, and 60fps resize splitters
           - 1-click clickable file links & URLs in Terminal (OSC 8 `file://`, underlined & wrapped paths, live session dir + Explorer fallback) and native GPU image/SVG preview right inside File View (zero unnecessary PC downloads; `Shift+Click` opens on PC)
           - 1-click Auto-Updater right in the titlebar & status bar with fast `latest.json` Mirror+GitHub racing, inline live progress/speed, SHA-256 verification, cross-OS relaunch, and 2s cancellable auto-restart
-          - Native app icons on Linux, Windows (\`.ico\` + Inno Setup), and macOS (\`.icns\` + `.dmg`)
+          - Native app icons on Linux and Windows (\`.ico\` + Inno Setup)
           - Full horizontal + vertical code editor scrolling with live agent diff gutter & follow mode
           EOF
 
@@ -109,12 +108,6 @@ jobs:
             cli_asset: srv-linux-amd64
             goos: linux
             goarch: amd64
-          - os: macos-latest
-            triple: aarch64-apple-darwin
-            asset: srv-desktop-darwin-arm64
-            cli_asset: srv-darwin-arm64
-            goos: darwin
-            goarch: arm64
           - os: windows-latest
             triple: x86_64-pc-windows-msvc
             asset: srv-desktop-windows-amd64.exe
@@ -212,28 +205,6 @@ jobs:
             Start-Sleep -Seconds 3
           }
           if (-not $ok) { throw "gh release upload failed after retries" }
-      - name: Package & upload macOS binary + .dmg installer
-        if: matrix.os == 'macos-latest'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare-release.outputs.release_tag }}
-          VER: ${{ needs.prepare-release.outputs.app_version }}
-        run: |
-          cp "desktop/target/${{ matrix.triple }}/release/srv-desktop" "dist/${{ matrix.asset }}"
-          chmod +x "dist/${{ matrix.asset }}" "dist/${{ matrix.cli_asset }}"
-          ./packaging/macos/build-dmg.sh "$VER" "dist/${{ matrix.asset }}" "dist/${{ matrix.cli_asset }}" "dist/SRV-Desktop-macos-arm64.dmg"
-          (cd dist && shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256" && shasum -a 256 "SRV-Desktop-macos-arm64.dmg" > "SRV-Desktop-macos-arm64.dmg.sha256")
-          ok=0
-          for attempt in 1 2 3; do
-            if gh release upload "$TAG" \
-              "dist/${{ matrix.asset }}" \
-              "dist/${{ matrix.asset }}.sha256" \
-              "dist/SRV-Desktop-macos-arm64.dmg" \
-              "dist/SRV-Desktop-macos-arm64.dmg.sha256" \
-              --clobber; then ok=1; break; fi
-            sleep 3
-          done
-          [ "$ok" = "1" ]
 
   publish-manifest:
     needs: [prepare-release, release-cli, release-desktop]
