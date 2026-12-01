@@ -352,6 +352,8 @@ pub struct Workspace {
     settings: DesktopSettings,
     settings_path: PathBuf,
     settings_tab: SettingsTab,
+    settings_tab_anim_seq: u64,
+    settings_tab_dir: i8,
     settings_download_input: Entity<TextInput>,
     settings_mirror_input: Entity<TextInput>,
     transfers: Vec<TransferItem>,
@@ -614,6 +616,8 @@ impl Workspace {
             settings: desktop_settings,
             settings_path,
             settings_tab: SettingsTab::All,
+            settings_tab_anim_seq: 0,
+            settings_tab_dir: 1,
             settings_download_input,
             settings_mirror_input,
             transfers: Vec::new(),
@@ -1461,11 +1465,25 @@ impl Workspace {
     ) {
         match act {
             SettingsAction::SelectTab(tab) => {
-                self.settings_tab = tab;
-                cx.notify();
+                if self.settings_tab != tab {
+                    self.settings_tab_dir = if tab.index() >= self.settings_tab.index() {
+                        1
+                    } else {
+                        -1
+                    };
+                    self.settings_tab = tab;
+                    self.settings_tab_anim_seq = self.settings_tab_anim_seq.wrapping_add(1);
+                    cx.notify();
+                }
                 return;
             }
-            SettingsAction::SetTheme(t) => self.settings.theme = t,
+            SettingsAction::SetTheme(t) => {
+                if self.settings.theme != t {
+                    self.settings.theme = t;
+                    self.settings_tab_anim_seq = self.settings_tab_anim_seq.wrapping_add(1);
+                    self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+                }
+            }
             SettingsAction::UiScaleDelta(d) => self.settings.ui_scale += d,
             SettingsAction::UiScaleReset => self.settings.ui_scale = 0.92,
             SettingsAction::TerminalSizeDelta(d) => self.settings.terminal_font_size += d,
@@ -6049,7 +6067,6 @@ impl Workspace {
                                         .absolute()
                                         .top_0()
                                         .left_0()
-                                        .right_0()
                                         .h(px(2.0))
                                         .bg(if is_focused_group {
                                             theme::accent()
@@ -6060,9 +6077,12 @@ impl Workspace {
                                             SharedString::from(format!(
                                                 "tab-bar-{slot}-{idx}-{tab_seq}"
                                             )),
-                                            Animation::new(Duration::from_millis(160))
+                                            Animation::new(Duration::from_millis(185))
                                                 .with_easing(theme::ease_out_cubic),
-                                            |bar, d| bar.opacity(0.2 + 0.8 * d),
+                                            |bar, d| {
+                                                bar.w(relative(0.25 + 0.75 * d))
+                                                    .opacity(0.2 + 0.8 * d)
+                                            },
                                         ),
                                 )
                             })
@@ -6970,8 +6990,8 @@ impl Workspace {
             )
             .with_animation(
                 SharedString::from(format!("comp-anim-{}", self.composer_anim_seq)),
-                Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
-                |el, d| el.opacity(0.35 + 0.65 * d),
+                Animation::new(Duration::from_millis(180)).with_easing(theme::ease_out_cubic),
+                |el, d| el.opacity(0.18 + 0.82 * d).pt(px((1.0 - d) * 6.0)),
             )
     }
 
@@ -8116,9 +8136,9 @@ impl Render for Workspace {
                         .child(inner)
                         .with_animation(
                             SharedString::from(format!("sb-fade-{seq}")),
-                            Animation::new(Duration::from_millis(120))
+                            Animation::new(Duration::from_millis(175))
                                 .with_easing(theme::ease_out_cubic),
-                            move |el, d| el.opacity(0.45 + 0.55 * d),
+                            move |el, d| el.opacity(0.20 + 0.80 * d),
                         )
                         .into_any_element(),
                 )
@@ -8150,6 +8170,8 @@ impl Render for Workspace {
             settings_view::render_settings_view(
                 &self.settings,
                 self.settings_tab,
+                self.settings_tab_anim_seq,
+                self.settings_tab_dir,
                 &self.update_status,
                 &agent_choices,
                 &self.settings_download_input,
@@ -8773,8 +8795,8 @@ impl Render for Workspace {
             main_stage_dock
                 .with_animation(
                     SharedString::from(format!("main-view-{view_seq}")),
-                    Animation::new(Duration::from_millis(110)).with_easing(theme::ease_out_cubic),
-                    |el, d| el.opacity(0.55 + 0.45 * d),
+                    Animation::new(Duration::from_millis(185)).with_easing(theme::ease_out_cubic),
+                    |el, d| el.opacity(0.18 + 0.82 * d).pt(px((1.0 - d) * 6.0)),
                 )
                 .into_any_element()
         };

@@ -1,4 +1,8 @@
-use gpui::{div, prelude::*, relative, rgb, AnyElement, Entity, MouseButton, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, relative, rgb, Animation, AnimationExt, AnyElement, Entity, MouseButton,
+    SharedString, Window,
+};
+use std::time::Duration;
 
 use crate::icons;
 use crate::settings::DesktopSettings;
@@ -20,6 +24,18 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
+    pub fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Appearance => 1,
+            Self::Workbench => 2,
+            Self::Terminal => 3,
+            Self::Editor => 4,
+            Self::Transfers => 5,
+            Self::Updates => 6,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::All => "All",
@@ -30,10 +46,6 @@ impl SettingsTab {
             Self::Transfers => "Transfers",
             Self::Updates => "Updates & About",
         }
-    }
-
-    fn shows(self, section: SettingsTab) -> bool {
-        self == Self::All || self == section
     }
 }
 
@@ -102,6 +114,8 @@ pub enum SettingsAction {
 pub fn render_settings_view(
     settings: &DesktopSettings,
     active_tab: SettingsTab,
+    tab_anim_seq: u64,
+    tab_anim_dir: i8,
     update_status: &UpdateStatus,
     agent_choices: &[(String, String)],
     download_input: &Entity<TextInput>,
@@ -119,498 +133,670 @@ pub fn render_settings_view(
         default_agent_opts.push((id.clone(), name.clone()));
     }
 
-    let mut body = div()
-        .id("settings-scroll")
-        .flex_1()
-        .overflow_y_scroll()
-        .px(theme::s(28.0))
-        .py(theme::s(20.0))
-        .flex()
-        .flex_col()
-        .gap(theme::s(18.0));
+    let make_theme_card = || {
+        section_block(
+            "Color Theme",
+            "Instantly switches UI chrome, code editor syntax, and terminal ANSI palette with zero restart.",
+            vec![render_theme_grid(active_theme, on_action.clone())],
+        )
+        .into_any_element()
+    };
 
-    if active_tab.shows(SettingsTab::Appearance) {
-        body = body
-            .child(section_block(
-                "Color Theme",
-                "Instantly switches UI chrome, code editor syntax, and terminal ANSI palette with zero restart.",
-                vec![render_theme_grid(active_theme, on_action.clone())],
-            ))
-            .child(section_block(
-                "Typography & UI Scale",
-                "UI Scale resizes the entire workbench chrome uniformly. Terminal and Code Editor fonts remain independent.",
-                vec![
-                    stepper_row(
-                        "UI Scale",
-                        "Scales title bar, activity bar, sidebar, file tree, tabs, status bar, and modals",
-                        format!("{}%", (settings.ui_scale * 100.0).round() as i32),
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::UiScaleDelta(-0.05), w, cx)
-                        },
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::UiScaleDelta(0.05), w, cx)
-                        },
-                        Some({
-                            let cb = on_action.clone();
-                            Box::new(move |w, cx| cb(SettingsAction::UiScaleReset, w, cx))
-                        }),
-                    ),
-                    stepper_row(
-                        "Terminal Font Size",
-                        "Font size for remote PTY terminal sessions (Ctrl+=/-)",
-                        format!("{:.1} px", settings.terminal_font_size),
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::TerminalSizeDelta(-0.5), w, cx)
-                        },
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::TerminalSizeDelta(0.5), w, cx)
-                        },
-                        None,
-                    ),
-                    stepper_row(
-                        "Terminal Line Height",
-                        "Vertical row spacing multiplier in terminal panes",
-                        format!("{:.2}x", settings.terminal_line_height),
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::TerminalLineHeightDelta(-0.05), w, cx)
-                        },
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::TerminalLineHeightDelta(0.05), w, cx)
-                        },
-                        Some({
-                            let cb = on_action.clone();
-                            Box::new(move |w, cx| cb(SettingsAction::TerminalLineHeightReset, w, cx))
-                        }),
-                    ),
-                    stepper_row(
-                        "Code Editor Font Size",
-                        "Font size for live file editor tabs",
-                        format!("{:.1} px", settings.editor_font_size),
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::EditorSizeDelta(-0.5), w, cx)
-                        },
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::EditorSizeDelta(0.5), w, cx)
-                        },
-                        None,
-                    ),
-                    stepper_row(
-                        "Code Editor Line Height",
-                        "Vertical row spacing multiplier in live code editor tabs",
-                        format!("{:.2}x", settings.editor_line_height),
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::EditorLineHeightDelta(-0.05), w, cx)
-                        },
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::EditorLineHeightDelta(0.05), w, cx)
-                        },
-                        Some({
-                            let cb = on_action.clone();
-                            Box::new(move |w, cx| cb(SettingsAction::EditorLineHeightReset, w, cx))
-                        }),
-                    ),
-                    choice_row(
-                        "Terminal Font Family",
-                        &settings.terminal_font_family,
-                        if cfg!(windows) {
-                            &[
-                                ("Cascadia Mono", "Cascadia Mono"),
-                                ("Consolas", "Consolas"),
-                                ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-                                ("Fira Code", "FiraCode Nerd Font Mono"),
-                                ("Monocraft", "Monocraft"),
-                            ]
-                        } else {
-                            &[
-                                ("SF Mono", "SFMono Nerd Font"),
-                                ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-                                ("Fira Code", "FiraCode Nerd Font Mono"),
-                                ("Menlo", "Menlo"),
-                                ("Monocraft", "Monocraft"),
-                            ]
-                        },
-                        {
-                            let cb = on_action.clone();
-                            move |val, w, cx| cb(SettingsAction::SetTerminalFont(val), w, cx)
-                        },
-                    ),
-                    choice_row(
-                        "Code Editor Font Family",
-                        &settings.editor_font_family,
-                        if cfg!(windows) {
-                            &[
-                                ("Cascadia Mono", "Cascadia Mono"),
-                                ("Consolas", "Consolas"),
-                                ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-                                ("Fira Code", "FiraCode Nerd Font Mono"),
-                                ("Monocraft", "Monocraft"),
-                            ]
-                        } else {
-                            &[
-                                ("Monocraft", "Monocraft"),
-                                ("SF Mono", "SFMono Nerd Font"),
-                                ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-                                ("Fira Code", "FiraCode Nerd Font Mono"),
-                                ("Menlo", "Menlo"),
-                            ]
-                        },
-                        {
-                            let cb = on_action.clone();
-                            move |val, w, cx| cb(SettingsAction::SetEditorFont(val), w, cx)
-                        },
-                    ),
-                    choice_row(
-                        "UI Font Family",
-                        &settings.ui_font_family,
-                        if cfg!(windows) {
-                            &[("Segoe UI", "Segoe UI"), ("Inter", "Inter")]
-                        } else {
-                            &[("Inter", "Inter"), ("SF Pro Text", "SF Pro Text")]
-                        },
-                        {
-                            let cb = on_action.clone();
-                            move |val, w, cx| cb(SettingsAction::SetUiFont(val), w, cx)
-                        },
-                    ),
-                ],
-            ));
-    }
+    let make_scale_rows = || {
+        vec![
+            stepper_row(
+                "UI Scale",
+                "Scales title bar, activity bar, sidebar, file tree, tabs, status bar, and modals",
+                format!("{}%", (settings.ui_scale * 100.0).round() as i32),
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::UiScaleDelta(-0.05), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::UiScaleDelta(0.05), w, cx)
+                },
+                Some({
+                    let cb = on_action.clone();
+                    Box::new(move |w, cx| cb(SettingsAction::UiScaleReset, w, cx))
+                }),
+            ),
+            stepper_row(
+                "Terminal Font Size",
+                "Font size for remote PTY terminal sessions (Ctrl+=/-)",
+                format!("{:.1} px", settings.terminal_font_size),
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TerminalSizeDelta(-0.5), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TerminalSizeDelta(0.5), w, cx)
+                },
+                None,
+            ),
+            stepper_row(
+                "Terminal Line Height",
+                "Vertical row spacing multiplier in terminal panes",
+                format!("{:.2}x", settings.terminal_line_height),
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TerminalLineHeightDelta(-0.05), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TerminalLineHeightDelta(0.05), w, cx)
+                },
+                Some({
+                    let cb = on_action.clone();
+                    Box::new(move |w, cx| cb(SettingsAction::TerminalLineHeightReset, w, cx))
+                }),
+            ),
+            stepper_row(
+                "Code Editor Font Size",
+                "Font size for live file editor tabs",
+                format!("{:.1} px", settings.editor_font_size),
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::EditorSizeDelta(-0.5), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::EditorSizeDelta(0.5), w, cx)
+                },
+                None,
+            ),
+            stepper_row(
+                "Code Editor Line Height",
+                "Vertical row spacing multiplier in live code editor tabs",
+                format!("{:.2}x", settings.editor_line_height),
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::EditorLineHeightDelta(-0.05), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::EditorLineHeightDelta(0.05), w, cx)
+                },
+                Some({
+                    let cb = on_action.clone();
+                    Box::new(move |w, cx| cb(SettingsAction::EditorLineHeightReset, w, cx))
+                }),
+            ),
+        ]
+    };
 
-    if active_tab.shows(SettingsTab::Workbench) {
-        body = body
-            .child(section_block(
-                "Workbench & Layout",
-                "Control Explorer docking, split arrangement, session startup, and desktop notifications.",
-                vec![
-                    choice_row(
-                        "Explorer Sidebar Side",
-                        if settings.sidebar_right { "right" } else { "left" },
-                        &[("Left", "left"), ("Right", "right")],
-                        {
-                            let cb = on_action.clone();
-                            let is_right = settings.sidebar_right;
-                            move |val, w, cx| {
-                                let want_right = val == "right";
-                                if want_right != is_right {
-                                    cb(SettingsAction::ToggleSidebarRight, w, cx);
-                                }
-                            }
-                        },
-                    ),
-                    choice_row(
-                        "Split Pane Arrangement",
-                        if settings.swap_blocks { "agent-left" } else { "code-left" },
-                        &[("Code | Agent", "code-left"), ("Agent | Code", "agent-left")],
-                        {
-                            let cb = on_action.clone();
-                            let swapped = settings.swap_blocks;
-                            move |val, w, cx| {
-                                let want_swap = val == "agent-left";
-                                if want_swap != swapped {
-                                    cb(SettingsAction::ToggleSwapBlocks, w, cx);
-                                }
-                            }
-                        },
-                    ),
-                    toggle_row(
-                        "Show File Tree in Left Explorer",
-                        "Automatically loads the active server/session directory on startup",
-                        settings.show_files_in_explorer,
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::ToggleShowFilesInExplorer, w, cx)
-                        },
-                    ),
-                    toggle_row(
-                        "Auto-Open First Session on Launch",
-                        "Opens the first live session automatically once per server connection",
-                        settings.auto_open_session,
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::ToggleAutoOpenSession, w, cx)
-                        },
-                    ),
-                    toggle_row(
-                        "Desktop Notifications (Waiting Agent)",
-                        "Shows an OS desktop notification when an agent waits for your prompt",
-                        settings.notify_on_waiting,
-                        {
-                            let cb = on_action.clone();
-                            move |w, cx| cb(SettingsAction::ToggleNotifyOnWaiting, w, cx)
-                        },
-                    ),
-                    choice_row_owned(
-                        "Default New-Session Agent",
-                        &settings.default_agent,
-                        &default_agent_opts,
-                        {
-                            let cb = on_action.clone();
-                            move |val, w, cx| cb(SettingsAction::SetDefaultAgent(val), w, cx)
-                        },
-                    ),
-                ],
-            ));
-    }
-
-    if active_tab.shows(SettingsTab::Terminal) {
-        body = body.child(section_block(
-            "Terminal & Agent Streaming",
-            "Tune PTY rendering, cursor style, clipboard convenience, predictive echo, and wheel speed.",
-            vec![
-                choice_row(
-                    "Terminal Cursor Shape",
-                    &settings.terminal_cursor_shape,
+    let make_font_rows = || {
+        vec![
+            choice_row(
+                "Terminal Font Family",
+                &settings.terminal_font_family,
+                if cfg!(windows) {
                     &[
-                        ("Auto (App)", "auto"),
-                        ("Block", "block"),
-                        ("Beam |", "beam"),
-                        ("Underline _", "underline"),
-                    ],
-                    {
-                        let cb = on_action.clone();
-                        move |val, w, cx| cb(SettingsAction::SetTerminalCursorShape(val), w, cx)
-                    },
-                ),
-                choice_row(
-                    "Scrollback Buffer (New Tabs)",
-                    &settings.terminal_scrollback.to_string(),
+                        ("Cascadia Mono", "Cascadia Mono"),
+                        ("Consolas", "Consolas"),
+                        ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+                        ("Fira Code", "FiraCode Nerd Font Mono"),
+                        ("Monocraft", "Monocraft"),
+                    ]
+                } else {
                     &[
-                        ("2k lines", "2000"),
-                        ("10k lines", "10000"),
-                        ("25k lines", "25000"),
-                        ("50k lines", "50000"),
-                    ],
-                    {
-                        let cb = on_action.clone();
-                        move |val, w, cx| {
-                            if let Ok(n) = val.parse::<usize>() {
-                                cb(SettingsAction::SetTerminalScrollback(n), w, cx);
-                            }
-                        }
-                    },
-                ),
-                toggle_row(
-                    "Predictive Local Echo",
-                    "Displays typed characters immediately over high-latency links before server confirmation",
-                    settings.predictive_echo,
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::TogglePredictiveEcho, w, cx)
-                    },
-                ),
-                toggle_row(
-                    "Copy Selection on Mouse Release",
-                    "Automatically copies highlighted terminal text to the clipboard when releasing Left click",
-                    settings.copy_on_select,
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::ToggleCopyOnSelect, w, cx)
-                    },
-                ),
-                stepper_row(
-                    "Terminal Scrollback Speed",
-                    "Scroll speed for local terminal history (Agy, shells)",
-                    format!("{}%", (settings.terminal_scroll_speed * 100.0).round() as i32),
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::TerminalScrollDelta(-0.25), w, cx)
-                    },
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::TerminalScrollDelta(0.25), w, cx)
-                    },
-                    Some({
-                        let cb = on_action.clone();
-                        Box::new(move |w, cx| cb(SettingsAction::TerminalScrollReset, w, cx))
-                    }),
-                ),
-                stepper_row(
-                    "TUI Mouse Wheel Speed",
-                    "Wheel sensitivity for mouse-reporting & alt-screen TUIs (Claude Code, OpenCode, Vim, tmux)",
-                    format!("{}%", (settings.tui_wheel_sensitivity * 100.0).round() as i32),
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::TuiWheelDelta(-0.25), w, cx)
-                    },
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::TuiWheelDelta(0.25), w, cx)
-                    },
-                    Some({
-                        let cb = on_action.clone();
-                        Box::new(move |w, cx| cb(SettingsAction::TuiWheelReset, w, cx))
-                    }),
-                ),
-            ],
-        ));
-    }
+                        ("SF Mono", "SFMono Nerd Font"),
+                        ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+                        ("Fira Code", "FiraCode Nerd Font Mono"),
+                        ("Menlo", "Menlo"),
+                        ("Monocraft", "Monocraft"),
+                    ]
+                },
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetTerminalFont(val), w, cx)
+                },
+            ),
+            choice_row(
+                "Code Editor Font Family",
+                &settings.editor_font_family,
+                if cfg!(windows) {
+                    &[
+                        ("Cascadia Mono", "Cascadia Mono"),
+                        ("Consolas", "Consolas"),
+                        ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+                        ("Fira Code", "FiraCode Nerd Font Mono"),
+                        ("Monocraft", "Monocraft"),
+                    ]
+                } else {
+                    &[
+                        ("Monocraft", "Monocraft"),
+                        ("SF Mono", "SFMono Nerd Font"),
+                        ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+                        ("Fira Code", "FiraCode Nerd Font Mono"),
+                        ("Menlo", "Menlo"),
+                    ]
+                },
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetEditorFont(val), w, cx)
+                },
+            ),
+            choice_row(
+                "UI Font Family",
+                &settings.ui_font_family,
+                if cfg!(windows) {
+                    &[("Segoe UI", "Segoe UI"), ("Inter", "Inter")]
+                } else {
+                    &[("Inter", "Inter"), ("SF Pro Text", "SF Pro Text")]
+                },
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetUiFont(val), w, cx)
+                },
+            ),
+        ]
+    };
 
-    if active_tab.shows(SettingsTab::Editor) {
-        body = body.child(section_block(
-            "Code Editor & Live Agent Follow",
-            "Configure live file diff watching, indent width, and code scrolling.",
-            vec![
-                toggle_row(
-                    "Follow Agent Live Edits",
-                    "Automatically opens, scrolls to, and highlights files as your AI agent reads or modifies them",
-                    settings.follow_agent_code,
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::ToggleFollowAgentCode, w, cx)
-                    },
-                ),
-                choice_row(
-                    "Tab Width",
-                    &settings.editor_tab_size.to_string(),
-                    &[("2 spaces", "2"), ("4 spaces", "4"), ("8 spaces", "8")],
-                    {
-                        let cb = on_action.clone();
-                        move |val, w, cx| {
-                            if let Ok(n) = val.parse::<usize>() {
-                                cb(SettingsAction::SetEditorTabSize(n), w, cx);
-                            }
+    let make_wb_layout_rows = || {
+        vec![
+            choice_row(
+                "Explorer Sidebar Side",
+                if settings.sidebar_right { "right" } else { "left" },
+                &[("Left", "left"), ("Right", "right")],
+                {
+                    let cb = on_action.clone();
+                    let is_right = settings.sidebar_right;
+                    move |val, w, cx| {
+                        let want_right = val == "right";
+                        if want_right != is_right {
+                            cb(SettingsAction::ToggleSidebarRight, w, cx);
                         }
-                    },
-                ),
-                stepper_row(
-                    "Code Editor Scroll Speed",
-                    "Vertical and horizontal wheel speed in live code editor tabs",
-                    format!("{}%", (settings.editor_scroll_speed * 100.0).round() as i32),
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::EditorScrollDelta(-0.25), w, cx)
-                    },
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::EditorScrollDelta(0.25), w, cx)
-                    },
-                    Some({
-                        let cb = on_action.clone();
-                        Box::new(move |w, cx| cb(SettingsAction::EditorScrollReset, w, cx))
-                    }),
-                ),
-            ],
-        ));
-    }
+                    }
+                },
+            ),
+            choice_row(
+                "Split Pane Arrangement",
+                if settings.swap_blocks { "agent-left" } else { "code-left" },
+                &[("Code | Agent", "code-left"), ("Agent | Code", "agent-left")],
+                {
+                    let cb = on_action.clone();
+                    let swapped = settings.swap_blocks;
+                    move |val, w, cx| {
+                        let want_swap = val == "agent-left";
+                        if want_swap != swapped {
+                            cb(SettingsAction::ToggleSwapBlocks, w, cx);
+                        }
+                    }
+                },
+            ),
+            toggle_row(
+                "Show File Tree in Explorer",
+                "Automatically syncs and loads the active server/session directory",
+                settings.show_files_in_explorer,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleShowFilesInExplorer, w, cx)
+                },
+            ),
+        ]
+    };
 
-    if active_tab.shows(SettingsTab::Transfers) {
+    let make_wb_session_rows = || {
+        vec![
+            toggle_row(
+                "Auto-Open First Session on Launch",
+                "Opens the first live session automatically once per server connection",
+                settings.auto_open_session,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleAutoOpenSession, w, cx)
+                },
+            ),
+            toggle_row(
+                "Desktop Notifications (Waiting Agent)",
+                "Shows an OS desktop notification when an agent waits for your prompt",
+                settings.notify_on_waiting,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnWaiting, w, cx)
+                },
+            ),
+            choice_row_owned(
+                "Default New-Session Agent",
+                &settings.default_agent,
+                &default_agent_opts,
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetDefaultAgent(val), w, cx)
+                },
+            ),
+        ]
+    };
+
+    let make_term_render_rows = || {
+        vec![
+            choice_row(
+                "Terminal Cursor Shape",
+                &settings.terminal_cursor_shape,
+                &[
+                    ("Auto (App)", "auto"),
+                    ("Block", "block"),
+                    ("Beam |", "beam"),
+                    ("Underline _", "underline"),
+                ],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetTerminalCursorShape(val), w, cx)
+                },
+            ),
+            choice_row(
+                "Scrollback Buffer (New Tabs)",
+                &settings.terminal_scrollback.to_string(),
+                &[
+                    ("2k lines", "2000"),
+                    ("10k lines", "10000"),
+                    ("25k lines", "25000"),
+                    ("50k lines", "50000"),
+                ],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cb(SettingsAction::SetTerminalScrollback(n), w, cx);
+                        }
+                    }
+                },
+            ),
+            toggle_row(
+                "Predictive Local Echo",
+                "Displays typed characters immediately over high-latency links before server confirmation",
+                settings.predictive_echo,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TogglePredictiveEcho, w, cx)
+                },
+            ),
+            toggle_row(
+                "Copy Selection on Mouse Release",
+                "Automatically copies highlighted terminal text to the clipboard when releasing Left click",
+                settings.copy_on_select,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleCopyOnSelect, w, cx)
+                },
+            ),
+        ]
+    };
+
+    let make_term_scroll_rows = || {
+        vec![
+            stepper_row(
+                "Terminal Scrollback Speed",
+                "Scroll speed for local terminal history (Agy, shells)",
+                format!("{}%", (settings.terminal_scroll_speed * 100.0).round() as i32),
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TerminalScrollDelta(-0.25), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TerminalScrollDelta(0.25), w, cx)
+                },
+                Some({
+                    let cb = on_action.clone();
+                    Box::new(move |w, cx| cb(SettingsAction::TerminalScrollReset, w, cx))
+                }),
+            ),
+            stepper_row(
+                "TUI Mouse Wheel Speed",
+                "Wheel sensitivity for mouse-reporting & alt-screen TUIs (Claude Code, OpenCode, Vim, tmux)",
+                format!("{}%", (settings.tui_wheel_sensitivity * 100.0).round() as i32),
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TuiWheelDelta(-0.25), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TuiWheelDelta(0.25), w, cx)
+                },
+                Some({
+                    let cb = on_action.clone();
+                    Box::new(move |w, cx| cb(SettingsAction::TuiWheelReset, w, cx))
+                }),
+            ),
+        ]
+    };
+
+    let make_editor_follow_rows = || {
+        vec![
+            toggle_row(
+                "Follow Agent Live Edits",
+                "Automatically opens, scrolls to, and highlights files as your AI agent reads or modifies them",
+                settings.follow_agent_code,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleFollowAgentCode, w, cx)
+                },
+            ),
+            choice_row(
+                "Tab Width",
+                &settings.editor_tab_size.to_string(),
+                &[("2 spaces", "2"), ("4 spaces", "4"), ("8 spaces", "8")],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cb(SettingsAction::SetEditorTabSize(n), w, cx);
+                        }
+                    }
+                },
+            ),
+        ]
+    };
+
+    let make_editor_scroll_rows = || {
+        vec![stepper_row(
+            "Code Editor Scroll Speed",
+            "Vertical and horizontal wheel speed in live code editor tabs",
+            format!("{}%", (settings.editor_scroll_speed * 100.0).round() as i32),
+            {
+                let cb = on_action.clone();
+                move |w, cx| cb(SettingsAction::EditorScrollDelta(-0.25), w, cx)
+            },
+            {
+                let cb = on_action.clone();
+                move |w, cx| cb(SettingsAction::EditorScrollDelta(0.25), w, cx)
+            },
+            Some({
+                let cb = on_action.clone();
+                Box::new(move |w, cx| cb(SettingsAction::EditorScrollReset, w, cx))
+            }),
+        )]
+    };
+
+    let make_xfer_engine_rows = || {
+        vec![
+            toggle_row(
+                "Direct QUIC/UDP P2P Fast-Path",
+                "Connects directly over UDP (60000-61000) bypassing reverse proxy; auto-falls back to Multi-TCP in <1.2s if UDP is blocked",
+                settings.transfer_quic_p2p,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleQuicP2P, w, cx)
+                },
+            ),
+            choice_row(
+                "Parallel Transfer Streams",
+                &settings.transfer_streams.to_string(),
+                &[("4x", "4"), ("8x", "8"), ("12x", "12"), ("16x", "16")],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cb(SettingsAction::SetTransferStreams(n), w, cx);
+                        }
+                    }
+                },
+            ),
+            choice_row(
+                "Chunk Size",
+                &settings.transfer_chunk_mb.to_string(),
+                &[("1 MiB", "1"), ("2 MiB", "2"), ("4 MiB", "4")],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cb(SettingsAction::SetTransferChunkMb(n), w, cx);
+                        }
+                    }
+                },
+            ),
+        ]
+    };
+
+    let make_xfer_dest_rows = || {
         let cb_dl_apply = on_action.clone();
         let cb_dl_home = on_action.clone();
         let cb_dl_desk = on_action.clone();
-        body = body.child(section_block(
-            "High-Speed File Transfer (Multi-TCP + Direct QUIC P2P)",
-            "Splits files into chunks with work-stealing across parallel sockets, positional pwrite zero-copy I/O, and resume support.",
-            vec![
-                toggle_row(
-                    "Direct QUIC/UDP P2P Fast-Path",
-                    "Connects directly over UDP (60000-61000) bypassing reverse proxy; auto-falls back to Multi-TCP in <1.2s if UDP is blocked",
-                    settings.transfer_quic_p2p,
-                    {
-                        let cb = on_action.clone();
-                        move |w, cx| cb(SettingsAction::ToggleQuicP2P, w, cx)
-                    },
-                ),
-                choice_row(
-                    "Parallel Transfer Streams",
-                    &settings.transfer_streams.to_string(),
-                    &[("4x", "4"), ("8x", "8"), ("12x", "12"), ("16x", "16")],
-                    {
-                        let cb = on_action.clone();
-                        move |val, w, cx| {
-                            if let Ok(n) = val.parse::<usize>() {
-                                cb(SettingsAction::SetTransferStreams(n), w, cx);
-                            }
-                        }
-                    },
-                ),
-                choice_row(
-                    "Chunk Size",
-                    &settings.transfer_chunk_mb.to_string(),
-                    &[("1 MiB", "1"), ("2 MiB", "2"), ("4 MiB", "4")],
-                    {
-                        let cb = on_action.clone();
-                        move |val, w, cx| {
-                            if let Ok(n) = val.parse::<usize>() {
-                                cb(SettingsAction::SetTransferChunkMb(n), w, cx);
-                            }
-                        }
-                    },
-                ),
+        vec![div()
+            .py(theme::s(4.0))
+            .flex()
+            .flex_col()
+            .gap(theme::s(8.0))
+            .child(
                 div()
-                    .py(theme::s(6.0))
                     .flex()
-                    .flex_col()
-                    .gap(theme::s(8.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(10.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(theme::s(10.0))
+                            .flex_col()
+                            .gap(theme::s(2.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(theme::s(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(theme::st(12.5))
-                                            .text_color(theme::ink_primary())
-                                            .child("Download Folder"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme::st(11.0))
-                                            .text_color(theme::ink_muted())
-                                            .child("Supports ~, %USERPROFILE%, or full local paths; press Enter or click Save"),
-                                    ),
+                                    .text_size(theme::st(12.5))
+                                    .text_color(theme::ink_primary())
+                                    .child("Download Folder"),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme::s(5.0))
-                                    .child(small_btn("dl-preset-downloads", "~/Downloads", move |w, cx| {
-                                        cb_dl_home(SettingsAction::SetDownloadDirPreset("~/Downloads".into()), w, cx);
-                                    }))
-                                    .child(small_btn("dl-preset-desktop", "~/Desktop", move |w, cx| {
-                                        cb_dl_desk(SettingsAction::SetDownloadDirPreset("~/Desktop".into()), w, cx);
-                                    })),
+                                    .text_size(theme::st(11.0))
+                                    .text_color(theme::ink_muted())
+                                    .child("Supports ~, %USERPROFILE%, or full local paths; press Enter or Save"),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(theme::s(8.0))
-                            .child(div().flex_1().child(download_input.clone()))
-                            .child(small_btn("dl-dir-apply", "Save Path", move |w, cx| {
-                                cb_dl_apply(SettingsAction::ApplyDownloadDir, w, cx);
+                            .gap(theme::s(5.0))
+                            .child(small_btn("dl-preset-downloads", "~/Downloads", move |w, cx| {
+                                cb_dl_home(SettingsAction::SetDownloadDirPreset("~/Downloads".into()), w, cx);
+                            }))
+                            .child(small_btn("dl-preset-desktop", "~/Desktop", move |w, cx| {
+                                cb_dl_desk(SettingsAction::SetDownloadDirPreset("~/Desktop".into()), w, cx);
                             })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(8.0))
+                    .child(div().flex_1().min_w_0().child(download_input.clone()))
+                    .child(small_btn("dl-dir-apply", "Save Path", move |w, cx| {
+                        cb_dl_apply(SettingsAction::ApplyDownloadDir, w, cx);
+                    })),
+            )
+            .into_any_element()]
+    };
+
+    let mut content = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(theme::s(16.0));
+
+    match active_tab {
+        SettingsTab::All => {
+            let mut typo_rows = make_scale_rows();
+            typo_rows.extend(make_font_rows());
+            let mut wb_rows = make_wb_layout_rows();
+            wb_rows.extend(make_wb_session_rows());
+            let mut term_rows = make_term_render_rows();
+            term_rows.extend(make_term_scroll_rows());
+            let mut ed_rows = make_editor_follow_rows();
+            ed_rows.extend(make_editor_scroll_rows());
+            let mut xfer_rows = make_xfer_engine_rows();
+            xfer_rows.extend(make_xfer_dest_rows());
+
+            content = content
+                .child(make_theme_card())
+                .child(two_col_row(
+                    section_block(
+                        "Typography & UI Scale",
+                        "UI Scale resizes the entire workbench chrome uniformly. Terminal and Editor fonts stay independent.",
+                        typo_rows,
                     )
                     .into_any_element(),
-            ],
-        ));
+                    section_block(
+                        "Workbench & Layout",
+                        "Control Explorer docking, split arrangement, session startup, and desktop notifications.",
+                        wb_rows,
+                    )
+                    .into_any_element(),
+                ))
+                .child(two_col_row(
+                    section_block(
+                        "Terminal & Agent Streaming",
+                        "Tune PTY rendering, cursor style, clipboard convenience, predictive echo, and wheel speed.",
+                        term_rows,
+                    )
+                    .into_any_element(),
+                    section_block(
+                        "Code Editor & Live Agent Follow",
+                        "Configure live file diff watching, indent width, and code scrolling.",
+                        ed_rows,
+                    )
+                    .into_any_element(),
+                ))
+                .child(two_col_row(
+                    section_block(
+                        "High-Speed File Transfer (Multi-TCP + QUIC P2P)",
+                        "Splits files into chunks across parallel sockets with zero-copy pwrite I/O and resume.",
+                        xfer_rows,
+                    )
+                    .into_any_element(),
+                    render_updates_section(
+                        settings,
+                        update_status,
+                        mirror_input,
+                        on_action.clone(),
+                    ),
+                ));
+        }
+        SettingsTab::Appearance => {
+            content = content.child(make_theme_card()).child(two_col_row(
+                section_block(
+                    "Scale & Sizing",
+                    "Resize workbench chrome uniformly while keeping terminal and editor font sizes independent.",
+                    make_scale_rows(),
+                )
+                .into_any_element(),
+                section_block(
+                    "Font Families",
+                    "Select monospace faces for Terminal and Code Editor, plus clean sans-serif for UI chrome.",
+                    make_font_rows(),
+                )
+                .into_any_element(),
+            ));
+        }
+        SettingsTab::Workbench => {
+            content = content.child(two_col_row(
+                section_block(
+                    "Layout & Explorer",
+                    "Control Explorer docking side, Code | Agent split orientation, and file tree sync.",
+                    make_wb_layout_rows(),
+                )
+                .into_any_element(),
+                section_block(
+                    "Sessions & Notifications",
+                    "Configure startup session restore, waiting-agent alerts, and default AI agent.",
+                    make_wb_session_rows(),
+                )
+                .into_any_element(),
+            ));
+        }
+        SettingsTab::Terminal => {
+            content = content.child(two_col_row(
+                section_block(
+                    "Rendering & Clipboard",
+                    "Cursor shape, scrollback history capacity, predictive local echo, and copy-on-select.",
+                    make_term_render_rows(),
+                )
+                .into_any_element(),
+                section_block(
+                    "Scrolling & Wheel Sensitivity",
+                    "Independent speed multipliers for primary terminal scrollback and mouse-reporting TUIs.",
+                    make_term_scroll_rows(),
+                )
+                .into_any_element(),
+            ));
+        }
+        SettingsTab::Editor => {
+            content = content.child(two_col_row(
+                section_block(
+                    "Live Agent Follow & Formatting",
+                    "Automatically track files edited by your AI agent and configure indentation width.",
+                    make_editor_follow_rows(),
+                )
+                .into_any_element(),
+                section_block(
+                    "Scrolling & Navigation",
+                    "Tune vertical and horizontal scroll speed inside File View & Code Editor tabs.",
+                    make_editor_scroll_rows(),
+                )
+                .into_any_element(),
+            ));
+        }
+        SettingsTab::Transfers => {
+            content = content.child(two_col_row(
+                section_block(
+                    "Transfer Engine (Multi-TCP + QUIC P2P)",
+                    "Direct QUIC/UDP fast-path with automatic <1.2s Multi-TCP fallback and work-stealing chunks.",
+                    make_xfer_engine_rows(),
+                )
+                .into_any_element(),
+                section_block(
+                    "Download Destination",
+                    "Choose where explicit PC file downloads are saved (images & code open directly in SRV).",
+                    make_xfer_dest_rows(),
+                )
+                .into_any_element(),
+            ));
+        }
+        SettingsTab::Updates => {
+            let (upd_left, upd_right) = render_updates_split_cards(
+                settings,
+                update_status,
+                mirror_input,
+                on_action.clone(),
+            );
+            content = content.child(two_col_row(upd_left, upd_right));
+        }
     }
 
-    if active_tab.shows(SettingsTab::Updates) {
-        body = body.child(render_updates_section(
-            settings,
-            update_status,
-            mirror_input,
-            on_action.clone(),
-        ));
-    }
+    let animated_content: AnyElement = if tab_anim_seq == 0 {
+        content.into_any_element()
+    } else {
+        content
+            .with_animation(
+                SharedString::from(format!("settings-tab-body-{tab_anim_seq}")),
+                Animation::new(Duration::from_millis(195)).with_easing(theme::ease_out_cubic),
+                move |el, d| {
+                    let shift = px((1.0 - d) * 14.0);
+                    let lift = px((1.0 - d) * 4.0);
+                    let el = el.opacity(0.08 + 0.92 * d).pt(lift);
+                    if tab_anim_dir >= 0 {
+                        el.pl(shift)
+                    } else {
+                        el.pr(shift)
+                    }
+                },
+            )
+            .into_any_element()
+    };
+
+    let body = div()
+        .id("settings-scroll")
+        .flex_1()
+        .w_full()
+        .overflow_y_scroll()
+        .px(theme::s(22.0))
+        .py(theme::s(18.0))
+        .child(animated_content);
 
     div()
         .flex_1()
@@ -744,7 +930,7 @@ pub fn render_settings_view(
                         ),
                 ),
         )
-        // Quick Category Filter Bar
+        // Quick Category Filter Bar with animated active indicator
         .child(
             div()
                 .px(theme::s(18.0))
@@ -759,11 +945,13 @@ pub fn render_settings_view(
                 .children(ALL_SETTINGS_TABS.iter().map(|&tab| {
                     let selected = tab == active_tab;
                     let cb = on_action.clone();
-                    div()
+                    let pill = div()
                         .id(SharedString::from(format!("settings-tab-{}", tab.label())))
-                        .px(theme::s(10.0))
-                        .py(theme::s(4.0))
-                        .rounded(theme::s(6.0))
+                        .relative()
+                        .overflow_hidden()
+                        .px(theme::s(11.0))
+                        .py(theme::s(4.5))
+                        .rounded(theme::s(7.0))
                         .bg(if selected {
                             theme::bg_list_active()
                         } else {
@@ -776,6 +964,7 @@ pub fn render_settings_view(
                             theme::border_subtle()
                         })
                         .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
+                        .active(|s| s.opacity(0.8))
                         .text_size(theme::st(11.5))
                         .font_weight(if selected {
                             gpui::FontWeight::SEMIBOLD
@@ -793,6 +982,42 @@ pub fn render_settings_view(
                             cb(SettingsAction::SelectTab(tab), w, cx);
                         })
                         .child(tab.label())
+                        .when(selected, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .h(px(2.0))
+                                    .bg(theme::accent())
+                                    .with_animation(
+                                        SharedString::from(format!(
+                                            "settings-tab-ind-{}-{tab_anim_seq}",
+                                            tab.index()
+                                        )),
+                                        Animation::new(Duration::from_millis(185))
+                                            .with_easing(theme::ease_out_cubic),
+                                        |bar, d| {
+                                            bar.w(relative(0.2 + 0.8 * d))
+                                                .opacity(0.3 + 0.7 * d)
+                                        },
+                                    ),
+                            )
+                        });
+                    if selected && tab_anim_seq > 0 {
+                        pill.with_animation(
+                            SharedString::from(format!(
+                                "settings-tab-pill-{}-{tab_anim_seq}",
+                                tab.index()
+                            )),
+                            Animation::new(Duration::from_millis(150))
+                                .with_easing(theme::ease_out_cubic),
+                            |el, d| el.opacity(0.72 + 0.28 * d),
+                        )
+                        .into_any_element()
+                    } else {
+                        pill.into_any_element()
+                    }
                 })),
         )
         // Scrollable Settings Body
@@ -800,20 +1025,285 @@ pub fn render_settings_view(
         .into_any_element()
 }
 
-fn render_updates_section(
+fn render_updates_split_cards(
     settings: &DesktopSettings,
     update_status: &UpdateStatus,
     mirror_input: &Entity<TextInput>,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
-) -> AnyElement {
+) -> (AnyElement, AnyElement) {
     let cur_ver = updater::app_version();
     let target = updater::target_label();
     let exe_path = updater::current_exe_display();
     let manual_cmd = updater::manual_update_command();
+    let (status_text, status_color, dl_frac) = format_update_status_line(update_status, cur_ver);
 
-    let (status_text, status_color, dl_frac): (String, gpui::Rgba, Option<f32>) = match update_status {
+    let is_applied = matches!(update_status, UpdateStatus::Applied { .. });
+    let is_busy = update_status.is_busy();
+    let cb_check = on_action.clone();
+    let cb_cancel = on_action.clone();
+    let cb_restart = on_action.clone();
+    let cb_mirror_apply = on_action.clone();
+    let cb_copy_cmd = on_action.clone();
+    let cb_open_rel = on_action.clone();
+
+    let left = section_block(
+        "Installed Version & 1-Click Update",
+        "Fast latest.json racing across Mirror & GitHub with parallel HTTP Range downloads and SHA-256 verification.",
+        vec![
+            div()
+                .p(theme::s(10.0))
+                .rounded(theme::s(8.0))
+                .bg(theme::bg_canvas())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap(theme::s(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s(10.0))
+                        .child(
+                            div()
+                                .text_size(theme::st(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::ink_bright())
+                                .child(SharedString::from(format!("SRV Desktop v{cur_ver}"))),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(10.5))
+                                .text_color(theme::ink_secondary())
+                                .child(SharedString::from(target)),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.5))
+                        .text_color(theme::ink_muted())
+                        .child(SharedString::from(format!("Binary: {exe_path}"))),
+                )
+                .into_any_element(),
+            div()
+                .py(theme::s(4.0))
+                .flex()
+                .flex_col()
+                .gap(theme::s(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(theme::st(11.5))
+                                .text_color(status_color)
+                                .child(SharedString::from(status_text)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(6.0))
+                                .when(is_applied, |row| {
+                                    row.child(
+                                        div()
+                                            .id("settings-restart-update-btn")
+                                            .px(theme::s(12.0))
+                                            .py(theme::s(5.0))
+                                            .rounded(theme::s(6.0))
+                                            .bg(theme::btn_primary_bg())
+                                            .hover(|st| st.bg(theme::btn_primary_hover()))
+                                            .active(|s| s.opacity(0.75))
+                                            .text_size(theme::st(11.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::btn_primary_fg())
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                cb_restart(SettingsAction::RestartForUpdate, w, cx);
+                                            })
+                                            .child("Restart to Apply"),
+                                    )
+                                })
+                                .when(is_busy, |row| {
+                                    row.child(small_btn(
+                                        "settings-cancel-update-btn",
+                                        "Cancel",
+                                        move |w, cx| cb_cancel(SettingsAction::CancelUpdate, w, cx),
+                                    ))
+                                })
+                                .when(!is_busy, |row| {
+                                    row.child(
+                                        div()
+                                            .id("settings-check-update-btn")
+                                            .px(theme::s(12.0))
+                                            .py(theme::s(5.0))
+                                            .rounded(theme::s(6.0))
+                                            .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(theme::border_strong())
+                                            .hover(|st| {
+                                                st.bg(theme::bg_input_hover())
+                                                    .text_color(theme::ink_bright())
+                                            })
+                                            .active(|s| s.opacity(0.75))
+                                            .text_size(theme::st(11.5))
+                                            .text_color(theme::ink_primary())
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                cb_check(SettingsAction::CheckForUpdates, w, cx);
+                                            })
+                                            .child("Check & Update"),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(dl_frac, |el, frac| {
+                    el.child(
+                        div()
+                            .h(theme::s(6.0))
+                            .w_full()
+                            .rounded(theme::s(3.0))
+                            .bg(theme::bg_canvas())
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(frac))
+                                    .rounded(theme::s(3.0))
+                                    .bg(theme::accent()),
+                            ),
+                    )
+                })
+                .into_any_element(),
+            toggle_row(
+                "Auto-update on startup",
+                "Checks in the background on launch and every 4 hours, replacing the binary atomically",
+                settings.auto_update,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleAutoUpdate, w, cx)
+                },
+            ),
+        ],
+    )
+    .into_any_element();
+
+    let right = section_block(
+        "Update Source & Manual Fallback",
+        "Choose Mirror vs GitHub priority, configure a custom release mirror, or copy the 1-line installer.",
+        vec![
+            choice_row(
+                "Update Source Priority",
+                &settings.update_source,
+                &[
+                    ("Auto (Mirror + GitHub)", "auto"),
+                    ("Mirror First", "mirror"),
+                    ("GitHub Direct", "github"),
+                ],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetUpdateSource(val), w, cx)
+                },
+            ),
+            div()
+                .py(theme::s(4.0))
+                .flex()
+                .flex_col()
+                .gap(theme::s(6.0))
+                .child(
+                    div()
+                        .text_size(theme::st(11.5))
+                        .text_color(theme::ink_secondary())
+                        .child("Custom Mirror URL (optional override, leave empty for default)"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(8.0))
+                        .child(div().flex_1().min_w_0().child(mirror_input.clone()))
+                        .child(small_btn("mirror-url-apply", "Save URL", move |w, cx| {
+                            cb_mirror_apply(SettingsAction::ApplyCustomReleaseUrl, w, cx);
+                        })),
+                )
+                .into_any_element(),
+            div()
+                .p(theme::s(10.0))
+                .rounded(theme::s(8.0))
+                .bg(theme::bg_canvas())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap(theme::s(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s(8.0))
+                        .child(
+                            div()
+                                .text_size(theme::st(11.0))
+                                .text_color(theme::ink_secondary())
+                                .child("Manual 1-line update / installer fallback:"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(6.0))
+                                .child(small_btn(
+                                    "settings-copy-manual-cmd",
+                                    "Copy Command",
+                                    move |w, cx| {
+                                        cb_copy_cmd(SettingsAction::CopyManualUpdateCmd, w, cx)
+                                    },
+                                ))
+                                .child(small_btn(
+                                    "settings-open-releases",
+                                    "Open Releases",
+                                    move |w, cx| {
+                                        cb_open_rel(SettingsAction::OpenReleasesPage, w, cx)
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.5))
+                        .text_color(theme::ink_muted())
+                        .child(SharedString::from(manual_cmd)),
+                )
+                .into_any_element(),
+        ],
+    )
+    .into_any_element();
+
+    (left, right)
+}
+
+fn format_update_status_line(
+    update_status: &UpdateStatus,
+    cur_ver: &str,
+) -> (String, gpui::Rgba, Option<f32>) {
+    match update_status {
         UpdateStatus::Idle => (
-            "Ready — checks Mirror & GitHub Releases with multi-stream SHA-256 verification".to_string(),
+            "Ready — checks Mirror & GitHub Releases with multi-stream SHA-256 verification"
+                .to_string(),
             theme::ink_muted(),
             None,
         ),
@@ -884,7 +1374,20 @@ fn render_updates_section(
             (format!("{ver_tag}{message}"), theme::waiting(), None)
         }
         UpdateStatus::Error(e) => (format!("Update check failed: {e}"), theme::danger(), None),
-    };
+    }
+}
+
+fn render_updates_section(
+    settings: &DesktopSettings,
+    update_status: &UpdateStatus,
+    mirror_input: &Entity<TextInput>,
+    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> AnyElement {
+    let cur_ver = updater::app_version();
+    let target = updater::target_label();
+    let exe_path = updater::current_exe_display();
+    let manual_cmd = updater::manual_update_command();
+    let (status_text, status_color, dl_frac) = format_update_status_line(update_status, cur_ver);
 
     let is_applied = matches!(update_status, UpdateStatus::Applied { .. });
     let is_busy = update_status.is_busy();
@@ -1161,9 +1664,9 @@ fn render_theme_grid(
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
     let mut rows = Vec::new();
-    for pair in ALL_THEMES.chunks(2) {
-        let mut row = div().flex().gap(theme::s(10.0));
-        for meta in pair {
+    for group in ALL_THEMES.chunks(3) {
+        let mut row = div().w_full().flex().gap(theme::s(10.0));
+        for meta in group {
             let is_sel = meta.id == active;
             let p = theme::palette_for(meta.id);
             let cb = on_action.clone();
@@ -1393,13 +1896,25 @@ fn swatch_dot(hex: u32, border: u32) -> impl IntoElement {
         .border_color(rgb(border))
 }
 
+fn two_col_row(left: AnyElement, right: AnyElement) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap(theme::s(16.0))
+        .child(div().flex_1().min_w_0().child(left))
+        .child(div().flex_1().min_w_0().child(right))
+        .into_any_element()
+}
+
 fn section_block(
     title: &'static str,
     desc: &'static str,
     rows: Vec<AnyElement>,
 ) -> impl IntoElement {
     div()
-        .max_w(theme::s(820.0))
+        .w_full()
+        .min_w_0()
         .p(theme::s(16.0))
         .rounded(theme::s(10.0))
         .bg(theme::bg_rail())
@@ -1450,6 +1965,7 @@ fn stepper_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(theme::s(2.0))
@@ -1468,6 +1984,7 @@ fn stepper_row(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(theme::s(6.0))
@@ -1549,14 +2066,17 @@ fn choice_row_owned(
         .gap(theme::s(12.0))
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(theme::st(12.5))
                 .text_color(theme::ink_primary())
                 .child(label),
         )
         .child(
             div()
+                .min_w_0()
                 .flex()
                 .flex_wrap()
+                .justify_end()
                 .gap(theme::s(5.0))
                 .children(options.iter().map(|(val, title)| {
                     let active = cur == *val;
@@ -1618,6 +2138,7 @@ fn toggle_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(theme::s(2.0))
@@ -1637,6 +2158,7 @@ fn toggle_row(
         .child(
             div()
                 .id(SharedString::from(format!("toggle-{label}")))
+                .flex_shrink_0()
                 .px(theme::s(12.0))
                 .py(theme::s(4.5))
                 .rounded(theme::s(6.0))
