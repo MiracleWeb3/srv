@@ -1,11 +1,12 @@
 #!/bin/sh
 set -eu
 
-install_desktop=true
+install_mode="ask"
 for arg in "$@"; do
     case "$arg" in
-        --desktop) install_desktop=true ;;
-        --cli-only|--no-desktop) install_desktop=false ;;
+        --desktop) install_mode="both" ;;
+        --desktop-only) install_mode="desktop" ;;
+        --cli-only|--no-desktop) install_mode="cli" ;;
     esac
 done
 
@@ -30,17 +31,18 @@ esac
 
 asset="srv-$os-$arch"
 desktop_asset=""
-if "$install_desktop"; then
-    if [ "$os" = "linux" ] && [ "$arch" = "amd64" ]; then
-        desktop_asset="srv-desktop-linux-amd64"
-    elif [ "$os" = "darwin" ] && [ "$arch" = "arm64" ]; then
-        desktop_asset="srv-desktop-darwin-arm64"
-    fi
+if [ "$os" = "linux" ] && [ "$arch" = "amd64" ]; then
+    desktop_asset="srv-desktop-linux-amd64"
+elif [ "$os" = "darwin" ] && [ "$arch" = "arm64" ]; then
+    desktop_asset="srv-desktop-darwin-arm64"
 fi
 
 release="${primary_release%/}"
+cli_installed=false
 desktop_installed=false
 icons_fetched=false
+launch_desktop=false
+chosen_theme=""
 
 icon_png_dir="$HOME/.local/share/icons/hicolor/512x512/apps"
 icon_svg_dir="$HOME/.local/share/icons/hicolor/scalable/apps"
@@ -58,6 +60,7 @@ if command -v python3 >/dev/null 2>&1 && [ "${SRV_PLAIN:-0}" != "1" ]; then
     SRV_PRIMARY="${primary_release%/}" \
     SRV_FALLBACK="${fallback_release%/}" \
     SRV_EXPLICIT="${SRV_RELEASE_URL:+1}" \
+    SRV_INSTALL_MODE="$install_mode" \
     SRV_BIN="$bin" \
     SRV_CLI_ASSET="$asset" \
     SRV_DESKTOP_ASSET="$desktop_asset" \
@@ -69,6 +72,7 @@ if command -v python3 >/dev/null 2>&1 && [ "${SRV_PLAIN:-0}" != "1" ]; then
     python3 - <<'PY_SRV_INSTALLER'
 import concurrent.futures
 import errno
+import getpass
 import hashlib
 import json
 import math
@@ -78,6 +82,7 @@ import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -89,6 +94,7 @@ import tty
 PRIMARY = os.environ["SRV_PRIMARY"]
 FALLBACK = os.environ["SRV_FALLBACK"]
 EXPLICIT = bool(os.environ.get("SRV_EXPLICIT"))
+INSTALL_MODE_ARG = os.environ.get("SRV_INSTALL_MODE", "ask")
 BIN_DIR = os.environ["SRV_BIN"]
 CLI_ASSET = os.environ["SRV_CLI_ASSET"]
 DESKTOP_ASSET = os.environ.get("SRV_DESKTOP_ASSET", "")
@@ -102,6 +108,24 @@ NO_COLOR = bool(os.environ.get("NO_COLOR"))
 CURL_BASE = ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https"]
 BLOCKS = " ▏▎▍▌▋▊▉█"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+GAME_CHOICES = [
+    ("cyber-runner", "◆", "Cyber Runner", "Неоновый спринт, трамплины ▲, комбо · [Space]×2 [↓]"),
+    ("geometry-dash", "■", "Geometry Dash", "Неоновый куб, платформы, орбы ◎, батуты · [Space]"),
+    ("katana-zero", "»", "Katana ZERO", "Слэш катаной, отбивание пуль, Chronos · [Space/↓]"),
+    ("space-blaster", "▲", "Space Blaster", "Аркадный шутер, волны, боссы, Нова · [←/→ Space]"),
+    ("none", "─", "Без игры", "Только быстрая многопоточная загрузка и прогресс"),
+]
+
+THEME_CHOICES = [
+    ("dark-modern", 39, 236, "Dark Modern", "VS Code classic charcoal & azure"),
+    ("deus-ex", 220, 235, "Deus Ex: HR", "Sarif obsidian & cyber-gold HUD"),
+    ("katana-zero", 201, 51, "Katana ZERO", "New Mecca neo-noir cyan & magenta"),
+    ("fallout-nv", 214, 130, "Fallout: New Vegas", "Mojave Pip-Boy 3000 warm amber"),
+    ("black-mesa", 208, 237, "Half-Life: Black Mesa", "HEV Mark IV slate & lambda orange"),
+    ("warm-obsidian", 180, 236, "Warm Obsidian", "Matte charcoal & sandstone, zero blue"),
+    ("skip", 242, 238, "Не запускать сейчас", "Завершить установку и вернуться в терминал"),
+]
 
 active_procs = set()
 procs_lock = threading.Lock()
@@ -137,6 +161,117 @@ def kill_all_procs():
             pass
 
 
+class ArcadeSfx:
+    """Zero-dependency synthesized retro arcade SFX engine with non-blocking playback."""
+
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.player = self._detect_player()
+        self.cache = {}
+        self.last_play = 0.0
+
+    @staticmethod
+    def _detect_player():
+        candidates = (
+            [("afplay", [])] if OS_NAME == "darwin"
+            else [("pw-play", []), ("paplay", []), ("aplay", ["-q"])]
+        )
+        for cmd, args in candidates:
+            if shutil.which(cmd):
+                return (cmd, args)
+        return None
+
+    @staticmethod
+    def _synth(kind):
+        sr = 22050
+        # List of (start_s, dur_s, f0, f1, wave, vol)
+        specs = {
+            "select":  [(0.0, 0.055, 620.0, 820.0, "sin", 0.35)],
+            "jump":    [(0.0, 0.095, 290.0, 680.0, "sq", 0.32)],
+            "boost":   [(0.0, 0.07, 460.0, 740.0, "sin", 0.38), (0.05, 0.13, 740.0, 1180.0, "sin", 0.42)],
+            "coin":    [(0.0, 0.065, 988.0, 988.0, "sin", 0.38), (0.055, 0.14, 1319.0, 1319.0, "sin", 0.42)],
+            "slash":   [(0.0, 0.09, 1100.0, 260.0, "noise_mix", 0.40)],
+            "deflect": [(0.0, 0.06, 1200.0, 1850.0, "sin", 0.46), (0.04, 0.12, 1600.0, 2200.0, "sin", 0.36)],
+            "slowmo":  [(0.0, 0.22, 420.0, 130.0, "sin", 0.44)],
+            "laser":   [(0.0, 0.07, 940.0, 320.0, "sq", 0.26)],
+            "crash":   [(0.0, 0.20, 180.0, 55.0, "noise", 0.46)],
+            "win":     [(0.0, 0.10, 523.25, 523.25, "sin", 0.40), (0.08, 0.11, 659.25, 659.25, "sin", 0.42), (0.16, 0.24, 783.99, 783.99, "sin", 0.46)],
+        }.get(kind, [(0.0, 0.08, 520.0, 680.0, "sin", 0.35)])
+
+        tot = max(s + d for s, d, _, _, _, _ in specs) + 0.01
+        n = int(tot * sr)
+        mix = [0.0] * n
+        phase = 0.0
+        for start, dur, f0, f1, wave, vol in specs:
+            i0 = int(start * sr)
+            ln = max(1, int(dur * sr))
+            for i in range(ln):
+                idx = i0 + i
+                if idx >= n:
+                    break
+                p = i / ln
+                freq = f0 + (f1 - f0) * p
+                phase += 2.0 * math.pi * freq / sr
+                env = min(1.0, i / max(1.0, 0.004 * sr)) * math.exp(-3.8 * p)
+                if wave == "sq":
+                    val = 0.6 if math.sin(phase) >= 0 else -0.6
+                elif wave == "noise":
+                    val = random.uniform(-1.0, 1.0) * 0.75 + 0.25 * math.sin(phase)
+                elif wave == "noise_mix":
+                    val = random.uniform(-0.55, 0.55) + 0.45 * math.sin(phase)
+                else:
+                    val = math.sin(phase) + 0.22 * math.sin(2.0 * phase)
+                mix[idx] += val * env * vol
+
+        pcm = bytearray()
+        for s in mix:
+            v = int(max(-0.96, min(0.96, s)) * 32767)
+            pcm += struct.pack("<h", v)
+        hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 36 + len(pcm), b"WAVE", b"fmt ", 16, 1, 1,
+            sr, sr * 2, 2, 16, b"data", len(pcm),
+        )
+        return bytes(hdr) + bytes(pcm)
+
+    def _path(self, kind):
+        if kind in self.cache:
+            return self.cache[kind]
+        path = os.path.join(tempfile.gettempdir(), f"srv-gsfx-{kind}-v1.wav")
+        if not os.path.isfile(path):
+            try:
+                tmp = f"{path}.{os.getpid()}.tmp"
+                with open(tmp, "wb") as f:
+                    f.write(self._synth(kind))
+                os.replace(tmp, path)
+            except OSError:
+                self.cache[kind] = None
+                return None
+        self.cache[kind] = path
+        return path
+
+    def play(self, kind):
+        if not self.enabled or not self.player:
+            return
+        now = time.monotonic()
+        if kind not in ("win", "crash", "deflect") and (now - self.last_play) < 0.045:
+            return
+        self.last_play = now
+        wav = self._path(kind)
+        if not wav:
+            return
+        cmd, args = self.player
+        try:
+            subprocess.Popen(
+                [cmd] + args + [wav],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            self.player = None
+
+
 def curl_text(url, timeout=6):
     p = track_popen(
         CURL_BASE + ["--connect-timeout", "3", "--max-time", str(timeout), url],
@@ -145,9 +280,7 @@ def curl_text(url, timeout=6):
     )
     try:
         out, _ = p.communicate(timeout=timeout + 2)
-        if p.returncode == 0:
-            return out.decode("utf-8", "replace")
-        return None
+        return out.decode("utf-8", "replace") if p.returncode == 0 else None
     except Exception:
         try:
             p.kill()
@@ -190,7 +323,7 @@ def fetch_host_manifest(base_url, label):
                         "sha256": digest,
                         "size": int(meta.get("size") or 0),
                     }
-            if CLI_ASSET in assets:
+            if CLI_ASSET in assets or (DESKTOP_ASSET and DESKTOP_ASSET in assets):
                 return {
                     "base": base_url,
                     "label": label,
@@ -201,14 +334,12 @@ def fetch_host_manifest(base_url, label):
         except Exception:
             pass
 
-    sums_txt = curl_text(f"{base_url}/SHA256SUMS", timeout=6)
-    sums = parse_sums_text(sums_txt)
+    sums = parse_sums_text(curl_text(f"{base_url}/SHA256SUMS", timeout=6))
     if CLI_ASSET not in sums:
         return None
     assets = {k: {"sha256": v, "size": 0} for k, v in sums.items()}
     if DESKTOP_ASSET:
-        d_txt = curl_text(f"{base_url}/{DESKTOP_ASSET}.sha256", timeout=5)
-        d_sums = parse_sums_text(d_txt)
+        d_sums = parse_sums_text(curl_text(f"{base_url}/{DESKTOP_ASSET}.sha256", timeout=5))
         if DESKTOP_ASSET in d_sums:
             assets[DESKTOP_ASSET] = {"sha256": d_sums[DESKTOP_ASSET], "size": 0}
     return {
@@ -225,8 +356,7 @@ def race_manifests():
     if not EXPLICIT and FALLBACK and FALLBACK != PRIMARY:
         candidates.append((FALLBACK, "Fast Mirror"))
     if len(candidates) == 1:
-        res = fetch_host_manifest(*candidates[0])
-        return res, None
+        return fetch_host_manifest(*candidates[0]), None
 
     results = []
     ev = threading.Event()
@@ -242,15 +372,11 @@ def race_manifests():
     threads = [threading.Thread(target=worker, args=c, daemon=True) for c in candidates]
     for t in threads:
         t.start()
-
     ev.wait(timeout=7.0)
     if results:
-        # Grace window so a newer release on the second host wins over a stale mirror
         deadline = time.monotonic() + 0.9
-        while time.monotonic() < deadline:
-            if not any(t.is_alive() for t in threads):
-                break
-            time.sleep(0.05)
+        while time.monotonic() < deadline and any(t.is_alive() for t in threads):
+            time.sleep(0.04)
 
     with lock:
         found = list(results)
@@ -264,10 +390,7 @@ def race_manifests():
 
 def probe_range_target(url):
     p = track_popen(
-        CURL_BASE + [
-            "-I", "--connect-timeout", "4", "--max-time", "6",
-            "-w", "\n__EFF__%{url_effective}\n", url,
-        ],
+        CURL_BASE + ["-I", "--connect-timeout", "4", "--max-time", "6", "-w", "\n__EFF__%{url_effective}\n", url],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
@@ -275,17 +398,14 @@ def probe_range_target(url):
         out, _ = p.communicate(timeout=8)
         if p.returncode != 0:
             return url, 0, False
-        text = out.decode("utf-8", "replace")
-        eff = url
-        size = 0
-        accept_ranges = False
-        for line in text.splitlines():
+        eff, size, can_range = url, 0, False
+        for line in out.decode("utf-8", "replace").splitlines():
             if line.startswith("__EFF__"):
                 eff = line[7:].strip() or url
             else:
                 low = line.lower()
                 if low.startswith("accept-ranges:") and "bytes" in low:
-                    accept_ranges = True
+                    can_range = True
                 elif low.startswith("content-length:"):
                     try:
                         val = int(low.split(":", 1)[1].strip())
@@ -293,7 +413,7 @@ def probe_range_target(url):
                             size = val
                     except ValueError:
                         pass
-        return eff, size, accept_ranges
+        return eff, size, can_range
     except Exception:
         try:
             p.kill()
@@ -302,6 +422,40 @@ def probe_range_target(url):
         return url, 0, False
     finally:
         untrack_proc(p)
+
+
+def load_selected_game_module(slug, manifest, alt_manifest, width, height, sfx):
+    """Fetches ONLY the chosen ~6 KB game module on demand and verifies SHA-256 before loading."""
+    if slug == "none" or not manifest:
+        return None
+    asset_name = f"game-{slug}.py"
+    expected = (manifest.get("assets") or {}).get(asset_name, {}).get("sha256", "")
+    bases = [manifest["base"]] + ([alt_manifest["base"]] if alt_manifest and alt_manifest["base"] != manifest["base"] else [])
+
+    for base in bases:
+        if cancel_event.is_set():
+            return None
+        exp = expected
+        if not exp:
+            s_txt = curl_text(f"{base}/{asset_name}.sha256", timeout=4)
+            exp = parse_sums_text(s_txt).get(asset_name, "")
+        if not re.fullmatch(r"[0-9a-f]{64}", exp or ""):
+            continue
+        code = curl_text(f"{base}/{asset_name}", timeout=5)
+        if not code:
+            continue
+        actual = hashlib.sha256(code.encode("utf-8")).hexdigest().lower()
+        if actual != exp:
+            continue
+        ns = {}
+        try:
+            exec(compile(code, asset_name, "exec"), ns)
+            cls = ns.get("Game")
+            if cls is not None:
+                return cls(width, height, sfx)
+        except Exception:
+            return None
+    return None
 
 
 class AssetProgress:
@@ -332,9 +486,7 @@ class AssetProgress:
                 got += os.path.getsize(fp)
             except OSError:
                 pass
-        if self.total and got > self.total:
-            got = self.total
-        return got
+        return min(got, self.total) if self.total else got
 
 
 def run_curl_file(url, out_path, byte_range=None):
@@ -350,8 +502,7 @@ def run_curl_file(url, out_path, byte_range=None):
     cmd += ["-o", out_path, url]
     p = track_popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        rc = p.wait()
-        return rc == 0
+        return p.wait() == 0
     finally:
         untrack_proc(p)
 
@@ -389,21 +540,17 @@ def download_one_asset(item, base_url, alt_url, workdir):
                 item.parts = list(part_paths)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-                futs = [
-                    (s, e, p, pool.submit(run_curl_file, eff_url, p, (s, e)))
-                    for (s, e, p) in ranges
-                ]
-                all_ok = True
+                futs = [(s, e, p, pool.submit(run_curl_file, eff_url, p, (s, e))) for (s, e, p) in ranges]
+                ok = True
                 for s, e, p, f in futs:
                     if not f.result():
-                        all_ok = False
+                        ok = False
                     else:
                         try:
                             if os.path.getsize(p) != (e - s + 1):
-                                all_ok = False
+                                ok = False
                         except OSError:
-                            all_ok = False
-                ok = all_ok
+                            ok = False
 
         if not ok and not cancel_event.is_set():
             for p in part_paths:
@@ -441,8 +588,7 @@ def download_one_asset(item, base_url, alt_url, workdir):
                             h.update(buf)
                             out_f.write(buf)
                             written += len(buf)
-            actual = h.hexdigest().lower()
-            if actual != item.sha256:
+            if h.hexdigest().lower() != item.sha256:
                 try:
                     os.remove(tmp_dest)
                 except OSError:
@@ -477,453 +623,33 @@ def download_one_asset(item, base_url, alt_url, workdir):
     return False
 
 
-class CyberRunner:
-    def __init__(self, width):
-        self.w = width
-        self.h = 5  # rows 0..4 (row 0 = sky/HUD, rows 1..4 = skyline + playfield)
-        self.player_x = 7
-        self.y = 0.0
-        self.vy = 0.0
-        self.jumps_used = 0
-        self.duck_timer = 0.0
-        self.boost_flash = 0.0
-        self.crash_timer = 0.0
-        self.border_flash = 0.0
-        self.border_flash_col = 220
-        self.auto_mode = True
-        self.ever_played = False
-        self.last_input_t = 0.0
-        self.crashed_after_done = False
-        self.score = 0.0
-        self.best = 0
-        self.combo = 1
-        self.combo_timer = 0.0
-        self.speed = 24.0
-        self.dist = 0.0
-        self.next_spawn = 13.0
-        self.obstacles = [
-            [float(max(21, min(width - 20, 26))), "spike"],
-            [float(max(37, min(width - 4, 46))), "pillar"],
-        ]  # [x, kind] kind: spike, double, pillar, drone
-        self.gems = [
-            [float(max(22, min(width - 19, 27))), 2],
-            [float(max(38, min(width - 3, 47))), 1],
-        ]  # [x, row] row: 1, 2, or 3
-        self.particles = []  # [x, y, vx, vy, ch, ttl, color]
-        self.popups = []     # [x, row, text, ttl, color]
-        self.trail = []      # [(x, y_row, ttl)]
-        self.stars = [
-            (random.uniform(0, width), random.choice([0, 0, 1]), random.choice(["·", "·", "∙", "✦", "✧"]))
-            for _ in range(max(10, width // 5))
-        ]
-        # Procedural cyberpunk skyline (width * 2 wrapping tiles)
-        self.sky_len = max(80, width * 2)
-        self.skyline_h = [0] * self.sky_len
-        self.skyline_win = {}  # (x, row_from_bottom) -> color
-        x = 0
-        while x < self.sky_len:
-            bw = random.randint(3, 7)
-            bh = random.choice([1, 2, 2, 3, 3, 4])
-            for c in range(x, min(self.sky_len, x + bw)):
-                self.skyline_h[c] = bh
-                for h_i in range(1, bh):
-                    if (c - x) % 2 == 1 and random.random() < 0.45:
-                        self.skyline_win[(c, h_i)] = random.choice([30, 37, 178, 97, 67])
-            x += bw + random.randint(1, 3)
-        self.sky_scroll = 0.0
-        self.stride_t = 0.0
-        self.track_phase = 0.0
-
-    def spawn_sparks(self, x, y, count, color):
-        for _ in range(count):
-            self.particles.append([
-                x + random.uniform(-0.9, 0.9),
-                y + random.uniform(-0.2, 0.5),
-                random.uniform(-11.0, 5.0),
-                random.uniform(1.0, 7.5),
-                random.choice(["✦", "✧", "*", "·", "°"]),
-                random.uniform(0.18, 0.48),
-                color,
-            ])
-
-    def add_popup(self, x, row, text, color):
-        self.popups.append([float(x), float(row), text, 0.65, color])
-
-    def jump(self, from_user=False):
-        if from_user:
-            self.last_input_t = time.monotonic()
-            if self.auto_mode:
-                self.auto_mode = False
-                self.ever_played = True
-                self.score = 0.0
-                self.combo = 1
-                self.crash_timer = 0.0
-        if self.crash_timer > 0:
-            return
-        self.duck_timer = 0.0
-        if self.y <= 0.05:
-            self.vy = 13.6
-            self.jumps_used = 1
-            self.spawn_sparks(self.player_x - 0.5, 0.1, 4, 51)
-        elif self.jumps_used < 2:
-            self.vy = 11.8
-            self.jumps_used = 2
-            self.boost_flash = 0.22
-            self.spawn_sparks(self.player_x - 0.5, self.y, 7, 220)
-            if not self.auto_mode:
-                self.add_popup(self.player_x + 2, max(1, 4 - int(round(self.y)) - 1), "BOOST!", 220)
-
-    def duck(self, from_user=False):
-        if from_user:
-            self.last_input_t = time.monotonic()
-            if self.auto_mode:
-                self.auto_mode = False
-                self.ever_played = True
-                self.score = 0.0
-                self.combo = 1
-        if self.y > 0.1:
-            self.vy = min(self.vy, -17.5)
-        else:
-            self.duck_timer = 0.38
-            self.spawn_sparks(self.player_x - 1.2, 0.05, 2, 220)
-
-    def step(self, dt, download_done=False):
-        dt = min(dt, 0.05)
-        self.stride_t += dt
-        self.track_phase += dt * self.speed
-        self.sky_scroll = (self.sky_scroll + dt * (self.speed * 0.18)) % self.sky_len
-        if self.boost_flash > 0:
-            self.boost_flash = max(0.0, self.boost_flash - dt)
-        if self.duck_timer > 0:
-            self.duck_timer = max(0.0, self.duck_timer - dt)
-        if self.crash_timer > 0:
-            self.crash_timer = max(0.0, self.crash_timer - dt)
-        if self.border_flash > 0:
-            self.border_flash = max(0.0, self.border_flash - dt)
-        if self.combo_timer > 0:
-            self.combo_timer = max(0.0, self.combo_timer - dt)
-            if self.combo_timer == 0:
-                self.combo = 1
-
-        # Parallax stars
-        new_stars = []
-        for sx, sr, ch in self.stars:
-            sx -= dt * (2.6 if sr == 0 else 5.2)
-            if sx < 0:
-                sx = self.w - 1
-                ch = random.choice(["·", "·", "∙", "✦", "✧"])
-            new_stars.append((sx, sr, ch))
-        self.stars = new_stars
-
-        # Particles
-        next_p = []
-        for p in self.particles:
-            p[0] += p[2] * dt
-            p[1] += p[3] * dt
-            p[5] -= dt
-            if p[5] > 0 and 0 <= p[0] < self.w:
-                next_p.append(p)
-        self.particles = next_p
-
-        # Popups
-        next_pop = []
-        for pop in self.popups:
-            pop[1] -= dt * 1.8
-            pop[3] -= dt
-            if pop[3] > 0:
-                next_pop.append(pop)
-        self.popups = next_pop
-
-        # Speed afterimage trail
-        next_tr = []
-        for tx, tr, ttl in self.trail:
-            tx -= self.speed * dt * 0.55
-            ttl -= dt
-            if ttl > 0 and tx >= 0:
-                next_tr.append((tx, tr, ttl))
-        self.trail = next_tr
-
-        if self.crash_timer > 0:
-            return
-
-        # Autopilot reflexes
-        if self.auto_mode:
-            for ox, kind in self.obstacles:
-                dx = ox - self.player_x
-                if 1.4 <= dx <= 6.8:
-                    if kind == "drone":
-                        self.duck(False)
-                    elif self.y <= 0.05:
-                        self.jump(False)
-                    break
-            else:
-                for gx, grow in self.gems:
-                    dx = gx - self.player_x
-                    if 1.5 <= dx <= 5.5 and self.y <= 0.05 and grow <= 3:
-                        self.jump(False)
-                        break
-
-        # Runner physics (y=0.0 ground -> row 4, up to y=3.1 -> row 1)
-        self.vy -= 38.0 * dt
-        self.y += self.vy * dt
-        if self.y <= 0.0:
-            self.y = 0.0
-            self.vy = 0.0
-            self.jumps_used = 0
-        elif self.y > 3.1:
-            self.y = 3.1
-            self.vy = min(self.vy, 0.0)
-
-        # Record ghost trail while jumping or sprinting fast
-        if self.y > 0.25 or self.speed > 26.5:
-            cur_r = max(1, 4 - int(round(self.y)))
-            if len(self.trail) < 5 and (not self.trail or abs(self.trail[-1][0] - (self.player_x - 1)) > 1.2):
-                self.trail.append((float(self.player_x - 1.4), cur_r, 0.14))
-
-        # Advance world
-        move = self.speed * dt
-        self.dist += move
-        self.score += dt * 20.0 * (1.0 + 0.15 * (self.combo - 1))
-        self.speed = min(38.0, 24.0 + self.score * 0.024)
-        if int(self.score) > self.best and not self.auto_mode:
-            self.best = int(self.score)
-
-        self.obstacles = [[ox - move, k] for ox, k in self.obstacles if ox - move > -4]
-        self.gems = [[gx - move, gr] for gx, gr in self.gems if gx - move > -2]
-
-        self.next_spawn -= move
-        if self.next_spawn <= 0:
-            kind = random.choices(["spike", "double", "pillar", "drone"], weights=[34, 22, 22, 22])[0]
-            self.obstacles.append([float(self.w + 2), kind])
-            if random.random() < 0.72:
-                gx = float(self.w + (2 if kind in ("spike", "double") else 10))
-                grow = 1 if kind == "pillar" else random.choice([1, 2, 2])
-                self.gems.append([gx, grow])
-            min_gap = max(14.0, self.speed * 0.56)
-            self.next_spawn = random.uniform(min_gap, min_gap + 9.5)
-
-        # Player hitbox in grid coords: rows 0(top)..4(ground)
-        py_row = 4 - int(round(self.y))
-        px_l = self.player_x - 1
-        px_r = self.player_x + 1
-        ducking = self.duck_timer > 0 and self.y <= 0.05
-        p_rows = {4} if ducking else {max(1, py_row - 1), min(4, py_row)}
-
-        # Gem pickup + combo multiplier
-        kept_gems = []
-        for gx, grow in self.gems:
-            gcol = int(round(gx))
-            if px_l - 1 <= gcol <= px_r + 1 and grow in p_rows:
-                pts = 25 * self.combo
-                self.score += pts
-                self.combo = min(5, self.combo + 1)
-                self.combo_timer = 3.2
-                if not self.auto_mode:
-                    if int(self.score) > self.best:
-                        self.best = int(self.score)
-                    self.border_flash = 0.16
-                    self.border_flash_col = 220
-                    tag = f"+{pts}" if self.combo <= 2 else f"+{pts} x{self.combo}!"
-                    self.add_popup(gx, max(1, grow - 1), tag, 226)
-                self.spawn_sparks(gx, 4 - grow, 6, 220)
-            else:
-                kept_gems.append([gx, grow])
-        self.gems = kept_gems
-
-        # Obstacle collision
-        hit = False
-        for ox, kind in self.obstacles:
-            ocol = int(round(ox))
-            if kind == "spike":
-                o_cols, o_rows = {ocol}, {4}
-            elif kind == "double":
-                o_cols, o_rows = {ocol, ocol + 1}, {4}
-            elif kind == "pillar":
-                o_cols, o_rows = {ocol}, {3, 4}
-            else:  # drone: ◄◈► on row 3
-                o_cols, o_rows = {ocol - 1, ocol, ocol + 1}, {3}
-            if (o_cols & {self.player_x - 1, self.player_x, self.player_x + 1}) and (o_rows & p_rows):
-                hit = True
-                break
-
-        if hit:
-            if self.auto_mode:
-                self.jump(False)
-            else:
-                self.best = max(self.best, int(self.score))
-                self.score = 0.0
-                self.combo = 1
-                self.combo_timer = 0.0
-                self.speed = 24.0
-                self.crash_timer = 0.36
-                self.border_flash = 0.28
-                self.border_flash_col = 196
-                if download_done:
-                    self.crashed_after_done = True
-                self.obstacles = [o for o in self.obstacles if o[0] > self.player_x + 11]
-                self.spawn_sparks(self.player_x, self.y + 0.6, 12, 196)
-                self.spawn_sparks(self.player_x, self.y + 0.6, 6, 208)
-
-    def render_rows(self, use_color):
-        w = self.w
-        grid = [[(" ", None) for _ in range(w)] for _ in range(self.h)]
-
-        def put(r, c, ch, col):
-            if 0 <= r < self.h and 0 <= c < w:
-                grid[r][c] = (ch, col)
-
-        # Layer 1: Parallax cyberpunk skyline silhouette (subtle dark depth)
-        sky_off = int(self.sky_scroll)
-        for c in range(w):
-            sc = (c + sky_off) % self.sky_len
-            bh = self.skyline_h[sc]
-            for h_i in range(bh):
-                row = self.h - 1 - h_i
-                if row < 1:
-                    continue
-                if h_i == bh - 1:
-                    put(row, c, "▄", 236)
-                else:
-                    win_col = self.skyline_win.get((sc, h_i))
-                    if win_col is not None:
-                        put(row, c, "▪", win_col)
-                    else:
-                        put(row, c, "░", 235)
-
-        # Layer 2: Twinkling stars in upper sky
-        for sx, sr, ch in self.stars:
-            ci = int(sx)
-            if 0 <= ci < w and grid[sr][ci][0] == " ":
-                put(sr, ci, ch, 239 if ch in ("·", "∙") else 245)
-
-        # Layer 3: Ghost speed trail behind runner
-        for tx, tr, ttl in self.trail:
-            ci = int(round(tx))
-            put(tr, ci, "▒" if ttl > 0.07 else "░", 31 if ttl > 0.07 else 24)
-
-        # Layer 4: Spinning golden data shards
-        gem_ch = "◆" if int(self.stride_t * 6) % 2 == 0 else "◇"
-        gem_col = 220 if gem_ch == "◆" else 226
-        for gx, grow in self.gems:
-            put(grow, int(round(gx)), gem_ch, gem_col)
-
-        # Layer 5: Obstacles with animated neon cores
-        bases = set()
-        pulse = int(self.stride_t * 8) % 2
-        for ox, kind in self.obstacles:
-            c = int(round(ox))
-            if kind == "spike":
-                put(4, c, "▲", 196 if pulse == 0 else 203)
-                bases.add(c)
-            elif kind == "double":
-                put(4, c, "▲", 196)
-                put(4, c + 1, "▲", 203)
-                bases.add(c)
-                bases.add(c + 1)
-            elif kind == "pillar":
-                put(3, c, "▓" if pulse == 0 else "▒", 199)
-                put(4, c, "█", 196)
-                bases.add(c)
-            elif kind == "drone":
-                put(3, c - 1, "◄", 207)
-                put(3, c, "◈" if pulse == 0 else "◉", 201)
-                put(3, c + 1, "►", 207)
-
-        # Layer 6: Sparks & thruster flames
-        for px, py, _, _, ch, _, col in self.particles:
-            put(4 - int(round(py)), int(round(px)), ch, col)
-
-        # Layer 7: Detailed Cyber Runner sprite
-        px = self.player_x
-        if self.crash_timer > 0:
-            for i, ch in enumerate("✦✕✦"):
-                put(4, px - 1 + i, ch, 196)
-        elif self.duck_timer > 0 and self.y <= 0.05:
-            for i, ch in enumerate("▄██"):
-                put(4, px - 1 + i, ch, 51 if i < 2 else 87)
-            put(4, px - 2, "·", 220)
-        elif self.y > 0.15:
-            r_low = max(1, 4 - int(round(self.y)))
-            r_top = max(0, r_low - 1)
-            for i, ch in enumerate("◢█◣"):
-                put(r_top, px - 1 + i, ch, 51 if i != 1 else 87)
-            low_sp = "✦▀✦" if self.boost_flash > 0 else " ▀ "
-            for i, ch in enumerate(low_sp):
-                if ch != " ":
-                    put(r_low, px - 1 + i, ch, 220 if ch == "✦" else 45)
-            # Plasma thruster flame below jumper
-            if self.vy > 1.0 and r_low + 1 < self.h:
-                flame_ch = "▼" if self.boost_flash > 0 else "▾"
-                put(r_low + 1, px, flame_ch, 208 if self.boost_flash > 0 else 220)
-        else:
-            stride = int(self.stride_t * 13) % 4
-            low_sp = ("▀▛▘", "▀▚▖", "▀▜▖", "▀▞▘")[stride]
-            for i, ch in enumerate("▄█▄"):
-                put(3, px - 1 + i, ch, 51 if i != 1 else 87)
-            for i, ch in enumerate(low_sp):
-                put(4, px - 1 + i, ch, 45)
-
-        # Layer 8: Floating score/boost popups
-        for pop_x, pop_r, txt, _, col in self.popups:
-            ri = max(0, min(self.h - 1, int(round(pop_r))))
-            ci = int(round(pop_x))
-            for i, ch in enumerate(txt):
-                put(ri, ci + i, ch, col)
-
-        # Layer 9: Top-right arcade HUD pill overlaid cleanly on row 0
-        spd_x = self.speed / 24.0
-        if self.auto_mode:
-            hud_txt = f"AUTO DEMO · {int(self.score):04d}"
-            hud_col = 45
-        else:
-            combo_tag = f"x{self.combo} COMBO · " if self.combo > 1 else ""
-            hud_txt = f"{combo_tag}{spd_x:.1f}x · {int(self.score):05d}"
-            hud_col = 226 if self.combo > 1 else 220
-        hx = max(1, w - len(hud_txt) - 1)
-        for i, ch in enumerate(hud_txt):
-            put(0, hx + i, ch, hud_col)
-
-        # Serialize sky + playfield rows with ANSI 256-color spans
-        rows = []
-        for r in range(self.h):
-            out = []
-            cur_col = None
-            for ch, col in grid[r]:
-                if use_color and col != cur_col:
-                    out.append("\x1b[0m" if col is None else f"\x1b[38;5;{col}m")
-                    cur_col = col
-                out.append(ch)
-            if use_color and cur_col is not None:
-                out.append("\x1b[0m")
-            rows.append("".join(out))
-
-        # High-speed dual-color neon cyber highway track
-        shift = int(self.track_phase)
-        track = []
-        cur_col = None
-        for c in range(w):
-            if c in bases:
-                ch, col = "╩", 196
-            elif (c + shift) % 10 == 0:
-                ch, col = "━", 51
-            elif (c + shift) % 10 == 5:
-                ch, col = "━", 99
-            else:
-                ch, col = "═", 238
-            if use_color and col != cur_col:
-                track.append(f"\x1b[38;5;{col}m")
-                cur_col = col
-            track.append(ch)
-        if use_color:
-            track.append("\x1b[0m")
-        rows.append("".join(track))
-        return rows
+def save_desktop_theme(theme_key):
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    cfg_dir = os.path.join(xdg, "srv") if xdg else os.path.join(os.path.expanduser("~"), ".config", "srv")
+    os.makedirs(cfg_dir, exist_ok=True)
+    path = os.path.join(cfg_dir, "desktop.json")
+    data = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception:
+            data = {}
+    data["theme"] = theme_key
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
 
 
-def colorize(text, code, use_color):
+def colorize(text, code, use_color, bold=False):
     if not use_color or code is None:
         return text
-    return f"\x1b[38;5;{code}m{text}\x1b[0m"
+    prefix = f"\x1b[1;38;5;{code}m" if bold else f"\x1b[38;5;{code}m"
+    return f"{prefix}{text}\x1b[0m"
 
 
 def fmt_mb(n):
@@ -932,40 +658,28 @@ def fmt_mb(n):
 
 def fmt_bar(frac, width, use_color, done=False, pulse_phase=0):
     if frac < 0:
-        # Indeterminate animated shimmer when total size is unknown
-        out = []
-        for i in range(width):
-            d = (i - pulse_phase) % width
-            ch = "█" if d < 3 else ("▓" if d < 5 else ("▒" if d < 7 else "░"))
-            out.append(ch)
-        s = "".join(out)
+        s = "".join("█" if (i - pulse_phase) % width < 3 else ("▓" if (i - pulse_phase) % width < 5 else "░") for i in range(width))
         return f"\x1b[38;5;45m{s}\x1b[0m" if use_color else s
-
     frac = max(0.0, min(1.0, frac))
-    full_units = frac * width
-    full = int(full_units)
-    rem = int((full_units - full) * 8)
+    units = frac * width
+    full = int(units)
+    rem = int((units - full) * 8)
     if full >= width:
-        filled = "█" * width
-        empty = ""
+        filled, empty = "█" * width, ""
     else:
-        mid = BLOCKS[rem] if rem > 0 else ""
-        filled = ("█" * full) + mid
+        filled = ("█" * full) + (BLOCKS[rem] if rem > 0 else "")
         empty = "░" * (width - len(filled))
     if not use_color:
         return filled + empty
     if done:
         return f"\x1b[38;5;82m{filled}\x1b[38;5;238m{empty}\x1b[0m"
-    # Smooth cyan -> aqua -> emerald gradient across the filled portion
     grad = [39, 45, 51, 49, 48, 84]
-    parts = []
-    fl = len(filled)
-    cur_c = None
+    parts, cur = [], None
     for idx, ch in enumerate(filled):
         c = grad[min(len(grad) - 1, int((idx / max(1, width - 1)) * len(grad)))]
-        if c != cur_c:
+        if c != cur:
             parts.append(f"\x1b[38;5;{c}m")
-            cur_c = c
+            cur = c
         parts.append(ch)
     if empty:
         parts.append(f"\x1b[38;5;238m{empty}")
@@ -973,10 +687,23 @@ def fmt_bar(frac, width, use_color, done=False, pulse_phase=0):
     return "".join(parts)
 
 
-def pad_box_line(styled, visible_len, inner_w, use_color, border_col=240):
-    pad = max(0, inner_w - visible_len)
-    b = f"\x1b[38;5;{border_col}m│\x1b[0m" if use_color else "│"
+def pad_box_line(styled, vis_len, inner_w, use_color, b_col=240):
+    pad = max(0, inner_w - vis_len)
+    b = f"\x1b[38;5;{b_col}m│\x1b[0m" if use_color else "│"
     return f"{b} {styled}{' ' * pad} {b}"
+
+
+def build_box_frame(title_plain, body_rows, box_w, use_color, b_col=240, title_col=51):
+    if len(title_plain) > box_w - 4:
+        title_plain = title_plain[: box_w - 5] + " "
+    dash_r = max(1, box_w - 3 - len(title_plain))
+    if use_color:
+        top = f"\x1b[38;5;{b_col}m╭─\x1b[1;38;5;{title_col}m{title_plain}\x1b[0;38;5;{b_col}m{'─' * dash_r}╮\x1b[0m"
+        bot = f"\x1b[38;5;{b_col}m╰{'─' * (box_w - 2)}╯\x1b[0m"
+    else:
+        top = f"╭─{title_plain}{'─' * dash_r}╮"
+        bot = f"╰{'─' * (box_w - 2)}╯"
+    return [top] + body_rows + [bot]
 
 
 def main():
@@ -996,134 +723,37 @@ def main():
             pass
 
     try:
-        cols = os.get_terminal_size(tty_fd).columns if use_tui else 72
+        cols = os.get_terminal_size(tty_fd).columns if use_tui else 80
     except OSError:
-        cols = 72
-    if cols < 48:
+        cols = 80
+    if cols < 52:
         use_tui = False
         if tty_fd is not None:
             os.close(tty_fd)
             tty_fd = None
 
     use_color = use_tui and not NO_COLOR
-    box_w = min(max(52, cols - 2), 72)
-    inner_w = box_w - 4  # inside "│ " and " │"
+    box_w = min(max(56, cols - 2), 92)
+    inner_w = box_w - 4
+    game_h = 7
 
-    state = {
-        "phase": "probing",
-        "host_label": "probing...",
-        "version": "",
-        "release_base": PRIMARY,
-        "items": [],
-        "done": False,
-        "done_at": 0.0,
-        "fatal": "",
-        "desktop_installed": False,
-        "icons_fetched": False,
-        "streams": 0,
-    }
-    state_lock = threading.Lock()
+    try:
+        username = getpass.getuser() or os.environ.get("USER") or "user"
+    except Exception:
+        username = os.environ.get("USER") or "user"
 
-    def write_tty(data):
-        if tty_fd is None:
-            return
-        raw = data.encode("utf-8")
-        view = memoryview(raw)
-        sent = 0
-        while sent < len(raw):
-            try:
-                n = os.write(tty_fd, view[sent:])
-                sent += n
-            except BlockingIOError:
-                select.select([], [tty_fd], [], 0.05)
-            except OSError:
-                break
+    # Kick off fast Mirror vs GitHub manifest probe immediately in background!
+    probe_state = {"done": False, "primary": None, "alt": None}
+    probe_ev = threading.Event()
 
-    def download_orchestrator():
-        workdir = tempfile.mkdtemp(prefix=".srv-dl-work-", dir=BIN_DIR)
-        try:
-            primary, alt = race_manifests()
-            if not primary:
-                with state_lock:
-                    state["fatal"] = f"srv: failed to download release manifest from {PRIMARY}"
-                    state["done"] = True
-                    state["done_at"] = time.monotonic()
-                return
+    def probe_worker():
+        p, a = race_manifests()
+        probe_state["primary"] = p
+        probe_state["alt"] = a
+        probe_state["done"] = True
+        probe_ev.set()
 
-            alt_base = alt["base"] if alt else None
-            assets = primary["assets"]
-            items = []
-            cli_meta = assets[CLI_ASSET]
-            items.append(AssetProgress(
-                "cli", "CLI", CLI_ASSET, os.path.join(BIN_DIR, "srv"),
-                cli_meta["sha256"], cli_meta["size"], 2
-            ))
-            if DESKTOP_ASSET and DESKTOP_ASSET in assets:
-                d_meta = assets[DESKTOP_ASSET]
-                items.append(AssetProgress(
-                    "desktop", "Desktop", DESKTOP_ASSET, os.path.join(BIN_DIR, "srv-desktop"),
-                    d_meta["sha256"], d_meta["size"], 4
-                ))
-
-            with state_lock:
-                state["phase"] = "downloading"
-                state["host_label"] = primary["label"]
-                state["version"] = primary["version"]
-                state["release_base"] = primary["base"]
-                state["items"] = items
-                state["streams"] = sum(it.streams for it in items)
-
-            def fetch_icons():
-                if OS_NAME != "linux" or not any(it.key == "desktop" for it in items):
-                    return
-                try:
-                    os.makedirs(os.path.dirname(ICON_PNG), exist_ok=True)
-                    os.makedirs(os.path.dirname(ICON_SVG), exist_ok=True)
-                    ok_png = run_curl_file(f"{primary['base']}/srv-desktop.png", ICON_PNG)
-                    run_curl_file(f"{primary['base']}/srv-desktop.svg", ICON_SVG)
-                    if ok_png:
-                        with state_lock:
-                            state["icons_fetched"] = True
-                except Exception:
-                    pass
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(items) + 1) as pool:
-                futs = {pool.submit(download_one_asset, it, primary["base"], alt_base, workdir): it for it in items}
-                icon_fut = pool.submit(fetch_icons)
-                for f, it in futs.items():
-                    ok = f.result()
-                    if not ok and it.key == "cli":
-                        with state_lock:
-                            state["fatal"] = f"srv: {it.error}"
-                            state["done"] = True
-                            state["done_at"] = time.monotonic()
-                        return
-                icon_fut.result()
-
-            d_item = next((it for it in items if it.key == "desktop"), None)
-            if d_item and d_item.verified:
-                ver = primary["version"]
-                if ver:
-                    ver_path = os.path.join(BIN_DIR, ".srv-desktop-version")
-                    try:
-                        with open(ver_path, "w", encoding="utf-8") as vf:
-                            vf.write(ver + "\n")
-                    except OSError:
-                        pass
-                with state_lock:
-                    state["desktop_installed"] = True
-
-            with state_lock:
-                state["phase"] = "done"
-                state["done"] = True
-                state["done_at"] = time.monotonic()
-        except Exception as exc:
-            with state_lock:
-                state["fatal"] = f"srv: installer error: {exc}"
-                state["done"] = True
-                state["done_at"] = time.monotonic()
-        finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+    threading.Thread(target=probe_worker, daemon=True).start()
 
     interrupted = [False]
 
@@ -1134,107 +764,386 @@ def main():
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
-    worker = threading.Thread(target=download_orchestrator, daemon=True)
-    worker.start()
+    def write_tty(data):
+        if tty_fd is None:
+            return
+        raw = data.encode("utf-8")
+        view = memoryview(raw)
+        sent = 0
+        while sent < len(raw):
+            try:
+                sent += os.write(tty_fd, view[sent:])
+            except BlockingIOError:
+                select.select([], [tty_fd], [], 0.05)
+            except OSError:
+                break
 
-    if not use_tui:
-        sys.stdout.write(f"Downloading {CLI_ASSET}" + (f" + {DESKTOP_ASSET}" if DESKTOP_ASSET else "") + "...\n")
-        sys.stdout.flush()
-        worker.join()
-        if interrupted[0]:
-            sys.exit(130)
-        if state["fatal"]:
-            sys.stderr.write(state["fatal"] + "\n")
-            sys.exit(1)
-        for it in state["items"]:
-            if it.verified:
-                sys.stdout.write(f"  ✓ {it.asset} ({fmt_mb(it.total)} MB, 100.0%, SHA-256 verified)\n")
-        sys.stdout.flush()
-    else:
-        runner = CyberRunner(inner_w)
-        show_game = True
-        finish_requested = False
-        drawn_lines = 0
-        t_start = time.monotonic()
-        last_t = t_start
-        speed_ewma = 0.0
-        last_bytes = 0
-        last_speed_t = t_start
-        key_buf = b""
+    drawn_lines = [0]
 
+    def flush_lines(lines):
+        buf = ["\x1b[?2026h"]
+        if drawn_lines[0] > 0:
+            buf.append(f"\x1b[{drawn_lines[0]}A\r")
+        for ln in lines:
+            buf.append(ln + "\x1b[K\n")
+        if len(lines) < drawn_lines[0]:
+            extra = drawn_lines[0] - len(lines)
+            for _ in range(extra):
+                buf.append("\x1b[K\n")
+            buf.append(f"\x1b[{extra}A")
+        buf.append("\x1b[?2026l")
+        write_tty("".join(buf))
+        drawn_lines[0] = len(lines)
+
+    sfx = ArcadeSfx(enabled=use_tui)
+    key_buf = [b""]
+
+    def poll_events(wait_s):
+        events = []
+        r, _, _ = select.select([tty_fd], [], [], max(0.0, wait_s))
+        if not r:
+            return events
         try:
+            chunk = os.read(tty_fd, 64)
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return events
+            return events
+        if not chunk:
+            return events
+        key_buf[0] += chunk
+        buf = key_buf[0]
+        while buf:
+            if buf[0:1] == b"\x03":
+                interrupted[0] = True
+                kill_all_procs()
+                buf = buf[1:]
+            elif buf.startswith(b"\x1b[A"):
+                events.append("up")
+                buf = buf[3:]
+            elif buf.startswith(b"\x1b[B"):
+                events.append("down")
+                buf = buf[3:]
+            elif buf.startswith(b"\x1b[C"):
+                events.append("right")
+                buf = buf[3:]
+            elif buf.startswith(b"\x1b[D"):
+                events.append("left")
+                buf = buf[3:]
+            elif buf[0:1] == b"\x1b":
+                if len(buf) >= 3 and buf[1:2] == b"[":
+                    buf = buf[3:]
+                elif len(buf) == 1:
+                    events.append("esc")
+                    buf = b""
+                elif len(buf) >= 2 and buf[1:2] != b"[":
+                    events.append("esc")
+                    buf = buf[1:]
+                else:
+                    break
+            else:
+                b0 = buf[0:1]
+                buf = buf[1:]
+                if b0 in (b"\r", b"\n"):
+                    events.append("enter")
+                elif b0 == b" ":
+                    events.append("space")
+                elif b0 in (b"w", b"W", b"k", b"K"):
+                    events.append("up")
+                elif b0 in (b"s", b"S", b"j", b"J"):
+                    events.append("down")
+                elif b0 in (b"a", b"A"):
+                    events.append("left")
+                elif b0 in (b"d", b"D"):
+                    events.append("right")
+                elif b0 in (b"z", b"Z"):
+                    events.append("action")
+                elif b0 in (b"x", b"X", b"c", b"C"):
+                    events.append("slow")
+                elif b0 in (b"m", b"M"):
+                    events.append("mute")
+                elif b0 in (b"q", b"Q"):
+                    events.append("q")
+        key_buf[0] = buf
+        return events
+
+    def run_menu(title_fn, subtitle_lines, items, footer_fn, default_idx=0):
+        """Interactive arrow-key selector inside the unified Unicode TUI box."""
+        sel = default_idx
+        while not interrupted[0]:
+            rows = []
+            rows.append(pad_box_line("", 0, inner_w, use_color))
+            for txt, col, is_bold in subtitle_lines:
+                t = txt[:inner_w]
+                rows.append(pad_box_line(colorize(t, col, use_color, bold=is_bold), len(t), inner_w, use_color))
+            rows.append(pad_box_line("", 0, inner_w, use_color))
+            for idx, (glyph, g_col, name, desc) in enumerate(items):
+                active = idx == sel
+                ptr = "▸ " if active else "  "
+                name_pad = f"{name:<21s}"
+                max_desc = max(0, inner_w - (2 + len(glyph) + 1 + len(name_pad) + 2))
+                d_txt = desc[:max_desc]
+                plain_len = 2 + len(glyph) + 1 + len(name_pad) + 2 + len(d_txt)
+                if active:
+                    styled = (
+                        colorize(ptr, 51, use_color, bold=True)
+                        + colorize(glyph, g_col, use_color, bold=True) + " "
+                        + colorize(name_pad, 231, use_color, bold=True) + "  "
+                        + colorize(d_txt, 250, use_color)
+                    )
+                else:
+                    styled = (
+                        colorize(ptr, 240, use_color)
+                        + colorize(glyph, g_col, use_color) + " "
+                        + colorize(name_pad, 248, use_color) + "  "
+                        + colorize(d_txt, 242, use_color)
+                    )
+                rows.append(pad_box_line(styled, plain_len, inner_w, use_color))
+            rows.append(pad_box_line("", 0, inner_w, use_color))
+            foot = footer_fn()[:inner_w]
+            rows.append(pad_box_line(colorize(foot, 244, use_color), len(foot), inner_w, use_color))
+            flush_lines(build_box_frame(title_fn(), rows, box_w, use_color, b_col=240, title_col=51))
+
+            for ev in poll_events(0.08):
+                if ev == "up":
+                    sel = (sel - 1) % len(items)
+                    sfx.play("select")
+                elif ev == "down":
+                    sel = (sel + 1) % len(items)
+                    sfx.play("select")
+                elif ev == "mute":
+                    sfx.enabled = not sfx.enabled
+                elif ev in ("enter", "space"):
+                    sfx.play("coin")
+                    return sel
+                elif ev == "esc":
+                    return len(items) - 1
+        return None
+
+    # Default selections (used directly for non-TTY / explicit CLI flags)
+    want_cli = INSTALL_MODE_ARG in ("both", "cli", "ask")
+    want_desktop = bool(DESKTOP_ASSET) and INSTALL_MODE_ARG in ("both", "desktop", "ask")
+    chosen_game = "none"
+    chosen_theme = ""
+    launch_desktop = False
+
+    dl_state = {
+        "phase": "probing",
+        "host_label": "probing...",
+        "version": "",
+        "release_base": PRIMARY,
+        "items": [],
+        "done": False,
+        "done_at": 0.0,
+        "fatal": "",
+        "cli_installed": False,
+        "desktop_installed": False,
+        "icons_fetched": False,
+        "streams": 0,
+        "game_obj": None,
+        "game_loaded": False,
+    }
+    dl_lock = threading.Lock()
+
+    try:
+        if use_tui:
             orig_termios = termios.tcgetattr(tty_fd)
             tty.setcbreak(tty_fd)
             write_tty("\x1b[?25l")
 
-            def read_keys(wait_s):
-                nonlocal key_buf, show_game, finish_requested
-                r, _, _ = select.select([tty_fd], [], [], max(0.0, wait_s))
-                if not r:
-                    return
-                try:
-                    chunk = os.read(tty_fd, 64)
-                except OSError as e:
-                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                        return
-                    return
-                if not chunk:
-                    return
-                key_buf += chunk
-                while key_buf:
-                    if key_buf[0:1] == b"\x03":
-                        interrupted[0] = True
-                        kill_all_procs()
-                        key_buf = key_buf[1:]
-                    elif key_buf.startswith(b"\x1b[A"):
-                        runner.jump(True)
-                        key_buf = key_buf[3:]
-                    elif key_buf.startswith(b"\x1b[B"):
-                        runner.duck(True)
-                        key_buf = key_buf[3:]
-                    elif key_buf[0:1] == b"\x1b":
-                        if len(key_buf) >= 3 and key_buf[1:2] == b"[":
-                            key_buf = key_buf[3:]
-                        elif len(key_buf) == 1 and state["done"]:
-                            finish_requested = True
-                            key_buf = b""
-                        elif len(key_buf) >= 2 and key_buf[1:2] != b"[":
-                            if state["done"]:
-                                finish_requested = True
-                            key_buf = key_buf[1:]
-                        else:
-                            break
-                    else:
-                        b0 = key_buf[0:1]
-                        key_buf = key_buf[1:]
-                        if b0 in (b" ", b"w", b"W", b"k", b"K"):
-                            runner.jump(True)
-                        elif b0 in (b"s", b"S", b"j", b"J"):
-                            runner.duck(True)
-                        elif b0 in (b"\r", b"\n"):
-                            if state["done"]:
-                                finish_requested = True
-                        elif b0 in (b"q", b"Q"):
-                            if state["done"]:
-                                finish_requested = True
-                            else:
-                                show_game = not show_game
+            # --- WIZARD STEP 1: Greeting + Target Selection ---
+            if INSTALL_MODE_ARG == "ask" and DESKTOP_ASSET:
+                target_items = [
+                    ("●", 51, "Desktop + CLI", "Нативное GPU-приложение SRV + консольный srv"),
+                    ("◈", 82, "Только Desktop", "Только нативное GPU-приложение srv-desktop"),
+                    ("▸", 220, "Только CLI", "Только консольный клиент / сервер srv"),
+                ]
+                ver_title = lambda: (
+                    f" SRV Installer · v{probe_state['primary']['version']} "
+                    if probe_state["primary"] and probe_state["primary"].get("version")
+                    else " SRV Installer "
+                )
+                pick = run_menu(
+                    ver_title,
+                    [
+                        (f"  Привет, {username}! Тебя приветствует установщик SRV.", 231, True),
+                        ("  Выбери, что нужно установить:", 248, False),
+                    ],
+                    target_items,
+                    lambda: "  [↑/↓] выбор · [Enter] далее · [Ctrl+C] выход",
+                    default_idx=0,
+                )
+                if interrupted[0] or pick is None:
+                    sys.exit(130)
+                if pick == 0:
+                    want_cli, want_desktop = True, True
+                elif pick == 1:
+                    want_cli, want_desktop = False, True
+                else:
+                    want_cli, want_desktop = True, False
 
-            def render_frame(final=False):
-                nonlocal drawn_lines, speed_ewma, last_bytes, last_speed_t
+            # --- WIZARD STEP 2: On-Demand Mini-Game Selection ---
+            game_menu_items = [(g, 51 if s == "cyber-runner" else (226 if s == "geometry-dash" else (201 if s == "katana-zero" else (208 if s == "space-blaster" else 244))), n, d) for s, g, n, d in GAME_CHOICES]
+            gpick = run_menu(
+                lambda: " SRV Installer · Во что поиграем пока идёт загрузка? ",
+                [
+                    ("  Подгрузится только выбранная игра (~15 KB) — лишнее не качается!", 250, False),
+                    ("  Выбери игру на время установки:", 246, False),
+                ],
+                game_menu_items,
+                lambda: f"  [↑/↓] выбор · [Enter] старт · [m] звук: {'ВКЛ' if sfx.enabled else 'ВЫКЛ'}",
+                default_idx=0,
+            )
+            if interrupted[0] or gpick is None:
+                sys.exit(130)
+            chosen_game = GAME_CHOICES[gpick][0]
+
+        # --- STEP 3: Start Turbo Download + On-Demand Single Game Fetch ---
+        def download_orchestrator():
+            workdir = tempfile.mkdtemp(prefix=".srv-dl-work-", dir=BIN_DIR)
+            try:
+                probe_ev.wait(timeout=8.0)
+                primary, alt = probe_state["primary"], probe_state["alt"]
+                if not primary:
+                    with dl_lock:
+                        dl_state["fatal"] = f"srv: failed to download release manifest from {PRIMARY}"
+                        dl_state["done"] = True
+                        dl_state["done_at"] = time.monotonic()
+                    return
+
+                alt_base = alt["base"] if alt else None
+                assets = primary["assets"]
+                items = []
+                if want_cli and CLI_ASSET in assets:
+                    m = assets[CLI_ASSET]
+                    items.append(AssetProgress("cli", "CLI", CLI_ASSET, os.path.join(BIN_DIR, "srv"), m["sha256"], m["size"], 2))
+                if want_desktop and DESKTOP_ASSET and DESKTOP_ASSET in assets:
+                    m = assets[DESKTOP_ASSET]
+                    items.append(AssetProgress("desktop", "Desktop", DESKTOP_ASSET, os.path.join(BIN_DIR, "srv-desktop"), m["sha256"], m["size"], 4))
+                if not items:
+                    with dl_lock:
+                        dl_state["fatal"] = "srv: requested binary is not available in this release"
+                        dl_state["done"] = True
+                        dl_state["done_at"] = time.monotonic()
+                    return
+
+                with dl_lock:
+                    dl_state["phase"] = "downloading"
+                    dl_state["host_label"] = primary["label"]
+                    dl_state["version"] = primary["version"]
+                    dl_state["release_base"] = primary["base"]
+                    dl_state["items"] = items
+                    dl_state["streams"] = sum(it.streams for it in items)
+
+                def load_game_worker():
+                    if not use_tui or chosen_game == "none":
+                        with dl_lock:
+                            dl_state["game_loaded"] = True
+                        return
+                    g_obj = load_selected_game_module(chosen_game, primary, alt, inner_w, game_h, sfx)
+                    with dl_lock:
+                        dl_state["game_obj"] = g_obj
+                        dl_state["game_loaded"] = True
+
+                def fetch_icons():
+                    if OS_NAME != "linux" or not any(it.key == "desktop" for it in items):
+                        return
+                    try:
+                        os.makedirs(os.path.dirname(ICON_PNG), exist_ok=True)
+                        os.makedirs(os.path.dirname(ICON_SVG), exist_ok=True)
+                        ok_png = run_curl_file(f"{primary['base']}/srv-desktop.png", ICON_PNG)
+                        run_curl_file(f"{primary['base']}/srv-desktop.svg", ICON_SVG)
+                        if ok_png:
+                            with dl_lock:
+                                dl_state["icons_fetched"] = True
+                    except Exception:
+                        pass
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(items) + 2) as pool:
+                    game_fut = pool.submit(load_game_worker)
+                    icon_fut = pool.submit(fetch_icons)
+                    futs = {pool.submit(download_one_asset, it, primary["base"], alt_base, workdir): it for it in items}
+                    for f, it in futs.items():
+                        if not f.result():
+                            with dl_lock:
+                                dl_state["fatal"] = f"srv: {it.error}"
+                                dl_state["done"] = True
+                                dl_state["done_at"] = time.monotonic()
+                            return
+                    icon_fut.result()
+                    game_fut.result()
+
+                c_item = next((it for it in items if it.key == "cli"), None)
+                d_item = next((it for it in items if it.key == "desktop"), None)
+                if c_item and c_item.verified:
+                    with dl_lock:
+                        dl_state["cli_installed"] = True
+                if d_item and d_item.verified:
+                    if primary["version"]:
+                        try:
+                            with open(os.path.join(BIN_DIR, ".srv-desktop-version"), "w", encoding="utf-8") as vf:
+                                vf.write(primary["version"] + "\n")
+                        except OSError:
+                            pass
+                    with dl_lock:
+                        dl_state["desktop_installed"] = True
+
+                with dl_lock:
+                    dl_state["phase"] = "done"
+                    dl_state["done"] = True
+                    dl_state["done_at"] = time.monotonic()
+            except Exception as exc:
+                with dl_lock:
+                    dl_state["fatal"] = f"srv: installer error: {exc}"
+                    dl_state["done"] = True
+                    dl_state["done_at"] = time.monotonic()
+            finally:
+                shutil.rmtree(workdir, ignore_errors=True)
+
+        worker = threading.Thread(target=download_orchestrator, daemon=True)
+        worker.start()
+
+        if not use_tui:
+            names = [n for flag, n in [(want_cli, CLI_ASSET), (want_desktop, DESKTOP_ASSET)] if flag and n]
+            sys.stdout.write(f"Downloading {' + '.join(names)}...\n")
+            sys.stdout.flush()
+            worker.join()
+            if interrupted[0]:
+                sys.exit(130)
+            if dl_state["fatal"]:
+                sys.stderr.write(dl_state["fatal"] + "\n")
+                sys.exit(1)
+            for it in dl_state["items"]:
+                if it.verified:
+                    sys.stdout.write(f"  ✓ {it.asset} ({fmt_mb(it.total)} MB, 100.0%, SHA-256 verified)\n")
+            sys.stdout.flush()
+        else:
+            show_game = chosen_game != "none"
+            finish_requested = False
+            played_win = False
+            t_start = time.monotonic()
+            last_t = t_start
+            speed_ewma = 0.0
+            last_bytes = 0
+            last_speed_t = t_start
+
+            def render_download_frame(final=False):
+                nonlocal speed_ewma, last_bytes, last_speed_t
                 now = time.monotonic()
-                with state_lock:
-                    phase = state["phase"]
-                    host_label = state["host_label"]
-                    version = state["version"]
-                    items = list(state["items"])
-                    streams = state["streams"]
-                    is_done = state["done"]
-                    done_at = state["done_at"]
+                with dl_lock:
+                    phase = dl_state["phase"]
+                    host_label = dl_state["host_label"]
+                    version = dl_state["version"]
+                    items = list(dl_state["items"])
+                    streams = dl_state["streams"]
+                    is_done = dl_state["done"]
+                    done_at = dl_state["done_at"]
+                    game = dl_state["game_obj"]
+                    game_loaded = dl_state["game_loaded"]
 
                 cur_bytes = sum(it.current_bytes() for it in items)
                 tot_bytes = sum(it.total for it in items)
-                if not is_done and now - last_speed_t >= 0.15:
+                if not is_done and now - last_speed_t >= 0.14:
                     dt_s = now - last_speed_t
                     inst = max(0.0, (cur_bytes - last_bytes) / dt_s)
                     speed_ewma = inst if speed_ewma == 0 else (0.35 * inst + 0.65 * speed_ewma)
@@ -1244,172 +1153,184 @@ def main():
                 spin = SPINNER[int((now - t_start) * 14) % len(SPINNER)]
                 pulse_ph = int((now - t_start) * 20)
                 ver_tag = f"v{version}" if version else "latest"
+                g_tag = f" · {game.TITLE}" if (show_game and game is not None) else ""
                 stream_txt = f" · {streams} streams" if streams else ""
-                title_plain = f" SRV {ver_tag} · {host_label}{stream_txt} "
-                if len(title_plain) > box_w - 4:
-                    title_plain = title_plain[: box_w - 5] + " "
-                dash_r = max(1, box_w - 3 - len(title_plain))
+                title_plain = f" SRV {ver_tag}{g_tag} · {host_label}{stream_txt} "
 
-                if final or (is_done and not state["fatal"]):
-                    b_col = 82
-                elif runner.border_flash > 0:
-                    b_col = runner.border_flash_col
+                if final or (is_done and not dl_state["fatal"]):
+                    b_col, t_col = 82, 82
+                elif game is not None and game.border_flash > 0:
+                    b_col, t_col = game.border_flash_col, 51
                 else:
-                    b_col = 240
+                    b_col, t_col = 240, 51
 
-                if use_color:
-                    title_col = 82 if (final or is_done) else 51
-                    top_line = (
-                        f"\x1b[38;5;{b_col}m╭─\x1b[1;38;5;{title_col}m{title_plain}\x1b[0;38;5;{b_col}m"
-                        + ("─" * dash_r) + "╮\x1b[0m"
-                    )
-                    sep_line = f"\x1b[38;5;{b_col}m├{'─' * (box_w - 2)}┤\x1b[0m"
-                    bot_line = f"\x1b[38;5;{b_col}m╰{'─' * (box_w - 2)}╯\x1b[0m"
-                else:
-                    top_line = f"╭─{title_plain}{'─' * dash_r}╮"
-                    sep_line = f"├{'─' * (box_w - 2)}┤"
-                    bot_line = f"╰{'─' * (box_w - 2)}╯"
-
-                lines = [top_line]
+                sep_line = (
+                    f"\x1b[38;5;{b_col}m├{'─' * (box_w - 2)}┤\x1b[0m"
+                    if use_color else f"├{'─' * (box_w - 2)}┤"
+                )
+                body = []
                 if show_game:
-                    for gr in runner.render_rows(use_color):
-                        lines.append(pad_box_line(gr, inner_w, inner_w, use_color, b_col))
-                    lines.append(sep_line)
+                    if game is not None:
+                        for gr in game.render(use_color):
+                            body.append(pad_box_line(gr, inner_w, inner_w, use_color, b_col))
+                        body.append(sep_line)
+                    elif not game_loaded:
+                        msg = f"{spin} Подгружаю {chosen_game} (~6 KB)..."
+                        body.append(pad_box_line(colorize(msg[:inner_w], 51, use_color), min(len(msg), inner_w), inner_w, use_color, b_col))
+                        body.append(sep_line)
 
-                # Visual + Numerical progress dashboard
+                # Numerical + Visual progress bars
                 if not items:
-                    msg = f"{spin} Racing GitHub & Fast Mirror for fastest route..."
-                    msg = msg[:inner_w]
-                    styled = colorize(spin, 51, use_color) + colorize(msg[1:], 250, use_color)
-                    lines.append(pad_box_line(styled, len(msg), inner_w, use_color, b_col))
+                    msg = f"{spin} Поиск самого быстрого сервера (GitHub vs Fast Mirror)..."
+                    body.append(pad_box_line(colorize(msg[:inner_w], 250, use_color), min(len(msg), inner_w), inner_w, use_color, b_col))
                 else:
-                    # Overall TOTAL progress bar (numerical % + MB + visual gradient bar)
                     if len(items) > 1:
                         all_done = all(it.verified for it in items)
-                        tot_frac = 1.0 if all_done else (cur_bytes / tot_bytes if tot_bytes > 0 else -1.0)
-                        tot_pct = 100.0 if all_done else (max(0.0, min(99.9, tot_frac * 100.0)) if tot_frac >= 0 else 0.0)
-                        tot_icon = "✓" if all_done else spin
-                        tot_icon_col = 82 if all_done else 51
-                        right_p = f" {tot_pct:5.1f}%  {fmt_mb(cur_bytes):>4s}/{fmt_mb(tot_bytes):>4s} MB" if tot_bytes > 0 else f" {fmt_mb(cur_bytes):>4s} MB"
-                        lbl_p = "Total  "
-                        bar_w = max(8, inner_w - 2 - len(lbl_p) - 1 - len(right_p))
-                        bar_s = fmt_bar(tot_frac, bar_w, use_color, done=all_done, pulse_phase=pulse_ph)
-                        row_s = (
-                            f"{colorize(tot_icon, tot_icon_col, use_color)} "
-                            f"{colorize(lbl_p, 87 if not all_done else 82, use_color)} "
-                            f"{bar_s}"
-                            f"{colorize(right_p, 252 if not all_done else 82, use_color)}"
+                        tf = 1.0 if all_done else (cur_bytes / tot_bytes if tot_bytes > 0 else -1.0)
+                        tp = 100.0 if all_done else (max(0.0, min(99.9, tf * 100.0)) if tf >= 0 else 0.0)
+                        rp = f" {tp:5.1f}%  {fmt_mb(cur_bytes):>4s}/{fmt_mb(tot_bytes):>4s} MB" if tot_bytes > 0 else f" {fmt_mb(cur_bytes):>4s} MB"
+                        lp = "Total  "
+                        bw = max(10, inner_w - 2 - len(lp) - 1 - len(rp))
+                        bar_s = fmt_bar(tf, bw, use_color, done=all_done, pulse_phase=pulse_ph)
+                        rs = (
+                            f"{colorize('✓' if all_done else spin, 82 if all_done else 51, use_color)} "
+                            f"{colorize(lp, 82 if all_done else 87, use_color, bold=True)} "
+                            f"{bar_s}{colorize(rp, 82 if all_done else 252, use_color)}"
                         )
-                        vis_len = 2 + len(lbl_p) + 1 + bar_w + len(right_p)
-                        lines.append(pad_box_line(row_s, vis_len, inner_w, use_color, b_col))
+                        body.append(pad_box_line(rs, 2 + len(lp) + 1 + bw + len(rp), inner_w, use_color, b_col))
 
                     for it in items:
-                        got = it.current_bytes()
-                        tot = it.total
-                        frac = 1.0 if it.verified else (got / tot if tot > 0 else -1.0)
-                        pct = 100.0 if it.verified else (max(0.0, min(99.9, frac * 100.0)) if frac >= 0 else 0.0)
-                        if it.verified:
-                            icon_ch, icon_col = "✓", 82
-                        elif it.failed:
-                            icon_ch, icon_col = "✕", 196
-                        else:
-                            icon_ch, icon_col = spin, 51
-
-                        right_plain = f" {pct:5.1f}%  {fmt_mb(got):>4s}/{fmt_mb(tot):>4s} MB" if tot > 0 else f" {fmt_mb(got):>4s} MB"
-                        lbl_plain = f"{it.label:<7s}"
-                        bar_w = max(8, inner_w - 2 - len(lbl_plain) - 1 - len(right_plain))
-                        bar_str = fmt_bar(frac, bar_w, use_color, done=it.verified, pulse_phase=pulse_ph)
-                        row_styled = (
-                            f"{colorize(icon_ch, icon_col, use_color)} "
-                            f"{colorize(lbl_plain, 250, use_color)} "
-                            f"{bar_str}"
-                            f"{colorize(right_plain, 246 if not it.verified else 82, use_color)}"
+                        got, tot = it.current_bytes(), it.total
+                        fr = 1.0 if it.verified else (got / tot if tot > 0 else -1.0)
+                        pct = 100.0 if it.verified else (max(0.0, min(99.9, fr * 100.0)) if fr >= 0 else 0.0)
+                        ic, ic_col = ("✓", 82) if it.verified else (("✕", 196) if it.failed else (spin, 51))
+                        rp = f" {pct:5.1f}%  {fmt_mb(got):>4s}/{fmt_mb(tot):>4s} MB" if tot > 0 else f" {fmt_mb(got):>4s} MB"
+                        lp = f"{it.label:<7s}"
+                        bw = max(10, inner_w - 2 - len(lp) - 1 - len(rp))
+                        bar_s = fmt_bar(fr, bw, use_color, done=it.verified, pulse_phase=pulse_ph)
+                        rs = (
+                            f"{colorize(ic, ic_col, use_color)} "
+                            f"{colorize(lp, 250, use_color)} "
+                            f"{bar_s}{colorize(rp, 82 if it.verified else 246, use_color)}"
                         )
-                        vis_len = 2 + len(lbl_plain) + 1 + bar_w + len(right_plain)
-                        lines.append(pad_box_line(row_styled, vis_len, inner_w, use_color, b_col))
+                        body.append(pad_box_line(rs, 2 + len(lp) + 1 + bw + len(rp), inner_w, use_color, b_col))
 
-                # Footer HUD: numerical speed + ETA + game controls/score
-                dl_elapsed = (done_at - t_start) if (is_done and done_at > t_start) else (now - t_start)
-                if (final or is_done) and not state["fatal"]:
-                    avg_mb = (tot_bytes / max(0.05, dl_elapsed)) / (1024 * 1024)
-                    if not final and not runner.auto_mode:
-                        left_p = f"✓ {ver_tag} READY ({dl_elapsed:.1f}s) · [Enter] Finish"
-                        right_p = f"HI {runner.best:04d} · [Space/↓]"
+                # Footer HUD
+                dl_el = (done_at - t_start) if (is_done and done_at > t_start) else (now - t_start)
+                if (final or is_done) and not dl_state["fatal"]:
+                    avg_mb = (tot_bytes / max(0.05, dl_el)) / (1024 * 1024)
+                    if not final and game is not None and not game.auto_mode:
+                        left_p = f"✓ {ver_tag} ГОТОВ ({dl_el:.1f}s) · [Enter] далее"
+                        right_p = f"HI {game.best:04d} · [m] {'SFX' if sfx.enabled else 'MUTE'}"
                     else:
-                        left_p = f"✓ Installed {ver_tag} in {dl_elapsed:.1f}s ({avg_mb:.1f} MB/s)"
-                        right_p = f"BEST {runner.best:04d}" if runner.ever_played else "SHA-256 OK"
+                        left_p = f"✓ Установлен {ver_tag} за {dl_el:.1f}s ({avg_mb:.1f} MB/s)"
+                        right_p = f"BEST {game.best:04d}" if (game is not None and game.ever_played) else "SHA-256 OK"
                     if len(left_p) + len(right_p) + 1 > inner_w:
                         left_p = left_p[: max(0, inner_w - len(right_p) - 1)]
                     gap = max(1, inner_w - len(left_p) - len(right_p))
-                    hud_styled = (
-                        colorize(left_p, 82, use_color)
-                        + (" " * gap)
-                        + colorize(right_p, 220 if runner.ever_played else 82, use_color)
-                    )
-                    lines.append(pad_box_line(hud_styled, len(left_p) + gap + len(right_p), inner_w, use_color, b_col))
+                    hs = colorize(left_p, 82, use_color, bold=True) + (" " * gap) + colorize(right_p, 220 if (game and game.ever_played) else 82, use_color)
+                    body.append(pad_box_line(hs, len(left_p) + gap + len(right_p), inner_w, use_color, b_col))
                 else:
                     spd_mb = speed_ewma / (1024 * 1024)
                     rem_b = max(0, tot_bytes - cur_bytes)
                     eta_s = (rem_b / speed_ewma) if speed_ewma > 1024 and tot_bytes > 0 else 0.0
                     eta_txt = f"ETA {eta_s:.0f}s" if eta_s >= 1.0 else ("ETA <1s" if spd_mb > 0.1 else "...")
                     left_p = f"» {spd_mb:4.1f} MB/s · {eta_txt}" if spd_mb > 0.05 else f"» {phase}..."
-                    if runner.auto_mode:
-                        right_p = "[Space] Play · [↓] Slide · [q] Hide" if show_game else "[q] Show game"
+                    if show_game and game is not None:
+                        right_p = game.CONTROLS if game.auto_mode else f"HI {game.best:04d} · {game.CONTROLS}"
                     else:
-                        right_p = f"[Space]×2 [↓] Slide · HI {runner.best:04d}"
-                    if len(left_p) + len(right_p) + 1 > inner_w:
-                        right_p = right_p[: max(0, inner_w - len(left_p) - 1)]
+                        right_p = "SHA-256 · Turbo Mode"
+                    if len(left_p) + len(right_p) + 2 > inner_w:
+                        right_p = right_p[: max(0, inner_w - len(left_p) - 2)]
                     gap = max(1, inner_w - len(left_p) - len(right_p))
-                    hud_styled = (
-                        colorize(left_p, 45, use_color)
-                        + (" " * gap)
-                        + colorize(right_p, 220 if not runner.auto_mode else 245, use_color)
-                    )
-                    lines.append(pad_box_line(hud_styled, len(left_p) + gap + len(right_p), inner_w, use_color, b_col))
+                    hs = colorize(left_p, 45, use_color) + (" " * gap) + colorize(right_p, 220 if (game and not game.auto_mode) else 245, use_color)
+                    body.append(pad_box_line(hs, len(left_p) + gap + len(right_p), inner_w, use_color, b_col))
 
-                lines.append(bot_line)
-
-                buf = ["\x1b[?2026h"]
-                if drawn_lines > 0:
-                    buf.append(f"\x1b[{drawn_lines}A\r")
-                for ln in lines:
-                    buf.append(ln + "\x1b[K\n")
-                if len(lines) < drawn_lines:
-                    extra = drawn_lines - len(lines)
-                    for _ in range(extra):
-                        buf.append("\x1b[K\n")
-                    buf.append(f"\x1b[{extra}A")
-                buf.append("\x1b[?2026l")
-                write_tty("".join(buf))
-                drawn_lines = len(lines)
+                flush_lines(build_box_frame(title_plain, body, box_w, use_color, b_col=b_col, title_col=t_col))
 
             frame_dt = 1.0 / 30.0
             while not interrupted[0]:
                 t0 = time.monotonic()
                 dt = t0 - last_t
                 last_t = t0
-                is_done = state["done"]
-                if show_game:
-                    runner.step(dt, download_done=is_done)
+                is_done = dl_state["done"]
+                game = dl_state["game_obj"]
+                if is_done and not dl_state["fatal"] and not played_win:
+                    played_win = True
+                    sfx.play("win")
+                if show_game and game is not None:
+                    game.step(dt, download_done=is_done)
                 if is_done:
-                    # Auto-finish immediately if user stayed in AUTO mode or on fatal error.
-                    # If user is actively playing, let them finish their current run until
-                    # crash, Enter/Esc/q, or 3.5s without keypresses!
                     if (
-                        state["fatal"]
-                        or runner.auto_mode
+                        dl_state["fatal"]
+                        or game is None
+                        or not show_game
+                        or game.auto_mode
                         or finish_requested
-                        or (runner.crashed_after_done and runner.crash_timer <= 0.02)
-                        or (t0 - max(state["done_at"], runner.last_input_t) >= 3.5)
+                        or (game.crashed_after_done and game.crash_timer <= 0.02)
+                        or (t0 - max(dl_state["done_at"], game.last_input_t) >= 3.5)
                     ):
                         break
-                render_frame(final=False)
+                render_download_frame(final=False)
                 rem = frame_dt - (time.monotonic() - t0)
-                read_keys(max(0.005, rem))
+                for ev in poll_events(max(0.005, rem)):
+                    if ev == "mute":
+                        sfx.enabled = not sfx.enabled
+                    elif ev in ("enter", "esc"):
+                        if is_done:
+                            finish_requested = True
+                    elif ev == "q":
+                        if is_done:
+                            finish_requested = True
+                        else:
+                            show_game = not show_game
+                    elif game is not None and show_game:
+                        if ev == "space":
+                            game.on_key("action" if chosen_game in ("katana-zero", "space-blaster") else "jump")
+                        elif ev == "up":
+                            game.on_key("jump")
+                        elif ev == "down":
+                            game.on_key("down")
+                        elif ev == "left":
+                            game.on_key("left")
+                        elif ev == "right":
+                            game.on_key("right")
+                        elif ev == "action":
+                            game.on_key("action")
+                        elif ev == "slow":
+                            game.on_key("slow")
 
-            if not interrupted[0] and not state["fatal"]:
-                render_frame(final=True)
-        finally:
+            if not interrupted[0] and not dl_state["fatal"]:
+                render_download_frame(final=True)
+
+            # --- WIZARD STEP 4: Theme Picker & Launch SRV Desktop! ---
+            if not interrupted[0] and not dl_state["fatal"] and dl_state["desktop_installed"]:
+                time.sleep(0.35)
+                ver_tag = f"v{dl_state['version']}" if dl_state["version"] else "latest"
+                dl_el = max(0.1, dl_state["done_at"] - t_start)
+                tot_mb = fmt_mb(sum(it.total for it in dl_state["items"]))
+                theme_menu = [
+                    ("───" if _k == "skip" else "███", c_acc, name, desc)
+                    for _k, c_acc, _c_bg, name, desc in THEME_CHOICES
+                ]
+                tpick = run_menu(
+                    lambda: f" SRV {ver_tag} установлен · Выбор темы запуска ",
+                    [
+                        (f"  ✓ Загрузка завершена ({tot_mb} MB за {dl_el:.1f}s · SHA-256 OK)", 82, True),
+                        ("  Выбери тему, с которой сразу запустить SRV Desktop:", 248, False),
+                    ],
+                    theme_menu,
+                    lambda: "  [↑/↓] выбор темы · [Enter] поехали! · [Esc] не запускать",
+                    default_idx=0,
+                )
+                if not interrupted[0] and tpick is not None:
+                    tkey = THEME_CHOICES[tpick][0]
+                    if tkey != "skip":
+                        chosen_theme = tkey
+                        save_desktop_theme(tkey)
+                        launch_desktop = True
+    finally:
+        if use_tui:
             write_tty("\x1b[?25h")
             if orig_termios is not None:
                 try:
@@ -1422,17 +1343,20 @@ def main():
                 except OSError:
                     pass
 
-        if interrupted[0]:
-            sys.stderr.write("\nsrv: installation cancelled.\n")
-            sys.exit(130)
-        if state["fatal"]:
-            sys.stderr.write("\n" + state["fatal"] + "\n")
-            sys.exit(1)
+    if interrupted[0]:
+        sys.stderr.write("\nsrv: installation cancelled.\n")
+        sys.exit(130)
+    if dl_state["fatal"]:
+        sys.stderr.write("\n" + dl_state["fatal"] + "\n")
+        sys.exit(1)
 
     with open(STATE_FILE, "w", encoding="utf-8") as sf:
-        sf.write(f"release={state['release_base']}\n")
-        sf.write(f"desktop_installed={'true' if state['desktop_installed'] else 'false'}\n")
-        sf.write(f"icons_fetched={'true' if state['icons_fetched'] else 'false'}\n")
+        sf.write(f"release={dl_state['release_base']}\n")
+        sf.write(f"cli_installed={'true' if dl_state['cli_installed'] else 'false'}\n")
+        sf.write(f"desktop_installed={'true' if dl_state['desktop_installed'] else 'false'}\n")
+        sf.write(f"icons_fetched={'true' if dl_state['icons_fetched'] else 'false'}\n")
+        sf.write(f"launch_desktop={'true' if launch_desktop else 'false'}\n")
+        sf.write(f"chosen_theme={chosen_theme}\n")
 
 
 if __name__ == "__main__":
@@ -1442,8 +1366,11 @@ PY_SRV_INSTALLER
     while IFS='=' read -r k v; do
         case "$k" in
             release) release="$v" ;;
+            cli_installed) cli_installed="$v" ;;
             desktop_installed) desktop_installed="$v" ;;
             icons_fetched) icons_fetched="$v" ;;
+            launch_desktop) launch_desktop="$v" ;;
+            chosen_theme) chosen_theme="$v" ;;
         esac
     done < "$state_file"
     rm -f "$state_file"
@@ -1498,10 +1425,13 @@ else
         mv -f "$_tmp" "$_dest"
     }
 
-    printf 'Downloading %s...\n' "$asset"
-    verify_and_install "$asset" "$dest" "$manifest"
+    if [ "$install_mode" != "desktop" ]; then
+        printf 'Downloading %s...\n' "$asset"
+        verify_and_install "$asset" "$dest" "$manifest"
+        cli_installed=true
+    fi
 
-    if [ -n "$desktop_asset" ]; then
+    if [ "$install_mode" != "cli" ] && [ -n "$desktop_asset" ]; then
         printf 'Downloading %s...\n' "$desktop_asset"
         if d_manifest="$(fetch "$release/$desktop_asset.sha256" 2>/dev/null)"; then
             verify_and_install "$desktop_asset" "$bin/srv-desktop" "$d_manifest"
@@ -1576,7 +1506,7 @@ if [ "${SRV_NONINTERACTIVE:-0}" != "1" ] && ( : </dev/tty ) 2>/dev/null; then
     interactive=true
 fi
 
-if [ -n "${SRV_JOIN_URL:-}" ]; then
+if [ -n "${SRV_JOIN_URL:-}" ] && "$cli_installed"; then
     printf '\nsrv installed at %s\n' "$dest"
     "$dest" join "$SRV_JOIN_URL"
     if "$interactive"; then
@@ -1585,28 +1515,34 @@ if [ -n "${SRV_JOIN_URL:-}" ]; then
     exit 0
 fi
 
-key="$HOME/.ssh/id_ed25519"
-if [ ! -e "$key" ] && [ ! -L "$key" ]; then
-    if "$interactive" && command -v ssh-keygen >/dev/null 2>&1 && [ ! -e "$key.pub" ] && [ ! -L "$key.pub" ]; then
-        printf 'Generate an Ed25519 SSH key? [y/N] ' >/dev/tty
-        if IFS= read -r answer </dev/tty; then
-            case "$answer" in
-                [Yy]|[Yy][Ee][Ss])
-                    mkdir -p "$HOME/.ssh"
-                    chmod 700 "$HOME/.ssh"
-                    ssh-keygen -t ed25519 -f "$key" </dev/tty >/dev/tty 2>&1 || true
-                    ;;
-            esac
+# Skip SSH key prompt if user already chose to launch SRV Desktop right away!
+if ! "$launch_desktop"; then
+    key="$HOME/.ssh/id_ed25519"
+    if [ ! -e "$key" ] && [ ! -L "$key" ]; then
+        if "$interactive" && command -v ssh-keygen >/dev/null 2>&1 && [ ! -e "$key.pub" ] && [ ! -L "$key.pub" ]; then
+            printf 'Generate an Ed25519 SSH key? [y/N] ' >/dev/tty
+            if IFS= read -r answer </dev/tty; then
+                case "$answer" in
+                    [Yy]|[Yy][Ee][Ss])
+                        mkdir -p "$HOME/.ssh"
+                        chmod 700 "$HOME/.ssh"
+                        ssh-keygen -t ed25519 -f "$key" </dev/tty >/dev/tty 2>&1 || true
+                        ;;
+                esac
+            fi
         fi
+    fi
+
+    cfg="${XDG_CONFIG_HOME:-$HOME/.config}/srv/config.yaml"
+    if "$interactive" && "$cli_installed" && [ ! -e "$cfg" ] && [ ! -L "$cfg" ] && ! "$desktop_installed"; then
+        "$dest" init </dev/tty >/dev/tty || true
     fi
 fi
 
-cfg="${XDG_CONFIG_HOME:-$HOME/.config}/srv/config.yaml"
-if "$interactive" && [ ! -e "$cfg" ] && [ ! -L "$cfg" ] && ! "$desktop_installed"; then
-    "$dest" init </dev/tty >/dev/tty || true
+printf '\n'
+if "$cli_installed"; then
+    printf 'SRV CLI installed:     %s\n' "$dest"
 fi
-
-printf '\nSRV CLI installed:     %s\n' "$dest"
 if "$desktop_installed"; then
     printf 'SRV Desktop installed: %s\n' "$bin/srv-desktop"
     if [ "$os" = "linux" ]; then
@@ -1615,4 +1551,14 @@ if "$desktop_installed"; then
         printf 'For /Applications installation, SRV-Desktop-macos-arm64.dmg is also available in Releases.\n'
     fi
 fi
-printf 'Launch: srv-desktop (GUI) or srv (CLI/TUI)\n'
+
+if "$launch_desktop" && "$desktop_installed"; then
+    if [ "$os" = "darwin" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        printf 'Launching SRV Desktop (theme: %s)...\n' "${chosen_theme:-dark-modern}"
+        nohup "$bin/srv-desktop" </dev/null >/dev/null 2>&1 &
+    else
+        printf 'Theme saved (%s). No GUI display detected here — launch srv-desktop on your desktop.\n' "${chosen_theme:-dark-modern}"
+    fi
+else
+    printf 'Launch: srv-desktop (GUI) or srv (CLI/TUI)\n'
+fi

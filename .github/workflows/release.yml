@@ -62,11 +62,15 @@ jobs:
           - Full horizontal + vertical code editor scrolling with live agent diff gutter & follow mode
           EOF
 
+          mkdir -p /tmp/installer-games
+          cp scripts/installer-games/game-*.py /tmp/installer-games/
+          (cd /tmp/installer-games && for f in game-*.py; do sha256sum "$f" > "$f.sha256"; done)
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "SRV ${TAG}" --notes-file /tmp/release-notes.md --latest
-            gh release upload "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg --clobber
+            gh release upload "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg /tmp/installer-games/game-*.py /tmp/installer-games/game-*.py.sha256 --clobber
           else
-            gh release create "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg \
+            gh release create "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg /tmp/installer-games/game-*.py /tmp/installer-games/game-*.py.sha256 \
               --title "SRV ${TAG}" --notes-file /tmp/release-notes.md --latest
           fi
 
