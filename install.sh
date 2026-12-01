@@ -480,94 +480,135 @@ def download_one_asset(item, base_url, alt_url, workdir):
 class CyberRunner:
     def __init__(self, width):
         self.w = width
-        self.h = 4
-        self.player_x = 6
+        self.h = 5  # rows 0..4 (row 0 = sky/HUD, rows 1..4 = skyline + playfield)
+        self.player_x = 7
         self.y = 0.0
         self.vy = 0.0
         self.jumps_used = 0
         self.duck_timer = 0.0
         self.boost_flash = 0.0
         self.crash_timer = 0.0
+        self.border_flash = 0.0
+        self.border_flash_col = 220
         self.auto_mode = True
         self.ever_played = False
+        self.last_input_t = 0.0
+        self.crashed_after_done = False
         self.score = 0.0
         self.best = 0
-        self.speed = 23.0
+        self.combo = 1
+        self.combo_timer = 0.0
+        self.speed = 24.0
         self.dist = 0.0
-        self.next_spawn = 14.0
+        self.next_spawn = 13.0
         self.obstacles = [
-            [float(max(20, min(width - 18, 25))), "spike"],
-            [float(max(36, min(width - 3, 45))), "pillar"],
+            [float(max(21, min(width - 20, 26))), "spike"],
+            [float(max(37, min(width - 4, 46))), "pillar"],
         ]  # [x, kind] kind: spike, double, pillar, drone
         self.gems = [
-            [float(max(21, min(width - 17, 26))), 1],
-            [float(max(37, min(width - 2, 46))), 1],
-        ]  # [x, row] row: 1 or 2
+            [float(max(22, min(width - 19, 27))), 2],
+            [float(max(38, min(width - 3, 47))), 1],
+        ]  # [x, row] row: 1, 2, or 3
         self.particles = []  # [x, y, vx, vy, ch, ttl, color]
+        self.popups = []     # [x, row, text, ttl, color]
+        self.trail = []      # [(x, y_row, ttl)]
         self.stars = [
             (random.uniform(0, width), random.choice([0, 0, 1]), random.choice(["·", "·", "∙", "✦", "✧"]))
-            for _ in range(max(7, width // 6))
+            for _ in range(max(10, width // 5))
         ]
+        # Procedural cyberpunk skyline (width * 2 wrapping tiles)
+        self.sky_len = max(80, width * 2)
+        self.skyline_h = [0] * self.sky_len
+        self.skyline_win = {}  # (x, row_from_bottom) -> color
+        x = 0
+        while x < self.sky_len:
+            bw = random.randint(3, 7)
+            bh = random.choice([1, 2, 2, 3, 3, 4])
+            for c in range(x, min(self.sky_len, x + bw)):
+                self.skyline_h[c] = bh
+                for h_i in range(1, bh):
+                    if (c - x) % 2 == 1 and random.random() < 0.45:
+                        self.skyline_win[(c, h_i)] = random.choice([30, 37, 178, 97, 67])
+            x += bw + random.randint(1, 3)
+        self.sky_scroll = 0.0
         self.stride_t = 0.0
         self.track_phase = 0.0
 
     def spawn_sparks(self, x, y, count, color):
         for _ in range(count):
             self.particles.append([
-                x + random.uniform(-0.8, 0.8),
-                y + random.uniform(-0.3, 0.4),
-                random.uniform(-9.0, 4.0),
-                random.uniform(1.0, 6.0),
-                random.choice(["✦", "✧", "·", "°"]),
-                random.uniform(0.18, 0.42),
+                x + random.uniform(-0.9, 0.9),
+                y + random.uniform(-0.2, 0.5),
+                random.uniform(-11.0, 5.0),
+                random.uniform(1.0, 7.5),
+                random.choice(["✦", "✧", "*", "·", "°"]),
+                random.uniform(0.18, 0.48),
                 color,
             ])
 
+    def add_popup(self, x, row, text, color):
+        self.popups.append([float(x), float(row), text, 0.65, color])
+
     def jump(self, from_user=False):
         if from_user:
+            self.last_input_t = time.monotonic()
             if self.auto_mode:
                 self.auto_mode = False
                 self.ever_played = True
                 self.score = 0.0
+                self.combo = 1
                 self.crash_timer = 0.0
         if self.crash_timer > 0:
             return
         self.duck_timer = 0.0
         if self.y <= 0.05:
-            self.vy = 12.2
+            self.vy = 13.6
             self.jumps_used = 1
-            self.spawn_sparks(self.player_x, 0.1, 3, 51)
+            self.spawn_sparks(self.player_x - 0.5, 0.1, 4, 51)
         elif self.jumps_used < 2:
-            self.vy = 10.6
+            self.vy = 11.8
             self.jumps_used = 2
-            self.boost_flash = 0.18
-            self.spawn_sparks(self.player_x, self.y, 5, 220)
+            self.boost_flash = 0.22
+            self.spawn_sparks(self.player_x - 0.5, self.y, 7, 220)
+            if not self.auto_mode:
+                self.add_popup(self.player_x + 2, max(1, 4 - int(round(self.y)) - 1), "BOOST!", 220)
 
     def duck(self, from_user=False):
-        if from_user and self.auto_mode:
-            self.auto_mode = False
-            self.ever_played = True
-            self.score = 0.0
+        if from_user:
+            self.last_input_t = time.monotonic()
+            if self.auto_mode:
+                self.auto_mode = False
+                self.ever_played = True
+                self.score = 0.0
+                self.combo = 1
         if self.y > 0.1:
-            self.vy = min(self.vy, -15.5)
+            self.vy = min(self.vy, -17.5)
         else:
-            self.duck_timer = 0.36
+            self.duck_timer = 0.38
+            self.spawn_sparks(self.player_x - 1.2, 0.05, 2, 220)
 
-    def step(self, dt):
+    def step(self, dt, download_done=False):
         dt = min(dt, 0.05)
         self.stride_t += dt
         self.track_phase += dt * self.speed
+        self.sky_scroll = (self.sky_scroll + dt * (self.speed * 0.18)) % self.sky_len
         if self.boost_flash > 0:
             self.boost_flash = max(0.0, self.boost_flash - dt)
         if self.duck_timer > 0:
             self.duck_timer = max(0.0, self.duck_timer - dt)
         if self.crash_timer > 0:
             self.crash_timer = max(0.0, self.crash_timer - dt)
+        if self.border_flash > 0:
+            self.border_flash = max(0.0, self.border_flash - dt)
+        if self.combo_timer > 0:
+            self.combo_timer = max(0.0, self.combo_timer - dt)
+            if self.combo_timer == 0:
+                self.combo = 1
 
         # Parallax stars
         new_stars = []
         for sx, sr, ch in self.stars:
-            sx -= dt * (3.2 if sr == 0 else 6.0)
+            sx -= dt * (2.6 if sr == 0 else 5.2)
             if sx < 0:
                 sx = self.w - 1
                 ch = random.choice(["·", "·", "∙", "✦", "✧"])
@@ -584,6 +625,24 @@ class CyberRunner:
                 next_p.append(p)
         self.particles = next_p
 
+        # Popups
+        next_pop = []
+        for pop in self.popups:
+            pop[1] -= dt * 1.8
+            pop[3] -= dt
+            if pop[3] > 0:
+                next_pop.append(pop)
+        self.popups = next_pop
+
+        # Speed afterimage trail
+        next_tr = []
+        for tx, tr, ttl in self.trail:
+            tx -= self.speed * dt * 0.55
+            ttl -= dt
+            if ttl > 0 and tx >= 0:
+                next_tr.append((tx, tr, ttl))
+        self.trail = next_tr
+
         if self.crash_timer > 0:
             return
 
@@ -591,7 +650,7 @@ class CyberRunner:
         if self.auto_mode:
             for ox, kind in self.obstacles:
                 dx = ox - self.player_x
-                if 1.4 <= dx <= 6.2:
+                if 1.4 <= dx <= 6.8:
                     if kind == "drone":
                         self.duck(False)
                     elif self.y <= 0.05:
@@ -600,59 +659,73 @@ class CyberRunner:
             else:
                 for gx, grow in self.gems:
                     dx = gx - self.player_x
-                    if 1.5 <= dx <= 5.0 and self.y <= 0.05:
+                    if 1.5 <= dx <= 5.5 and self.y <= 0.05 and grow <= 3:
                         self.jump(False)
                         break
 
-        # Runner physics
-        self.vy -= 36.0 * dt
+        # Runner physics (y=0.0 ground -> row 4, up to y=3.1 -> row 1)
+        self.vy -= 38.0 * dt
         self.y += self.vy * dt
         if self.y <= 0.0:
             self.y = 0.0
             self.vy = 0.0
             self.jumps_used = 0
-        elif self.y > 2.35:
-            self.y = 2.35
+        elif self.y > 3.1:
+            self.y = 3.1
             self.vy = min(self.vy, 0.0)
+
+        # Record ghost trail while jumping or sprinting fast
+        if self.y > 0.25 or self.speed > 26.5:
+            cur_r = max(1, 4 - int(round(self.y)))
+            if len(self.trail) < 5 and (not self.trail or abs(self.trail[-1][0] - (self.player_x - 1)) > 1.2):
+                self.trail.append((float(self.player_x - 1.4), cur_r, 0.14))
 
         # Advance world
         move = self.speed * dt
         self.dist += move
-        self.score += dt * 18.0
-        self.speed = min(35.0, 23.0 + self.score * 0.025)
+        self.score += dt * 20.0 * (1.0 + 0.15 * (self.combo - 1))
+        self.speed = min(38.0, 24.0 + self.score * 0.024)
         if int(self.score) > self.best and not self.auto_mode:
             self.best = int(self.score)
 
-        self.obstacles = [[ox - move, k] for ox, k in self.obstacles if ox - move > -3]
+        self.obstacles = [[ox - move, k] for ox, k in self.obstacles if ox - move > -4]
         self.gems = [[gx - move, gr] for gx, gr in self.gems if gx - move > -2]
 
         self.next_spawn -= move
         if self.next_spawn <= 0:
-            kind = random.choices(["spike", "double", "pillar", "drone"], weights=[38, 22, 22, 18])[0]
-            self.obstacles.append([float(self.w + 1), kind])
-            if random.random() < 0.65:
-                gx = float(self.w + (2 if kind in ("spike", "double") else 9))
-                grow = 1 if kind == "pillar" else random.choice([1, 2])
+            kind = random.choices(["spike", "double", "pillar", "drone"], weights=[34, 22, 22, 22])[0]
+            self.obstacles.append([float(self.w + 2), kind])
+            if random.random() < 0.72:
+                gx = float(self.w + (2 if kind in ("spike", "double") else 10))
+                grow = 1 if kind == "pillar" else random.choice([1, 2, 2])
                 self.gems.append([gx, grow])
-            min_gap = max(13.5, self.speed * 0.56)
-            self.next_spawn = random.uniform(min_gap, min_gap + 10.0)
+            min_gap = max(14.0, self.speed * 0.56)
+            self.next_spawn = random.uniform(min_gap, min_gap + 9.5)
 
-        # Player hitbox in grid coords: rows 0(top)..3(ground)
-        py_row = 3 - int(round(self.y))
+        # Player hitbox in grid coords: rows 0(top)..4(ground)
+        py_row = 4 - int(round(self.y))
         px_l = self.player_x - 1
         px_r = self.player_x + 1
         ducking = self.duck_timer > 0 and self.y <= 0.05
-        p_rows = {3} if ducking else {max(0, py_row - 1), min(3, py_row)}
+        p_rows = {4} if ducking else {max(1, py_row - 1), min(4, py_row)}
 
-        # Gem pickup
+        # Gem pickup + combo multiplier
         kept_gems = []
         for gx, grow in self.gems:
             gcol = int(round(gx))
             if px_l - 1 <= gcol <= px_r + 1 and grow in p_rows:
-                self.score += 25.0
-                if not self.auto_mode and int(self.score) > self.best:
-                    self.best = int(self.score)
-                self.spawn_sparks(gx, 3 - grow, 5, 220)
+                pts = 25 * self.combo
+                self.score += pts
+                self.combo = min(5, self.combo + 1)
+                self.combo_timer = 3.2
+                if not self.auto_mode:
+                    if int(self.score) > self.best:
+                        self.best = int(self.score)
+                    self.border_flash = 0.16
+                    self.border_flash_col = 220
+                    tag = f"+{pts}" if self.combo <= 2 else f"+{pts} x{self.combo}!"
+                    self.add_popup(gx, max(1, grow - 1), tag, 226)
+                self.spawn_sparks(gx, 4 - grow, 6, 220)
             else:
                 kept_gems.append([gx, grow])
         self.gems = kept_gems
@@ -662,13 +735,13 @@ class CyberRunner:
         for ox, kind in self.obstacles:
             ocol = int(round(ox))
             if kind == "spike":
-                o_cols, o_rows = {ocol}, {3}
+                o_cols, o_rows = {ocol}, {4}
             elif kind == "double":
-                o_cols, o_rows = {ocol, ocol + 1}, {3}
+                o_cols, o_rows = {ocol, ocol + 1}, {4}
             elif kind == "pillar":
-                o_cols, o_rows = {ocol}, {2, 3}
-            else:  # drone
-                o_cols, o_rows = {ocol}, {2}
+                o_cols, o_rows = {ocol}, {3, 4}
+            else:  # drone: ◄◈► on row 3
+                o_cols, o_rows = {ocol - 1, ocol, ocol + 1}, {3}
             if (o_cols & {self.player_x - 1, self.player_x, self.player_x + 1}) and (o_rows & p_rows):
                 hit = True
                 break
@@ -679,10 +752,17 @@ class CyberRunner:
             else:
                 self.best = max(self.best, int(self.score))
                 self.score = 0.0
-                self.speed = 23.0
-                self.crash_timer = 0.32
-                self.obstacles = [o for o in self.obstacles if o[0] > self.player_x + 10]
-                self.spawn_sparks(self.player_x, self.y + 0.5, 8, 203)
+                self.combo = 1
+                self.combo_timer = 0.0
+                self.speed = 24.0
+                self.crash_timer = 0.36
+                self.border_flash = 0.28
+                self.border_flash_col = 196
+                if download_done:
+                    self.crashed_after_done = True
+                self.obstacles = [o for o in self.obstacles if o[0] > self.player_x + 11]
+                self.spawn_sparks(self.player_x, self.y + 0.6, 12, 196)
+                self.spawn_sparks(self.player_x, self.y + 0.6, 6, 208)
 
     def render_rows(self, use_color):
         w = self.w
@@ -692,64 +772,118 @@ class CyberRunner:
             if 0 <= r < self.h and 0 <= c < w:
                 grid[r][c] = (ch, col)
 
-        # Stars
+        # Layer 1: Parallax cyberpunk skyline silhouette (subtle dark depth)
+        sky_off = int(self.sky_scroll)
+        for c in range(w):
+            sc = (c + sky_off) % self.sky_len
+            bh = self.skyline_h[sc]
+            for h_i in range(bh):
+                row = self.h - 1 - h_i
+                if row < 1:
+                    continue
+                if h_i == bh - 1:
+                    put(row, c, "▄", 236)
+                else:
+                    win_col = self.skyline_win.get((sc, h_i))
+                    if win_col is not None:
+                        put(row, c, "▪", win_col)
+                    else:
+                        put(row, c, "░", 235)
+
+        # Layer 2: Twinkling stars in upper sky
         for sx, sr, ch in self.stars:
-            put(sr, int(sx), ch, 239 if ch in ("·", "∙") else 245)
+            ci = int(sx)
+            if 0 <= ci < w and grid[sr][ci][0] == " ":
+                put(sr, ci, ch, 239 if ch in ("·", "∙") else 245)
 
-        # Gems
+        # Layer 3: Ghost speed trail behind runner
+        for tx, tr, ttl in self.trail:
+            ci = int(round(tx))
+            put(tr, ci, "▒" if ttl > 0.07 else "░", 31 if ttl > 0.07 else 24)
+
+        # Layer 4: Spinning golden data shards
+        gem_ch = "◆" if int(self.stride_t * 6) % 2 == 0 else "◇"
+        gem_col = 220 if gem_ch == "◆" else 226
         for gx, grow in self.gems:
-            put(grow, int(round(gx)), "◆", 220)
+            put(grow, int(round(gx)), gem_ch, gem_col)
 
-        # Obstacles
+        # Layer 5: Obstacles with animated neon cores
         bases = set()
+        pulse = int(self.stride_t * 8) % 2
         for ox, kind in self.obstacles:
             c = int(round(ox))
             if kind == "spike":
-                put(3, c, "▲", 203)
+                put(4, c, "▲", 196 if pulse == 0 else 203)
                 bases.add(c)
             elif kind == "double":
-                put(3, c, "▲", 203)
-                put(3, c + 1, "▲", 203)
+                put(4, c, "▲", 196)
+                put(4, c + 1, "▲", 203)
                 bases.add(c)
                 bases.add(c + 1)
             elif kind == "pillar":
-                put(2, c, "▓", 203)
-                put(3, c, "▓", 196)
+                put(3, c, "▓" if pulse == 0 else "▒", 199)
+                put(4, c, "█", 196)
                 bases.add(c)
             elif kind == "drone":
-                put(2, c, "◈", 207)
+                put(3, c - 1, "◄", 207)
+                put(3, c, "◈" if pulse == 0 else "◉", 201)
+                put(3, c + 1, "►", 207)
 
-        # Particles
+        # Layer 6: Sparks & thruster flames
         for px, py, _, _, ch, _, col in self.particles:
-            put(3 - int(round(py)), int(round(px)), ch, col)
+            put(4 - int(round(py)), int(round(px)), ch, col)
 
-        # Runner sprite
+        # Layer 7: Detailed Cyber Runner sprite
         px = self.player_x
         if self.crash_timer > 0:
             for i, ch in enumerate("✦✕✦"):
-                put(3, px - 1 + i, ch, 196)
+                put(4, px - 1 + i, ch, 196)
         elif self.duck_timer > 0 and self.y <= 0.05:
             for i, ch in enumerate("▄██"):
-                put(3, px - 1 + i, ch, 51)
+                put(4, px - 1 + i, ch, 51 if i < 2 else 87)
+            put(4, px - 2, "·", 220)
         elif self.y > 0.15:
-            r_low = max(1, 3 - int(round(self.y)))
+            r_low = max(1, 4 - int(round(self.y)))
             r_top = max(0, r_low - 1)
-            top_sp = "◢█◣"
+            for i, ch in enumerate("◢█◣"):
+                put(r_top, px - 1 + i, ch, 51 if i != 1 else 87)
             low_sp = "✦▀✦" if self.boost_flash > 0 else " ▀ "
-            for i, ch in enumerate(top_sp):
-                put(r_top, px - 1 + i, ch, 51)
             for i, ch in enumerate(low_sp):
                 if ch != " ":
                     put(r_low, px - 1 + i, ch, 220 if ch == "✦" else 45)
+            # Plasma thruster flame below jumper
+            if self.vy > 1.0 and r_low + 1 < self.h:
+                flame_ch = "▼" if self.boost_flash > 0 else "▾"
+                put(r_low + 1, px, flame_ch, 208 if self.boost_flash > 0 else 220)
         else:
-            stride = int(self.stride_t * 10) % 2
-            low_sp = "▀▛▘" if stride == 0 else "▀▜▖"
+            stride = int(self.stride_t * 13) % 4
+            low_sp = ("▀▛▘", "▀▚▖", "▀▜▖", "▀▞▘")[stride]
             for i, ch in enumerate("▄█▄"):
-                put(2, px - 1 + i, ch, 51)
+                put(3, px - 1 + i, ch, 51 if i != 1 else 87)
             for i, ch in enumerate(low_sp):
-                put(3, px - 1 + i, ch, 45)
+                put(4, px - 1 + i, ch, 45)
 
-        # Build styled sky rows
+        # Layer 8: Floating score/boost popups
+        for pop_x, pop_r, txt, _, col in self.popups:
+            ri = max(0, min(self.h - 1, int(round(pop_r))))
+            ci = int(round(pop_x))
+            for i, ch in enumerate(txt):
+                put(ri, ci + i, ch, col)
+
+        # Layer 9: Top-right arcade HUD pill overlaid cleanly on row 0
+        spd_x = self.speed / 24.0
+        if self.auto_mode:
+            hud_txt = f"AUTO DEMO · {int(self.score):04d}"
+            hud_col = 45
+        else:
+            combo_tag = f"x{self.combo} COMBO · " if self.combo > 1 else ""
+            hud_txt = f"{combo_tag}{spd_x:.1f}x · {int(self.score):05d}"
+            hud_col = 226 if self.combo > 1 else 220
+        hx = max(1, w - len(hud_txt) - 1)
+        for i, ch in enumerate(hud_txt):
+            put(0, hx + i, ch, hud_col)
+
+        # Serialize sky + playfield rows with ANSI 256-color spans
         rows = []
         for r in range(self.h):
             out = []
@@ -763,15 +897,17 @@ class CyberRunner:
                 out.append("\x1b[0m")
             rows.append("".join(out))
 
-        # Animated neon ground track row
+        # High-speed dual-color neon cyber highway track
         shift = int(self.track_phase)
         track = []
         cur_col = None
         for c in range(w):
             if c in bases:
-                ch, col = "╩", 203
-            elif (c + shift) % 9 == 0:
-                ch, col = "━", 45
+                ch, col = "╩", 196
+            elif (c + shift) % 10 == 0:
+                ch, col = "━", 51
+            elif (c + shift) % 10 == 5:
+                ch, col = "━", 99
             else:
                 ch, col = "═", 238
             if use_color and col != cur_col:
@@ -794,7 +930,17 @@ def fmt_mb(n):
     return f"{n / (1024 * 1024):.1f}"
 
 
-def fmt_bar(frac, width, use_color, done=False):
+def fmt_bar(frac, width, use_color, done=False, pulse_phase=0):
+    if frac < 0:
+        # Indeterminate animated shimmer when total size is unknown
+        out = []
+        for i in range(width):
+            d = (i - pulse_phase) % width
+            ch = "█" if d < 3 else ("▓" if d < 5 else ("▒" if d < 7 else "░"))
+            out.append(ch)
+        s = "".join(out)
+        return f"\x1b[38;5;45m{s}\x1b[0m" if use_color else s
+
     frac = max(0.0, min(1.0, frac))
     full_units = frac * width
     full = int(full_units)
@@ -808,13 +954,28 @@ def fmt_bar(frac, width, use_color, done=False):
         empty = "░" * (width - len(filled))
     if not use_color:
         return filled + empty
-    bar_col = 82 if done else 45
-    return f"\x1b[38;5;{bar_col}m{filled}\x1b[38;5;238m{empty}\x1b[0m"
+    if done:
+        return f"\x1b[38;5;82m{filled}\x1b[38;5;238m{empty}\x1b[0m"
+    # Smooth cyan -> aqua -> emerald gradient across the filled portion
+    grad = [39, 45, 51, 49, 48, 84]
+    parts = []
+    fl = len(filled)
+    cur_c = None
+    for idx, ch in enumerate(filled):
+        c = grad[min(len(grad) - 1, int((idx / max(1, width - 1)) * len(grad)))]
+        if c != cur_c:
+            parts.append(f"\x1b[38;5;{c}m")
+            cur_c = c
+        parts.append(ch)
+    if empty:
+        parts.append(f"\x1b[38;5;238m{empty}")
+    parts.append("\x1b[0m")
+    return "".join(parts)
 
 
-def pad_box_line(styled, visible_len, inner_w, use_color):
+def pad_box_line(styled, visible_len, inner_w, use_color, border_col=240):
     pad = max(0, inner_w - visible_len)
-    b = "\x1b[38;5;240m│\x1b[0m" if use_color else "│"
+    b = f"\x1b[38;5;{border_col}m│\x1b[0m" if use_color else "│"
     return f"{b} {styled}{' ' * pad} {b}"
 
 
@@ -838,17 +999,16 @@ def main():
         cols = os.get_terminal_size(tty_fd).columns if use_tui else 72
     except OSError:
         cols = 72
-    if cols < 46:
+    if cols < 48:
         use_tui = False
         if tty_fd is not None:
             os.close(tty_fd)
             tty_fd = None
 
     use_color = use_tui and not NO_COLOR
-    box_w = min(max(50, cols - 2), 68)
+    box_w = min(max(52, cols - 2), 72)
     inner_w = box_w - 4  # inside "│ " and " │"
 
-    # Shared download coordinator state
     state = {
         "phase": "probing",
         "host_label": "probing...",
@@ -856,6 +1016,7 @@ def main():
         "release_base": PRIMARY,
         "items": [],
         "done": False,
+        "done_at": 0.0,
         "fatal": "",
         "desktop_installed": False,
         "icons_fetched": False,
@@ -886,6 +1047,7 @@ def main():
                 with state_lock:
                     state["fatal"] = f"srv: failed to download release manifest from {PRIMARY}"
                     state["done"] = True
+                    state["done_at"] = time.monotonic()
                 return
 
             alt_base = alt["base"] if alt else None
@@ -934,6 +1096,7 @@ def main():
                         with state_lock:
                             state["fatal"] = f"srv: {it.error}"
                             state["done"] = True
+                            state["done_at"] = time.monotonic()
                         return
                 icon_fut.result()
 
@@ -953,10 +1116,12 @@ def main():
             with state_lock:
                 state["phase"] = "done"
                 state["done"] = True
+                state["done_at"] = time.monotonic()
         except Exception as exc:
             with state_lock:
                 state["fatal"] = f"srv: installer error: {exc}"
                 state["done"] = True
+                state["done_at"] = time.monotonic()
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
@@ -983,11 +1148,12 @@ def main():
             sys.exit(1)
         for it in state["items"]:
             if it.verified:
-                sys.stdout.write(f"  ✓ {it.asset} ({fmt_mb(it.total)} MB, SHA-256 verified)\n")
+                sys.stdout.write(f"  ✓ {it.asset} ({fmt_mb(it.total)} MB, 100.0%, SHA-256 verified)\n")
         sys.stdout.flush()
     else:
         runner = CyberRunner(inner_w)
         show_game = True
+        finish_requested = False
         drawn_lines = 0
         t_start = time.monotonic()
         last_t = t_start
@@ -1002,7 +1168,7 @@ def main():
             write_tty("\x1b[?25l")
 
             def read_keys(wait_s):
-                nonlocal key_buf, show_game
+                nonlocal key_buf, show_game, finish_requested
                 r, _, _ = select.select([tty_fd], [], [], max(0.0, wait_s))
                 if not r:
                     return
@@ -1027,9 +1193,14 @@ def main():
                         runner.duck(True)
                         key_buf = key_buf[3:]
                     elif key_buf[0:1] == b"\x1b":
-                        if len(key_buf) >= 3:
+                        if len(key_buf) >= 3 and key_buf[1:2] == b"[":
                             key_buf = key_buf[3:]
-                        elif len(key_buf) == 2 and key_buf[1:2] != b"[":
+                        elif len(key_buf) == 1 and state["done"]:
+                            finish_requested = True
+                            key_buf = b""
+                        elif len(key_buf) >= 2 and key_buf[1:2] != b"[":
+                            if state["done"]:
+                                finish_requested = True
                             key_buf = key_buf[1:]
                         else:
                             break
@@ -1040,8 +1211,14 @@ def main():
                             runner.jump(True)
                         elif b0 in (b"s", b"S", b"j", b"J"):
                             runner.duck(True)
+                        elif b0 in (b"\r", b"\n"):
+                            if state["done"]:
+                                finish_requested = True
                         elif b0 in (b"q", b"Q"):
-                            show_game = not show_game
+                            if state["done"]:
+                                finish_requested = True
+                            else:
+                                show_game = not show_game
 
             def render_frame(final=False):
                 nonlocal drawn_lines, speed_ewma, last_bytes, last_speed_t
@@ -1052,30 +1229,42 @@ def main():
                     version = state["version"]
                     items = list(state["items"])
                     streams = state["streams"]
+                    is_done = state["done"]
+                    done_at = state["done_at"]
 
                 cur_bytes = sum(it.current_bytes() for it in items)
                 tot_bytes = sum(it.total for it in items)
-                if now - last_speed_t >= 0.15:
+                if not is_done and now - last_speed_t >= 0.15:
                     dt_s = now - last_speed_t
                     inst = max(0.0, (cur_bytes - last_bytes) / dt_s)
                     speed_ewma = inst if speed_ewma == 0 else (0.35 * inst + 0.65 * speed_ewma)
                     last_bytes = cur_bytes
                     last_speed_t = now
 
-                spin = SPINNER[int((now - t_start) * 12) % len(SPINNER)]
+                spin = SPINNER[int((now - t_start) * 14) % len(SPINNER)]
+                pulse_ph = int((now - t_start) * 20)
                 ver_tag = f"v{version}" if version else "latest"
                 stream_txt = f" · {streams} streams" if streams else ""
                 title_plain = f" SRV {ver_tag} · {host_label}{stream_txt} "
                 if len(title_plain) > box_w - 4:
                     title_plain = title_plain[: box_w - 5] + " "
                 dash_r = max(1, box_w - 3 - len(title_plain))
+
+                if final or (is_done and not state["fatal"]):
+                    b_col = 82
+                elif runner.border_flash > 0:
+                    b_col = runner.border_flash_col
+                else:
+                    b_col = 240
+
                 if use_color:
+                    title_col = 82 if (final or is_done) else 51
                     top_line = (
-                        f"\x1b[38;5;240m╭─\x1b[1;38;5;51m{title_plain}\x1b[0;38;5;240m"
+                        f"\x1b[38;5;{b_col}m╭─\x1b[1;38;5;{title_col}m{title_plain}\x1b[0;38;5;{b_col}m"
                         + ("─" * dash_r) + "╮\x1b[0m"
                     )
-                    sep_line = f"\x1b[38;5;240m├{'─' * (box_w - 2)}┤\x1b[0m"
-                    bot_line = f"\x1b[38;5;240m╰{'─' * (box_w - 2)}╯\x1b[0m"
+                    sep_line = f"\x1b[38;5;{b_col}m├{'─' * (box_w - 2)}┤\x1b[0m"
+                    bot_line = f"\x1b[38;5;{b_col}m╰{'─' * (box_w - 2)}╯\x1b[0m"
                 else:
                     top_line = f"╭─{title_plain}{'─' * dash_r}╮"
                     sep_line = f"├{'─' * (box_w - 2)}┤"
@@ -1084,21 +1273,41 @@ def main():
                 lines = [top_line]
                 if show_game:
                     for gr in runner.render_rows(use_color):
-                        lines.append(pad_box_line(gr, inner_w, inner_w, use_color))
+                        lines.append(pad_box_line(gr, inner_w, inner_w, use_color, b_col))
                     lines.append(sep_line)
 
-                # Progress rows
+                # Visual + Numerical progress dashboard
                 if not items:
                     msg = f"{spin} Racing GitHub & Fast Mirror for fastest route..."
                     msg = msg[:inner_w]
                     styled = colorize(spin, 51, use_color) + colorize(msg[1:], 250, use_color)
-                    lines.append(pad_box_line(styled, len(msg), inner_w, use_color))
+                    lines.append(pad_box_line(styled, len(msg), inner_w, use_color, b_col))
                 else:
+                    # Overall TOTAL progress bar (numerical % + MB + visual gradient bar)
+                    if len(items) > 1:
+                        all_done = all(it.verified for it in items)
+                        tot_frac = 1.0 if all_done else (cur_bytes / tot_bytes if tot_bytes > 0 else -1.0)
+                        tot_pct = 100.0 if all_done else (max(0.0, min(99.9, tot_frac * 100.0)) if tot_frac >= 0 else 0.0)
+                        tot_icon = "✓" if all_done else spin
+                        tot_icon_col = 82 if all_done else 51
+                        right_p = f" {tot_pct:5.1f}%  {fmt_mb(cur_bytes):>4s}/{fmt_mb(tot_bytes):>4s} MB" if tot_bytes > 0 else f" {fmt_mb(cur_bytes):>4s} MB"
+                        lbl_p = "Total  "
+                        bar_w = max(8, inner_w - 2 - len(lbl_p) - 1 - len(right_p))
+                        bar_s = fmt_bar(tot_frac, bar_w, use_color, done=all_done, pulse_phase=pulse_ph)
+                        row_s = (
+                            f"{colorize(tot_icon, tot_icon_col, use_color)} "
+                            f"{colorize(lbl_p, 87 if not all_done else 82, use_color)} "
+                            f"{bar_s}"
+                            f"{colorize(right_p, 252 if not all_done else 82, use_color)}"
+                        )
+                        vis_len = 2 + len(lbl_p) + 1 + bar_w + len(right_p)
+                        lines.append(pad_box_line(row_s, vis_len, inner_w, use_color, b_col))
+
                     for it in items:
                         got = it.current_bytes()
                         tot = it.total
-                        frac = 1.0 if it.verified else (got / tot if tot > 0 else 0.0)
-                        pct = int(round(frac * 100))
+                        frac = 1.0 if it.verified else (got / tot if tot > 0 else -1.0)
+                        pct = 100.0 if it.verified else (max(0.0, min(99.9, frac * 100.0)) if frac >= 0 else 0.0)
                         if it.verified:
                             icon_ch, icon_col = "✓", 82
                         elif it.failed:
@@ -1106,35 +1315,38 @@ def main():
                         else:
                             icon_ch, icon_col = spin, 51
 
-                        right_plain = f" {pct:3d}%  {fmt_mb(got):>4s}/{fmt_mb(tot):>4s} MB" if tot > 0 else f" {fmt_mb(got):>4s} MB"
+                        right_plain = f" {pct:5.1f}%  {fmt_mb(got):>4s}/{fmt_mb(tot):>4s} MB" if tot > 0 else f" {fmt_mb(got):>4s} MB"
                         lbl_plain = f"{it.label:<7s}"
                         bar_w = max(8, inner_w - 2 - len(lbl_plain) - 1 - len(right_plain))
-                        bar_str = fmt_bar(frac, bar_w, use_color, done=it.verified)
+                        bar_str = fmt_bar(frac, bar_w, use_color, done=it.verified, pulse_phase=pulse_ph)
                         row_styled = (
                             f"{colorize(icon_ch, icon_col, use_color)} "
-                            f"{colorize(lbl_plain, 252, use_color)} "
+                            f"{colorize(lbl_plain, 250, use_color)} "
                             f"{bar_str}"
-                            f"{colorize(right_plain, 247 if not it.verified else 82, use_color)}"
+                            f"{colorize(right_plain, 246 if not it.verified else 82, use_color)}"
                         )
                         vis_len = 2 + len(lbl_plain) + 1 + bar_w + len(right_plain)
-                        lines.append(pad_box_line(row_styled, vis_len, inner_w, use_color))
+                        lines.append(pad_box_line(row_styled, vis_len, inner_w, use_color, b_col))
 
-                # Footer HUD: speed + ETA + game score/controls
-                elapsed = now - t_start
-                if final and not state["fatal"]:
-                    avg_mb = (tot_bytes / max(0.05, elapsed)) / (1024 * 1024)
-                    left_p = f"✓ Installed {ver_tag} in {elapsed:.1f}s ({avg_mb:.1f} MB/s)"
-                    right_p = f"BEST {runner.best:04d}" if runner.ever_played else "SHA-256 OK"
-                    gap = max(1, inner_w - len(left_p) - len(right_p))
+                # Footer HUD: numerical speed + ETA + game controls/score
+                dl_elapsed = (done_at - t_start) if (is_done and done_at > t_start) else (now - t_start)
+                if (final or is_done) and not state["fatal"]:
+                    avg_mb = (tot_bytes / max(0.05, dl_elapsed)) / (1024 * 1024)
+                    if not final and not runner.auto_mode:
+                        left_p = f"✓ {ver_tag} READY ({dl_elapsed:.1f}s) · [Enter] Finish"
+                        right_p = f"HI {runner.best:04d} · [Space/↓]"
+                    else:
+                        left_p = f"✓ Installed {ver_tag} in {dl_elapsed:.1f}s ({avg_mb:.1f} MB/s)"
+                        right_p = f"BEST {runner.best:04d}" if runner.ever_played else "SHA-256 OK"
                     if len(left_p) + len(right_p) + 1 > inner_w:
                         left_p = left_p[: max(0, inner_w - len(right_p) - 1)]
-                        gap = max(1, inner_w - len(left_p) - len(right_p))
+                    gap = max(1, inner_w - len(left_p) - len(right_p))
                     hud_styled = (
                         colorize(left_p, 82, use_color)
                         + (" " * gap)
                         + colorize(right_p, 220 if runner.ever_played else 82, use_color)
                     )
-                    lines.append(pad_box_line(hud_styled, len(left_p) + gap + len(right_p), inner_w, use_color))
+                    lines.append(pad_box_line(hud_styled, len(left_p) + gap + len(right_p), inner_w, use_color, b_col))
                 else:
                     spd_mb = speed_ewma / (1024 * 1024)
                     rem_b = max(0, tot_bytes - cur_bytes)
@@ -1142,10 +1354,9 @@ def main():
                     eta_txt = f"ETA {eta_s:.0f}s" if eta_s >= 1.0 else ("ETA <1s" if spd_mb > 0.1 else "...")
                     left_p = f"» {spd_mb:4.1f} MB/s · {eta_txt}" if spd_mb > 0.05 else f"» {phase}..."
                     if runner.auto_mode:
-                        right_p = "AUTO [Space] Play · [q] Hide" if show_game else "[q] Show game"
+                        right_p = "[Space] Play · [↓] Slide · [q] Hide" if show_game else "[q] Show game"
                     else:
-                        sc = int(runner.score)
-                        right_p = f"[Space/↓] {sc:04d} · HI {runner.best:04d}"
+                        right_p = f"[Space]×2 [↓] Slide · HI {runner.best:04d}"
                     if len(left_p) + len(right_p) + 1 > inner_w:
                         right_p = right_p[: max(0, inner_w - len(left_p) - 1)]
                     gap = max(1, inner_w - len(left_p) - len(right_p))
@@ -1154,7 +1365,7 @@ def main():
                         + (" " * gap)
                         + colorize(right_p, 220 if not runner.auto_mode else 245, use_color)
                     )
-                    lines.append(pad_box_line(hud_styled, len(left_p) + gap + len(right_p), inner_w, use_color))
+                    lines.append(pad_box_line(hud_styled, len(left_p) + gap + len(right_p), inner_w, use_color, b_col))
 
                 lines.append(bot_line)
 
@@ -1163,7 +1374,6 @@ def main():
                     buf.append(f"\x1b[{drawn_lines}A\r")
                 for ln in lines:
                     buf.append(ln + "\x1b[K\n")
-                # Clear leftover lines if user toggled game off
                 if len(lines) < drawn_lines:
                     extra = drawn_lines - len(lines)
                     for _ in range(extra):
@@ -1174,12 +1384,25 @@ def main():
                 drawn_lines = len(lines)
 
             frame_dt = 1.0 / 30.0
-            while not state["done"] and not interrupted[0]:
+            while not interrupted[0]:
                 t0 = time.monotonic()
                 dt = t0 - last_t
                 last_t = t0
+                is_done = state["done"]
                 if show_game:
-                    runner.step(dt)
+                    runner.step(dt, download_done=is_done)
+                if is_done:
+                    # Auto-finish immediately if user stayed in AUTO mode or on fatal error.
+                    # If user is actively playing, let them finish their current run until
+                    # crash, Enter/Esc/q, or 3.5s without keypresses!
+                    if (
+                        state["fatal"]
+                        or runner.auto_mode
+                        or finish_requested
+                        or (runner.crashed_after_done and runner.crash_timer <= 0.02)
+                        or (t0 - max(state["done_at"], runner.last_input_t) >= 3.5)
+                    ):
+                        break
                 render_frame(final=False)
                 rem = frame_dt - (time.monotonic() - t0)
                 read_keys(max(0.005, rem))
