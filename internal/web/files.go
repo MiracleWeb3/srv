@@ -116,6 +116,8 @@ func (h *hub) handleFiles(w http.ResponseWriter, r *http.Request, parts []string
 		h.previewFile(w, r, v)
 	case sub == "watch" && r.Method == http.MethodGet:
 		h.watchFile(w, r, v)
+	case sub == "activity" && r.Method == http.MethodGet:
+		h.watchDirActivity(w, r, v)
 	case sub == "upload" && r.Method == http.MethodPost:
 		h.uploadFile(w, r, v)
 	case sub == "upload-init" && r.Method == http.MethodPost:
@@ -709,7 +711,7 @@ func (h *hub) watchFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 
-	poll := time.NewTicker(250 * time.Millisecond)
+	poll := time.NewTicker(120 * time.Millisecond)
 	defer poll.Stop()
 	ping := time.NewTicker(30 * time.Second)
 	defer ping.Stop()
@@ -754,6 +756,208 @@ func (h *hub) watchFile(w http.ResponseWriter, r *http.Request, v viewer) {
 			lastHash = nextHash
 			if changed {
 				if err := sendEvent(nextEv); err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+type dirFileStamp struct {
+	modNano int64
+	modUnix int64
+	size    int64
+}
+
+func skipActivityDir(name string) bool {
+	switch name {
+	case ".git", "node_modules", "target", "dist", "build", ".next", ".cache", "__pycache__", ".venv", "vendor", ".turbo", ".nuxt":
+		return true
+	}
+	return strings.HasPrefix(name, ".")
+}
+
+func skipActivityFile(name string) bool {
+	if name == ".DS_Store" || strings.HasPrefix(name, ".srv-edit-") || strings.HasSuffix(name, ".swp") ||
+		strings.HasSuffix(name, ".tmp") || strings.HasSuffix(name, "~") || strings.HasPrefix(name, "#") {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
+		".zip", ".tar", ".gz", ".bz2", ".xz", ".zst",
+		".o", ".a", ".so", ".dylib", ".dll", ".exe", ".wasm",
+		".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".lock", ".log":
+		return true
+	}
+	return false
+}
+
+func scanDirActivitySnapshot(root string) map[string]dirFileStamp {
+	const maxEntries = 2000
+	const maxDepth = 5
+	type node struct {
+		dir   string
+		depth int
+	}
+	out := make(map[string]dirFileStamp, 64)
+	queue := []node{{dir: root, depth: 0}}
+	seen := 0
+	for len(queue) > 0 && seen < maxEntries {
+		cur := queue[0]
+		queue = queue[1:]
+		entries, err := os.ReadDir(cur.dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if seen >= maxEntries {
+				break
+			}
+			if ent.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			name := ent.Name()
+			if ent.IsDir() {
+				if cur.depth < maxDepth && !skipActivityDir(name) {
+					queue = append(queue, node{dir: filepath.Join(cur.dir, name), depth: cur.depth + 1})
+				}
+				continue
+			}
+			if skipActivityFile(name) {
+				continue
+			}
+			info, err := ent.Info()
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			seen++
+			full := filepath.Join(cur.dir, name)
+			mt := info.ModTime()
+			out[full] = dirFileStamp{
+				modNano: mt.UnixNano(),
+				modUnix: mt.Unix(),
+				size:    info.Size(),
+			}
+		}
+	}
+	return out
+}
+
+func (h *hub) watchDirActivity(w http.ResponseWriter, r *http.Request, v viewer) {
+	rawDir := r.URL.Query().Get("dir")
+	if strings.TrimSpace(rawDir) == "" {
+		rawDir = r.URL.Query().Get("path")
+	}
+	abs, _, err := h.resolveFilePath(rawDir, v)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	if !st.IsDir() {
+		abs = filepath.Dir(abs)
+	}
+	upgrader := websocket.Upgrader{
+		CheckOrigin:       func(*http.Request) bool { return true },
+		HandshakeTimeout:  5 * time.Second,
+		EnableCompression: true,
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	conn.EnableWriteCompression(true)
+	_ = conn.SetCompressionLevel(flate.BestSpeed)
+	conn.SetReadLimit(4096)
+	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(90 * time.Second)) })
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		defer cancel()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		}
+	}()
+
+	type dirActivityEvent struct {
+		Type    string `json:"type"`
+		Path    string `json:"path"`
+		ModTime int64  `json:"mod_time,omitempty"`
+		Size    int64  `json:"size,omitempty"`
+	}
+	sendEvent := func(ev dirActivityEvent) error {
+		payload, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteMessage(websocket.TextMessage, payload)
+	}
+
+	prev := scanDirActivitySnapshot(abs)
+	if err := sendEvent(dirActivityEvent{Type: "ready", Path: abs}); err != nil {
+		return
+	}
+
+	poll := time.NewTicker(250 * time.Millisecond)
+	defer poll.Stop()
+	ping := time.NewTicker(30 * time.Second)
+	defer ping.Stop()
+
+	type touchedFile struct {
+		path  string
+		stamp dirFileStamp
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ping.C:
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		case <-poll.C:
+			next := scanDirActivitySnapshot(abs)
+			var changed []touchedFile
+			for p, st := range next {
+				old, ok := prev[p]
+				if !ok || old.modNano != st.modNano || old.size != st.size {
+					changed = append(changed, touchedFile{path: p, stamp: st})
+				}
+			}
+			prev = next
+			if len(changed) == 0 {
+				continue
+			}
+			sort.Slice(changed, func(i, j int) bool {
+				if changed[i].stamp.modNano == changed[j].stamp.modNano {
+					return changed[i].path < changed[j].path
+				}
+				return changed[i].stamp.modNano < changed[j].stamp.modNano
+			})
+			if len(changed) > 5 {
+				changed = changed[len(changed)-5:]
+			}
+			for _, item := range changed {
+				if err := sendEvent(dirActivityEvent{
+					Type:    "touch",
+					Path:    item.path,
+					ModTime: item.stamp.modUnix,
+					Size:    item.stamp.size,
+				}); err != nil {
 					return
 				}
 			}

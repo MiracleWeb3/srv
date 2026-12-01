@@ -1,9 +1,9 @@
 use gpui::{
-    div, prelude::*, px, Animation, AnimationExt, AnyElement, App, Context, CursorStyle,
-    DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Point,
-    SharedString, Window,
+    div, prelude::*, px, Animation, AnimationExt, AnyElement, App, ClipboardItem, Context,
+    CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    Pixels, Point, SharedString, Window,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use crate::config::{self, Config, Server};
 use crate::icons;
 use crate::notifications::{self, WaitingTracker};
 use crate::settings::{self, DesktopSettings};
-use crate::terminal::clipboard;
+use crate::terminal::{clipboard, emulator::normalize_hotkey};
 use crate::theme;
 use crate::transfer::engine::{
     self as transfer_engine, TransferDir, TransferItem, TransferState, TransferUpdate,
@@ -211,6 +211,13 @@ impl OpenTab {
         }
     }
 
+    fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        match &self.kind {
+            TabKind::Terminal { pane, .. } => pane.read(cx).focus_handle.contains_focused(window, cx),
+            TabKind::Editor { pane, .. } => pane.read(cx).focus_handle.contains_focused(window, cx),
+        }
+    }
+
     fn apply_settings(&self, s: &DesktopSettings, theme_changed: bool, cx: &mut App) {
         match &self.kind {
             TabKind::Terminal { pane, .. } => pane.update(cx, |p, cx| {
@@ -316,7 +323,13 @@ pub struct Workspace {
     view_anim_seq: u64,
     sidebar_anim_seq: u64,
     composer_anim_seq: u64,
-    tab_anim_seq: u64,
+    tab_anim_seqs: [u64; 2],
+    closing_sessions: HashSet<String>,
+    auto_opened_servers: HashSet<String>,
+    probed_agents: HashMap<String, HashSet<String>>,
+    probing_servers: HashSet<String>,
+    dir_watch_stop: Option<mpsc::UnboundedSender<()>>,
+    dir_watch_key: Option<(String, String)>,
 
     access_server: String,
     access_modal: AccessModalState,
@@ -363,15 +376,39 @@ impl Workspace {
             })
         });
 
-        let ws_ns = cx.entity().clone();
+        let ws_ns_dir_sub = cx.entity().clone();
+        let ws_ns_dir_esc = cx.entity().clone();
+        let ws_ns_name_sub = cx.entity().clone();
+        let ws_ns_name_esc = cx.entity().clone();
         let new_session_modal = NewSessionModal {
             open: false,
             selected_agent: "claude".into(),
-            dir_input: cx.new(|cx| TextInput::new("~ or /path/to/project", cx).with_monospace(true)),
+            dir_input: cx.new(|cx| {
+                TextInput::new("~ or /path/to/project", cx)
+                    .with_monospace(true)
+                    .on_submit(move |_, w, cx| {
+                        ws_ns_dir_sub.update(cx, |ws, cx| ws.submit_new_session(w, cx));
+                    })
+                    .on_escape(move |w, cx| {
+                        ws_ns_dir_esc.update(cx, |ws, cx| {
+                            ws.new_session_modal.open = false;
+                            ws.restore_focus(w, cx);
+                            cx.notify();
+                        });
+                    })
+            }),
             name_input: cx.new(|cx| {
-                TextInput::new("Custom session name (optional)", cx).on_submit(move |_, w, cx| {
-                    ws_ns.update(cx, |ws, cx| ws.submit_new_session(w, cx));
-                })
+                TextInput::new("Custom session name (optional)", cx)
+                    .on_submit(move |_, w, cx| {
+                        ws_ns_name_sub.update(cx, |ws, cx| ws.submit_new_session(w, cx));
+                    })
+                    .on_escape(move |w, cx| {
+                        ws_ns_name_esc.update(cx, |ws, cx| {
+                            ws.new_session_modal.open = false;
+                            ws.restore_focus(w, cx);
+                            cx.notify();
+                        });
+                    })
             }),
             creating: false,
             error: None,
@@ -495,7 +532,13 @@ impl Workspace {
             view_anim_seq: 0,
             sidebar_anim_seq: 0,
             composer_anim_seq: 0,
-            tab_anim_seq: 0,
+            tab_anim_seqs: [0, 0],
+            closing_sessions: HashSet::new(),
+            auto_opened_servers: HashSet::new(),
+            probed_agents: HashMap::new(),
+            probing_servers: HashSet::new(),
+            dir_watch_stop: None,
+            dir_watch_key: None,
             access_server,
             access_modal,
             invite_modal: None,
@@ -601,6 +644,7 @@ impl Workspace {
                     let _ = this.update(cx, |ws, cx| {
                         if let Some(c) = cat {
                             ws.catalog_by_server.insert(cat_host.clone(), c);
+                            ws.probe_agents_if_needed(&cat_host, cx);
                         }
                         if let Some(st) = stats {
                             ws.stats_by_server.insert(cat_host.clone(), st);
@@ -627,6 +671,20 @@ impl Workspace {
                             }
                             NodeEvent::Sessions(list) => {
                                 let was_online = ws.online_map.insert(ev_host.clone(), true);
+
+                                // Retire closing markers once the server confirms the session is gone.
+                                let live_ids: HashSet<String> =
+                                    list.iter().map(|s| s.id.clone()).collect();
+                                ws.closing_sessions.retain(|sid| {
+                                    // Keep suppression only if the server still reports it briefly while POST /close finishes.
+                                    live_ids.contains(sid)
+                                });
+
+                                let list: Vec<SessionInfo> = list
+                                    .into_iter()
+                                    .filter(|s| !ws.closing_sessions.contains(&s.id))
+                                    .collect();
+
                                 // Check for agent waiting transitions -> fire OS desktop notification.
                                 let waiting_events = ws.waiting_tracker.update(
                                     &ev_host,
@@ -648,7 +706,8 @@ impl Workspace {
                                     notifications::send_desktop_notification(&wev);
                                 }
 
-                                // Update metadata in open panes.
+                                // Update metadata in open panes and remove tabs whose session closed on server.
+                                let mut vanished: Vec<String> = Vec::new();
                                 for group in &ws.groups {
                                     for tab in &group.tabs {
                                         if tab.server_host == ev_host {
@@ -662,10 +721,15 @@ impl Workspace {
                                                     pane.update(cx, |p, cx| {
                                                         p.update_session_meta(u, cx);
                                                     });
+                                                } else if was_online == Some(true) {
+                                                    vanished.push(sid.to_string());
                                                 }
                                             }
                                         }
                                     }
+                                }
+                                for sid in vanished {
+                                    ws.close_tabs_for_remote_exit(&ev_host, &sid, cx);
                                 }
 
                                 // Skip full Workspace re-render if nothing visible in sidebar/tabs changed
@@ -689,21 +753,25 @@ impl Workspace {
                                         })
                                         .unwrap_or(true);
 
-                                // Auto-open the first live session on active server if nothing open yet.
-                                let should_auto_open =
-                                    ev_host == ws.active_server && ws.total_tabs() == 0;
+                                // Auto-open the first live session ONCE per server connection (never reopen closed last tab).
+                                let can_auto_open = ev_host == ws.active_server
+                                    && !ws.auto_opened_servers.contains(&ev_host)
+                                    && ws.total_tabs() == 0;
                                 let first_live = list
                                     .iter()
                                     .find(|s| !s.exited)
                                     .or_else(|| list.first())
                                     .cloned();
                                 ws.sessions_by_server.insert(ev_host.clone(), list);
-                                if should_auto_open {
+                                let mut did_auto_open = false;
+                                if can_auto_open {
                                     if let Some(sess) = first_live {
+                                        ws.auto_opened_servers.insert(ev_host.clone());
                                         ws.open_session_tab(&ev_host, sess, false, cx);
+                                        did_auto_open = true;
                                     }
                                 }
-                                if !visible_changed && !should_auto_open {
+                                if !visible_changed && !did_auto_open {
                                     return;
                                 }
                             }
@@ -909,10 +977,11 @@ impl Workspace {
                 self.split_open = false;
             }
         }
-        self.tab_anim_seq = self.tab_anim_seq.wrapping_add(1);
+        self.tab_anim_seqs[to_group] = self.tab_anim_seqs[to_group].wrapping_add(1);
         if let Some(tab) = self.groups[to_group].active_tab() {
             tab.focus(window, cx);
         }
+        self.sync_dir_activity_watch(cx);
         cx.notify();
     }
 
@@ -926,8 +995,273 @@ impl Workspace {
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
-        self.sidebar_anim_seq = self.sidebar_anim_seq.wrapping_add(1);
+        if self.sidebar_open {
+            self.sidebar_anim_seq = self.sidebar_anim_seq.wrapping_add(1);
+        }
         cx.notify();
+    }
+
+    fn probe_agents_if_needed(&mut self, server_host: &str, cx: &mut Context<Self>) {
+        let needs_probe = self
+            .catalog_by_server
+            .get(server_host)
+            .map(|c| c.agents.iter().any(|a| a.id != "shell" && a.installed.is_none()))
+            .unwrap_or(false);
+        if !needs_probe
+            || self.probed_agents.contains_key(server_host)
+            || self.probing_servers.contains(server_host)
+        {
+            return;
+        }
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            return;
+        };
+        let host = server_host.to_string();
+        self.probing_servers.insert(host.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let mut found = HashSet::new();
+            let mut any_ok = false;
+            for dir in [
+                "~/.local/bin",
+                "~/.cargo/bin",
+                "~/.grok/bin",
+                "~/.opencode/bin",
+                "~/.npm-global/bin",
+                "/usr/local/lib/srv-web/agents",
+                "/usr/local/bin",
+                "/usr/bin",
+            ] {
+                if let Ok(listing) = client.list_files(dir, true).await {
+                    any_ok = true;
+                    for e in listing.entries {
+                        if !e.is_dir {
+                            found.insert(e.name);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send((any_ok, found));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((any_ok, found)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.probing_servers.remove(&host);
+                    if any_ok {
+                        ws.probed_agents.insert(host.clone(), found);
+                        if let Some(found_set) = ws.probed_agents.get(&host) {
+                            let _ = found_set;
+                        }
+                        if ws.new_session_modal.open && ws.active_server == host {
+                            let cur_valid = ws
+                                .available_agents(&host)
+                                .iter()
+                                .any(|(id, _)| id == &ws.new_session_modal.selected_agent);
+                            if !cur_valid {
+                                ws.new_session_modal.selected_agent =
+                                    ws.default_selected_agent(&host);
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn available_agents(&self, server_host: &str) -> Vec<(String, String)> {
+        let raw = self
+            .catalog_by_server
+            .get(server_host)
+            .map(|c| c.agents.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    client::AgentInfo { id: "claude".into(), name: "Claude Code".into(), installed: None },
+                    client::AgentInfo { id: "opencode".into(), name: "OpenCode".into(), installed: None },
+                    client::AgentInfo { id: "jcode".into(), name: "JCode".into(), installed: None },
+                    client::AgentInfo { id: "agy".into(), name: "Agy".into(), installed: None },
+                    client::AgentInfo { id: "codex".into(), name: "Codex".into(), installed: None },
+                    client::AgentInfo { id: "shell".into(), name: "Shell".into(), installed: Some(true) },
+                ]
+            });
+        let probed = self.probed_agents.get(server_host);
+        rank_and_filter_agents(&raw, probed, &self.settings.agent_usage)
+    }
+
+    fn default_selected_agent(&self, server_host: &str) -> String {
+        self.available_agents(server_host)
+            .into_iter()
+            .next()
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| "shell".into())
+    }
+
+    fn sync_dir_activity_watch(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.follow_agent_code {
+            if let Some(stop) = self.dir_watch_stop.take() {
+                let _ = stop.send(());
+            }
+            self.dir_watch_key = None;
+            return;
+        }
+        let target = self
+            .active_pane()
+            .map(|p| {
+                let pr = p.read(cx);
+                (pr.server_host.clone(), pr.session.dir.clone())
+            })
+            .filter(|(h, d)| !h.is_empty() && !d.is_empty());
+        let Some((host, dir)) = target else {
+            if let Some(stop) = self.dir_watch_stop.take() {
+                let _ = stop.send(());
+            }
+            self.dir_watch_key = None;
+            return;
+        };
+        if self.dir_watch_key.as_ref() == Some(&(host.clone(), dir.clone())) {
+            return;
+        }
+        if let Some(stop) = self.dir_watch_stop.take() {
+            let _ = stop.send(());
+        }
+        let Some(client) = self.clients.get(&host).cloned() else {
+            self.dir_watch_key = None;
+            return;
+        };
+        let (stop_tx, mut ev_rx) = client.spawn_dir_activity_watch(self.rt.handle(), dir.clone());
+        self.dir_watch_stop = Some(stop_tx);
+        self.dir_watch_key = Some((host.clone(), dir));
+        cx.spawn(async move |this, cx| {
+            while let Some(path) = ev_rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    ws.open_agent_file_in_code_view(&host, path, None, Some("Live edit"), cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_agent_file_in_code_view(
+        &mut self,
+        server_host: &str,
+        path: String,
+        line_1based: Option<usize>,
+        note: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.follow_agent_code {
+            return;
+        }
+        let code_slot = self.group_slot(GroupRole::Code);
+        if !self.split_open && self.groups[code_slot].is_empty() {
+            return;
+        }
+        if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
+            self.groups[g].active_idx = Some(idx);
+            if let (Some(ln), Some(ed)) = (line_1based, self.groups[g].tabs[idx].editor_pane()) {
+                ed.update(cx, |pane, cx| pane.reveal_agent_line(ln, note, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.clients.get(server_host).cloned() else {
+            return;
+        };
+        let rt_handle = self.rt.handle().clone();
+        let host = server_host.to_string();
+        let font_sz = px(self.settings.editor_font_size);
+        let font_fam = self.settings.editor_font_family.clone();
+        let ed_scroll = self.settings.editor_scroll_speed;
+        let pane = cx.new(|cx| {
+            let mut ep = EditorPane::new(
+                host.clone(),
+                path.clone(),
+                client,
+                rt_handle,
+                font_sz,
+                font_fam,
+                ed_scroll,
+                cx,
+            );
+            if let Some(ln) = line_1based {
+                ep.agent_line = Some(ln.saturating_sub(1));
+                ep.last_agent_note = note.map(str::to_string);
+            }
+            ep
+        });
+        let ws_ctx = cx.entity().clone();
+        let ed_for_ctx = pane.clone();
+        pane.update(cx, |e, _| {
+            e.set_on_context_menu(move |pos, w, cx| {
+                let e_c = ed_for_ctx.clone();
+                let ws_c = ws_ctx.clone();
+                w.defer(cx, move |w, cx| {
+                    ws_c.update(cx, |ws, cx| ws.show_editor_menu(e_c, pos, w, cx));
+                });
+            });
+        });
+        let idx = self.groups[code_slot].tabs.len();
+        self.groups[code_slot].tabs.push(OpenTab {
+            server_host: host,
+            kind: TabKind::Editor { path, pane },
+        });
+        self.groups[code_slot].active_idx = Some(idx);
+        self.tab_anim_seqs[code_slot] = self.tab_anim_seqs[code_slot].wrapping_add(1);
+        cx.notify();
+    }
+
+    fn handle_agent_file_hint(
+        &mut self,
+        server_host: String,
+        workdir: String,
+        raw_path: String,
+        line_1based: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.follow_agent_code {
+            return;
+        }
+        let code_slot = self.group_slot(GroupRole::Code);
+        if !self.split_open && self.groups[code_slot].is_empty() {
+            return;
+        }
+        let resolved = resolve_hint_path(&workdir, &raw_path, self.file_tree.root_path.as_str());
+        if let Some((g, idx)) = self.find_editor_tab(&server_host, &resolved) {
+            self.groups[g].active_idx = Some(idx);
+            if let (Some(ln), Some(ed)) = (line_1based, self.groups[g].tabs[idx].editor_pane()) {
+                ed.update(cx, |pane, cx| pane.reveal_agent_line(ln, None, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.clients.get(&server_host).cloned() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let check_path = resolved.clone();
+        self.rt.spawn(async move {
+            let ok = matches!(client.preview_file(&check_path).await, Ok(p) if !p.binary);
+            let _ = tx.send(ok);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(true) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.open_agent_file_in_code_view(
+                        &server_host,
+                        resolved,
+                        line_1based,
+                        Some("Agent inspecting"),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     fn toggle_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1278,7 +1612,11 @@ impl Workspace {
                 cx,
             )
         });
+        let dir_for_hint = dir_for_files.clone();
+        let host_for_cbs = host.clone();
         let ws_ctx = cx.entity().clone();
+        let ws_exit = cx.entity().clone();
+        let ws_hint = cx.entity().clone();
         let pane_for_ctx = pane.clone();
         pane.update(cx, |p, _| {
             p.set_on_context_menu(move |pos, w, cx| {
@@ -1286,6 +1624,24 @@ impl Workspace {
                 let ws_c = ws_ctx.clone();
                 w.defer(cx, move |w, cx| {
                     ws_c.update(cx, |ws, cx| ws.show_terminal_menu(p_c, pos, w, cx));
+                });
+            });
+            let h_exit = host_for_cbs.clone();
+            p.set_on_exit(move |exited_sid, cx| {
+                ws_exit.update(cx, |ws, cx| {
+                    ws.close_tabs_for_remote_exit(&h_exit, &exited_sid, cx);
+                });
+            });
+            let h_hint = host_for_cbs;
+            p.set_on_file_hint(move |path, line, cx| {
+                ws_hint.update(cx, |ws, cx| {
+                    ws.handle_agent_file_hint(
+                        h_hint.clone(),
+                        dir_for_hint.clone(),
+                        path,
+                        line,
+                        cx,
+                    );
                 });
             });
         });
@@ -1310,7 +1666,8 @@ impl Workspace {
         if self.settings.show_files_in_explorer {
             self.load_tree_root(server_host, &dir_for_files, cx);
         }
-        self.tab_anim_seq = self.tab_anim_seq.wrapping_add(1);
+        self.tab_anim_seqs[target] = self.tab_anim_seqs[target].wrapping_add(1);
+        self.sync_dir_activity_watch(cx);
         cx.notify();
     }
 
@@ -1379,7 +1736,7 @@ impl Workspace {
         if into_other_block || !self.groups[1 - target].is_empty() {
             self.split_open = true;
         }
-        self.tab_anim_seq = self.tab_anim_seq.wrapping_add(1);
+        self.tab_anim_seqs[target] = self.tab_anim_seqs[target].wrapping_add(1);
         self.groups[target].tabs[idx].focus(window, cx);
         cx.notify();
     }
@@ -1404,42 +1761,190 @@ impl Workspace {
         }
     }
 
-    fn close_tab(&mut self, group_idx: usize, tab_idx: usize, cx: &mut Context<Self>) {
+    fn collect_terminable_session(&self, tab: &OpenTab, cx: &App) -> Option<(String, String)> {
+        if let TabKind::Terminal { session_id, pane } = &tab.kind {
+            let p = pane.read(cx);
+            if !p.session.read_only && !p.exited {
+                return Some((tab.server_host.clone(), session_id.clone()));
+            }
+        }
+        None
+    }
+
+    fn terminate_unreferenced_sessions(
+        &mut self,
+        candidates: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        for (host, sid) in candidates {
+            let still_open = self.groups.iter().any(|g| {
+                g.tabs
+                    .iter()
+                    .any(|t| t.server_host == host && t.session_id() == Some(sid.as_str()))
+            });
+            if still_open {
+                continue;
+            }
+            self.closing_sessions.insert(sid.clone());
+            if let Some(list) = self.sessions_by_server.get_mut(&host) {
+                list.retain(|s| s.id != sid);
+            }
+            if let Some(client) = self.clients.get(&host).cloned() {
+                let sid_req = sid.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.rt.spawn(async move {
+                    let _ = tx.send(client.close_session(&sid_req).await.map_err(|e| e.to_string()));
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Err(err)) = rx.await {
+                        let _ = this.update(cx, |ws, cx| {
+                            ws.closing_sessions.remove(&sid);
+                            ws.show_toast(format!("Failed to close session: {err}"), true, cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn close_tabs_for_remote_exit(
+        &mut self,
+        server_host: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for g_idx in 0..2 {
+            while let Some(idx) = self.groups[g_idx]
+                .tabs
+                .iter()
+                .position(|t| t.server_host == server_host && t.session_id() == Some(session_id))
+            {
+                self.groups[g_idx].tabs.remove(idx);
+                let new_len = self.groups[g_idx].tabs.len();
+                adjust_active_on_close(&mut self.groups[g_idx].active_idx, idx, new_len);
+                changed = true;
+            }
+        }
+        if let Some(list) = self.sessions_by_server.get_mut(server_host) {
+            list.retain(|s| s.id != session_id);
+        }
+        if !changed {
+            return;
+        }
+        for g_idx in 0..2 {
+            if self.groups[g_idx].is_empty() && !self.groups[1 - g_idx].is_empty() {
+                self.split_open = false;
+                self.active_group = 1 - g_idx;
+                break;
+            }
+        }
+        self.sync_dir_activity_watch(cx);
+        cx.notify();
+    }
+
+    fn close_tab(
+        &mut self,
+        group_idx: usize,
+        tab_idx: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if group_idx >= 2 || tab_idx >= self.groups[group_idx].tabs.len() {
             return;
         }
-        self.groups[group_idx].tabs.remove(tab_idx);
+        let removed = self.groups[group_idx].tabs.remove(tab_idx);
+        let term_candidate = self.collect_terminable_session(&removed, cx);
         let new_len = self.groups[group_idx].tabs.len();
         adjust_active_on_close(&mut self.groups[group_idx].active_idx, tab_idx, new_len);
         if self.groups[group_idx].is_empty() && !self.groups[1 - group_idx].is_empty() {
             self.split_open = false;
             self.active_group = 1 - group_idx;
         }
+        if let Some(cand) = term_candidate {
+            self.terminate_unreferenced_sessions(vec![cand], cx);
+        }
+        self.sync_dir_activity_watch(cx);
+        if let Some(w) = window {
+            self.restore_focus(w, cx);
+        }
         cx.notify();
     }
 
-    fn close_other_tabs(&mut self, group_idx: usize, keep_idx: usize, cx: &mut Context<Self>) {
+    fn close_other_tabs(
+        &mut self,
+        group_idx: usize,
+        keep_idx: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if group_idx >= 2 || keep_idx >= self.groups[group_idx].tabs.len() {
             return;
         }
         let kept = self.groups[group_idx].tabs.remove(keep_idx);
-        self.groups[group_idx].tabs.clear();
+        let removed: Vec<OpenTab> = self.groups[group_idx].tabs.drain(..).collect();
         self.groups[group_idx].tabs.push(kept);
         self.groups[group_idx].active_idx = Some(0);
+        let cands: Vec<(String, String)> = removed
+            .iter()
+            .filter_map(|t| self.collect_terminable_session(t, cx))
+            .collect();
+        if !cands.is_empty() {
+            self.terminate_unreferenced_sessions(cands, cx);
+        }
+        self.sync_dir_activity_watch(cx);
+        if let Some(w) = window {
+            self.restore_focus(w, cx);
+        }
         cx.notify();
     }
 
-    fn close_all_tabs(&mut self, group_idx: usize, cx: &mut Context<Self>) {
+    fn close_all_tabs(
+        &mut self,
+        group_idx: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if group_idx >= 2 {
             return;
         }
-        self.groups[group_idx].tabs.clear();
+        let removed: Vec<OpenTab> = self.groups[group_idx].tabs.drain(..).collect();
         self.groups[group_idx].active_idx = None;
         if !self.groups[1 - group_idx].is_empty() {
             self.split_open = false;
             self.active_group = 1 - group_idx;
         }
+        let cands: Vec<(String, String)> = removed
+            .iter()
+            .filter_map(|t| self.collect_terminable_session(t, cx))
+            .collect();
+        if !cands.is_empty() {
+            self.terminate_unreferenced_sessions(cands, cx);
+        }
+        self.sync_dir_activity_watch(cx);
+        if let Some(w) = window {
+            self.restore_focus(w, cx);
+        }
         cx.notify();
+    }
+
+    fn close_focused_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Resolve the actually focused group via GPUI focus first (e.g., Code View vs Agent split).
+        let mut target_group = None;
+        for slot in [self.active_group, 1 - self.active_group] {
+            if let Some(tab) = self.groups[slot].active_tab() {
+                if tab.is_focused(window, cx) {
+                    target_group = Some(slot);
+                    break;
+                }
+            }
+        }
+        let slot = target_group.unwrap_or(self.active_group);
+        if let Some(idx) = self.groups[slot].active_idx {
+            self.active_group = slot;
+            self.close_tab(slot, idx, Some(window), cx);
+        }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, is_err: bool, cx: &mut Context<Self>) {
@@ -1484,10 +1989,8 @@ impl Workspace {
     }
 
     fn copy_to_clipboard(&mut self, label: &str, text: &str, cx: &mut Context<Self>) {
-        match clipboard::write_clipboard_text(text) {
-            Ok(()) => self.show_toast(format!("Copied {label}"), false, cx),
-            Err(e) => self.show_toast(format!("Copy failed: {e}"), true, cx),
-        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        self.show_toast(format!("Copied {label}"), false, cx);
     }
 
     fn refresh_tree_parent(&mut self, host: &str, dir: &str, cx: &mut Context<Self>) {
@@ -2068,6 +2571,9 @@ impl Workspace {
         self.new_session_modal.open = true;
         self.new_session_modal.creating = false;
         self.new_session_modal.error = None;
+        self.new_session_modal.selected_agent = self.default_selected_agent(&self.active_server);
+        let host = self.active_server.clone();
+        self.probe_agents_if_needed(&host, cx);
         self.new_session_modal
             .dir_input
             .update(cx, |i, cx| i.set_value(dir, cx));
@@ -2564,23 +3070,23 @@ impl Workspace {
             let w1 = ws.clone();
             let w2 = ws.clone();
             let w3 = ws;
-            items.push(ContextEntry::item(icons::CLOSE, "Close", None, move |_, cx| {
-                w1.update(cx, |ws, cx| ws.close_tab(slot, idx, cx));
+            items.push(ContextEntry::item(icons::CLOSE, "Close", None, move |w, cx| {
+                w1.update(cx, |ws, cx| ws.close_tab(slot, idx, Some(w), cx));
             }));
             items.push(ContextEntry::item(
                 icons::CLOSE,
                 "Close Others",
                 None,
-                move |_, cx| {
-                    w2.update(cx, |ws, cx| ws.close_other_tabs(slot, idx, cx));
+                move |w, cx| {
+                    w2.update(cx, |ws, cx| ws.close_other_tabs(slot, idx, Some(w), cx));
                 },
             ));
             items.push(ContextEntry::item(
                 icons::CLOSE,
                 "Close All",
                 None,
-                move |_, cx| {
-                    w3.update(cx, |ws, cx| ws.close_all_tabs(slot, cx));
+                move |w, cx| {
+                    w3.update(cx, |ws, cx| ws.close_all_tabs(slot, Some(w), cx));
                 },
             ));
         }
@@ -2597,10 +3103,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let ws = cx.entity().clone();
-        let (host, dir) = {
+        let (host, dir, has_sel) = {
             let p = pane.read(cx);
-            (p.server_host.clone(), p.session.dir.clone())
+            (p.server_host.clone(), p.session.dir.clone(), p.has_selection())
         };
+        let p_copy = pane.clone();
         let p1 = pane.clone();
         let p2 = pane.clone();
         let p3 = pane.clone();
@@ -2614,6 +3121,18 @@ impl Workspace {
         let h7 = host;
 
         let items = vec![
+            ContextEntry::item(
+                icons::COPY,
+                if has_sel { "Copy" } else { "Copy Selection / View" },
+                Some(if cfg!(target_os = "macos") { "Cmd+C" } else { "Ctrl+Shift+C" }),
+                move |_, cx| {
+                    p_copy.update(cx, |p, cx| {
+                        if !p.copy_selection(cx) {
+                            p.copy_screen(cx);
+                        }
+                    });
+                },
+            ),
             ContextEntry::item(icons::CLIPPY, "Paste", Some("Ctrl+V"), move |_, cx| {
                 p1.update(cx, |p, cx| p.paste_from_clipboard(cx));
             }),
@@ -2684,6 +3203,7 @@ impl Workspace {
     ) {
         let ws = cx.entity().clone();
         let path = pane.read(cx).path.clone();
+        let e_copy = pane.clone();
         let e1 = pane.clone();
         let e2 = pane.clone();
         let e3 = pane.clone();
@@ -2699,6 +3219,9 @@ impl Workspace {
                 e2.update(cx, |e, cx| e.open_search(cx));
             }),
             ContextEntry::Divider,
+            ContextEntry::item(icons::COPY, "Copy", Some("Ctrl+C"), move |_, cx| {
+                e_copy.update(cx, |e, cx| e.copy_selection_or_line(cx));
+            }),
             ContextEntry::item(icons::COPY, "Copy All", None, move |_, cx| {
                 e3.update(cx, |e, cx| e.copy_all(cx));
             }),
@@ -2738,9 +3261,25 @@ impl Workspace {
         };
         let name = self.new_session_modal.name_input.read(cx).value.trim().to_string();
         let agent = self.new_session_modal.selected_agent.clone();
+        // Record usage frequency and persist atomically so the most-used harness floats to top & preselects.
+        *self.settings.agent_usage.entry(agent.clone()).or_insert(0) += 1;
+        self.persist_layout();
         self.new_session_modal.creating = true;
         self.new_session_modal.error = None;
         cx.notify();
+
+        // Older daemons without catalog `installed` field only enable `desktop=yes` (exit-on-finish)
+        // when `args` is non-empty for non-shell built-in agents; newer daemons use `X-Srv-No-Fallback-Shell`.
+        let legacy_server = self
+            .catalog_by_server
+            .get(&host)
+            .map(|c| c.agents.iter().all(|a| a.installed.is_none()))
+            .unwrap_or(false);
+        let compat_args = if legacy_server && agent != "shell" {
+            vec![agent_binary_name(&agent).to_string()]
+        } else {
+            Vec::new()
+        };
 
         let req = CreateSessionReq {
             host: "local".into(),
@@ -2749,7 +3288,7 @@ impl Workspace {
             name,
             cols: 120,
             rows: 36,
-            args: Vec::new(),
+            args: compat_args,
             create_dir: false,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2843,15 +3382,29 @@ impl Workspace {
     }
 
     fn close_remote_session(&mut self, server_host: String, session_id: String, cx: &mut Context<Self>) {
-        if let Some((g, idx)) = self.find_session_tab(&server_host, &session_id) {
-            self.close_tab(g, idx, cx);
+        self.closing_sessions.insert(session_id.clone());
+        if let Some(list) = self.sessions_by_server.get_mut(&server_host) {
+            list.retain(|s| s.id != session_id);
         }
-        let Some(client) = self.clients.get(&server_host).cloned() else {
-            return;
-        };
-        self.rt.spawn(async move {
-            let _ = client.close_session(&session_id).await;
-        });
+        if let Some((g, idx)) = self.find_session_tab(&server_host, &session_id) {
+            self.close_tab(g, idx, None, cx);
+        } else if let Some(client) = self.clients.get(&server_host).cloned() {
+            let sid = session_id.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.rt.spawn(async move {
+                let _ = tx.send(client.close_session(&sid).await.map_err(|e| e.to_string()));
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(err)) = rx.await {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.closing_sessions.remove(&session_id);
+                        ws.show_toast(format!("Failed to close session: {err}"), true, cx);
+                    });
+                }
+            })
+            .detach();
+            cx.notify();
+        }
     }
 
     fn open_onboard_modal(
@@ -3690,8 +4243,26 @@ impl Workspace {
         let ks = &event.keystroke;
         let key = ks.key.to_ascii_lowercase();
         let mods = ks.modifiers;
+        let norm = normalize_hotkey(&key, ks.key_char.as_deref());
 
-        if ((mods.control || mods.platform) && !mods.alt && key == "k")
+        if self.new_session_modal.open
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && (key == "enter" || key == "return")
+        {
+            cx.stop_propagation();
+            self.submit_new_session(window, cx);
+            return;
+        }
+
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('w') {
+            cx.stop_propagation();
+            self.close_focused_tab(window, cx);
+            return;
+        }
+
+        if ((mods.control || mods.platform) && !mods.alt && norm == Some('k'))
             || (!mods.control && !mods.alt && !mods.shift && key == "f1")
         {
             cx.stop_propagation();
@@ -3737,27 +4308,27 @@ impl Workspace {
             self.adjust_font_size(None, mods.shift, cx);
             return;
         }
-        if (mods.control || mods.platform) && !mods.alt && key == "b" {
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('b') {
             cx.stop_propagation();
             self.toggle_sidebar(cx);
             return;
         }
-        if (mods.control || mods.platform) && !mods.alt && (key == "d" || key == "\\") {
+        if (mods.control || mods.platform) && !mods.alt && (norm == Some('d') || key == "\\") {
             cx.stop_propagation();
             self.toggle_split(cx);
             return;
         }
-        if (mods.control || mods.platform) && mods.shift && key == "p" {
+        if (mods.control || mods.platform) && mods.shift && norm == Some('p') {
             cx.stop_propagation();
             self.toggle_composer(window, cx);
             return;
         }
-        if (mods.control || mods.platform) && !mods.alt && key == "n" {
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('n') {
             cx.stop_propagation();
             self.open_new_session_modal(window, cx);
             return;
         }
-        if mods.alt && !mods.control && key == "r" {
+        if mods.alt && !mods.control && !mods.platform && norm == Some('r') {
             cx.stop_propagation();
             if let Some((host, s, _)) = self.active_session_info(cx) {
                 self.open_rename_modal(host, s.id, s.name, window, cx);
@@ -4169,7 +4740,7 @@ impl Workspace {
         let role = group.role;
         let is_focused_group = self.active_group == slot;
         let active_idx = group.active_idx;
-        let tab_seq = self.tab_anim_seq;
+        let tab_seq = self.tab_anim_seqs[slot];
         let other_slot = 1 - slot;
 
         let role_label = role.label();
@@ -4277,18 +4848,19 @@ impl Workspace {
                                     cx.stop_propagation();
                                     ws.active_group = slot;
                                     ws.groups[slot].active_idx = Some(idx);
-                                    ws.tab_anim_seq = ws.tab_anim_seq.wrapping_add(1);
+                                    ws.tab_anim_seqs[slot] = ws.tab_anim_seqs[slot].wrapping_add(1);
                                     if let Some(t) = ws.groups[slot].tabs.get(idx) {
                                         t.focus(window, cx);
                                     }
+                                    ws.sync_dir_activity_watch(cx);
                                     cx.notify();
                                 }),
                             )
                             .on_mouse_down(
                                 MouseButton::Middle,
-                                cx.listener(move |ws, _, _, cx| {
+                                cx.listener(move |ws, _, window, cx| {
                                     cx.stop_propagation();
-                                    ws.close_tab(slot, idx, cx);
+                                    ws.close_tab(slot, idx, Some(window), cx);
                                 }),
                             )
                             .on_mouse_down(
@@ -4372,9 +4944,9 @@ impl Workspace {
                                     .tooltip(tooltip::tip("Close Tab", None))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |ws, _, _, cx| {
+                                        cx.listener(move |ws, _, window, cx| {
                                             cx.stop_propagation();
-                                            ws.close_tab(slot, idx, cx);
+                                            ws.close_tab(slot, idx, Some(window), cx);
                                         }),
                                     )
                                     .child(icons::icon(
@@ -4711,15 +5283,13 @@ impl Workspace {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |ws, _, _, cx| {
-                    if ws.active_group != slot {
-                        ws.active_group = slot;
-                        cx.notify();
-                    }
-                }),
-            )
+            .capture_any_mouse_down(cx.listener(move |ws, _, _, cx| {
+                if ws.active_group != slot {
+                    ws.active_group = slot;
+                    ws.sync_dir_activity_watch(cx);
+                    cx.notify();
+                }
+            }))
             .child(tab_strip)
             .when_some(breadcrumbs, |col, bc| col.child(bc))
             .child(body)
@@ -4737,6 +5307,8 @@ impl Workspace {
             let modified = ed.modified_count;
             let deleted = ed.deleted_count;
             let follow = ed.follow_edits;
+            let follow_agent = self.settings.follow_agent_code;
+            let agent_note = ed.last_agent_note.clone();
             let dirty = ed.dirty;
             let conflict = ed.external_conflict;
             let ed_follow = editor.clone();
@@ -4795,6 +5367,20 @@ impl Workspace {
                                     .text_color(theme::ready())
                                     .child(SharedString::from(format!("● {live_badge}"))),
                             )
+                            .when_some(agent_note, |el, note| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(theme::s(6.0))
+                                        .rounded(theme::s(4.0))
+                                        .bg(theme::accent())
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(theme::st(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_fg())
+                                        .child(SharedString::from(note)),
+                                )
+                            })
                             .when(added > 0, |el| {
                                 el.child(
                                     div()
@@ -4832,6 +5418,50 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(theme::s(4.0))
+                            .child(
+                                div()
+                                    .id("ed-follow-agent")
+                                    .h(theme::s(19.0))
+                                    .px(theme::s(7.0))
+                                    .rounded(theme::s(5.0))
+                                    .bg(if follow_agent {
+                                        theme::bg_list_active()
+                                    } else {
+                                        theme::bg_rail()
+                                    })
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip(
+                                        "Automatically open files modified or inspected by the active agent",
+                                        None,
+                                    ))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(10.0))
+                                    .text_color(if follow_agent {
+                                        theme::accent_link()
+                                    } else {
+                                        theme::ink_muted()
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|ws, _, _, cx| {
+                                            cx.stop_propagation();
+                                            ws.settings.follow_agent_code =
+                                                !ws.settings.follow_agent_code;
+                                            ws.persist_layout();
+                                            ws.sync_dir_activity_watch(cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if follow_agent {
+                                        "Follow Agent: ON"
+                                    } else {
+                                        "Follow Agent: OFF"
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id("ed-follow-edits")
@@ -5590,21 +6220,7 @@ impl Workspace {
     }
 
     fn render_new_session_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let agents: Vec<(String, String)> = self
-            .catalog_by_server
-            .get(&self.active_server)
-            .map(|c| c.agents.iter().map(|a| (a.id.clone(), a.name.clone())).collect())
-            .filter(|v: &Vec<_>| !v.is_empty())
-            .unwrap_or_else(|| {
-                vec![
-                    ("claude".into(), "Claude Code".into()),
-                    ("opencode".into(), "OpenCode".into()),
-                    ("jcode".into(), "JCode".into()),
-                    ("agy".into(), "Agy".into()),
-                    ("codex".into(), "Codex".into()),
-                    ("shell".into(), "Shell".into()),
-                ]
-            });
+        let agents = self.available_agents(&self.active_server);
 
         let quick_dirs: Vec<String> = self
             .config
@@ -5856,8 +6472,8 @@ impl Workspace {
                     )
                     .with_animation(
                         "new-sess-enter",
-                        Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
-                        |el, d| el.mt(px((1.0 - d) * 14.0)).opacity(0.4 + 0.6 * d),
+                        Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
+                        |el, d| el.opacity(0.25 + 0.75 * d),
                     ),
             )
             .into_any_element()
@@ -5959,8 +6575,8 @@ impl Workspace {
                     )
                     .with_animation(
                         "rename-enter",
-                        Animation::new(Duration::from_millis(150)).with_easing(theme::ease_out_cubic),
-                        |el, d| el.mt(px((1.0 - d) * 12.0)).opacity(0.4 + 0.6 * d),
+                        Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
+                        |el, d| el.opacity(0.25 + 0.75 * d),
                     ),
             )
             .into_any_element()
@@ -6127,8 +6743,8 @@ impl Workspace {
                     )
                     .with_animation(
                         "fp-enter",
-                        Animation::new(Duration::from_millis(145)).with_easing(theme::ease_out_cubic),
-                        |el, d| el.mt(px((1.0 - d) * 12.0)).opacity(0.4 + 0.6 * d),
+                        Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
+                        |el, d| el.opacity(0.25 + 0.75 * d),
                     ),
             )
             .into_any_element()
@@ -6184,8 +6800,8 @@ impl Workspace {
                 )
                 .with_animation(
                     SharedString::from(format!("toast-slide-{seq}")),
-                    Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
-                    |el, d| el.mb(px((1.0 - d) * -10.0)).opacity(0.25 + 0.75 * d),
+                    Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
+                    |el, d| el.opacity(0.2 + 0.8 * d),
                 )
                 .into_any_element(),
         )
@@ -6213,9 +6829,9 @@ impl Render for Workspace {
 
         let ws_entity = cx.entity().clone();
 
-        // Sidebar with single action handler + silky smooth width/opacity glide on toggle
+        // Sidebar with zero-reflow opacity transition (closed sidebar renders nothing).
         let sb_ent = ws_entity.clone();
-        let sidebar_el = if self.sidebar_open || self.sidebar_anim_seq > 0 {
+        let sidebar_el = if self.sidebar_open {
             let inner = sidebar::render_sidebar(
                 SidebarProps {
                     servers: &self.config.servers,
@@ -6240,7 +6856,6 @@ impl Render for Workspace {
                     sb_ent.update(cx, |ws, cx| ws.handle_sidebar_action(act, w, cx));
                 },
             );
-            let is_open = self.sidebar_open;
             let seq = self.sidebar_anim_seq;
             if seq == 0 {
                 Some(inner)
@@ -6248,18 +6863,15 @@ impl Render for Workspace {
                 Some(
                     div()
                         .h_full()
+                        .w(px(sidebar_w))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .child(inner)
                         .with_animation(
-                            SharedString::from(format!("sb-glide-{seq}")),
-                            Animation::new(Duration::from_millis(180))
+                            SharedString::from(format!("sb-fade-{seq}")),
+                            Animation::new(Duration::from_millis(120))
                                 .with_easing(theme::ease_out_cubic),
-                            move |el, d| {
-                                let frac = if is_open { d } else { 1.0 - d };
-                                el.w(px((sidebar_w * frac).round()))
-                                    .opacity(if is_open { 0.35 + 0.65 * d } else { 1.0 - d })
-                            },
+                            move |el, d| el.opacity(0.45 + 0.55 * d),
                         )
                         .into_any_element(),
                 )
@@ -6843,9 +7455,9 @@ impl Render for Workspace {
                     )
                     .with_animation(
                         "transfers-pop-enter",
-                        Animation::new(Duration::from_millis(160))
+                        Animation::new(Duration::from_millis(120))
                             .with_easing(theme::ease_out_cubic),
-                        |el, d| el.mb(px((1.0 - d) * -10.0)).opacity(0.4 + 0.6 * d),
+                        |el, d| el.opacity(0.25 + 0.75 * d),
                     )
                     .into_any_element(),
             )
@@ -6882,8 +7494,8 @@ impl Render for Workspace {
             main_stage_dock
                 .with_animation(
                     SharedString::from(format!("main-view-{view_seq}")),
-                    Animation::new(Duration::from_millis(150)).with_easing(theme::ease_out_cubic),
-                    |el, d| el.opacity(0.6 + 0.4 * d).pt(px((1.0 - d) * 6.0)),
+                    Animation::new(Duration::from_millis(110)).with_easing(theme::ease_out_cubic),
+                    |el, d| el.opacity(0.55 + 0.45 * d),
                 )
                 .into_any_element()
         };
@@ -7204,6 +7816,70 @@ fn watermark_row(label: &'static str, keys: &'static str) -> impl IntoElement {
         )
 }
 
+fn agent_binary_name(agent_id: &str) -> &str {
+    match agent_id.to_ascii_lowercase().as_str() {
+        "cursor" => "agent",
+        other => match other {
+            "" => "shell",
+            _ => agent_id,
+        },
+    }
+}
+
+fn rank_and_filter_agents(
+    raw: &[client::AgentInfo],
+    probed_bins: Option<&HashSet<String>>,
+    usage: &HashMap<String, u32>,
+) -> Vec<(String, String)> {
+    let mut kept: Vec<(usize, u32, bool, String, String)> = raw
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, a)| {
+            let is_shell = a.id == "shell";
+            let is_installed = if is_shell {
+                true
+            } else if let Some(flag) = a.installed {
+                flag
+            } else if let Some(bins) = probed_bins {
+                let bin = agent_binary_name(&a.id);
+                bins.contains(bin)
+            } else {
+                true
+            };
+            if !is_installed {
+                return None;
+            }
+            let freq = usage.get(&a.id).copied().unwrap_or(0);
+            Some((idx, freq, is_shell, a.id.clone(), a.name.clone()))
+        })
+        .collect();
+
+    kept.sort_by(|a, b| {
+        // Most frequently used first; tie-break non-shell before shell, then catalog order.
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    kept.into_iter().map(|(_, _, _, id, name)| (id, name)).collect()
+}
+
+fn resolve_hint_path(workdir: &str, raw: &str, tree_root: &str) -> String {
+    let raw = raw.trim();
+    if raw.starts_with('/') || raw.starts_with("~/") {
+        return raw.to_string();
+    }
+    let base = if !workdir.trim().is_empty() && workdir.trim() != "~" {
+        workdir.trim()
+    } else if !tree_root.trim().is_empty() {
+        tree_root.trim()
+    } else {
+        "~"
+    };
+    let clean_raw = raw.strip_prefix("./").unwrap_or(raw);
+    format!("{}/{}", base.trim_end_matches('/'), clean_raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7252,5 +7928,52 @@ mod tests {
         assert_eq!(active, Some(0));
         adjust_active_on_close(&mut active, 0, 0);
         assert_eq!(active, None);
+    }
+
+    #[test]
+    fn filters_installed_agents_and_sorts_by_usage_frequency() {
+        let raw = vec![
+            client::AgentInfo { id: "claude".into(), name: "Claude Code".into(), installed: Some(true) },
+            client::AgentInfo { id: "cursor".into(), name: "Cursor".into(), installed: Some(false) },
+            client::AgentInfo { id: "agy".into(), name: "Agy".into(), installed: Some(true) },
+            client::AgentInfo { id: "codex".into(), name: "Codex".into(), installed: Some(true) },
+            client::AgentInfo { id: "shell".into(), name: "Shell".into(), installed: Some(true) },
+        ];
+        let mut usage = HashMap::new();
+        usage.insert("agy".to_string(), 7);
+        usage.insert("codex".to_string(), 2);
+
+        let ranked = rank_and_filter_agents(&raw, None, &usage);
+        let ids: Vec<&str> = ranked.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["agy", "codex", "claude", "shell"]);
+
+        // Legacy server (`installed == None`) uses fallback binary probe set and keeps Cursor when `"agent"` exists.
+        let legacy = vec![
+            client::AgentInfo { id: "claude".into(), name: "Claude Code".into(), installed: None },
+            client::AgentInfo { id: "cursor".into(), name: "Cursor".into(), installed: None },
+            client::AgentInfo { id: "aider".into(), name: "Aider".into(), installed: None },
+            client::AgentInfo { id: "shell".into(), name: "Shell".into(), installed: None },
+        ];
+        let mut bins = HashSet::new();
+        bins.insert("agent".to_string());
+        let ranked_legacy = rank_and_filter_agents(&legacy, Some(&bins), &HashMap::new());
+        let legacy_ids: Vec<&str> = ranked_legacy.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(legacy_ids, vec!["cursor", "shell"]);
+    }
+
+    #[test]
+    fn resolves_relative_agent_file_hints() {
+        assert_eq!(
+            resolve_hint_path("/root/srv", "./src/main.rs", "/root/srv"),
+            "/root/srv/src/main.rs"
+        );
+        assert_eq!(
+            resolve_hint_path("~", "workspace.rs", "/root/srv"),
+            "/root/srv/workspace.rs"
+        );
+        assert_eq!(
+            resolve_hint_path("/root/srv", "/etc/hosts", "/root/srv"),
+            "/etc/hosts"
+        );
     }
 }

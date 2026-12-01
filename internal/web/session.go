@@ -28,6 +28,7 @@ type session struct {
 	owner          string
 	desktop        *desktopLaunch
 	noShell        bool
+	exitOnAgent    bool
 	strictDir      bool
 	isolatedAgents []string
 	mu             sync.Mutex

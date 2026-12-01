@@ -445,7 +445,7 @@ func (s *server) handler(private bool) http.Handler {
 		parts := strings.Split(route, "/")
 		isFilesRoute := parts[0] == "files" && (len(parts) == 1 && (r.Method == http.MethodGet || r.Method == http.MethodDelete) ||
 			len(parts) == 2 && (((parts[1] == "download" && (r.Method == http.MethodGet || r.Method == http.MethodHead)) ||
-				((parts[1] == "preview" || parts[1] == "watch" || parts[1] == "hash") && r.Method == http.MethodGet)) ||
+				((parts[1] == "preview" || parts[1] == "watch" || parts[1] == "activity" || parts[1] == "hash") && r.Method == http.MethodGet)) ||
 				((parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write" || parts[1] == "mkdir" || parts[1] == "upload-init" || parts[1] == "upload-commit" || parts[1] == "p2p-ticket") && r.Method == http.MethodPost) ||
 				(parts[1] == "upload-chunk" && r.Method == http.MethodPut) ||
 				(parts[1] == "upload-abort" && r.Method == http.MethodDelete)))
@@ -535,7 +535,19 @@ func (s *server) handler(private bool) http.Handler {
 				canInvite = false
 			}
 			if allowShell {
-				catalogAgents = append(catalogAgents, agents.Agent{ID: "shell", Name: "Shell terminal"})
+				shellInstalled := true
+				catalogAgents = append(catalogAgents, agents.Agent{ID: "shell", Name: "Shell terminal", Installed: &shellInstalled})
+			}
+			for i := range catalogAgents {
+				if catalogAgents[i].Installed != nil {
+					continue
+				}
+				cmd := catalogAgents[i].ID
+				if len(catalogAgents[i].Command) > 0 && catalogAgents[i].Command[0] != "" {
+					cmd = catalogAgents[i].Command[0]
+				}
+				inst := agents.BinaryInstalled(cmd)
+				catalogAgents[i].Installed = &inst
 			}
 			jsonOut(w, map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite, "role": v.role, "isAdmin": v.role == "owner"})
 			return
@@ -600,7 +612,8 @@ func (s *server) handler(private bool) http.Handler {
 					} else if isShell {
 						l.Agent = "shell"
 					}
-					sess, e := s.h.startPolicy(l, desktop, v.id, !v.policy.AllowShell, true, v.policy.MaxSessions, v.policy.IsolatedAgents)
+					exitOnAgent := r.Header.Get("X-Srv-No-Fallback-Shell") == "1"
+					sess, e := s.h.startPolicyOpts(l, desktop, v.id, !v.policy.AllowShell, exitOnAgent, true, v.policy.MaxSessions, v.policy.IsolatedAgents)
 					if errors.Is(e, errSessionLimit) {
 						http.Error(w, e.Error(), http.StatusTooManyRequests)
 						return
@@ -645,7 +658,8 @@ func (s *server) handler(private bool) http.Handler {
 						isolatedAgents = gr.IsolatedAgents
 					}
 				}
-				sess, e := s.h.startPolicy(l, desktop, ownerID, noShell, strictDir, 0, isolatedAgents)
+				exitOnAgent := r.Header.Get("X-Srv-No-Fallback-Shell") == "1"
+				sess, e := s.h.startPolicyOpts(l, desktop, ownerID, noShell, exitOnAgent, strictDir, 0, isolatedAgents)
 				if e != nil {
 					http.Error(w, e.Error(), 400)
 				} else {

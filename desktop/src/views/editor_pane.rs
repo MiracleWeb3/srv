@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::*, px, uniform_list, App, Context, CursorStyle, DragMoveEvent, FocusHandle,
-    Focusable, KeyDownEvent, MouseButton, Pixels, Rgba, ScrollDelta, ScrollStrategy,
+    div, prelude::*, px, uniform_list, App, ClipboardItem, Context, CursorStyle, DragMoveEvent,
+    FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Rgba, ScrollDelta, ScrollStrategy,
     ScrollWheelEvent, SharedString, UniformListScrollHandle, Window,
 };
 use std::collections::HashSet;
@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::client::{FilePreview, FileWatchEvent, NodeClient};
 use crate::icons;
-use crate::terminal::clipboard;
+use crate::terminal::{clipboard, emulator::normalize_hotkey};
 use crate::theme;
 use crate::views::drag::EmptyDrag;
 
@@ -31,6 +31,33 @@ fn expanded_visual_col(line: &str, char_col: usize) -> usize {
 
 fn expanded_line_len(line: &str) -> usize {
     line.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+}
+
+fn visual_col_to_char_col(line: &str, target_vis_col: usize) -> usize {
+    let mut vis = 0usize;
+    let mut chars = 0usize;
+    for ch in line.chars() {
+        let w = if ch == '\t' { 4 } else { 1 };
+        if vis + w > target_vis_col {
+            break;
+        }
+        vis += w;
+        chars += 1;
+    }
+    chars
+}
+
+fn first_diff_col(old_line: &str, new_line: &str) -> usize {
+    let mut col = 0usize;
+    let mut a = old_line.chars();
+    let mut b = new_line.chars();
+    while let (Some(ca), Some(cb)) = (a.next(), b.next()) {
+        if ca != cb {
+            break;
+        }
+        col += 1;
+    }
+    col
 }
 
 fn clamp_scroll_x_for_cursor(
@@ -381,6 +408,13 @@ pub struct EditorPane {
 
     pub cursor_line: usize,
     pub cursor_col: usize,
+    sel_anchor: Option<(usize, usize)>,
+    selecting: bool,
+    pub agent_line: Option<usize>,
+    pub agent_col: Option<usize>,
+    agent_hot_lines: HashSet<usize>,
+    agent_activity_seq: u64,
+    pub last_agent_note: Option<String>,
     scroll_x: f32,
     max_line_cols: usize,
     scroll_handle: UniformListScrollHandle,
@@ -437,6 +471,13 @@ impl EditorPane {
             pending_remote: None,
             cursor_line: 0,
             cursor_col: 0,
+            sel_anchor: None,
+            selecting: false,
+            agent_line: None,
+            agent_col: None,
+            agent_hot_lines: HashSet::new(),
+            agent_activity_seq: 0,
+            last_agent_note: None,
             scroll_x: 0.0,
             max_line_cols: 0,
             scroll_handle: UniformListScrollHandle::new(),
@@ -468,8 +509,104 @@ impl EditorPane {
 
     pub fn copy_all(&mut self, cx: &mut Context<Self>) {
         let content = self.lines.join("\n");
-        let _ = clipboard::write_clipboard_text(&content);
+        cx.write_to_clipboard(ClipboardItem::new_string(content));
         self.set_toast(format!("Copied {} lines", self.lines.len()), false, cx);
+    }
+
+    pub fn normalized_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.sel_anchor?;
+        let caret = (self.cursor_line, self.cursor_col);
+        if anchor == caret {
+            None
+        } else if anchor <= caret {
+            Some((anchor, caret))
+        } else {
+            Some((caret, anchor))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let ((sl, sc), (el, ec)) = self.normalized_selection()?;
+        if self.lines.is_empty() || sl >= self.lines.len() {
+            return None;
+        }
+        let el = el.min(self.lines.len().saturating_sub(1));
+        if sl == el {
+            let line = &self.lines[sl];
+            let b0 = Self::char_to_byte(line, sc);
+            let b1 = Self::char_to_byte(line, ec);
+            let slice = &line[b0.min(b1)..b0.max(b1)];
+            return (!slice.is_empty()).then(|| slice.to_string());
+        }
+        let mut out = String::new();
+        let first = &self.lines[sl];
+        let b0 = Self::char_to_byte(first, sc);
+        out.push_str(&first[b0..]);
+        for line in &self.lines[sl + 1..el] {
+            out.push('\n');
+            out.push_str(line);
+        }
+        let last = &self.lines[el];
+        let b1 = Self::char_to_byte(last, ec);
+        out.push('\n');
+        out.push_str(&last[..b1]);
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub fn copy_selection_or_line(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+            self.set_toast("Copied selection".into(), false, cx);
+        } else if let Some(line) = self.lines.get(self.cursor_line) {
+            cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+            self.set_toast("Copied line".into(), false, cx);
+        }
+    }
+
+    pub fn reveal_agent_line(
+        &mut self,
+        line_1based: usize,
+        note: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let idx = line_1based.saturating_sub(1).min(self.lines.len().saturating_sub(1));
+        self.agent_line = Some(idx);
+        self.agent_col = Some(0);
+        self.agent_hot_lines.insert(idx);
+        self.last_agent_note = Some(
+            note.map(str::to_string)
+                .unwrap_or_else(|| format!("Agent · Ln {}", idx + 1)),
+        );
+        self.bump_agent_pulse(cx);
+        if self.follow_edits {
+            self.scroll_handle
+                .scroll_to_item(idx, ScrollStrategy::Center);
+            self.ensure_col_visible_x(idx, 0);
+        }
+        cx.notify();
+    }
+
+    fn bump_agent_pulse(&mut self, cx: &mut Context<Self>) {
+        self.agent_activity_seq = self.agent_activity_seq.wrapping_add(1);
+        let seq = self.agent_activity_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |pane, cx| {
+                if pane.agent_activity_seq == seq {
+                    pane.agent_hot_lines.clear();
+                    pane.agent_line = None;
+                    pane.agent_col = None;
+                    pane.last_agent_note = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
@@ -589,10 +726,11 @@ impl EditorPane {
             self.modified_count = 0;
             self.deleted_count = 0;
         } else {
-            let diff = compute_line_diff(&self.lines, &incoming_lines);
+            let prev_lines = std::mem::take(&mut self.lines);
+            let diff = compute_line_diff(&prev_lines, &incoming_lines);
             self.lines = incoming_lines.clone();
             self.saved_lines = incoming_lines;
-            self.line_diffs = diff.marks;
+            self.line_diffs = diff.marks.clone();
             self.added_count = diff.added;
             self.modified_count = diff.modified;
             self.deleted_count = diff.deleted;
@@ -600,10 +738,28 @@ impl EditorPane {
             self.pending_remote = None;
             self.cursor_line = self.cursor_line.min(self.lines.len().saturating_sub(1));
             self.clamp_cursor_col();
-            if self.follow_edits {
-                if let Some(first_line) = diff.first_changed {
+            if self.sel_anchor.is_some() && diff.first_changed.is_some() {
+                self.sel_anchor = None;
+            }
+            if let Some(first_line) = diff.first_changed {
+                let first_col = first_diff_col(
+                    prev_lines.get(first_line).map(String::as_str).unwrap_or(""),
+                    self.lines.get(first_line).map(String::as_str).unwrap_or(""),
+                );
+                self.agent_line = Some(first_line);
+                self.agent_col = Some(first_col);
+                self.agent_hot_lines.clear();
+                for (i, mark) in diff.marks.iter().enumerate() {
+                    if *mark != LineDiff::Unchanged {
+                        self.agent_hot_lines.insert(i);
+                    }
+                }
+                self.last_agent_note = Some(format!("Agent edit · Ln {}", first_line + 1));
+                self.bump_agent_pulse(cx);
+                if self.follow_edits {
                     self.scroll_handle
                         .scroll_to_item(first_line, ScrollStrategy::Center);
+                    self.ensure_col_visible_x(first_line, first_col);
                 }
             }
         }
@@ -779,16 +935,32 @@ impl EditorPane {
         }
     }
 
-    fn ensure_cursor_visible_x(&mut self) {
+    fn ensure_col_visible_x(&mut self, line_idx: usize, char_col: usize) {
         let vis_col = self
             .lines
-            .get(self.cursor_line)
-            .map(|l| expanded_visual_col(l, self.cursor_col))
+            .get(line_idx)
+            .map(|l| expanded_visual_col(l, char_col))
             .unwrap_or(0);
         let caret_x = vis_col as f32 * self.char_width_px();
         let vp_w = self.code_viewport_width();
         let max_x = self.max_scroll_x();
         self.scroll_x = clamp_scroll_x_for_cursor(self.scroll_x, caret_x, vp_w, max_x);
+    }
+
+    fn ensure_cursor_visible_x(&mut self) {
+        self.ensure_col_visible_x(self.cursor_line, self.cursor_col);
+    }
+
+    fn x_to_char_col(&self, line_idx: usize, pos_x: Pixels) -> usize {
+        let base_x = f32::from(self.scroll_handle.0.borrow().base_handle.bounds().origin.x);
+        let code_origin_x = base_x + 48.0;
+        let cw = self.char_width_px();
+        let rel = (f32::from(pos_x) - code_origin_x + self.scroll_x).max(0.0);
+        let vis_col = (rel / cw).round() as usize;
+        self.lines
+            .get(line_idx)
+            .map(|l| visual_col_to_char_col(l, vis_col))
+            .unwrap_or(0)
     }
 
     fn on_scroll_wheel(
@@ -880,11 +1052,15 @@ impl EditorPane {
         let ks = &event.keystroke;
         let key = ks.key.to_ascii_lowercase();
         let mods = ks.modifiers;
+        let norm = normalize_hotkey(&key, ks.key_char.as_deref());
 
-        // Let workspace-level shortcuts bubble up.
+        // Let workspace-level shortcuts bubble up (including Ctrl/Cmd+W to close this Code tab).
         if (mods.control || mods.platform)
             && !mods.alt
-            && matches!(key.as_str(), "k" | "b" | "d" | "\\" | "n" | "=" | "+" | "-" | "0" | ",")
+            && matches!(
+                norm,
+                Some('w' | 'k' | 'b' | 'd' | '\\' | 'n' | '=' | '+' | '-' | '0' | ',')
+            )
         {
             return;
         }
@@ -893,14 +1069,14 @@ impl EditorPane {
         }
 
         // Ctrl+S / Ctrl+Shift+S -> save to server.
-        if (mods.control || mods.platform) && !mods.alt && key == "s" {
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('s') {
             cx.stop_propagation();
             self.save(mods.shift, cx);
             return;
         }
 
         // Ctrl+F -> toggle find bar.
-        if (mods.control || mods.platform) && !mods.alt && key == "f" {
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('f') {
             cx.stop_propagation();
             self.search_open = !self.search_open;
             if self.search_open {
@@ -959,20 +1135,38 @@ impl EditorPane {
             return;
         }
 
-        // Ctrl+C copies current line.
-        if (mods.control || mods.platform) && !mods.alt && key == "c" {
+        // Ctrl/Cmd+A selects the entire file.
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('a') {
             cx.stop_propagation();
-            if let Some(line) = self.lines.get(self.cursor_line) {
-                let _ = clipboard::write_clipboard_text(line);
-                self.set_toast("Copied line".into(), false, cx);
-            }
+            let last_line = self.lines.len().saturating_sub(1);
+            let last_col = self.lines[last_line].chars().count();
+            self.sel_anchor = Some((0, 0));
+            self.cursor_line = last_line;
+            self.cursor_col = last_col;
+            cx.notify();
             return;
         }
 
-        // Ctrl+V pastes clipboard text at cursor.
-        if (mods.control || mods.platform) && !mods.alt && key == "v" {
+        // Ctrl/Cmd+C copies active selection (or current line when nothing selected).
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('c') {
             cx.stop_propagation();
-            if let Ok(clipboard::ClipboardPayload::Text(txt)) = clipboard::read_clipboard() {
+            self.copy_selection_or_line(cx);
+            return;
+        }
+
+        // Ctrl/Cmd+V pastes clipboard text at cursor.
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('v') {
+            cx.stop_propagation();
+            let text_opt = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .filter(|s| !s.is_empty())
+                .or_else(|| match clipboard::read_clipboard() {
+                    Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
+                    _ => None,
+                });
+            if let Some(txt) = text_opt {
+                self.sel_anchor = None;
                 let clean = txt.replace("\r\n", "\n");
                 let mut parts = clean.split('\n');
                 if let Some(first) = parts.next() {
@@ -1001,42 +1195,65 @@ impl EditorPane {
         }
 
         match key.as_str() {
-            "up" => {
+            "up" if !mods.platform => {
                 cx.stop_propagation();
+                if mods.shift {
+                    if self.sel_anchor.is_none() {
+                        self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                    }
+                } else {
+                    self.sel_anchor = None;
+                }
                 self.cursor_line = self.cursor_line.saturating_sub(1);
                 self.clamp_cursor_col();
                 self.scroll_handle
                     .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
                 cx.notify();
             }
-            "down" => {
+            "down" if !mods.platform => {
                 cx.stop_propagation();
+                if mods.shift {
+                    if self.sel_anchor.is_none() {
+                        self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                    }
+                } else {
+                    self.sel_anchor = None;
+                }
                 if self.cursor_line + 1 < self.lines.len() {
                     self.cursor_line += 1;
                     self.clamp_cursor_col();
                     self.scroll_handle
                         .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
-                    cx.notify();
                 }
+                cx.notify();
             }
-            "pageup" => {
+            "pageup" if !mods.platform => {
                 cx.stop_propagation();
+                self.sel_anchor = None;
                 self.cursor_line = self.cursor_line.saturating_sub(24);
                 self.clamp_cursor_col();
                 self.scroll_handle
                     .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
                 cx.notify();
             }
-            "pagedown" => {
+            "pagedown" if !mods.platform => {
                 cx.stop_propagation();
+                self.sel_anchor = None;
                 self.cursor_line = (self.cursor_line + 24).min(self.lines.len().saturating_sub(1));
                 self.clamp_cursor_col();
                 self.scroll_handle
                     .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
                 cx.notify();
             }
-            "left" => {
+            "left" if !mods.platform => {
                 cx.stop_propagation();
+                if mods.shift {
+                    if self.sel_anchor.is_none() {
+                        self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                    }
+                } else {
+                    self.sel_anchor = None;
+                }
                 if self.cursor_col > 0 {
                     self.cursor_col -= 1;
                 } else if self.cursor_line > 0 {
@@ -1046,8 +1263,15 @@ impl EditorPane {
                 self.ensure_cursor_visible_x();
                 cx.notify();
             }
-            "right" => {
+            "right" if !mods.platform => {
                 cx.stop_propagation();
+                if mods.shift {
+                    if self.sel_anchor.is_none() {
+                        self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                    }
+                } else {
+                    self.sel_anchor = None;
+                }
                 let len = self.lines[self.cursor_line].chars().count();
                 if self.cursor_col < len {
                     self.cursor_col += 1;
@@ -1058,20 +1282,31 @@ impl EditorPane {
                 self.ensure_cursor_visible_x();
                 cx.notify();
             }
-            "home" => {
+            "home" if !mods.platform => {
                 cx.stop_propagation();
+                if !mods.shift {
+                    self.sel_anchor = None;
+                } else if self.sel_anchor.is_none() {
+                    self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                }
                 self.cursor_col = 0;
                 self.ensure_cursor_visible_x();
                 cx.notify();
             }
-            "end" => {
+            "end" if !mods.platform => {
                 cx.stop_propagation();
+                if !mods.shift {
+                    self.sel_anchor = None;
+                } else if self.sel_anchor.is_none() {
+                    self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                }
                 self.cursor_col = self.lines[self.cursor_line].chars().count();
                 self.ensure_cursor_visible_x();
                 cx.notify();
             }
-            "backspace" if !mods.control && !mods.alt => {
+            "backspace" if !mods.control && !mods.alt && !mods.platform => {
                 cx.stop_propagation();
+                self.sel_anchor = None;
                 if self.cursor_col > 0 {
                     let b_end = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
                     let b_start =
@@ -1088,8 +1323,9 @@ impl EditorPane {
                 }
                 cx.notify();
             }
-            "delete" if !mods.control && !mods.alt => {
+            "delete" if !mods.control && !mods.alt && !mods.platform => {
                 cx.stop_propagation();
+                self.sel_anchor = None;
                 let len = self.lines[self.cursor_line].chars().count();
                 if self.cursor_col < len {
                     let b_start = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
@@ -1104,8 +1340,9 @@ impl EditorPane {
                 }
                 cx.notify();
             }
-            "enter" | "return" if !mods.control && !mods.alt => {
+            "enter" | "return" if !mods.control && !mods.alt && !mods.platform => {
                 cx.stop_propagation();
+                self.sel_anchor = None;
                 let b_idx = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
                 let indent: String = self.lines[self.cursor_line]
                     .chars()
@@ -1123,8 +1360,9 @@ impl EditorPane {
                     .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
                 cx.notify();
             }
-            "tab" if !mods.control && !mods.alt => {
+            "tab" if !mods.control && !mods.alt && !mods.platform => {
                 cx.stop_propagation();
+                self.sel_anchor = None;
                 let indent = if file_extension(&self.path) == "go" {
                     "\t"
                 } else {
@@ -1147,6 +1385,7 @@ impl EditorPane {
                 if let Some(txt) = text {
                     if !txt.is_empty() && !txt.chars().any(|c| c.is_control()) {
                         cx.stop_propagation();
+                        self.sel_anchor = None;
                         let b_idx =
                             Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
                         self.lines[self.cursor_line].insert_str(b_idx, txt);
@@ -1185,6 +1424,10 @@ impl Render for EditorPane {
         let ext = file_extension(&self.path).to_string();
         let cur_line = self.cursor_line;
         let cur_col = self.cursor_col;
+        let sel_range = self.normalized_selection();
+        let agent_line = self.agent_line;
+        let agent_col = self.agent_col;
+        let cw = self.char_width_px();
         let search_q = if self.search_open && !self.search_query.trim().is_empty() {
             Some(self.search_query.trim().to_lowercase())
         } else {
@@ -1217,9 +1460,22 @@ impl Render for EditorPane {
                 MouseButton::Right,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    this.selecting = false;
                     this.focus_handle.focus(window);
                     if let Some(cb) = this.on_context_menu.clone() {
                         cb(ev.position, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.selecting {
+                        this.selecting = false;
+                        if this.sel_anchor == Some((this.cursor_line, this.cursor_col)) {
+                            this.sel_anchor = None;
+                        }
+                        cx.notify();
                     }
                 }),
             )
@@ -1389,27 +1645,61 @@ impl Render for EditorPane {
                                 .copied()
                                 .unwrap_or(LineDiff::Unchanged);
                             let is_cur = idx == cur_line;
+                            let is_agent_hot = this.agent_hot_lines.contains(&idx);
+                            let is_agent_cur = agent_line == Some(idx);
                             let is_match = search_q
                                 .as_deref()
                                 .map(|q| line_text.to_lowercase().contains(q))
                                 .unwrap_or(false);
-                            let row_bg = match diff {
-                                LineDiff::Added => Some(theme::diff_added_bg()),
-                                LineDiff::Modified => Some(theme::diff_modified_bg()),
-                                _ if is_match => Some(theme::selection_match_tint()),
-                                _ if is_cur && focused => Some(theme::bg_active_line()),
-                                _ => None,
+                            let mut agent_tint: gpui::Hsla = theme::accent().into();
+                            agent_tint.a = if is_agent_cur { 0.16 } else { 0.09 };
+                            let row_bg: Option<gpui::Hsla> = if is_agent_hot || is_agent_cur {
+                                Some(agent_tint)
+                            } else {
+                                match diff {
+                                    LineDiff::Added => Some(theme::diff_added_bg().into()),
+                                    LineDiff::Modified => Some(theme::diff_modified_bg().into()),
+                                    _ if is_match => Some(theme::selection_match_tint().into()),
+                                    _ if is_cur && focused => Some(theme::bg_active_line().into()),
+                                    _ => None,
+                                }
                             };
-                            let gutter_bar = match diff {
-                                LineDiff::Added => Some(theme::diff_added_bar()),
-                                LineDiff::Modified => Some(theme::diff_modified_bar()),
-                                LineDiff::DeletedAbove => Some(theme::diff_deleted_bar()),
-                                LineDiff::Unchanged => None,
+                            let gutter_bar = if is_agent_cur || is_agent_hot {
+                                Some(theme::accent())
+                            } else {
+                                match diff {
+                                    LineDiff::Added => Some(theme::diff_added_bar()),
+                                    LineDiff::Modified => Some(theme::diff_modified_bar()),
+                                    LineDiff::DeletedAbove => Some(theme::diff_deleted_bar()),
+                                    LineDiff::Unchanged => None,
+                                }
                             };
 
                             let display_line = line_text.replace('\t', "    ");
                             let tokens = tokenize_line(&display_line, &ext);
                             let ent = entity.clone();
+                            let ent_move = entity.clone();
+
+                            // Compute selection span geometry (in visual columns) if this row falls in selection.
+                            let sel_span_px: Option<(f32, f32)> = sel_range.and_then(|((sl, sc), (el, ec))| {
+                                if idx < sl || idx > el {
+                                    return None;
+                                }
+                                let c0 = if idx == sl { sc } else { 0 };
+                                let c1 = if idx == el {
+                                    ec
+                                } else {
+                                    line_text.chars().count().max(1)
+                                };
+                                let v0 = expanded_visual_col(line_text, c0);
+                                let mut v1 = expanded_visual_col(line_text, c1);
+                                if idx < el {
+                                    v1 = v1.max(v0 + 1);
+                                }
+                                let left = -scroll_x + (v0 as f32 * cw);
+                                let width = ((v1.saturating_sub(v0)) as f32 * cw).max(if idx < el { cw } else { 0.0 });
+                                (width > 0.5).then_some((left, width))
+                            });
 
                             let mut line_content = div()
                                 .h_full()
@@ -1420,7 +1710,45 @@ impl Render for EditorPane {
                                 .font_family(font_fam.clone())
                                 .text_size(font_sz);
 
-                            if is_cur && focused {
+                            if is_agent_cur {
+                                // Show live remote Agent cursor on the exact edit column even when terminal is focused.
+                                let acol = agent_col
+                                    .unwrap_or(0)
+                                    .min(line_text.chars().count());
+                                let byte_pos = Self::char_to_byte(line_text, acol);
+                                let left_str = line_text[..byte_pos].replace('\t', "    ");
+                                let right_str = line_text[byte_pos..].replace('\t', "    ");
+                                if !left_str.is_empty() {
+                                    for (seg, col) in tokenize_line(&left_str, &ext) {
+                                        line_content = line_content
+                                            .child(div().text_color(col).child(SharedString::from(seg)));
+                                    }
+                                }
+                                line_content = line_content.child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h(line_h - px(2.0))
+                                        .bg(theme::accent()),
+                                );
+                                if !right_str.is_empty() {
+                                    for (seg, col) in tokenize_line(&right_str, &ext) {
+                                        line_content = line_content
+                                            .child(div().text_color(col).child(SharedString::from(seg)));
+                                    }
+                                }
+                                line_content = line_content.child(
+                                    div()
+                                        .ml(px(8.0))
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(theme::accent())
+                                        .text_size(px(9.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_fg())
+                                        .child("AGENT"),
+                                );
+                            } else if is_cur && focused {
                                 // Show exact caret marker on the active editing line.
                                 let byte_pos = Self::char_to_byte(line_text, cur_col);
                                 let left_str = line_text[..byte_pos].replace('\t', "    ");
@@ -1457,22 +1785,81 @@ impl Render for EditorPane {
                                 .flex()
                                 .items_center()
                                 .cursor_text()
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                                     ent.update(cx, |ed, cx| {
-                                        ed.cursor_line = idx;
-                                        ed.cursor_col = ed
-                                            .lines
-                                            .get(idx)
-                                            .map(|l| l.chars().count())
-                                            .unwrap_or(0);
+                                        let col = ed.x_to_char_col(idx, ev.position.x);
+                                        if ev.modifiers.shift {
+                                            if ed.sel_anchor.is_none() {
+                                                ed.sel_anchor = Some((ed.cursor_line, ed.cursor_col));
+                                            }
+                                            ed.cursor_line = idx;
+                                            ed.cursor_col = col;
+                                            ed.selecting = false;
+                                        } else if ev.click_count == 2 {
+                                            let line = ed.lines.get(idx).cloned().unwrap_or_default();
+                                            let chars: Vec<char> = line.chars().collect();
+                                            let c = col.min(chars.len());
+                                            let mut s = c;
+                                            let mut e = c;
+                                            let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+                                            while s > 0 && is_word(chars[s - 1]) {
+                                                s -= 1;
+                                            }
+                                            while e < chars.len() && is_word(chars[e]) {
+                                                e += 1;
+                                            }
+                                            ed.sel_anchor = Some((idx, s));
+                                            ed.cursor_line = idx;
+                                            ed.cursor_col = e;
+                                            ed.selecting = false;
+                                        } else {
+                                            ed.sel_anchor = Some((idx, col));
+                                            ed.cursor_line = idx;
+                                            ed.cursor_col = col;
+                                            ed.selecting = true;
+                                        }
                                         ed.focus_handle.focus(window);
                                         cx.notify();
+                                    });
+                                })
+                                .on_mouse_move(move |ev, _, cx| {
+                                    if !ev.dragging() {
+                                        return;
+                                    }
+                                    ent_move.update(cx, |ed, cx| {
+                                        if ed.selecting {
+                                            let col = ed.x_to_char_col(idx, ev.position.x);
+                                            if ed.cursor_line != idx || ed.cursor_col != col {
+                                                ed.cursor_line = idx;
+                                                ed.cursor_col = col;
+                                                cx.notify();
+                                            }
+                                        }
                                     });
                                 });
 
                             if let Some(bg) = row_bg {
                                 row = row.bg(bg);
                             }
+
+                            let mut code_box = div()
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_hidden();
+                            if let Some((sel_left, sel_w)) = sel_span_px {
+                                code_box = code_box.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(px(sel_left))
+                                        .w(px(sel_w))
+                                        .bg(theme::selection_tint()),
+                                );
+                            }
+                            code_box = code_box.child(line_content);
 
                             row = row
                                 // 3px VS Code Diff Gutter Bar
@@ -1481,7 +1868,7 @@ impl Render for EditorPane {
                                         .w(px(4.0))
                                         .h_full()
                                         .flex_shrink_0()
-                                        .when(diff == LineDiff::DeletedAbove, |g| {
+                                        .when(diff == LineDiff::DeletedAbove && !is_agent_hot, |g| {
                                             g.child(
                                                 div()
                                                     .w(px(4.0))
@@ -1490,7 +1877,8 @@ impl Render for EditorPane {
                                             )
                                         })
                                         .when(
-                                            diff != LineDiff::DeletedAbove && gutter_bar.is_some(),
+                                            (diff != LineDiff::DeletedAbove || is_agent_hot)
+                                                && gutter_bar.is_some(),
                                             |g| g.bg(gutter_bar.unwrap()),
                                         ),
                                 )
@@ -1504,21 +1892,16 @@ impl Render for EditorPane {
                                         .justify_end()
                                         .font_family(theme::mono_font_family())
                                         .text_size(px((f32::from(font_sz) - 0.5).max(8.0)))
-                                        .text_color(if is_cur {
+                                        .text_color(if is_agent_cur {
+                                            theme::accent_link()
+                                        } else if is_cur {
                                             theme::ink_primary()
                                         } else {
                                             theme::ink_muted()
                                         })
                                         .child(SharedString::from((idx + 1).to_string())),
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h_full()
-                                        .overflow_hidden()
-                                        .child(line_content),
-                                );
+                                .child(code_box);
 
                             rows.push(row);
                         }
@@ -1686,5 +2069,12 @@ mod tests {
         // Never exceeds max_scroll or drops below 0
         assert_eq!(clamp_scroll_x_for_cursor(0.0, 9999.0, 300.0, 600.0), 600.0);
         assert_eq!(clamp_scroll_x_for_cursor(200.0, 0.0, 300.0, 600.0), 0.0);
+    }
+
+    #[test]
+    fn visual_col_and_first_diff_col_helpers() {
+        assert_eq!(visual_col_to_char_col("\tabc", 5), 2);
+        assert_eq!(first_diff_col("let x = 1;", "let x = 25;"), 8);
+        assert_eq!(first_diff_col("same", "same"), 4);
     }
 }

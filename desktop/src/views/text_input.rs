@@ -1,9 +1,10 @@
 use gpui::{
-    div, prelude::*, px, App, Context, FocusHandle, Focusable, KeyDownEvent, SharedString, Window,
+    div, prelude::*, px, App, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent,
+    SharedString, Window,
 };
 use std::rc::Rc;
 
-use crate::terminal::clipboard;
+use crate::terminal::{clipboard, emulator::normalize_hotkey};
 use crate::theme;
 
 /// Reusable VS Code Dark Modern single-line or multi-line GPUI text input.
@@ -116,8 +117,9 @@ impl TextInput {
     }
 
     fn notify_change(&self, window: &mut Window, cx: &mut App) {
-        if let Some(ref cb) = self.on_change {
-            cb(self.value.clone(), window, cx);
+        if let Some(cb) = self.on_change.clone() {
+            let val = self.value.clone();
+            window.defer(cx, move |w, cx| cb(val, w, cx));
         }
     }
 
@@ -130,71 +132,78 @@ impl TextInput {
         let ks = &event.keystroke;
         let key = ks.key.to_ascii_lowercase();
         let mods = ks.modifiers;
+        let norm = normalize_hotkey(&key, ks.key_char.as_deref());
 
         if key == "escape" {
             self.selected_all = false;
+            cx.stop_propagation();
             if let Some(cb) = self.on_escape.clone() {
-                cb(window, cx);
+                window.defer(cx, move |w, cx| cb(w, cx));
             }
             cx.notify();
             return;
         }
 
         if key == "enter" || key == "return" {
+            cx.stop_propagation();
             if self.multiline && mods.shift {
                 self.insert_str("\n");
-                let val = self.value.clone();
-                if let Some(cb) = self.on_change.clone() {
-                    cb(val, window, cx);
-                }
+                self.notify_change(window, cx);
                 cx.notify();
                 return;
             }
             if let Some(cb) = self.on_submit.clone() {
-                cb(self.value.clone(), window, cx);
+                let val = self.value.clone();
+                window.defer(cx, move |w, cx| cb(val, w, cx));
             }
             cx.notify();
             return;
         }
 
-        if (mods.control || mods.platform) && key == "a" {
+        if (mods.control || mods.platform) && norm == Some('a') {
+            cx.stop_propagation();
             self.selected_all = true;
             self.cursor = self.value.len();
             cx.notify();
             return;
         }
 
-        if (mods.control || mods.platform) && key == "u" {
+        if (mods.control || mods.platform) && norm == Some('u') {
+            cx.stop_propagation();
             self.value.clear();
             self.cursor = 0;
             self.selected_all = false;
-            let val = self.value.clone();
-            if let Some(cb) = self.on_change.clone() {
-                cb(val, window, cx);
-            }
+            self.notify_change(window, cx);
             cx.notify();
             return;
         }
 
-        if (mods.control || mods.platform) && key == "c" {
+        if (mods.control || mods.platform) && norm == Some('c') {
+            cx.stop_propagation();
             if !self.value.is_empty() {
-                let _ = clipboard::write_clipboard_text(&self.value);
+                cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
             }
             return;
         }
 
-        if (mods.control || mods.platform) && key == "v" {
-            if let Ok(clipboard::ClipboardPayload::Text(txt)) = clipboard::read_clipboard() {
+        if (mods.control || mods.platform) && norm == Some('v') {
+            cx.stop_propagation();
+            let text_opt = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .filter(|s| !s.is_empty())
+                .or_else(|| match clipboard::read_clipboard() {
+                    Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
+                    _ => None,
+                });
+            if let Some(txt) = text_opt {
                 let cleaned = if self.multiline {
                     txt.replace("\r\n", "\n")
                 } else {
                     txt.replace(['\r', '\n'], " ")
                 };
                 self.insert_str(&cleaned);
-                let val = self.value.clone();
-                if let Some(cb) = self.on_change.clone() {
-                    cb(val, window, cx);
-                }
+                self.notify_change(window, cx);
                 cx.notify();
             }
             return;
@@ -211,10 +220,7 @@ impl TextInput {
                     self.value.drain(prev..self.cursor);
                     self.cursor = prev;
                 }
-                let val = self.value.clone();
-                if let Some(cb) = self.on_change.clone() {
-                    cb(val, window, cx);
-                }
+                self.notify_change(window, cx);
                 cx.notify();
                 return;
             }
@@ -227,10 +233,7 @@ impl TextInput {
                     let next = self.next_char_boundary(self.cursor);
                     self.value.drain(self.cursor..next);
                 }
-                let val = self.value.clone();
-                if let Some(cb) = self.on_change.clone() {
-                    cb(val, window, cx);
-                }
+                self.notify_change(window, cx);
                 cx.notify();
                 return;
             }
@@ -274,10 +277,7 @@ impl TextInput {
         if let Some(ref text) = ks.key_char {
             if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
                 self.insert_str(text);
-                let val = self.value.clone();
-                if let Some(cb) = self.on_change.clone() {
-                    cb(val, window, cx);
-                }
+                self.notify_change(window, cx);
                 cx.notify();
             }
         }

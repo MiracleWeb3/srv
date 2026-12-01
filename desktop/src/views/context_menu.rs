@@ -237,8 +237,8 @@ pub fn render_context_menu(
                 }))
                 .with_animation(
                     SharedString::from(format!("ctx-pop-{seq}")),
-                    Animation::new(Duration::from_millis(105)).with_easing(theme::ease_out_cubic),
-                    |el, d| el.mt(px((1.0 - d) * 4.0)).opacity(0.35 + 0.65 * d),
+                    Animation::new(Duration::from_millis(100)).with_easing(theme::ease_out_cubic),
+                    |el, d| el.opacity(0.25 + 0.75 * d),
                 ),
         )
         .into_any_element()

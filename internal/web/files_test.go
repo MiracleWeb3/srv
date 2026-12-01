@@ -566,3 +566,62 @@ func TestFilesMkdirAndRecursiveDelete(t *testing.T) {
 		t.Fatalf("recursive delete missing = %d, want 404", w.Code)
 	}
 }
+
+func TestWatchDirActivityStreamsExternalEdits(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(existing, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+
+	cfg := settings{
+		Domain:  "example.test",
+		Path:    "ownerpath123456",
+		Key:     "owner-secret-key-123456",
+		Signing: "signing-secret-at-least-32-chars!!",
+	}
+	s := &server{cfg: cfg, h: newHub(config.Config{}), failures: map[string]attempt{}, retire: make(chan struct{})}
+	ts := httptest.NewServer(s.handler(false))
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/files/activity?dir=" + url.QueryEscape(dir)
+	hdr := http.Header{
+		"Host":          []string{cfg.Domain},
+		"Authorization": []string{"Bearer " + cfg.Key},
+	}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("dial activity WS: %v", err)
+	}
+	defer conn.Close()
+
+	readEv := func() map[string]any {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read activity event: %v", err)
+		}
+		var ev map[string]any
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("unmarshal activity event: %v", err)
+		}
+		return ev
+	}
+
+	ready := readEv()
+	if ready["type"] != "ready" {
+		t.Fatalf("first event = %+v, want type=ready", ready)
+	}
+
+	edited := filepath.Join(dir, "agent_edit.rs")
+	if err := os.WriteFile(edited, []byte("fn main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	touch := readEv()
+	if touch["type"] != "touch" || touch["path"] != edited {
+		t.Fatalf("touch event = %+v, want path=%s", touch, edited)
+	}
+}

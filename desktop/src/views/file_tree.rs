@@ -112,9 +112,9 @@ impl FileTreeState {
             self.children.clear();
             self.expanded.clear();
             self.selected = None;
+            self.anim_seq = self.anim_seq.wrapping_add(1);
         }
         self.children.insert(listing.path, listing.entries);
-        self.anim_seq = self.anim_seq.wrapping_add(1);
     }
 
     pub fn apply_child_listing(&mut self, mut listing: FileListing) {
@@ -122,13 +122,11 @@ impl FileTreeState {
         self.error = None;
         sort_vscode_entries(&mut listing.entries);
         self.children.insert(listing.path, listing.entries);
-        self.anim_seq = self.anim_seq.wrapping_add(1);
     }
 
     /// Toggles a directory's expanded state. Returns `true` if children should be fetched.
     pub fn toggle_dir(&mut self, dir_path: &str) -> bool {
         self.selected = Some(dir_path.to_string());
-        self.anim_seq = self.anim_seq.wrapping_add(1);
         if self.expanded.remove(dir_path) {
             return false;
         }
@@ -144,7 +142,6 @@ impl FileTreeState {
     pub fn collapse_all(&mut self) {
         if !self.expanded.is_empty() {
             self.expanded.clear();
-            self.anim_seq = self.anim_seq.wrapping_add(1);
         }
     }
 

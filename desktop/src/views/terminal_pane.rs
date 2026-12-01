@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::*, App, Context, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, SharedString, Window,
+    div, prelude::*, App, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, SharedString, Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,9 +13,112 @@ use crate::client::{NodeClient, SessionInfo, TerminalOutbound, TerminalStreamEve
 use crate::terminal::clipboard::{self, ClipboardPayload};
 use crate::terminal::element::{RowShapeCache, TerminalElement};
 use crate::terminal::emulator::{
-    self, NetworkLinkStats, PredictionState, TerminalEmulator, TerminalSnapshot,
+    self, encode_mouse_button, normalize_hotkey, NetworkLinkStats, PredictionState, SelectionType,
+    Side, TerminalEmulator, TerminalSnapshot,
 };
 use crate::theme;
+
+fn is_code_hint_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "go" | "ts" | "tsx" | "js" | "jsx" | "py" | "toml" | "yaml" | "yml" | "json"
+            | "md" | "css" | "scss" | "html" | "sh" | "bash" | "zsh" | "sql" | "c" | "h"
+            | "cpp" | "hpp" | "java" | "kt" | "swift" | "rb" | "php"
+    )
+}
+
+pub fn detect_agent_file_hint(snap: &TerminalSnapshot) -> Option<(String, Option<usize>)> {
+    let lines = snap.plain_lines();
+    let total = lines.len();
+    // Skip bottom prompt/status chrome when searching most recent tool activity.
+    let end = total.saturating_sub(2).max(total.min(1));
+    let start = end.saturating_sub(14);
+
+    let parse_token = |raw: &str| -> Option<(String, Option<usize>)> {
+        let mut s = raw.trim().trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';')
+        });
+        if s.is_empty()
+            || s.starts_with("http://")
+            || s.starts_with("https://")
+            || s.starts_with("file://")
+            || s.starts_with('-')
+            || s.contains("://")
+        {
+            return None;
+        }
+        if let Some(rest) = s.strip_prefix("#L") {
+            let _ = rest;
+        }
+        let mut line_num: Option<usize> = None;
+        if let Some((path_part, rest)) = s.rsplit_once(':') {
+            if !path_part.is_empty() && !rest.is_empty() {
+                let digits: String = rest
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(n) = digits.parse::<usize>() {
+                    if n > 0 && n < 200_000 {
+                        s = path_part;
+                        line_num = Some(n);
+                    }
+                }
+            }
+        }
+        if s.contains(' ') || s.len() < 3 || s.len() > 260 {
+            return None;
+        }
+        let fname = s.rsplit('/').next().unwrap_or(s);
+        let (_, ext) = fname.rsplit_once('.')?;
+        if !is_code_hint_ext(ext) {
+            return None;
+        }
+        Some((s.to_string(), line_num))
+    };
+
+    for line in lines[start..end].iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_tool_verb = trimmed.contains("Read(")
+            || trimmed.contains("Edit(")
+            || trimmed.contains("Write(")
+            || trimmed.contains("Update(")
+            || trimmed.contains("View(")
+            || trimmed.starts_with("● ")
+            || trimmed.starts_with("✓ ")
+            || trimmed.starts_with("Reading ")
+            || trimmed.starts_with("Editing ")
+            || trimmed.starts_with("Updated ")
+            || trimmed.starts_with("Read ");
+        for tok in trimmed.split_whitespace() {
+            if let Some(inner) = tok
+                .strip_prefix("Read(")
+                .or_else(|| tok.strip_prefix("Edit("))
+                .or_else(|| tok.strip_prefix("Write("))
+                .or_else(|| tok.strip_prefix("Update("))
+                .or_else(|| tok.strip_prefix("View("))
+            {
+                if let Some(hit) = parse_token(inner) {
+                    return Some(hit);
+                }
+            } else if has_tool_verb {
+                if let Some(hit) = parse_token(tok) {
+                    return Some(hit);
+                }
+            } else if tok.contains('/') && tok.contains(':') {
+                if let Some(hit) = parse_token(tok) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
 
 pub struct TerminalPane {
     pub server_host: String,
@@ -43,7 +146,13 @@ pub struct TerminalPane {
     tui_wheel_sensitivity: f32,
     term_scroll_accum: f32,
     tui_scroll_accum: f32,
+    selecting: bool,
+    mouse_button_down: Option<(u8, usize, usize)>,
+    last_mouse_cell: Option<(usize, usize)>,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
+    on_exit: Option<Rc<dyn Fn(String, &mut App)>>,
+    on_file_hint: Option<Rc<dyn Fn(String, Option<usize>, &mut App)>>,
+    last_file_hint: Option<String>,
 }
 
 impl TerminalPane {
@@ -93,7 +202,13 @@ impl TerminalPane {
             tui_wheel_sensitivity: tui_wheel_sensitivity.clamp(0.25, 3.0),
             term_scroll_accum: 0.0,
             tui_scroll_accum: 0.0,
+            selecting: false,
+            mouse_button_down: None,
+            last_mouse_cell: None,
             on_context_menu: None,
+            on_exit: None,
+            on_file_hint: None,
+            last_file_hint: None,
         };
 
         pane.connect_stream(cx);
@@ -143,9 +258,32 @@ impl TerminalPane {
         self.on_context_menu = Some(Rc::new(cb));
     }
 
+    pub fn set_on_exit(&mut self, cb: impl Fn(String, &mut App) + 'static) {
+        self.on_exit = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_file_hint(&mut self, cb: impl Fn(String, Option<usize>, &mut App) + 'static) {
+        self.on_file_hint = Some(Rc::new(cb));
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.emulator.has_selection()
+    }
+
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(text) = self.emulator.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.set_toast("Copied selection".into(), false, cx);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn copy_screen(&mut self, cx: &mut Context<Self>) {
         let text = self.snapshot.plain_lines().join("\n");
-        let _ = clipboard::write_clipboard_text(text.trim_end());
+        let trimmed = text.trim_end().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(trimmed));
         self.set_toast("Copied terminal view".into(), false, cx);
     }
 
@@ -250,6 +388,8 @@ impl TerminalPane {
                         Err(_) => break,
                     }
                 }
+                let mut pending_exit: Option<(String, Rc<dyn Fn(String, &mut App)>)> = None;
+                let mut pending_hint: Option<(String, Option<usize>, Rc<dyn Fn(String, Option<usize>, &mut App)>)> = None;
                 let alive = this.update(cx, |pane, cx| {
                     let mut got_frame = false;
                     let mut dirty = false;
@@ -286,13 +426,14 @@ impl TerminalPane {
                                     pane.emulator.feed_bytes(frame.data.as_bytes());
                                 }
                                 if !frame.clipboard.is_empty() {
-                                    let clip = frame.clipboard;
-                                    std::thread::spawn(move || {
-                                        let _ = clipboard::write_clipboard_text(&clip);
-                                    });
+                                    cx.write_to_clipboard(ClipboardItem::new_string(frame.clipboard));
+                                    pane.set_toast("Copied to clipboard".into(), false, cx);
                                 }
-                                if frame.exited {
+                                if frame.exited && !pane.exited {
                                     pane.exited = true;
+                                    if let Some(cb) = pane.on_exit.clone() {
+                                        pending_exit = Some((pane.session.id.clone(), cb));
+                                    }
                                 }
                             }
                             TerminalStreamEvent::Disconnected(reason) => {
@@ -311,11 +452,28 @@ impl TerminalPane {
                         pane.snapshot = Arc::new(pane.emulator.snapshot());
                         pane.prediction
                             .reconcile(&pane.snapshot, &mut pane.link_stats);
+                        if !pane.exited {
+                            if let Some(ref cb) = pane.on_file_hint {
+                                if let Some((path, line)) = detect_agent_file_hint(&pane.snapshot) {
+                                    let key = format!("{path}:{}", line.unwrap_or(0));
+                                    if pane.last_file_hint.as_deref() != Some(key.as_str()) {
+                                        pane.last_file_hint = Some(key);
+                                        pending_hint = Some((path, line, cb.clone()));
+                                    }
+                                }
+                            }
+                        }
                     }
                     if dirty {
                         cx.notify();
                     }
                 });
+                if let Some((path, line, cb)) = pending_hint {
+                    let _ = cx.update(|app| cb(path, line, app));
+                }
+                if let Some((sid, cb)) = pending_exit {
+                    let _ = cx.update(|app| cb(sid, app));
+                }
                 if alive.is_err() {
                     break;
                 }
@@ -542,37 +700,60 @@ impl TerminalPane {
         let ks = &event.keystroke;
         let key = ks.key.to_ascii_lowercase();
         let mods = ks.modifiers;
+        let norm = normalize_hotkey(&key, ks.key_char.as_deref());
 
-        // Let workspace-level global shortcuts bubble up untouched.
+        // Let workspace-level global shortcuts bubble up untouched (supporting EN + RU layout).
         if (mods.control || mods.platform)
             && !mods.alt
-            && matches!(key.as_str(), "k" | "b" | "d" | "\\" | "n" | "=" | "+" | "-" | "0" | ",")
+            && matches!(
+                norm,
+                Some('w' | 'k' | 'b' | 'd' | '\\' | 'n' | '=' | '+' | '-' | '0' | ',')
+            )
         {
             return;
         }
         if key == "f1" && !mods.control && !mods.alt && !mods.shift {
             return;
         }
-        if (mods.control || mods.platform) && mods.shift && key == "p" {
+        if (mods.control || mods.platform) && mods.shift && norm == Some('p') {
             return;
         }
-        if mods.alt && !mods.control && key == "r" {
+        if mods.alt && !mods.control && !mods.platform && norm == Some('r') {
             return;
         }
 
-        // Ctrl+V or Ctrl+Shift+V (or Cmd+V): native image/text clipboard paste.
-        if (mods.control || mods.platform) && !mods.alt && key == "v" {
+        // Ctrl+V / Ctrl+Shift+V / Cmd+V: native image/text clipboard paste.
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('v') {
             cx.stop_propagation();
             self.paste_from_clipboard(cx);
             return;
         }
 
-        // Ctrl+Shift+C: copy visible terminal screen text.
-        if (mods.control || mods.platform) && mods.shift && key == "c" {
+        // Cmd+C (macOS) or Ctrl+Shift+C (all platforms): copy active selection (or visible view).
+        if ((mods.platform && !mods.control) || (mods.control && mods.shift))
+            && !mods.alt
+            && norm == Some('c')
+        {
             cx.stop_propagation();
-            let text = self.snapshot.plain_lines().join("\n");
-            let _ = clipboard::write_clipboard_text(text.trim_end());
-            self.set_toast("Copied terminal view".into(), false, cx);
+            if !self.copy_selection(cx) {
+                self.copy_screen(cx);
+            }
+            return;
+        }
+
+        // Smart Ctrl+C: when text is selected locally, copy & clear selection; otherwise pass SIGINT (0x03).
+        if mods.control && !mods.shift && !mods.alt && !mods.platform && norm == Some('c') {
+            if self.copy_selection(cx) {
+                cx.stop_propagation();
+                self.emulator.clear_selection();
+                self.snapshot = Arc::new(self.emulator.snapshot());
+                cx.notify();
+                return;
+            }
+        }
+
+        // Never leak unhandled macOS Cmd shortcuts into the remote PTY.
+        if mods.platform {
             return;
         }
 
@@ -601,6 +782,10 @@ impl TerminalPane {
             self.emulator.app_cursor(),
         ) {
             cx.stop_propagation();
+            if self.emulator.clear_selection() {
+                self.snapshot = Arc::new(self.emulator.snapshot());
+                cx.notify();
+            }
             if !self.session.read_only
                 && (self.link_stats.should_predict(self.predictive_echo)
                     || self.prediction.is_active())
@@ -792,6 +977,17 @@ mod tests {
         assert_eq!(compute_wheel_steps(&mut term_half, n_lines, 3.0, 0.5, 24), 1);
         assert_eq!(compute_wheel_steps(&mut term_half, n_lines, 3.0, 0.5, 24), 2);
     }
+
+    #[test]
+    fn detects_agent_file_and_line_hints() {
+        let mut emu = TerminalEmulator::new(80, 10);
+        emu.feed_bytes("● Edit(desktop/src/views/editor_pane.rs)\r\n  Updated src/lib.rs:42\r\n❯ ".as_bytes());
+        let snap = emu.snapshot();
+        assert_eq!(
+            detect_agent_file_hint(&snap),
+            Some(("src/lib.rs".to_string(), Some(42)))
+        );
+    }
 }
 
 impl Drop for TerminalPane {
@@ -842,15 +1038,194 @@ impl Render for TerminalPane {
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
                     this.focus_handle.focus(window);
+                    let (col, row, side) = this.row_cache.borrow().cell_coords_and_side(
+                        ev.position,
+                        this.snapshot.cols,
+                        this.snapshot.rows,
+                    );
+                    let forward_tui = this.emulator.mouse_mode()
+                        && !ev.modifiers.shift
+                        && this.snapshot.display_offset == 0;
+                    if forward_tui && ev.click_count <= 1 {
+                        this.mouse_button_down = Some((0, col, row));
+                        this.last_mouse_cell = Some((col, row));
+                        this.selecting = false;
+                        let bytes = encode_mouse_button(
+                            0,
+                            col,
+                            row,
+                            true,
+                            false,
+                            ev.modifiers.shift,
+                            ev.modifiers.alt,
+                            ev.modifiers.control,
+                            this.emulator.sgr_mouse(),
+                        );
+                        this.send_raw_bytes(bytes);
+                    } else {
+                        let ty = match ev.click_count {
+                            2 => SelectionType::Semantic,
+                            n if n >= 3 => SelectionType::Lines,
+                            _ => SelectionType::Simple,
+                        };
+                        this.mouse_button_down = None;
+                        this.last_mouse_cell = Some((col, row));
+                        this.emulator.start_selection(col, row, side, ty);
+                        this.selecting = true;
+                        this.snapshot = Arc::new(this.emulator.snapshot());
+                    }
                     cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if !ev.dragging() {
+                    return;
+                }
+                let (col, row, side) = this.row_cache.borrow().cell_coords_and_side(
+                    ev.position,
+                    this.snapshot.cols,
+                    this.snapshot.rows,
+                );
+                if this.selecting {
+                    this.last_mouse_cell = Some((col, row));
+                    this.emulator.update_selection(col, row, side);
+                    this.snapshot = Arc::new(this.emulator.snapshot());
+                    cx.notify();
+                    return;
+                }
+                if let Some((btn, down_col, down_row)) = this.mouse_button_down {
+                    if Some((col, row)) == this.last_mouse_cell {
+                        return;
+                    }
+                    this.last_mouse_cell = Some((col, row));
+                    if this.emulator.mouse_drag_mode() && !ev.modifiers.shift {
+                        let bytes = encode_mouse_button(
+                            btn,
+                            col,
+                            row,
+                            true,
+                            true,
+                            ev.modifiers.shift,
+                            ev.modifiers.alt,
+                            ev.modifiers.control,
+                            this.emulator.sgr_mouse(),
+                        );
+                        this.send_raw_bytes(bytes);
+                    } else if btn == 0 && (col != down_col || row != down_row) {
+                        // Click-only TUI (1000 without 1002/1003): release press cleanly and start local selection.
+                        let rel = encode_mouse_button(
+                            0,
+                            down_col,
+                            down_row,
+                            false,
+                            false,
+                            ev.modifiers.shift,
+                            ev.modifiers.alt,
+                            ev.modifiers.control,
+                            this.emulator.sgr_mouse(),
+                        );
+                        this.send_raw_bytes(rel);
+                        this.mouse_button_down = None;
+                        this.selecting = true;
+                        this.emulator
+                            .start_selection(down_col, down_row, Side::Left, SelectionType::Simple);
+                        this.emulator.update_selection(col, row, side);
+                        this.snapshot = Arc::new(this.emulator.snapshot());
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseUpEvent, _, cx| {
+                    let (col, row, _) = this.row_cache.borrow().cell_coords_and_side(
+                        ev.position,
+                        this.snapshot.cols,
+                        this.snapshot.rows,
+                    );
+                    if this.selecting {
+                        this.selecting = false;
+                        if ev.click_count <= 1 && this.last_mouse_cell == Some((col, row)) && !this.emulator.has_selection() {
+                            this.emulator.clear_selection();
+                            this.snapshot = Arc::new(this.emulator.snapshot());
+                        }
+                        cx.notify();
+                    } else if let Some((btn, _, _)) = this.mouse_button_down.take() {
+                        let bytes = encode_mouse_button(
+                            btn,
+                            col,
+                            row,
+                            false,
+                            false,
+                            ev.modifiers.shift,
+                            ev.modifiers.alt,
+                            ev.modifiers.control,
+                            this.emulator.sgr_mouse(),
+                        );
+                        this.send_raw_bytes(bytes);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, _cx| {
+                    this.focus_handle.focus(window);
+                    if this.emulator.mouse_mode()
+                        && !ev.modifiers.shift
+                        && this.snapshot.display_offset == 0
+                    {
+                        let (col, row, _) = this.row_cache.borrow().cell_coords_and_side(
+                            ev.position,
+                            this.snapshot.cols,
+                            this.snapshot.rows,
+                        );
+                        this.mouse_button_down = Some((1, col, row));
+                        let bytes = encode_mouse_button(
+                            1,
+                            col,
+                            row,
+                            true,
+                            false,
+                            ev.modifiers.shift,
+                            ev.modifiers.alt,
+                            ev.modifiers.control,
+                            this.emulator.sgr_mouse(),
+                        );
+                        this.send_raw_bytes(bytes);
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, ev: &gpui::MouseUpEvent, _, _| {
+                    if let Some((btn, _, _)) = this.mouse_button_down.take() {
+                        let (col, row, _) = this.row_cache.borrow().cell_coords_and_side(
+                            ev.position,
+                            this.snapshot.cols,
+                            this.snapshot.rows,
+                        );
+                        let bytes = encode_mouse_button(
+                            btn,
+                            col,
+                            row,
+                            false,
+                            false,
+                            ev.modifiers.shift,
+                            ev.modifiers.alt,
+                            ev.modifiers.control,
+                            this.emulator.sgr_mouse(),
+                        );
+                        this.send_raw_bytes(bytes);
+                    }
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    this.selecting = false;
                     this.focus_handle.focus(window);
                     if let Some(cb) = this.on_context_menu.clone() {
                         cb(ev.position, window, cx);

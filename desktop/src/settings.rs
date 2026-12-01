@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -51,6 +52,10 @@ pub struct DesktopSettings {
     pub composer_height: f32,
     #[serde(default = "default_explorer_order")]
     pub explorer_order: Vec<String>,
+    #[serde(default)]
+    pub agent_usage: HashMap<String, u32>,
+    #[serde(default = "default_true")]
+    pub follow_agent_code: bool,
 }
 
 fn default_sidebar_width() -> f32 {
@@ -153,6 +158,8 @@ impl Default for DesktopSettings {
             swap_blocks: false,
             composer_height: default_composer_height(),
             explorer_order: default_explorer_order(),
+            agent_usage: HashMap::new(),
+            follow_agent_code: true,
         }
     }
 }

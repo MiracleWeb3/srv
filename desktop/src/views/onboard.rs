@@ -1,5 +1,5 @@
 use gpui::{
-    div, prelude::*, px, Animation, AnimationExt, AnyElement, Context, Entity, MouseButton,
+    div, prelude::*, Animation, AnimationExt, AnyElement, Context, Entity, MouseButton,
     SharedString, Window,
 };
 use std::time::Duration;
@@ -475,8 +475,8 @@ pub fn render_onboard_modal(
                 )
                 .with_animation(
                     "onboard-enter",
-                    Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
-                    |el, delta| el.mt(px((1.0 - delta) * 14.0)).opacity(0.4 + 0.6 * delta),
+                    Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_cubic),
+                    |el, delta| el.opacity(0.25 + 0.75 * delta),
                 ),
         )
         .into_any_element()

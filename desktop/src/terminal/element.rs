@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::terminal::emulator::{CellStyle, PredictionState, SnapshotCell, TerminalSnapshot};
+use crate::terminal::emulator::{CellStyle, PredictionState, Side, SnapshotCell, TerminalSnapshot};
 use crate::theme;
 
 struct BgSpan {
@@ -18,6 +18,12 @@ struct BgSpan {
     col_start: usize,
     col_len: usize,
     color: (u8, u8, u8),
+}
+
+struct SelSpan {
+    row: usize,
+    col_start: usize,
+    col_len: usize,
 }
 
 /// Content-addressed GPU text shaping cache: scrolling shifts rows without losing
@@ -60,6 +66,26 @@ impl RowShapeCache {
         let row = ((rel_y / lh).floor() as usize + 1).clamp(1, rows.max(1));
         (col, row)
     }
+
+    pub fn cell_coords_and_side(
+        &self,
+        pos: gpui::Point<Pixels>,
+        cols: usize,
+        rows: usize,
+    ) -> (usize, usize, Side) {
+        let cw = f32::from(self.cell_width);
+        let lh = f32::from(self.line_height);
+        if cw < 1.0 || lh < 1.0 || f32::from(self.last_bounds.size.width) < 1.0 {
+            return ((cols / 2).max(1), (rows / 2).max(1), Side::Left);
+        }
+        let rel_x = f32::from(pos.x - self.last_bounds.origin.x - self.last_pad_x).max(0.0);
+        let rel_y = f32::from(pos.y - self.last_bounds.origin.y - self.last_pad_y).max(0.0);
+        let col = ((rel_x / cw).floor() as usize + 1).clamp(1, cols.max(1));
+        let row = ((rel_y / lh).floor() as usize + 1).clamp(1, rows.max(1));
+        let frac = rel_x - ((col - 1) as f32 * cw);
+        let side = if frac >= cw * 0.5 { Side::Right } else { Side::Left };
+        (col, row, side)
+    }
 }
 
 pub fn hash_row(row: &[SnapshotCell], last_non_blank: usize) -> u64 {
@@ -74,6 +100,7 @@ pub fn hash_row(row: &[SnapshotCell], last_non_blank: usize) -> u64 {
         let style_bits = ((cell.style.fg.0 as u64) << 24)
             | ((cell.style.fg.1 as u64) << 16)
             | ((cell.style.fg.2 as u64) << 8)
+            | ((cell.selected as u64) << 5)
             | ((cell.style.bold as u64) << 4)
             | ((cell.style.italic as u64) << 3)
             | ((cell.style.underline as u64) << 2)
@@ -90,6 +117,7 @@ pub struct TerminalPrepaint {
     pad_x: Pixels,
     pad_y: Pixels,
     bg_spans: Vec<BgSpan>,
+    sel_spans: Vec<SelSpan>,
     shaped_rows: Vec<(usize, ShapedLine)>,
     cursor_col: usize,
 }
@@ -239,6 +267,7 @@ impl Element for TerminalElement {
         let default_bg = theme::terminal_default_bg();
         let now = Instant::now();
         let mut bg_spans = Vec::new();
+        let mut sel_spans = Vec::new();
         let mut shaped_rows = Vec::with_capacity(self.snapshot.rows);
 
         for (row_idx, raw_row) in self.snapshot.rows_data.iter().enumerate() {
@@ -247,7 +276,7 @@ impl Element for TerminalElement {
                     .apply_to_row_at(row_idx, raw_row.as_ref(), now, self.srtt_ms);
             let row: &[SnapshotCell] = overlay.as_deref().unwrap_or(raw_row.as_ref());
 
-            // 1. Batch contiguous non-default background cells into minimal quads.
+            // 1. Batch contiguous non-default background cells and selected cells into minimal quads.
             let mut col = 0;
             while col < row.len() {
                 let bg = row[col].style.bg;
@@ -264,6 +293,22 @@ impl Element for TerminalElement {
                     col_start: start,
                     col_len: col - start,
                     color: bg,
+                });
+            }
+            let mut scol = 0;
+            while scol < row.len() {
+                if !row[scol].selected {
+                    scol += 1;
+                    continue;
+                }
+                let start = scol;
+                while scol < row.len() && row[scol].selected {
+                    scol += 1;
+                }
+                sel_spans.push(SelSpan {
+                    row: row_idx,
+                    col_start: start,
+                    col_len: scol - start,
                 });
             }
 
@@ -357,6 +402,7 @@ impl Element for TerminalElement {
             pad_x,
             pad_y,
             bg_spans,
+            sel_spans,
             shaped_rows,
             cursor_col,
         }
@@ -387,6 +433,21 @@ impl Element for TerminalElement {
             }
             let color = theme::hsla_from_rgb(span.color.0, span.color.1, span.color.2);
             window.paint_quad(fill(Bounds::new(point(x, y), size(w, h)), color));
+        }
+
+        if !prepaint.sel_spans.is_empty() {
+            let mut sel_color: gpui::Hsla = theme::selection_tint().into();
+            sel_color.a = 0.72;
+            for span in &prepaint.sel_spans {
+                let x = origin_x + prepaint.cell_width * (span.col_start as f32);
+                let y = origin_y + prepaint.line_height * (span.row as f32);
+                let w = prepaint.cell_width * (span.col_len as f32);
+                let h = prepaint.line_height;
+                if y + h > bounds.origin.y + bounds.size.height {
+                    continue;
+                }
+                window.paint_quad(fill(Bounds::new(point(x, y), size(w, h)), sel_color));
+            }
         }
 
         for (row_idx, shaped) in &prepaint.shaped_rows {
@@ -499,8 +560,8 @@ mod tests {
             strikeout: false,
         };
         let row_a = vec![
-            SnapshotCell { c: 'a', style: base_style, wide_spacer: false, inverse: false },
-            SnapshotCell { c: 'b', style: base_style, wide_spacer: false, inverse: false },
+            SnapshotCell { c: 'a', style: base_style, wide_spacer: false, inverse: false, selected: false },
+            SnapshotCell { c: 'b', style: base_style, wide_spacer: false, inverse: false, selected: false },
         ];
         let mut row_b = row_a.clone();
         row_b[1].c = 'c';

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -420,5 +421,57 @@ while IFS= read -r line; do printf 'LIVE %s %s\r\n' "$line" "$(stty size)"; done
 	}
 	if err := localCall(http.MethodPost, "sessions/"+row.ID+"/close", nil, nil); err != nil || hub.get(row.ID) != nil {
 		t.Fatalf("kill did not remove the PTY: %v", err)
+	}
+}
+
+func TestNoFallbackShellHeaderExitsSessionAndNotifiesOnAgentExit(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv("SRV_PTY_CGROUP", "")
+
+	quickAgent := filepath.Join(home, "quick-agent")
+	if err := os.WriteFile(quickAgent, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := newHub(config.Config{Presets: []config.Preset{{Name: "claude", Command: []string{quickAgent}}}})
+	notified := make(chan struct{}, 4)
+	h.onChange = func() {
+		select {
+		case notified <- struct{}{}:
+		default:
+		}
+	}
+	cfg := settings{
+		Domain:  "example.test",
+		Path:    "ownerpath123456",
+		Key:     "owner-secret-key-123456",
+		Signing: "signing-secret-at-least-32-chars!!",
+	}
+	s := &server{cfg: cfg, h: h, failures: map[string]attempt{}, retire: make(chan struct{})}
+
+	req := httptest.NewRequest(http.MethodPost, "https://"+cfg.Domain+"/api/sessions", strings.NewReader(`{"host":"local","dir":"~","agent":"claude"}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.Key)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Srv-No-Fallback-Shell", "1")
+	w := httptest.NewRecorder()
+	s.handler(false).ServeHTTP(w, req)
+	var sess Info
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &sess) != nil {
+		t.Fatalf("POST /api/sessions = %d body=%s", w.Code, w.Body.String())
+	}
+
+	// Session must exit cleanly and be forgotten without dropping into finish_shell.
+	deadline := time.Now().Add(4 * time.Second)
+	for h.get(sess.ID) != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected agent exit to close session %s instead of dropping into shell", sess.ID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	select {
+	case <-notified:
+	case <-time.After(time.Second):
+		t.Fatal("expected forgetFinished to trigger onChange notification")
 	}
 }

@@ -292,8 +292,8 @@ pub fn render_palette(
                 )
                 .with_animation(
                     "palette-enter",
-                    Animation::new(Duration::from_millis(150)).with_easing(theme::ease_out_cubic),
-                    |el, delta| el.mt(gpui::px((1.0 - delta) * -10.0)).opacity(0.4 + 0.6 * delta),
+                    Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
+                    |el, delta| el.opacity(0.25 + 0.75 * delta),
                 ),
         )
         .into_any_element()

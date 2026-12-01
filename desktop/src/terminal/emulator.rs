@@ -1,5 +1,8 @@
 use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::{Dimensions, Scroll};
+pub use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::Scroll;
+pub use alacritty_terminal::index::{Column, Line, Point, Side};
+pub use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{cell::Flags, Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use std::sync::Arc;
@@ -43,6 +46,7 @@ pub struct SnapshotCell {
     pub style: CellStyle,
     pub wide_spacer: bool,
     pub inverse: bool,
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +118,8 @@ fn hash_snapshot_row(row: &[SnapshotCell]) -> u64 {
             | ((cell.style.bg.1 as u64) << 8)
             | (cell.style.bg.2 as u64);
         mix(&mut h, packed);
-        let flags = ((cell.style.bold as u64) << 5)
+        let flags = ((cell.selected as u64) << 6)
+            | ((cell.style.bold as u64) << 5)
             | ((cell.style.italic as u64) << 4)
             | ((cell.style.underline as u64) << 3)
             | ((cell.style.strikeout as u64) << 2)
@@ -202,7 +207,26 @@ impl TerminalEmulator {
         if bytes.is_empty() {
             return;
         }
+        // Preserve active mouse selection when server incremental repaints emit CSI 2K (erase line)
+        // on the same screen mode, rotating selection lines upward if history grows.
+        let saved_sel = self.term.selection.clone();
+        let prev_hist = self.term.grid().history_size();
+        let prev_alt = self.alt_screen();
         self.processor.advance(&mut self.term, bytes);
+        if let Some(sel) = saved_sel {
+            if self.term.selection.is_none() && self.alt_screen() == prev_alt {
+                let new_hist = self.term.grid().history_size();
+                let hist_delta = new_hist.saturating_sub(prev_hist) as i32;
+                let restored = if hist_delta > 0 {
+                    let top = Line(-(new_hist as i32));
+                    let bot = Line(self.rows as i32);
+                    sel.rotate(self.term.grid(), &(top..bot), hist_delta)
+                } else {
+                    Some(sel)
+                };
+                self.term.selection = restored;
+            }
+        }
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -247,12 +271,65 @@ impl TerminalEmulator {
         self.term.mode().intersects(TermMode::MOUSE_MODE)
     }
 
+    pub fn mouse_drag_mode(&self) -> bool {
+        self.term
+            .mode()
+            .intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+    }
+
     pub fn sgr_mouse(&self) -> bool {
         self.term.mode().contains(TermMode::SGR_MOUSE)
     }
 
     pub fn alt_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    fn cell_to_point(&self, col_1based: usize, row_1based: usize) -> Point {
+        let display_offset = self.term.grid().display_offset() as i32;
+        let line = Line((row_1based.clamp(1, self.rows) as i32 - 1) - display_offset);
+        let col = Column(col_1based.clamp(1, self.cols) - 1);
+        Point::new(line, col)
+    }
+
+    pub fn start_selection(
+        &mut self,
+        col_1based: usize,
+        row_1based: usize,
+        side: Side,
+        ty: SelectionType,
+    ) {
+        let pt = self.cell_to_point(col_1based, row_1based);
+        self.term.selection = Some(Selection::new(ty, pt, side));
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn update_selection(&mut self, col_1based: usize, row_1based: usize, side: Side) {
+        let pt = self.cell_to_point(col_1based, row_1based);
+        if let Some(ref mut sel) = self.term.selection {
+            sel.update(pt, side);
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        let had = self.term.selection.take().is_some();
+        if had {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        had
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term))
+            .is_some()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|s| !s.is_empty())
     }
 
     pub fn snapshot(&mut self) -> TerminalSnapshot {
@@ -273,6 +350,7 @@ impl TerminalEmulator {
             style: default_style,
             wide_spacer: false,
             inverse: false,
+            selected: false,
         };
 
         if self.scratch_rows.len() != self.rows
@@ -328,7 +406,19 @@ impl TerminalEmulator {
                 },
                 wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
                 inverse,
+                selected: false,
             };
+        }
+
+        if let Some(sel_range) = content.selection {
+            for row_idx in 0..self.rows {
+                let line = Line(row_idx as i32 - display_offset as i32);
+                for col_idx in 0..self.cols {
+                    if sel_range.contains(Point::new(line, Column(col_idx))) {
+                        self.scratch_rows[row_idx][col_idx].selected = true;
+                    }
+                }
+            }
         }
 
         let mut rows_data = Vec::with_capacity(self.rows);
@@ -755,6 +845,71 @@ fn csi_modifier(shift: bool, alt: bool, ctrl: bool) -> u8 {
     1 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 })
 }
 
+/// Maps Russian ЙЦУКЕН characters to canonical Latin QWERTY shortcut letters.
+pub fn normalize_ru_char(ch: char) -> Option<char> {
+    match ch {
+        'й' | 'Й' => Some('q'),
+        'ц' | 'Ц' => Some('w'),
+        'у' | 'У' => Some('e'),
+        'к' | 'К' => Some('r'),
+        'е' | 'Е' => Some('t'),
+        'н' | 'Н' => Some('y'),
+        'г' | 'Г' => Some('u'),
+        'ш' | 'Ш' => Some('i'),
+        'щ' | 'Щ' => Some('o'),
+        'з' | 'З' => Some('p'),
+        'х' | 'Х' => Some('['),
+        'ъ' | 'Ъ' => Some(']'),
+        'ф' | 'Ф' => Some('a'),
+        'ы' | 'Ы' => Some('s'),
+        'в' | 'В' => Some('d'),
+        'а' | 'А' => Some('f'),
+        'п' | 'П' => Some('g'),
+        'р' | 'Р' => Some('h'),
+        'о' | 'О' => Some('j'),
+        'л' | 'Л' => Some('k'),
+        'д' | 'Д' => Some('l'),
+        'ж' | 'Ж' => Some(';'),
+        'э' | 'Э' => Some('\''),
+        'я' | 'Я' => Some('z'),
+        'ч' | 'Ч' => Some('x'),
+        'с' | 'С' => Some('c'),
+        'м' | 'М' => Some('v'),
+        'и' | 'И' => Some('b'),
+        'т' | 'Т' => Some('n'),
+        'ь' | 'Ь' => Some('m'),
+        'б' | 'Б' => Some(','),
+        'ю' | 'Ю' => Some('.'),
+        'ё' | 'Ё' => Some('`'),
+        _ => None,
+    }
+}
+
+/// Normalizes a GPUI key/key_char pair into a canonical ASCII shortcut char (supporting EN + RU layouts).
+pub fn normalize_hotkey(key: &str, key_char: Option<&str>) -> Option<char> {
+    let mut k_chars = key.chars();
+    if let (Some(c), None) = (k_chars.next(), k_chars.next()) {
+        if c.is_ascii_graphic() {
+            return Some(c.to_ascii_lowercase());
+        }
+        if let Some(mapped) = normalize_ru_char(c) {
+            return Some(mapped);
+        }
+    }
+    if let Some(kc) = key_char {
+        let mut c_chars = kc.chars();
+        if let (Some(c), None) = (c_chars.next(), c_chars.next()) {
+            if c.is_ascii_graphic() {
+                return Some(c.to_ascii_lowercase());
+            }
+            if let Some(mapped) = normalize_ru_char(c) {
+                return Some(mapped);
+            }
+        }
+    }
+    None
+}
+
 /// Encodes a GPUI keystroke into exact VT/xterm escape sequences for binary WS input.
 pub fn encode_keystroke(
     key: &str,
@@ -871,8 +1026,7 @@ pub fn encode_keystroke(
     }
 
     if ctrl {
-        let mut chars = lower.chars();
-        if let (Some(c), None) = (chars.next(), chars.next()) {
+        if let Some(c) = normalize_hotkey(&lower, key_char) {
             let ctrl_byte = match c {
                 'a'..='z' => Some((c as u8) - b'a' + 1),
                 '@' | '2' => Some(0x00),
@@ -891,19 +1045,44 @@ pub fn encode_keystroke(
     }
 
     if alt {
+        // Check `key` first (before macOS Option-composed `key_char` like 'µ' for Option+M),
+        // also normalizing Russian layout letters so Option+M / Alt+M always sends `\x1bm`.
+        if let Some(c) = normalize_hotkey(&lower, None) {
+            let out_ch = if shift && c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            };
+            let mut out = Vec::with_capacity(4);
+            out.push(0x1b);
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(out_ch.encode_utf8(&mut buf).as_bytes());
+            return Some(out);
+        }
+        if key.chars().count() == 1 {
+            let s = if shift {
+                key.to_uppercase()
+            } else {
+                key.to_string()
+            };
+            let mut out = Vec::with_capacity(s.len() + 1);
+            out.push(0x1b);
+            out.extend_from_slice(s.as_bytes());
+            return Some(out);
+        }
         if let Some(text) = key_char {
             if !text.is_empty() {
+                if let Some(ch) = text.chars().next().filter(|_| text.chars().count() == 1).and_then(normalize_ru_char) {
+                    let out_ch = if shift { ch.to_ascii_uppercase() } else { ch };
+                    let mut out = [0x1b, 0];
+                    out[1] = out_ch as u8;
+                    return Some(out.to_vec());
+                }
                 let mut out = Vec::with_capacity(text.len() + 1);
                 out.push(0x1b);
                 out.extend_from_slice(text.as_bytes());
                 return Some(out);
             }
-        }
-        if key.chars().count() == 1 {
-            let mut out = Vec::with_capacity(key.len() + 1);
-            out.push(0x1b);
-            out.extend_from_slice(key.as_bytes());
-            return Some(out);
         }
         return None;
     }
@@ -956,6 +1135,47 @@ pub fn encode_mouse_wheel(
             out.extend_from_slice(&single);
         }
         out
+    }
+}
+
+/// Encodes mouse button press/drag/release events (SGR 1006 or X10 fallback).
+/// `button`: `0` left, `1` middle, `2` right.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mouse_button(
+    button: u8,
+    col_1based: usize,
+    row_1based: usize,
+    pressed: bool,
+    drag: bool,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+    sgr: bool,
+) -> Vec<u8> {
+    let col = col_1based.max(1);
+    let row = row_1based.max(1);
+    let mut cb = button & 0x03;
+    if drag {
+        cb |= 32;
+    }
+    if shift {
+        cb |= 4;
+    }
+    if alt {
+        cb |= 8;
+    }
+    if ctrl {
+        cb |= 16;
+    }
+    if sgr {
+        let suffix = if pressed || drag { 'M' } else { 'm' };
+        format!("\x1b[<{cb};{col};{row}{suffix}").into_bytes()
+    } else {
+        let raw_cb = if !pressed && !drag { (cb & !0x03) | 3 } else { cb };
+        let b = 32u8 + raw_cb;
+        let cx = 32u8 + (col.min(223) as u8);
+        let cy = 32u8 + (row.min(223) as u8);
+        vec![0x1b, b'[', b'M', b, cx, cy]
     }
 }
 
@@ -1223,5 +1443,52 @@ mod tests {
         pred.reconcile_with_stats_at(&snap1, &mut spike_link, t0 + Duration::from_millis(1600));
         assert!(!pred.is_active());
         assert!(spike_link.srtt_ms().unwrap() >= 800);
+    }
+
+    #[test]
+    fn alt_m_and_ru_hotkeys_and_repaint_safe_selection() {
+        // macOS Option+M sends key="m", alt=true, key_char=Some("µ") -> must emit ESC m, not ESC µ.
+        assert_eq!(
+            encode_keystroke("m", Some("µ"), false, true, false, false),
+            Some(b"\x1bm".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("m", Some("µ"), false, true, true, false),
+            Some(b"\x1bM".to_vec())
+        );
+        // Russian layout Alt+ь and Ctrl+с / Ctrl+ц map to canonical ASCII shortcuts.
+        assert_eq!(
+            encode_keystroke("ь", Some("ь"), false, true, false, false),
+            Some(b"\x1bm".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("с", Some("с"), true, false, false, false),
+            Some(vec![0x03])
+        );
+        assert_eq!(normalize_hotkey("ц", None), Some('w'));
+
+        // Selection survives server incremental CSI 2K repaints.
+        let mut emu = TerminalEmulator::new(40, 6);
+        emu.feed_bytes(b"hello world\r\nsecond line");
+        emu.start_selection(1, 1, Side::Left, SelectionType::Simple);
+        emu.update_selection(5, 1, Side::Right);
+        assert_eq!(emu.selected_text().as_deref(), Some("hello"));
+        emu.feed_bytes(b"\x1b[2;1H\x1b[2Kupdated line");
+        assert!(emu.has_selection());
+        assert_eq!(emu.selected_text().as_deref(), Some("hello"));
+
+        // SGR mouse button press/drag/release encoding.
+        assert_eq!(
+            encode_mouse_button(0, 10, 4, true, false, false, false, false, true),
+            b"\x1b[<0;10;4M".to_vec()
+        );
+        assert_eq!(
+            encode_mouse_button(0, 12, 4, true, true, false, false, false, true),
+            b"\x1b[<32;12;4M".to_vec()
+        );
+        assert_eq!(
+            encode_mouse_button(0, 12, 4, false, false, false, false, false, true),
+            b"\x1b[<0;12;4m".to_vec()
+        );
     }
 }

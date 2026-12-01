@@ -69,6 +69,7 @@ type hub struct {
 	hosts    map[string][]string
 	uploads  map[string]*chunkedUpload
 	p2p      *quicDataPlane
+	onChange func()
 }
 
 func newHub(c config.Config) *hub {
@@ -117,9 +118,9 @@ func newHub(c config.Config) *hub {
 	return h
 }
 func (h *hub) command(l Launch, desktop *desktopLaunch) (*exec.Cmd, error) {
-	return h.commandWithPolicy(l, desktop, false, false, nil)
+	return h.commandWithPolicy(l, desktop, false, false, false, nil)
 }
-func (h *hub) commandWithPolicy(l Launch, desktop *desktopLaunch, noShell, strictDir bool, isolatedAgents []string) (*exec.Cmd, error) {
+func (h *hub) commandWithPolicy(l Launch, desktop *desktopLaunch, noShell, exitOnAgent, strictDir bool, isolatedAgents []string) (*exec.Cmd, error) {
 	if _, ok := h.hosts[l.Host]; !ok {
 		return nil, errors.New("unknown server")
 	}
@@ -209,7 +210,7 @@ fi
 if [ "${SRV_NO_FALLBACK_SHELL:-}" = 1 ]; then exit 1; fi
 finish_shell`
 	desktopMode := "no"
-	if desktop != nil {
+	if desktop != nil || exitOnAgent {
 		desktopMode = "yes"
 	}
 	args := append([]string{"-lic", program, "srv", l.Dir, createDir, desktopMode}, argv...)
@@ -299,6 +300,9 @@ func (h *hub) startOwned(l Launch, desktop *desktopLaunch, owner string) (*sessi
 	return h.startPolicy(l, desktop, owner, false, false, 0, nil)
 }
 func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShell, strictDir bool, maxSessions int, isolatedAgents []string) (*session, error) {
+	return h.startPolicyOpts(l, desktop, owner, noShell, false, strictDir, maxSessions, isolatedAgents)
+}
+func (h *hub) startPolicyOpts(l Launch, desktop *desktopLaunch, owner string, noShell, exitOnAgent, strictDir bool, maxSessions int, isolatedAgents []string) (*session, error) {
 	if l.Dir == "" {
 		l.Dir = "~"
 	}
@@ -315,7 +319,7 @@ func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShel
 	if l.Cols < 20 || l.Cols > 240 || l.Rows < 6 || l.Rows > 240 {
 		return nil, errors.New("invalid PTY size")
 	}
-	cmd, e := h.commandWithPolicy(l, desktop, noShell, strictDir, isolatedAgents)
+	cmd, e := h.commandWithPolicy(l, desktop, noShell, exitOnAgent, strictDir, isolatedAgents)
 	if e != nil {
 		return nil, e
 	}
@@ -343,6 +347,7 @@ func (h *hub) startPolicy(l Launch, desktop *desktopLaunch, owner string, noShel
 		s.desktop = desktop
 		s.owner = owner
 		s.noShell = noShell
+		s.exitOnAgent = exitOnAgent
 		s.strictDir = strictDir
 		s.isolatedAgents = slices.Clone(isolatedAgents)
 		h.sessions[s.info.ID] = s
@@ -366,7 +371,8 @@ func (h *hub) changeAgentWithPolicy(old *session, shell, noShell bool) (*session
 		launch.Agent, desktop = "shell", nil
 	}
 	noShell = noShell && !shell
-	cmd, err := h.commandWithPolicy(launch, desktop, noShell, old.strictDir, old.isolatedAgents)
+	exitOnAgent := old.exitOnAgent && !shell
+	cmd, err := h.commandWithPolicy(launch, desktop, noShell, exitOnAgent, old.strictDir, old.isolatedAgents)
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +381,7 @@ func (h *hub) changeAgentWithPolicy(old *session, shell, noShell bool) (*session
 		return nil, err
 	}
 	next.desktop, next.owner = old.desktop, old.owner
-	next.noShell, next.strictDir, next.isolatedAgents = noShell, old.strictDir, slices.Clone(old.isolatedAgents)
+	next.noShell, next.exitOnAgent, next.strictDir, next.isolatedAgents = noShell, exitOnAgent, old.strictDir, slices.Clone(old.isolatedAgents)
 	next.mu.Lock()
 	next.info.Agent, next.info.Name, next.info.Shared, next.info.Started = info.Agent, info.Name, info.Shared, info.Started
 	next.mu.Unlock()
@@ -391,9 +397,15 @@ func (h *hub) changeAgentWithPolicy(old *session, shell, noShell bool) (*session
 func (h *hub) forgetFinished(id string, s *session) {
 	<-s.done
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	removed := false
 	if h.sessions[id] == s {
 		delete(h.sessions, id)
+		removed = true
+	}
+	cb := h.onChange
+	h.mu.Unlock()
+	if removed && cb != nil {
+		cb()
 	}
 }
 func (s *session) interruptForeground() {

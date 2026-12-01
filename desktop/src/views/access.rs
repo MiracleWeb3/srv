@@ -1020,8 +1020,8 @@ pub fn render_invite_qr_modal(
                 )
                 .with_animation(
                     "qr-modal-enter",
-                    Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
-                    |el, delta| el.mt(px((1.0 - delta) * 14.0)).opacity(0.4 + 0.6 * delta),
+                    Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_cubic),
+                    |el, delta| el.opacity(0.25 + 0.75 * delta),
                 ),
         )
         .into_any_element()
@@ -1566,8 +1566,8 @@ pub fn render_access_modal(
                 )
                 .with_animation(
                     "access-modal-enter",
-                    Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
-                    |el, delta| el.mt(px((1.0 - delta) * 14.0)).opacity(0.4 + 0.6 * delta),
+                    Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_cubic),
+                    |el, delta| el.opacity(0.25 + 0.75 * delta),
                 ),
         )
         .into_any_element()

@@ -19,6 +19,8 @@ use crate::config::Server;
 pub struct AgentInfo {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub installed: Option<bool>,
 }
 
 #[allow(dead_code)]
@@ -511,6 +513,7 @@ impl NodeClient {
             .http
             .post(self.url("/api/sessions"))
             .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .header("X-Srv-No-Fallback-Shell", "1")
             .json(req)
             .send()
             .await?;
@@ -646,9 +649,9 @@ impl NodeClient {
         Ok(resp.json().await?)
     }
 
-    /// Watches a remote file in real time via WebSocket `/api/files/watch?path=...`.
-    /// Automatically falls back to lightweight 1.2s `/api/files/preview` polling if
-    /// the server doesn't expose `/api/files/watch` yet.
+    /// Watches a remote file in real time via WebSocket `/api/files/watch?path=...`
+    /// with automatic WS reconnection, and falls back to HTTP preview polling when
+    /// connected to an older daemon without `/api/files/watch`.
     pub fn spawn_file_watch(
         &self,
         rt: &tokio::runtime::Handle,
@@ -671,82 +674,105 @@ impl NodeClient {
             };
             ws_url.query_pairs_mut().append_pair("path", &path);
             let auth = client.auth_header();
+            let mut backoff_ms = 350u64;
 
-            let mut req = match ws_url.as_str().into_client_request() {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = ev_tx.send(FileWatchEvent::Error(e.to_string()));
+            'ws_loop: loop {
+                if stop_rx.try_recv().is_ok() {
                     return;
                 }
-            };
-            if let Ok(hv) = HeaderValue::from_str(&auth) {
-                req.headers_mut().insert("Authorization", hv);
-            }
+                let mut req = match ws_url.as_str().into_client_request() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = ev_tx.send(FileWatchEvent::Error(e.to_string()));
+                        return;
+                    }
+                };
+                if let Ok(hv) = HeaderValue::from_str(&auth) {
+                    req.headers_mut().insert("Authorization", hv);
+                }
 
-            if let Ok((ws_stream, _)) =
-                tokio_tungstenite::connect_async_with_config(req, None, true).await
-            {
-                let _ = ev_tx.send(FileWatchEvent::Connected { live_ws: true });
-                let (mut write, mut read) = ws_stream.split();
-                loop {
-                    tokio::select! {
-                        _ = stop_rx.recv() => {
-                            let _ = write.send(Message::Close(None)).await;
-                            return;
-                        }
-                        msg = read.next() => {
-                            match msg {
-                                Some(Ok(Message::Text(txt))) => {
-                                    #[derive(Deserialize)]
-                                    struct RawEv {
-                                        #[serde(default)]
-                                        r#type: String,
-                                        #[serde(default)]
-                                        path: String,
-                                        #[serde(default)]
-                                        size: i64,
-                                        #[serde(default)]
-                                        mod_time: i64,
-                                        #[serde(default)]
-                                        truncated: bool,
-                                        #[serde(default)]
-                                        binary: bool,
-                                        #[serde(default)]
-                                        content: String,
-                                    }
-                                    if let Ok(ev) = serde_json::from_str::<RawEv>(&txt) {
-                                        if ev.r#type == "deleted" {
-                                            if ev_tx.send(FileWatchEvent::Deleted(ev.path)).is_err() {
-                                                return;
+                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
+                    Ok((ws_stream, _)) => {
+                        backoff_ms = 350;
+                        let _ = ev_tx.send(FileWatchEvent::Connected { live_ws: true });
+                        let (mut write, mut read) = ws_stream.split();
+                        loop {
+                            tokio::select! {
+                                _ = stop_rx.recv() => {
+                                    let _ = write.send(Message::Close(None)).await;
+                                    return;
+                                }
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(txt))) => {
+                                            #[derive(Deserialize)]
+                                            struct RawEv {
+                                                #[serde(default)]
+                                                r#type: String,
+                                                #[serde(default)]
+                                                path: String,
+                                                #[serde(default)]
+                                                size: i64,
+                                                #[serde(default)]
+                                                mod_time: i64,
+                                                #[serde(default)]
+                                                truncated: bool,
+                                                #[serde(default)]
+                                                binary: bool,
+                                                #[serde(default)]
+                                                content: String,
                                             }
-                                        } else if ev_tx.send(FileWatchEvent::Change(FilePreview {
-                                            path: if ev.path.is_empty() { path.clone() } else { ev.path },
-                                            size: ev.size,
-                                            mod_time: ev.mod_time,
-                                            truncated: ev.truncated,
-                                            binary: ev.binary,
-                                            content: ev.content,
-                                        })).is_err() {
-                                            return;
+                                            if let Ok(ev) = serde_json::from_str::<RawEv>(&txt) {
+                                                if ev.r#type == "deleted" {
+                                                    if ev_tx.send(FileWatchEvent::Deleted(ev.path)).is_err() {
+                                                        return;
+                                                    }
+                                                } else if ev_tx.send(FileWatchEvent::Change(FilePreview {
+                                                    path: if ev.path.is_empty() { path.clone() } else { ev.path },
+                                                    size: ev.size,
+                                                    mod_time: ev.mod_time,
+                                                    truncated: ev.truncated,
+                                                    binary: ev.binary,
+                                                    content: ev.content,
+                                                })).is_err() {
+                                                    return;
+                                                }
+                                            }
                                         }
+                                        Some(Ok(Message::Ping(p))) => {
+                                            let _ = write.send(Message::Pong(p)).await;
+                                        }
+                                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                        _ => {}
                                     }
                                 }
-                                Some(Ok(Message::Ping(p))) => {
-                                    let _ = write.send(Message::Pong(p)).await;
-                                }
-                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                                _ => {}
                             }
                         }
                     }
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                        if resp.status().as_u16() == 404 =>
+                    {
+                        break 'ws_loop;
+                    }
+                    Err(_) => {}
                 }
+
+                let _ = ev_tx.send(FileWatchEvent::Connected { live_ws: false });
+                if let Ok(prev) = client.preview_file(&path).await {
+                    let _ = ev_tx.send(FileWatchEvent::Change(prev));
+                }
+                tokio::select! {
+                    _ = stop_rx.recv() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms * 2).min(2500);
             }
 
-            // Fallback polling mode (works seamlessly on older servers or if WS drops).
+            // Fallback polling mode (for older servers without `/api/files/watch`).
             let _ = ev_tx.send(FileWatchEvent::Connected { live_ws: false });
             let mut last_content: Option<String> = None;
             let mut last_size: i64 = -1;
-            let mut interval = tokio::time::interval(Duration::from_millis(1200));
+            let mut interval = tokio::time::interval(Duration::from_millis(700));
             loop {
                 tokio::select! {
                     _ = stop_rx.recv() => return,
@@ -774,6 +800,94 @@ impl NodeClient {
                         }
                     }
                 }
+            }
+        });
+
+        (stop_tx, ev_rx)
+    }
+
+    /// Watches a project directory via `/api/files/activity?dir=...` for live external
+    /// file edits (e.g., an AI agent modifying files) and streams touched paths.
+    pub fn spawn_dir_activity_watch(
+        &self,
+        rt: &tokio::runtime::Handle,
+        dir: String,
+    ) -> (
+        mpsc::UnboundedSender<()>,
+        mpsc::UnboundedReceiver<String>,
+    ) {
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<()>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<String>();
+        let client = self.clone();
+
+        rt.spawn(async move {
+            let mut ws_url = match Url::parse(&client.ws_url("/api/files/activity")) {
+                Ok(u) => u,
+                Err(_) => return,
+            };
+            ws_url.query_pairs_mut().append_pair("dir", &dir);
+            let auth = client.auth_header();
+            let mut backoff_ms = 500u64;
+
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    return;
+                }
+                let mut req = match ws_url.as_str().into_client_request() {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                if let Ok(hv) = HeaderValue::from_str(&auth) {
+                    req.headers_mut().insert("Authorization", hv);
+                }
+                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
+                    Ok((ws_stream, _)) => {
+                        backoff_ms = 500;
+                        let (mut write, mut read) = ws_stream.split();
+                        loop {
+                            tokio::select! {
+                                _ = stop_rx.recv() => {
+                                    let _ = write.send(Message::Close(None)).await;
+                                    return;
+                                }
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(txt))) => {
+                                            #[derive(Deserialize)]
+                                            struct ActEv {
+                                                #[serde(default)]
+                                                r#type: String,
+                                                #[serde(default)]
+                                                path: String,
+                                            }
+                                            if let Ok(ev) = serde_json::from_str::<ActEv>(&txt) {
+                                                if ev.r#type == "touch" && !ev.path.is_empty() && ev_tx.send(ev.path).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(p))) => {
+                                            let _ = write.send(Message::Pong(p)).await;
+                                        }
+                                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                        if resp.status().as_u16() == 404 =>
+                    {
+                        return;
+                    }
+                    Err(_) => {}
+                }
+                tokio::select! {
+                    _ = stop_rx.recv() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms * 2).min(5000);
             }
         });
 

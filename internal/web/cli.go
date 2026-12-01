@@ -302,6 +302,9 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 		return e
 	}
 	events := newEventHub()
+	h.mu.Lock()
+	h.onChange = events.notify
+	h.mu.Unlock()
 	var current atomic.Pointer[server]
 	makeServer := func(c settings) *server {
 		s := &server{cfg: c, h: h, grants: grants, events: events, failures: map[string]attempt{}, retire: make(chan struct{}), personal: z.personal, worker: z.workerSocket != ""}
