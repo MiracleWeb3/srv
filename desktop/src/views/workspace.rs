@@ -17,7 +17,7 @@ use crate::client::{
 };
 use crate::config::{self, Config, Server};
 use crate::icons;
-use crate::notifications::{self, WaitingTracker};
+use crate::notifications::{self, NotificationKind, SessionNotification, SessionNotifier};
 use crate::settings::{self, DesktopSettings};
 use crate::terminal::{
     clipboard,
@@ -326,6 +326,26 @@ struct FilePromptModal {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastTone {
+    Info,
+    Success,
+    Attention,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct ToastItem {
+    id: u64,
+    tone: ToastTone,
+    eyebrow: String,
+    title: String,
+    detail: Option<String>,
+    ttl_ms: u64,
+    exiting: bool,
+    target_session: Option<(String, String)>,
+}
+
 pub struct Workspace {
     config: Config,
     config_path: PathBuf,
@@ -338,7 +358,7 @@ pub struct Workspace {
     sessions_by_server: HashMap<String, Vec<SessionInfo>>,
     grants_by_server: HashMap<String, Vec<GrantView>>,
     stats_by_server: HashMap<String, SystemStats>,
-    waiting_tracker: WaitingTracker,
+    session_notifier: SessionNotifier,
 
     view_mode: ViewMode,
     sidebar_open: bool,
@@ -394,8 +414,13 @@ pub struct Workspace {
     invite_modal: Option<GrantView>,
     qr_copied_key: Option<String>,
     access_toast: Option<String>,
-    global_toast: Option<(String, bool, u64)>,
+    toasts: Vec<ToastItem>,
     toast_seq: u64,
+    server_hover: theme::HoverCrossfade<String>,
+    session_hover: theme::HoverCrossfade<String>,
+    file_hover: theme::HoverCrossfade<String>,
+    tab_hover: theme::HoverCrossfade<(usize, usize)>,
+    settings_tab_hover: theme::HoverCrossfade<SettingsTab>,
 
     new_session_modal: NewSessionModal,
     rename_modal: RenameModal,
@@ -603,7 +628,7 @@ impl Workspace {
             sessions_by_server: HashMap::new(),
             grants_by_server: HashMap::new(),
             stats_by_server: HashMap::new(),
-            waiting_tracker: WaitingTracker::new(),
+            session_notifier: SessionNotifier::new(),
             view_mode: ViewMode::Terminal,
             sidebar_open: true,
             servers_expanded: true,
@@ -654,8 +679,13 @@ impl Workspace {
             invite_modal: None,
             qr_copied_key: None,
             access_toast: None,
-            global_toast: None,
+            toasts: Vec::new(),
             toast_seq: 0,
+            server_hover: theme::HoverCrossfade::default(),
+            session_hover: theme::HoverCrossfade::default(),
+            file_hover: theme::HoverCrossfade::default(),
+            tab_hover: theme::HoverCrossfade::default(),
+            settings_tab_hover: theme::HoverCrossfade::default(),
             new_session_modal,
             rename_modal,
             root_focus,
@@ -729,6 +759,7 @@ impl Workspace {
 
         ws.connect_all_nodes(cx);
         ws.start_stats_loop(cx);
+        ws.start_notification_loop(cx);
         ws.start_auto_update_loop(cx);
         if ws.settings.show_files_in_explorer && !ws.active_server.is_empty() {
             let host = ws.active_server.clone();
@@ -815,27 +846,14 @@ impl Workspace {
                                     .filter(|s| !ws.closing_sessions.contains(&s.id))
                                     .collect();
 
-                                // Check for agent waiting transitions -> fire OS desktop notification.
-                                let waiting_events = ws.waiting_tracker.update(
+                                // Detect question/approval, exit, and work activity across all sessions.
+                                let notif_events = ws.session_notifier.update(
                                     &ev_host,
-                                    list.iter().map(|s| {
-                                        (
-                                            s.id.as_str(),
-                                            if s.name.is_empty() {
-                                                s.dir.as_str()
-                                            } else {
-                                                s.name.as_str()
-                                            },
-                                            s.agent.as_str(),
-                                            s.waiting,
-                                            s.exited,
-                                        )
-                                    }),
+                                    &list,
+                                    std::time::Instant::now(),
                                 );
-                                if ws.settings.notify_on_waiting {
-                                    for wev in waiting_events {
-                                        notifications::send_desktop_notification(&wev);
-                                    }
+                                for nev in notif_events {
+                                    ws.emit_session_notification(&nev, cx);
                                 }
 
                                 // Update metadata in open panes and remove tabs whose session closed on server.
@@ -956,6 +974,72 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    fn start_notification_loop(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            let alive = this.update(cx, |ws, cx| {
+                let done = ws.session_notifier.poll_completed(std::time::Instant::now());
+                for nev in done {
+                    ws.emit_session_notification(&nev, cx);
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn emit_session_notification(&mut self, ev: &SessionNotification, cx: &mut Context<Self>) {
+        let push = self.settings.notify_on_waiting;
+        let sound = self.settings.notify_sound;
+        if !push && !sound {
+            return;
+        }
+        notifications::dispatch_notification(ev, push, sound);
+
+        // Surface a strict architectural in-app notification card for background-tab events
+        // (and always for questions so the user can jump straight to the session in 1 click).
+        let is_active_tab = self
+            .active_tab()
+            .and_then(|t| {
+                t.session_id()
+                    .map(|sid| t.server_host == ev.server_host && sid == ev.session_id)
+            })
+            .unwrap_or(false);
+        if !is_active_tab || matches!(ev.kind, NotificationKind::Question) {
+            let (tone, tag, ttl) = match ev.kind {
+                NotificationKind::Question => (ToastTone::Attention, "QUESTION", 5200),
+                NotificationKind::Completed => (ToastTone::Success, "DONE", 3800),
+                NotificationKind::Exited => (ToastTone::Error, "EXITED", 4200),
+                NotificationKind::Bell => (ToastTone::Info, "ATTENTION", 3800),
+            };
+            let label = if ev.title.is_empty() {
+                ev.agent.clone()
+            } else if ev.agent.is_empty() || ev.title.eq_ignore_ascii_case(&ev.agent) {
+                ev.title.clone()
+            } else {
+                format!("{} · {}", ev.title, ev.agent)
+            };
+            let target = if matches!(ev.kind, NotificationKind::Exited) {
+                None
+            } else {
+                Some((ev.server_host.clone(), ev.session_id.clone()))
+            };
+            self.push_toast(
+                tone,
+                format!("{tag} · {}", ev.server_host.to_uppercase()),
+                label,
+                ev.detail.clone(),
+                target,
+                ttl,
+                cx,
+            );
+        }
     }
 
     pub fn palette_query_changed(&mut self, cx: &mut Context<Self>) {
@@ -1477,6 +1561,12 @@ impl Workspace {
                 }
                 return;
             }
+            SettingsAction::HoverTab(tab, entered) => {
+                if self.settings_tab_hover.set(tab, entered) {
+                    cx.notify();
+                }
+                return;
+            }
             SettingsAction::SetTheme(t) => {
                 if self.settings.theme != t {
                     self.settings.theme = t;
@@ -1536,6 +1626,17 @@ impl Workspace {
             }
             SettingsAction::ToggleNotifyOnWaiting => {
                 self.settings.notify_on_waiting = !self.settings.notify_on_waiting;
+            }
+            SettingsAction::ToggleNotifySound => {
+                self.settings.notify_sound = !self.settings.notify_sound;
+            }
+            SettingsAction::TestNotification => {
+                notifications::send_test_notification(
+                    self.settings.notify_on_waiting || !self.settings.notify_sound,
+                    self.settings.notify_sound,
+                );
+                self.show_toast("Sent test sound & OS notification", false, cx);
+                return;
             }
             SettingsAction::SetEditorTabSize(n) => self.settings.editor_tab_size = n,
             SettingsAction::TerminalScrollDelta(d) => self.settings.terminal_scroll_speed += d,
@@ -2163,8 +2264,10 @@ impl Workspace {
         let ws_link = cx.entity().clone();
         let ws_exit = cx.entity().clone();
         let ws_hint = cx.entity().clone();
+        let ws_alert = cx.entity().clone();
         let pane_for_ctx = pane.clone();
         let pane_for_link = pane.clone();
+        let pane_for_alert = pane.clone();
         pane.update(cx, |p, _| {
             p.set_on_context_menu(move |pos, link_hit, w, cx| {
                 let p_c = pane_for_ctx.clone();
@@ -2189,6 +2292,24 @@ impl Workspace {
             p.set_on_exit(move |exited_sid, cx| {
                 ws_exit.update(cx, |ws, cx| {
                     ws.close_tabs_for_remote_exit(&h_exit, &exited_sid, cx);
+                });
+            });
+            let h_alert = host_for_cbs.clone();
+            p.set_on_alert(move |alert_sid, custom_body, cx| {
+                let sess = pane_for_alert.read(cx).session.clone();
+                let title = sess.display_title();
+                let agent = sess.agent.clone();
+                ws_alert.update(cx, |ws, cx| {
+                    if let Some(nev) = ws.session_notifier.record_terminal_alert(
+                        &h_alert,
+                        &alert_sid,
+                        &title,
+                        &agent,
+                        custom_body,
+                        std::time::Instant::now(),
+                    ) {
+                        ws.emit_session_notification(&nev, cx);
+                    }
                 });
             });
             let h_hint = host_for_cbs;
@@ -2612,27 +2733,110 @@ impl Workspace {
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, is_err: bool, cx: &mut Context<Self>) {
+        let tone = if is_err {
+            ToastTone::Error
+        } else {
+            ToastTone::Success
+        };
+        let eyebrow = if is_err { "ERROR" } else { "SRV" };
+        let ttl = if is_err { 4400 } else { 2900 };
+        self.push_toast(tone, eyebrow.into(), msg.into(), None, None, ttl, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_toast(
+        &mut self,
+        tone: ToastTone,
+        eyebrow: String,
+        title: String,
+        detail: Option<String>,
+        target_session: Option<(String, String)>,
+        ttl_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
-        let seq = self.toast_seq;
-        self.global_toast = Some((msg.into(), is_err, seq));
+        let id = self.toast_seq;
+        self.toasts.push(ToastItem {
+            id,
+            tone,
+            eyebrow,
+            title,
+            detail,
+            ttl_ms,
+            exiting: false,
+            target_session,
+        });
+        while self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ttl_ms))
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.dismiss_toast(id, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(item) = self.toasts.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        if item.exiting {
+            return;
+        }
+        item.exiting = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(2600))
+                .timer(Duration::from_millis(180))
                 .await;
             let _ = this.update(cx, |ws, cx| {
-                if ws
-                    .global_toast
-                    .as_ref()
-                    .map(|(_, _, s)| *s == seq)
-                    .unwrap_or(false)
-                {
-                    ws.global_toast = None;
+                let before = ws.toasts.len();
+                ws.toasts.retain(|t| t.id != id);
+                if ws.toasts.len() != before {
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    fn jump_to_notification_session(
+        &mut self,
+        host: &str,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view_mode = ViewMode::Terminal;
+        for slot in 0..2 {
+            if let Some(idx) = self.groups[slot]
+                .tabs
+                .iter()
+                .position(|t| t.server_host == host && t.session_id() == Some(session_id))
+            {
+                self.activate_tab_in_group(slot, idx, Some(window), cx);
+                return;
+            }
+        }
+        if let Some(sess) = self
+            .sessions_by_server
+            .get(host)
+            .and_then(|list| list.iter().find(|s| s.id == session_id))
+            .cloned()
+        {
+            self.active_server = host.to_string();
+            self.open_session_tab(host, sess, false, cx);
+            if let Some(tab) = self.active_tab() {
+                tab.focus(window, cx);
+            }
+            cx.notify();
+        }
     }
 
     fn set_qr_copied(&mut self, key: String, cx: &mut Context<Self>) {
@@ -3179,6 +3383,21 @@ impl Workspace {
             }
             SidebarAction::ContextTreeEmpty(pos) => {
                 self.show_tree_empty_menu(resolved_file_host, pos, cx);
+            }
+            SidebarAction::HoverServer(host, entered) => {
+                if self.server_hover.set(host, entered) {
+                    cx.notify();
+                }
+            }
+            SidebarAction::HoverSession(sid, entered) => {
+                if self.session_hover.set(sid, entered) {
+                    cx.notify();
+                }
+            }
+            SidebarAction::HoverFile(path, entered) => {
+                if self.file_hover.set(path, entered) {
+                    cx.notify();
+                }
             }
         }
     }
@@ -5992,6 +6211,21 @@ impl Workspace {
                             }
                         };
                         let drag_title = title.clone();
+                        let tab_key = (slot, idx);
+                        let tab_hov_in = self.tab_hover.entering(&tab_key);
+                        let tab_hov_out = self.tab_hover.leaving(&tab_key);
+                        let tab_is_hovered = self.tab_hover.is_hovered(&tab_key);
+                        let tab_hov_bg = if is_active {
+                            None
+                        } else {
+                            theme::hover_backdrop(
+                                &format!("tab-hov-{slot}-{idx}"),
+                                tab_hov_in,
+                                tab_hov_out,
+                                theme::bg_canvas(),
+                                px(0.0),
+                            )
+                        };
                         div()
                             .id(SharedString::from(format!("tab-{slot}-{idx}")))
                             .relative()
@@ -6005,7 +6239,35 @@ impl Workspace {
                             .border_r_1()
                             .when(!is_active, |el| el.border_b_1())
                             .border_color(theme::border_subtle())
-                            .hover(|s| s.bg(theme::bg_canvas()))
+                            .on_hover(cx.listener(move |ws, &entered, _, cx| {
+                                if ws.tab_hover.set((slot, idx), entered) {
+                                    cx.notify();
+                                }
+                            }))
+                            .when_some(tab_hov_bg, |el, b| el.child(b))
+                            .when(!is_active, |el| {
+                                el.when_some(tab_hov_in, |el, hseq| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .h(px(1.5))
+                                            .bg(theme::border_strong())
+                                            .with_animation(
+                                                SharedString::from(format!(
+                                                    "tab-htop-{slot}-{idx}-{hseq}"
+                                                )),
+                                                Animation::new(Duration::from_millis(160))
+                                                    .with_easing(theme::ease_out_cubic),
+                                                |bar, d| {
+                                                    bar.w(relative(0.2 + 0.8 * d))
+                                                        .opacity(0.65 * d)
+                                                },
+                                            ),
+                                    )
+                                })
+                            })
                             .drag_over::<DragTab>(|s, _, _, _| {
                                 s.border_l_2().border_color(theme::accent())
                             })
@@ -6111,7 +6373,7 @@ impl Workspace {
                                 div()
                                     .whitespace_nowrap()
                                     .text_size(theme::st(12.0))
-                                    .text_color(if is_active {
+                                    .text_color(if is_active || tab_is_hovered {
                                         theme::ink_bright()
                                     } else {
                                         theme::ink_secondary()
@@ -8008,68 +8270,199 @@ impl Workspace {
     }
 
     fn render_global_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (msg, is_err, seq) = self.global_toast.as_ref()?;
-        let is_err = *is_err;
-        let seq = *seq;
+        if self.toasts.is_empty() {
+            return None;
+        }
         Some(
             div()
-                .id(SharedString::from(format!("global-toast-{seq}")))
+                .id("global-toast-stack")
                 .absolute()
-                .bottom(theme::s(34.0))
-                .right(theme::s(14.0))
-                .max_w(theme::s(460.0))
-                .px(theme::s(12.0))
-                .py(theme::s(7.0))
-                .rounded(theme::s(8.0))
-                .bg(if is_err {
-                    theme::danger_surface()
-                } else {
-                    theme::bg_surface()
-                })
-                .border_1()
-                .border_color(if is_err {
-                    theme::danger()
-                } else {
-                    theme::ready()
-                })
-                .shadow_lg()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|ws, _, _, cx| {
-                        cx.stop_propagation();
-                        ws.global_toast = None;
-                        cx.notify();
-                    }),
-                )
+                .bottom(theme::s(36.0))
+                .right(theme::s(16.0))
                 .flex()
-                .items_center()
-                .gap(theme::s(7.0))
-                .child(icons::icon(
-                    if is_err { icons::CLOSE } else { icons::CHECK },
-                    13.0,
-                    if is_err {
-                        theme::danger()
+                .flex_col()
+                .items_end()
+                .gap(theme::s(8.0))
+                .children(self.toasts.iter().map(|t| {
+                    let id = t.id;
+                    let exiting = t.exiting;
+                    let ttl_ms = t.ttl_ms;
+                    let target = t.target_session.clone();
+                    let (rail_color, badge_bg, icon_svg) = match t.tone {
+                        ToastTone::Attention => {
+                            (theme::waiting(), theme::waiting_tint(), icons::BELL)
+                        }
+                        ToastTone::Success => {
+                            (theme::ready(), theme::ready_tint(), icons::CHECK)
+                        }
+                        ToastTone::Error => {
+                            (theme::danger(), theme::danger_tint(), icons::CLOSE)
+                        }
+                        ToastTone::Info => {
+                            (theme::accent(), theme::accent_tint(), icons::BELL)
+                        }
+                    };
+                    let card_bg = if matches!(t.tone, ToastTone::Error) {
+                        theme::danger_surface()
                     } else {
-                        theme::ready()
-                    },
-                ))
-                .child(
-                    div()
-                        .text_size(theme::st(12.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(if is_err {
-                            theme::danger_ink()
-                        } else {
-                            theme::ink_bright()
-                        })
-                        .child(SharedString::from(msg.clone())),
-                )
-                .with_animation(
-                    SharedString::from(format!("toast-slide-{seq}")),
-                    Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
-                    |el, d| el.opacity(0.2 + 0.8 * d),
-                )
+                        theme::bg_surface()
+                    };
+                    let card = div()
+                        .id(SharedString::from(format!("toast-card-{id}")))
+                        .w(theme::s(336.0))
+                        .rounded(theme::s(8.0))
+                        .overflow_hidden()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(theme::border_widget())
+                        .shadow_lg()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |ws, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some((ref h, ref sid)) = target {
+                                    ws.jump_to_notification_session(h, sid, window, cx);
+                                }
+                                ws.dismiss_toast(id, cx);
+                            }),
+                        )
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .child(div().w(px(3.0)).flex_shrink_0().bg(rail_color))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(theme::s(11.0))
+                                        .py(theme::s(9.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::s(10.0))
+                                        .child(
+                                            div()
+                                                .w(theme::s(24.0))
+                                                .h(theme::s(24.0))
+                                                .rounded(theme::s(6.0))
+                                                .flex_shrink_0()
+                                                .bg(badge_bg)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icons::icon(icon_svg, 13.0, rail_color)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(theme::s(1.5))
+                                                .child(
+                                                    div()
+                                                        .text_size(theme::st(9.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(rail_color)
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .child(SharedString::from(
+                                                            t.eyebrow.clone(),
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(theme::st(12.2))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if matches!(
+                                                            t.tone,
+                                                            ToastTone::Error
+                                                        ) {
+                                                            theme::danger_ink()
+                                                        } else {
+                                                            theme::ink_bright()
+                                                        })
+                                                        .overflow_hidden()
+                                                        .child(SharedString::from(t.title.clone())),
+                                                )
+                                                .when_some(t.detail.clone(), |col, d| {
+                                                    col.child(
+                                                        div()
+                                                            .text_size(theme::st(11.0))
+                                                            .text_color(theme::ink_secondary())
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .child(SharedString::from(d)),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("toast-x-{id}")))
+                                                .w(theme::s(20.0))
+                                                .h(theme::s(20.0))
+                                                .rounded(theme::s(5.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(|s| s.bg(theme::bg_elevated()))
+                                                .active(|s| s.opacity(0.7))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |ws, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        ws.dismiss_toast(id, cx);
+                                                    }),
+                                                )
+                                                .child(icons::icon(
+                                                    icons::CLOSE,
+                                                    11.5,
+                                                    theme::ink_muted(),
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .when(!exiting, |c| {
+                            c.child(
+                                div()
+                                    .h(px(2.0))
+                                    .w_full()
+                                    .bg(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .bg(rail_color)
+                                            .opacity(0.65)
+                                            .with_animation(
+                                                SharedString::from(format!("toast-ttl-{id}")),
+                                                Animation::new(Duration::from_millis(ttl_ms)),
+                                                |bar, d| bar.w(relative((1.0 - d).max(0.0))),
+                                            ),
+                                    ),
+                            )
+                        });
+
+                    if exiting {
+                        card.with_animation(
+                            SharedString::from(format!("toast-out-{id}")),
+                            Animation::new(Duration::from_millis(175))
+                                .with_easing(theme::ease_out_cubic),
+                            |el, d| el.opacity(1.0 - d).mr(theme::s(-14.0 * d)),
+                        )
+                        .into_any_element()
+                    } else {
+                        card.with_animation(
+                            SharedString::from(format!("toast-in-{id}")),
+                            Animation::new(Duration::from_millis(240))
+                                .with_easing(theme::ease_out_quart),
+                            |el, d| el.opacity(d).mr(theme::s(-18.0 * (1.0 - d))),
+                        )
+                        .into_any_element()
+                    }
+                }))
                 .into_any_element(),
         )
     }
@@ -8118,6 +8511,9 @@ impl Render for Workspace {
                     width_px: sidebar_w,
                     docked_right: sidebar_right,
                     section_order: &self.settings.explorer_order,
+                    server_hover: &self.server_hover,
+                    session_hover: &self.session_hover,
+                    file_hover: &self.file_hover,
                 },
                 move |act, w, cx| {
                     sb_ent.update(cx, |ws, cx| ws.handle_sidebar_action(act, w, cx));
@@ -8172,6 +8568,7 @@ impl Render for Workspace {
                 self.settings_tab,
                 self.settings_tab_anim_seq,
                 self.settings_tab_dir,
+                &self.settings_tab_hover,
                 &self.update_status,
                 &agent_choices,
                 &self.settings_download_input,

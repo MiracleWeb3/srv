@@ -298,8 +298,8 @@ pub fn render_palette(
                 )
                 .with_animation(
                     "palette-enter",
-                    Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
-                    |el, delta| el.opacity(0.25 + 0.75 * delta),
+                    Animation::new(Duration::from_millis(185)).with_easing(theme::ease_out_quart),
+                    |el, delta| el.opacity(delta).mt(theme::s((1.0 - delta) * -6.0)),
                 ),
         )
         .into_any_element()

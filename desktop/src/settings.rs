@@ -72,6 +72,8 @@ pub struct DesktopSettings {
     pub auto_open_session: bool,
     #[serde(default = "default_true")]
     pub notify_on_waiting: bool,
+    #[serde(default = "default_true")]
+    pub notify_sound: bool,
     #[serde(default = "default_auto")]
     pub default_agent: String,
     #[serde(default = "default_auto")]
@@ -208,6 +210,7 @@ impl Default for DesktopSettings {
             editor_tab_size: default_tab_size(),
             auto_open_session: true,
             notify_on_waiting: true,
+            notify_sound: true,
             default_agent: default_auto(),
             update_source: default_auto(),
             custom_release_url: String::new(),

@@ -1,4 +1,4 @@
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event, EventListener};
 pub use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::grid::Scroll;
 pub use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -6,6 +6,7 @@ pub use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{cell::Flags, Config as TermConfig, Term, TermMode};
 pub use alacritty_terminal::vte::ansi::CursorShape;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -616,8 +617,22 @@ fn detect_virtual_cursor(rows: &[Arc<[SnapshotCell]>]) -> Option<(usize, usize)>
     None
 }
 
+#[derive(Clone, Default)]
+struct TermBellListener {
+    bells: Arc<AtomicU64>,
+}
+
+impl EventListener for TermBellListener {
+    fn send_event(&self, event: Event) {
+        if matches!(event, Event::Bell) {
+            self.bells.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct TerminalEmulator {
-    term: Term<VoidListener>,
+    term: Term<TermBellListener>,
+    bells: Arc<AtomicU64>,
     processor: Processor,
     cols: usize,
     rows: usize,
@@ -640,9 +655,17 @@ impl TerminalEmulator {
             ..TermConfig::default()
         };
         let dims = TermDimensions { cols, rows };
-        let term = Term::new(cfg, &dims, VoidListener);
+        let bells = Arc::new(AtomicU64::new(0));
+        let term = Term::new(
+            cfg,
+            &dims,
+            TermBellListener {
+                bells: bells.clone(),
+            },
+        );
         Self {
             term,
+            bells,
             processor: Processor::new(),
             cols,
             rows,
@@ -650,6 +673,11 @@ impl TerminalEmulator {
             scratch_rows: Vec::new(),
             cached_rows: Vec::new(),
         }
+    }
+
+    /// Consumes and reports whether one or more standalone BEL (`\x07`) events fired.
+    pub fn take_bell_fired(&self) -> bool {
+        self.bells.swap(0, Ordering::AcqRel) > 0
     }
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) {

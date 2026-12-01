@@ -1,5 +1,9 @@
-use gpui::{px, rgb, rgba, Font, FontFallbacks, FontStyle, FontWeight, Hsla, Pixels, Rgba};
+use gpui::{
+    div, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement, Font, FontFallbacks,
+    FontStyle, FontWeight, Hsla, Pixels, Rgba, SharedString,
+};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::time::Duration;
 
 /// Built-in color themes: VS Code classic + iconic video game & warm matte palettes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -569,6 +573,113 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
+/// Velvety decelerating curve for floating notification cards and soft reveals.
+pub fn ease_out_quart(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u * u
+}
+
+/// Tracks current + outgoing hovered item for zero-reflow GPU crossfade highlights.
+/// Entering (0 -> 1) and leaving (1 -> 0) items animate concurrently with zero
+/// idle background timers once the ~145ms transition settles.
+#[derive(Debug, Clone)]
+pub struct HoverCrossfade<K: Eq + Clone> {
+    current: Option<(K, u64)>,
+    previous: Option<(K, u64)>,
+    seq: u64,
+}
+
+impl<K: Eq + Clone> Default for HoverCrossfade<K> {
+    fn default() -> Self {
+        Self {
+            current: None,
+            previous: None,
+            seq: 0,
+        }
+    }
+}
+
+impl<K: Eq + Clone> HoverCrossfade<K> {
+    pub fn set(&mut self, key: K, entered: bool) -> bool {
+        if entered {
+            if self.current.as_ref().map(|(k, _)| k) == Some(&key) {
+                return false;
+            }
+            self.seq = self.seq.wrapping_add(1);
+            if let Some((prev_k, _)) = self.current.take() {
+                self.previous = Some((prev_k, self.seq));
+            }
+            self.current = Some((key, self.seq));
+            true
+        } else if self.current.as_ref().map(|(k, _)| k) == Some(&key) {
+            self.seq = self.seq.wrapping_add(1);
+            self.current = None;
+            self.previous = Some((key, self.seq));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_hovered(&self, key: &K) -> bool {
+        self.current.as_ref().map(|(k, _)| k) == Some(key)
+    }
+
+    pub fn entering(&self, key: &K) -> Option<u64> {
+        self.current
+            .as_ref()
+            .and_then(|(k, s)| (k == key).then_some(*s))
+    }
+
+    pub fn leaving(&self, key: &K) -> Option<u64> {
+        self.previous
+            .as_ref()
+            .and_then(|(k, s)| (k == key).then_some(*s))
+    }
+}
+
+/// Renders an absolute GPU hover highlight layer that smoothly fades in on enter
+/// and softly fades out on leave, eliminating GPUI's abrupt 0ms `.hover()` snap.
+pub fn hover_backdrop(
+    id_prefix: &str,
+    entering_seq: Option<u64>,
+    leaving_seq: Option<u64>,
+    bg_color: Rgba,
+    radius: Pixels,
+) -> Option<AnyElement> {
+    if let Some(seq) = entering_seq {
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(radius)
+                .bg(bg_color)
+                .with_animation(
+                    SharedString::from(format!("{id_prefix}-in-{seq}")),
+                    Animation::new(Duration::from_millis(150)).with_easing(ease_out_cubic),
+                    |el, d| el.opacity(d),
+                )
+                .into_any_element(),
+        )
+    } else if let Some(seq) = leaving_seq {
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(radius)
+                .bg(bg_color)
+                .with_animation(
+                    SharedString::from(format!("{id_prefix}-out-{seq}")),
+                    Animation::new(Duration::from_millis(140)).with_easing(ease_out_cubic),
+                    |el, d| el.opacity(1.0 - d),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn pal() -> &'static ThemePalette {
     palette_for(current_theme())
@@ -686,6 +797,9 @@ pub fn ready() -> Rgba {
 }
 pub fn ready_tint() -> Rgba {
     with_alpha(pal().ready, 0x24)
+}
+pub fn accent_tint() -> Rgba {
+    with_alpha(pal().accent, 0x24)
 }
 pub fn waiting() -> Rgba {
     rgb(pal().waiting)
@@ -910,5 +1024,23 @@ mod tests {
         assert_eq!(ease_out_cubic(0.0), 0.0);
         assert_eq!(ease_out_cubic(1.0), 1.0);
         assert!(ease_out_cubic(0.5) > 0.8);
+        assert_eq!(ease_out_quart(0.0), 0.0);
+        assert_eq!(ease_out_quart(1.0), 1.0);
+        assert!(ease_out_quart(0.5) > 0.9);
+
+        let mut hc: HoverCrossfade<&str> = HoverCrossfade::default();
+        assert!(hc.set("a", true));
+        assert!(!hc.set("a", true)); // idempotent
+        assert!(hc.entering(&"a").is_some());
+        assert!(hc.set("b", true));
+        assert!(hc.entering(&"b").is_some());
+        assert!(hc.leaving(&"a").is_some());
+        // Stale leave from "a" must not disturb active "b".
+        assert!(!hc.set("a", false));
+        assert!(hc.is_hovered(&"b"));
+        // Leaving "b" cleanly fades "b" out.
+        assert!(hc.set("b", false));
+        assert!(!hc.is_hovered(&"b"));
+        assert!(hc.leaving(&"b").is_some());
     }
 }

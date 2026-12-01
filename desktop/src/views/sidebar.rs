@@ -78,6 +78,10 @@ pub enum SidebarAction {
     ContextSession(SessionInfo, Point<Pixels>),
     ContextTreeRow(VisibleTreeRow, Point<Pixels>),
     ContextTreeEmpty(Point<Pixels>),
+    // Smooth GPU hover crossfade tracking
+    HoverServer(String, bool),
+    HoverSession(String, bool),
+    HoverFile(String, bool),
 }
 
 pub struct SidebarProps<'a> {
@@ -98,6 +102,9 @@ pub struct SidebarProps<'a> {
     pub width_px: f32,
     pub docked_right: bool,
     pub section_order: &'a [String],
+    pub server_hover: &'a theme::HoverCrossfade<String>,
+    pub session_hover: &'a theme::HoverCrossfade<String>,
+    pub file_hover: &'a theme::HoverCrossfade<String>,
 }
 
 pub fn render_srv_mark(size_px: f32, color: gpui::Rgba) -> impl IntoElement {
@@ -233,11 +240,25 @@ pub fn render_sidebar(
                                     };
                                     let host = srv.host.clone();
                                     let host_ctx = srv.host.clone();
+                                    let host_hov = srv.host.clone();
                                     let act = on_action.clone();
                                     let act_ctx = on_action.clone();
+                                    let act_hov = on_action.clone();
+                                    let srv_hov_bg = if is_active {
+                                        None
+                                    } else {
+                                        theme::hover_backdrop(
+                                            &format!("srv-hov-{idx}"),
+                                            props.server_hover.entering(&srv.host),
+                                            props.server_hover.leaving(&srv.host),
+                                            theme::bg_elevated(),
+                                            theme::s(6.0),
+                                        )
+                                    };
 
                                     div()
                                         .id(SharedString::from(format!("srv-row-{idx}")))
+                                        .relative()
                                         .h(theme::s(25.0))
                                         .mx(theme::s(6.0))
                                         .px(theme::s(8.0))
@@ -247,12 +268,15 @@ pub fn render_sidebar(
                                         } else {
                                             theme::bg_rail()
                                         })
-                                        .hover(|s| {
-                                            if is_active {
-                                                s.bg(theme::bg_list_active())
-                                            } else {
-                                                s.bg(theme::bg_elevated())
-                                            }
+                                        .on_hover(move |&entered, w, cx| {
+                                            act_hov(
+                                                SidebarAction::HoverServer(
+                                                    host_hov.clone(),
+                                                    entered,
+                                                ),
+                                                w,
+                                                cx,
+                                            );
                                         })
                                         .active(|s| s.opacity(0.78))
                                         .tooltip(tooltip::tip(
@@ -264,6 +288,7 @@ pub fn render_sidebar(
                                         .items_center()
                                         .justify_between()
                                         .gap(theme::s(6.0))
+                                        .when_some(srv_hov_bg, |el, b| el.child(b))
                                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                             act(SidebarAction::SelectServer(host.clone()), w, cx);
                                         })
@@ -398,6 +423,7 @@ pub fn render_sidebar(
                                         s,
                                         props.active_session_id == Some(s.id.as_str()),
                                         8.0,
+                                        props.session_hover,
                                         on_action.clone(),
                                     )
                                 })),
@@ -469,6 +495,7 @@ pub fn render_sidebar(
                                                     s,
                                                     props.active_session_id == Some(s.id.as_str()),
                                                     16.0,
+                                                    props.session_hover,
                                                     on_action.clone(),
                                                 )
                                             }))
@@ -851,6 +878,7 @@ pub fn render_sidebar(
                                                     ridx,
                                                     row,
                                                     is_sel,
+                                                    props.file_hover,
                                                     on_action.clone(),
                                                 )
                                             },
@@ -954,6 +982,7 @@ fn render_tree_row(
     idx: usize,
     row: file_tree::VisibleTreeRow,
     is_selected: bool,
+    file_hover: &theme::HoverCrossfade<String>,
     on_action: impl Fn(SidebarAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
     let indent_step = theme::s(12.0);
@@ -979,16 +1008,29 @@ fn render_tree_row(
 
     let (icon_svg, icon_color) =
         file_tree::file_icon_and_color(&row.name, row.is_dir, row.is_expanded);
-    let grp = SharedString::from(format!("ft-grp-{idx}"));
+    let hover_entering = file_hover.entering(&row.path);
+    let hover_leaving = file_hover.leaving(&row.path);
     let hover_bg = if is_selected {
         theme::bg_list_active()
     } else {
         theme::bg_elevated()
     };
+    let row_hov_backdrop = if is_selected {
+        None
+    } else {
+        theme::hover_backdrop(
+            &format!("ft-hov-{idx}"),
+            hover_entering,
+            hover_leaving,
+            theme::bg_elevated(),
+            theme::s(5.0),
+        )
+    };
 
     let act_click = on_action.clone();
     let act_rclick = on_action.clone();
     let act_drop = on_action.clone();
+    let act_hov = on_action.clone();
     let act_dl = on_action.clone();
     let act_del = on_action.clone();
     let act_ins = on_action.clone();
@@ -997,6 +1039,7 @@ fn render_tree_row(
 
     let row_ctx = row.clone();
     let path_click = row.path.clone();
+    let path_hov = row.path.clone();
     let path_drop = if row.is_dir {
         row.path.clone()
     } else {
@@ -1011,7 +1054,6 @@ fn render_tree_row(
 
     div()
         .id(SharedString::from(format!("ft-row-{idx}")))
-        .group(grp.clone())
         .relative()
         .h(theme::s(23.0))
         .mx(theme::s(6.0))
@@ -1023,17 +1065,14 @@ fn render_tree_row(
         } else {
             theme::bg_rail()
         })
-        .hover(|s| {
-            if is_selected {
-                s.bg(theme::bg_list_active())
-            } else {
-                s.bg(theme::bg_elevated())
-            }
+        .on_hover(move |&entered, w, cx| {
+            act_hov(SidebarAction::HoverFile(path_hov.clone(), entered), w, cx);
         })
         .active(|s| s.opacity(0.78))
         .cursor_pointer()
         .flex()
         .items_center()
+        .when_some(row_hov_backdrop, |el, b| el.child(b))
         .on_drop(move |paths: &ExternalPaths, w, cx| {
             cx.stop_propagation();
             act_drop(
@@ -1125,83 +1164,89 @@ fn render_tree_row(
                 })
                 .child(SharedString::from(row.name)),
         )
-        // Hover-revealed inline row actions (Download, Insert Path, Delete / Open as Root)
-        .child(
-            div()
-                .absolute()
-                .right(theme::s(3.0))
-                .top_0()
-                .bottom_0()
-                .pl(theme::s(6.0))
-                .rounded_r(theme::s(5.0))
-                .bg(hover_bg)
-                .invisible()
-                .group_hover(grp, |s| s.visible())
-                .flex()
-                .items_center()
-                .gap(theme::s(1.0))
-                .when(!row.is_dir, |actions| {
-                    actions.child(row_action_btn(
-                        SharedString::from(format!("ft-dl-{idx}")),
-                        "Download File",
-                        icons::CLOUD_DOWNLOAD,
-                        theme::accent_link(),
+        // Smoothly revealed inline row actions (Download, Insert Path, Delete / Open as Root)
+        .when_some(hover_entering, |row_el, seq| {
+            row_el.child(
+                div()
+                    .absolute()
+                    .right(theme::s(3.0))
+                    .top_0()
+                    .bottom_0()
+                    .pl(theme::s(8.0))
+                    .rounded_r(theme::s(5.0))
+                    .bg(hover_bg)
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(1.0))
+                    .when(!row.is_dir, |actions| {
+                        actions.child(row_action_btn(
+                            SharedString::from(format!("ft-dl-{idx}")),
+                            "Download File",
+                            icons::CLOUD_DOWNLOAD,
+                            theme::accent_link(),
+                            move |w, cx| {
+                                act_dl(SidebarAction::DownloadFile(path_dl.clone()), w, cx);
+                            },
+                        ))
+                    })
+                    .when(row.is_dir, |actions| {
+                        actions.child(row_action_btn(
+                            SharedString::from(format!("ft-root-{idx}")),
+                            "Open Folder as Root",
+                            icons::FOLDER_OPENED,
+                            theme::folder_tint(),
+                            move |w, cx| {
+                                act_root(SidebarAction::SetTreeRoot(path_root.clone()), w, cx);
+                            },
+                        ))
+                    })
+                    .child(row_action_btn(
+                        SharedString::from(format!("ft-ren-{idx}")),
+                        "Rename",
+                        icons::EDIT,
+                        theme::ink_secondary(),
                         move |w, cx| {
-                            act_dl(SidebarAction::DownloadFile(path_dl.clone()), w, cx);
+                            act_ren(SidebarAction::PromptRenameFile(path_ren.clone()), w, cx);
                         },
                     ))
-                })
-                .when(row.is_dir, |actions| {
-                    actions.child(row_action_btn(
-                        SharedString::from(format!("ft-root-{idx}")),
-                        "Open Folder as Root",
-                        icons::FOLDER_OPENED,
-                        theme::folder_tint(),
+                    .child(row_action_btn(
+                        SharedString::from(format!("ft-ins-{idx}")),
+                        "Insert Path into Terminal",
+                        icons::ADD,
+                        theme::ink_secondary(),
                         move |w, cx| {
-                            act_root(SidebarAction::SetTreeRoot(path_root.clone()), w, cx);
+                            act_ins(SidebarAction::InsertPath(path_ins.clone()), w, cx);
                         },
                     ))
-                })
-                .child(row_action_btn(
-                    SharedString::from(format!("ft-ren-{idx}")),
-                    "Rename",
-                    icons::EDIT,
-                    theme::ink_secondary(),
-                    move |w, cx| {
-                        act_ren(SidebarAction::PromptRenameFile(path_ren.clone()), w, cx);
-                    },
-                ))
-                .child(row_action_btn(
-                    SharedString::from(format!("ft-ins-{idx}")),
-                    "Insert Path into Terminal",
-                    icons::ADD,
-                    theme::ink_secondary(),
-                    move |w, cx| {
-                        act_ins(SidebarAction::InsertPath(path_ins.clone()), w, cx);
-                    },
-                ))
-                .when(!row.is_dir, |actions| {
-                    actions.child(
-                        div()
-                            .id(SharedString::from(format!("ft-del-{idx}")))
-                            .w(theme::s(19.0))
-                            .h(theme::s(19.0))
-                            .rounded(theme::s(4.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(theme::danger_tint()))
-                            .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip("Delete File", None))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cx.stop_propagation();
-                                act_del(SidebarAction::DeleteFile(path_del.clone()), w, cx);
-                            })
-                            .child(icons::icon(icons::TRASH, 11.5, theme::ink_muted())),
-                    )
-                }),
-        )
+                    .when(!row.is_dir, |actions| {
+                        actions.child(
+                            div()
+                                .id(SharedString::from(format!("ft-del-{idx}")))
+                                .w(theme::s(19.0))
+                                .h(theme::s(19.0))
+                                .rounded(theme::s(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme::danger_tint()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip("Delete File", None))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    act_del(SidebarAction::DeleteFile(path_del.clone()), w, cx);
+                                })
+                                .child(icons::icon(icons::TRASH, 11.5, theme::ink_muted())),
+                        )
+                    })
+                    .with_animation(
+                        SharedString::from(format!("ft-act-in-{idx}-{seq}")),
+                        Animation::new(Duration::from_millis(155))
+                            .with_easing(theme::ease_out_cubic),
+                        |el, d| el.opacity(d).mr(theme::s((1.0 - d) * 4.0)),
+                    ),
+            )
+        })
         .into_any_element()
 }
 
@@ -1429,6 +1474,7 @@ fn render_session_row(
     s: &SessionInfo,
     is_active: bool,
     pad_left: f32,
+    session_hover: &theme::HoverCrossfade<String>,
     on_action: impl Fn(SidebarAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> impl IntoElement {
     let dot = if s.exited {
@@ -1439,28 +1485,42 @@ fn render_session_row(
         theme::ready()
     };
     let id_open = s.id.clone();
+    let id_hov = s.id.clone();
     let id_ren = s.id.clone();
     let cur_name = s.name.clone();
     let id_close = s.id.clone();
     let sess_ctx = s.clone();
     let title = s.display_title();
     let sub = format!("{} · {}", s.agent, s.short_dir());
-    let group_id = SharedString::from(format!("srow-grp-{}", s.id));
+    let hover_entering = session_hover.entering(&s.id);
+    let hover_leaving = session_hover.leaving(&s.id);
     let hover_bg = if is_active {
         theme::bg_list_active()
     } else {
         theme::bg_elevated()
     };
+    let row_hov_backdrop = if is_active {
+        None
+    } else {
+        theme::hover_backdrop(
+            &format!("srow-hov-{}", s.id),
+            hover_entering,
+            hover_leaving,
+            theme::bg_elevated(),
+            theme::s(6.0),
+        )
+    };
     let act_open = on_action.clone();
+    let act_hov = on_action.clone();
     let act_rclick = on_action.clone();
     let act_ren = on_action.clone();
     let act_cls = on_action;
     let sid_ren_btn = SharedString::from(format!("srow-ren-{}", s.id));
     let sid_cls_btn = SharedString::from(format!("srow-cls-{}", s.id));
+    let sid_act_anim = s.id.clone();
 
     div()
         .id(SharedString::from(format!("srow-{}", s.id)))
-        .group(group_id.clone())
         .relative()
         .mx(theme::s(6.0))
         .pl(theme::s(pad_left))
@@ -1472,18 +1532,15 @@ fn render_session_row(
         } else {
             theme::bg_rail()
         })
-        .hover(|el| {
-            if is_active {
-                el.bg(theme::bg_list_active())
-            } else {
-                el.bg(theme::bg_elevated())
-            }
+        .on_hover(move |&entered, w, cx| {
+            act_hov(SidebarAction::HoverSession(id_hov.clone(), entered), w, cx);
         })
         .active(|el| el.opacity(0.78))
         .cursor_pointer()
         .flex()
         .items_center()
         .gap(theme::s(6.0))
+        .when_some(row_hov_backdrop, |el, b| el.child(b))
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
             cx.stop_propagation();
             act_open(SidebarAction::OpenSession(id_open.clone()), w, cx);
@@ -1542,77 +1599,83 @@ fn render_session_row(
                         .child(SharedString::from(sub)),
                 ),
         )
-        .child(
-            div()
-                .absolute()
-                .right(theme::s(4.0))
-                .top_0()
-                .bottom_0()
-                .pl(theme::s(6.0))
-                .rounded_r(theme::s(6.0))
-                .bg(hover_bg)
-                .invisible()
-                .group_hover(group_id, |s| s.visible())
-                .flex()
-                .items_center()
-                .gap(theme::s(2.0))
-                .child(
-                    div()
-                        .id(sid_ren_btn)
-                        .w(theme::s(20.0))
-                        .h(theme::s(20.0))
-                        .rounded(theme::s(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|el| el.bg(theme::bg_input()))
-                        .active(|el| el.opacity(0.75))
-                        .tooltip(tooltip::tip("Rename Session", None))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            act_ren(
-                                SidebarAction::RenameSession(id_ren.clone(), cur_name.clone()),
-                                w,
-                                cx,
-                            );
-                        })
-                        .child(icons::icon(
-                            icons::EDIT,
-                            12.5,
-                            if is_active {
-                                theme::ink_bright()
-                            } else {
-                                theme::ink_primary()
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .id(sid_cls_btn)
-                        .w(theme::s(20.0))
-                        .h(theme::s(20.0))
-                        .rounded(theme::s(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|el| el.bg(theme::danger_tint()))
-                        .active(|el| el.opacity(0.75))
-                        .tooltip(tooltip::tip("Close Session", None))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            act_cls(SidebarAction::CloseSession(id_close.clone()), w, cx);
-                        })
-                        .child(icons::icon(
-                            icons::CLOSE,
-                            12.5,
-                            if is_active {
-                                theme::ink_bright()
-                            } else {
-                                theme::ink_primary()
-                            },
-                        )),
-                ),
-        )
+        .when_some(hover_entering, |row_el, seq| {
+            row_el.child(
+                div()
+                    .absolute()
+                    .right(theme::s(4.0))
+                    .top_0()
+                    .bottom_0()
+                    .pl(theme::s(8.0))
+                    .rounded_r(theme::s(6.0))
+                    .bg(hover_bg)
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(2.0))
+                    .child(
+                        div()
+                            .id(sid_ren_btn)
+                            .w(theme::s(20.0))
+                            .h(theme::s(20.0))
+                            .rounded(theme::s(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|el| el.bg(theme::bg_input()))
+                            .active(|el| el.opacity(0.75))
+                            .tooltip(tooltip::tip("Rename Session", None))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                act_ren(
+                                    SidebarAction::RenameSession(id_ren.clone(), cur_name.clone()),
+                                    w,
+                                    cx,
+                                );
+                            })
+                            .child(icons::icon(
+                                icons::EDIT,
+                                12.5,
+                                if is_active {
+                                    theme::ink_bright()
+                                } else {
+                                    theme::ink_primary()
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(sid_cls_btn)
+                            .w(theme::s(20.0))
+                            .h(theme::s(20.0))
+                            .rounded(theme::s(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|el| el.bg(theme::danger_tint()))
+                            .active(|el| el.opacity(0.75))
+                            .tooltip(tooltip::tip("Close Session", None))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                act_cls(SidebarAction::CloseSession(id_close.clone()), w, cx);
+                            })
+                            .child(icons::icon(
+                                icons::CLOSE,
+                                12.5,
+                                if is_active {
+                                    theme::ink_bright()
+                                } else {
+                                    theme::ink_primary()
+                                },
+                            )),
+                    )
+                    .with_animation(
+                        SharedString::from(format!("srow-act-in-{sid_act_anim}-{seq}")),
+                        Animation::new(Duration::from_millis(155))
+                            .with_easing(theme::ease_out_cubic),
+                        |el, d| el.opacity(d).mr(theme::s((1.0 - d) * 4.0)),
+                    ),
+            )
+        })
 }

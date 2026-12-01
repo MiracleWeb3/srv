@@ -123,8 +123,25 @@ func (p *session) preview() Info {
 		lines = append(before, lines...)
 	}
 	info.Preview = lines[max(0, len(lines)-8):]
-	last := strings.ToLower(strings.Join(info.Preview[max(0, len(info.Preview)-3):], "\n"))
-	info.Waiting = !info.Shell && !info.Exited && (strings.Contains(last, "(y/n)") || strings.Contains(last, "[y/n]") || strings.Contains(last, "awaiting approval") || strings.Contains(last, "allow this action") || strings.Contains(last, "waiting for approval") || strings.Contains(last, "login to openai?"))
+	last := strings.ToLower(strings.Join(info.Preview[max(0, len(info.Preview)-6):], "\n"))
+	info.Waiting = !info.Shell && !info.Exited && (strings.Contains(last, "(y/n)") ||
+		strings.Contains(last, "[y/n]") ||
+		strings.Contains(last, "[y/n/a]") ||
+		strings.Contains(last, "awaiting approval") ||
+		strings.Contains(last, "allow this action") ||
+		strings.Contains(last, "waiting for approval") ||
+		strings.Contains(last, "do you want to proceed") ||
+		strings.Contains(last, "yes, allow") ||
+		strings.Contains(last, "allow once") ||
+		strings.Contains(last, "enter to select") ||
+		strings.Contains(last, "esc to cancel") ||
+		strings.Contains(last, "select an option") ||
+		strings.Contains(last, "choose an option") ||
+		strings.Contains(last, "proceed?") ||
+		strings.Contains(last, "continue?") ||
+		strings.Contains(last, "confirm?") ||
+		strings.Contains(last, "approve?") ||
+		strings.Contains(last, "login to openai?"))
 	return info
 }
 

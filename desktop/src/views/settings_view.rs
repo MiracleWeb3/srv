@@ -62,6 +62,7 @@ const ALL_SETTINGS_TABS: &[SettingsTab] = &[
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
     SelectTab(SettingsTab),
+    HoverTab(SettingsTab, bool),
     SetTheme(String),
     UiScaleDelta(f32),
     UiScaleReset,
@@ -85,6 +86,8 @@ pub enum SettingsAction {
     TogglePredictiveEcho,
     ToggleCopyOnSelect,
     ToggleNotifyOnWaiting,
+    ToggleNotifySound,
+    TestNotification,
     SetEditorTabSize(usize),
     TerminalScrollDelta(f32),
     TerminalScrollReset,
@@ -116,6 +119,7 @@ pub fn render_settings_view(
     active_tab: SettingsTab,
     tab_anim_seq: u64,
     tab_anim_dir: i8,
+    tab_hover: &theme::HoverCrossfade<SettingsTab>,
     update_status: &UpdateStatus,
     agent_choices: &[(String, String)],
     download_input: &Entity<TextInput>,
@@ -350,14 +354,75 @@ pub fn render_settings_view(
                 },
             ),
             toggle_row(
-                "Desktop Notifications (Waiting Agent)",
-                "Shows an OS desktop notification when an agent waits for your prompt",
+                "Desktop Push Alerts (Questions, Done & Exit)",
+                "OS push notifications when a session asks a question, finishes work, exits, or rings a bell",
                 settings.notify_on_waiting,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::ToggleNotifyOnWaiting, w, cx)
                 },
             ),
+            toggle_row(
+                "Sound Alerts (Chimes)",
+                "Distinct audible chimes for questions, completed tasks, exits, and bells — even away from screen",
+                settings.notify_sound,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifySound, w, cx)
+                },
+            ),
+            div()
+                .py(theme::s(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(theme::s(2.0))
+                        .child(
+                            div()
+                                .text_size(theme::st(12.5))
+                                .text_color(theme::ink_primary())
+                                .child("Test Sound & Push Notification"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::st(11.0))
+                                .text_color(theme::ink_muted())
+                                .child("Play the chime and send a live OS notification right now"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-test-notification-btn")
+                        .flex_shrink_0()
+                        .px(theme::s(12.0))
+                        .py(theme::s(4.5))
+                        .rounded(theme::s(6.0))
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .hover(|s| s.bg(theme::bg_input_hover()).border_color(theme::accent()))
+                        .active(|s| s.opacity(0.75))
+                        .text_size(theme::st(11.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::ink_primary())
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, {
+                            let cb = on_action.clone();
+                            move |_, w, cx| {
+                                cx.stop_propagation();
+                                cb(SettingsAction::TestNotification, w, cx);
+                            }
+                        })
+                        .child("Test Alert"),
+                )
+                .into_any_element(),
             choice_row_owned(
                 "Default New-Session Agent",
                 &settings.default_agent,
@@ -945,6 +1010,18 @@ pub fn render_settings_view(
                 .children(ALL_SETTINGS_TABS.iter().map(|&tab| {
                     let selected = tab == active_tab;
                     let cb = on_action.clone();
+                    let cb_hov = on_action.clone();
+                    let hov_bg = if selected {
+                        None
+                    } else {
+                        theme::hover_backdrop(
+                            &format!("set-tab-hov-{}", tab.index()),
+                            tab_hover.entering(&tab),
+                            tab_hover.leaving(&tab),
+                            theme::bg_elevated(),
+                            theme::s(7.0),
+                        )
+                    };
                     let pill = div()
                         .id(SharedString::from(format!("settings-tab-{}", tab.label())))
                         .relative()
@@ -963,7 +1040,9 @@ pub fn render_settings_view(
                         } else {
                             theme::border_subtle()
                         })
-                        .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
+                        .on_hover(move |&entered, w, cx| {
+                            cb_hov(SettingsAction::HoverTab(tab, entered), w, cx);
+                        })
                         .active(|s| s.opacity(0.8))
                         .text_size(theme::st(11.5))
                         .font_weight(if selected {
@@ -971,7 +1050,7 @@ pub fn render_settings_view(
                         } else {
                             gpui::FontWeight::NORMAL
                         })
-                        .text_color(if selected {
+                        .text_color(if selected || tab_hover.is_hovered(&tab) {
                             theme::ink_bright()
                         } else {
                             theme::ink_secondary()
@@ -981,6 +1060,7 @@ pub fn render_settings_view(
                             cx.stop_propagation();
                             cb(SettingsAction::SelectTab(tab), w, cx);
                         })
+                        .when_some(hov_bg, |el, b| el.child(b))
                         .child(tab.label())
                         .when(selected, |el| {
                             el.child(

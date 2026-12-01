@@ -1,16 +1,17 @@
 use gpui::{
-    div, prelude::*, px, App, ClipboardItem, Context, CursorStyle, ExternalPaths, FocusHandle,
-    Focusable, KeyDownEvent, MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, SharedString,
-    Window,
+    div, prelude::*, px, relative, Animation, AnimationExt, App, ClipboardItem, Context,
+    CursorStyle, ExternalPaths, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels,
+    ScrollDelta, ScrollWheelEvent, SharedString, Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::client::{NodeClient, SessionInfo, TerminalOutbound, TerminalStreamEvent};
+use crate::icons;
 use crate::settings::DesktopSettings;
 use crate::terminal::clipboard::{self, ClipboardPayload};
 use crate::terminal::element::{RowShapeCache, TerminalElement};
@@ -147,7 +148,8 @@ pub struct TerminalPane {
     pub connected: bool,
     pub exited: bool,
     pub latency_ms: Option<u32>,
-    pub status_toast: Option<(String, bool)>,
+    pub status_toast: Option<(String, bool, u64, bool)>,
+    toast_seq: u64,
     pub focus_handle: FocusHandle,
     pending_resize: Arc<Mutex<Option<(usize, usize)>>>,
     resize_tx: mpsc::UnboundedSender<(usize, usize)>,
@@ -169,6 +171,8 @@ pub struct TerminalPane {
     on_open_link: Option<Rc<dyn Fn(TerminalLinkKind, bool, &mut Window, &mut App)>>,
     on_exit: Option<Rc<dyn Fn(String, &mut App)>>,
     on_file_hint: Option<Rc<dyn Fn(String, Option<usize>, &mut App)>>,
+    on_alert: Option<Rc<dyn Fn(String, Option<String>, &mut App)>>,
+    saw_initial_frame: bool,
     last_file_hint: Option<String>,
 }
 
@@ -209,6 +213,7 @@ impl TerminalPane {
             exited: false,
             latency_ms: None,
             status_toast: None,
+            toast_seq: 0,
             focus_handle,
             pending_resize: Arc::new(Mutex::new(None)),
             resize_tx,
@@ -230,6 +235,8 @@ impl TerminalPane {
             on_open_link: None,
             on_exit: None,
             on_file_hint: None,
+            on_alert: None,
+            saw_initial_frame: false,
             last_file_hint: None,
         };
 
@@ -293,6 +300,10 @@ impl TerminalPane {
 
     pub fn set_on_file_hint(&mut self, cb: impl Fn(String, Option<usize>, &mut App) + 'static) {
         self.on_file_hint = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_alert(&mut self, cb: impl Fn(String, Option<String>, &mut App) + 'static) {
+        self.on_alert = Some(Rc::new(cb));
     }
 
     pub fn has_selection(&self) -> bool {
@@ -427,6 +438,7 @@ impl TerminalPane {
             .spawn_terminal_stream(&self.rt, self.session.id.clone());
         self.out_tx = Some(out_tx);
         self.connected = false;
+        self.saw_initial_frame = false;
 
         cx.spawn(async move |this, cx| {
             while let Some(first_ev) = ev_rx.recv().await {
@@ -441,9 +453,11 @@ impl TerminalPane {
                 }
                 let mut pending_exit: Option<(String, Rc<dyn Fn(String, &mut App)>)> = None;
                 let mut pending_hint: Option<(String, Option<usize>, Rc<dyn Fn(String, Option<usize>, &mut App)>)> = None;
+                let mut pending_alert: Option<(String, Option<String>, Rc<dyn Fn(String, Option<String>, &mut App)>)> = None;
                 let alive = this.update(cx, |pane, cx| {
                     let mut got_frame = false;
                     let mut dirty = false;
+                    let mut osc_alert: Option<String> = None;
                     for ev in batch {
                         match ev {
                             TerminalStreamEvent::Connected => {
@@ -451,7 +465,13 @@ impl TerminalPane {
                                     dirty = true;
                                 }
                                 pane.connected = true;
-                                if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
+                                pane.saw_initial_frame = false;
+                                if pane
+                                    .status_toast
+                                    .as_ref()
+                                    .map(|(_, e, _, _)| *e)
+                                    .unwrap_or(false)
+                                {
                                     pane.status_toast = None;
                                     dirty = true;
                                 }
@@ -467,14 +487,30 @@ impl TerminalPane {
                                 got_frame = true;
                                 dirty = true;
                                 pane.connected = true;
-                                if pane.status_toast.as_ref().map(|(_, e)| *e).unwrap_or(false) {
+                                if pane
+                                    .status_toast
+                                    .as_ref()
+                                    .map(|(_, e, _, _)| *e)
+                                    .unwrap_or(false)
+                                {
                                     pane.status_toast = None;
                                 }
                                 if frame.cols >= 20 && frame.rows >= 6 {
                                     pane.emulator.resize(frame.cols, frame.rows);
                                 }
                                 if !frame.data.is_empty() {
+                                    if pane.saw_initial_frame {
+                                        if let Some(msg) =
+                                            crate::notifications::extract_osc_notification(&frame.data)
+                                        {
+                                            osc_alert = Some(msg);
+                                        }
+                                    }
                                     pane.emulator.feed_bytes(frame.data.as_bytes());
+                                }
+                                if !pane.saw_initial_frame {
+                                    pane.saw_initial_frame = true;
+                                    let _ = pane.emulator.take_bell_fired();
                                 }
                                 if !frame.clipboard.is_empty() {
                                     cx.write_to_clipboard(ClipboardItem::new_string(frame.clipboard));
@@ -500,6 +536,12 @@ impl TerminalPane {
                         }
                     }
                     if got_frame {
+                        let bell_fired = pane.emulator.take_bell_fired();
+                        if !pane.exited && (bell_fired || osc_alert.is_some()) {
+                            if let Some(cb) = pane.on_alert.clone() {
+                                pending_alert = Some((pane.session.id.clone(), osc_alert, cb));
+                            }
+                        }
                         pane.snapshot = Arc::new(pane.emulator.snapshot());
                         pane.prediction
                             .reconcile(&pane.snapshot, &mut pane.link_stats);
@@ -519,6 +561,9 @@ impl TerminalPane {
                         cx.notify();
                     }
                 });
+                if let Some((sid, msg, cb)) = pending_alert {
+                    let _ = cx.update(|app| cb(sid, msg, app));
+                }
                 if let Some((path, line, cb)) = pending_hint {
                     let _ = cx.update(|app| cb(path, line, app));
                 }
@@ -534,7 +579,7 @@ impl TerminalPane {
     }
 
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
-        self.status_toast = Some(("Reconnecting...".into(), false));
+        self.set_toast("Reconnecting...".into(), false, cx);
         self.connect_stream(cx);
         cx.notify();
     }
@@ -566,17 +611,66 @@ impl TerminalPane {
     }
 
     pub fn set_toast(&mut self, msg: String, is_err: bool, cx: &mut Context<Self>) {
-        self.status_toast = Some((msg.clone(), is_err));
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.status_toast = Some((msg, is_err, seq, false));
+        cx.notify();
+        let hold = if is_err { 4200 } else { 2800 };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(hold))
+                .await;
+            let should_finish = this
+                .update(cx, |pane, cx| {
+                    if let Some((_, _, s, exiting)) = pane.status_toast.as_mut() {
+                        if *s == seq && !*exiting {
+                            *exiting = true;
+                            cx.notify();
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            if should_finish {
+                cx.background_executor()
+                    .timer(Duration::from_millis(175))
+                    .await;
+                let _ = this.update(cx, |pane, cx| {
+                    if pane
+                        .status_toast
+                        .as_ref()
+                        .map(|(_, _, s, _)| *s == seq)
+                        .unwrap_or(false)
+                    {
+                        pane.status_toast = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        let Some((_, _, seq, exiting)) = self.status_toast.as_mut() else {
+            return;
+        };
+        if *exiting {
+            return;
+        }
+        let target_seq = *seq;
+        *exiting = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_secs(4))
+                .timer(Duration::from_millis(175))
                 .await;
             let _ = this.update(cx, |pane, cx| {
                 if pane
                     .status_toast
                     .as_ref()
-                    .map(|(m, _)| m == &msg)
+                    .map(|(_, _, s, _)| *s == target_seq)
                     .unwrap_or(false)
                 {
                     pane.status_toast = None;
@@ -1501,52 +1595,117 @@ impl Render for TerminalPane {
                         ),
                 )
             })
-            // Floating bottom-right notification toast (100% opaque surface so underlying terminal never bleeds through)
-            .when_some(self.status_toast.clone(), |el, (msg, is_err)| {
-                el.child(
-                    div()
-                        .id("term-status-toast")
-                        .absolute()
-                        .bottom(theme::s(12.0))
-                        .right(theme::s(14.0))
-                        .max_w(theme::s(460.0))
-                        .px(theme::s(12.0))
-                        .py(theme::s(7.0))
-                        .rounded(theme::s(8.0))
-                        .bg(if is_err {
-                            theme::danger_surface()
-                        } else {
-                            theme::bg_surface()
-                        })
-                        .border_1()
-                        .border_color(if is_err {
-                            theme::danger()
-                        } else {
-                            theme::border_widget()
-                        })
-                        .shadow_lg()
-                        .text_size(theme::st(12.0))
-                        .font_weight(if is_err {
-                            gpui::FontWeight::MEDIUM
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(if is_err {
-                            theme::danger_ink()
-                        } else {
-                            theme::ink_bright()
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.status_toast = None;
-                                cx.notify();
-                            }),
+            // Strict architectural floating toast (top-right inside terminal so it never collides with global stack)
+            .when_some(self.status_toast.clone(), |el, (msg, is_err, seq, exiting)| {
+                let rail_color = if is_err { theme::danger() } else { theme::accent() };
+                let badge_bg = if is_err { theme::danger_tint() } else { theme::accent_tint() };
+                let ttl_ms = if is_err { 4200 } else { 2800 };
+                let card = div()
+                    .id(SharedString::from(format!("term-toast-{seq}")))
+                    .absolute()
+                    .top(theme::s(12.0))
+                    .right(theme::s(14.0))
+                    .min_w(theme::s(220.0))
+                    .max_w(theme::s(360.0))
+                    .rounded(theme::s(8.0))
+                    .overflow_hidden()
+                    .bg(if is_err {
+                        theme::danger_surface()
+                    } else {
+                        theme::bg_surface()
+                    })
+                    .border_1()
+                    .border_color(theme::border_widget())
+                    .shadow_lg()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_toast(cx);
+                        }),
+                    )
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .child(div().w(px(3.0)).flex_shrink_0().bg(rail_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(theme::s(10.0))
+                                    .py(theme::s(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(9.0))
+                                    .child(
+                                        div()
+                                            .w(theme::s(22.0))
+                                            .h(theme::s(22.0))
+                                            .rounded(theme::s(6.0))
+                                            .flex_shrink_0()
+                                            .bg(badge_bg)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icons::icon(
+                                                if is_err { icons::CLOSE } else { icons::CHECK },
+                                                12.0,
+                                                rail_color,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(theme::st(12.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if is_err {
+                                                theme::danger_ink()
+                                            } else {
+                                                theme::ink_bright()
+                                            })
+                                            .child(SharedString::from(msg)),
+                                    ),
+                            ),
+                    )
+                    .when(!exiting, |c| {
+                        c.child(
+                            div()
+                                .h(px(2.0))
+                                .w_full()
+                                .bg(theme::border_subtle())
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .bg(rail_color)
+                                        .opacity(0.65)
+                                        .with_animation(
+                                            SharedString::from(format!("term-toast-ttl-{seq}")),
+                                            Animation::new(Duration::from_millis(ttl_ms)),
+                                            |bar, d| bar.w(relative((1.0 - d).max(0.0))),
+                                        ),
+                                ),
                         )
-                        .child(SharedString::from(msg)),
-                )
+                    });
+
+                el.child(if exiting {
+                    card.with_animation(
+                        SharedString::from(format!("term-toast-out-{seq}")),
+                        Animation::new(Duration::from_millis(170))
+                            .with_easing(theme::ease_out_cubic),
+                        |c, d| c.opacity(1.0 - d).right(theme::s(14.0 - d * 14.0)),
+                    )
+                } else {
+                    card.with_animation(
+                        SharedString::from(format!("term-toast-in-{seq}")),
+                        Animation::new(Duration::from_millis(230))
+                            .with_easing(theme::ease_out_quart),
+                        |c, d| c.opacity(d).right(theme::s(14.0 - (1.0 - d) * 16.0)),
+                    )
+                })
             })
             // Disconnected / Exited overlay pill
             .when(!self.connected || self.exited, |el| {
