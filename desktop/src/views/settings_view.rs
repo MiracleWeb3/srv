@@ -354,8 +354,8 @@ pub fn render_settings_view(
                 },
             ),
             toggle_row(
-                "Desktop Push Alerts (Questions, Done & Exit)",
-                "OS push notifications when a session asks a question, finishes work, exits, or rings a bell",
+                "SRV Overlay Notifications",
+                "Architectural notification cards inside SRV and floating over all apps when in background (replaces OS popups on X11/Windows)",
                 settings.notify_on_waiting,
                 {
                     let cb = on_action.clone();
@@ -363,8 +363,8 @@ pub fn render_settings_view(
                 },
             ),
             toggle_row(
-                "Sound Alerts (Chimes)",
-                "Distinct audible chimes for questions, completed tasks, exits, and bells — even away from screen",
+                "Sound Alerts (Important Events Only)",
+                "Audible chimes only when an agent finishes, asks a question, or stops/errors — mid-work checkpoints stay silent",
                 settings.notify_sound,
                 {
                     let cb = on_action.clone();

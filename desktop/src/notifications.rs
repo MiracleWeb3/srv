@@ -15,18 +15,30 @@ const BUSY_BURST_DURATION: Duration = Duration::from_millis(1200);
 const IDLE_DONE_QUIET: Duration = Duration::from_millis(4500);
 const SESSION_ALERT_COOLDOWN: Duration = Duration::from_secs(6);
 const TERMINAL_ALERT_COOLDOWN: Duration = Duration::from_secs(4);
+const DONE_EXIT_DEDUP: Duration = Duration::from_secs(15);
 const GLOBAL_SOUND_COOLDOWN_MS: u64 = 700;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationKind {
-    /// Agent is asking a question, requesting approval, or waiting for a choice.
+    /// Agent is asking a question, requesting approval, or waiting for a choice (SOUND + VISUAL).
     Question,
-    /// Session finished an active run of work and settled back to idle/ready.
+    /// Session finished an active run of work and settled back to idle/ready (SOUND + VISUAL).
     Completed,
-    /// Session process exited / ended.
+    /// Agent stalled / hit an error, rate limit, crash, or unexpected stop (SOUND + VISUAL).
+    Stalled,
+    /// Session process exited / ended unexpectedly (SOUND + VISUAL).
     Exited,
-    /// Terminal emitted an explicit BEL (`\x07`) or OSC 9/777/99 attention alert.
+    /// Mid-work checkpoint or generic terminal ping (VISUAL ONLY — no sound).
     Bell,
+}
+
+impl NotificationKind {
+    /// Only truly important lifecycle events play an audible chime:
+    /// task finished, agent waiting on user input, or agent stalled/stopped.
+    /// Intermediate checkpoints (`Bell`) remain visual-only.
+    pub fn should_play_sound(self) -> bool {
+        !matches!(self, Self::Bell)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +58,9 @@ struct TrackedSession {
     title: String,
     agent: String,
     waiting: bool,
+    working: bool,
     question_sig: u64,
+    error_sig: u64,
     exited: bool,
     last_updated_ms: i64,
     last_preview_hash: u64,
@@ -57,13 +71,15 @@ struct TrackedSession {
     was_busy: bool,
     notified_idle: bool,
     last_alert_at: Option<Instant>,
+    last_done_or_exit_at: Option<Instant>,
 }
 
 /// Tracks per-server, per-session lifecycle transitions across all connected nodes:
 /// - Question / approval / interactive prompt detection (server flag + client preview heuristics)
-/// - Task completion (sustained activity followed by quiet settle)
-/// - Process exit
-/// - Live terminal BEL & OSC 9/777/99 alerts
+/// - Active work / mid-step checkpoint suppression (never fires false Done while agent spins/steps)
+/// - Task completion (sustained activity followed by quiet settle with no active spinner)
+/// - Stalled / error / crash & process exit (deduplicated against Completed)
+/// - Live terminal BEL & OSC 9/777/99 alerts (silent visual checkpoints vs sound-worthy events)
 #[derive(Debug, Default)]
 pub struct SessionNotifier {
     initialized_servers: HashSet<String>,
@@ -99,22 +115,33 @@ impl SessionNotifier {
                 detect_question_prompt(&s.preview)
             };
             let is_waiting = !s.exited && (s.waiting || detected_question.is_some());
+            let actively_working = !s.exited && !is_waiting && is_actively_working(&s.preview);
+            let detected_error = if s.exited || is_waiting || actively_working {
+                None
+            } else {
+                detect_stalled_error(&s.preview)
+            };
             let q_sig = detected_question
                 .as_deref()
                 .map(hash_str)
                 .unwrap_or(if s.waiting { 1 } else { 0 });
+            let err_sig = detected_error.as_deref().map(hash_str).unwrap_or(0);
 
             if let Some(prev) = self.sessions.get_mut(&key) {
                 let was_waiting = prev.waiting;
+                let was_working = prev.working;
                 let was_exited = prev.exited;
                 let prev_q_sig = prev.question_sig;
+                let prev_err_sig = prev.error_sig;
                 let content_changed =
                     s.updated > prev.last_updated_ms && preview_hash != prev.last_preview_hash;
 
                 prev.title = title.clone();
                 prev.agent = agent.clone();
                 prev.waiting = is_waiting;
+                prev.working = actively_working;
                 prev.question_sig = q_sig;
+                prev.error_sig = err_sig;
                 prev.exited = s.exited;
                 prev.last_updated_ms = s.updated;
                 prev.last_preview_hash = preview_hash;
@@ -128,15 +155,23 @@ impl SessionNotifier {
                         prev.notified_idle = true;
                         prev.active_started_at = None;
                         prev.busy_changes = 0;
-                        prev.last_alert_at = Some(now);
-                        events.push(SessionNotification {
-                            session_id: s.id.clone(),
-                            server_host: server_host.to_string(),
-                            title,
-                            agent,
-                            kind: NotificationKind::Exited,
-                            detail: non_empty(prev.last_preview_line.as_str()),
-                        });
+                        // Done & Exited right next to each other are the same ending — don't double-alert.
+                        let recently_finished = prev
+                            .last_done_or_exit_at
+                            .map(|t| now.duration_since(t) < DONE_EXIT_DEDUP)
+                            .unwrap_or(false);
+                        if !recently_finished {
+                            prev.last_alert_at = Some(now);
+                            prev.last_done_or_exit_at = Some(now);
+                            events.push(SessionNotification {
+                                session_id: s.id.clone(),
+                                server_host: server_host.to_string(),
+                                title,
+                                agent,
+                                kind: NotificationKind::Exited,
+                                detail: non_empty(prev.last_preview_line.as_str()),
+                            });
+                        }
                     } else if is_waiting {
                         let new_question = !was_waiting
                             || (q_sig != 0
@@ -160,6 +195,37 @@ impl SessionNotifier {
                                 detail: detected_question.or_else(|| non_empty(&last_line)),
                             });
                         }
+                    } else if actively_working {
+                        // Agent is mid-task (spinner, X/Y steps, ▸ WORK): keep busy and suppress false Done.
+                        if prev.active_started_at.is_none() {
+                            prev.active_started_at = Some(now);
+                        }
+                        prev.last_activity_at = now;
+                        prev.was_busy = true;
+                        prev.notified_idle = false;
+                    } else if let Some(err_detail) = detected_error {
+                        let new_error = err_sig != 0
+                            && err_sig != prev_err_sig
+                            && prev
+                                .last_alert_at
+                                .map(|t| now.duration_since(t) >= SESSION_ALERT_COOLDOWN)
+                                .unwrap_or(true);
+                        prev.was_busy = false;
+                        prev.notified_idle = true;
+                        prev.active_started_at = None;
+                        prev.busy_changes = 0;
+                        if new_error {
+                            prev.last_alert_at = Some(now);
+                            prev.last_done_or_exit_at = Some(now);
+                            events.push(SessionNotification {
+                                session_id: s.id.clone(),
+                                server_host: server_host.to_string(),
+                                title,
+                                agent,
+                                kind: NotificationKind::Stalled,
+                                detail: Some(err_detail),
+                            });
+                        }
                     } else if !s.exited && content_changed {
                         let started = match prev.active_started_at {
                             Some(t) if now.duration_since(prev.last_activity_at) < IDLE_DONE_QUIET => {
@@ -181,6 +247,9 @@ impl SessionNotifier {
                             prev.was_busy = true;
                             prev.notified_idle = false;
                         }
+                    } else if was_working && !actively_working {
+                        // Just transitioned out of active work: anchor settle timer at `now`.
+                        prev.last_activity_at = now;
                     }
                 }
             } else {
@@ -190,17 +259,20 @@ impl SessionNotifier {
                     title: title.clone(),
                     agent: agent.clone(),
                     waiting: is_waiting,
+                    working: actively_working,
                     question_sig: q_sig,
+                    error_sig: err_sig,
                     exited: s.exited,
                     last_updated_ms: s.updated,
                     last_preview_hash: preview_hash,
                     last_preview_line: last_line.clone(),
-                    active_started_at: None,
+                    active_started_at: if actively_working { Some(now) } else { None },
                     last_activity_at: now,
                     busy_changes: 0,
-                    was_busy: false,
-                    notified_idle: true,
+                    was_busy: actively_working,
+                    notified_idle: !actively_working,
                     last_alert_at: None,
+                    last_done_or_exit_at: None,
                 };
                 if is_initialized && is_waiting {
                     tr.last_alert_at = Some(now);
@@ -227,7 +299,7 @@ impl SessionNotifier {
     pub fn poll_completed(&mut self, now: Instant) -> Vec<SessionNotification> {
         let mut events = Vec::new();
         for tr in self.sessions.values_mut() {
-            if tr.exited || tr.waiting || !tr.was_busy || tr.notified_idle {
+            if tr.exited || tr.waiting || tr.working || !tr.was_busy || tr.notified_idle {
                 continue;
             }
             if now.duration_since(tr.last_activity_at) < IDLE_DONE_QUIET {
@@ -246,6 +318,7 @@ impl SessionNotifier {
                 continue;
             }
             tr.last_alert_at = Some(now);
+            tr.last_done_or_exit_at = Some(now);
             events.push(SessionNotification {
                 session_id: tr.session_id.clone(),
                 server_host: tr.server_host.clone(),
@@ -268,6 +341,9 @@ impl SessionNotifier {
         now: Instant,
     ) -> Option<SessionNotification> {
         let key = format!("{server_host}:{session_id}");
+        let cleaned = custom_body.as_deref().and_then(clean_excerpt);
+        let mut kind = classify_terminal_alert(cleaned.as_deref());
+
         if let Some(tr) = self.sessions.get_mut(&key) {
             if tr
                 .last_alert_at
@@ -276,15 +352,25 @@ impl SessionNotifier {
             {
                 return None;
             }
-            tr.was_busy = false;
-            tr.notified_idle = true;
-            tr.active_started_at = None;
-            tr.busy_changes = 0;
-            tr.last_alert_at = Some(now);
+            // If the agent is still mid-task (e.g. step 4/6), downgrade non-urgent alerts to
+            // a silent visual checkpoint (`Bell`) and preserve `was_busy` so real completion still alerts!
+            if tr.working && matches!(kind, NotificationKind::Completed | NotificationKind::Bell) {
+                kind = NotificationKind::Bell;
+                tr.last_alert_at = Some(now);
+            } else {
+                if !matches!(kind, NotificationKind::Bell) {
+                    tr.was_busy = false;
+                    tr.notified_idle = true;
+                    tr.active_started_at = None;
+                    tr.busy_changes = 0;
+                    if matches!(kind, NotificationKind::Completed | NotificationKind::Stalled) {
+                        tr.last_done_or_exit_at = Some(now);
+                    }
+                }
+                tr.last_alert_at = Some(now);
+            }
         }
 
-        let cleaned = custom_body.as_deref().and_then(clean_excerpt);
-        let kind = classify_terminal_alert(cleaned.as_deref());
         let fallback_detail = self
             .sessions
             .get(&key)
@@ -317,6 +403,17 @@ fn classify_terminal_alert(body: Option<&str>) -> NotificationKind {
         || low.contains("подтверд")
     {
         NotificationKind::Question
+    } else if low.contains("error")
+        || low.contains("failed")
+        || low.contains("rate limit")
+        || low.contains("quota")
+        || low.contains("stalled")
+        || low.contains("stopped")
+        || low.contains("crash")
+        || low.contains("ошибк")
+        || low.contains("встал")
+    {
+        NotificationKind::Stalled
     } else if low.contains("done")
         || low.contains("finish")
         || low.contains("complet")
@@ -330,11 +427,183 @@ fn classify_terminal_alert(body: Option<&str>) -> NotificationKind {
     }
 }
 
+/// Identifies TUI footer / status-bar chrome lines (e.g. `CTX 41% | Gem 5h...`, `▸ WORK | ...`)
+/// so status clock ticks don't trigger fake busy transitions or pollute notification details.
+pub fn is_status_chrome_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.len() < 2 {
+        return true;
+    }
+    if t.chars().all(|c| {
+        matches!(
+            c,
+            '─' | '═' | '━' | '-' | '_' | '│' | '╭' | '╮' | '╰' | '╯' | ' ' | '█' | '▌' | '▏'
+        )
+    }) {
+        return true;
+    }
+    // Bare shell / agent prompt line (`>`, `❯`, `> █`, `$ `)
+    let stripped_prompt = t.trim_start_matches(['>', '❯', '$', '%', ' ']);
+    if stripped_prompt.is_empty()
+        || stripped_prompt
+            .chars()
+            .all(|c| matches!(c, '█' | '▌' | '▏' | '▯' | ' ' | '|'))
+    {
+        return true;
+    }
+
+    let low = t.to_lowercase();
+    (low.starts_with("ctx ") && (low.contains('%') || low.contains('|')))
+        || low.contains("gem 5h")
+        || low.contains("gem wk")
+        || low.contains("claude/gpt")
+        || low.starts_with("▸ work")
+        || low.starts_with("▸ plan")
+        || low.starts_with("▸ chat")
+        || low.starts_with("▸ auto")
+        || low.contains("esc to interrupt")
+        || low.contains("ctrl+o to expand")
+        || low.contains("ctrl+c to stop")
+        || low.contains("ctrl+c to interrupt")
+        || low.contains("shift+tab to")
+        || low.contains("bypass permissions")
+        || low.contains("auto-compact")
+}
+
+/// Detects whether an agent CLI (`agy`, `claude`, `codex`, `gemini`, etc.) is still actively
+/// running a task / step / tool call, preventing premature "Done" alerts on mid-work pauses.
+pub fn is_actively_working(preview: &[String]) -> bool {
+    let tail_start = preview.len().saturating_sub(8);
+    let tail = &preview[tail_start..];
+    let mut has_steps_checklist = false;
+    let mut has_pending_step = false;
+
+    for raw in tail {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        // Any Braille spinner glyph (⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷⣿) = active spinner!
+        if t.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)) {
+            return true;
+        }
+        let low = t.to_lowercase();
+        if low.starts_with("▸ work")
+            || low.contains("▸ work |")
+            || low.contains("esc to interrupt")
+            || low.contains("ctrl+c to stop")
+            || low.contains("ctrl+c to interrupt")
+        {
+            return true;
+        }
+        if low.contains(" steps") && low.contains('/') {
+            has_steps_checklist = true;
+            // Check for `N/M steps` where N < M (e.g., `4/6 steps · Reading file...`)
+            if let Some(slash_idx) = low.find('/') {
+                let left: String = low[..slash_idx]
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let right: String = low[slash_idx + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let (Ok(cur), Ok(tot)) = (left.parse::<u32>(), right.parse::<u32>()) {
+                    if tot > 0 && cur < tot {
+                        return true;
+                    }
+                }
+            }
+        }
+        if t.starts_with("● ")
+            || t.starts_with("○ ")
+            || t.starts_with("└ ●")
+            || t.starts_with("└ ○")
+        {
+            has_pending_step = true;
+        }
+        const ACTIVE_GERUNDS: &[&str] = &[
+            "reading file...",
+            "writing file...",
+            "editing file...",
+            "searching...",
+            "thinking...",
+            "reasoning...",
+            "working...",
+            "generating...",
+            "executing...",
+            "running command",
+            "compiling...",
+            "building...",
+            "testing...",
+            "analyzing...",
+            "exploring...",
+            "installing...",
+        ];
+        if ACTIVE_GERUNDS.iter().any(|g| low.contains(g)) {
+            return true;
+        }
+    }
+
+    has_steps_checklist && has_pending_step
+}
+
+/// Detects unexpected agent errors / rate limits / crashes when the agent has stopped working.
+pub fn detect_stalled_error(preview: &[String]) -> Option<String> {
+    let lines: Vec<&str> = preview
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !is_status_chrome_line(s))
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let tail_start = lines.len().saturating_sub(5);
+    let tail = &lines[tail_start..];
+
+    const ERROR_PATTERNS: &[&str] = &[
+        "rate limit",
+        "quota exceeded",
+        "insufficient_quota",
+        "exceeded your current quota",
+        "too many requests",
+        "429 ",
+        "api error",
+        "overloaded_error",
+        "internal server error",
+        "502 bad gateway",
+        "503 service unavailable",
+        "authentication failed",
+        "fatal:",
+        "unhandled exception",
+        "traceback (most recent",
+        "panic:",
+        "request failed",
+        "connection refused",
+        "connection lost",
+        "stopped unexpectedly",
+    ];
+
+    for &line in tail.iter().rev() {
+        let low = line.to_lowercase();
+        if ERROR_PATTERNS.iter().any(|p| low.contains(p)) {
+            if let Some(ex) = clean_excerpt(line) {
+                return Some(ex);
+            }
+        }
+    }
+    None
+}
+
 pub fn detect_question_prompt(preview: &[String]) -> Option<String> {
     let lines: Vec<&str> = preview
         .iter()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !is_status_chrome_line(s))
         .collect();
     if lines.is_empty() {
         return None;
@@ -459,19 +728,10 @@ pub fn extract_osc_notification(data: &str) -> Option<String> {
 
 fn last_meaningful_line(preview: &[String]) -> Option<String> {
     preview.iter().rev().find_map(|line| {
-        let t = line.trim();
-        if t.len() < 2 {
+        if is_status_chrome_line(line) {
             return None;
         }
-        if t.chars().all(|c| {
-            matches!(
-                c,
-                '─' | '═' | '━' | '-' | '_' | '│' | '╭' | '╮' | '╰' | '╯' | ' '
-            )
-        }) {
-            return None;
-        }
-        clean_excerpt(t)
+        clean_excerpt(line.trim())
     })
 }
 
@@ -500,7 +760,9 @@ fn non_empty(s: &str) -> Option<String> {
 fn hash_preview(preview: &[String]) -> u64 {
     let mut h = DefaultHasher::new();
     for line in preview {
-        line.trim().hash(&mut h);
+        if !is_status_chrome_line(line) {
+            line.trim().hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -528,15 +790,15 @@ pub fn synthesize_chime_wav(kind: NotificationKind) -> Vec<u8> {
             (0.09, 0.18, 659.25, 0.46),
             (0.18, 0.34, 783.99, 0.52),
         ],
-        // Clear descending exit tone (G4 -> D4)
-        NotificationKind::Exited => &[
-            (0.00, 0.18, 392.00, 0.46),
-            (0.14, 0.30, 293.66, 0.48),
+        // Clear descending alert tone for stalled / error / stopped (G4 -> D4)
+        NotificationKind::Stalled | NotificationKind::Exited => &[
+            (0.00, 0.18, 392.00, 0.48),
+            (0.14, 0.30, 293.66, 0.50),
         ],
-        // Crisp crystal bell (A5 + soft overtone)
+        // Soft bell (unused for silent checkpoints, kept for completeness)
         NotificationKind::Bell => &[
-            (0.00, 0.26, 880.00, 0.52),
-            (0.02, 0.22, 1318.51, 0.22),
+            (0.00, 0.22, 880.00, 0.42),
+            (0.02, 0.18, 1318.51, 0.18),
         ],
     };
 
@@ -603,7 +865,7 @@ fn cached_chime_path(kind: NotificationKind) -> Option<PathBuf> {
     let (cell, slug) = match kind {
         NotificationKind::Question => (&QUESTION_PATH, "question"),
         NotificationKind::Completed => (&COMPLETED_PATH, "completed"),
-        NotificationKind::Exited => (&EXITED_PATH, "exited"),
+        NotificationKind::Stalled | NotificationKind::Exited => (&EXITED_PATH, "exited"),
         NotificationKind::Bell => (&BELL_PATH, "bell"),
     };
 
@@ -642,7 +904,7 @@ fn should_play_sound_now() -> bool {
 }
 
 pub fn play_notification_sound(kind: NotificationKind, bypass_cooldown: bool) {
-    if !bypass_cooldown && !should_play_sound_now() {
+    if !bypass_cooldown && (!kind.should_play_sound() || !should_play_sound_now()) {
         return;
     }
     std::thread::spawn(move || {
@@ -683,7 +945,7 @@ fn play_wav_blocking(wav_path: &std::path::Path, kind: NotificationKind) {
     let sound_id = match kind {
         NotificationKind::Question => "dialog-information",
         NotificationKind::Completed => "complete",
-        NotificationKind::Exited => "dialog-warning",
+        NotificationKind::Stalled | NotificationKind::Exited => "dialog-warning",
         NotificationKind::Bell => "bell",
     };
     let _ = Command::new("canberra-gtk-play")
@@ -747,19 +1009,15 @@ fn resolve_notification_icon() -> String {
     "srv-desktop".to_string()
 }
 
-pub fn dispatch_notification(ev: &SessionNotification, enable_push: bool, enable_sound: bool) {
-    if enable_sound {
-        play_notification_sound(ev.kind, false);
-    }
-    if !enable_push {
-        return;
-    }
-
+/// Fallback OS notification used ONLY on Wayland when the SRV window is unfocused
+/// (on X11 and Windows, SRV renders its own native floating GPUI overlay window instead).
+pub fn dispatch_os_fallback(ev: &SessionNotification, suppress_os_sound: bool) {
     let (tag, default_msg, timeout_ms) = match ev.kind {
         NotificationKind::Question => ("Question", "needs your input", 9000),
         NotificationKind::Completed => ("Done", "finished working", 6000),
-        NotificationKind::Exited => ("Session exited", "process ended", 6000),
-        NotificationKind::Bell => ("Attention", "requested attention", 6000),
+        NotificationKind::Stalled => ("Stopped", "hit an error and stopped", 7000),
+        NotificationKind::Exited => ("Stopped", "session ended", 6000),
+        NotificationKind::Bell => ("Checkpoint", "updated progress", 4500),
     };
     let summary = format!("SRV · {} — {tag}", ev.server_host);
     let label = if ev.title.is_empty() {
@@ -786,41 +1044,28 @@ pub fn dispatch_notification(ev: &SessionNotification, enable_push: bool, enable
         {
             n.icon(&resolve_notification_icon());
             n.urgency(match kind {
-                NotificationKind::Question => notify_rust::Urgency::Critical,
+                NotificationKind::Question | NotificationKind::Stalled => {
+                    notify_rust::Urgency::Critical
+                }
                 _ => notify_rust::Urgency::Normal,
             });
             n.hint(notify_rust::Hint::Category(match kind {
                 NotificationKind::Question => "im.received".into(),
                 NotificationKind::Completed => "transfer.complete".into(),
-                NotificationKind::Exited => "device.removed".into(),
+                NotificationKind::Stalled | NotificationKind::Exited => "device.removed".into(),
                 NotificationKind::Bell => "im.received".into(),
             }));
-            if enable_sound {
+            if suppress_os_sound {
                 n.hint(notify_rust::Hint::SuppressSound(true));
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = kind;
+        {
+            let _ = (kind, suppress_os_sound);
+        }
 
         let _ = n.show();
     });
-}
-
-pub fn send_test_notification(enable_push: bool, enable_sound: bool) {
-    if enable_sound {
-        play_notification_sound(NotificationKind::Question, true);
-    }
-    if enable_push {
-        let ev = SessionNotification {
-            session_id: "test".into(),
-            server_host: "Test".into(),
-            title: "SRV Alerts".into(),
-            agent: "desktop".into(),
-            kind: NotificationKind::Question,
-            detail: Some("Sound & OS push notifications are working!".into()),
-        };
-        dispatch_notification(&ev, true, false);
-    }
 }
 
 #[cfg(test)]
@@ -896,6 +1141,7 @@ mod tests {
         let evs = notifier.update("srv1", &[asking], t0 + Duration::from_secs(3));
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].kind, NotificationKind::Question);
+        assert!(evs[0].kind.should_play_sound());
         assert!(evs[0].detail.as_deref().unwrap_or("").contains("SQLite"));
 
         let exited = make_session("s1", "API", "claude", false, true, 4000, &["Done."]);
@@ -905,49 +1151,149 @@ mod tests {
     }
 
     #[test]
-    fn fires_completed_after_sustained_work_settles_quiet_and_dedups_terminal_bell() {
+    fn suppresses_false_done_on_mid_work_checkpoints_and_strips_ctx_footer() {
         let mut notifier = SessionNotifier::new();
         let t0 = Instant::now();
 
-        let idle = make_session("s1", "App", "claude", false, false, 1000, &["❯ "]);
+        let idle = make_session(
+            "s1",
+            "suka",
+            "agy",
+            false,
+            false,
+            1000,
+            &[
+                "Ready to help.",
+                "────────────────────────────────────────",
+                "> █",
+                "CTX ─────── 41% (544k/1.0M) | Gem 5h ── 30% ↺29m",
+            ],
+        );
         assert!(notifier.update("srv1", &[idle], t0).is_empty());
 
-        let w1 = make_session("s1", "App", "claude", false, false, 2000, &["Reading files..."]);
+        // Status bar timer ticks (29m -> 28m -> 27m) while idle MUST NOT trigger Done!
+        for (i, mins) in [28, 27, 26].iter().enumerate() {
+            let tick = make_session(
+                "s1",
+                "suka",
+                "agy",
+                false,
+                false,
+                2000 + (i as i64) * 1500,
+                &[
+                    "Ready to help.",
+                    "────────────────────────────────────────",
+                    "> █",
+                    &format!("CTX ─────── 41% (544k/1.0M) | Gem 5h ── 30% ↺{mins}m"),
+                ],
+            );
+            assert!(notifier
+                .update("srv1", &[tick], t0 + Duration::from_secs(2 + i as u64 * 2))
+                .is_empty());
+        }
+        assert!(notifier.poll_completed(t0 + Duration::from_secs(14)).is_empty());
+
+        // Agent actively working on step 4/6 (exact pattern from user's screenshot!)
+        let mid_step = make_session(
+            "s1",
+            "suka",
+            "agy",
+            false,
+            false,
+            20000,
+            &[
+                "● Explored 1 file (Icon.tsx) (ctrl+o to expand)",
+                "⣿ 4/6 steps · Reading file...",
+                "  └ ✓ Create universal AI hub module",
+                "    ● Verify gates, build, and runtime render",
+                "    ○ Commit, push, deploy, and verify live",
+                "▸ WORK | Gemini 4 Neon (XHigh) | /",
+                "CTX ─────── 41% (544k/1.0M) | Gem 5h ── 30% ↺25m",
+            ],
+        );
         assert!(notifier
-            .update("srv1", &[w1], t0 + Duration::from_secs(1))
-            .is_empty());
-        let w2 = make_session("s1", "App", "claude", false, false, 4500, &["All 46 tests passed!"]);
-        assert!(notifier
-            .update("srv1", &[w2], t0 + Duration::from_secs(4))
+            .update("srv1", &[mid_step], t0 + Duration::from_secs(20))
             .is_empty());
 
-        assert!(notifier.poll_completed(t0 + Duration::from_secs(6)).is_empty());
+        // Even after 12 seconds thinking on step 4/6, MUST NOT fire Completed!
+        assert!(notifier.poll_completed(t0 + Duration::from_secs(32)).is_empty());
 
-        let done = notifier.poll_completed(t0 + Duration::from_secs(9));
+        // Terminal checkpoint bell mid-work MUST be visual-only (no sound) and MUST NOT cancel final Done!
+        let chk = notifier
+            .record_terminal_alert(
+                "srv1",
+                "s1",
+                "suka",
+                "agy",
+                Some("Step 4/6 complete".into()),
+                t0 + Duration::from_secs(33),
+            )
+            .expect("checkpoint visual event");
+        assert_eq!(chk.kind, NotificationKind::Bell);
+        assert!(!chk.kind.should_play_sound());
+
+        // Now agent genuinely finishes all work & returns to clean idle prompt
+        let finished = make_session(
+            "s1",
+            "suka",
+            "agy",
+            false,
+            false,
+            40000,
+            &[
+                "Deployed live and verified all gates pass.",
+                "────────────────────────────────────────",
+                "> █",
+                "CTX ─────── 44% (560k/1.0M) | Gem 5h ── 28% ↺22m",
+            ],
+        );
+        assert!(notifier
+            .update("srv1", &[finished], t0 + Duration::from_secs(40))
+            .is_empty());
+
+        let done = notifier.poll_completed(t0 + Duration::from_secs(46));
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].kind, NotificationKind::Completed);
-        assert_eq!(done[0].detail.as_deref(), Some("All 46 tests passed!"));
-
-        assert!(notifier.poll_completed(t0 + Duration::from_secs(15)).is_empty());
-
-        let w3 = make_session("s1", "App", "claude", false, false, 20000, &["Building..."]);
-        notifier.update("srv1", &[w3], t0 + Duration::from_secs(20));
-        let w4 = make_session("s1", "App", "claude", false, false, 23000, &["Finished build"]);
-        notifier.update("srv1", &[w4], t0 + Duration::from_secs(23));
-
-        let bell = notifier.record_terminal_alert(
-            "srv1",
-            "s1",
-            "App",
-            "claude",
-            Some("Build finished!".into()),
-            t0 + Duration::from_secs(24),
-        );
+        assert!(done[0].kind.should_play_sound());
         assert_eq!(
-            bell.as_ref().map(|b| b.kind),
-            Some(NotificationKind::Completed)
+            done[0].detail.as_deref(),
+            Some("Deployed live and verified all gates pass.")
         );
-        assert!(notifier.poll_completed(t0 + Duration::from_secs(30)).is_empty());
+
+        // If session exits 3 seconds after Completed, MUST NOT fire duplicate Exited alert!
+        let exited_soon = make_session("s1", "suka", "agy", false, true, 49000, &["Bye"]);
+        assert!(notifier
+            .update("srv1", &[exited_soon], t0 + Duration::from_secs(49))
+            .is_empty());
+    }
+
+    #[test]
+    fn fires_stalled_with_sound_when_agent_hits_error_and_stops() {
+        let mut notifier = SessionNotifier::new();
+        let t0 = Instant::now();
+
+        let working = make_session("s1", "API", "claude", false, false, 1000, &["⠋ Running tests..."]);
+        assert!(notifier.update("srv1", &[working], t0).is_empty());
+
+        let errored = make_session(
+            "s1",
+            "API",
+            "claude",
+            false,
+            false,
+            5000,
+            &[
+                "API Error: 429 Too Many Requests — rate limit exceeded",
+                "> ",
+            ],
+        );
+        let evs = notifier.update("srv1", &[errored], t0 + Duration::from_secs(5));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, NotificationKind::Stalled);
+        assert!(evs[0].kind.should_play_sound());
+        assert!(evs[0].detail.as_deref().unwrap_or("").contains("429"));
+        // Must not ALSO emit Completed after Stalled!
+        assert!(notifier.poll_completed(t0 + Duration::from_secs(15)).is_empty());
     }
 
     #[test]
@@ -972,6 +1318,7 @@ mod tests {
         for kind in [
             NotificationKind::Question,
             NotificationKind::Completed,
+            NotificationKind::Stalled,
             NotificationKind::Exited,
             NotificationKind::Bell,
         ] {

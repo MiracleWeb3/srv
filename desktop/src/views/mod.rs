@@ -3,6 +3,7 @@ pub mod context_menu;
 pub mod drag;
 pub mod editor_pane;
 pub mod file_tree;
+pub mod notification_overlay;
 pub mod onboard;
 pub mod palette;
 pub mod settings_view;

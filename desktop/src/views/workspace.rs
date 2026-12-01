@@ -1,7 +1,7 @@
 use gpui::{
-    div, prelude::*, px, relative, Animation, AnimationExt, AnyElement, App, ClipboardItem,
-    Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    Pixels, Point, SharedString, Window,
+    div, prelude::*, px, relative, Animation, AnimationExt, AnyElement, AnyWindowHandle, App,
+    ClipboardItem, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, Pixels, Point, SharedString, Window, WindowHandle,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -37,6 +37,7 @@ use crate::views::drag::{
 };
 use crate::views::editor_pane::EditorPane;
 use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
+use crate::views::notification_overlay::{self, NotificationOverlay, ToastCardData, ToastTone};
 use crate::views::onboard::{self, OnboardState, OnboardTab};
 use crate::views::palette::{self, PaletteAction, PaletteItem, PaletteState};
 use crate::views::settings_view::{self, SettingsAction, SettingsTab};
@@ -326,27 +327,6 @@ struct FilePromptModal {
     error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToastTone {
-    Info,
-    Success,
-    Attention,
-    Error,
-}
-
-#[derive(Debug, Clone)]
-struct ToastItem {
-    id: u64,
-    tone: ToastTone,
-    eyebrow: String,
-    title: String,
-    detail: Option<String>,
-    ttl_ms: u64,
-    exiting: bool,
-    target_session: Option<(String, String)>,
-    restart_on_click: bool,
-}
-
 pub struct Workspace {
     config: Config,
     config_path: PathBuf,
@@ -415,7 +395,9 @@ pub struct Workspace {
     invite_modal: Option<GrantView>,
     qr_copied_key: Option<String>,
     access_toast: Option<String>,
-    toasts: Vec<ToastItem>,
+    main_window: AnyWindowHandle,
+    overlay_window: Option<WindowHandle<NotificationOverlay>>,
+    toasts: Vec<ToastCardData>,
     toast_seq: u64,
     external_update_prompted: Option<String>,
     server_hover: theme::HoverCrossfade<String>,
@@ -681,6 +663,8 @@ impl Workspace {
             invite_modal: None,
             qr_copied_key: None,
             access_toast: None,
+            main_window: window.window_handle(),
+            overlay_window: None,
             toasts: Vec::new(),
             toast_seq: 0,
             external_update_prompted: None,
@@ -1042,51 +1026,133 @@ impl Workspace {
     }
 
     fn emit_session_notification(&mut self, ev: &SessionNotification, cx: &mut Context<Self>) {
-        let push = self.settings.notify_on_waiting;
+        let visual = self.settings.notify_on_waiting;
         let sound = self.settings.notify_sound;
-        if !push && !sound {
+        if !visual && !sound {
             return;
         }
-        notifications::dispatch_notification(ev, push, sound);
-
-        // Surface a strict architectural in-app notification card for background-tab events
-        // (and always for questions so the user can jump straight to the session in 1 click).
-        let is_active_tab = self
-            .active_tab()
-            .and_then(|t| {
-                t.session_id()
-                    .map(|sid| t.server_host == ev.server_host && sid == ev.session_id)
-            })
-            .unwrap_or(false);
-        if !is_active_tab || matches!(ev.kind, NotificationKind::Question) {
-            let (tone, tag, ttl) = match ev.kind {
-                NotificationKind::Question => (ToastTone::Attention, "QUESTION", 5200),
-                NotificationKind::Completed => (ToastTone::Success, "DONE", 3800),
-                NotificationKind::Exited => (ToastTone::Error, "EXITED", 4200),
-                NotificationKind::Bell => (ToastTone::Info, "ATTENTION", 3800),
-            };
-            let label = if ev.title.is_empty() {
-                ev.agent.clone()
-            } else if ev.agent.is_empty() || ev.title.eq_ignore_ascii_case(&ev.agent) {
-                ev.title.clone()
-            } else {
-                format!("{} · {}", ev.title, ev.agent)
-            };
-            let target = if matches!(ev.kind, NotificationKind::Exited) {
-                None
-            } else {
-                Some((ev.server_host.clone(), ev.session_id.clone()))
-            };
-            self.push_toast(
-                tone,
-                format!("{tag} · {}", ev.server_host.to_uppercase()),
-                label,
-                ev.detail.clone(),
-                target,
-                ttl,
-                cx,
-            );
+        // Only important events (Question, Completed, Stalled/Exited) play audible chimes;
+        // intermediate checkpoints (`Bell`) stay visual-only.
+        if sound && ev.kind.should_play_sound() {
+            notifications::play_notification_sound(ev.kind, false);
         }
+        if !visual {
+            return;
+        }
+
+        let (tone, tag, ttl) = match ev.kind {
+            NotificationKind::Question => (ToastTone::Attention, "QUESTION", 6200),
+            NotificationKind::Completed => (ToastTone::Success, "DONE", 4400),
+            NotificationKind::Stalled => (ToastTone::Error, "STOPPED", 6200),
+            NotificationKind::Exited => (ToastTone::Error, "STOPPED", 5000),
+            NotificationKind::Bell => (ToastTone::Info, "CHECKPOINT", 3600),
+        };
+        let label = if ev.title.is_empty() {
+            ev.agent.clone()
+        } else if ev.agent.is_empty() || ev.title.eq_ignore_ascii_case(&ev.agent) {
+            ev.title.clone()
+        } else {
+            format!("{} · {}", ev.title, ev.agent)
+        };
+        let target = if matches!(ev.kind, NotificationKind::Exited) {
+            None
+        } else {
+            Some((ev.server_host.clone(), ev.session_id.clone()))
+        };
+        let eyebrow = format!("{tag} · {}", ev.server_host.to_uppercase());
+        let app_focused = cx.active_window() == Some(self.main_window);
+
+        if app_focused {
+            // Inside focused SRV: ONLY show our clean architectural in-app card — never duplicate with OS push!
+            let is_active_tab = self
+                .active_tab()
+                .and_then(|t| {
+                    t.session_id()
+                        .map(|sid| t.server_host == ev.server_host && sid == ev.session_id)
+                })
+                .unwrap_or(false);
+            if !is_active_tab
+                || matches!(
+                    ev.kind,
+                    NotificationKind::Question | NotificationKind::Stalled
+                )
+            {
+                self.push_toast(tone, eyebrow, label, ev.detail.clone(), target, ttl, cx);
+            }
+        } else if notification_overlay::supports_system_overlay() {
+            // Background on X11/Windows: render our own gorgeous floating system-wide GPUI overlay card
+            // directly on the desktop instead of the plain OS notification daemon!
+            self.toast_seq = self.toast_seq.wrapping_add(1);
+            let card = ToastCardData {
+                id: self.toast_seq,
+                tone,
+                eyebrow,
+                title: label,
+                detail: ev.detail.clone(),
+                ttl_ms: ttl,
+                exiting: false,
+                target_session: target,
+                restart_on_click: false,
+            };
+            self.push_system_overlay_card(card, cx);
+        } else if ev.kind.should_play_sound() {
+            // Wayland background fallback: only for important events (never checkpoints, never while focused).
+            notifications::dispatch_os_fallback(ev, sound);
+        }
+    }
+
+    fn push_system_overlay_card(&mut self, card: ToastCardData, cx: &mut Context<Self>) {
+        let existing = self.overlay_window;
+        let main_win = self.main_window;
+        cx.spawn(async move |this, cx| {
+            let _ = cx.update(|cx| {
+                if let Some(handle) = existing {
+                    if handle
+                        .update(cx, |ov, _, cx| ov.push_card(card.clone(), cx))
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                let ws_click = this.clone();
+                let ws_closed = this.clone();
+                let on_click = std::rc::Rc::new(move |clicked: ToastCardData, cx: &mut App| {
+                    let ws_c = ws_click.clone();
+                    cx.defer(move |cx| {
+                        cx.activate(true);
+                        let _ = main_win.update(cx, |_, window, cx| {
+                            window.activate_window();
+                            if let Some(ws_ent) = ws_c.upgrade() {
+                                ws_ent.update(cx, |ws, cx| {
+                                    if clicked.restart_on_click {
+                                        ws.restart_for_update(cx);
+                                        return;
+                                    }
+                                    if let Some((ref h, ref sid)) = clicked.target_session {
+                                        ws.jump_to_notification_session(h, sid, window, cx);
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+                let on_closed = std::rc::Rc::new(move |cx: &mut App| {
+                    if let Some(ws_ent) = ws_closed.upgrade() {
+                        ws_ent.update(cx, |ws, _| {
+                            ws.overlay_window = None;
+                        });
+                    }
+                });
+                let opened =
+                    notification_overlay::open_overlay_window(card, on_click, on_closed, cx);
+                if let Some(ws_ent) = this.upgrade() {
+                    ws_ent.update(cx, |ws, _| {
+                        ws.overlay_window = opened;
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn palette_query_changed(&mut self, cx: &mut Context<Self>) {
@@ -1678,11 +1744,37 @@ impl Workspace {
                 self.settings.notify_sound = !self.settings.notify_sound;
             }
             SettingsAction::TestNotification => {
-                notifications::send_test_notification(
-                    self.settings.notify_on_waiting || !self.settings.notify_sound,
-                    self.settings.notify_sound,
-                );
-                self.show_toast("Sent test sound & OS notification", false, cx);
+                if self.settings.notify_sound {
+                    notifications::play_notification_sound(NotificationKind::Question, true);
+                }
+                if notification_overlay::supports_system_overlay() {
+                    self.toast_seq = self.toast_seq.wrapping_add(1);
+                    let card = ToastCardData {
+                        id: self.toast_seq,
+                        tone: ToastTone::Attention,
+                        eyebrow: "SRV OVERLAY · TEST".into(),
+                        title: "Sound & system overlay ready".into(),
+                        detail: Some(
+                            "Floats over all apps when SRV is in background (no OS double push)"
+                                .into(),
+                        ),
+                        ttl_ms: 4800,
+                        exiting: false,
+                        target_session: None,
+                        restart_on_click: false,
+                    };
+                    self.push_system_overlay_card(card, cx);
+                } else {
+                    self.push_toast(
+                        ToastTone::Attention,
+                        "TEST ALERT · SRV".into(),
+                        "Sound & architectural alerts ready".into(),
+                        Some("Only important events play chimes; checkpoints stay silent".into()),
+                        None,
+                        4500,
+                        cx,
+                    );
+                }
                 return;
             }
             SettingsAction::SetEditorTabSize(n) => self.settings.editor_tab_size = n,
@@ -2818,7 +2910,7 @@ impl Workspace {
     ) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let id = self.toast_seq;
-        self.toasts.push(ToastItem {
+        self.toasts.push(ToastCardData {
             id,
             tone,
             eyebrow,
@@ -8336,6 +8428,7 @@ impl Workspace {
         if self.toasts.is_empty() {
             return None;
         }
+        let ws_ent = cx.entity().downgrade();
         Some(
             div()
                 .id("global-toast-stack")
@@ -8348,188 +8441,33 @@ impl Workspace {
                 .gap(theme::s(8.0))
                 .children(self.toasts.iter().map(|t| {
                     let id = t.id;
-                    let exiting = t.exiting;
-                    let ttl_ms = t.ttl_ms;
                     let target = t.target_session.clone();
                     let restart_on_click = t.restart_on_click;
-                    let (rail_color, badge_bg, icon_svg) = match t.tone {
-                        ToastTone::Attention => {
-                            (theme::waiting(), theme::waiting_tint(), icons::BELL)
-                        }
-                        ToastTone::Success => {
-                            (theme::ready(), theme::ready_tint(), icons::CHECK)
-                        }
-                        ToastTone::Error => {
-                            (theme::danger(), theme::danger_tint(), icons::CLOSE)
-                        }
-                        ToastTone::Info => {
-                            (theme::accent(), theme::accent_tint(), icons::BELL)
-                        }
-                    };
-                    let card_bg = if matches!(t.tone, ToastTone::Error) {
-                        theme::danger_surface()
-                    } else {
-                        theme::bg_surface()
-                    };
-                    let card = div()
-                        .id(SharedString::from(format!("toast-card-{id}")))
-                        .w(theme::s(336.0))
-                        .rounded(theme::s(8.0))
-                        .overflow_hidden()
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(theme::border_widget())
-                        .shadow_lg()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |ws, _, window, cx| {
-                                cx.stop_propagation();
-                                if restart_on_click {
-                                    ws.restart_for_update(cx);
-                                    return;
-                                }
-                                if let Some((ref h, ref sid)) = target {
-                                    ws.jump_to_notification_session(h, sid, window, cx);
-                                }
-                                ws.dismiss_toast(id, cx);
-                            }),
-                        )
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex()
-                                .child(div().w(px(3.0)).flex_shrink_0().bg(rail_color))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .px(theme::s(11.0))
-                                        .py(theme::s(9.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(theme::s(10.0))
-                                        .child(
-                                            div()
-                                                .w(theme::s(24.0))
-                                                .h(theme::s(24.0))
-                                                .rounded(theme::s(6.0))
-                                                .flex_shrink_0()
-                                                .bg(badge_bg)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(icons::icon(icon_svg, 13.0, rail_color)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(theme::s(1.5))
-                                                .child(
-                                                    div()
-                                                        .text_size(theme::st(9.5))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(rail_color)
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .child(SharedString::from(
-                                                            t.eyebrow.clone(),
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(theme::st(12.2))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(if matches!(
-                                                            t.tone,
-                                                            ToastTone::Error
-                                                        ) {
-                                                            theme::danger_ink()
-                                                        } else {
-                                                            theme::ink_bright()
-                                                        })
-                                                        .overflow_hidden()
-                                                        .child(SharedString::from(t.title.clone())),
-                                                )
-                                                .when_some(t.detail.clone(), |col, d| {
-                                                    col.child(
-                                                        div()
-                                                            .text_size(theme::st(11.0))
-                                                            .text_color(theme::ink_secondary())
-                                                            .overflow_hidden()
-                                                            .whitespace_nowrap()
-                                                            .child(SharedString::from(d)),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("toast-x-{id}")))
-                                                .w(theme::s(20.0))
-                                                .h(theme::s(20.0))
-                                                .rounded(theme::s(5.0))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .hover(|s| s.bg(theme::bg_elevated()))
-                                                .active(|s| s.opacity(0.7))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |ws, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        ws.dismiss_toast(id, cx);
-                                                    }),
-                                                )
-                                                .child(icons::icon(
-                                                    icons::CLOSE,
-                                                    11.5,
-                                                    theme::ink_muted(),
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .when(!exiting, |c| {
-                            c.child(
-                                div()
-                                    .h(px(2.0))
-                                    .w_full()
-                                    .bg(theme::border_subtle())
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .bg(rail_color)
-                                            .opacity(0.65)
-                                            .with_animation(
-                                                SharedString::from(format!("toast-ttl-{id}")),
-                                                Animation::new(Duration::from_millis(ttl_ms)),
-                                                |bar, d| bar.w(relative((1.0 - d).max(0.0))),
-                                            ),
-                                    ),
-                            )
-                        });
-
-                    if exiting {
-                        card.with_animation(
-                            SharedString::from(format!("toast-out-{id}")),
-                            Animation::new(Duration::from_millis(175))
-                                .with_easing(theme::ease_out_cubic),
-                            |el, d| el.opacity(1.0 - d).mr(theme::s(-14.0 * d)),
-                        )
-                        .into_any_element()
-                    } else {
-                        card.with_animation(
-                            SharedString::from(format!("toast-in-{id}")),
-                            Animation::new(Duration::from_millis(240))
-                                .with_easing(theme::ease_out_quart),
-                            |el, d| el.opacity(d).mr(theme::s(-18.0 * (1.0 - d))),
-                        )
-                        .into_any_element()
-                    }
+                    let ws_c = ws_ent.clone();
+                    let ws_d = ws_ent.clone();
+                    notification_overlay::render_toast_card(
+                        t,
+                        "toast",
+                        move |window, cx| {
+                            if let Some(ent) = ws_c.upgrade() {
+                                ent.update(cx, |ws, cx| {
+                                    if restart_on_click {
+                                        ws.restart_for_update(cx);
+                                        return;
+                                    }
+                                    if let Some((ref h, ref sid)) = target {
+                                        ws.jump_to_notification_session(h, sid, window, cx);
+                                    }
+                                    ws.dismiss_toast(id, cx);
+                                });
+                            }
+                        },
+                        move |_, cx| {
+                            if let Some(ent) = ws_d.upgrade() {
+                                ent.update(cx, |ws, cx| ws.dismiss_toast(id, cx));
+                            }
+                        },
+                    )
                 }))
                 .into_any_element(),
         )
