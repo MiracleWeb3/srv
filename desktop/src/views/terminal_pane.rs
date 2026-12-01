@@ -174,6 +174,10 @@ pub struct TerminalPane {
     on_file_hint: Option<Rc<dyn Fn(String, Option<usize>, &mut App)>>,
     on_alert: Option<Rc<dyn Fn(String, Option<String>, &mut App)>>,
     saw_initial_frame: bool,
+    ever_had_frame: bool,
+    stream_gen: u64,
+    reconnect_attempt: u32,
+    disconnect_reason: Option<String>,
     last_file_hint: Option<String>,
 }
 
@@ -239,6 +243,10 @@ impl TerminalPane {
             on_file_hint: None,
             on_alert: None,
             saw_initial_frame: false,
+            ever_had_frame: false,
+            stream_gen: 0,
+            reconnect_attempt: 0,
+            disconnect_reason: None,
             last_file_hint: None,
         };
 
@@ -441,6 +449,10 @@ impl TerminalPane {
         self.out_tx = Some(out_tx);
         self.connected = false;
         self.saw_initial_frame = false;
+        self.disconnect_reason = None;
+        self.reconnect_attempt = 0;
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        let gen = self.stream_gen;
 
         cx.spawn(async move |this, cx| {
             while let Some(first_ev) = ev_rx.recv().await {
@@ -456,18 +468,25 @@ impl TerminalPane {
                 let mut pending_exit: Option<(String, Rc<dyn Fn(String, &mut App)>)> = None;
                 let mut pending_hint: Option<(String, Option<usize>, Rc<dyn Fn(String, Option<usize>, &mut App)>)> = None;
                 let mut pending_alert: Option<(String, Option<String>, Rc<dyn Fn(String, Option<String>, &mut App)>)> = None;
+                let mut stale_stream = false;
                 let alive = this.update(cx, |pane, cx| {
+                    if pane.stream_gen != gen {
+                        stale_stream = true;
+                        return;
+                    }
                     let mut got_frame = false;
                     let mut dirty = false;
                     let mut osc_alert: Option<String> = None;
                     for ev in batch {
                         match ev {
                             TerminalStreamEvent::Connected => {
-                                if !pane.connected {
+                                if !pane.connected || pane.disconnect_reason.is_some() {
                                     dirty = true;
                                 }
                                 pane.connected = true;
                                 pane.saw_initial_frame = false;
+                                pane.disconnect_reason = None;
+                                pane.reconnect_attempt = 0;
                                 if pane
                                     .status_toast
                                     .as_ref()
@@ -489,6 +508,8 @@ impl TerminalPane {
                                 got_frame = true;
                                 dirty = true;
                                 pane.connected = true;
+                                pane.disconnect_reason = None;
+                                pane.reconnect_attempt = 0;
                                 if pane
                                     .status_toast
                                     .as_ref()
@@ -512,6 +533,7 @@ impl TerminalPane {
                                 }
                                 if !pane.saw_initial_frame {
                                     pane.saw_initial_frame = true;
+                                    pane.ever_had_frame = true;
                                     let _ = pane.emulator.take_bell_fired();
                                 }
                                 if !frame.clipboard.is_empty() {
@@ -526,12 +548,18 @@ impl TerminalPane {
                                 }
                             }
                             TerminalStreamEvent::Disconnected(reason) => {
+                                if reason == "closed" {
+                                    continue;
+                                }
                                 if pane.connected {
                                     dirty = true;
                                 }
                                 pane.connected = false;
-                                if !pane.exited && reason != "closed" && reason != "reconnecting" {
-                                    pane.set_toast(format!("Reconnecting: {reason}"), true, cx);
+                                if !pane.exited {
+                                    pane.reconnect_attempt = pane.reconnect_attempt.saturating_add(1);
+                                    if reason != "reconnecting" {
+                                        pane.disconnect_reason = Some(reason);
+                                    }
                                     dirty = true;
                                 }
                             }
@@ -563,6 +591,9 @@ impl TerminalPane {
                         cx.notify();
                     }
                 });
+                if stale_stream {
+                    break;
+                }
                 if let Some((sid, msg, cb)) = pending_alert {
                     let _ = cx.update(|app| cb(sid, msg, app));
                 }
@@ -1788,52 +1819,277 @@ impl Render for TerminalPane {
                     )
                 })
             })
-            // Disconnected / Exited overlay pill
-            .when(!self.connected || self.exited, |el| {
+            // Architectural connection state: centered clean card during initial connect,
+            // compact non-intrusive top-right chip during live reconnect or session exit.
+            .when(!self.connected && !self.ever_had_frame && !self.exited, |el| {
+                let host_lbl = self.server_host.clone();
+                let sess_lbl = format!("{} · {}", self.session.display_title(), self.session.agent);
+                let attempt = self.reconnect_attempt;
+                let reason = self.disconnect_reason.clone();
+                let title = if attempt > 0 {
+                    format!("Reconnecting to {host_lbl} · #{attempt}")
+                } else {
+                    format!("Connecting to {host_lbl}")
+                };
+                let dot_color = if reason.is_some() {
+                    theme::waiting()
+                } else {
+                    theme::accent()
+                };
+                let stream_gen = self.stream_gen;
                 el.child(
                     div()
                         .absolute()
-                        .top(theme::s(10.0))
-                        .left(theme::s(12.0))
-                        .px(theme::s(12.0))
-                        .py(theme::s(5.0))
-                        .rounded(theme::s(8.0))
-                        .bg(theme::bg_surface())
-                        .border_1()
-                        .border_color(if self.exited {
-                            theme::border_widget()
-                        } else {
-                            theme::waiting()
-                        })
+                        .inset_0()
                         .flex()
                         .items_center()
-                        .gap(theme::s(8.0))
-                        .text_size(theme::st(12.0))
-                        .text_color(theme::ink_primary())
-                        .child(SharedString::from(if self.exited {
-                            "Session exited"
-                        } else {
-                            "Connecting stream..."
-                        }))
-                        .when(!self.exited, |bar| {
-                            bar.child(
-                                div()
-                                    .px(theme::s(8.0))
-                                    .py(theme::s(2.0))
-                                    .rounded(theme::s(5.0))
-                                    .bg(theme::btn_primary_bg())
-                                    .hover(|s| s.bg(theme::btn_primary_hover()))
-                                    .text_color(theme::btn_primary_fg())
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.reconnect(cx)),
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("term-conn-card-{stream_gen}")))
+                                .w(theme::s(320.0))
+                                .rounded(theme::s(10.0))
+                                .overflow_hidden()
+                                .bg(theme::bg_surface())
+                                .border_1()
+                                .border_color(theme::border_widget())
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .px(theme::s(14.0))
+                                        .py(theme::s(12.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(theme::s(10.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::s(10.0))
+                                                .child(
+                                                    div()
+                                                        .w(theme::s(8.0))
+                                                        .h(theme::s(8.0))
+                                                        .rounded(theme::s(4.0))
+                                                        .flex_shrink_0()
+                                                        .bg(dot_color)
+                                                        .with_animation(
+                                                            SharedString::from(format!(
+                                                                "term-conn-dot-{stream_gen}"
+                                                            )),
+                                                            Animation::new(Duration::from_millis(
+                                                                950,
+                                                            ))
+                                                            .repeat()
+                                                            .with_easing(gpui::pulsating_between(
+                                                                0.30, 1.0,
+                                                            )),
+                                                            |d_el, v| d_el.opacity(v),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(theme::s(2.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(theme::st(12.2))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(theme::ink_bright())
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .child(SharedString::from(title)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(
+                                                                    theme::mono_font_family(),
+                                                                )
+                                                                .text_size(theme::st(10.5))
+                                                                .text_color(theme::ink_muted())
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .child(SharedString::from(
+                                                                    sess_lbl,
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("term-conn-retry")
+                                                .flex_shrink_0()
+                                                .px(theme::s(9.0))
+                                                .py(theme::s(4.0))
+                                                .rounded(theme::s(6.0))
+                                                .bg(theme::bg_input())
+                                                .border_1()
+                                                .border_color(theme::border_strong())
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_input_hover())
+                                                        .border_color(theme::accent())
+                                                })
+                                                .active(|s| s.opacity(0.75))
+                                                .text_size(theme::st(11.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::ink_primary())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.reconnect(cx);
+                                                    }),
+                                                )
+                                                .child("Retry"),
+                                        ),
+                                )
+                                .when_some(reason, |card, err| {
+                                    card.child(
+                                        div()
+                                            .px(theme::s(14.0))
+                                            .pb(theme::s(10.0))
+                                            .text_size(theme::st(10.5))
+                                            .text_color(theme::waiting())
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(SharedString::from(err)),
                                     )
-                                    .child("Retry"),
-                            )
-                        }),
-                    )
-                })
+                                })
+                                .child(
+                                    div()
+                                        .h(px(2.0))
+                                        .w_full()
+                                        .bg(theme::border_subtle())
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(0.36))
+                                                .bg(dot_color)
+                                                .with_animation(
+                                                    SharedString::from(format!(
+                                                        "term-conn-bar-{stream_gen}"
+                                                    )),
+                                                    Animation::new(Duration::from_millis(1200))
+                                                        .repeat()
+                                                        .with_easing(theme::ease_out_cubic),
+                                                    |bar, d| bar.ml(relative(d * 0.64)),
+                                                ),
+                                        ),
+                                )
+                                .with_animation(
+                                    SharedString::from(format!("term-conn-in-{stream_gen}")),
+                                    Animation::new(Duration::from_millis(200))
+                                        .with_easing(theme::ease_out_quart),
+                                    |c, d| c.opacity(d).mt(theme::s((1.0 - d) * 6.0)),
+                                ),
+                        ),
+                )
+            })
+            .when(self.exited || (!self.connected && self.ever_had_frame), |el| {
+                let is_exited = self.exited;
+                let rail_col = if is_exited {
+                    theme::ink_muted()
+                } else {
+                    theme::waiting()
+                };
+                let label = if is_exited {
+                    "Session exited".to_string()
+                } else if self.reconnect_attempt > 0 {
+                    format!("Reconnecting… #{}", self.reconnect_attempt)
+                } else {
+                    "Reconnecting…".to_string()
+                };
+                let chip_top = if self.status_toast.is_some() {
+                    68.0
+                } else {
+                    10.0
+                };
+                el.child(
+                    div()
+                        .id("term-live-status-chip")
+                        .absolute()
+                        .top(theme::s(chip_top))
+                        .right(theme::s(12.0))
+                        .rounded(theme::s(7.0))
+                        .overflow_hidden()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_widget())
+                        .shadow_lg()
+                        .flex()
+                        .child(div().w(px(3.0)).flex_shrink_0().bg(rail_col))
+                        .child(
+                            div()
+                                .px(theme::s(10.0))
+                                .py(theme::s(5.5))
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(8.0))
+                                .child(
+                                    div()
+                                        .w(theme::s(6.5))
+                                        .h(theme::s(6.5))
+                                        .rounded(theme::s(4.0))
+                                        .bg(rail_col),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::st(11.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::ink_primary())
+                                        .child(SharedString::from(label)),
+                                )
+                                .when(!is_exited, |bar| {
+                                    bar.child(
+                                        div()
+                                            .px(theme::s(7.0))
+                                            .py(theme::s(2.0))
+                                            .rounded(theme::s(5.0))
+                                            .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(theme::border_strong())
+                                            .hover(|s| {
+                                                s.bg(theme::bg_input_hover())
+                                                    .border_color(theme::accent())
+                                            })
+                                            .text_size(theme::st(10.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::ink_primary())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.reconnect(cx);
+                                                }),
+                                            )
+                                            .child("Retry"),
+                                    )
+                                }),
+                        )
+                        .with_animation(
+                            SharedString::from(format!(
+                                "term-chip-in-{}-{}",
+                                self.stream_gen, is_exited
+                            )),
+                            Animation::new(Duration::from_millis(180))
+                                .with_easing(theme::ease_out_quart),
+                            |c, d| c.opacity(d).mt(theme::s((1.0 - d) * -4.0)),
+                        ),
+                )
+            })
         }
 }
 

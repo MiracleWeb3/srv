@@ -1211,7 +1211,7 @@ impl NodeClient {
         let auth = self.auth_header();
 
         rt.spawn(async move {
-            let mut backoff_secs = 1u64;
+            let mut backoff_ms = 500u64;
             loop {
                 let mut req = match ws_url.clone().into_client_request() {
                     Ok(r) => r,
@@ -1224,15 +1224,36 @@ impl NodeClient {
                     req.headers_mut().insert("Authorization", hv);
                 }
 
-                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
-                    Ok((ws_stream, _)) => {
-                        backoff_secs = 1;
+                // Bound handshake to 8s and allow instant abort on Retry/Close.
+                let connect_fut = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    tokio_tungstenite::connect_async_with_config(req, None, true),
+                );
+                tokio::pin!(connect_fut);
+                let connect_res = loop {
+                    tokio::select! {
+                        res = &mut connect_fut => break Some(res),
+                        outbound = out_rx.recv() => {
+                            if matches!(outbound, Some(TerminalOutbound::Close) | None) {
+                                break None;
+                            }
+                        }
+                    }
+                };
+                let Some(connect_res) = connect_res else {
+                    return;
+                };
+
+                match connect_res {
+                    Ok(Ok((ws_stream, _))) => {
+                        backoff_ms = 500;
                         let _ = ev_tx.send(TerminalStreamEvent::Connected);
                         let (mut write, mut read) = ws_stream.split();
 
                         let mut ping_interval = tokio::time::interval(Duration::from_millis(2500));
                         let mut ping_nonce: u64 = 0;
                         let mut pending_ping: Option<(String, Instant)> = None;
+                        let mut missed_pongs: u8 = 0;
                         let mut should_stop = false;
                         let mut disconnect_reason = "reconnecting".to_string();
 
@@ -1259,6 +1280,13 @@ impl NodeClient {
                                     }
                                 }
                                 _ = ping_interval.tick() => {
+                                    if pending_ping.is_some() {
+                                        missed_pongs = missed_pongs.saturating_add(1);
+                                        if missed_pongs >= 3 {
+                                            disconnect_reason = "stream unresponsive".into();
+                                            break;
+                                        }
+                                    }
                                     ping_nonce += 1;
                                     let nonce = format!("p{ping_nonce}");
                                     pending_ping = Some((nonce.clone(), Instant::now()));
@@ -1270,6 +1298,7 @@ impl NodeClient {
                                 incoming = read.next() => {
                                     match incoming {
                                         Some(Ok(Message::Text(txt))) => {
+                                            missed_pongs = 0;
                                             if let Ok(frame) = serde_json::from_str::<StreamFrame>(&txt) {
                                                 if frame.r#type == "pong" {
                                                     if let Some((ref expected, sent_at)) = pending_ping {
@@ -1301,7 +1330,11 @@ impl NodeClient {
                                             }
                                         }
                                         Some(Ok(Message::Ping(payload))) => {
+                                            missed_pongs = 0;
                                             let _ = write.send(Message::Pong(payload)).await;
+                                        }
+                                        Some(Ok(Message::Pong(_))) => {
+                                            missed_pongs = 0;
                                         }
                                         Some(Ok(Message::Close(_))) | None => {
                                             break;
@@ -1327,9 +1360,19 @@ impl NodeClient {
                             return;
                         }
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         if ev_tx
                             .send(TerminalStreamEvent::Disconnected(e.to_string()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        if ev_tx
+                            .send(TerminalStreamEvent::Disconnected(
+                                "connection timed out".into(),
+                            ))
                             .is_err()
                         {
                             return;
@@ -1338,7 +1381,7 @@ impl NodeClient {
                 }
 
                 // Backoff before automatic reconnect; abort immediately if tab closed.
-                let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+                let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
                 tokio::pin!(sleep);
                 loop {
                     tokio::select! {
@@ -1350,7 +1393,7 @@ impl NodeClient {
                         }
                     }
                 }
-                backoff_secs = (backoff_secs * 2).min(5);
+                backoff_ms = (backoff_ms * 2).min(4000);
             }
         });
 
