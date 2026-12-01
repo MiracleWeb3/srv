@@ -1,5 +1,6 @@
 workspace.test
-.trail/cache/
+.trail/
+graft/
 desktop/target/
 dist/
 srv.exe

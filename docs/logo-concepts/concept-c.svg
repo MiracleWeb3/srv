@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
-  <!-- Concept C: Architectural Split-Pane Portal (framed primary terminal bay paired across a 24px seam with two solid split panes) -->
-  <path fill="#000000" fill-rule="evenodd" d="M 46 32 H 134 V 224 H 46 A 14 14 0 0 1 32 210 V 46 A 14 14 0 0 1 46 32 Z M 60 60 V 196 H 106 V 60 Z"/>
-  <path fill="#000000" d="M 158 32 H 210 A 14 14 0 0 1 224 46 V 116 H 158 Z"/>
-  <path fill="#000000" d="M 158 140 H 224 V 210 A 14 14 0 0 1 210 224 H 158 Z"/>
-</svg>

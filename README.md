@@ -27,10 +27,6 @@
   <a href="#architecture--development">Architecture</a>
 </p>
 
-<br />
-
-<img src="docs/images/srv-workspace.png" alt="SRV Desktop split workspace showing Explorer, live Code View, and remote terminal" width="100%" />
-
 </div>
 
 <br />
@@ -135,13 +131,6 @@ irm https://github.com/MiracleWeb3/srv/releases/latest/download/install.ps1 | ie
 ## Themes
 
 Six built-in themes switch live from Settings (`Ctrl+,`) alongside global UI Scale (`75%–135%`) and independent UI, terminal, and editor fonts: **Dark Modern**, **Deus Ex: HR**, **Fallout: New Vegas**, **Katana ZERO**, **Half-Life: Black Mesa**, and **Warm Obsidian**.
-
-<table>
-  <tr>
-    <td width="50%"><img src="docs/images/srv-theme-deus-ex.png" alt="SRV Desktop Deus Ex HR theme" width="100%" /></td>
-    <td width="50%"><img src="docs/images/srv-theme-katana-zero.png" alt="SRV Desktop Katana ZERO theme" width="100%" /></td>
-  </tr>
-</table>
 
 <br />
 
