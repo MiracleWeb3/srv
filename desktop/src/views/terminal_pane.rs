@@ -754,6 +754,18 @@ impl TerminalPane {
         let norm = normalize_hotkey(&key, ks.key_char.as_deref());
 
         // Let workspace-level global shortcuts bubble up untouched (supporting EN + RU layout).
+        if emulator::match_tab_hotkey(
+            &key,
+            ks.key_char.as_deref(),
+            mods.control,
+            mods.alt,
+            mods.shift,
+            mods.platform,
+        )
+        .is_some()
+        {
+            return;
+        }
         if (mods.control || mods.platform)
             && !mods.alt
             && matches!(

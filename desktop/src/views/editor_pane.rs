@@ -11,7 +11,10 @@ use tokio::sync::mpsc;
 use crate::client::{FilePreview, FileWatchEvent, NodeClient};
 use crate::icons;
 use crate::settings::DesktopSettings;
-use crate::terminal::{clipboard, emulator::normalize_hotkey};
+use crate::terminal::{
+    clipboard,
+    emulator::{match_tab_hotkey, normalize_hotkey},
+};
 use crate::theme;
 use crate::views::drag::EmptyDrag;
 
@@ -1086,7 +1089,19 @@ impl EditorPane {
         let mods = ks.modifiers;
         let norm = normalize_hotkey(&key, ks.key_char.as_deref());
 
-        // Let workspace-level shortcuts bubble up (including Ctrl/Cmd+W to close this Code tab).
+        // Let workspace-level shortcuts bubble up (including Ctrl/Cmd+W and tab switching).
+        if match_tab_hotkey(
+            &key,
+            ks.key_char.as_deref(),
+            mods.control,
+            mods.alt,
+            mods.shift,
+            mods.platform,
+        )
+        .is_some()
+        {
+            return;
+        }
         if (mods.control || mods.platform)
             && !mods.alt
             && matches!(

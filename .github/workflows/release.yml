@@ -3,59 +3,39 @@ name: Release SRV
 on:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-main
   cancel-in-progress: false
 
 jobs:
-  release-cli:
+  prepare-release:
     runs-on: ubuntu-24.04
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       app_version: ${{ steps.meta.outputs.app_version }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
-      - name: Determine release tag & version
+          fetch-depth: 0
+      - name: Tag & create/update GitHub Release
         id: meta
-        run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
-            VER="${TAG#v}"
-          else
-            TAG="latest"
-            VER="$(grep -m1 '^version' desktop/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
-          fi
-          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "app_version=$VER" >> "$GITHUB_OUTPUT"
-      - name: Run Go tests
-        run: go test -race ./internal/web ./internal/config ./internal/updater
-      - name: Build cross-platform Go CLI/server binaries
-        run: ./scripts/build-release.sh dist
-      - name: Upload CLI binaries artifact for desktop packagers
-        uses: actions/upload-artifact@v4
-        with:
-          name: srv-cli-binaries
-          path: dist/srv-*
-          retention-days: 1
-      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.release_tag }}
-          VER: ${{ steps.meta.outputs.app_version }}
         run: |
-          if [ "$TAG" = "latest" ]; then
-            git tag -f latest HEAD
-            git push -f origin latest
-          fi
+          VER="$(grep -m1 '^version' desktop/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          TAG="v${VER}"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "app_version=$VER" >> "$GITHUB_OUTPUT"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TAG" HEAD
+          git push -f origin "refs/tags/${TAG}"
 
           cat > /tmp/release-notes.md <<EOF
           ## SRV ${TAG}
@@ -77,21 +57,47 @@ jobs:
 
           ### What's Included
           - Clean VS Code workbench with draggable tabs, side-by-side Code & Agent split, draggable Explorer docking, and 60fps resize splitters
-          - Native app icons on Linux (X11 \`_NET_WM_ICON\`, \`WM_CLASS\`, desktop/panel shortcuts), Windows (\`.ico\` embedded + Inno Setup), and macOS (\`.icns\` app bundle)
+          - Clickable URLs & file links in Terminal (`Ctrl/Cmd+Click`), Open on PC for remote/local files, tab switching hotkeys (`Ctrl+Tab`, `Ctrl+PageUp/Down`, `Ctrl+1..9`), and automatic Explorer folder sync per active session
+          - Multi-stream HTTP Range self-updater with live progress/cancel, mirror fallback, and opaque readable error banners
+          - Native app icons on Linux, Windows (\`.ico\` + Inno Setup), and macOS (\`.icns\` + `.dmg`)
           - Full horizontal + vertical code editor scrolling with live agent diff gutter & follow mode
-          - 6 live game/studio themes, global UI Scale (75%–135%), Multi-TCP + Direct QUIC P2P file transfer, and zero-latency predictive local echo
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "SRV ${TAG}" --notes-file /tmp/release-notes.md --latest
-            gh release upload "$TAG" dist/srv-* dist/SHA256SUMS install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg --clobber
+            gh release upload "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg --clobber
           else
-            gh release create "$TAG" dist/srv-* dist/SHA256SUMS install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg \
+            gh release create "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg \
               --title "SRV ${TAG}" --notes-file /tmp/release-notes.md --latest
           fi
 
+  release-cli:
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Go tests
+        run: go test -race ./internal/web ./internal/config ./internal/updater
+      - name: Build cross-platform Go CLI/server binaries
+        run: ./scripts/build-release.sh dist
+      - name: Upload Go CLI binaries & SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" dist/srv-* dist/SHA256SUMS --clobber; then ok=1; break; fi
+            sleep 3
+          done
+          [ "$ok" = "1" ]
+
   release-desktop:
-    needs: release-cli
+    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
@@ -100,69 +106,80 @@ jobs:
             triple: x86_64-unknown-linux-gnu
             asset: srv-desktop-linux-amd64
             cli_asset: srv-linux-amd64
-            ext: ""
+            goos: linux
+            goarch: amd64
           - os: macos-latest
             triple: aarch64-apple-darwin
             asset: srv-desktop-darwin-arm64
             cli_asset: srv-darwin-arm64
-            ext: ""
+            goos: darwin
+            goarch: arm64
           - os: windows-latest
             triple: x86_64-pc-windows-msvc
             asset: srv-desktop-windows-amd64.exe
             cli_asset: srv-windows-amd64.exe
-            ext: ".exe"
+            goos: windows
+            goarch: amd64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build platform Go CLI binary for installer
+        shell: bash
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+            go build -mod=readonly -trimpath -ldflags='-s -w' -o "dist/${{ matrix.cli_asset }}" ./cmd/srv
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.triple }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
+          shared-key: release-v2-${{ matrix.triple }}
           cache-on-failure: true
-      - uses: actions/download-artifact@v4
-        with:
-          name: srv-cli-binaries
-          path: dist
       - name: Install Linux GPUI & packaging dependencies
         if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan-dev python3-pil
-      - name: Run Rust desktop unit tests
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan-dev python3-pil
+      - name: Test & build native GPUI desktop binary (single release profile)
         shell: bash
         run: |
           cd desktop
-          cargo test
-      - name: Build native GPUI desktop binary
-        shell: bash
-        run: |
-          cd desktop
-          cargo build --release --target ${{ matrix.triple }}
+          cargo test --release --locked --target ${{ matrix.triple }}
+          cargo build --release --locked --target ${{ matrix.triple }}
       - name: Package & upload Linux binary + .deb installer
         if: matrix.os == 'ubuntu-24.04'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release-cli.outputs.release_tag }}
-          VER: ${{ needs.release-cli.outputs.app_version }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+          VER: ${{ needs.prepare-release.outputs.app_version }}
         run: |
           cp "desktop/target/${{ matrix.triple }}/release/srv-desktop" "dist/${{ matrix.asset }}"
           chmod +x "dist/${{ matrix.asset }}" "dist/${{ matrix.cli_asset }}"
           ./packaging/linux/build-deb.sh "$VER" "dist/${{ matrix.asset }}" "dist/${{ matrix.cli_asset }}" "dist/SRV-Desktop-linux-amd64.deb"
           (cd dist && sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256" && sha256sum "SRV-Desktop-linux-amd64.deb" > "SRV-Desktop-linux-amd64.deb.sha256")
-          gh release upload "$TAG" \
-            "dist/${{ matrix.asset }}" \
-            "dist/${{ matrix.asset }}.sha256" \
-            "dist/SRV-Desktop-linux-amd64.deb" \
-            "dist/SRV-Desktop-linux-amd64.deb.sha256" \
-            --clobber
+          ok=0
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" \
+              "dist/${{ matrix.asset }}" \
+              "dist/${{ matrix.asset }}.sha256" \
+              "dist/SRV-Desktop-linux-amd64.deb" \
+              "dist/SRV-Desktop-linux-amd64.deb.sha256" \
+              --clobber; then ok=1; break; fi
+            sleep 3
+          done
+          [ "$ok" = "1" ]
       - name: Package & upload Windows binary + 1-click Inno Setup installer
         if: matrix.os == 'windows-latest'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release-cli.outputs.release_tag }}
-          VER: ${{ needs.release-cli.outputs.app_version }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+          VER: ${{ needs.prepare-release.outputs.app_version }}
         shell: pwsh
         run: |
           Copy-Item "desktop/target/${{ matrix.triple }}/release/srv-desktop.exe" "dist/${{ matrix.asset }}" -Force
@@ -182,26 +199,37 @@ jobs:
             "$h  $f" | Set-Content -Encoding ascii -NoNewline "dist/$f.sha256"
             Add-Content -Encoding ascii "dist/$f.sha256" ""
           }
-          gh release upload $env:TAG `
-            "dist/${{ matrix.asset }}" `
-            "dist/${{ matrix.asset }}.sha256" `
-            "dist/SRV-Desktop-Setup-x64.exe" `
-            "dist/SRV-Desktop-Setup-x64.exe.sha256" `
-            --clobber
+          $ok = $false
+          for ($i = 1; $i -le 3; $i++) {
+            gh release upload $env:TAG `
+              "dist/${{ matrix.asset }}" `
+              "dist/${{ matrix.asset }}.sha256" `
+              "dist/SRV-Desktop-Setup-x64.exe" `
+              "dist/SRV-Desktop-Setup-x64.exe.sha256" `
+              --clobber
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $ok) { throw "gh release upload failed after retries" }
       - name: Package & upload macOS binary + .dmg installer
         if: matrix.os == 'macos-latest'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release-cli.outputs.release_tag }}
-          VER: ${{ needs.release-cli.outputs.app_version }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+          VER: ${{ needs.prepare-release.outputs.app_version }}
         run: |
           cp "desktop/target/${{ matrix.triple }}/release/srv-desktop" "dist/${{ matrix.asset }}"
           chmod +x "dist/${{ matrix.asset }}" "dist/${{ matrix.cli_asset }}"
           ./packaging/macos/build-dmg.sh "$VER" "dist/${{ matrix.asset }}" "dist/${{ matrix.cli_asset }}" "dist/SRV-Desktop-macos-arm64.dmg"
           (cd dist && shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256" && shasum -a 256 "SRV-Desktop-macos-arm64.dmg" > "SRV-Desktop-macos-arm64.dmg.sha256")
-          gh release upload "$TAG" \
-            "dist/${{ matrix.asset }}" \
-            "dist/${{ matrix.asset }}.sha256" \
-            "dist/SRV-Desktop-macos-arm64.dmg" \
-            "dist/SRV-Desktop-macos-arm64.dmg.sha256" \
-            --clobber
+          ok=0
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" \
+              "dist/${{ matrix.asset }}" \
+              "dist/${{ matrix.asset }}.sha256" \
+              "dist/SRV-Desktop-macos-arm64.dmg" \
+              "dist/SRV-Desktop-macos-arm64.dmg.sha256" \
+              --clobber; then ok=1; break; fi
+            sleep 3
+          done
+          [ "$ok" = "1" ]

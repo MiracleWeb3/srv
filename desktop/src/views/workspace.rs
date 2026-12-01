@@ -112,6 +112,59 @@ fn adjust_active_on_close(active: &mut Option<usize>, closed_idx: usize, new_len
     }
 }
 
+fn visible_tab_slots(lengths: [usize; 2], split_open: bool, single_slot: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let slots: &[usize] = if split_open {
+        &[0, 1]
+    } else if single_slot < 2 {
+        &[single_slot]
+    } else {
+        &[0]
+    };
+    for &slot in slots {
+        for idx in 0..lengths[slot] {
+            out.push((slot, idx));
+        }
+    }
+    out
+}
+
+fn step_tab_slot(
+    lengths: [usize; 2],
+    split_open: bool,
+    single_slot: usize,
+    cur_group: usize,
+    cur_idx: Option<usize>,
+    delta: isize,
+) -> Option<(usize, usize)> {
+    let all = visible_tab_slots(lengths, split_open, single_slot);
+    if all.is_empty() {
+        return None;
+    }
+    let pos = cur_idx
+        .and_then(|ci| all.iter().position(|&(s, i)| s == cur_group && i == ci))
+        .unwrap_or(0);
+    let next = (pos as isize + delta).rem_euclid(all.len() as isize) as usize;
+    Some(all[next])
+}
+
+fn nth_tab_slot(
+    lengths: [usize; 2],
+    split_open: bool,
+    single_slot: usize,
+    target_idx: usize,
+) -> Option<(usize, usize)> {
+    let all = visible_tab_slots(lengths, split_open, single_slot);
+    if all.is_empty() {
+        return None;
+    }
+    if target_idx == 8 {
+        Some(all[8.min(all.len() - 1)])
+    } else {
+        all.get(target_idx).copied()
+    }
+}
+
 fn move_tab_generic<T>(
     groups: &mut [(Vec<T>, Option<usize>); 2],
     from_g: usize,
@@ -1883,12 +1936,10 @@ impl Workspace {
     ) {
         self.view_mode = ViewMode::Terminal;
         if let Some((g, idx)) = self.find_session_tab(server_host, &session.id) {
-            self.groups[g].active_idx = Some(idx);
-            self.active_group = g;
             if !self.groups[1 - g].is_empty() {
                 self.split_open = true;
             }
-            cx.notify();
+            self.activate_tab_in_group(g, idx, None, cx);
             return;
         }
         let Some(client) = self.clients.get(server_host).cloned() else {
@@ -1971,12 +2022,11 @@ impl Workspace {
         });
         self.groups[target].active_idx = Some(idx);
         self.active_group = target;
+        self.active_server = server_host.to_string();
         if into_other_block || !self.groups[1 - target].is_empty() {
             self.split_open = true;
         }
-        if self.settings.show_files_in_explorer {
-            self.load_tree_root(server_host, &dir_for_files, cx);
-        }
+        self.sync_explorer_to_session_tab(target, idx, cx);
         self.tab_anim_seqs[target] = self.tab_anim_seqs[target].wrapping_add(1);
         self.sync_dir_activity_watch(cx);
         cx.notify();
@@ -2147,6 +2197,7 @@ impl Workspace {
                 break;
             }
         }
+        self.sync_explorer_to_active_session(cx);
         self.sync_dir_activity_watch(cx);
         cx.notify();
     }
@@ -2172,6 +2223,7 @@ impl Workspace {
         if let Some(cand) = term_candidate {
             self.terminate_unreferenced_sessions(vec![cand], cx);
         }
+        self.sync_explorer_to_active_session(cx);
         self.sync_dir_activity_watch(cx);
         if let Some(w) = window {
             self.restore_focus(w, cx);
@@ -2200,6 +2252,7 @@ impl Workspace {
         if !cands.is_empty() {
             self.terminate_unreferenced_sessions(cands, cx);
         }
+        self.sync_explorer_to_active_session(cx);
         self.sync_dir_activity_watch(cx);
         if let Some(w) = window {
             self.restore_focus(w, cx);
@@ -2229,6 +2282,7 @@ impl Workspace {
         if !cands.is_empty() {
             self.terminate_unreferenced_sessions(cands, cx);
         }
+        self.sync_explorer_to_active_session(cx);
         self.sync_dir_activity_watch(cx);
         if let Some(w) = window {
             self.restore_focus(w, cx);
@@ -2236,18 +2290,109 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_focused_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Resolve the actually focused group via GPUI focus first (e.g., Code View vs Agent split).
-        let mut target_group = None;
+    fn focused_group_slot(&self, window: &Window, cx: &App) -> usize {
         for slot in [self.active_group, 1 - self.active_group] {
             if let Some(tab) = self.groups[slot].active_tab() {
                 if tab.is_focused(window, cx) {
-                    target_group = Some(slot);
-                    break;
+                    return slot;
                 }
             }
         }
-        let slot = target_group.unwrap_or(self.active_group);
+        self.active_group
+    }
+
+    /// Keeps Explorer's File Tree aligned with the active session tab's `(server_host, dir)`.
+    fn sync_explorer_to_session_tab(&mut self, slot: usize, idx: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.groups.get(slot).and_then(|g| g.tabs.get(idx)) else {
+            return;
+        };
+        let Some(pane) = tab.terminal_pane() else {
+            return;
+        };
+        let (host, dir) = {
+            let p = pane.read(cx);
+            (p.server_host.clone(), p.session.dir.clone())
+        };
+        if host.is_empty() {
+            return;
+        }
+        self.active_server = host.clone();
+        if !self.settings.show_files_in_explorer || dir.is_empty() {
+            return;
+        }
+        let norm_cur = self.file_tree.root_path.trim_end_matches('/');
+        let norm_new = dir.trim_end_matches('/');
+        if self.file_tree.server_host != host || norm_cur != norm_new {
+            self.load_tree_root(&host, &dir, cx);
+        }
+    }
+
+    fn sync_explorer_to_active_session(&mut self, cx: &mut Context<Self>) {
+        for slot in [self.active_group, 1 - self.active_group] {
+            if let Some(idx) = self.groups[slot].active_idx {
+                if self.groups[slot]
+                    .tabs
+                    .get(idx)
+                    .and_then(|t| t.terminal_pane())
+                    .is_some()
+                {
+                    self.sync_explorer_to_session_tab(slot, idx, cx);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn activate_tab_in_group(
+        &mut self,
+        slot: usize,
+        idx: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.groups.get(slot).and_then(|g| g.tabs.get(idx)).is_none() {
+            return;
+        }
+        self.context_menu.close();
+        self.view_mode = ViewMode::Terminal;
+        self.active_group = slot;
+        self.groups[slot].active_idx = Some(idx);
+        self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
+        if let Some(w) = window {
+            self.groups[slot].tabs[idx].focus(w, cx);
+        }
+        self.sync_explorer_to_session_tab(slot, idx, cx);
+        self.sync_dir_activity_watch(cx);
+        cx.notify();
+    }
+
+    fn switch_tab_relative(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let cur_group = self.focused_group_slot(window, cx);
+        let cur_idx = self.groups[cur_group].active_idx;
+        let lengths = [self.groups[0].tabs.len(), self.groups[1].tabs.len()];
+        let single_slot = self.visible_single_slot();
+        if let Some((slot, idx)) = step_tab_slot(
+            lengths,
+            self.split_open,
+            single_slot,
+            cur_group,
+            cur_idx,
+            delta,
+        ) {
+            self.activate_tab_in_group(slot, idx, Some(window), cx);
+        }
+    }
+
+    fn switch_tab_index(&mut self, target_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let lengths = [self.groups[0].tabs.len(), self.groups[1].tabs.len()];
+        let single_slot = self.visible_single_slot();
+        if let Some((slot, idx)) = nth_tab_slot(lengths, self.split_open, single_slot, target_idx) {
+            self.activate_tab_in_group(slot, idx, Some(window), cx);
+        }
+    }
+
+    fn close_focused_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let slot = self.focused_group_slot(window, cx);
         if let Some(idx) = self.groups[slot].active_idx {
             self.active_group = slot;
             self.close_tab(slot, idx, Some(window), cx);
@@ -4459,6 +4604,18 @@ impl Workspace {
                 action: PaletteAction::NewSession,
             },
             PaletteItem {
+                title: "Next Open Tab".into(),
+                subtitle: "Switch to the next open session or file tab".into(),
+                badge: "Ctrl+Tab".into(),
+                action: PaletteAction::NextTab,
+            },
+            PaletteItem {
+                title: "Previous Open Tab".into(),
+                subtitle: "Switch to the previous open session or file tab".into(),
+                badge: "Ctrl+Shift+Tab".into(),
+                action: PaletteAction::PrevTab,
+            },
+            PaletteItem {
                 title: "Rename Active Session".into(),
                 subtitle: "Set custom session label".into(),
                 badge: "Alt+R".into(),
@@ -4535,6 +4692,8 @@ impl Workspace {
                 self.open_session_by_id(&server, &session_id, window, cx);
             }
             PaletteAction::NewSession => self.open_new_session_modal(window, cx),
+            PaletteAction::NextTab => self.switch_tab_relative(1, window, cx),
+            PaletteAction::PrevTab => self.switch_tab_relative(-1, window, cx),
             PaletteAction::RenameActiveSession => {
                 if let Some((host, s, _)) = self.active_session_info(cx) {
                     self.open_rename_modal(host, s.id, s.name, window, cx);
@@ -4652,6 +4811,34 @@ impl Workspace {
             cx.stop_propagation();
             self.restore_focus(window, cx);
             cx.notify();
+            return;
+        }
+        let modal_open = self.palette.open
+            || self.new_session_modal.open
+            || self.rename_modal.open
+            || self.onboard.open;
+        if !modal_open {
+            if let Some(tab_cmd) = crate::terminal::emulator::match_tab_hotkey(
+                &ks.key,
+                ks.key_char.as_deref(),
+                mods.control,
+                mods.alt,
+                mods.shift,
+                mods.platform,
+            ) {
+                cx.stop_propagation();
+                match tab_cmd {
+                    crate::terminal::emulator::TabHotkey::Next => {
+                        self.switch_tab_relative(1, window, cx);
+                    }
+                    crate::terminal::emulator::TabHotkey::Prev => {
+                        self.switch_tab_relative(-1, window, cx);
+                    }
+                    crate::terminal::emulator::TabHotkey::Index(idx) => {
+                        self.switch_tab_index(idx, window, cx);
+                    }
+                }
+            }
         }
     }
 
@@ -5267,14 +5454,7 @@ impl Workspace {
                                 MouseButton::Left,
                                 cx.listener(move |ws, _, window, cx| {
                                     cx.stop_propagation();
-                                    ws.active_group = slot;
-                                    ws.groups[slot].active_idx = Some(idx);
-                                    ws.tab_anim_seqs[slot] = ws.tab_anim_seqs[slot].wrapping_add(1);
-                                    if let Some(t) = ws.groups[slot].tabs.get(idx) {
-                                        t.focus(window, cx);
-                                    }
-                                    ws.sync_dir_activity_watch(cx);
-                                    cx.notify();
+                                    ws.activate_tab_in_group(slot, idx, Some(window), cx);
                                 }),
                             )
                             .on_mouse_down(
@@ -8535,5 +8715,23 @@ mod tests {
         assert!(should_open_on_pc_by_ext("/tmp/clip.png"));
         assert!(should_open_on_pc_by_ext("report.PDF"));
         assert!(!should_open_on_pc_by_ext("src/main.rs"));
+    }
+
+    #[test]
+    fn cycles_and_jumps_visible_tabs_across_single_and_split_groups() {
+        // Single-group mode: only the visible slot cycles and wraps cleanly.
+        assert_eq!(step_tab_slot([2, 3], false, 1, 1, Some(0), 1), Some((1, 1)));
+        assert_eq!(step_tab_slot([2, 3], false, 1, 1, Some(2), 1), Some((1, 0)));
+        assert_eq!(step_tab_slot([2, 3], false, 1, 1, Some(0), -1), Some((1, 2)));
+        assert_eq!(nth_tab_slot([2, 3], false, 1, 1), Some((1, 1)));
+        assert_eq!(nth_tab_slot([2, 3], false, 1, 8), Some((1, 2))); // Ctrl+9 -> last tab
+        assert_eq!(nth_tab_slot([2, 3], false, 1, 5), None);
+
+        // Split mode: cycles continuously across left (0) and right (1) groups.
+        assert_eq!(step_tab_slot([2, 2], true, 0, 0, Some(1), 1), Some((1, 0)));
+        assert_eq!(step_tab_slot([2, 2], true, 0, 1, Some(1), 1), Some((0, 0)));
+        assert_eq!(step_tab_slot([2, 2], true, 0, 0, Some(0), -1), Some((1, 1)));
+        assert_eq!(nth_tab_slot([2, 2], true, 0, 2), Some((1, 0)));
+        assert_eq!(nth_tab_slot([0, 0], true, 0, 0), None);
     }
 }

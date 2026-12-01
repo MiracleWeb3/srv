@@ -1278,6 +1278,56 @@ pub fn normalize_hotkey(key: &str, key_char: Option<&str>) -> Option<char> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabHotkey {
+    Next,
+    Prev,
+    /// 0-based tab index (`0..=8` for keys `1..=9`; `8` selects the last tab when fewer than 9 are open).
+    Index(usize),
+}
+
+/// Recognizes cross-platform tab navigation hotkeys (EN + RU layouts):
+/// - `Ctrl+Tab` / `Ctrl+Shift+Tab`
+/// - `Ctrl/Cmd+PageDown` / `Ctrl/Cmd+PageUp`
+/// - `Cmd+Shift+]` / `Cmd+Shift+[` (macOS)
+/// - `Ctrl/Cmd+1..9`
+pub fn match_tab_hotkey(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+) -> Option<TabHotkey> {
+    let lower = key.to_ascii_lowercase();
+    let norm = normalize_hotkey(&lower, key_char);
+    if ctrl && !alt && !platform && matches!(lower.as_str(), "tab" | "backtab") {
+        return Some(if shift || lower == "backtab" {
+            TabHotkey::Prev
+        } else {
+            TabHotkey::Next
+        });
+    }
+    if (ctrl || platform) && !alt && !shift {
+        match lower.as_str() {
+            "pagedown" => return Some(TabHotkey::Next),
+            "pageup" => return Some(TabHotkey::Prev),
+            _ => {}
+        }
+        if let Some(ch @ '1'..='9') = norm {
+            return Some(TabHotkey::Index((ch as u8 - b'1') as usize));
+        }
+    }
+    if platform && shift && !ctrl && !alt {
+        match norm {
+            Some('[' | '{') => return Some(TabHotkey::Prev),
+            Some(']' | '}') => return Some(TabHotkey::Next),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Encodes a GPUI keystroke into exact VT/xterm escape sequences for binary WS input.
 pub fn encode_keystroke(
     key: &str,
@@ -1909,5 +1959,46 @@ mod tests {
             hit_osc8.kind,
             TerminalLinkKind::Url("https://openai.com/docs".into())
         );
+    }
+
+    #[test]
+    fn matches_tab_navigation_hotkeys_en_and_ru() {
+        assert_eq!(
+            match_tab_hotkey("tab", None, true, false, false, false),
+            Some(TabHotkey::Next)
+        );
+        assert_eq!(
+            match_tab_hotkey("tab", None, true, false, true, false),
+            Some(TabHotkey::Prev)
+        );
+        assert_eq!(
+            match_tab_hotkey("pagedown", None, true, false, false, false),
+            Some(TabHotkey::Next)
+        );
+        assert_eq!(
+            match_tab_hotkey("pageup", None, true, false, false, false),
+            Some(TabHotkey::Prev)
+        );
+        assert_eq!(
+            match_tab_hotkey("3", Some("3"), true, false, false, false),
+            Some(TabHotkey::Index(2))
+        );
+        assert_eq!(
+            match_tab_hotkey("9", Some("9"), false, false, false, true),
+            Some(TabHotkey::Index(8))
+        );
+        // macOS Cmd+Shift+[/] including Russian layout keys (х/ъ).
+        assert_eq!(
+            match_tab_hotkey("х", Some("х"), false, false, true, true),
+            Some(TabHotkey::Prev)
+        );
+        assert_eq!(
+            match_tab_hotkey("ъ", Some("ъ"), false, false, true, true),
+            Some(TabHotkey::Next)
+        );
+        // Normal terminal keys must not be intercepted.
+        assert_eq!(match_tab_hotkey("tab", None, false, false, false, false), None);
+        assert_eq!(match_tab_hotkey("pageup", None, false, false, true, false), None);
+        assert_eq!(match_tab_hotkey("1", Some("1"), false, true, false, false), None);
     }
 }
