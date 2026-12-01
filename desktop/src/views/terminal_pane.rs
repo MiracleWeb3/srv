@@ -1314,18 +1314,20 @@ impl Render for TerminalPane {
                         ))),
                 )
             })
-            // Floating bottom-right notification toast
+            // Floating bottom-right notification toast (100% opaque surface so underlying terminal never bleeds through)
             .when_some(self.status_toast.clone(), |el, (msg, is_err)| {
                 el.child(
                     div()
+                        .id("term-status-toast")
                         .absolute()
                         .bottom(theme::s(12.0))
                         .right(theme::s(14.0))
+                        .max_w(theme::s(460.0))
                         .px(theme::s(12.0))
-                        .py(theme::s(6.0))
+                        .py(theme::s(7.0))
                         .rounded(theme::s(8.0))
                         .bg(if is_err {
-                            theme::danger_tint()
+                            theme::danger_surface()
                         } else {
                             theme::bg_surface()
                         })
@@ -1335,12 +1337,27 @@ impl Render for TerminalPane {
                         } else {
                             theme::border_widget()
                         })
+                        .shadow_lg()
                         .text_size(theme::st(12.0))
-                        .text_color(if is_err {
-                            theme::danger()
+                        .font_weight(if is_err {
+                            gpui::FontWeight::MEDIUM
                         } else {
-                            theme::ink_primary()
+                            gpui::FontWeight::NORMAL
                         })
+                        .text_color(if is_err {
+                            theme::danger_ink()
+                        } else {
+                            theme::ink_bright()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.status_toast = None;
+                                cx.notify();
+                            }),
+                        )
                         .child(SharedString::from(msg)),
                 )
             })

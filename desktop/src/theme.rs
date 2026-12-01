@@ -708,6 +708,29 @@ pub fn danger() -> Rgba {
 pub fn danger_tint() -> Rgba {
     with_alpha(pal().danger, 0x26)
 }
+
+fn blend_opaque(bg: u32, fg: u32, num: u32, den: u32) -> Rgba {
+    let br = (bg >> 16) & 0xFF;
+    let bgc = (bg >> 8) & 0xFF;
+    let bb = bg & 0xFF;
+    let fr = (fg >> 16) & 0xFF;
+    let fgc = (fg >> 8) & 0xFF;
+    let fb = fg & 0xFF;
+    let r = ((br * (den - num) + fr * num) / den).min(255);
+    let g = ((bgc * (den - num) + fgc * num) / den).min(255);
+    let b = ((bb * (den - num) + fb * num) / den).min(255);
+    rgb((r << 16) | (g << 8) | b)
+}
+
+/// Opaque dark crimson card fill so floating error toasts never let underlying terminal text bleed through.
+pub fn danger_surface() -> Rgba {
+    blend_opaque(pal().surface, pal().danger, 22, 100)
+}
+
+/// High-contrast rose-white foreground paired with `danger_surface()`.
+pub fn danger_ink() -> Rgba {
+    blend_opaque(pal().ink_bright, pal().danger, 28, 100)
+}
 pub fn folder_tint() -> Rgba {
     rgb(pal().folder)
 }
@@ -882,6 +905,8 @@ mod tests {
 
         set_ui_scale(0.92);
         set_theme(ThemeId::DarkModern);
+        assert_eq!(danger_surface().a, 1.0);
+        assert_eq!(danger_ink().a, 1.0);
         assert_eq!(ease_out_cubic(0.0), 0.0);
         assert_eq!(ease_out_cubic(1.0), 1.0);
         assert!(ease_out_cubic(0.5) > 0.8);

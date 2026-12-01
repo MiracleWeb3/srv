@@ -6988,7 +6988,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_global_toast(&self) -> Option<AnyElement> {
+    fn render_global_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (msg, is_err, seq) = self.global_toast.as_ref()?;
         let is_err = *is_err;
         let seq = *seq;
@@ -6998,11 +6998,12 @@ impl Workspace {
                 .absolute()
                 .bottom(theme::s(34.0))
                 .right(theme::s(14.0))
+                .max_w(theme::s(460.0))
                 .px(theme::s(12.0))
                 .py(theme::s(7.0))
                 .rounded(theme::s(8.0))
                 .bg(if is_err {
-                    theme::danger_tint()
+                    theme::danger_surface()
                 } else {
                     theme::bg_surface()
                 })
@@ -7013,6 +7014,15 @@ impl Workspace {
                     theme::ready()
                 })
                 .shadow_lg()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.global_toast = None;
+                        cx.notify();
+                    }),
+                )
                 .flex()
                 .items_center()
                 .gap(theme::s(7.0))
@@ -7030,7 +7040,7 @@ impl Workspace {
                         .text_size(theme::st(12.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(if is_err {
-                            theme::danger()
+                            theme::danger_ink()
                         } else {
                             theme::ink_bright()
                         })
@@ -7523,7 +7533,7 @@ impl Render for Workspace {
             None
         };
 
-        let global_toast_el = self.render_global_toast();
+        let global_toast_el = self.render_global_toast(cx);
 
         let context_menu_el = if self.context_menu.open {
             let e_cm = ws_entity.clone();
