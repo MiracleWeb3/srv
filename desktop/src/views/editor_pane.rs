@@ -392,12 +392,14 @@ pub struct EditorPane {
 
     pub font_size: Pixels,
     pub font_family: String,
+    editor_scroll_speed: f32,
     pub status_toast: Option<(String, bool)>,
     pub focus_handle: FocusHandle,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
 }
 
 impl EditorPane {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         server_host: String,
         path: String,
@@ -405,6 +407,7 @@ impl EditorPane {
         rt: Handle,
         font_size: Pixels,
         font_family: String,
+        editor_scroll_speed: f32,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -443,12 +446,17 @@ impl EditorPane {
             search_idx: 0,
             font_size,
             font_family,
+            editor_scroll_speed: editor_scroll_speed.clamp(0.25, 3.0),
             status_toast: None,
             focus_handle,
             on_context_menu: None,
         };
         pane.start_watch(cx);
         pane
+    }
+
+    pub fn set_scroll_speed(&mut self, speed: f32) {
+        self.editor_scroll_speed = speed.clamp(0.25, 3.0);
     }
 
     pub fn set_on_context_menu(
@@ -789,15 +797,17 @@ impl EditorPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let speed = self.editor_scroll_speed.clamp(0.25, 3.0);
         let step_px = self.char_width_px() * 4.5;
-        let (dx_px, dy_px) = match event.delta {
-            ScrollDelta::Lines(pt) => (pt.x * step_px, pt.y * step_px),
-            ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
+        let row_h = (f32::from(self.font_size) * 1.48).round().max(14.0);
+        let (dx_px, dy_px, dy_vert_px) = match event.delta {
+            ScrollDelta::Lines(pt) => (pt.x * step_px, pt.y * step_px, pt.y * row_h),
+            ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y), f32::from(pt.y)),
         };
         let horiz = if dx_px.abs() > 0.01 {
-            -dx_px
+            -dx_px * speed
         } else if event.modifiers.shift && dy_px.abs() > 0.01 {
-            -dy_px
+            -dy_px * speed
         } else {
             0.0
         };
@@ -806,6 +816,19 @@ impl EditorPane {
                 cx.stop_propagation();
             }
             if self.scroll_horizontal_by(horiz) {
+                cx.notify();
+            }
+            return;
+        }
+        // Apply custom vertical scroll multiplier cleanly via UniformList's base ScrollHandle.
+        if !event.modifiers.shift && dy_vert_px.abs() > 0.01 && (speed - 1.0).abs() > 0.01 {
+            cx.stop_propagation();
+            let base = &self.scroll_handle.0.borrow().base_handle;
+            let off = base.offset();
+            let max_off = base.max_offset();
+            let next_y = (off.y + px(dy_vert_px * speed)).clamp(-max_off.height, px(0.0));
+            if next_y != off.y {
+                base.set_offset(gpui::point(off.x, next_y));
                 cx.notify();
             }
         }

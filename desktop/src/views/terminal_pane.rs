@@ -39,11 +39,15 @@ pub struct TerminalPane {
     resize_tx: mpsc::UnboundedSender<(usize, usize)>,
     pred_sweep_armed: bool,
     predictive_echo: bool,
-    scroll_accum_y: f32,
+    terminal_scroll_speed: f32,
+    tui_wheel_sensitivity: f32,
+    term_scroll_accum: f32,
+    tui_scroll_accum: f32,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
 }
 
 impl TerminalPane {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         server_host: String,
         session: SessionInfo,
@@ -52,6 +56,8 @@ impl TerminalPane {
         font_size: Pixels,
         font_family: String,
         predictive_echo: bool,
+        terminal_scroll_speed: f32,
+        tui_wheel_sensitivity: f32,
         cx: &mut Context<Self>,
     ) -> Self {
         let cols = if session.cols >= 20 { session.cols } else { 100 };
@@ -83,7 +89,10 @@ impl TerminalPane {
             resize_tx,
             pred_sweep_armed: false,
             predictive_echo,
-            scroll_accum_y: 0.0,
+            terminal_scroll_speed: terminal_scroll_speed.clamp(0.25, 3.0),
+            tui_wheel_sensitivity: tui_wheel_sensitivity.clamp(0.25, 3.0),
+            term_scroll_accum: 0.0,
+            tui_scroll_accum: 0.0,
             on_context_menu: None,
         };
 
@@ -175,6 +184,11 @@ impl TerminalPane {
             }
             cx.notify();
         }
+    }
+
+    pub fn set_scroll_speeds(&mut self, terminal_scroll_speed: f32, tui_wheel_sensitivity: f32) {
+        self.terminal_scroll_speed = terminal_scroll_speed.clamp(0.25, 3.0);
+        self.tui_wheel_sensitivity = tui_wheel_sensitivity.clamp(0.25, 3.0);
     }
 
     fn arm_prediction_sweep(&mut self, cx: &mut Context<Self>) {
@@ -638,49 +652,26 @@ impl TerminalPane {
     ) {
         cx.stop_propagation();
 
-        // Determine raw scroll ticks (positive = scroll up / into history, negative = scroll down).
-        let (delta_lines, wheel_ticks) = match event.delta {
-            ScrollDelta::Lines(pt) => {
-                let y = pt.y;
-                if y == 0.0 {
-                    (0, 0)
-                } else {
-                    let lines = (y * 3.0).round() as i32;
-                    let lines = if lines == 0 { y.signum() as i32 } else { lines };
-                    let ticks = (y.abs().round() as i32).clamp(1, 5) * (y.signum() as i32);
-                    (lines, ticks)
-                }
-            }
-            ScrollDelta::Pixels(pt) => {
-                self.scroll_accum_y += f32::from(pt.y);
-                let step = 16.0;
-                let lines = (self.scroll_accum_y / step).trunc() as i32;
-                if lines != 0 {
-                    self.scroll_accum_y -= (lines as f32) * step;
-                }
-                let ticks = if lines == 0 {
-                    0
-                } else {
-                    lines.clamp(-5, 5)
-                };
-                (lines, ticks)
-            }
-        };
-
-        if delta_lines == 0 && wheel_ticks == 0 {
+        let notches = scroll_delta_to_notches(event.delta);
+        if notches == 0.0 {
             return;
         }
 
-        let scroll_up = if delta_lines != 0 {
-            delta_lines > 0
-        } else {
-            wheel_ticks > 0
-        };
-
-        // 1. Mouse-reporting TUI (e.g. Claude Code with SGR 1006 / X10 1000/1002/1003):
-        //    forward wheel events at the pointer's exact 1-based terminal cell.
+        // 1. Mouse-reporting TUI (Claude Code, OpenCode, Vim, tmux):
+        //    1 normalized physical notch emits exactly 1 SGR/X10 wheel event at 1.0 sensitivity.
         if self.emulator.mouse_mode() && !(event.modifiers.shift && !self.emulator.alt_screen()) {
-            let repeat = (wheel_ticks.unsigned_abs() as usize).clamp(1, 5);
+            let ticks = compute_wheel_steps(
+                &mut self.tui_scroll_accum,
+                notches,
+                1.0,
+                self.tui_wheel_sensitivity,
+                3,
+            );
+            if ticks == 0 {
+                return;
+            }
+            let scroll_up = ticks > 0;
+            let repeat = ticks.unsigned_abs() as usize;
             let (col, row) = self.row_cache.borrow().cell_coords_1based(
                 event.position,
                 self.snapshot.cols,
@@ -697,21 +688,109 @@ impl TerminalPane {
             return;
         }
 
-        // 2. Alternate-screen TUI without mouse reporting (less, vim, htop, Ink alt-screen):
-        //    translate wheel to standard alternate-scroll Up/Down arrow keys.
+        // 2. Alternate-screen TUI without mouse reporting (less, man, htop):
+        //    translate normalized notches to alternate-scroll Up/Down arrow keys.
         if self.emulator.alt_screen() {
-            let lines = (delta_lines.unsigned_abs() as usize).clamp(1, 12);
-            let bytes = emulator::encode_alt_scroll(scroll_up, self.emulator.app_cursor(), lines);
+            let lines = compute_wheel_steps(
+                &mut self.tui_scroll_accum,
+                notches,
+                3.0,
+                self.tui_wheel_sensitivity,
+                12,
+            );
+            if lines == 0 {
+                return;
+            }
+            let bytes = emulator::encode_alt_scroll(
+                lines > 0,
+                self.emulator.app_cursor(),
+                lines.unsigned_abs() as usize,
+            );
             self.send_raw_bytes(bytes);
             return;
         }
 
         // 3. Primary screen (Agy, bash, standard scrollback): scroll local history buffer.
-        if delta_lines != 0 {
-            self.emulator.scroll_lines(delta_lines);
+        let lines = compute_wheel_steps(
+            &mut self.term_scroll_accum,
+            notches,
+            3.0,
+            self.terminal_scroll_speed,
+            24,
+        );
+        if lines != 0 {
+            self.emulator.scroll_lines(lines);
             self.snapshot = Arc::new(self.emulator.snapshot());
             cx.notify();
         }
+    }
+}
+
+/// Normalizes a GPUI `ScrollDelta` into physical mouse wheel notches (positive = scroll up,
+/// negative = scroll down). On Linux X11 GPUI emits `Lines(3.0)` or `Pixels(48.0)` per notch.
+pub fn scroll_delta_to_notches(delta: ScrollDelta) -> f32 {
+    match delta {
+        ScrollDelta::Lines(pt) => pt.y / 3.0,
+        ScrollDelta::Pixels(pt) => f32::from(pt.y) / 48.0,
+    }
+}
+
+/// Accumulates fractional scroll steps and returns signed integer steps clamped to `±max_abs`.
+pub fn compute_wheel_steps(
+    accum: &mut f32,
+    notches: f32,
+    units_per_notch: f32,
+    sensitivity: f32,
+    max_abs: i32,
+) -> i32 {
+    if notches == 0.0 {
+        return 0;
+    }
+    if (*accum > 0.0 && notches < 0.0) || (*accum < 0.0 && notches > 0.0) {
+        *accum = 0.0;
+    }
+    *accum += notches * units_per_notch * sensitivity.clamp(0.25, 3.0);
+    let raw = accum.trunc() as i32;
+    if raw != 0 {
+        *accum -= raw as f32;
+    }
+    raw.clamp(-max_abs, max_abs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px};
+
+    #[test]
+    fn wheel_normalization_emits_single_tui_event_and_scales_cleanly() {
+        // 1 X11 physical notch (Lines(3.0) or Pixels(48.0)) -> 1.0 notch.
+        let n_lines = scroll_delta_to_notches(ScrollDelta::Lines(point(0.0, 3.0)));
+        let n_px = scroll_delta_to_notches(ScrollDelta::Pixels(point(px(0.0), px(48.0))));
+        assert!((n_lines - 1.0).abs() < 1e-6);
+        assert!((n_px - 1.0).abs() < 1e-6);
+
+        // Mouse-reporting TUI at 1.0 sensitivity: exactly 1 SGR event per physical notch.
+        let mut tui_acc = 0.0;
+        assert_eq!(compute_wheel_steps(&mut tui_acc, n_lines, 1.0, 1.0, 3), 1);
+        assert_eq!(compute_wheel_steps(&mut tui_acc, -n_px, 1.0, 1.0, 3), -1);
+
+        // 0.5 sensitivity: 1 event every 2 notches.
+        let mut half_acc = 0.0;
+        assert_eq!(compute_wheel_steps(&mut half_acc, n_lines, 1.0, 0.5, 3), 0);
+        assert_eq!(compute_wheel_steps(&mut half_acc, n_lines, 1.0, 0.5, 3), 1);
+
+        // 2.0 sensitivity: 2 events per notch.
+        let mut fast_acc = 0.0;
+        assert_eq!(compute_wheel_steps(&mut fast_acc, n_lines, 1.0, 2.0, 3), 2);
+
+        // Primary scrollback at 1.0 speed: 3 lines per notch; at 2.0: 6 lines; at 0.5: 1 then 2.
+        let mut term_acc = 0.0;
+        assert_eq!(compute_wheel_steps(&mut term_acc, n_lines, 3.0, 1.0, 24), 3);
+        assert_eq!(compute_wheel_steps(&mut term_acc, n_lines, 3.0, 2.0, 24), 6);
+        let mut term_half = 0.0;
+        assert_eq!(compute_wheel_steps(&mut term_half, n_lines, 3.0, 0.5, 24), 1);
+        assert_eq!(compute_wheel_steps(&mut term_half, n_lines, 3.0, 0.5, 24), 2);
     }
 }
 

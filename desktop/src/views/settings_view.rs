@@ -17,6 +17,12 @@ pub enum SettingsAction {
     SetUiFont(String),
     ToggleShowFilesInExplorer,
     TogglePredictiveEcho,
+    TerminalScrollDelta(f32),
+    TerminalScrollReset,
+    TuiWheelDelta(f32),
+    TuiWheelReset,
+    EditorScrollDelta(f32),
+    EditorScrollReset,
     SetTransferStreams(usize),
     SetTransferChunkMb(usize),
     ToggleQuicP2P,
@@ -247,6 +253,64 @@ pub fn render_settings_view(
                                 let cb = on_action.clone();
                                 move |w, cx| cb(SettingsAction::TogglePredictiveEcho, w, cx)
                             },
+                        ),
+                    ],
+                ))
+                // Section 2.5: Scrolling
+                .child(section_block(
+                    "Scrolling",
+                    "Fine-tune wheel speed independently for terminal scrollback, fullscreen TUI apps, and the code editor.",
+                    vec![
+                        stepper_row(
+                            "Terminal Scrollback Speed",
+                            "Scroll speed for local terminal history (Agy, shells)",
+                            format!("{}%", (settings.terminal_scroll_speed * 100.0).round() as i32),
+                            {
+                                let cb = on_action.clone();
+                                move |w, cx| cb(SettingsAction::TerminalScrollDelta(-0.25), w, cx)
+                            },
+                            {
+                                let cb = on_action.clone();
+                                move |w, cx| cb(SettingsAction::TerminalScrollDelta(0.25), w, cx)
+                            },
+                            Some({
+                                let cb = on_action.clone();
+                                Box::new(move |w, cx| cb(SettingsAction::TerminalScrollReset, w, cx))
+                            }),
+                        ),
+                        stepper_row(
+                            "TUI Mouse Wheel Speed",
+                            "Wheel sensitivity for mouse-reporting & alt-screen TUIs (Claude Code, OpenCode, Vim, tmux)",
+                            format!("{}%", (settings.tui_wheel_sensitivity * 100.0).round() as i32),
+                            {
+                                let cb = on_action.clone();
+                                move |w, cx| cb(SettingsAction::TuiWheelDelta(-0.25), w, cx)
+                            },
+                            {
+                                let cb = on_action.clone();
+                                move |w, cx| cb(SettingsAction::TuiWheelDelta(0.25), w, cx)
+                            },
+                            Some({
+                                let cb = on_action.clone();
+                                Box::new(move |w, cx| cb(SettingsAction::TuiWheelReset, w, cx))
+                            }),
+                        ),
+                        stepper_row(
+                            "Code Editor Scroll Speed",
+                            "Vertical and horizontal wheel speed in live code editor tabs",
+                            format!("{}%", (settings.editor_scroll_speed * 100.0).round() as i32),
+                            {
+                                let cb = on_action.clone();
+                                move |w, cx| cb(SettingsAction::EditorScrollDelta(-0.25), w, cx)
+                            },
+                            {
+                                let cb = on_action.clone();
+                                move |w, cx| cb(SettingsAction::EditorScrollDelta(0.25), w, cx)
+                            },
+                            Some({
+                                let cb = on_action.clone();
+                                Box::new(move |w, cx| cb(SettingsAction::EditorScrollReset, w, cx))
+                            }),
                         ),
                     ],
                 ))

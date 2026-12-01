@@ -215,12 +215,15 @@ impl OpenTab {
         match &self.kind {
             TabKind::Terminal { pane, .. } => pane.update(cx, |p, cx| {
                 p.set_font(px(s.terminal_font_size), s.terminal_font_family.clone(), cx);
+                p.set_predictive_echo(s.predictive_echo, cx);
+                p.set_scroll_speeds(s.terminal_scroll_speed, s.tui_wheel_sensitivity);
                 if theme_changed {
                     p.refresh_theme(cx);
                 }
             }),
             TabKind::Editor { pane, .. } => pane.update(cx, |p, cx| {
                 p.set_font(px(s.editor_font_size), s.editor_font_family.clone(), cx);
+                p.set_scroll_speed(s.editor_scroll_speed);
                 if theme_changed {
                     cx.notify();
                 }
@@ -992,15 +995,13 @@ impl Workspace {
             }
             SettingsAction::TogglePredictiveEcho => {
                 self.settings.predictive_echo = !self.settings.predictive_echo;
-                let enabled = self.settings.predictive_echo;
-                for group in &self.groups {
-                    for tab in &group.tabs {
-                        if let Some(pane) = tab.terminal_pane() {
-                            pane.update(cx, |p, cx| p.set_predictive_echo(enabled, cx));
-                        }
-                    }
-                }
             }
+            SettingsAction::TerminalScrollDelta(d) => self.settings.terminal_scroll_speed += d,
+            SettingsAction::TerminalScrollReset => self.settings.terminal_scroll_speed = 1.0,
+            SettingsAction::TuiWheelDelta(d) => self.settings.tui_wheel_sensitivity += d,
+            SettingsAction::TuiWheelReset => self.settings.tui_wheel_sensitivity = 1.0,
+            SettingsAction::EditorScrollDelta(d) => self.settings.editor_scroll_speed += d,
+            SettingsAction::EditorScrollReset => self.settings.editor_scroll_speed = 1.0,
             SettingsAction::SetTransferStreams(n) => self.settings.transfer_streams = n,
             SettingsAction::SetTransferChunkMb(n) => self.settings.transfer_chunk_mb = n,
             SettingsAction::ToggleQuicP2P => {
@@ -1261,6 +1262,8 @@ impl Workspace {
         let font_sz = px(self.settings.terminal_font_size);
         let font_fam = self.settings.terminal_font_family.clone();
         let pred_echo = self.settings.predictive_echo;
+        let term_scroll = self.settings.terminal_scroll_speed;
+        let tui_scroll = self.settings.tui_wheel_sensitivity;
         let pane = cx.new(|cx| {
             TerminalPane::new(
                 host.clone(),
@@ -1270,6 +1273,8 @@ impl Workspace {
                 font_sz,
                 font_fam,
                 pred_echo,
+                term_scroll,
+                tui_scroll,
                 cx,
             )
         });
@@ -1335,8 +1340,18 @@ impl Workspace {
         let host = server_host.to_string();
         let font_sz = px(self.settings.editor_font_size);
         let font_fam = self.settings.editor_font_family.clone();
+        let ed_scroll = self.settings.editor_scroll_speed;
         let pane = cx.new(|cx| {
-            EditorPane::new(host.clone(), path.clone(), client, rt_handle, font_sz, font_fam, cx)
+            EditorPane::new(
+                host.clone(),
+                path.clone(),
+                client,
+                rt_handle,
+                font_sz,
+                font_fam,
+                ed_scroll,
+                cx,
+            )
         });
         let ws_ctx = cx.entity().clone();
         let ed_for_ctx = pane.clone();

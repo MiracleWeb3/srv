@@ -23,6 +23,12 @@ pub struct DesktopSettings {
     pub show_files_in_explorer: bool,
     #[serde(default = "default_true")]
     pub predictive_echo: bool,
+    #[serde(default = "default_one")]
+    pub terminal_scroll_speed: f32,
+    #[serde(default = "default_one")]
+    pub tui_wheel_sensitivity: f32,
+    #[serde(default = "default_one")]
+    pub editor_scroll_speed: f32,
     #[serde(default = "default_streams")]
     pub transfer_streams: usize,
     #[serde(default = "default_chunk_mb")]
@@ -102,6 +108,9 @@ fn default_ui_font() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_one() -> f32 {
+    1.0
+}
 fn default_streams() -> usize {
     8
 }
@@ -130,6 +139,9 @@ impl Default for DesktopSettings {
             ui_font_family: default_ui_font(),
             show_files_in_explorer: true,
             predictive_echo: true,
+            terminal_scroll_speed: default_one(),
+            tui_wheel_sensitivity: default_one(),
+            editor_scroll_speed: default_one(),
             transfer_streams: default_streams(),
             transfer_chunk_mb: default_chunk_mb(),
             transfer_quic_p2p: true,
@@ -151,6 +163,9 @@ impl DesktopSettings {
         self.ui_scale = self.ui_scale.clamp(0.75, 1.35);
         self.terminal_font_size = self.terminal_font_size.clamp(7.0, 20.0);
         self.editor_font_size = self.editor_font_size.clamp(7.0, 20.0);
+        self.terminal_scroll_speed = self.terminal_scroll_speed.clamp(0.25, 3.0);
+        self.tui_wheel_sensitivity = self.tui_wheel_sensitivity.clamp(0.25, 3.0);
+        self.editor_scroll_speed = self.editor_scroll_speed.clamp(0.25, 3.0);
         self.transfer_streams = self.transfer_streams.clamp(1, 16);
         self.transfer_chunk_mb = self.transfer_chunk_mb.clamp(1, 8);
         self.sidebar_width = self.sidebar_width.clamp(170.0, 520.0);
