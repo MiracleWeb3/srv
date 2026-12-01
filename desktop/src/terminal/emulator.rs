@@ -924,10 +924,10 @@ pub fn encode_keystroke(
 
     match lower.as_str() {
         "enter" | "return" => {
-            if alt {
-                return Some(b"\x1b\r".to_vec());
+            if ctrl {
+                return Some(format!("\x1b[13;{mod_code}u").into_bytes());
             }
-            if shift {
+            if alt || shift {
                 return Some(b"\x1b\r".to_vec());
             }
             return Some(b"\r".to_vec());
@@ -1231,6 +1231,9 @@ mod tests {
     #[test]
     fn encodes_vt_keys_accurately() {
         assert_eq!(encode_keystroke("enter", None, false, false, false, false), Some(b"\r".to_vec()));
+        assert_eq!(encode_keystroke("enter", None, true, false, false, false), Some(b"\x1b[13;5u".to_vec()));
+        assert_eq!(encode_keystroke("enter", None, true, false, true, false), Some(b"\x1b[13;6u".to_vec()));
+        assert_eq!(encode_keystroke("enter", None, false, false, true, false), Some(b"\x1b\r".to_vec()));
         assert_eq!(encode_keystroke("tab", None, false, false, true, false), Some(b"\x1b[Z".to_vec()));
         assert_eq!(encode_keystroke("up", None, false, false, false, false), Some(b"\x1b[A".to_vec()));
         assert_eq!(encode_keystroke("up", None, false, false, false, true), Some(b"\x1bOA".to_vec()));

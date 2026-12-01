@@ -718,6 +718,23 @@ function createPoolEntry(id) {
   t.open(container);
   noAutocorrect(t.textarea);
   if (matchMedia('(pointer:coarse)').matches) t.textarea.inputMode = 'none';
+  t.attachCustomKeyEventHandler(ev => {
+    if (ev.type === 'keydown' && ev.key === 'Enter' && !ev.altKey && !ev.metaKey) {
+      if (ev.ctrlKey) {
+        if (!current()?.read_only && entry.socket?.readyState === WebSocket.OPEN) {
+          entry.socket.send(wsEncoder.encode(ev.shiftKey ? '\x1b[13;6u' : '\x1b[13;5u'));
+        }
+        return false;
+      }
+      if (ev.shiftKey) {
+        if (!current()?.read_only && entry.socket?.readyState === WebSocket.OPEN) {
+          entry.socket.send(wsEncoder.encode('\x1b\r'));
+        }
+        return false;
+      }
+    }
+    return true;
+  });
   t.onData(text => {
     if (entry.id !== active) return;
     if (!current()?.read_only && entry.socket?.readyState === WebSocket.OPEN) {

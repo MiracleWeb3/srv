@@ -32,6 +32,13 @@ func TestSplitKeys(t *testing.T) {
 			}
 		})
 	}
+	// In Claude Code / Kitty keyboard mode, Ctrl+Enter sends CSI 13;5u (`chat:sendNow`).
+	cp := &pane{input: make(chan []byte, 4), spec: terminal.Spec{Agent: "Claude Code"}, keyboard: 1}
+	cm := &engine{tabs: []*tab{{panes: []*pane{cp}}}}
+	cm.keys.Feed([]byte("\x1b[13;5u"), cm.key)
+	if got := string(<-cp.input); got != "\x1b[13;5u" {
+		t.Fatalf("claude Ctrl+Enter sent %q, want %q", got, "\x1b[13;5u")
+	}
 }
 
 func TestClientDetachKeysDoNotReachPane(t *testing.T) {

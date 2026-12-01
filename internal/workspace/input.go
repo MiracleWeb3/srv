@@ -496,7 +496,11 @@ func (m *engine) key(raw []byte, pasted bool) {
 		case code == 13 && (mod == 2 || mod == 5) && p != nil && !p.stopped && m.menu == nil && !m.showWizard:
 			if event != 3 {
 				m.scrollToInput(p)
-				io.WriteString(p, p.newline())
+				if mod == 5 && (p.keyboard&1 != 0 || strings.Contains(strings.ToLower(p.spec.Agent), "claude")) {
+					io.WriteString(p, "\x1b[13;5u")
+				} else {
+					io.WriteString(p, p.newline())
+				}
 			}
 			return
 		case mod == 3 && code > 0 && code < 128:
