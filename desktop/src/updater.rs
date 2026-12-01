@@ -479,6 +479,144 @@ fn check_install_writable(target_exe: &Path) -> Result<()> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn should_handoff_user_version(running_ver: &str, user_ver: &str) -> bool {
+    match (parse_semver(user_ver), parse_semver(running_ver)) {
+        (Some(u), Some(r)) => u > r,
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn render_linux_desktop_entry(exec_path: &Path) -> String {
+    let exec_str = exec_path.display();
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Version=1.0\n\
+Name=SRV\n\
+GenericName=Remote AI Agent Workspace\n\
+Comment=Native GPU Workspace for Remote AI Agents, Code Editing & SSH Servers\n\
+Exec={exec_str}\n\
+Icon=srv-desktop\n\
+Terminal=false\n\
+Categories=Development;System;TerminalEmulator;\n\
+StartupWMClass=srv-desktop\n\
+StartupNotify=true\n\
+Keywords=ssh;terminal;ai;agent;remote;ide;srv;\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_user_bin_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".local").join("bin").join("srv-desktop"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_user_version_file(user_bin: &Path) -> PathBuf {
+    user_bin
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".srv-desktop-version")
+}
+
+/// On Linux `.deb` installs (`/usr/bin/srv-desktop`), seamlessly hands off execution to a newer
+/// user-local self-updated binary in `~/.local/bin/srv-desktop` before GUI initialization.
+pub fn maybe_handoff_to_user_update() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        if std::env::var_os("SRV_NO_USER_HANDOFF").is_some() {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if check_install_writable(&exe).is_ok() {
+            return;
+        }
+        let Some(user_bin) = linux_user_bin_path() else {
+            return;
+        };
+        if user_bin == exe {
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(&user_bin) else {
+            return;
+        };
+        if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+            return;
+        }
+        let ver_path = linux_user_version_file(&user_bin);
+        let Ok(user_ver) = std::fs::read_to_string(&ver_path) else {
+            return;
+        };
+        if !should_handoff_user_version(app_version(), user_ver.trim()) {
+            return;
+        }
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let _ = std::process::Command::new(&user_bin)
+            .args(&args)
+            .env("SRV_NO_USER_HANDOFF", "1")
+            .exec();
+    }
+}
+
+/// Resolves where the updated binary should be written. On Linux, when running from a root-owned
+/// system directory like `/usr/bin` (e.g. `.deb` install), redirects cleanly into `~/.local/bin`
+/// so 1-click self-updates work without `sudo` or password prompts.
+fn resolve_writable_install_target(exe: &Path) -> Result<PathBuf> {
+    match check_install_writable(exe) {
+        Ok(()) => Ok(exe.to_path_buf()),
+        Err(orig_err) => {
+            #[cfg(target_os = "linux")]
+            if let Some(user_bin) = linux_user_bin_path() {
+                if let Some(dir) = user_bin.parent() {
+                    if std::fs::create_dir_all(dir).is_ok() && check_install_writable(&user_bin).is_ok() {
+                        return Ok(user_bin);
+                    }
+                }
+            }
+            Err(orig_err)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finalize_linux_user_overlay(target_exe: &Path, version: Option<&str>) {
+    let Some(user_bin) = linux_user_bin_path() else {
+        return;
+    };
+    if target_exe != user_bin {
+        return;
+    }
+    if let Some(ver) = version.map(|v| v.trim().trim_start_matches('v')) {
+        if parse_semver(ver).is_some() {
+            let _ = std::fs::write(linux_user_version_file(&user_bin), format!("{ver}\n"));
+        }
+    }
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let app_dir = home.join(".local").join("share").join("applications");
+    if std::fs::create_dir_all(&app_dir).is_ok() {
+        let desktop_entry = render_linux_desktop_entry(target_exe);
+        let _ = std::fs::write(app_dir.join("srv-desktop.desktop"), &desktop_entry);
+        let desktop_shortcut = home.join("Desktop").join("srv-desktop.desktop");
+        if desktop_shortcut.exists() {
+            let _ = std::fs::write(&desktop_shortcut, &desktop_entry);
+        }
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg("-q")
+            .arg(&app_dir)
+            .status();
+    }
+}
+
 pub fn cleanup_stale_update_artifacts() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -925,13 +1063,14 @@ async fn try_update_sibling_cli(
     candidates: &[ManifestHit],
     sums_text: Option<&str>,
     precomputed_cli_sum: Option<&str>,
+    install_if_missing: bool,
     cancel: &Arc<AtomicBool>,
 ) -> bool {
     let Some((cli_asset, cli_bin_name)) = cli_asset_name() else {
         return false;
     };
     let cli_target = desktop_dir.join(cli_bin_name);
-    if !cli_target.exists() {
+    if !install_if_missing && !cli_target.exists() {
         return false;
     }
 
@@ -1105,18 +1244,53 @@ pub async fn check_and_apply_self_update_stream(
         };
     }
 
-    if let Err(reason) = check_install_writable(&exe) {
-        return UpdateStatus::ManualAction {
-            version: version_tag,
-            message: reason.to_string(),
-            release_url: RELEASE_PAGE_URL.to_string(),
-        };
-    }
+    let target_exe = match resolve_writable_install_target(&exe) {
+        Ok(p) => p,
+        Err(reason) => {
+            return UpdateStatus::ManualAction {
+                version: version_tag,
+                message: reason.to_string(),
+                release_url: RELEASE_PAGE_URL.to_string(),
+            };
+        }
+    };
+    let redirected = target_exe != exe;
 
-    let dir = exe
+    let dir = target_exe
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+
+    // If a redirected user-local binary already has the exact expected SHA-256, activate it directly.
+    if redirected && target_exe.exists() {
+        if let Ok(Ok(existing_sum)) = tokio::task::spawn_blocking({
+            let p = target_exe.clone();
+            move || sha256_file(&p)
+        })
+        .await
+        {
+            if existing_sum.eq_ignore_ascii_case(&expected_sum) {
+                #[cfg(target_os = "linux")]
+                finalize_linux_user_overlay(&target_exe, version_tag.as_deref());
+                let cli_updated = try_update_sibling_cli(
+                    &dir,
+                    &candidates,
+                    sums_text.as_deref(),
+                    cli_sum.as_deref(),
+                    true,
+                    &cancel,
+                )
+                .await;
+                return UpdateStatus::Applied {
+                    asset: asset.to_string(),
+                    version: version_tag,
+                    cli_updated,
+                    target_exe,
+                };
+            }
+        }
+    }
+
     let tmp_path = dir.join(format!(".srv-desktop-upd-{}", std::process::id()));
 
     let mut last_dl_err: Option<String> = None;
@@ -1146,7 +1320,7 @@ pub async fn check_and_apply_self_update_stream(
                 });
                 let verify_res = tokio::task::spawn_blocking({
                     let tmp = tmp_path.clone();
-                    let target = exe.clone();
+                    let target = target_exe.clone();
                     let expected = expected_sum.clone();
                     let ver = version_tag.clone();
                     move || -> Result<()> {
@@ -1191,11 +1365,15 @@ pub async fn check_and_apply_self_update_stream(
         );
     }
 
+    #[cfg(target_os = "linux")]
+    finalize_linux_user_overlay(&target_exe, version_tag.as_deref());
+
     let cli_updated = try_update_sibling_cli(
         &dir,
         &candidates,
         sums_text.as_deref(),
         cli_sum.as_deref(),
+        redirected,
         &cancel,
     )
     .await;
@@ -1204,7 +1382,7 @@ pub async fn check_and_apply_self_update_stream(
         asset: asset.to_string(),
         version: version_tag,
         cli_updated,
-        target_exe: exe,
+        target_exe,
     }
 }
 
@@ -1406,6 +1584,12 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
             macos_app_bundle_root(Path::new("/Users/u/.local/bin/srv-desktop")),
             None
         );
+        assert!(should_handoff_user_version("0.8.4", "0.8.5"));
+        assert!(!should_handoff_user_version("0.8.5", "0.8.5"));
+        assert!(!should_handoff_user_version("0.9.0", "0.8.5"));
+        let entry = render_linux_desktop_entry(Path::new("/home/u/.local/bin/srv-desktop"));
+        assert!(entry.contains("Exec=/home/u/.local/bin/srv-desktop"));
+        assert!(entry.contains("StartupWMClass=srv-desktop"));
     }
 
     #[test]

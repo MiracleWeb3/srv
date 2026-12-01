@@ -22,6 +22,7 @@ use std::sync::Arc;
 use views::workspace::Workspace;
 
 fn main() {
+    updater::maybe_handoff_to_user_update();
     updater::cleanup_stale_update_artifacts();
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

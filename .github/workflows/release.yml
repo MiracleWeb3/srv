@@ -243,12 +243,13 @@ jobs:
       - name: Build and upload latest.json release manifest
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare-release.outputs.release_tag }}
           VER: ${{ needs.prepare-release.outputs.app_version }}
         run: |
           mkdir -p manifest
-          gh release download "$TAG" --pattern "SHA256SUMS" --pattern "*.sha256" --dir manifest || true
-          gh release view "$TAG" --json assets,publishedAt > manifest/release.json
+          gh release download "$TAG" -R "$GH_REPO" --pattern "SHA256SUMS" --pattern "*.sha256" --dir manifest || true
+          gh release view "$TAG" -R "$GH_REPO" --json assets,publishedAt > manifest/release.json
           python3 - <<'PY'
           import json, glob, os, re
           from datetime import datetime, timezone
@@ -283,7 +284,7 @@ jobs:
           PY
           ok=0
           for attempt in 1 2 3; do
-            if gh release upload "$TAG" manifest/latest.json --clobber; then ok=1; break; fi
+            if gh release upload "$TAG" -R "$GH_REPO" manifest/latest.json --clobber; then ok=1; break; fi
             sleep 3
           done
           [ "$ok" = "1" ]
