@@ -166,6 +166,7 @@ pub struct TerminalPane {
     mouse_button_down: Option<(u8, usize, usize)>,
     last_mouse_cell: Option<(usize, usize)>,
     hovered_link: Option<TerminalLink>,
+    link_hover_seq: u64,
     pending_link_click: Option<(usize, usize, TerminalLink)>,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, Option<TerminalLinkKind>, &mut Window, &mut App)>>,
     on_open_link: Option<Rc<dyn Fn(TerminalLinkKind, bool, &mut Window, &mut App)>>,
@@ -230,6 +231,7 @@ impl TerminalPane {
             mouse_button_down: None,
             last_mouse_cell: None,
             hovered_link: None,
+            link_hover_seq: 0,
             pending_link_click: None,
             on_context_menu: None,
             on_open_link: None,
@@ -1183,35 +1185,11 @@ impl Render for TerminalPane {
             .unwrap_or_default();
         let has_hover_link = !link_spans.is_empty();
 
-        let hovered_link_hint = self.hovered_link.as_ref().map(|lnk| match &lnk.kind {
-            TerminalLinkKind::Url(u) => {
-                let short = if u.chars().count() > 72 {
-                    format!("{}…", u.chars().take(71).collect::<String>())
-                } else {
-                    u.clone()
-                };
-                (short, "Click: Open in Browser")
-            }
-            TerminalLinkKind::File { path, line } => {
-                let mut label = if let Some(ln) = line {
-                    format!("{path}:{ln}")
-                } else {
-                    path.clone()
-                };
-                if label.chars().count() > 72 {
-                    let tail: String = label
-                        .chars()
-                        .rev()
-                        .take(70)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
-                    label = format!("…{tail}");
-                }
-                (label, "Click: File View · Shift+Click: Open on PC")
-            }
-        });
+        let hovered_link_hint = self
+            .hovered_link
+            .as_ref()
+            .map(|lnk| compact_link_preview(&lnk.kind));
+        let link_hover_seq = self.link_hover_seq;
 
         let term_el = TerminalElement::new(
             SharedString::from(format!("term-{}", self.session.id)),
@@ -1333,6 +1311,12 @@ impl Render for TerminalPane {
                         .link_at(col, row)
                         .filter(|lnk| mod_held || lnk.allows_direct_click(mouse_mode));
                     if this.hovered_link != candidate {
+                        if candidate.is_some()
+                            && this.hovered_link.as_ref().map(|l| &l.kind)
+                                != candidate.as_ref().map(|l| &l.kind)
+                        {
+                            this.link_hover_seq = this.link_hover_seq.wrapping_add(1);
+                        }
                         this.hovered_link = candidate;
                         cx.notify();
                     }
@@ -1559,39 +1543,136 @@ impl Render for TerminalPane {
                         ))),
                 )
             })
-            // Compact opaque link target preview pill on hover (bottom-left)
-            .when_some(hovered_link_hint, |el, (target_label, action_hint)| {
+            // Sleek non-clipping architectural link preview chip (top-right — never covers TUI bottom status bar)
+            .when_some(hovered_link_hint, |el, (icon_svg, crumb, primary_name, is_file)| {
+                let top_offset = if self.status_toast.is_some() {
+                    68.0
+                } else if scrolled > 0 {
+                    44.0
+                } else {
+                    10.0
+                };
                 el.child(
                     div()
+                        .id(SharedString::from(format!("term-link-chip-{link_hover_seq}")))
                         .absolute()
-                        .bottom(theme::s(10.0))
-                        .left(theme::s(12.0))
-                        .max_w(theme::s(560.0))
-                        .px(theme::s(9.0))
-                        .py(theme::s(4.0))
-                        .rounded(theme::s(6.0))
+                        .top(theme::s(top_offset))
+                        .right(theme::s(12.0))
+                        .max_w(theme::s(520.0))
+                        .px(theme::s(8.0))
+                        .py(theme::s(5.0))
+                        .rounded(theme::s(7.0))
                         .bg(theme::bg_surface())
                         .border_1()
-                        .border_color(theme::border_strong())
-                        .shadow_md()
+                        .border_color(theme::border_widget())
+                        .shadow_lg()
                         .flex()
                         .items_center()
-                        .gap(theme::s(8.0))
+                        .gap(theme::s(7.0))
                         .overflow_hidden()
                         .child(
                             div()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(11.0))
-                                .text_color(theme::accent_link())
-                                .whitespace_nowrap()
-                                .child(SharedString::from(target_label)),
+                                .w(theme::s(20.0))
+                                .h(theme::s(20.0))
+                                .rounded(theme::s(5.0))
+                                .flex_shrink_0()
+                                .bg(theme::accent_tint())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icons::icon(icon_svg, 12.0, theme::accent_link())),
                         )
                         .child(
                             div()
-                                .text_size(theme::st(10.5))
-                                .text_color(theme::ink_muted())
-                                .whitespace_nowrap()
-                                .child(action_hint),
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .when(!crumb.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(10.5))
+                                            .text_color(theme::ink_muted())
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .child(SharedString::from(crumb)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(theme::st(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::ink_bright())
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(primary_name)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(1.0))
+                                .h(theme::s(12.0))
+                                .flex_shrink_0()
+                                .bg(theme::border_subtle()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(5.0))
+                                .child(
+                                    div()
+                                        .px(theme::s(5.0))
+                                        .py(theme::s(1.0))
+                                        .rounded(theme::s(4.0))
+                                        .bg(theme::bg_input())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .text_size(theme::st(9.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::ink_primary())
+                                        .child("Click"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::st(10.0))
+                                        .text_color(theme::ink_secondary())
+                                        .whitespace_nowrap()
+                                        .child(if is_file { "File View" } else { "Browser" }),
+                                )
+                                .when(is_file, |acts| {
+                                    acts.child(
+                                        div()
+                                            .ml(theme::s(2.0))
+                                            .px(theme::s(4.5))
+                                            .py(theme::s(1.0))
+                                            .rounded(theme::s(4.0))
+                                            .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .text_size(theme::st(9.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::ink_primary())
+                                            .child("⇧"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::st(10.0))
+                                            .text_color(theme::ink_muted())
+                                            .whitespace_nowrap()
+                                            .child("PC"),
+                                    )
+                                }),
+                        )
+                        .with_animation(
+                            SharedString::from(format!("term-link-in-{link_hover_seq}")),
+                            Animation::new(Duration::from_millis(155))
+                                .with_easing(theme::ease_out_quart),
+                            |c, d| c.opacity(d).mt(theme::s((1.0 - d) * -4.0)),
                         ),
                 )
             })
@@ -1751,7 +1832,89 @@ impl Render for TerminalPane {
                                     .child("Retry"),
                             )
                         }),
-                )
-            })
+                    )
+                })
+        }
+}
+
+/// Formats a hovered link into `(icon_svg, muted_parent_crumb, bright_primary_name, is_file)`
+/// so long remote paths never clip the right-side action badges.
+fn compact_link_preview(kind: &TerminalLinkKind) -> (&'static str, String, String, bool) {
+    match kind {
+        TerminalLinkKind::Url(u) => {
+            let trimmed = u
+                .strip_prefix("https://")
+                .or_else(|| u.strip_prefix("http://"))
+                .unwrap_or(u);
+            let display = if trimmed.chars().count() > 38 {
+                format!("{}…", trimmed.chars().take(37).collect::<String>())
+            } else {
+                trimmed.to_string()
+            };
+            (icons::REMOTE, String::new(), display, false)
+        }
+        TerminalLinkKind::File { path, line } => {
+            let norm = path.replace('\\', "/");
+            let mut segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+            let fname = segs.pop().unwrap_or(path.as_str());
+            let ext = fname
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let icon = match ext.as_str() {
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico" | "tif"
+                | "tiff" => icons::FILE_MEDIA,
+                _ => icons::FILE_CODE,
+            };
+            let primary = match line {
+                Some(ln) => format!("{fname}:{ln}"),
+                None => fname.to_string(),
+            };
+            let crumb = if segs.is_empty() {
+                String::new()
+            } else if segs.len() <= 2 {
+                format!("{}/", segs.join("/"))
+            } else {
+                let tail = &segs[segs.len() - 2..];
+                let joined = format!("…/{}/", tail.join("/"));
+                if joined.chars().count() > 26 {
+                    format!("…/{}/", tail[1])
+                } else {
+                    joined
+                }
+            };
+            (icon, crumb, primary, true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_preview_tests {
+    use super::*;
+
+    #[test]
+    fn formats_long_file_paths_into_compact_crumb_and_filename() {
+        let (icon, crumb, name, is_file) = compact_link_preview(&TerminalLinkKind::File {
+            path: "/root/parserx-work/frontend/src/screens/AIEngine/HarnessWorkspace.tsx".into(),
+            line: Some(60),
+        });
+        assert!(is_file);
+        assert_eq!(icon, icons::FILE_CODE);
+        assert_eq!(crumb, "…/screens/AIEngine/");
+        assert_eq!(name, "HarnessWorkspace.tsx:60");
+
+        let (m_icon, _, m_name, _) = compact_link_preview(&TerminalLinkKind::File {
+            path: "/tmp/shot.png".into(),
+            line: None,
+        });
+        assert_eq!(m_icon, icons::FILE_MEDIA);
+        assert_eq!(m_name, "shot.png");
+
+        let (u_icon, u_crumb, u_name, u_is_file) =
+            compact_link_preview(&TerminalLinkKind::Url("https://github.com/MiracleWeb3/srv".into()));
+        assert!(!u_is_file);
+        assert_eq!(u_icon, icons::REMOTE);
+        assert!(u_crumb.is_empty());
+        assert_eq!(u_name, "github.com/MiracleWeb3/srv");
     }
 }

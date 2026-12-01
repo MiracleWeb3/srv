@@ -566,6 +566,28 @@ pub fn maybe_handoff_to_user_update() {
     }
 }
 
+/// Checks whether an external installer (e.g. `install.sh`) placed a strictly newer
+/// `srv-desktop` binary in `~/.local/bin/srv-desktop` while this older process is running.
+pub fn detect_newer_installed_version() -> Option<(String, PathBuf)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let user_bin = linux_user_bin_path()?;
+        let meta = std::fs::metadata(&user_bin).ok()?;
+        if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+            return None;
+        }
+        let ver_path = linux_user_version_file(&user_bin);
+        let user_ver = std::fs::read_to_string(&ver_path).ok()?;
+        let trimmed = user_ver.trim();
+        if should_handoff_user_version(app_version(), trimmed) {
+            return Some((trimmed.trim_start_matches('v').to_string(), user_bin));
+        }
+    }
+    None
+}
+
 /// Resolves where the updated binary should be written. On Linux, when running from a root-owned
 /// system directory like `/usr/bin` (e.g. `.deb` install), redirects cleanly into `~/.local/bin`
 /// so 1-click self-updates work without `sudo` or password prompts.

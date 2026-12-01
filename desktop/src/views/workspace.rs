@@ -344,6 +344,7 @@ struct ToastItem {
     ttl_ms: u64,
     exiting: bool,
     target_session: Option<(String, String)>,
+    restart_on_click: bool,
 }
 
 pub struct Workspace {
@@ -416,6 +417,7 @@ pub struct Workspace {
     access_toast: Option<String>,
     toasts: Vec<ToastItem>,
     toast_seq: u64,
+    external_update_prompted: Option<String>,
     server_hover: theme::HoverCrossfade<String>,
     session_hover: theme::HoverCrossfade<String>,
     file_hover: theme::HoverCrossfade<String>,
@@ -681,6 +683,7 @@ impl Workspace {
             access_toast: None,
             toasts: Vec::new(),
             toast_seq: 0,
+            external_update_prompted: None,
             server_hover: theme::HoverCrossfade::default(),
             session_hover: theme::HoverCrossfade::default(),
             file_hover: theme::HoverCrossfade::default(),
@@ -977,18 +980,62 @@ impl Workspace {
     }
 
     fn start_notification_loop(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(1500))
-                .await;
-            let alive = this.update(cx, |ws, cx| {
-                let done = ws.session_notifier.poll_completed(std::time::Instant::now());
-                for nev in done {
-                    ws.emit_session_notification(&nev, cx);
+        cx.spawn(async move |this, cx| {
+            let mut ticks: u32 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1500))
+                    .await;
+                ticks = ticks.wrapping_add(1);
+                let check_ext_update = ticks % 3 == 0;
+                let alive = this.update(cx, |ws, cx| {
+                    let done = ws.session_notifier.poll_completed(std::time::Instant::now());
+                    for nev in done {
+                        ws.emit_session_notification(&nev, cx);
+                    }
+                    if check_ext_update
+                        && !matches!(ws.update_status, UpdateStatus::Applied { .. })
+                    {
+                        if let Some((newer_ver, target_exe)) =
+                            updater::detect_newer_installed_version()
+                        {
+                            let asset_name = target_exe
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("srv-desktop")
+                                .to_string();
+                            ws.update_status = UpdateStatus::Applied {
+                                version: Some(newer_ver.clone()),
+                                asset: asset_name,
+                                cli_updated: true,
+                                target_exe,
+                            };
+                            if ws.external_update_prompted.as_deref() != Some(newer_ver.as_str()) {
+                                ws.external_update_prompted = Some(newer_ver.clone());
+                                if ws.settings.notify_sound {
+                                    notifications::play_notification_sound(
+                                        NotificationKind::Completed,
+                                        false,
+                                    );
+                                }
+                                ws.push_toast_inner(
+                                    ToastTone::Success,
+                                    format!("UPDATE READY · v{newer_ver}"),
+                                    format!("SRV v{newer_ver} уже установлена на диск"),
+                                    Some("Нажми, чтобы закрыть старую и перезапустить SRV".into()),
+                                    None,
+                                    true,
+                                    12000,
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+                if alive.is_err() {
+                    break;
                 }
-            });
-            if alive.is_err() {
-                break;
             }
         })
         .detach();
@@ -2754,6 +2801,21 @@ impl Workspace {
         ttl_ms: u64,
         cx: &mut Context<Self>,
     ) {
+        self.push_toast_inner(tone, eyebrow, title, detail, target_session, false, ttl_ms, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_toast_inner(
+        &mut self,
+        tone: ToastTone,
+        eyebrow: String,
+        title: String,
+        detail: Option<String>,
+        target_session: Option<(String, String)>,
+        restart_on_click: bool,
+        ttl_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let id = self.toast_seq;
         self.toasts.push(ToastItem {
@@ -2765,6 +2827,7 @@ impl Workspace {
             ttl_ms,
             exiting: false,
             target_session,
+            restart_on_click,
         });
         while self.toasts.len() > 3 {
             self.toasts.remove(0);
@@ -8288,6 +8351,7 @@ impl Workspace {
                     let exiting = t.exiting;
                     let ttl_ms = t.ttl_ms;
                     let target = t.target_session.clone();
+                    let restart_on_click = t.restart_on_click;
                     let (rail_color, badge_bg, icon_svg) = match t.tone {
                         ToastTone::Attention => {
                             (theme::waiting(), theme::waiting_tint(), icons::BELL)
@@ -8321,6 +8385,10 @@ impl Workspace {
                             MouseButton::Left,
                             cx.listener(move |ws, _, window, cx| {
                                 cx.stop_propagation();
+                                if restart_on_click {
+                                    ws.restart_for_update(cx);
+                                    return;
+                                }
                                 if let Some((ref h, ref sid)) = target {
                                     ws.jump_to_notification_session(h, sid, window, cx);
                                 }

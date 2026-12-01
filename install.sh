@@ -42,6 +42,9 @@ cli_installed=false
 desktop_installed=false
 icons_fetched=false
 launch_desktop=false
+restart_old_desktop=false
+running_pids=""
+receipt_shown=false
 chosen_theme=""
 
 icon_png_dir="$HOME/.local/share/icons/hicolor/512x512/apps"
@@ -656,24 +659,39 @@ def fmt_mb(n):
     return f"{n / (1024 * 1024):.1f}"
 
 
+def detect_running_desktop_pids():
+    """Returns PIDs of any currently running srv-desktop processes (for clean restart offer)."""
+    my_pid = os.getpid()
+    pids = []
+    try:
+        out = subprocess.check_output(["pgrep", "-x", "srv-desktop"], stderr=subprocess.DEVNULL, timeout=2)
+        for tok in out.decode("utf-8", "replace").split():
+            if tok.isdigit() and int(tok) != my_pid:
+                pids.append(int(tok))
+    except Exception:
+        pass
+    return pids
+
+
 def fmt_bar(frac, width, use_color, done=False, pulse_phase=0):
     if frac < 0:
-        s = "".join("█" if (i - pulse_phase) % width < 3 else ("▓" if (i - pulse_phase) % width < 5 else "░") for i in range(width))
-        return f"\x1b[38;5;45m{s}\x1b[0m" if use_color else s
+        s = "".join("━" if (i - pulse_phase) % width < 4 else "─" for i in range(width))
+        return f"\x1b[38;5;44m{s}\x1b[0m" if use_color else s
     frac = max(0.0, min(1.0, frac))
     units = frac * width
     full = int(units)
-    rem = int((units - full) * 8)
+    rem = units - full
     if full >= width:
-        filled, empty = "█" * width, ""
+        filled, empty = "━" * width, ""
     else:
-        filled = ("█" * full) + (BLOCKS[rem] if rem > 0 else "")
-        empty = "░" * (width - len(filled))
+        tip = "╸" if rem >= 0.35 else ""
+        filled = ("━" * full) + tip
+        empty = "─" * (width - len(filled))
     if not use_color:
         return filled + empty
     if done:
-        return f"\x1b[38;5;82m{filled}\x1b[38;5;238m{empty}\x1b[0m"
-    grad = [39, 45, 51, 49, 48, 84]
+        return f"\x1b[38;5;42m{filled}\x1b[38;5;238m{empty}\x1b[0m"
+    grad = [38, 39, 44, 43, 79, 42]
     parts, cur = [], None
     for idx, ch in enumerate(filled):
         c = grad[min(len(grad) - 1, int((idx / max(1, width - 1)) * len(grad)))]
@@ -926,6 +944,8 @@ def main():
     chosen_game = "none"
     chosen_theme = ""
     launch_desktop = False
+    restart_old_desktop = False
+    running_desktop_pids = detect_running_desktop_pids() if want_desktop else []
 
     dl_state = {
         "phase": "probing",
@@ -1158,7 +1178,7 @@ def main():
                 title_plain = f" SRV {ver_tag}{g_tag} · {host_label}{stream_txt} "
 
                 if final or (is_done and not dl_state["fatal"]):
-                    b_col, t_col = 82, 82
+                    b_col, t_col = 42, 42
                 elif game is not None and game.border_flash > 0:
                     b_col, t_col = game.border_flash_col, 51
                 else:
@@ -1303,24 +1323,50 @@ def main():
             if not interrupted[0] and not dl_state["fatal"]:
                 render_download_frame(final=True)
 
-            # --- WIZARD STEP 4: Theme Picker & Launch SRV Desktop! ---
+            # --- WIZARD STEP 4: Theme Picker + Old Instance Restart Prompt! ---
+            running_desktop_pids = detect_running_desktop_pids() if dl_state["desktop_installed"] else []
             if not interrupted[0] and not dl_state["fatal"] and dl_state["desktop_installed"]:
-                time.sleep(0.35)
+                time.sleep(0.30)
                 ver_tag = f"v{dl_state['version']}" if dl_state["version"] else "latest"
                 dl_el = max(0.1, dl_state["done_at"] - t_start)
                 tot_mb = fmt_mb(sum(it.total for it in dl_state["items"]))
+                skip_label = "Оставить старое окно" if running_desktop_pids else "Не запускать сейчас"
+                skip_desc = (
+                    "Не закрывать запущенный SRV (обновится при перезапуске)"
+                    if running_desktop_pids
+                    else "Завершить установку и вернуться в терминал"
+                )
                 theme_menu = [
-                    ("───" if _k == "skip" else "███", c_acc, name, desc)
-                    for _k, c_acc, _c_bg, name, desc in THEME_CHOICES
+                    (
+                        "───" if k == "skip" else "███",
+                        c_acc,
+                        skip_label if k == "skip" else name,
+                        skip_desc if k == "skip" else desc,
+                    )
+                    for k, c_acc, _c_bg, name, desc in THEME_CHOICES
                 ]
-                tpick = run_menu(
-                    lambda: f" SRV {ver_tag} установлен · Выбор темы запуска ",
-                    [
-                        (f"  ✓ Загрузка завершена ({tot_mb} MB за {dl_el:.1f}s · SHA-256 OK)", 82, True),
+                if running_desktop_pids:
+                    pids_s = ", ".join(str(p) for p in running_desktop_pids[:3])
+                    step4_title = f" SRV {ver_tag} установлен · Перезапуск и выбор темы "
+                    step4_sub = [
+                        (f"  ✓ Загрузка завершена ({tot_mb} MB за {dl_el:.1f}s · SHA-256 OK)", 42, True),
+                        (f"  ! Обнаружен запущенный старый SRV Desktop (PID {pids_s})", 220, True),
+                        (f"  Выбери тему — закрою старое окно и сразу открою новую {ver_tag}:", 248, False),
+                    ]
+                    step4_foot = "  [↑/↓] выбор темы · [Enter] закрыть старый и запустить новый · [Esc] пропустить"
+                else:
+                    step4_title = f" SRV {ver_tag} установлен · Выбор темы запуска "
+                    step4_sub = [
+                        (f"  ✓ Загрузка завершена ({tot_mb} MB за {dl_el:.1f}s · SHA-256 OK)", 42, True),
                         ("  Выбери тему, с которой сразу запустить SRV Desktop:", 248, False),
-                    ],
+                    ]
+                    step4_foot = "  [↑/↓] выбор темы · [Enter] поехали! · [Esc] не запускать"
+
+                tpick = run_menu(
+                    lambda: step4_title,
+                    step4_sub,
                     theme_menu,
-                    lambda: "  [↑/↓] выбор темы · [Enter] поехали! · [Esc] не запускать",
+                    lambda: step4_foot,
                     default_idx=0,
                 )
                 if not interrupted[0] and tpick is not None:
@@ -1329,6 +1375,62 @@ def main():
                         chosen_theme = tkey
                         save_desktop_theme(tkey)
                         launch_desktop = True
+                        if running_desktop_pids:
+                            restart_old_desktop = True
+
+            # --- FINAL CULTURED UNICODE RECEIPT CARD ---
+            if not interrupted[0] and not dl_state["fatal"]:
+                ver_tag = f"v{dl_state['version']}" if dl_state["version"] else "latest"
+                dl_el = max(0.1, dl_state["done_at"] - t_start)
+                tot_b = sum(it.total for it in dl_state["items"])
+                avg_spd = (tot_b / dl_el) / (1024 * 1024)
+                ts_now = time.strftime("%H:%M:%S")
+                theme_name = next((n for k, _, _, n, _ in THEME_CHOICES if k == chosen_theme), chosen_theme)
+                game_obj = dl_state["game_obj"]
+                receipt = []
+                receipt.append(pad_box_line("", 0, inner_w, use_color, 42))
+
+                def r_row(branch, b_col_c, label, val, val_col=252):
+                    br_p = f"{branch:<2s}"
+                    lbl = f"{label:<10s}"
+                    max_v = max(0, inner_w - 2 - len(br_p) - 1 - len(lbl) - 1)
+                    vt = val[:max_v]
+                    st = (
+                        "  " + colorize(br_p, b_col_c, use_color, bold=True) + " "
+                        + colorize(lbl, 245, use_color) + " "
+                        + colorize(vt, val_col, use_color)
+                    )
+                    receipt.append(pad_box_line(st, 2 + len(br_p) + 1 + len(lbl) + 1 + len(vt), inner_w, use_color, 42))
+
+                r_row("◈", 42, "Сборка", f"{ver_tag}  ·  SHA-256 OK  ·  {dl_state['host_label']} ({avg_spd:.1f} MB/s · {dl_el:.1f}s)", 231)
+                entries = []
+                cli_it = next((it for it in dl_state["items"] if it.key == "cli" and it.verified), None)
+                desk_it = next((it for it in dl_state["items"] if it.key == "desktop" and it.verified), None)
+                if cli_it:
+                    entries.append(("CLI", f"~/.local/bin/srv  ({fmt_mb(cli_it.total)} MB · готов)", 252))
+                if desk_it:
+                    entries.append(("Desktop", f"~/.local/bin/srv-desktop  ({fmt_mb(desk_it.total)} MB · готов)", 252))
+                    if OS_NAME == "linux":
+                        entries.append(("Ярлыки", "Меню приложений + Рабочий стол + иконки", 248))
+                if chosen_theme:
+                    entries.append(("Тема", f"{theme_name}  ·  ~/.config/srv/desktop.json", 51))
+                if game_obj is not None and game_obj.ever_played:
+                    entries.append(("Рекорд", f"{game_obj.TITLE}  ·  BEST {game_obj.best:04d}", 220))
+                for idx_e, (elbl, eval_s, ecol) in enumerate(entries):
+                    br = "╰─" if idx_e == len(entries) - 1 else "├─"
+                    r_row(br, 240, elbl, eval_s, ecol)
+
+                receipt.append(pad_box_line("", 0, inner_w, use_color, 42))
+                if restart_old_desktop:
+                    r_row("▸", 42, "Статус", f"Закрываю старый SRV и запускаю новую {ver_tag} ({theme_name})...", 42)
+                elif launch_desktop:
+                    r_row("▸", 42, "Статус", f"Запускаю SRV Desktop {ver_tag} ({theme_name})...", 42)
+                elif running_desktop_pids:
+                    r_row("!", 220, "Внимание", f"Старый SRV Desktop ещё открыт — перезапусти его для {ver_tag}", 220)
+                else:
+                    r_row("▸", 51, "Запуск", "srv-desktop (GUI)  ·  srv (CLI / TUI)", 231)
+                receipt.append(pad_box_line("", 0, inner_w, use_color, 42))
+                flush_lines(build_box_frame(f" ✓ SRV {ver_tag} установлен · {ts_now} ", receipt, box_w, use_color, b_col=42, title_col=42))
     finally:
         if use_tui:
             write_tty("\x1b[?25h")
@@ -1356,13 +1458,19 @@ def main():
         sf.write(f"desktop_installed={'true' if dl_state['desktop_installed'] else 'false'}\n")
         sf.write(f"icons_fetched={'true' if dl_state['icons_fetched'] else 'false'}\n")
         sf.write(f"launch_desktop={'true' if launch_desktop else 'false'}\n")
+        sf.write(f"restart_old_desktop={'true' if restart_old_desktop else 'false'}\n")
+        sf.write(f"running_pids={' '.join(str(p) for p in running_desktop_pids)}\n")
         sf.write(f"chosen_theme={chosen_theme}\n")
+        sf.write(f"receipt_shown={'true' if use_tui else 'false'}\n")
 
 
 if __name__ == "__main__":
     main()
 PY_SRV_INSTALLER
 
+    receipt_shown=false
+    restart_old_desktop=false
+    running_pids=""
     while IFS='=' read -r k v; do
         case "$k" in
             release) release="$v" ;;
@@ -1370,7 +1478,10 @@ PY_SRV_INSTALLER
             desktop_installed) desktop_installed="$v" ;;
             icons_fetched) icons_fetched="$v" ;;
             launch_desktop) launch_desktop="$v" ;;
+            restart_old_desktop) restart_old_desktop="$v" ;;
+            running_pids) running_pids="$v" ;;
             chosen_theme) chosen_theme="$v" ;;
+            receipt_shown) receipt_shown="$v" ;;
         esac
     done < "$state_file"
     rm -f "$state_file"
@@ -1539,26 +1650,43 @@ if ! "$launch_desktop"; then
     fi
 fi
 
-printf '\n'
-if "$cli_installed"; then
-    printf 'SRV CLI installed:     %s\n' "$dest"
-fi
-if "$desktop_installed"; then
-    printf 'SRV Desktop installed: %s\n' "$bin/srv-desktop"
-    if [ "$os" = "linux" ]; then
-        printf 'Application shortcut and icon installed in menu and Desktop.\n'
-    elif [ "$os" = "darwin" ]; then
-        printf 'For /Applications installation, SRV-Desktop-macos-arm64.dmg is also available in Releases.\n'
+if [ "${receipt_shown:-false}" != "true" ]; then
+    printf '\n╭─ ✓ SRV установлен ───────────────────────────────────────────────╮\n'
+    if "$cli_installed"; then
+        printf '│  ├─ CLI       %s\n' "$dest"
     fi
+    if "$desktop_installed"; then
+        printf '│  ├─ Desktop   %s\n' "$bin/srv-desktop"
+        if [ "$os" = "linux" ]; then
+            printf '│  ├─ Ярлыки    Меню приложений + Рабочий стол + иконки\n'
+        fi
+    fi
+    printf '│  ╰─ Запуск    srv-desktop (GUI) · srv (CLI / TUI)\n'
+    printf '╰──────────────────────────────────────────────────────────────────╯\n'
+fi
+
+if [ "${restart_old_desktop:-false}" = "true" ] && [ -n "${running_pids:-}" ]; then
+    for _pid in $running_pids; do
+        kill "$_pid" 2>/dev/null || true
+    done
+    _wait=0
+    while [ "$_wait" -lt 20 ]; do
+        _still=false
+        for _pid in $running_pids; do
+            if kill -0 "$_pid" 2>/dev/null; then
+                _still=true
+            fi
+        done
+        if ! "$_still"; then break; fi
+        sleep 0.1
+        _wait=$((_wait + 1))
+    done
 fi
 
 if "$launch_desktop" && "$desktop_installed"; then
     if [ "$os" = "darwin" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-        printf 'Launching SRV Desktop (theme: %s)...\n' "${chosen_theme:-dark-modern}"
         nohup "$bin/srv-desktop" </dev/null >/dev/null 2>&1 &
     else
-        printf 'Theme saved (%s). No GUI display detected here — launch srv-desktop on your desktop.\n' "${chosen_theme:-dark-modern}"
+        printf '  ◈ Тема сохранена (%s). GUI-дисплей не найден — запусти srv-desktop на рабочем столе.\n' "${chosen_theme:-dark-modern}"
     fi
-else
-    printf 'Launch: srv-desktop (GUI) or srv (CLI/TUI)\n'
 fi
