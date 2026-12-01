@@ -22,9 +22,10 @@ use std::sync::Arc;
 use views::workspace::Workspace;
 
 fn main() {
+    updater::cleanup_stale_update_artifacts();
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .thread_name("srv-net")
             .enable_all()
             .build()

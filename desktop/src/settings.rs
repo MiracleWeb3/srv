@@ -56,6 +56,28 @@ pub struct DesktopSettings {
     pub agent_usage: HashMap<String, u32>,
     #[serde(default = "default_true")]
     pub follow_agent_code: bool,
+    #[serde(default = "default_cursor_shape")]
+    pub terminal_cursor_shape: String,
+    #[serde(default = "default_term_line_height")]
+    pub terminal_line_height: f32,
+    #[serde(default = "default_scrollback")]
+    pub terminal_scrollback: usize,
+    #[serde(default)]
+    pub copy_on_select: bool,
+    #[serde(default = "default_editor_line_height")]
+    pub editor_line_height: f32,
+    #[serde(default = "default_tab_size")]
+    pub editor_tab_size: usize,
+    #[serde(default = "default_true")]
+    pub auto_open_session: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_waiting: bool,
+    #[serde(default = "default_auto")]
+    pub default_agent: String,
+    #[serde(default = "default_auto")]
+    pub update_source: String,
+    #[serde(default)]
+    pub custom_release_url: String,
 }
 
 fn default_sidebar_width() -> f32 {
@@ -122,6 +144,24 @@ fn default_streams() -> usize {
 fn default_chunk_mb() -> usize {
     2
 }
+fn default_cursor_shape() -> String {
+    "auto".to_string()
+}
+fn default_term_line_height() -> f32 {
+    1.30
+}
+fn default_editor_line_height() -> f32 {
+    1.42
+}
+fn default_scrollback() -> usize {
+    10_000
+}
+fn default_tab_size() -> usize {
+    4
+}
+fn default_auto() -> String {
+    "auto".to_string()
+}
 fn default_download_dir() -> String {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -160,6 +200,17 @@ impl Default for DesktopSettings {
             explorer_order: default_explorer_order(),
             agent_usage: HashMap::new(),
             follow_agent_code: true,
+            terminal_cursor_shape: default_cursor_shape(),
+            terminal_line_height: default_term_line_height(),
+            terminal_scrollback: default_scrollback(),
+            copy_on_select: false,
+            editor_line_height: default_editor_line_height(),
+            editor_tab_size: default_tab_size(),
+            auto_open_session: true,
+            notify_on_waiting: true,
+            default_agent: default_auto(),
+            update_source: default_auto(),
+            custom_release_url: String::new(),
         }
     }
 }
@@ -178,6 +229,39 @@ impl DesktopSettings {
         self.sidebar_width = self.sidebar_width.clamp(170.0, 520.0);
         self.split_ratio = self.split_ratio.clamp(0.22, 0.78);
         self.composer_height = self.composer_height.clamp(88.0, 360.0);
+        self.terminal_line_height = if self.terminal_line_height.is_finite() {
+            self.terminal_line_height.clamp(1.10, 1.60)
+        } else {
+            default_term_line_height()
+        };
+        self.editor_line_height = if self.editor_line_height.is_finite() {
+            self.editor_line_height.clamp(1.15, 1.80)
+        } else {
+            default_editor_line_height()
+        };
+        self.terminal_scrollback = self.terminal_scrollback.clamp(1_000, 50_000);
+        self.editor_tab_size = if matches!(self.editor_tab_size, 2 | 4 | 8) {
+            self.editor_tab_size
+        } else {
+            self.editor_tab_size.clamp(2, 8)
+        };
+        self.terminal_cursor_shape = match self.terminal_cursor_shape.trim().to_ascii_lowercase().as_str() {
+            "block" => "block",
+            "beam" => "beam",
+            "underline" => "underline",
+            _ => "auto",
+        }
+        .to_string();
+        if self.default_agent.trim().is_empty() {
+            self.default_agent = default_auto();
+        }
+        self.update_source = match self.update_source.trim().to_ascii_lowercase().as_str() {
+            "mirror" | "mirror-first" => "mirror",
+            "github" | "github-first" => "github",
+            _ => "auto",
+        }
+        .to_string();
+        self.custom_release_url = self.custom_release_url.trim().trim_end_matches('/').to_string();
         let valid_secs = ["servers", "sessions", "files"];
         let mut norm: Vec<String> = self
             .explorer_order
@@ -280,6 +364,14 @@ mod tests {
         save_atomic(&path, &s).expect("save");
         let loaded = load_or_default(&path);
         assert_eq!(loaded, s);
+
+        // Legacy partial config JSON migrates cleanly with defaults + clamps.
+        fs::write(&path, r#"{"theme":"deus-ex","terminal_line_height":9.0,"update_source":"BAD"}"#).unwrap();
+        let migrated = load_or_default(&path);
+        assert_eq!(migrated.theme, "deus-ex");
+        assert_eq!(migrated.terminal_line_height, 1.60);
+        assert_eq!(migrated.update_source, "auto");
+        assert!(migrated.notify_on_waiting);
         let _ = fs::remove_dir_all(&dir);
     }
 }

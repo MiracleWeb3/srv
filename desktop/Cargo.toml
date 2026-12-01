@@ -1,6 +1,6 @@
 [package]
 name = "srv-desktop"
-version = "2.2.1"
+version = "0.8.0"
 edition = "2021"
 description = "Native GPUI desktop workspace for SRV"
 

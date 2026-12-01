@@ -1,20 +1,105 @@
 use anyhow::{anyhow, Result};
+use futures_util::StreamExt;
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
-use crate::transfer::io::sha256_file;
+use crate::transfer::io::{sha256_file, PositionalFile};
 
 pub const DEFAULT_GITHUB_BASE: &str =
     "https://github.com/MiracleWeb3/srv/releases/latest/download";
 pub const DEFAULT_MIRROR_BASE: &str = "https://get.95.133.236.222.sslip.io";
+pub const RELEASE_PAGE_URL: &str = "https://github.com/MiracleWeb3/srv/releases/latest";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const MULTI_STREAM_MIN_BYTES: u64 = 1024 * 1024;
+const RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_RANGE_WORKERS: usize = 6;
+const CHUNK_RETRIES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSourcePref {
+    Auto,
+    MirrorFirst,
+    GitHubFirst,
+}
+
+impl UpdateSourcePref {
+    pub fn from_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mirror" | "mirror-first" => Self::MirrorFirst,
+            "github" | "github-first" | "github-only" => Self::GitHubFirst,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum UpdateStatus {
     Idle,
     Checking,
-    UpToDate,
-    Applied { asset: String },
+    Downloading {
+        asset: String,
+        version: Option<String>,
+        bytes_done: u64,
+        bytes_total: u64,
+        speed_bps: f64,
+        source: String,
+    },
+    Verifying {
+        asset: String,
+        version: Option<String>,
+    },
+    UpToDate {
+        latest: Option<String>,
+    },
+    Applied {
+        asset: String,
+        version: Option<String>,
+        cli_updated: bool,
+    },
+    ManualAction {
+        version: Option<String>,
+        message: String,
+        release_url: String,
+    },
     Error(String),
+}
+
+impl UpdateStatus {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading { .. } | Self::Verifying { .. }
+        )
+    }
+}
+
+pub fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+pub fn target_label() -> String {
+    format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn current_exe_display() -> String {
+    match std::env::current_exe() {
+        Ok(p) => std::fs::canonicalize(&p).unwrap_or(p).display().to_string(),
+        Err(_) => "srv-desktop".to_string(),
+    }
+}
+
+pub fn manual_update_command() -> &'static str {
+    if cfg!(windows) {
+        "irm https://github.com/MiracleWeb3/srv/releases/latest/download/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://github.com/MiracleWeb3/srv/releases/latest/download/install.sh | sh"
+    }
 }
 
 pub fn desktop_asset_name() -> Option<&'static str> {
@@ -28,17 +113,40 @@ pub fn desktop_asset_name() -> Option<&'static str> {
     }
 }
 
-pub fn release_bases() -> Vec<String> {
-    if let Ok(custom) = std::env::var("SRV_RELEASE_URL") {
-        let t = custom.trim().trim_end_matches('/');
+pub fn cli_asset_name() -> Option<(&'static str, &'static str)> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some(("srv-linux-amd64", "srv")),
+        ("linux", "aarch64") => Some(("srv-linux-arm64", "srv")),
+        ("macos", "x86_64") => Some(("srv-darwin-amd64", "srv")),
+        ("macos", "aarch64") => Some(("srv-darwin-arm64", "srv")),
+        ("windows", "x86_64") => Some(("srv-windows-amd64.exe", "srv.exe")),
+        _ => None,
+    }
+}
+
+pub fn release_bases(pref: UpdateSourcePref, custom_url: &str) -> Vec<(String, String)> {
+    if let Ok(env_custom) = std::env::var("SRV_RELEASE_URL") {
+        let t = env_custom.trim().trim_end_matches('/');
         if !t.is_empty() {
-            return vec![t.to_string()];
+            return vec![("Custom".into(), t.to_string())];
         }
     }
-    vec![
-        DEFAULT_GITHUB_BASE.to_string(),
-        DEFAULT_MIRROR_BASE.to_string(),
-    ]
+    let mut out = Vec::new();
+    let trimmed_custom = custom_url.trim().trim_end_matches('/');
+    if !trimmed_custom.is_empty() {
+        out.push(("Custom".into(), trimmed_custom.to_string()));
+    }
+    match pref {
+        UpdateSourcePref::MirrorFirst | UpdateSourcePref::Auto => {
+            out.push(("Mirror".into(), DEFAULT_MIRROR_BASE.to_string()));
+            out.push(("GitHub".into(), DEFAULT_GITHUB_BASE.to_string()));
+        }
+        UpdateSourcePref::GitHubFirst => {
+            out.push(("GitHub".into(), DEFAULT_GITHUB_BASE.to_string()));
+            out.push(("Mirror".into(), DEFAULT_MIRROR_BASE.to_string()));
+        }
+    }
+    out
 }
 
 pub fn parse_checksum(manifest: &str, asset: &str) -> Option<String> {
@@ -56,65 +164,792 @@ pub fn parse_checksum(manifest: &str, asset: &str) -> Option<String> {
     None
 }
 
-/// Checks GitHub Releases / mirror `SHA256SUMS` for a newer `srv-desktop` binary,
-/// downloads and verifies SHA-256, and atomically replaces the current executable.
-pub async fn check_and_apply_self_update() -> Result<Option<String>> {
-    let Some(asset) = desktop_asset_name() else {
-        return Ok(None);
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()?
+        .trim();
+    let mut parts = clean.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next()?.parse::<u64>().ok()?;
+    let pat = parts.next()?.parse::<u64>().ok()?;
+    Some((maj, min, pat))
+}
+
+pub fn is_downgrade(remote_tag: Option<&str>, local_version: &str) -> bool {
+    let Some(tag) = remote_tag else {
+        return false;
     };
-    let exe = std::env::current_exe()?;
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let current_sum = tokio::task::spawn_blocking({
-        let p = exe.clone();
-        move || sha256_file(&p)
-    })
-    .await??;
+    match (parse_semver(tag), parse_semver(local_version)) {
+        (Some(remote), Some(local)) => remote < local,
+        _ => false,
+    }
+}
+
+pub fn extract_release_tag_from_url(url: &str) -> Option<String> {
+    let marker = "/releases/download/";
+    let idx = url.find(marker)?;
+    let rest = &url[idx + marker.len()..];
+    let tag = rest.split('/').next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ManifestHit {
+    label: String,
+    base: String,
+    expected_sum: String,
+    release_tag: Option<String>,
+    all_sums_text: Option<String>,
+}
+
+async fn probe_single_base(label: String, base: String, asset: String) -> Option<ManifestHit> {
+    let observed_tag: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let tag_sink = observed_tag.clone();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 6 {
+            return attempt.stop();
+        }
+        if let Some(tag) = extract_release_tag_from_url(attempt.url().as_str()) {
+            if let Ok(mut g) = tag_sink.lock() {
+                if g.is_none() {
+                    *g = Some(tag);
+                }
+            }
+        }
+        attempt.follow()
+    });
 
     let client = reqwest::Client::builder()
+        .http1_only()
         .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(60))
-        .build()?;
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(8))
+        .redirect(policy)
+        .build()
+        .ok()?;
 
-    let mut matched: Option<(String, String)> = None;
-    for base in release_bases() {
-        for manifest_name in [format!("{asset}.sha256"), "SHA256SUMS".to_string()] {
-            let url = format!("{base}/{manifest_name}");
-            if let Ok(resp) = client
-                .get(&url)
-                .timeout(Duration::from_secs(6))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(text) = resp.text().await {
-                        if let Some(expected) = parse_checksum(&text, asset) {
-                            matched = Some((base.clone(), expected));
-                            break;
+    let mut expected_sum: Option<String> = None;
+    let mut all_sums_text: Option<String> = None;
+
+    for manifest_name in [format!("{asset}.sha256"), "SHA256SUMS".to_string()] {
+        let url = format!("{base}/{manifest_name}");
+        if let Ok(resp) = client.get(&url).send().await {
+            if let Some(tag) = extract_release_tag_from_url(resp.url().as_str()) {
+                if let Ok(mut g) = observed_tag.lock() {
+                    if g.is_none() {
+                        *g = Some(tag);
+                    }
+                }
+            }
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    if manifest_name == "SHA256SUMS" {
+                        all_sums_text = Some(text.clone());
+                    }
+                    if let Some(sum) = parse_checksum(&text, &asset) {
+                        expected_sum = Some(sum);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let expected_sum = expected_sum?;
+    let release_tag = observed_tag.lock().ok().and_then(|g| g.clone());
+    Some(ManifestHit {
+        label,
+        base,
+        expected_sum,
+        release_tag,
+        all_sums_text,
+    })
+}
+
+fn select_manifest_plan(
+    hits: Vec<ManifestHit>,
+    pref: UpdateSourcePref,
+) -> Option<(String, Option<String>, Option<String>, Vec<ManifestHit>)> {
+    if hits.is_empty() {
+        return None;
+    }
+
+    // Authoritative checksum/tag comes from Custom > GitHub (unless MirrorFirst explicitly chosen).
+    let auth = match pref {
+        UpdateSourcePref::MirrorFirst => hits
+            .iter()
+            .find(|h| h.label == "Custom")
+            .or_else(|| hits.iter().find(|h| h.label == "Mirror"))
+            .or_else(|| hits.first()),
+        UpdateSourcePref::Auto | UpdateSourcePref::GitHubFirst => hits
+            .iter()
+            .find(|h| h.label == "Custom")
+            .or_else(|| hits.iter().find(|h| h.label == "GitHub"))
+            .or_else(|| hits.first()),
+    }?;
+
+    let expected_sum = auth.expected_sum.clone();
+    let version_tag = hits
+        .iter()
+        .find_map(|h| h.release_tag.clone())
+        .or_else(|| auth.release_tag.clone());
+    let sums_text = hits
+        .iter()
+        .filter(|h| h.expected_sum == expected_sum)
+        .find_map(|h| h.all_sums_text.clone());
+
+    // Download only from sources carrying the exact matching SHA-256.
+    let mut matching: Vec<ManifestHit> = hits
+        .into_iter()
+        .filter(|h| h.expected_sum.eq_ignore_ascii_case(&expected_sum))
+        .collect();
+
+    matching.sort_by_key(|h| match pref {
+        UpdateSourcePref::GitHubFirst => match h.label.as_str() {
+            "Custom" => 0,
+            "GitHub" => 1,
+            _ => 2,
+        },
+        UpdateSourcePref::Auto | UpdateSourcePref::MirrorFirst => match h.label.as_str() {
+            "Custom" => 0,
+            "Mirror" => 1,
+            _ => 2,
+        },
+    });
+
+    Some((expected_sum, version_tag, sums_text, matching))
+}
+
+fn check_install_writable(target_exe: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if target_exe.to_string_lossy().contains("/AppTranslocation/") {
+        return Err(anyhow!(
+            "SRV.app is running from read-only macOS App Translocation. Move SRV.app to /Applications or update via install.sh."
+        ));
+    }
+
+    let dir = target_exe
+        .parent()
+        .ok_or_else(|| anyhow!("Cannot determine application folder"))?;
+    let probe = dir.join(format!(".srv-upd-probe-{}", std::process::id()));
+    match OpenOptions::new().create_new(true).write(true).open(&probe) {
+        Ok(mut f) => {
+            let _ = f.write_all(b"ok");
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(anyhow!(
+            "Install folder '{}' is not writable ({e}). Update with the system package or installer.",
+            dir.display()
+        )),
+    }
+}
+
+pub fn cleanup_stale_update_artifacts() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_stale_tmp = name.starts_with(".srv-desktop-upd-") || name.starts_with(".srv-cli-upd-");
+        let is_stale_old = name.starts_with("srv-desktop") && name.contains(".exe.old")
+            || name.starts_with("srv.exe.old");
+        if is_stale_tmp || is_stale_old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn build_download_client(max_pool: usize) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .http1_only()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(max_pool)
+        .connect_timeout(Duration::from_secs(6))
+        .read_timeout(Duration::from_secs(15))
+        .build()?)
+}
+
+fn parse_total_from_content_range(hdr: &str) -> Option<u64> {
+    let (_, total_str) = hdr.trim().rsplit_once('/')?;
+    if total_str == "*" {
+        return None;
+    }
+    total_str.trim().parse::<u64>().ok()
+}
+
+#[derive(Clone, Copy)]
+struct RangeChunk {
+    offset: u64,
+    len: u64,
+}
+
+async fn download_from_url_to_file(
+    url: &str,
+    tmp_path: &Path,
+    source_label: &str,
+    asset: &str,
+    version: &Option<String>,
+    tx: &mpsc::UnboundedSender<UpdateStatus>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("Update cancelled"));
+    }
+
+    let probe_client = build_download_client(MAX_RANGE_WORKERS)?;
+    let probe = probe_client
+        .get(url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+        .await?;
+
+    let status = probe.status();
+    let started = Instant::now();
+
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let total = probe
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_total_from_content_range)
+            .ok_or_else(|| anyhow!("missing Content-Range total size"))?;
+        drop(probe);
+
+        if total >= MULTI_STREAM_MIN_BYTES {
+            let tmp_buf = tmp_path.to_path_buf();
+            let pf = tokio::task::spawn_blocking(move || PositionalFile::open_for_write(&tmp_buf, total))
+                .await??;
+
+            let chunk_size = RANGE_CHUNK_BYTES.max((total / 12).max(512 * 1024));
+            let mut queue = VecDeque::new();
+            let mut offset = 0u64;
+            while offset < total {
+                let len = chunk_size.min(total - offset);
+                queue.push_back(RangeChunk { offset, len });
+                offset += len;
+            }
+            let workers = MAX_RANGE_WORKERS.min(queue.len().max(1));
+            let shared_q = Arc::new(Mutex::new(queue));
+            let bytes_done = Arc::new(AtomicU64::new(0));
+            let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+            // Progress ticker task while workers download concurrently.
+            let stop_tick = Arc::new(AtomicBool::new(false));
+            let tick_done = bytes_done.clone();
+            let tick_stop = stop_tick.clone();
+            let tick_cancel = cancel.clone();
+            let tick_tx = tx.clone();
+            let asset_s = asset.to_string();
+            let ver_s = version.clone();
+            let src_s = source_label.to_string();
+            let ticker = tokio::spawn(async move {
+                loop {
+                    let done = tick_done.load(Ordering::Relaxed);
+                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                    let _ = tick_tx.send(UpdateStatus::Downloading {
+                        asset: asset_s.clone(),
+                        version: ver_s.clone(),
+                        bytes_done: done,
+                        bytes_total: total,
+                        speed_bps: (done as f64) / elapsed,
+                        source: src_s.clone(),
+                    });
+                    if tick_stop.load(Ordering::Relaxed) || tick_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            });
+
+            let url_arc = Arc::new(url.to_string());
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let client = build_download_client(1)?;
+                let q = shared_q.clone();
+                let pf_c = pf.clone();
+                let done_c = bytes_done.clone();
+                let cancel_c = cancel.clone();
+                let err_c = first_err.clone();
+                let u = url_arc.clone();
+
+                handles.push(tokio::spawn(async move {
+                    loop {
+                        if cancel_c.load(Ordering::Relaxed) || err_c.lock().unwrap().is_some() {
+                            return;
+                        }
+                        let chunk = { q.lock().unwrap().pop_front() };
+                        let Some(chunk) = chunk else {
+                            return;
+                        };
+                        let end_inclusive = chunk.offset + chunk.len - 1;
+                        let range_hdr = format!("bytes={}-{end_inclusive}", chunk.offset);
+
+                        let mut last_err: Option<String> = None;
+                        for attempt in 0..CHUNK_RETRIES {
+                            if cancel_c.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let resp = match client
+                                .get(u.as_str())
+                                .header(reqwest::header::RANGE, &range_hdr)
+                                .send()
+                                .await
+                            {
+                                Ok(r) if r.status().is_success() => r,
+                                Ok(r) => {
+                                    last_err = Some(format!("HTTP {}", r.status().as_u16()));
+                                    tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    last_err = Some(e.to_string());
+                                    tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                                    continue;
+                                }
+                            };
+
+                            let mut stream = resp.bytes_stream();
+                            let mut cur_off = chunk.offset;
+                            let mut chunk_written = 0u64;
+                            let mut failed = false;
+
+                            loop {
+                                if cancel_c.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let item = match tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    stream.next(),
+                                )
+                                .await
+                                {
+                                    Ok(Some(v)) => v,
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        last_err = Some("stream read timeout".to_string());
+                                        failed = true;
+                                        break;
+                                    }
+                                };
+                                match item {
+                                    Ok(bytes) => {
+                                        if bytes.is_empty() {
+                                            continue;
+                                        }
+                                        let len = bytes.len() as u64;
+                                        let pf_w = pf_c.clone();
+                                        let data = bytes.to_vec();
+                                        match tokio::task::spawn_blocking(move || pf_w.write_at(cur_off, &data))
+                                            .await
+                                        {
+                                            Ok(Ok(())) => {
+                                                cur_off += len;
+                                                chunk_written += len;
+                                                done_c.fetch_add(len, Ordering::Relaxed);
+                                            }
+                                            Ok(Err(e)) => {
+                                                last_err = Some(e.to_string());
+                                                failed = true;
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                last_err = Some(e.to_string());
+                                                failed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        last_err = Some(e.to_string());
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if !failed && chunk_written == chunk.len {
+                                last_err = None;
+                                break;
+                            }
+                            if chunk_written > 0 {
+                                done_c.fetch_sub(chunk_written, Ordering::Relaxed);
+                            }
+                            if !failed {
+                                last_err = Some("truncated chunk".to_string());
+                            }
+                            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                        }
+
+                        if let Some(msg) = last_err {
+                            let mut g = err_c.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(msg);
+                            }
+                            return;
+                        }
+                    }
+                }));
+            }
+
+            for h in handles {
+                let _ = h.await;
+            }
+            stop_tick.store(true, Ordering::Relaxed);
+            let _ = ticker.await;
+
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow!("Update cancelled"));
+            }
+            if let Some(e) = first_err.lock().unwrap().take() {
+                return Err(anyhow!("{source_label}: {e}"));
+            }
+            return Ok(());
+        }
+    }
+
+    // Fallback: single HTTP/1.1 streaming download directly to tmp file (no total timeout ceiling).
+    let resp = probe_client.get(url).send().await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("{} HTTP {}", source_label, resp.status().as_u16()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = std::fs::File::create(tmp_path)?;
+    let mut stream = resp.bytes_stream();
+    let mut done = 0u64;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("Update cancelled"));
+        }
+        let next_item = tokio::time::timeout(Duration::from_secs(15), stream.next())
+            .await
+            .map_err(|_| anyhow!("{source_label}: stream stalled (15s timeout)"))?;
+        let Some(chunk_res) = next_item else {
+            break;
+        };
+        let chunk = chunk_res?;
+        file.write_all(&chunk)?;
+        done += chunk.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            last_emit = Instant::now();
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let _ = tx.send(UpdateStatus::Downloading {
+                asset: asset.to_string(),
+                version: version.clone(),
+                bytes_done: done,
+                bytes_total: total.max(done),
+                speed_bps: (done as f64) / elapsed,
+                source: source_label.to_string(),
+            });
+        }
+    }
+    file.flush()?;
+    Ok(())
+}
+
+fn atomic_replace_binary(tmp_path: &Path, target: &Path, version: Option<&str>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp_path, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(tmp_path, target)?;
+        #[cfg(target_os = "macos")]
+        {
+            fixup_macos_app_bundle(target, version);
+        }
+        let _ = version;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = version;
+        let mut backup = target.with_extension("exe.old");
+        let _ = std::fs::remove_file(&backup);
+        if backup.exists() {
+            backup = target.with_extension(format!("exe.old.{}", std::process::id()));
+        }
+
+        // Retry briefly around Windows Defender / SmartScreen transient file locks.
+        let mut moved_old = false;
+        if target.exists() {
+            for attempt in 0..12 {
+                match std::fs::rename(target, &backup) {
+                    Ok(()) => {
+                        moved_old = true;
+                        break;
+                    }
+                    Err(_) if attempt < 11 => std::thread::sleep(Duration::from_millis(250)),
+                    Err(e) => return Err(anyhow!("cannot move running binary aside: {e}")),
+                }
+            }
+        }
+
+        for attempt in 0..12 {
+            match std::fs::rename(tmp_path, target) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup);
+                    return Ok(());
+                }
+                Err(_) if attempt < 11 => std::thread::sleep(Duration::from_millis(250)),
+                Err(e) => {
+                    if moved_old {
+                        let _ = std::fs::rename(&backup, target);
+                    }
+                    return Err(anyhow!("cannot place updated binary: {e}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fixup_macos_app_bundle(target_exe: &Path, version: Option<&str>) {
+    // Detect `<App>.app/Contents/MacOS/srv-desktop`.
+    let Some(macos_dir) = target_exe.parent() else {
+        return;
+    };
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return;
+    };
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return;
+    }
+    let Some(app_dir) = contents_dir.parent() else {
+        return;
+    };
+    if app_dir.extension().and_then(|s| s.to_str()) != Some("app") {
+        return;
+    }
+
+    if let Some(ver) = version.map(|v| v.trim_start_matches('v')) {
+        if parse_semver(ver).is_some() {
+            let plist_path = contents_dir.join("Info.plist");
+            if let Ok(raw) = std::fs::read_to_string(&plist_path) {
+                let mut updated = patch_plist_key(&raw, "CFBundleShortVersionString", ver);
+                updated = patch_plist_key(&updated, "CFBundleVersion", ver);
+                if updated != raw {
+                    let _ = std::fs::write(&plist_path, updated);
+                }
+            }
+        }
+    }
+
+    let _ = std::process::Command::new("xattr")
+        .args(["-d", "-r", "com.apple.quarantine"])
+        .arg(app_dir)
+        .status();
+
+    let ok = std::process::Command::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(app_dir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = std::process::Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(target_exe)
+            .status();
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn patch_plist_key(plist: &str, key: &str, new_val: &str) -> String {
+    let needle = format!("<key>{key}</key>");
+    let Some(kpos) = plist.find(&needle) else {
+        return plist.to_string();
+    };
+    let rest = &plist[kpos + needle.len()..];
+    let Some(s_start) = rest.find("<string>") else {
+        return plist.to_string();
+    };
+    let val_start = kpos + needle.len() + s_start + "<string>".len();
+    let Some(s_end) = plist[val_start..].find("</string>") else {
+        return plist.to_string();
+    };
+    let val_end = val_start + s_end;
+    format!("{}{new_val}{}", &plist[..val_start], &plist[val_end..])
+}
+
+async fn try_update_sibling_cli(
+    desktop_dir: &Path,
+    candidates: &[ManifestHit],
+    sums_text: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+) -> bool {
+    let Some((cli_asset, cli_bin_name)) = cli_asset_name() else {
+        return false;
+    };
+    let cli_target = desktop_dir.join(cli_bin_name);
+    if !cli_target.exists() {
+        return false;
+    }
+
+    let mut expected = sums_text.and_then(|txt| parse_checksum(txt, cli_asset));
+    if expected.is_none() {
+        if let Ok(client) = build_download_client(1) {
+            for hit in candidates {
+                let url = format!("{}/SHA256SUMS", hit.base);
+                if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(6)).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(txt) = resp.text().await {
+                            if let Some(sum) = parse_checksum(&txt, cli_asset) {
+                                expected = Some(sum);
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
-        if matched.is_some() {
-            break;
+    }
+    let Some(expected_sum) = expected else {
+        return false;
+    };
+    if let Ok(Ok(sum)) = tokio::task::spawn_blocking({
+        let p = cli_target.clone();
+        move || sha256_file(&p)
+    })
+    .await
+    {
+        if sum.eq_ignore_ascii_case(&expected_sum) {
+            return false;
         }
     }
 
-    let Some((base, expected_sum)) = matched else {
-        return Ok(None);
+    let tmp_cli = desktop_dir.join(format!(".srv-cli-upd-{}", std::process::id()));
+    let (noop_tx, _noop_rx) = mpsc::unbounded_channel();
+    for hit in candidates {
+        let dl_url = format!("{}/{cli_asset}", hit.base);
+        if download_from_url_to_file(
+            &dl_url,
+            &tmp_cli,
+            &hit.label,
+            cli_asset,
+            &hit.release_tag,
+            &noop_tx,
+            cancel,
+        )
+        .await
+        .is_ok()
+        {
+            let ok = tokio::task::spawn_blocking({
+                let tmp = tmp_cli.clone();
+                let target = cli_target.clone();
+                let exp = expected_sum.clone();
+                move || -> Result<()> {
+                    let got = sha256_file(&tmp)?;
+                    if !got.eq_ignore_ascii_case(&exp) {
+                        return Err(anyhow!("cli sha mismatch"));
+                    }
+                    atomic_replace_binary(&tmp, &target, None)
+                }
+            })
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+            if ok {
+                return true;
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_cli);
+    }
+    false
+}
+
+/// Checks GitHub Releases & mirror concurrently, streams download over 4-6 parallel HTTP Range
+/// streams with live progress updates, verifies SHA-256, and atomically replaces the executable.
+pub async fn check_and_apply_self_update_stream(
+    source_pref: UpdateSourcePref,
+    custom_url: String,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<UpdateStatus>,
+) -> UpdateStatus {
+    let Some(asset) = desktop_asset_name() else {
+        return UpdateStatus::Error("Unsupported platform for self-update".into());
     };
-    if current_sum.eq_ignore_ascii_case(&expected_sum) {
-        return Ok(None);
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => std::fs::canonicalize(&p).unwrap_or(p),
+        Err(e) => return UpdateStatus::Error(format!("cannot locate executable: {e}")),
+    };
+    let current_sum = match tokio::task::spawn_blocking({
+        let p = exe.clone();
+        move || sha256_file(&p)
+    })
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return UpdateStatus::Error(format!("cannot hash executable: {e}")),
+        Err(e) => return UpdateStatus::Error(format!("hashing task failed: {e}")),
+    };
+
+    let bases = release_bases(source_pref, &custom_url);
+    let probe_futs: Vec<_> = bases
+        .into_iter()
+        .map(|(label, base)| {
+            tokio::spawn(probe_single_base(label, base, asset.to_string()))
+        })
+        .collect();
+
+    let mut hits = Vec::new();
+    for h in probe_futs {
+        if let Ok(Some(hit)) = h.await {
+            hits.push(hit);
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return UpdateStatus::Idle;
     }
 
-    // Download new binary to a temp file next to the current executable.
-    let dl_url = format!("{base}/{asset}");
-    let resp = client.get(&dl_url).send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("update download HTTP {}", resp.status().as_u16()));
+    let Some((expected_sum, version_tag, sums_text, candidates)) = select_manifest_plan(hits, source_pref) else {
+        return UpdateStatus::Error(
+            "Unable to reach GitHub Releases or mirror (check internet/VPN)".into(),
+        );
+    };
+
+    if is_downgrade(version_tag.as_deref(), app_version()) {
+        return UpdateStatus::UpToDate {
+            latest: version_tag,
+        };
     }
-    let bytes = resp.bytes().await?;
+
+    if current_sum.eq_ignore_ascii_case(&expected_sum) {
+        return UpdateStatus::UpToDate {
+            latest: version_tag,
+        };
+    }
+
+    if let Err(reason) = check_install_writable(&exe) {
+        return UpdateStatus::ManualAction {
+            version: version_tag,
+            message: reason.to_string(),
+            release_url: RELEASE_PAGE_URL.to_string(),
+        };
+    }
 
     let dir = exe
         .parent()
@@ -122,35 +957,86 @@ pub async fn check_and_apply_self_update() -> Result<Option<String>> {
         .unwrap_or_else(|| PathBuf::from("."));
     let tmp_path = dir.join(format!(".srv-desktop-upd-{}", std::process::id()));
 
-    tokio::task::spawn_blocking({
-        let tmp = tmp_path.clone();
-        let target = exe.clone();
-        let expected = expected_sum.clone();
-        move || -> Result<()> {
-            std::fs::write(&tmp, &bytes)?;
-            let got = sha256_file(&tmp)?;
-            if !got.eq_ignore_ascii_case(&expected) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(anyhow!("update SHA-256 mismatch"));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-            }
-            #[cfg(windows)]
-            {
-                let old = target.with_extension("exe.old");
-                let _ = std::fs::remove_file(&old);
-                let _ = std::fs::rename(&target, &old);
-            }
-            std::fs::rename(&tmp, &target)?;
-            Ok(())
-        }
-    })
-    .await??;
+    let mut last_dl_err: Option<String> = None;
+    let mut downloaded = false;
 
-    Ok(Some(asset.to_string()))
+    for hit in &candidates {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return UpdateStatus::Idle;
+        }
+        let dl_url = format!("{}/{asset}", hit.base);
+        match download_from_url_to_file(
+            &dl_url,
+            &tmp_path,
+            &hit.label,
+            asset,
+            &version_tag,
+            &tx,
+            &cancel,
+        )
+        .await
+        {
+            Ok(()) => {
+                let _ = tx.send(UpdateStatus::Verifying {
+                    asset: asset.to_string(),
+                    version: version_tag.clone(),
+                });
+                let verify_res = tokio::task::spawn_blocking({
+                    let tmp = tmp_path.clone();
+                    let target = exe.clone();
+                    let expected = expected_sum.clone();
+                    let ver = version_tag.clone();
+                    move || -> Result<()> {
+                        let got = sha256_file(&tmp)?;
+                        if !got.eq_ignore_ascii_case(&expected) {
+                            return Err(anyhow!("SHA-256 mismatch (got {got:.12}, expected {expected:.12})"));
+                        }
+                        atomic_replace_binary(&tmp, &target, ver.as_deref())
+                    }
+                })
+                .await;
+
+                match verify_res {
+                    Ok(Ok(())) => {
+                        downloaded = true;
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_dl_err = Some(format!("{}: {e}", hit.label));
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                    Err(e) => {
+                        last_dl_err = Some(format!("{}: {e}", hit.label));
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                if cancel.load(Ordering::Relaxed) {
+                    return UpdateStatus::Idle;
+                }
+                last_dl_err = Some(e.to_string());
+            }
+        }
+    }
+
+    if !downloaded {
+        let _ = std::fs::remove_file(&tmp_path);
+        return UpdateStatus::Error(
+            last_dl_err.unwrap_or_else(|| "Download failed from all sources".into()),
+        );
+    }
+
+    let cli_updated =
+        try_update_sibling_cli(&dir, &candidates, sums_text.as_deref(), &cancel).await;
+
+    UpdateStatus::Applied {
+        asset: asset.to_string(),
+        version: version_tag,
+        cli_updated,
+    }
 }
 
 /// Spawns the newly replaced executable and exits the current process cleanly.
@@ -176,5 +1062,217 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert_eq!(parse_checksum(manifest, "missing"), None);
+    }
+
+    #[test]
+    fn parses_semver_extracts_redirect_tag_and_prevents_downgrade() {
+        assert_eq!(parse_semver("v0.8.0"), Some((0, 8, 0)));
+        assert_eq!(parse_semver("0.8.1-rc1"), Some((0, 8, 1)));
+        assert_eq!(
+            extract_release_tag_from_url(
+                "https://github.com/MiracleWeb3/srv/releases/download/v0.8.0/srv-desktop-windows-amd64.exe"
+            )
+            .as_deref(),
+            Some("v0.8.0")
+        );
+        assert!(is_downgrade(Some("v0.8.0"), "0.8.1"));
+        assert!(!is_downgrade(Some("v0.8.1"), "0.8.0"));
+        assert!(!is_downgrade(Some("v0.8.0"), "0.8.0"));
+        assert!(!is_downgrade(Some("latest"), "0.8.0"));
+    }
+
+    #[test]
+    fn selects_mirror_when_matching_and_ignores_stale_mirror() {
+        let fresh_sum = "a".repeat(64);
+        let stale_sum = "b".repeat(64);
+
+        // Mirror synced with GitHub: Auto picks Mirror first for speed, keeps GitHub fallback.
+        let hits = vec![
+            ManifestHit {
+                label: "GitHub".into(),
+                base: DEFAULT_GITHUB_BASE.into(),
+                expected_sum: fresh_sum.clone(),
+                release_tag: Some("v0.8.1".into()),
+                all_sums_text: None,
+            },
+            ManifestHit {
+                label: "Mirror".into(),
+                base: DEFAULT_MIRROR_BASE.into(),
+                expected_sum: fresh_sum.clone(),
+                release_tag: None,
+                all_sums_text: Some("sums".into()),
+            },
+        ];
+        let (sum, ver, _, order) = select_manifest_plan(hits, UpdateSourcePref::Auto).unwrap();
+        assert_eq!(sum, fresh_sum);
+        assert_eq!(ver.as_deref(), Some("v0.8.1"));
+        assert_eq!(order.len(), 2);
+        assert_eq!(order[0].label, "Mirror");
+        assert_eq!(order[1].label, "GitHub");
+
+        // Mirror stale: Auto discards stale mirror and downloads only from GitHub.
+        let hits = vec![
+            ManifestHit {
+                label: "GitHub".into(),
+                base: DEFAULT_GITHUB_BASE.into(),
+                expected_sum: fresh_sum.clone(),
+                release_tag: Some("v0.8.1".into()),
+                all_sums_text: None,
+            },
+            ManifestHit {
+                label: "Mirror".into(),
+                base: DEFAULT_MIRROR_BASE.into(),
+                expected_sum: stale_sum,
+                release_tag: None,
+                all_sums_text: None,
+            },
+        ];
+        let (sum, _, _, order) = select_manifest_plan(hits, UpdateSourcePref::Auto).unwrap();
+        assert_eq!(sum, fresh_sum);
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].label, "GitHub");
+    }
+
+    #[test]
+    fn patches_macos_plist_versions_cleanly() {
+        let src = "<key>CFBundleShortVersionString</key>\n  <string>0.7.0</string>\n<key>CFBundleVersion</key>\n  <string>0.7.0</string>";
+        let p1 = patch_plist_key(src, "CFBundleShortVersionString", "0.8.0");
+        let p2 = patch_plist_key(&p1, "CFBundleVersion", "0.8.0");
+        assert!(p2.contains("<key>CFBundleShortVersionString</key>\n  <string>0.8.0</string>"));
+        assert!(p2.contains("<key>CFBundleVersion</key>\n  <string>0.8.0</string>"));
+    }
+
+    #[test]
+    fn downloads_multistream_range_and_verifies_sha256() {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // > 1 MiB payload to trigger multi-stream Range worker pool.
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..(1_300_000usize))
+                .map(|i| ((i * 31 + 7) % 251) as u8)
+                .collect(),
+        );
+        let expected_sum = hex::encode(Sha256::digest(payload.as_slice()));
+
+        let srv_payload = payload.clone();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = stop_srv.clone();
+        listener.set_nonblocking(true).unwrap();
+        let srv_handle = std::thread::spawn(move || {
+            while !stop_srv_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let data = srv_payload.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 4096];
+                            loop {
+                                let n = match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => n,
+                                };
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let range_hdr = req
+                                    .lines()
+                                    .find_map(|l| {
+                                        let lower = l.to_ascii_lowercase();
+                                        lower
+                                            .strip_prefix("range:")
+                                            .map(|v| v.trim().to_string())
+                                    });
+                                let total = data.len();
+                                if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_string)) {
+                                    let (s, e) = rh.split_once('-').unwrap();
+                                    let start: usize = s.parse().unwrap();
+                                    let end: usize = e.parse().unwrap_or(total - 1).min(total - 1);
+                                    let slice = &data[start..=end];
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                        slice.len()
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes());
+                                    let _ = stream.write_all(slice);
+                                } else {
+                                    let hdr = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes());
+                                    let _ = stream.write_all(&data);
+                                }
+                                let _ = stream.flush();
+                                break;
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("srv-upd-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("srv-desktop-test.bin");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let url = format!("http://{addr}/srv-desktop-test");
+
+        rt.block_on(async {
+            download_from_url_to_file(
+                &url,
+                &out_file,
+                "TestMirror",
+                "srv-desktop-test",
+                &Some("v0.8.0".into()),
+                &tx,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        });
+        drop(tx);
+        let mut saw_progress = false;
+        while let Ok(st) = rx.try_recv() {
+            if matches!(st, UpdateStatus::Downloading { bytes_total, .. } if bytes_total == 1_300_000) {
+                saw_progress = true;
+            }
+        }
+        assert!(saw_progress);
+        assert_eq!(sha256_file(&out_file).unwrap(), expected_sum);
+
+        // Cancelled download returns cleanly without leaving orphaned complete file.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let cancel_file = dir.join("srv-desktop-cancel.bin");
+        let cancel_res = rt.block_on(async {
+            download_from_url_to_file(
+                &url,
+                &cancel_file,
+                "TestMirror",
+                "srv-desktop-test",
+                &None,
+                &tx2,
+                &cancelled,
+            )
+            .await
+        });
+        assert!(cancel_res.is_err());
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

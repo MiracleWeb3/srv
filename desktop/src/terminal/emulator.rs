@@ -4,7 +4,8 @@ use alacritty_terminal::grid::Scroll;
 pub use alacritty_terminal::index::{Column, Line, Point, Side};
 pub use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{cell::Flags, Config as TermConfig, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
+pub use alacritty_terminal::vte::ansi::CursorShape;
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -183,11 +184,16 @@ pub struct TerminalEmulator {
 }
 
 impl TerminalEmulator {
+    #[allow(dead_code)]
     pub fn new(cols: usize, rows: usize) -> Self {
+        Self::new_with_scrollback(cols, rows, 10_000)
+    }
+
+    pub fn new_with_scrollback(cols: usize, rows: usize, scrolling_history: usize) -> Self {
         let cols = cols.clamp(20, 240);
         let rows = rows.clamp(6, 240);
         let cfg = TermConfig {
-            scrolling_history: 10_000,
+            scrolling_history: scrolling_history.clamp(1_000, 50_000),
             ..TermConfig::default()
         };
         let dims = TermDimensions { cols, rows };

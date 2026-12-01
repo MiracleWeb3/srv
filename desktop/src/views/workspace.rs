@@ -5,6 +5,7 @@ use gpui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -23,7 +24,7 @@ use crate::theme;
 use crate::transfer::engine::{
     self as transfer_engine, TransferDir, TransferItem, TransferState, TransferUpdate,
 };
-use crate::updater::{self, UpdateStatus};
+use crate::updater::{self, UpdateSourcePref, UpdateStatus};
 use crate::views::access::{
     self, AccessAction, AccessModalAction, AccessModalState,
 };
@@ -35,7 +36,7 @@ use crate::views::editor_pane::EditorPane;
 use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
 use crate::views::onboard::{self, OnboardState, OnboardTab};
 use crate::views::palette::{self, PaletteAction, PaletteItem, PaletteState};
-use crate::views::settings_view::{self, SettingsAction};
+use crate::views::settings_view::{self, SettingsAction, SettingsTab};
 use crate::views::sidebar::{self, SidebarAction, SidebarProps, SidebarSection};
 use crate::views::terminal_pane::TerminalPane;
 use crate::views::text_input::TextInput;
@@ -221,19 +222,10 @@ impl OpenTab {
     fn apply_settings(&self, s: &DesktopSettings, theme_changed: bool, cx: &mut App) {
         match &self.kind {
             TabKind::Terminal { pane, .. } => pane.update(cx, |p, cx| {
-                p.set_font(px(s.terminal_font_size), s.terminal_font_family.clone(), cx);
-                p.set_predictive_echo(s.predictive_echo, cx);
-                p.set_scroll_speeds(s.terminal_scroll_speed, s.tui_wheel_sensitivity);
-                if theme_changed {
-                    p.refresh_theme(cx);
-                }
+                p.apply_settings(s, theme_changed, cx);
             }),
             TabKind::Editor { pane, .. } => pane.update(cx, |p, cx| {
-                p.set_font(px(s.editor_font_size), s.editor_font_family.clone(), cx);
-                p.set_scroll_speed(s.editor_scroll_speed);
-                if theme_changed {
-                    cx.notify();
-                }
+                p.apply_settings(s, theme_changed, cx);
             }),
         }
     }
@@ -303,11 +295,15 @@ pub struct Workspace {
     split_open: bool,
     settings: DesktopSettings,
     settings_path: PathBuf,
+    settings_tab: SettingsTab,
+    settings_download_input: Entity<TextInput>,
+    settings_mirror_input: Entity<TextInput>,
     transfers: Vec<TransferItem>,
     next_transfer_id: u64,
     transfer_tx: mpsc::UnboundedSender<TransferUpdate>,
     transfers_open: bool,
     update_status: UpdateStatus,
+    update_cancel: Option<Arc<AtomicBool>>,
 
     composer_open: bool,
     composer_input: Entity<TextInput>,
@@ -483,6 +479,48 @@ impl Workspace {
         let settings_path = settings::default_path();
         let desktop_settings = settings::load_or_default(&settings_path);
         theme::apply_settings(&desktop_settings);
+
+        let ws_dl_sub = cx.entity().clone();
+        let ws_dl_esc = cx.entity().clone();
+        let initial_dl = desktop_settings.download_dir.clone();
+        let settings_download_input = cx.new(|cx| {
+            let mut ti = TextInput::new("~/Downloads", cx)
+                .with_monospace(true)
+                .on_submit(move |_, w, cx| {
+                    ws_dl_sub.update(cx, |ws, cx| {
+                        ws.handle_settings_action(SettingsAction::ApplyDownloadDir, w, cx);
+                    });
+                })
+                .on_escape(move |w, cx| {
+                    ws_dl_esc.update(cx, |ws, cx| {
+                        ws.root_focus.focus(w);
+                        cx.notify();
+                    });
+                });
+            ti.set_value(initial_dl, cx);
+            ti
+        });
+
+        let ws_mir_sub = cx.entity().clone();
+        let ws_mir_esc = cx.entity().clone();
+        let initial_mir = desktop_settings.custom_release_url.clone();
+        let settings_mirror_input = cx.new(|cx| {
+            let mut ti = TextInput::new("https://get.95.133.236.222.sslip.io", cx)
+                .with_monospace(true)
+                .on_submit(move |_, w, cx| {
+                    ws_mir_sub.update(cx, |ws, cx| {
+                        ws.handle_settings_action(SettingsAction::ApplyCustomReleaseUrl, w, cx);
+                    });
+                })
+                .on_escape(move |w, cx| {
+                    ws_mir_esc.update(cx, |ws, cx| {
+                        ws.root_focus.focus(w);
+                        cx.notify();
+                    });
+                });
+            ti.set_value(initial_mir, cx);
+            ti
+        });
         let (transfer_tx, mut transfer_rx) = mpsc::unbounded_channel::<TransferUpdate>();
         let groups = if desktop_settings.swap_blocks {
             [PaneGroup::new(GroupRole::Agent), PaneGroup::new(GroupRole::Code)]
@@ -515,11 +553,15 @@ impl Workspace {
             split_open: false,
             settings: desktop_settings,
             settings_path,
+            settings_tab: SettingsTab::All,
+            settings_download_input,
+            settings_mirror_input,
             transfers: Vec::new(),
             next_transfer_id: 1,
             transfer_tx,
             transfers_open: false,
             update_status: UpdateStatus::Idle,
+            update_cancel: None,
             composer_open: false,
             composer_input,
             file_tree: FileTreeState::default(),
@@ -702,8 +744,10 @@ impl Workspace {
                                         )
                                     }),
                                 );
-                                for wev in waiting_events {
-                                    notifications::send_desktop_notification(&wev);
+                                if ws.settings.notify_on_waiting {
+                                    for wev in waiting_events {
+                                        notifications::send_desktop_notification(&wev);
+                                    }
                                 }
 
                                 // Update metadata in open panes and remove tabs whose session closed on server.
@@ -754,7 +798,8 @@ impl Workspace {
                                         .unwrap_or(true);
 
                                 // Auto-open the first live session ONCE per server connection (never reopen closed last tab).
-                                let can_auto_open = ev_host == ws.active_server
+                                let can_auto_open = ws.settings.auto_open_session
+                                    && ev_host == ws.active_server
                                     && !ws.auto_opened_servers.contains(&ev_host)
                                     && ws.total_tabs() == 0;
                                 let first_live = list
@@ -985,10 +1030,22 @@ impl Workspace {
         cx.notify();
     }
 
-    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+    fn set_view_mode(
+        &mut self,
+        mode: ViewMode,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if self.view_mode != mode {
             self.view_mode = mode;
             self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+        }
+        if let Some(w) = window {
+            if mode == ViewMode::Terminal {
+                self.restore_focus(w, cx);
+            } else {
+                self.root_focus.focus(w);
+            }
         }
         cx.notify();
     }
@@ -1091,7 +1148,13 @@ impl Workspace {
     }
 
     fn default_selected_agent(&self, server_host: &str) -> String {
-        self.available_agents(server_host)
+        let avail = self.available_agents(server_host);
+        if self.settings.default_agent != "auto"
+            && avail.iter().any(|(id, _)| id == &self.settings.default_agent)
+        {
+            return self.settings.default_agent.clone();
+        }
+        avail
             .into_iter()
             .next()
             .map(|(id, _)| id)
@@ -1174,18 +1237,14 @@ impl Workspace {
         };
         let rt_handle = self.rt.handle().clone();
         let host = server_host.to_string();
-        let font_sz = px(self.settings.editor_font_size);
-        let font_fam = self.settings.editor_font_family.clone();
-        let ed_scroll = self.settings.editor_scroll_speed;
+        let settings_snap = self.settings.clone();
         let pane = cx.new(|cx| {
             let mut ep = EditorPane::new(
                 host.clone(),
                 path.clone(),
                 client,
                 rt_handle,
-                font_sz,
-                font_fam,
-                ed_scroll,
+                &settings_snap,
                 cx,
             );
             if let Some(ln) = line_1based {
@@ -1310,16 +1369,41 @@ impl Workspace {
         self.save_and_apply_settings(cx);
     }
 
-    fn handle_settings_action(&mut self, act: SettingsAction, cx: &mut Context<Self>) {
+    fn handle_settings_action(
+        &mut self,
+        act: SettingsAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match act {
+            SettingsAction::SelectTab(tab) => {
+                self.settings_tab = tab;
+                cx.notify();
+                return;
+            }
             SettingsAction::SetTheme(t) => self.settings.theme = t,
             SettingsAction::UiScaleDelta(d) => self.settings.ui_scale += d,
             SettingsAction::UiScaleReset => self.settings.ui_scale = 0.92,
             SettingsAction::TerminalSizeDelta(d) => self.settings.terminal_font_size += d,
             SettingsAction::EditorSizeDelta(d) => self.settings.editor_font_size += d,
+            SettingsAction::TerminalLineHeightDelta(d) => self.settings.terminal_line_height += d,
+            SettingsAction::TerminalLineHeightReset => self.settings.terminal_line_height = 1.30,
+            SettingsAction::EditorLineHeightDelta(d) => self.settings.editor_line_height += d,
+            SettingsAction::EditorLineHeightReset => self.settings.editor_line_height = 1.42,
             SettingsAction::SetTerminalFont(f) => self.settings.terminal_font_family = f,
             SettingsAction::SetEditorFont(f) => self.settings.editor_font_family = f,
             SettingsAction::SetUiFont(f) => self.settings.ui_font_family = f,
+            SettingsAction::SetTerminalCursorShape(shape) => {
+                self.settings.terminal_cursor_shape = shape;
+            }
+            SettingsAction::SetTerminalScrollback(lines) => {
+                self.settings.terminal_scrollback = lines;
+                self.show_toast(
+                    format!("Scrollback set to {lines} lines (applies to new tabs)"),
+                    false,
+                    cx,
+                );
+            }
             SettingsAction::ToggleShowFilesInExplorer => {
                 self.settings.show_files_in_explorer = !self.settings.show_files_in_explorer;
                 if self.settings.show_files_in_explorer && self.file_tree.root_path.is_empty() {
@@ -1327,9 +1411,31 @@ impl Workspace {
                     self.load_tree_root(&host, "~", cx);
                 }
             }
+            SettingsAction::ToggleAutoOpenSession => {
+                self.settings.auto_open_session = !self.settings.auto_open_session;
+            }
+            SettingsAction::ToggleSidebarRight => {
+                self.settings.sidebar_right = !self.settings.sidebar_right;
+            }
+            SettingsAction::ToggleSwapBlocks => {
+                self.swap_blocks(cx);
+                return;
+            }
+            SettingsAction::ToggleFollowAgentCode => {
+                self.settings.follow_agent_code = !self.settings.follow_agent_code;
+                self.sync_dir_activity_watch(cx);
+            }
+            SettingsAction::SetDefaultAgent(a) => self.settings.default_agent = a,
             SettingsAction::TogglePredictiveEcho => {
                 self.settings.predictive_echo = !self.settings.predictive_echo;
             }
+            SettingsAction::ToggleCopyOnSelect => {
+                self.settings.copy_on_select = !self.settings.copy_on_select;
+            }
+            SettingsAction::ToggleNotifyOnWaiting => {
+                self.settings.notify_on_waiting = !self.settings.notify_on_waiting;
+            }
+            SettingsAction::SetEditorTabSize(n) => self.settings.editor_tab_size = n,
             SettingsAction::TerminalScrollDelta(d) => self.settings.terminal_scroll_speed += d,
             SettingsAction::TerminalScrollReset => self.settings.terminal_scroll_speed = 1.0,
             SettingsAction::TuiWheelDelta(d) => self.settings.tui_wheel_sensitivity += d,
@@ -1341,11 +1447,36 @@ impl Workspace {
             SettingsAction::ToggleQuicP2P => {
                 self.settings.transfer_quic_p2p = !self.settings.transfer_quic_p2p;
             }
+            SettingsAction::ApplyDownloadDir => {
+                let val = self.settings_download_input.read(cx).value.trim().to_string();
+                if !val.is_empty() {
+                    self.settings.download_dir = val;
+                    self.root_focus.focus(window);
+                    self.show_toast("Saved download folder", false, cx);
+                }
+            }
+            SettingsAction::SetDownloadDirPreset(dir) => {
+                self.settings.download_dir = dir.clone();
+                self.settings_download_input
+                    .update(cx, |i, cx| i.set_value(dir, cx));
+                self.root_focus.focus(window);
+            }
+            SettingsAction::SetUpdateSource(src) => self.settings.update_source = src,
+            SettingsAction::ApplyCustomReleaseUrl => {
+                let val = self.settings_mirror_input.read(cx).value.trim().to_string();
+                self.settings.custom_release_url = val;
+                self.root_focus.focus(window);
+                self.show_toast("Saved custom update URL", false, cx);
+            }
             SettingsAction::ToggleAutoUpdate => {
                 self.settings.auto_update = !self.settings.auto_update;
             }
             SettingsAction::CheckForUpdates => {
                 self.check_for_updates(cx);
+                return;
+            }
+            SettingsAction::CancelUpdate => {
+                self.cancel_update(cx);
                 return;
             }
             SettingsAction::RestartForUpdate => {
@@ -1355,8 +1486,35 @@ impl Workspace {
                 }
                 return;
             }
+            SettingsAction::CopyManualUpdateCmd => {
+                self.copy_to_clipboard("update command", updater::manual_update_command(), cx);
+                return;
+            }
+            SettingsAction::OpenReleasesPage => {
+                cx.open_url(updater::RELEASE_PAGE_URL);
+                return;
+            }
+            SettingsAction::CopyConfigPath => {
+                let p = self.settings_path.display().to_string();
+                self.copy_to_clipboard("settings path", &p, cx);
+                return;
+            }
+            SettingsAction::ResetDefaults => {
+                let usage = std::mem::take(&mut self.settings.agent_usage);
+                self.settings = DesktopSettings::default();
+                self.settings.agent_usage = usage;
+                let dl = self.settings.download_dir.clone();
+                let mir = self.settings.custom_release_url.clone();
+                self.settings_download_input
+                    .update(cx, |i, cx| i.set_value(dl, cx));
+                self.settings_mirror_input
+                    .update(cx, |i, cx| i.set_value(mir, cx));
+                self.save_and_apply_settings(cx);
+                self.show_toast("Settings reset to defaults", false, cx);
+                return;
+            }
             SettingsAction::Close => {
-                self.set_view_mode(ViewMode::Terminal, cx);
+                self.set_view_mode(ViewMode::Terminal, Some(window), cx);
                 return;
             }
         }
@@ -1376,10 +1534,8 @@ impl Workspace {
                 let should_check = this
                     .update(cx, |ws, cx| {
                         if ws.settings.auto_update
-                            && !matches!(
-                                ws.update_status,
-                                UpdateStatus::Checking | UpdateStatus::Applied { .. }
-                            )
+                            && !ws.update_status.is_busy()
+                            && !matches!(ws.update_status, UpdateStatus::Applied { .. })
                         {
                             ws.check_for_updates(cx);
                         }
@@ -1397,27 +1553,54 @@ impl Workspace {
         .detach();
     }
 
+    fn cancel_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.update_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if self.update_status.is_busy() {
+            self.update_status = UpdateStatus::Idle;
+            cx.notify();
+        }
+    }
+
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_status, UpdateStatus::Checking) {
+        if self.update_status.is_busy() {
             return;
         }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(cancel.clone());
         self.update_status = UpdateStatus::Checking;
         cx.notify();
-        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        let pref = UpdateSourcePref::from_str(&self.settings.update_source);
+        let custom_url = self.settings.custom_release_url.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<UpdateStatus>();
+        let tx_task = tx.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(updater::check_and_apply_self_update().await);
+            let final_status =
+                updater::check_and_apply_self_update_stream(pref, custom_url, cancel, tx_task.clone())
+                    .await;
+            let _ = tx_task.send(final_status);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |ws, cx| {
-                    ws.update_status = match res {
-                        Ok(Some(asset)) => UpdateStatus::Applied { asset },
-                        Ok(None) => UpdateStatus::UpToDate,
-                        Err(e) => UpdateStatus::Error(e.to_string()),
-                    };
+            while let Some(st) = rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    ws.update_status = st;
                     cx.notify();
                 });
+                if alive.is_err() {
+                    return;
+                }
             }
+            // Guarantee Checking/Downloading never gets orphaned if worker task drops tx.
+            let _ = this.update(cx, |ws, cx| {
+                ws.update_cancel = None;
+                if ws.update_status.is_busy() {
+                    ws.update_status =
+                        UpdateStatus::Error("Update check interrupted unexpectedly".into());
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1593,22 +1776,14 @@ impl Workspace {
         let host = server_host.to_string();
         let sid = session.id.clone();
         let dir_for_files = session.dir.clone();
-        let font_sz = px(self.settings.terminal_font_size);
-        let font_fam = self.settings.terminal_font_family.clone();
-        let pred_echo = self.settings.predictive_echo;
-        let term_scroll = self.settings.terminal_scroll_speed;
-        let tui_scroll = self.settings.tui_wheel_sensitivity;
+        let settings_snap = self.settings.clone();
         let pane = cx.new(|cx| {
             TerminalPane::new(
                 host.clone(),
                 session,
                 client,
                 rt_handle,
-                font_sz,
-                font_fam,
-                pred_echo,
-                term_scroll,
-                tui_scroll,
+                &settings_snap,
                 cx,
             )
         });
@@ -1695,18 +1870,14 @@ impl Workspace {
         };
         let rt_handle = self.rt.handle().clone();
         let host = server_host.to_string();
-        let font_sz = px(self.settings.editor_font_size);
-        let font_fam = self.settings.editor_font_family.clone();
-        let ed_scroll = self.settings.editor_scroll_speed;
+        let settings_snap = self.settings.clone();
         let pane = cx.new(|cx| {
             EditorPane::new(
                 host.clone(),
                 path.clone(),
                 client,
                 rt_handle,
-                font_sz,
-                font_fam,
-                ed_scroll,
+                &settings_snap,
                 cx,
             )
         });
@@ -2370,7 +2541,7 @@ impl Workspace {
         match action {
             SidebarAction::SelectServer(host) => {
                 self.active_server = host.clone();
-                self.set_view_mode(ViewMode::Terminal, cx);
+                self.set_view_mode(ViewMode::Terminal, Some(window), cx);
                 if self.settings.show_files_in_explorer {
                     self.file_tree.reset_for_server(&host);
                     let dir = self
@@ -2899,11 +3070,11 @@ impl Workspace {
                     ws.open_new_session_modal(w, cx);
                 });
             }),
-            ContextEntry::item(icons::SHIELD, "Access & Invites", None, move |_, cx| {
+            ContextEntry::item(icons::SHIELD, "Access & Invites", None, move |w, cx| {
                 w3.update(cx, |ws, cx| {
                     ws.access_server = h3.clone();
                     ws.refresh_grants(h3.clone(), cx);
-                    ws.set_view_mode(ViewMode::Access, cx);
+                    ws.set_view_mode(ViewMode::Access, Some(w), cx);
                 });
             }),
             ContextEntry::item(icons::REFRESH, "Refresh Explorer", None, move |_, cx| {
@@ -4132,11 +4303,11 @@ impl Workspace {
             }
             PaletteAction::ToggleAccess => {
                 if self.view_mode == ViewMode::Access {
-                    self.set_view_mode(ViewMode::Terminal, cx);
+                    self.set_view_mode(ViewMode::Terminal, Some(window), cx);
                 } else {
                     self.access_server = self.active_server.clone();
                     self.refresh_grants(self.access_server.clone(), cx);
-                    self.set_view_mode(ViewMode::Access, cx);
+                    self.set_view_mode(ViewMode::Access, Some(window), cx);
                 }
             }
             PaletteAction::ToggleComposer => self.toggle_composer(window, cx),
@@ -4208,6 +4379,10 @@ impl Workspace {
             true
         } else if self.composer_open {
             self.composer_open = false;
+            true
+        } else if self.view_mode != ViewMode::Terminal {
+            self.view_mode = ViewMode::Terminal;
+            self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
             true
         } else {
             false
@@ -4282,7 +4457,7 @@ impl Workspace {
             } else {
                 ViewMode::Settings
             };
-            self.set_view_mode(next, cx);
+            self.set_view_mode(next, Some(window), cx);
             return;
         }
         if (mods.control || mods.platform) && !mods.alt && (key == "=" || key == "+") {
@@ -4427,13 +4602,13 @@ impl Workspace {
                         "Access",
                         "Manage team access, limits, and QR invites",
                         None,
-                        cx.listener(|ws, _, _, cx| {
+                        cx.listener(|ws, _, window, cx| {
                             if ws.view_mode == ViewMode::Access {
-                                ws.set_view_mode(ViewMode::Terminal, cx);
+                                ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
                             } else {
                                 ws.access_server = ws.active_server.clone();
                                 ws.refresh_grants(ws.access_server.clone(), cx);
-                                ws.set_view_mode(ViewMode::Access, cx);
+                                ws.set_view_mode(ViewMode::Access, Some(window), cx);
                             }
                         }),
                     )),
@@ -4564,8 +4739,8 @@ impl Workspace {
                         Some("Ctrl+\\"),
                         icons::SPLIT_HORIZONTAL,
                         self.split_open && !in_access,
-                        cx.listener(|ws, _, _, cx| {
-                            ws.set_view_mode(ViewMode::Terminal, cx);
+                        cx.listener(|ws, _, window, cx| {
+                            ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
                             ws.toggle_split(cx);
                         }),
                     )),
@@ -4620,9 +4795,9 @@ impl Workspace {
                         } else {
                             None
                         },
-                        cx.listener(|ws, _, _, cx| {
+                        cx.listener(|ws, _, window, cx| {
                             if ws.view_mode != ViewMode::Terminal {
-                                ws.set_view_mode(ViewMode::Terminal, cx);
+                                ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
                                 if !ws.sidebar_open {
                                     ws.toggle_sidebar(cx);
                                 }
@@ -4639,8 +4814,8 @@ impl Workspace {
                         !in_access && !in_settings && self.split_open,
                         false,
                         None,
-                        cx.listener(|ws, _, _, cx| {
-                            ws.set_view_mode(ViewMode::Terminal, cx);
+                        cx.listener(|ws, _, window, cx| {
+                            ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
                             ws.toggle_split(cx);
                         }),
                     ))
@@ -4666,13 +4841,13 @@ impl Workspace {
                         } else {
                             None
                         },
-                        cx.listener(|ws, _, _, cx| {
+                        cx.listener(|ws, _, window, cx| {
                             if ws.view_mode == ViewMode::Access {
-                                ws.set_view_mode(ViewMode::Terminal, cx);
+                                ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
                             } else {
                                 ws.access_server = ws.active_server.clone();
                                 ws.refresh_grants(ws.access_server.clone(), cx);
-                                ws.set_view_mode(ViewMode::Access, cx);
+                                ws.set_view_mode(ViewMode::Access, Some(window), cx);
                             }
                         }),
                     )),
@@ -4714,13 +4889,13 @@ impl Workspace {
                         in_settings,
                         true,
                         None,
-                        cx.listener(|ws, _, _, cx| {
+                        cx.listener(|ws, _, window, cx| {
                             let next = if ws.view_mode == ViewMode::Settings {
                                 ViewMode::Terminal
                             } else {
                                 ViewMode::Settings
                             };
-                            ws.set_view_mode(next, cx);
+                            ws.set_view_mode(next, Some(window), cx);
                         }),
                     )),
             )
@@ -6019,19 +6194,48 @@ impl Workspace {
                     .gap(theme::s(2.0))
                     .when_some(
                         match &self.update_status {
-                            UpdateStatus::Applied { .. } => Some("Update ready — Restart"),
+                            UpdateStatus::Applied { version, .. } => Some((
+                                version
+                                    .as_deref()
+                                    .map(|v| format!("Update {v} ready — Restart"))
+                                    .unwrap_or_else(|| "Update ready — Restart".to_string()),
+                                true,
+                            )),
+                            UpdateStatus::Downloading {
+                                bytes_done,
+                                bytes_total,
+                                ..
+                            } => {
+                                let tot = (*bytes_total).max(*bytes_done).max(1);
+                                let pct = (((*bytes_done as f64) / (tot as f64)) * 100.0)
+                                    .round()
+                                    .clamp(0.0, 100.0) as u32;
+                                Some((format!("Updating {pct}%"), false))
+                            }
+                            UpdateStatus::Verifying { .. } => Some(("Verifying update...".into(), false)),
                             _ => None,
                         },
-                        |el, upd_txt| {
+                        |el, (upd_txt, can_restart)| {
                             el.child(
                                 div()
                                     .id("sb-update-btn")
                                     .h_full()
                                     .px(theme::s(8.0))
-                                    .bg(theme::ready_tint())
+                                    .bg(if can_restart {
+                                        theme::ready_tint()
+                                    } else {
+                                        theme::bg_elevated()
+                                    })
                                     .hover(|s| s.bg(theme::bg_elevated()))
                                     .active(|s| s.opacity(0.75))
-                                    .tooltip(tooltip::tip("Restart SRV Desktop to apply update", None))
+                                    .tooltip(tooltip::tip(
+                                        if can_restart {
+                                            "Restart SRV Desktop to apply update"
+                                        } else {
+                                            "View update progress"
+                                        },
+                                        None,
+                                    ))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -6039,18 +6243,27 @@ impl Workspace {
                                     .font_family(theme::mono_font_family())
                                     .text_size(theme::st(10.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::ready())
+                                    .text_color(if can_restart {
+                                        theme::ready()
+                                    } else {
+                                        theme::accent_link()
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|ws, _, _, cx| {
+                                        cx.listener(move |ws, _, window, cx| {
                                             cx.stop_propagation();
-                                            if let Err(e) = updater::restart_self() {
-                                                ws.update_status = UpdateStatus::Error(e.to_string());
-                                                cx.notify();
+                                            if can_restart {
+                                                if let Err(e) = updater::restart_self() {
+                                                    ws.update_status = UpdateStatus::Error(e.to_string());
+                                                    cx.notify();
+                                                }
+                                            } else {
+                                                ws.settings_tab = SettingsTab::Updates;
+                                                ws.set_view_mode(ViewMode::Settings, Some(window), cx);
                                             }
                                         }),
                                     )
-                                    .child(upd_txt),
+                                    .child(SharedString::from(upd_txt)),
                             )
                         },
                     )
@@ -6126,17 +6339,42 @@ impl Workspace {
                             .text_color(theme::ink_secondary())
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|ws, _, _, cx| {
+                                cx.listener(|ws, _, window, cx| {
                                     cx.stop_propagation();
                                     let next = if ws.view_mode == ViewMode::Settings {
                                         ViewMode::Terminal
                                     } else {
                                         ViewMode::Settings
                                     };
-                                    ws.set_view_mode(next, cx);
+                                    ws.set_view_mode(next, Some(window), cx);
                                 }),
                             )
                             .child(SharedString::from(font_label)),
+                    )
+                    .child(
+                        div()
+                            .id("sb-version-btn")
+                            .h_full()
+                            .px(theme::s(6.0))
+                            .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip("App Version & Updates", None))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(10.0))
+                            .text_color(theme::ink_muted())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    ws.settings_tab = SettingsTab::Updates;
+                                    ws.set_view_mode(ViewMode::Settings, Some(window), cx);
+                                }),
+                            )
+                            .child(SharedString::from(format!("v{}", updater::app_version()))),
                     )
                     .when(!telemetry_text.is_empty(), |el| {
                         el.child(
@@ -6899,11 +7137,16 @@ impl Render for Workspace {
         // Main center content: Settings OR Access Control OR Draggable Code + Agent Workbench Stage
         let main_area: AnyElement = if self.view_mode == ViewMode::Settings {
             let es = ws_entity.clone();
+            let agent_choices = self.available_agents(&self.active_server);
             settings_view::render_settings_view(
                 &self.settings,
+                self.settings_tab,
                 &self.update_status,
-                move |act, _, cx| {
-                    es.update(cx, |ws, cx| ws.handle_settings_action(act, cx));
+                &agent_choices,
+                &self.settings_download_input,
+                &self.settings_mirror_input,
+                move |act, w, cx| {
+                    es.update(cx, |ws, cx| ws.handle_settings_action(act, w, cx));
                 },
             )
         } else if self.view_mode == ViewMode::Access {

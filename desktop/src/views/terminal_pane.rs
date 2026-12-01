@@ -1,5 +1,5 @@
 use gpui::{
-    div, prelude::*, App, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
+    div, prelude::*, px, App, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, SharedString, Window,
 };
 use std::cell::RefCell;
@@ -10,13 +10,23 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::client::{NodeClient, SessionInfo, TerminalOutbound, TerminalStreamEvent};
+use crate::settings::DesktopSettings;
 use crate::terminal::clipboard::{self, ClipboardPayload};
 use crate::terminal::element::{RowShapeCache, TerminalElement};
 use crate::terminal::emulator::{
-    self, encode_mouse_button, normalize_hotkey, NetworkLinkStats, PredictionState, SelectionType,
-    Side, TerminalEmulator, TerminalSnapshot,
+    self, encode_mouse_button, normalize_hotkey, CursorShape, NetworkLinkStats, PredictionState,
+    SelectionType, Side, TerminalEmulator, TerminalSnapshot,
 };
 use crate::theme;
+
+fn parse_cursor_shape(raw: &str) -> Option<CursorShape> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "block" => Some(CursorShape::Block),
+        "beam" => Some(CursorShape::Beam),
+        "underline" => Some(CursorShape::Underline),
+        _ => None,
+    }
+}
 
 fn is_code_hint_ext(ext: &str) -> bool {
     matches!(
@@ -144,6 +154,9 @@ pub struct TerminalPane {
     predictive_echo: bool,
     terminal_scroll_speed: f32,
     tui_wheel_sensitivity: f32,
+    line_height_mult: f32,
+    cursor_shape_override: Option<CursorShape>,
+    copy_on_select: bool,
     term_scroll_accum: f32,
     tui_scroll_accum: f32,
     selecting: bool,
@@ -156,22 +169,21 @@ pub struct TerminalPane {
 }
 
 impl TerminalPane {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         server_host: String,
         session: SessionInfo,
         client: NodeClient,
         rt: Handle,
-        font_size: Pixels,
-        font_family: String,
-        predictive_echo: bool,
-        terminal_scroll_speed: f32,
-        tui_wheel_sensitivity: f32,
+        settings: &DesktopSettings,
         cx: &mut Context<Self>,
     ) -> Self {
         let cols = if session.cols >= 20 { session.cols } else { 100 };
         let rows = if session.rows >= 6 { session.rows } else { 32 };
-        let mut emulator = TerminalEmulator::new(cols, rows);
+        let mut emulator = TerminalEmulator::new_with_scrollback(
+            cols,
+            rows,
+            settings.terminal_scrollback,
+        );
         let snapshot = Arc::new(emulator.snapshot());
         let focus_handle = cx.focus_handle();
         let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<(usize, usize)>();
@@ -186,8 +198,8 @@ impl TerminalPane {
             prediction: PredictionState::default(),
             link_stats: NetworkLinkStats::default(),
             row_cache: Rc::new(RefCell::new(RowShapeCache::default())),
-            font_size,
-            font_family,
+            font_size: px(settings.terminal_font_size),
+            font_family: settings.terminal_font_family.clone(),
             out_tx: None,
             connected: false,
             exited: false,
@@ -197,9 +209,12 @@ impl TerminalPane {
             pending_resize: Arc::new(Mutex::new(None)),
             resize_tx,
             pred_sweep_armed: false,
-            predictive_echo,
-            terminal_scroll_speed: terminal_scroll_speed.clamp(0.25, 3.0),
-            tui_wheel_sensitivity: tui_wheel_sensitivity.clamp(0.25, 3.0),
+            predictive_echo: settings.predictive_echo,
+            terminal_scroll_speed: settings.terminal_scroll_speed.clamp(0.25, 3.0),
+            tui_wheel_sensitivity: settings.tui_wheel_sensitivity.clamp(0.25, 3.0),
+            line_height_mult: settings.terminal_line_height.clamp(1.10, 1.60),
+            cursor_shape_override: parse_cursor_shape(&settings.terminal_cursor_shape),
+            copy_on_select: settings.copy_on_select,
             term_scroll_accum: 0.0,
             tui_scroll_accum: 0.0,
             selecting: false,
@@ -324,9 +339,31 @@ impl TerminalPane {
         }
     }
 
-    pub fn set_scroll_speeds(&mut self, terminal_scroll_speed: f32, tui_wheel_sensitivity: f32) {
-        self.terminal_scroll_speed = terminal_scroll_speed.clamp(0.25, 3.0);
-        self.tui_wheel_sensitivity = tui_wheel_sensitivity.clamp(0.25, 3.0);
+    pub fn apply_settings(
+        &mut self,
+        s: &DesktopSettings,
+        theme_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_font(px(s.terminal_font_size), s.terminal_font_family.clone(), cx);
+        self.set_predictive_echo(s.predictive_echo, cx);
+        self.terminal_scroll_speed = s.terminal_scroll_speed.clamp(0.25, 3.0);
+        self.tui_wheel_sensitivity = s.tui_wheel_sensitivity.clamp(0.25, 3.0);
+        let next_lh = s.terminal_line_height.clamp(1.10, 1.60);
+        if (self.line_height_mult - next_lh).abs() > 0.001 {
+            self.line_height_mult = next_lh;
+            self.row_cache.borrow_mut().invalidate();
+            cx.notify();
+        }
+        let next_cur = parse_cursor_shape(&s.terminal_cursor_shape);
+        if self.cursor_shape_override != next_cur {
+            self.cursor_shape_override = next_cur;
+            cx.notify();
+        }
+        self.copy_on_select = s.copy_on_select;
+        if theme_changed {
+            self.refresh_theme(cx);
+        }
     }
 
     fn arm_prediction_sweep(&mut self, cx: &mut Context<Self>) {
@@ -1025,6 +1062,8 @@ impl Render for TerminalPane {
             self.prediction.clone(),
             self.link_stats.srtt_ms(),
             self.font_size,
+            self.line_height_mult,
+            self.cursor_shape_override,
             self.font_family.clone(),
             self.row_cache.clone(),
             focused,
@@ -1150,6 +1189,8 @@ impl Render for TerminalPane {
                         if ev.click_count <= 1 && this.last_mouse_cell == Some((col, row)) && !this.emulator.has_selection() {
                             this.emulator.clear_selection();
                             this.snapshot = Arc::new(this.emulator.snapshot());
+                        } else if this.copy_on_select && this.emulator.has_selection() {
+                            this.copy_selection(cx);
                         }
                         cx.notify();
                     } else if let Some((btn, _, _)) = this.mouse_button_down.take() {

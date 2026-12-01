@@ -10,18 +10,28 @@ use tokio::sync::mpsc;
 
 use crate::client::{FilePreview, FileWatchEvent, NodeClient};
 use crate::icons;
+use crate::settings::DesktopSettings;
 use crate::terminal::{clipboard, emulator::normalize_hotkey};
 use crate::theme;
 use crate::views::drag::EmptyDrag;
 
+fn tab_spaces(tab_size: usize) -> &'static str {
+    match tab_size {
+        2 => "  ",
+        8 => "        ",
+        _ => "    ",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DragEditorScrollX;
 
-fn expanded_visual_col(line: &str, char_col: usize) -> usize {
+fn expanded_visual_col(line: &str, char_col: usize, tab_size: usize) -> usize {
+    let tw = tab_size.clamp(2, 8);
     let mut col = 0usize;
     for ch in line.chars().take(char_col) {
         if ch == '\t' {
-            col += 4;
+            col += tw;
         } else {
             col += 1;
         }
@@ -29,15 +39,17 @@ fn expanded_visual_col(line: &str, char_col: usize) -> usize {
     col
 }
 
-fn expanded_line_len(line: &str) -> usize {
-    line.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+fn expanded_line_len(line: &str, tab_size: usize) -> usize {
+    let tw = tab_size.clamp(2, 8);
+    line.chars().map(|c| if c == '\t' { tw } else { 1 }).sum()
 }
 
-fn visual_col_to_char_col(line: &str, target_vis_col: usize) -> usize {
+fn visual_col_to_char_col(line: &str, target_vis_col: usize, tab_size: usize) -> usize {
+    let tw = tab_size.clamp(2, 8);
     let mut vis = 0usize;
     let mut chars = 0usize;
     for ch in line.chars() {
-        let w = if ch == '\t' { 4 } else { 1 };
+        let w = if ch == '\t' { tw } else { 1 };
         if vis + w > target_vis_col {
             break;
         }
@@ -427,21 +439,20 @@ pub struct EditorPane {
     pub font_size: Pixels,
     pub font_family: String,
     editor_scroll_speed: f32,
+    line_height_mult: f32,
+    tab_size: usize,
     pub status_toast: Option<(String, bool)>,
     pub focus_handle: FocusHandle,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
 }
 
 impl EditorPane {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         server_host: String,
         path: String,
         client: NodeClient,
         rt: Handle,
-        font_size: Pixels,
-        font_family: String,
-        editor_scroll_speed: f32,
+        settings: &DesktopSettings,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -485,9 +496,11 @@ impl EditorPane {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_idx: 0,
-            font_size,
-            font_family,
-            editor_scroll_speed: editor_scroll_speed.clamp(0.25, 3.0),
+            font_size: px(settings.editor_font_size),
+            font_family: settings.editor_font_family.clone(),
+            editor_scroll_speed: settings.editor_scroll_speed.clamp(0.25, 3.0),
+            line_height_mult: settings.editor_line_height.clamp(1.15, 1.80),
+            tab_size: settings.editor_tab_size.clamp(2, 8),
             status_toast: None,
             focus_handle,
             on_context_menu: None,
@@ -496,8 +509,24 @@ impl EditorPane {
         pane
     }
 
-    pub fn set_scroll_speed(&mut self, speed: f32) {
-        self.editor_scroll_speed = speed.clamp(0.25, 3.0);
+    pub fn apply_settings(&mut self, s: &DesktopSettings, theme_changed: bool, cx: &mut Context<Self>) {
+        self.set_font(px(s.editor_font_size), s.editor_font_family.clone(), cx);
+        self.editor_scroll_speed = s.editor_scroll_speed.clamp(0.25, 3.0);
+        let next_lh = s.editor_line_height.clamp(1.15, 1.80);
+        let next_ts = s.editor_tab_size.clamp(2, 8);
+        let mut dirty_ui = theme_changed;
+        if (self.line_height_mult - next_lh).abs() > 0.001 {
+            self.line_height_mult = next_lh;
+            dirty_ui = true;
+        }
+        if self.tab_size != next_ts {
+            self.tab_size = next_ts;
+            self.recompute_max_line_cols();
+            dirty_ui = true;
+        }
+        if dirty_ui {
+            cx.notify();
+        }
     }
 
     pub fn set_on_context_menu(
@@ -914,10 +943,11 @@ impl EditorPane {
     }
 
     fn recompute_max_line_cols(&mut self) {
+        let tw = self.tab_size;
         self.max_line_cols = self
             .lines
             .iter()
-            .map(|l| expanded_line_len(l))
+            .map(|l| expanded_line_len(l, tw))
             .max()
             .unwrap_or(0);
         let max_x = self.max_scroll_x();
@@ -936,10 +966,11 @@ impl EditorPane {
     }
 
     fn ensure_col_visible_x(&mut self, line_idx: usize, char_col: usize) {
+        let tw = self.tab_size;
         let vis_col = self
             .lines
             .get(line_idx)
-            .map(|l| expanded_visual_col(l, char_col))
+            .map(|l| expanded_visual_col(l, char_col, tw))
             .unwrap_or(0);
         let caret_x = vis_col as f32 * self.char_width_px();
         let vp_w = self.code_viewport_width();
@@ -957,9 +988,10 @@ impl EditorPane {
         let cw = self.char_width_px();
         let rel = (f32::from(pos_x) - code_origin_x + self.scroll_x).max(0.0);
         let vis_col = (rel / cw).round() as usize;
+        let tw = self.tab_size;
         self.lines
             .get(line_idx)
-            .map(|l| visual_col_to_char_col(l, vis_col))
+            .map(|l| visual_col_to_char_col(l, vis_col, tw))
             .unwrap_or(0)
     }
 
@@ -971,7 +1003,7 @@ impl EditorPane {
     ) {
         let speed = self.editor_scroll_speed.clamp(0.25, 3.0);
         let step_px = self.char_width_px() * 4.5;
-        let row_h = (f32::from(self.font_size) * 1.48).round().max(14.0);
+        let row_h = (f32::from(self.font_size) * self.line_height_mult).round().max(14.0);
         let (dx_px, dy_px, dy_vert_px) = match event.delta {
             ScrollDelta::Lines(pt) => (pt.x * step_px, pt.y * step_px, pt.y * row_h),
             ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y), f32::from(pt.y)),
@@ -1366,7 +1398,7 @@ impl EditorPane {
                 let indent = if file_extension(&self.path) == "go" {
                     "\t"
                 } else {
-                    "    "
+                    tab_spaces(self.tab_size)
                 };
                 let b_idx = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
                 self.lines[self.cursor_line].insert_str(b_idx, indent);
@@ -1418,7 +1450,9 @@ impl Render for EditorPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
         let line_count = self.lines.len();
-        let line_h = px((f32::from(self.font_size) * 1.42).round().max(14.0));
+        let tw = self.tab_size;
+        let ts = tab_spaces(tw);
+        let line_h = px((f32::from(self.font_size) * self.line_height_mult).round().max(14.0));
         let font_sz = self.font_size;
         let font_fam: SharedString = self.font_family.clone().into();
         let ext = file_extension(&self.path).to_string();
@@ -1675,7 +1709,7 @@ impl Render for EditorPane {
                                 }
                             };
 
-                            let display_line = line_text.replace('\t', "    ");
+                            let display_line = line_text.replace('\t', ts);
                             let tokens = tokenize_line(&display_line, &ext);
                             let ent = entity.clone();
                             let ent_move = entity.clone();
@@ -1691,8 +1725,8 @@ impl Render for EditorPane {
                                 } else {
                                     line_text.chars().count().max(1)
                                 };
-                                let v0 = expanded_visual_col(line_text, c0);
-                                let mut v1 = expanded_visual_col(line_text, c1);
+                                let v0 = expanded_visual_col(line_text, c0, tw);
+                                let mut v1 = expanded_visual_col(line_text, c1, tw);
                                 if idx < el {
                                     v1 = v1.max(v0 + 1);
                                 }
@@ -1716,8 +1750,8 @@ impl Render for EditorPane {
                                     .unwrap_or(0)
                                     .min(line_text.chars().count());
                                 let byte_pos = Self::char_to_byte(line_text, acol);
-                                let left_str = line_text[..byte_pos].replace('\t', "    ");
-                                let right_str = line_text[byte_pos..].replace('\t', "    ");
+                                let left_str = line_text[..byte_pos].replace('\t', ts);
+                                let right_str = line_text[byte_pos..].replace('\t', ts);
                                 if !left_str.is_empty() {
                                     for (seg, col) in tokenize_line(&left_str, &ext) {
                                         line_content = line_content
@@ -1751,8 +1785,8 @@ impl Render for EditorPane {
                             } else if is_cur && focused {
                                 // Show exact caret marker on the active editing line.
                                 let byte_pos = Self::char_to_byte(line_text, cur_col);
-                                let left_str = line_text[..byte_pos].replace('\t', "    ");
-                                let right_str = line_text[byte_pos..].replace('\t', "    ");
+                                let left_str = line_text[..byte_pos].replace('\t', ts);
+                                let right_str = line_text[byte_pos..].replace('\t', ts);
                                 for (seg, col) in tokenize_line(&left_str, &ext) {
                                     if !left_str.is_empty() {
                                         line_content = line_content
@@ -2058,8 +2092,8 @@ mod tests {
 
     #[test]
     fn horizontal_scroll_clamps_and_follows_cursor() {
-        assert_eq!(expanded_line_len("\tabc"), 7);
-        assert_eq!(expanded_visual_col("\tabc", 2), 5);
+        assert_eq!(expanded_line_len("\tabc", 4), 7);
+        assert_eq!(expanded_visual_col("\tabc", 2, 4), 5);
         // Caret moving right past viewport advances scroll_x
         let s1 = clamp_scroll_x_for_cursor(0.0, 480.0, 300.0, 600.0);
         assert!((s1 - 204.0).abs() < 0.01);
@@ -2073,7 +2107,7 @@ mod tests {
 
     #[test]
     fn visual_col_and_first_diff_col_helpers() {
-        assert_eq!(visual_col_to_char_col("\tabc", 5), 2);
+        assert_eq!(visual_col_to_char_col("\tabc", 5, 4), 2);
         assert_eq!(first_diff_col("let x = 1;", "let x = 25;"), 8);
         assert_eq!(first_diff_col("same", "same"), 4);
     }

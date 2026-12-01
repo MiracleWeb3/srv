@@ -31,6 +31,7 @@ struct SelSpan {
 #[derive(Default)]
 pub struct RowShapeCache {
     font_size_bits: u32,
+    line_height_bits: u32,
     font_family: String,
     cell_width: Pixels,
     line_height: Pixels,
@@ -44,6 +45,7 @@ pub struct RowShapeCache {
 impl RowShapeCache {
     pub fn invalidate(&mut self) {
         self.font_size_bits = 0;
+        self.line_height_bits = 0;
         self.font_family.clear();
         self.by_hash.clear();
     }
@@ -131,6 +133,8 @@ pub struct TerminalElement {
     prediction: PredictionState,
     srtt_ms: Option<u32>,
     font_size: Pixels,
+    line_height_mult: f32,
+    cursor_shape_override: Option<CursorShape>,
     font_family: String,
     row_cache: Rc<RefCell<RowShapeCache>>,
     focused: bool,
@@ -145,6 +149,8 @@ impl TerminalElement {
         prediction: PredictionState,
         srtt_ms: Option<u32>,
         font_size: Pixels,
+        line_height_mult: f32,
+        cursor_shape_override: Option<CursorShape>,
         font_family: String,
         row_cache: Rc<RefCell<RowShapeCache>>,
         focused: bool,
@@ -156,6 +162,8 @@ impl TerminalElement {
             prediction,
             srtt_ms,
             font_size,
+            line_height_mult: line_height_mult.clamp(1.10, 1.60),
+            cursor_shape_override,
             font_family,
             row_cache,
             focused,
@@ -211,6 +219,7 @@ impl Element for TerminalElement {
         let pad_x = px(8.0);
         let pad_y = px(6.0);
         let font_bits = f32::from(self.font_size).to_bits();
+        let lh_bits = self.line_height_mult.to_bits();
 
         let mut cache = self.row_cache.borrow_mut();
         cache.frame_gen = cache.frame_gen.wrapping_add(1);
@@ -218,7 +227,10 @@ impl Element for TerminalElement {
         cache.last_bounds = bounds;
         cache.last_pad_x = pad_x;
         cache.last_pad_y = pad_y;
-        if cache.font_size_bits != font_bits || cache.font_family != self.font_family {
+        if cache.font_size_bits != font_bits
+            || cache.line_height_bits != lh_bits
+            || cache.font_family != self.font_family
+        {
             let base_font = theme::mono_font_with_family(&self.font_family, false, false);
             let sample = "MMMMMMMMMM";
             let sample_run = TextRun {
@@ -236,8 +248,10 @@ impl Element for TerminalElement {
                 None,
             );
             cache.cell_width = (shaped_sample.width / 10.0).max(px(5.0));
-            cache.line_height = px((f32::from(self.font_size) * 1.30).round().max(11.0));
+            cache.line_height =
+                px((f32::from(self.font_size) * self.line_height_mult).round().max(11.0));
             cache.font_size_bits = font_bits;
+            cache.line_height_bits = lh_bits;
             cache.font_family = self.font_family.clone();
             cache.by_hash.clear();
         }
@@ -468,8 +482,10 @@ impl Element for TerminalElement {
             let draw_row = virt_pred_row.unwrap_or(cursor.row);
             let draw_shape = if virt_pred_row.is_some() {
                 CursorShape::Block
+            } else if cursor.shape == CursorShape::Hidden {
+                CursorShape::Hidden
             } else {
-                cursor.shape
+                self.cursor_shape_override.unwrap_or(cursor.shape)
             };
             let cx_pos = origin_x + prepaint.cell_width * (prepaint.cursor_col as f32);
             let cy_pos = origin_y + prepaint.line_height * (draw_row as f32);
