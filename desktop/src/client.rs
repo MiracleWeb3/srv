@@ -986,6 +986,34 @@ impl NodeClient {
         Ok((size, mod_time))
     }
 
+    /// Reads a remote file directly into memory for in-app File View previews (images, SVGs)
+    /// without writing temporary downloads to the user's PC.
+    pub async fn read_file_bytes(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let mut url = Url::parse(&self.url("/api/files/download"))?;
+        url.query_pairs_mut().append_pair("path", path);
+        let resp = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes {
+                return Err(anyhow!(
+                    "File too large for inline preview ({:.1} MB > {:.0} MB limit)",
+                    len as f64 / (1024.0 * 1024.0),
+                    max_bytes as f64 / (1024.0 * 1024.0)
+                ));
+            }
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(anyhow!("File too large for inline preview"));
+        }
+        Ok(bytes.to_vec())
+    }
+
     pub async fn upload_init(&self, dir: &str, name: &str, size: u64) -> Result<UploadInitResp> {
         #[derive(Serialize)]
         struct Body<'a> {

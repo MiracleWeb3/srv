@@ -864,6 +864,7 @@ fn render_updates_section(
             asset,
             version,
             cli_updated,
+            ..
         } => {
             let ver = version.as_deref().unwrap_or(asset.as_str());
             let cli_note = if *cli_updated { " + CLI updated" } else { "" };
@@ -1050,7 +1051,7 @@ fn render_updates_section(
                                                 cx.stop_propagation();
                                                 cb_check(SettingsAction::CheckForUpdates, w, cx);
                                             })
-                                            .child("Check Now"),
+                                            .child("Check & Update"),
                                     )
                                 }),
                         ),

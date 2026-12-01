@@ -69,6 +69,29 @@ pub struct TerminalLink {
     pub kind: TerminalLinkKind,
     /// Highlight underline spans in 0-based `(row, col_start, col_end_excl)`.
     pub spans: Vec<(usize, usize, usize)>,
+    /// True when the link came from an explicit OSC 8 hyperlink sequence.
+    pub is_osc8: bool,
+    /// True when the cell was already styled with ANSI underline (e.g. TUI file links).
+    pub styled_underline: bool,
+}
+
+impl TerminalLink {
+    pub fn contains_cell(&self, col_1based: usize, row_1based: usize) -> bool {
+        let Some(r) = row_1based.checked_sub(1) else {
+            return false;
+        };
+        let Some(c) = col_1based.checked_sub(1) else {
+            return false;
+        };
+        self.spans
+            .iter()
+            .any(|&(sr, sc, ec)| sr == r && c >= sc && c < ec)
+    }
+
+    /// True when a plain left-click (without Ctrl/Cmd) should open this link directly.
+    pub fn allows_direct_click(&self, mouse_mode: bool) -> bool {
+        !mouse_mode || self.is_osc8 || self.styled_underline
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -131,19 +154,31 @@ impl TerminalSnapshot {
             col_0 -= 1;
         }
 
+        let cell_underlined = row[col_0].style.underline;
+
         if let Some(spans_in_row) = self.row_hyperlinks.get(row_0) {
             if let Some((_, _, uri)) = spans_in_row
                 .iter()
                 .find(|(s, e, _)| col_0 >= *s && col_0 < *e)
             {
+                let mut r_lo = row_0;
+                while r_lo > 0
+                    && row_0 - r_lo < 4
+                    && self.row_hyperlinks[r_lo - 1].iter().any(|(_, _, u)| u == uri)
+                {
+                    r_lo -= 1;
+                }
+                let mut r_hi = row_0;
+                while r_hi + 1 < self.row_hyperlinks.len()
+                    && r_hi - row_0 < 4
+                    && self.row_hyperlinks[r_hi + 1].iter().any(|(_, _, u)| u == uri)
+                {
+                    r_hi += 1;
+                }
                 let mut spans = Vec::new();
-                for (r_idx, r_links) in self.row_hyperlinks.iter().enumerate() {
-                    for (s, e, u) in r_links {
-                        if u == uri
-                            && (r_idx == row_0
-                                || r_idx + 1 == row_0
-                                || r_idx == row_0 + 1)
-                        {
+                for r_idx in r_lo..=r_hi {
+                    for (s, e, u) in &self.row_hyperlinks[r_idx] {
+                        if u == uri {
                             spans.push((r_idx, *s, *e));
                         }
                     }
@@ -154,6 +189,8 @@ impl TerminalSnapshot {
                 return Some(TerminalLink {
                     kind: classify_uri(uri),
                     spans,
+                    is_osc8: true,
+                    styled_underline: cell_underlined,
                 });
             }
         }
@@ -230,6 +267,8 @@ impl TerminalSnapshot {
                 return Some(TerminalLink {
                     kind: classify_uri(&uri),
                     spans,
+                    is_osc8: false,
+                    styled_underline: cell_underlined,
                 });
             }
         }
@@ -246,11 +285,18 @@ impl TerminalSnapshot {
         while s < e && matches!(chars[s], '(' | '[' | '<' | '"' | '\'' | '`') {
             s += 1;
         }
-        while e > s && matches!(chars[e - 1], '"' | '\'' | '`' | '>' | ',' | ';') {
-            e -= 1;
-        }
-        while e > s && matches!(chars[e - 1], ')' | ']') {
-            e -= 1;
+        loop {
+            if e <= s {
+                break;
+            }
+            let last = chars[e - 1];
+            if matches!(last, '"' | '\'' | '`' | '>' | ',' | ';' | ')' | ']' | ':') {
+                e -= 1;
+            } else if last == '.' && !(e >= s + 2 && chars[e - 2] == '.') {
+                e -= 1;
+            } else {
+                break;
+            }
         }
         if e <= s || local_hit < s || local_hit >= e {
             return None;
@@ -267,6 +313,8 @@ impl TerminalSnapshot {
                 line,
             },
             spans,
+            is_osc8: false,
+            styled_underline: cell_underlined,
         })
     }
 }
@@ -284,7 +332,7 @@ fn rows_soft_wrapped(prev_wrapped: bool, prev: &[SnapshotCell], next: &[Snapshot
     if prev_wrapped {
         return true;
     }
-    // TUI frameworks (Ink/Claude) may pre-wrap a long URL via CRLF/cursor positioning without WRAPLINE.
+    // Server VT repaints rows with `\x1b[?7l` (no WRAPLINE) and TUIs may pre-wrap long URLs/paths.
     if matches!(last.c, ')' | ']' | '>' | '"' | '\'' | ',' | ';') {
         return false;
     }
@@ -298,7 +346,14 @@ fn rows_soft_wrapped(prev_wrapped: bool, prev: &[SnapshotCell], next: &[Snapshot
         .rev()
         .map(|c| c.c)
         .collect();
-    tail.contains("http://") || tail.contains("https://")
+    tail.contains("http://")
+        || tail.contains("https://")
+        || tail.contains("file://")
+        || tail.starts_with('/')
+        || tail.starts_with("~/")
+        || tail.starts_with("./")
+        || tail.starts_with("../")
+        || tail.matches('/').count() >= 2
 }
 
 fn trim_url_chars(chars: &[char]) -> usize {
@@ -342,25 +397,72 @@ fn build_spans(chars: &[(char, usize, usize)]) -> Vec<(usize, usize, usize)> {
     spans
 }
 
-fn classify_uri(uri: &str) -> TerminalLinkKind {
-    if uri.starts_with("file://") {
-        let (base, line) = split_hash_line(uri);
-        if let Ok(parsed) = url::Url::parse(base) {
-            if let Ok(local_path) = parsed.to_file_path() {
-                return TerminalLinkKind::File {
-                    path: local_path.to_string_lossy().to_string(),
-                    line,
-                };
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
             }
         }
-        let stripped = base
-            .strip_prefix("file://localhost")
-            .or_else(|| base.strip_prefix("file://"))
-            .unwrap_or(base)
-            .to_string();
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn classify_uri(uri: &str) -> TerminalLinkKind {
+    if uri.starts_with("file://") {
+        let (base, hash_line) = split_hash_line(uri);
+        if let Ok(parsed) = url::Url::parse(base) {
+            let local_host = matches!(parsed.host_str(), None | Some("") | Some("localhost"));
+            let raw_path = if local_host {
+                parsed
+                    .to_file_path()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| percent_decode_path(parsed.path()))
+            } else {
+                // Never let Windows `to_file_path()` turn `file://srv1/root/...` into a UNC path.
+                percent_decode_path(parsed.path())
+            };
+            if hash_line.is_some() {
+                return TerminalLinkKind::File {
+                    path: raw_path,
+                    line: hash_line,
+                };
+            }
+            if let Some((clean_path, colon_line)) = split_path_and_line(&raw_path) {
+                return TerminalLinkKind::File {
+                    path: clean_path,
+                    line: colon_line,
+                };
+            }
+            return TerminalLinkKind::File {
+                path: raw_path,
+                line: None,
+            };
+        }
+        let stripped = percent_decode_path(
+            base.strip_prefix("file://localhost")
+                .or_else(|| base.strip_prefix("file://"))
+                .unwrap_or(base),
+        );
         return TerminalLinkKind::File {
             path: stripped,
-            line,
+            line: hash_line,
         };
     }
     TerminalLinkKind::Url(uri.to_string())
@@ -1958,6 +2060,68 @@ mod tests {
         assert_eq!(
             hit_osc8.kind,
             TerminalLinkKind::Url("https://openai.com/docs".into())
+        );
+        assert!(hit_osc8.is_osc8);
+        assert!(hit_osc8.allows_direct_click(true));
+        assert!(hit_osc8.contains_cell(1, 5));
+        assert!(hit_osc8.contains_cell(11, 5));
+        assert!(!hit_osc8.contains_cell(12, 5));
+    }
+
+    #[test]
+    fn detects_osc8_file_links_underlined_paths_and_wrapped_paths() {
+        let mut emu = TerminalEmulator::new(40, 8);
+        // Row 1: OSC 8 file:// link with line anchor and percent-encoding.
+        emu.feed_bytes(
+            b"Plan: \x1b]8;;file:///root/my%20app/docs/plan.md#L12-L20\x07\x1b[4mdocs/plan.md\x1b[0m\x1b]8;;\x07.\r\n",
+        );
+        // Row 2: Plain underlined relative path ending in period (as rendered by agents).
+        emu.feed_bytes(b"See \x1b[4mdocs/superpowers/plans/p.md\x1b[0m.\r\n");
+        // Row 3-4: Soft-wrapped file path reaching col 40 without WRAPLINE (server VT `\x1b[?7l`).
+        emu.feed_bytes(b"\x1b[?7lopen docs/superpowers/plans/2026-12-01-a\x1b[4;1Hi-hub-cleanup.md.");
+
+        let snap = emu.snapshot();
+        let hit_osc8_file = snap.link_at(10, 1).unwrap();
+        assert!(hit_osc8_file.is_osc8);
+        assert!(hit_osc8_file.styled_underline);
+        assert!(hit_osc8_file.allows_direct_click(true));
+        assert_eq!(
+            hit_osc8_file.kind,
+            TerminalLinkKind::File {
+                path: "/root/my app/docs/plan.md".into(),
+                line: Some(12),
+            }
+        );
+
+        let hit_underlined = snap.link_at(12, 2).unwrap();
+        assert!(!hit_underlined.is_osc8);
+        assert!(hit_underlined.styled_underline);
+        assert!(hit_underlined.allows_direct_click(true));
+        assert_eq!(
+            hit_underlined.kind,
+            TerminalLinkKind::File {
+                path: "docs/superpowers/plans/p.md".into(),
+                line: None,
+            }
+        );
+
+        let hit_wrapped = snap.link_at(4, 4).unwrap();
+        assert_eq!(
+            hit_wrapped.kind,
+            TerminalLinkKind::File {
+                path: "docs/superpowers/plans/2026-12-01-ai-hub-cleanup.md".into(),
+                line: None,
+            }
+        );
+        assert_eq!(hit_wrapped.spans, vec![(2, 5, 40), (3, 0, 16)]);
+
+        // Remote-host file:// URI stays a clean POSIX path (never a Windows UNC path).
+        assert_eq!(
+            classify_uri("file://srv1/root/parserx-work/docs/plan%20v1.md#L7"),
+            TerminalLinkKind::File {
+                path: "/root/parserx-work/docs/plan v1.md".into(),
+                line: Some(7),
+            }
         );
     }
 

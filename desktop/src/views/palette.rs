@@ -24,6 +24,7 @@ pub enum PaletteAction {
     ToggleComposer,
     PasteClipboard,
     OpenOnboard,
+    CheckUpdates,
 }
 
 impl PaletteAction {
@@ -43,6 +44,7 @@ impl PaletteAction {
             PaletteAction::ToggleComposer => icons::LAYOUT_PANEL,
             PaletteAction::PasteClipboard => icons::CLIPPY,
             PaletteAction::OpenOnboard => icons::PLUG,
+            PaletteAction::CheckUpdates => icons::CLOUD_DOWNLOAD,
         }
     }
 }

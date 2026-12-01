@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
-use std::collections::VecDeque;
+use serde::Deserialize;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,8 @@ const MULTI_STREAM_MIN_BYTES: u64 = 1024 * 1024;
 const RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RANGE_WORKERS: usize = 6;
 const CHUNK_RETRIES: usize = 3;
+/// Max time to wait for slower manifest mirrors once the first valid manifest arrives.
+const PROBE_RACE_GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateSourcePref {
@@ -61,6 +64,7 @@ pub enum UpdateStatus {
         asset: String,
         version: Option<String>,
         cli_updated: bool,
+        target_exe: PathBuf,
     },
     ManualAction {
         version: Option<String>,
@@ -200,6 +204,62 @@ pub fn extract_release_tag_from_url(url: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct LatestManifest {
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    assets: HashMap<String, LatestAssetEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LatestAssetEntry {
+    sha256: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    size: u64,
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_release_tag(raw: Option<&str>) -> Option<String> {
+    let clean = raw?.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.starts_with('v') {
+        Some(clean.to_string())
+    } else if parse_semver(clean).is_some() {
+        Some(format!("v{clean}"))
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn parse_latest_manifest_json(
+    text: &str,
+    asset: &str,
+    cli_asset: Option<&str>,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let parsed: LatestManifest = serde_json::from_str(text).ok()?;
+    let entry = parsed.assets.get(asset)?;
+    let sum = entry.sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&sum) {
+        return None;
+    }
+    let tag = normalize_release_tag(parsed.tag.as_deref())
+        .or_else(|| normalize_release_tag(parsed.version.as_deref()));
+    let cli_sum = cli_asset
+        .and_then(|name| parsed.assets.get(name))
+        .map(|e| e.sha256.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_hex(s));
+    Some((sum, tag, cli_sum))
+}
+
 #[derive(Debug, Clone)]
 struct ManifestHit {
     label: String,
@@ -207,6 +267,7 @@ struct ManifestHit {
     expected_sum: String,
     release_tag: Option<String>,
     all_sums_text: Option<String>,
+    cli_expected_sum: Option<String>,
 }
 
 async fn probe_single_base(label: String, base: String, asset: String) -> Option<ManifestHit> {
@@ -229,12 +290,45 @@ async fn probe_single_base(label: String, base: String, asset: String) -> Option
     let client = reqwest::Client::builder()
         .http1_only()
         .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
         .redirect(policy)
         .build()
         .ok()?;
 
+    let cli_name = cli_asset_name().map(|(a, _)| a);
+
+    // Fast path: 1 tiny `latest.json` GET carrying version + all asset SHA-256s.
+    let latest_url = format!("{base}/latest.json");
+    if let Ok(resp) = client.get(&latest_url).send().await {
+        if let Some(tag) = extract_release_tag_from_url(resp.url().as_str()) {
+            if let Ok(mut g) = observed_tag.lock() {
+                if g.is_none() {
+                    *g = Some(tag);
+                }
+            }
+        }
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                if let Some((sum, json_tag, cli_sum)) =
+                    parse_latest_manifest_json(&text, &asset, cli_name)
+                {
+                    let release_tag = json_tag
+                        .or_else(|| observed_tag.lock().ok().and_then(|g| g.clone()));
+                    return Some(ManifestHit {
+                        label,
+                        base,
+                        expected_sum: sum,
+                        release_tag,
+                        all_sums_text: None,
+                        cli_expected_sum: cli_sum,
+                    });
+                }
+            }
+        }
+    }
+
+    // Legacy fallback: `{asset}.sha256` then `SHA256SUMS`.
     let mut expected_sum: Option<String> = None;
     let mut all_sums_text: Option<String> = None;
 
@@ -264,49 +358,81 @@ async fn probe_single_base(label: String, base: String, asset: String) -> Option
 
     let expected_sum = expected_sum?;
     let release_tag = observed_tag.lock().ok().and_then(|g| g.clone());
+    let cli_expected_sum = cli_name
+        .and_then(|name| all_sums_text.as_deref().and_then(|t| parse_checksum(t, name)));
     Some(ManifestHit {
         label,
         base,
         expected_sum,
         release_tag,
         all_sums_text,
+        cli_expected_sum,
     })
 }
 
 fn select_manifest_plan(
     hits: Vec<ManifestHit>,
     pref: UpdateSourcePref,
-) -> Option<(String, Option<String>, Option<String>, Vec<ManifestHit>)> {
+) -> Option<(
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Vec<ManifestHit>,
+)> {
     if hits.is_empty() {
         return None;
     }
 
+    // When multiple sources report semver tags, never let a stale mirror hide a newer release.
+    let newest_semver = hits
+        .iter()
+        .filter_map(|h| h.release_tag.as_deref().and_then(parse_semver))
+        .max();
+    let fresh_hits: Vec<ManifestHit> = if let Some(max_ver) = newest_semver {
+        let filtered: Vec<ManifestHit> = hits
+            .iter()
+            .filter(|h| match h.release_tag.as_deref().and_then(parse_semver) {
+                Some(v) => v == max_ver,
+                None => true,
+            })
+            .cloned()
+            .collect();
+        if filtered.is_empty() { hits } else { filtered }
+    } else {
+        hits
+    };
+
     // Authoritative checksum/tag comes from Custom > GitHub (unless MirrorFirst explicitly chosen).
     let auth = match pref {
-        UpdateSourcePref::MirrorFirst => hits
+        UpdateSourcePref::MirrorFirst => fresh_hits
             .iter()
             .find(|h| h.label == "Custom")
-            .or_else(|| hits.iter().find(|h| h.label == "Mirror"))
-            .or_else(|| hits.first()),
-        UpdateSourcePref::Auto | UpdateSourcePref::GitHubFirst => hits
+            .or_else(|| fresh_hits.iter().find(|h| h.label == "Mirror"))
+            .or_else(|| fresh_hits.first()),
+        UpdateSourcePref::Auto | UpdateSourcePref::GitHubFirst => fresh_hits
             .iter()
             .find(|h| h.label == "Custom")
-            .or_else(|| hits.iter().find(|h| h.label == "GitHub"))
-            .or_else(|| hits.first()),
+            .or_else(|| fresh_hits.iter().find(|h| h.label == "GitHub"))
+            .or_else(|| fresh_hits.first()),
     }?;
 
     let expected_sum = auth.expected_sum.clone();
-    let version_tag = hits
+    let version_tag = auth
+        .release_tag
+        .clone()
+        .or_else(|| fresh_hits.iter().find_map(|h| h.release_tag.clone()));
+    let sums_text = fresh_hits
         .iter()
-        .find_map(|h| h.release_tag.clone())
-        .or_else(|| auth.release_tag.clone());
-    let sums_text = hits
-        .iter()
-        .filter(|h| h.expected_sum == expected_sum)
+        .filter(|h| h.expected_sum.eq_ignore_ascii_case(&expected_sum))
         .find_map(|h| h.all_sums_text.clone());
+    let cli_sum = fresh_hits
+        .iter()
+        .filter(|h| h.expected_sum.eq_ignore_ascii_case(&expected_sum))
+        .find_map(|h| h.cli_expected_sum.clone());
 
     // Download only from sources carrying the exact matching SHA-256.
-    let mut matching: Vec<ManifestHit> = hits
+    let mut matching: Vec<ManifestHit> = fresh_hits
         .into_iter()
         .filter(|h| h.expected_sum.eq_ignore_ascii_case(&expected_sum))
         .collect();
@@ -324,7 +450,7 @@ fn select_manifest_plan(
         },
     });
 
-    Some((expected_sum, version_tag, sums_text, matching))
+    Some((expected_sum, version_tag, sums_text, cli_sum, matching))
 }
 
 fn check_install_writable(target_exe: &Path) -> Result<()> {
@@ -798,6 +924,7 @@ async fn try_update_sibling_cli(
     desktop_dir: &Path,
     candidates: &[ManifestHit],
     sums_text: Option<&str>,
+    precomputed_cli_sum: Option<&str>,
     cancel: &Arc<AtomicBool>,
 ) -> bool {
     let Some((cli_asset, cli_bin_name)) = cli_asset_name() else {
@@ -808,7 +935,9 @@ async fn try_update_sibling_cli(
         return false;
     }
 
-    let mut expected = sums_text.and_then(|txt| parse_checksum(txt, cli_asset));
+    let mut expected = precomputed_cli_sum
+        .map(str::to_string)
+        .or_else(|| sums_text.and_then(|txt| parse_checksum(txt, cli_asset)));
     if expected.is_none() {
         if let Ok(client) = build_download_client(1) {
             for hit in candidates {
@@ -908,24 +1037,57 @@ pub async fn check_and_apply_self_update_stream(
     };
 
     let bases = release_bases(source_pref, &custom_url);
-    let probe_futs: Vec<_> = bases
-        .into_iter()
-        .map(|(label, base)| {
-            tokio::spawn(probe_single_base(label, base, asset.to_string()))
-        })
-        .collect();
+    let total_probes = bases.len();
+    let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<Option<ManifestHit>>();
+    let mut probe_handles = Vec::with_capacity(total_probes);
+    for (label, base) in bases {
+        let ptx = probe_tx.clone();
+        let asset_s = asset.to_string();
+        probe_handles.push(tokio::spawn(async move {
+            let hit = probe_single_base(label, base, asset_s).await;
+            let _ = ptx.send(hit);
+        }));
+    }
+    drop(probe_tx);
 
+    // Collect hits with a bounded grace window after the first valid hit so a blocked
+    // or throttled source (e.g. GitHub without VPN) never stalls the check for 15+ seconds.
     let mut hits = Vec::new();
-    for h in probe_futs {
-        if let Ok(Some(hit)) = h.await {
-            hits.push(hit);
+    let mut finished = 0usize;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+    while finished < total_probes {
+        if cancel.load(Ordering::Relaxed) {
+            break;
         }
+        let next = if let Some(deadline) = grace_deadline {
+            match tokio::time::timeout_at(deadline, probe_rx.recv()).await {
+                Ok(v) => v,
+                Err(_) => break,
+            }
+        } else {
+            probe_rx.recv().await
+        };
+        let Some(opt_hit) = next else {
+            break;
+        };
+        finished += 1;
+        if let Some(hit) = opt_hit {
+            hits.push(hit);
+            if grace_deadline.is_none() && finished < total_probes {
+                grace_deadline = Some(tokio::time::Instant::now() + PROBE_RACE_GRACE);
+            }
+        }
+    }
+    for h in probe_handles {
+        h.abort();
     }
     if cancel.load(Ordering::Relaxed) {
         return UpdateStatus::Idle;
     }
 
-    let Some((expected_sum, version_tag, sums_text, candidates)) = select_manifest_plan(hits, source_pref) else {
+    let Some((expected_sum, version_tag, sums_text, cli_sum, candidates)) =
+        select_manifest_plan(hits, source_pref)
+    else {
         return UpdateStatus::Error(
             "Unable to reach GitHub Releases or mirror (check internet/VPN)".into(),
         );
@@ -1029,21 +1191,72 @@ pub async fn check_and_apply_self_update_stream(
         );
     }
 
-    let cli_updated =
-        try_update_sibling_cli(&dir, &candidates, sums_text.as_deref(), &cancel).await;
+    let cli_updated = try_update_sibling_cli(
+        &dir,
+        &candidates,
+        sums_text.as_deref(),
+        cli_sum.as_deref(),
+        &cancel,
+    )
+    .await;
 
     UpdateStatus::Applied {
         asset: asset.to_string(),
         version: version_tag,
         cli_updated,
+        target_exe: exe,
     }
 }
 
-/// Spawns the newly replaced executable and exits the current process cleanly.
-pub fn restart_self() -> Result<()> {
-    let exe = std::env::current_exe()?;
+/// Cleans up `/proc/self/exe`'s `" (deleted)"` suffix after Linux atomic binary replacement.
+fn normalize_restart_exe(raw: &Path) -> PathBuf {
+    let s = raw.to_string_lossy();
+    if let Some(stripped) = s.strip_suffix(" (deleted)") {
+        PathBuf::from(stripped)
+    } else {
+        raw.to_path_buf()
+    }
+}
+
+/// Detects `<App>.app` root if `exe` lives at `<App>.app/Contents/MacOS/<bin>`.
+#[cfg(any(target_os = "macos", test))]
+fn macos_app_bundle_root(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension().and_then(|s| s.to_str()) != Some("app") {
+        return None;
+    }
+    Some(app_dir.to_path_buf())
+}
+
+/// Spawns the newly replaced executable (or macOS `.app` bundle) and exits cleanly.
+pub fn restart_self(target_exe: Option<&Path>) -> Result<()> {
+    let exe = match target_exe {
+        Some(p) => normalize_restart_exe(p),
+        None => normalize_restart_exe(&std::env::current_exe()?),
+    };
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    std::process::Command::new(exe).args(args).spawn()?;
+
+    #[cfg(target_os = "macos")]
+    if let Some(app_dir) = macos_app_bundle_root(&exe) {
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg("-n").arg(&app_dir);
+        if !args.is_empty() {
+            cmd.arg("--args").args(&args);
+        }
+        if cmd.spawn().is_ok() {
+            std::process::exit(0);
+        }
+    }
+
+    std::process::Command::new(&exe).args(&args).spawn()?;
     std::process::exit(0);
 }
 
@@ -1122,6 +1335,7 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
                 expected_sum: fresh_sum.clone(),
                 release_tag: Some("v0.8.1".into()),
                 all_sums_text: None,
+                cli_expected_sum: None,
             },
             ManifestHit {
                 label: "Mirror".into(),
@@ -1129,9 +1343,10 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
                 expected_sum: fresh_sum.clone(),
                 release_tag: None,
                 all_sums_text: Some("sums".into()),
+                cli_expected_sum: None,
             },
         ];
-        let (sum, ver, _, order) = select_manifest_plan(hits, UpdateSourcePref::Auto).unwrap();
+        let (sum, ver, _, _, order) = select_manifest_plan(hits, UpdateSourcePref::Auto).unwrap();
         assert_eq!(sum, fresh_sum);
         assert_eq!(ver.as_deref(), Some("v0.8.1"));
         assert_eq!(order.len(), 2);
@@ -1144,21 +1359,53 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
                 label: "GitHub".into(),
                 base: DEFAULT_GITHUB_BASE.into(),
                 expected_sum: fresh_sum.clone(),
-                release_tag: Some("v0.8.1".into()),
+                release_tag: Some("v0.8.4".into()),
                 all_sums_text: None,
+                cli_expected_sum: None,
             },
             ManifestHit {
                 label: "Mirror".into(),
                 base: DEFAULT_MIRROR_BASE.into(),
                 expected_sum: stale_sum,
-                release_tag: None,
+                release_tag: Some("v0.8.3".into()),
                 all_sums_text: None,
+                cli_expected_sum: None,
             },
         ];
-        let (sum, _, _, order) = select_manifest_plan(hits, UpdateSourcePref::Auto).unwrap();
+        let (sum, ver, _, _, order) =
+            select_manifest_plan(hits, UpdateSourcePref::MirrorFirst).unwrap();
         assert_eq!(sum, fresh_sum);
+        assert_eq!(ver.as_deref(), Some("v0.8.4"));
         assert_eq!(order.len(), 1);
         assert_eq!(order[0].label, "GitHub");
+    }
+
+    #[test]
+    fn parses_latest_json_manifest_and_restart_paths() {
+        let sum_desk = "a".repeat(64);
+        let sum_cli = "b".repeat(64);
+        let json = format!(
+            r#"{{"tag":"v0.8.4","version":"0.8.4","assets":{{"srv-desktop-linux-amd64":{{"sha256":"{sum_desk}","size":123}},"srv-linux-amd64":{{"sha256":"{sum_cli}","size":45}}}}}}"#
+        );
+        let (desk, tag, cli) =
+            parse_latest_manifest_json(&json, "srv-desktop-linux-amd64", Some("srv-linux-amd64"))
+                .unwrap();
+        assert_eq!(desk, sum_desk);
+        assert_eq!(tag.as_deref(), Some("v0.8.4"));
+        assert_eq!(cli.as_deref(), Some(sum_cli.as_str()));
+
+        assert_eq!(
+            normalize_restart_exe(Path::new("/home/u/.local/bin/srv-desktop (deleted)")),
+            PathBuf::from("/home/u/.local/bin/srv-desktop")
+        );
+        assert_eq!(
+            macos_app_bundle_root(Path::new("/Applications/SRV.app/Contents/MacOS/srv-desktop")),
+            Some(PathBuf::from("/Applications/SRV.app"))
+        );
+        assert_eq!(
+            macos_app_bundle_root(Path::new("/Users/u/.local/bin/srv-desktop")),
+            None
+        );
     }
 
     #[test]

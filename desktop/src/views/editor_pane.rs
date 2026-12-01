@@ -1,10 +1,12 @@
 use gpui::{
-    div, prelude::*, px, uniform_list, App, ClipboardItem, Context, CursorStyle, DragMoveEvent,
-    FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Rgba, ScrollDelta, ScrollStrategy,
-    ScrollWheelEvent, SharedString, UniformListScrollHandle, Window,
+    div, img, prelude::*, px, relative, uniform_list, App, ClipboardItem, Context, CursorStyle,
+    DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, MouseButton,
+    ObjectFit, Pixels, Rgba, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString,
+    UniformListScrollHandle, Window,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
@@ -256,6 +258,30 @@ fn file_extension(path: &str) -> &str {
     }).unwrap_or("")
 }
 
+pub fn image_format_for_path(path: &str) -> Option<ImageFormat> {
+    match file_extension(path).to_ascii_lowercase().as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        "webp" => Some(ImageFormat::Webp),
+        "gif" => Some(ImageFormat::Gif),
+        "bmp" => Some(ImageFormat::Bmp),
+        "tif" | "tiff" => Some(ImageFormat::Tiff),
+        "svg" => Some(ImageFormat::Svg),
+        _ => None,
+    }
+}
+
+fn format_preview_bytes(n: i64) -> String {
+    let b = n.max(0) as f64;
+    if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
 fn is_keyword(word: &str, ext: &str) -> bool {
     match ext {
         "rs" => matches!(
@@ -409,6 +435,13 @@ pub struct EditorPane {
     pub mod_time: i64,
     pub size: i64,
 
+    image_preview: Option<Arc<Image>>,
+    image_loading: bool,
+    image_error: Option<String>,
+    image_loaded_mod: i64,
+    image_zoom: f32,
+    show_image_source: bool,
+
     lines: Vec<String>,
     saved_lines: Vec<String>,
     line_diffs: Vec<LineDiff>,
@@ -427,6 +460,7 @@ pub struct EditorPane {
     selecting: bool,
     pub agent_line: Option<usize>,
     pub agent_col: Option<usize>,
+    pending_reveal_line: Option<usize>,
     agent_hot_lines: HashSet<usize>,
     agent_activity_seq: u64,
     pub last_agent_note: Option<String>,
@@ -472,6 +506,12 @@ impl EditorPane {
             deleted: false,
             mod_time: 0,
             size: 0,
+            image_preview: None,
+            image_loading: false,
+            image_error: None,
+            image_loaded_mod: -1,
+            image_zoom: 1.0,
+            show_image_source: false,
             lines: Vec::new(),
             saved_lines: Vec::new(),
             line_diffs: Vec::new(),
@@ -489,6 +529,7 @@ impl EditorPane {
             selecting: false,
             agent_line: None,
             agent_col: None,
+            pending_reveal_line: None,
             agent_hot_lines: HashSet::new(),
             agent_activity_seq: 0,
             last_agent_note: None,
@@ -509,7 +550,53 @@ impl EditorPane {
             on_context_menu: None,
         };
         pane.start_watch(cx);
+        if image_format_for_path(&pane.path).is_some() {
+            pane.load_image_preview(cx);
+        }
         pane
+    }
+
+    fn load_image_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(fmt) = image_format_for_path(&self.path) else {
+            return;
+        };
+        self.image_loading = true;
+        self.image_error = None;
+        let client = self.client.clone();
+        let path = self.path.clone();
+        let mod_at_req = self.mod_time;
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
+        self.rt.spawn(async move {
+            let res = client
+                .read_file_bytes(&path, 20 * 1024 * 1024)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.image_loading = false;
+                    match res {
+                        Ok(bytes) => {
+                            if pane.size == 0 {
+                                pane.size = bytes.len() as i64;
+                            }
+                            pane.image_preview = Some(Arc::new(Image::from_bytes(fmt, bytes)));
+                            pane.image_loaded_mod = pane.mod_time.max(mod_at_req);
+                            pane.image_error = None;
+                            pane.loading = false;
+                        }
+                        Err(err) => {
+                            pane.image_error = Some(err);
+                            pane.loading = false;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn apply_settings(&mut self, s: &DesktopSettings, theme_changed: bool, cx: &mut Context<Self>) {
@@ -602,8 +689,10 @@ impl EditorPane {
         cx: &mut Context<Self>,
     ) {
         if self.lines.is_empty() {
+            self.pending_reveal_line = Some(line_1based);
             return;
         }
+        self.pending_reveal_line = None;
         let idx = line_1based.saturating_sub(1).min(self.lines.len().saturating_sub(1));
         self.agent_line = Some(idx);
         self.agent_col = Some(0);
@@ -750,6 +839,12 @@ impl EditorPane {
         }
 
         self.mod_time = prev.mod_time;
+        if image_format_for_path(&self.path).is_some()
+            && !self.image_loading
+            && (self.image_preview.is_none() || self.image_loaded_mod != prev.mod_time)
+        {
+            self.load_image_preview(cx);
+        }
         if was_loading {
             self.lines = incoming_lines.clone();
             self.saved_lines = incoming_lines;
@@ -757,6 +852,20 @@ impl EditorPane {
             self.added_count = 0;
             self.modified_count = 0;
             self.deleted_count = 0;
+            if let Some(ln) = self.pending_reveal_line.take() {
+                if !self.lines.is_empty() {
+                    let idx = ln.saturating_sub(1).min(self.lines.len().saturating_sub(1));
+                    self.cursor_line = idx;
+                    self.cursor_col = 0;
+                    self.agent_line = Some(idx);
+                    self.agent_col = Some(0);
+                    self.agent_hot_lines.insert(idx);
+                    self.scroll_handle
+                        .scroll_to_item(idx, ScrollStrategy::Center);
+                    self.ensure_col_visible_x(idx, 0);
+                    self.bump_agent_pulse(cx);
+                }
+            }
         } else {
             let prev_lines = std::mem::take(&mut self.lines);
             let diff = compute_line_diff(&prev_lines, &incoming_lines);
@@ -1483,11 +1592,15 @@ impl Render for EditorPane {
             None
         };
 
+        let is_image_file = image_format_for_path(&self.path).is_some();
+        let is_svg_file = file_extension(&self.path).eq_ignore_ascii_case("svg");
+        let showing_image = is_image_file && !(is_svg_file && self.show_image_source);
+
         let max_scroll_x = self.max_scroll_x();
         let scroll_x = self.scroll_x.clamp(0.0, max_scroll_x);
         let vp_w = self.code_viewport_width();
         let content_w = self.content_width_px().max(vp_w);
-        let show_hscroll = !self.loading && !self.binary && max_scroll_x > 0.5;
+        let show_hscroll = !self.loading && !self.binary && !showing_image && max_scroll_x > 0.5;
         let thumb_frac = (vp_w / content_w).clamp(0.08, 1.0);
         let thumb_left_frac = if max_scroll_x > 0.0 {
             (scroll_x / max_scroll_x).clamp(0.0, 1.0) * (1.0 - thumb_frac)
@@ -1654,8 +1767,231 @@ impl Render for EditorPane {
                         ),
                 )
             })
-            // Body: loading / binary / virtualized code lines
-            .child(if self.loading {
+            // Body: loading / inline GPU image viewer / binary / virtualized code lines
+            .when(is_svg_file && self.show_image_source, |el| {
+                el.child(
+                    div()
+                        .h(theme::s(26.0))
+                        .px(theme::s(12.0))
+                        .bg(theme::bg_rail())
+                        .border_b_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(theme::st(10.5))
+                                .text_color(theme::ink_muted())
+                                .child("SVG Source"),
+                        )
+                        .child(
+                            div()
+                                .id("img-toggle-svg-preview")
+                                .px(theme::s(7.0))
+                                .py(theme::s(2.0))
+                                .rounded(theme::s(5.0))
+                                .bg(theme::bg_surface())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .text_size(theme::st(10.5))
+                                .text_color(theme::accent_link())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.show_image_source = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Preview SVG"),
+                        ),
+                )
+            })
+            .child(if showing_image {
+                let fmt_label = file_extension(&self.path).to_ascii_uppercase();
+                let size_label = format_preview_bytes(self.size);
+                let zoom_pct = (self.image_zoom * 100.0).round() as u32;
+                let zoom_val = self.image_zoom;
+                div()
+                    .flex_1()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    // Compact image viewer toolbar
+                    .child(
+                        div()
+                            .h(theme::s(30.0))
+                            .px(theme::s(12.0))
+                            .bg(theme::bg_rail())
+                            .border_b_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(8.0))
+                                    .child(icons::icon(icons::FILE_MEDIA, 13.0, theme::accent_link()))
+                                    .child(
+                                        div()
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(11.0))
+                                            .text_color(theme::ink_primary())
+                                            .child(SharedString::from(format!(
+                                                "{fmt_label} · {size_label}"
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(4.0))
+                                    .when(is_svg_file, |bar| {
+                                        bar.child(
+                                            div()
+                                                .id("img-toggle-svg-src")
+                                                .px(theme::s(7.0))
+                                                .py(theme::s(2.0))
+                                                .rounded(theme::s(5.0))
+                                                .bg(theme::bg_surface())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .hover(|s| s.bg(theme::bg_elevated()))
+                                                .text_size(theme::st(10.5))
+                                                .text_color(theme::ink_primary())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.show_image_source = true;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("Code"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("img-zoom-out")
+                                            .px(theme::s(6.0))
+                                            .py(theme::s(2.0))
+                                            .rounded(theme::s(5.0))
+                                            .hover(|s| s.bg(theme::bg_elevated()))
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(11.0))
+                                            .text_color(theme::ink_secondary())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.image_zoom = (this.image_zoom - 0.25).clamp(0.25, 2.0);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("−"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("img-zoom-fit")
+                                            .px(theme::s(7.0))
+                                            .py(theme::s(2.0))
+                                            .rounded(theme::s(5.0))
+                                            .bg(theme::bg_surface())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .hover(|s| s.bg(theme::bg_elevated()))
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(10.5))
+                                            .text_color(theme::ink_primary())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.image_zoom = 1.0;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(SharedString::from(if zoom_pct == 100 {
+                                                "Fit".to_string()
+                                            } else {
+                                                format!("{zoom_pct}%")
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("img-zoom-in")
+                                            .px(theme::s(6.0))
+                                            .py(theme::s(2.0))
+                                            .rounded(theme::s(5.0))
+                                            .hover(|s| s.bg(theme::bg_elevated()))
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(11.0))
+                                            .text_color(theme::ink_secondary())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.image_zoom = (this.image_zoom + 0.25).clamp(0.25, 2.0);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("+"),
+                                    ),
+                            ),
+                    )
+                    // GPU image canvas
+                    .child(
+                        div()
+                            .flex_1()
+                            .size_full()
+                            .p(theme::s(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(if let Some(ref image_arc) = self.image_preview {
+                                div()
+                                    .w(relative(zoom_val.min(1.0)))
+                                    .h(relative(zoom_val.min(1.0)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(image_arc.clone())
+                                            .object_fit(ObjectFit::Contain)
+                                            .w(relative(zoom_val.max(1.0)))
+                                            .h(relative(zoom_val.max(1.0)))
+                                            .rounded(theme::s(6.0)),
+                                    )
+                                    .into_any_element()
+                            } else if let Some(ref err) = self.image_error {
+                                div()
+                                    .text_size(theme::st(12.0))
+                                    .text_color(theme::danger())
+                                    .child(SharedString::from(format!("Preview error: {err}")))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(theme::st(12.0))
+                                    .text_color(theme::ink_muted())
+                                    .child("Loading image preview...")
+                                    .into_any_element()
+                            }),
+                    )
+                    .into_any_element()
+            } else if self.loading {
                 div()
                     .flex_1()
                     .flex()
@@ -1673,7 +2009,7 @@ impl Render for EditorPane {
                     .justify_center()
                     .text_size(theme::st(12.0))
                     .text_color(theme::ink_muted())
-                    .child("Binary file — text editor unavailable.")
+                    .child("Binary file — right-click tab or Explorer row to Open on PC.")
                     .into_any_element()
             } else {
                 let entity = cx.entity().clone();
@@ -2142,5 +2478,15 @@ mod tests {
         assert_eq!(visual_col_to_char_col("\tabc", 5, 4), 2);
         assert_eq!(first_diff_col("let x = 1;", "let x = 25;"), 8);
         assert_eq!(first_diff_col("same", "same"), 4);
+    }
+
+    #[test]
+    fn detects_in_app_image_preview_formats() {
+        assert_eq!(image_format_for_path("/tmp/clip.png"), Some(ImageFormat::Png));
+        assert_eq!(image_format_for_path("shot.JPEG"), Some(ImageFormat::Jpeg));
+        assert_eq!(image_format_for_path("anim.webp"), Some(ImageFormat::Webp));
+        assert_eq!(image_format_for_path("logo.svg"), Some(ImageFormat::Svg));
+        assert_eq!(image_format_for_path("docs/plan.md"), None);
+        assert_eq!(image_format_for_path("report.pdf"), None);
     }
 }

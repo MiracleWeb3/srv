@@ -57,8 +57,8 @@ jobs:
 
           ### What's Included
           - Clean VS Code workbench with draggable tabs, side-by-side Code & Agent split, draggable Explorer docking, and 60fps resize splitters
-          - Clickable URLs & file links in Terminal (`Ctrl/Cmd+Click`), Open on PC for remote/local files, tab switching hotkeys (`Ctrl+Tab`, `Ctrl+PageUp/Down`, `Ctrl+1..9`), and automatic Explorer folder sync per active session
-          - Multi-stream HTTP Range self-updater with live progress/cancel, mirror fallback, and opaque readable error banners
+          - 1-click clickable file links & URLs in Terminal (OSC 8 `file://`, underlined & wrapped paths, live session dir + Explorer fallback) and native GPU image/SVG preview right inside File View (zero unnecessary PC downloads; `Shift+Click` opens on PC)
+          - 1-click Auto-Updater right in the titlebar & status bar with fast `latest.json` Mirror+GitHub racing, inline live progress/speed, SHA-256 verification, cross-OS relaunch, and 2s cancellable auto-restart
           - Native app icons on Linux, Windows (\`.ico\` + Inno Setup), and macOS (\`.icns\` + `.dmg`)
           - Full horizontal + vertical code editor scrolling with live agent diff gutter & follow mode
           EOF
@@ -98,6 +98,7 @@ jobs:
 
   release-desktop:
     needs: prepare-release
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -230,6 +231,59 @@ jobs:
               "dist/SRV-Desktop-macos-arm64.dmg" \
               "dist/SRV-Desktop-macos-arm64.dmg.sha256" \
               --clobber; then ok=1; break; fi
+            sleep 3
+          done
+          [ "$ok" = "1" ]
+
+  publish-manifest:
+    needs: [prepare-release, release-cli, release-desktop]
+    if: always() && needs.prepare-release.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build and upload latest.json release manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+          VER: ${{ needs.prepare-release.outputs.app_version }}
+        run: |
+          mkdir -p manifest
+          gh release download "$TAG" --pattern "SHA256SUMS" --pattern "*.sha256" --dir manifest || true
+          gh release view "$TAG" --json assets,publishedAt > manifest/release.json
+          python3 - <<'PY'
+          import json, glob, os, re
+          from datetime import datetime, timezone
+
+          with open("manifest/release.json", "r", encoding="utf-8") as f:
+              rel = json.load(f)
+
+          sizes = {a["name"]: int(a.get("size", 0)) for a in rel.get("assets", [])}
+          sums = {}
+          for path in sorted(glob.glob("manifest/SHA256SUMS") + glob.glob("manifest/*.sha256")):
+              with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                  for line in fh:
+                      parts = line.strip().split()
+                      if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                          name = parts[1].lstrip("*")
+                          sums[name] = parts[0].lower()
+
+          assets = {}
+          for name, digest in sorted(sums.items()):
+              assets[name] = {"sha256": digest, "size": sizes.get(name, 0)}
+
+          payload = {
+              "tag": os.environ["TAG"],
+              "version": os.environ["VER"],
+              "published_at": rel.get("publishedAt") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "assets": assets,
+          }
+          with open("manifest/latest.json", "w", encoding="utf-8") as out:
+              json.dump(payload, out, indent=2, sort_keys=True)
+              out.write("\n")
+          print(json.dumps(payload, indent=2))
+          PY
+          ok=0
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" manifest/latest.json --clobber; then ok=1; break; fi
             sleep 3
           done
           [ "$ok" = "1" ]

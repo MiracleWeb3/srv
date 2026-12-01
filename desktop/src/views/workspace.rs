@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::*, px, Animation, AnimationExt, AnyElement, App, ClipboardItem, Context,
-    CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    div, prelude::*, px, relative, Animation, AnimationExt, AnyElement, App, ClipboardItem,
+    Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     Pixels, Point, SharedString, Window,
 };
 use std::collections::{HashMap, HashSet};
@@ -361,6 +361,9 @@ pub struct Workspace {
     pending_open_transfers: HashSet<u64>,
     update_status: UpdateStatus,
     update_cancel: Option<Arc<AtomicBool>>,
+    update_auto_restart: bool,
+    update_restart_countdown: Option<u8>,
+    update_restart_seq: u64,
 
     composer_open: bool,
     composer_input: Entity<TextInput>,
@@ -620,6 +623,9 @@ impl Workspace {
             pending_open_transfers: HashSet::new(),
             update_status: UpdateStatus::Idle,
             update_cancel: None,
+            update_auto_restart: false,
+            update_restart_countdown: None,
+            update_restart_seq: 0,
             composer_open: false,
             composer_input,
             file_tree: FileTreeState::default(),
@@ -1550,7 +1556,7 @@ impl Workspace {
                 self.settings.auto_update = !self.settings.auto_update;
             }
             SettingsAction::CheckForUpdates => {
-                self.check_for_updates(cx);
+                self.check_for_updates(true, cx);
                 return;
             }
             SettingsAction::CancelUpdate => {
@@ -1558,10 +1564,7 @@ impl Workspace {
                 return;
             }
             SettingsAction::RestartForUpdate => {
-                if let Err(e) = updater::restart_self() {
-                    self.update_status = UpdateStatus::Error(format!("Restart failed: {e}"));
-                    cx.notify();
-                }
+                self.restart_for_update(cx);
                 return;
             }
             SettingsAction::CopyManualUpdateCmd => {
@@ -1615,7 +1618,7 @@ impl Workspace {
                             && !ws.update_status.is_busy()
                             && !matches!(ws.update_status, UpdateStatus::Applied { .. })
                         {
-                            ws.check_for_updates(cx);
+                            ws.check_for_updates(false, cx);
                         }
                         true
                     })
@@ -1635,18 +1638,96 @@ impl Workspace {
         if let Some(flag) = self.update_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        if self.update_restart_countdown.take().is_some() {
+            self.update_restart_seq = self.update_restart_seq.wrapping_add(1);
+            self.update_auto_restart = false;
+            self.show_toast("Auto-restart cancelled — click Update when ready", false, cx);
+            cx.notify();
+            return;
+        }
         if self.update_status.is_busy() {
             self.update_status = UpdateStatus::Idle;
+            self.update_auto_restart = false;
             cx.notify();
         }
     }
 
-    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+    fn restart_for_update(&mut self, cx: &mut Context<Self>) {
+        self.update_restart_countdown = None;
+        self.update_restart_seq = self.update_restart_seq.wrapping_add(1);
+        let target = match &self.update_status {
+            UpdateStatus::Applied { target_exe, .. } => Some(target_exe.as_path()),
+            _ => None,
+        };
+        if let Err(e) = updater::restart_self(target) {
+            let msg = format!("Restart failed: {e}");
+            self.update_status = UpdateStatus::Error(msg.clone());
+            self.show_toast(msg, true, cx);
+            cx.notify();
+        }
+    }
+
+    fn schedule_auto_restart(&mut self, version: Option<String>, cx: &mut Context<Self>) {
+        self.update_restart_seq = self.update_restart_seq.wrapping_add(1);
+        let seq = self.update_restart_seq;
+        self.update_restart_countdown = Some(2);
+        let ver_label = version
+            .as_deref()
+            .map(|v| format!(" {v}"))
+            .unwrap_or_default();
+        self.show_toast(
+            format!("SRV{ver_label} installed — restarting in 2s..."),
+            false,
+            cx,
+        );
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            for next in [Some(1u8), Some(0u8)] {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let keep_going = this
+                    .update(cx, |ws, cx| {
+                        if ws.update_restart_seq != seq
+                            || !matches!(ws.update_status, UpdateStatus::Applied { .. })
+                        {
+                            return false;
+                        }
+                        match next {
+                            Some(0) => {
+                                ws.restart_for_update(cx);
+                                false
+                            }
+                            other => {
+                                ws.update_restart_countdown = other;
+                                cx.notify();
+                                true
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn check_for_updates(&mut self, auto_restart: bool, cx: &mut Context<Self>) {
+        if matches!(self.update_status, UpdateStatus::Applied { .. }) {
+            self.restart_for_update(cx);
+            return;
+        }
         if self.update_status.is_busy() {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.update_cancel = Some(cancel.clone());
+        self.update_auto_restart = auto_restart;
+        self.update_restart_countdown = None;
+        self.update_restart_seq = self.update_restart_seq.wrapping_add(1);
         self.update_status = UpdateStatus::Checking;
         cx.notify();
 
@@ -1663,7 +1744,50 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             while let Some(st) = rx.recv().await {
                 let alive = this.update(cx, |ws, cx| {
-                    ws.update_status = st;
+                    let interactive = ws.update_auto_restart;
+                    match &st {
+                        UpdateStatus::Applied { version, .. } => {
+                            let ver = version.clone();
+                            ws.update_status = st;
+                            if interactive {
+                                ws.schedule_auto_restart(ver, cx);
+                            } else {
+                                let label = ver
+                                    .as_deref()
+                                    .map(|v| format!("SRV {v} ready — click Update to restart"))
+                                    .unwrap_or_else(|| {
+                                        "SRV update ready — click Update to restart".into()
+                                    });
+                                ws.show_toast(label, false, cx);
+                            }
+                        }
+                        UpdateStatus::UpToDate { latest } => {
+                            let ver = latest
+                                .clone()
+                                .unwrap_or_else(|| format!("v{}", updater::app_version()));
+                            ws.update_status = st;
+                            if interactive {
+                                ws.show_toast(format!("SRV is up to date ({ver})"), false, cx);
+                            }
+                        }
+                        UpdateStatus::Error(err) => {
+                            let msg = format!("Update failed: {err}");
+                            ws.update_status = st;
+                            if interactive {
+                                ws.show_toast(msg, true, cx);
+                            }
+                        }
+                        UpdateStatus::ManualAction { message, .. } => {
+                            let msg = message.clone();
+                            ws.update_status = st;
+                            if interactive {
+                                ws.show_toast(msg, true, cx);
+                            }
+                        }
+                        _ => {
+                            ws.update_status = st;
+                        }
+                    }
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -1787,39 +1911,94 @@ impl Workspace {
                 cx.open_url(&uri);
             }
             TerminalLinkKind::File { path, line } => {
-                if prefer_pc || should_open_on_pc_by_ext(&path) {
+                let open_on_pc = prefer_pc || should_open_on_pc_by_ext(&path);
+                if open_on_pc {
                     if let Some(local) = local_existing_path(&path) {
                         if let Err(e) = updater::open_local_path(&local) {
                             self.show_toast(format!("Failed to open file: {e}"), true, cx);
                         }
                         return;
                     }
+                }
+                if let Some(client) = self.clients.get(server_host).cloned() {
                     let home = self
                         .config
                         .server_by_host(server_host)
                         .map(|s| s.default_dir())
                         .unwrap_or_else(|| "~".into());
-                    let resolved = resolve_hint_path(session_dir, &path, &home);
-                    self.open_file_on_pc(server_host, resolved, cx);
-                } else if self.clients.contains_key(server_host) {
-                    let home = self
-                        .config
-                        .server_by_host(server_host)
-                        .map(|s| s.default_dir())
-                        .unwrap_or_else(|| "~".into());
-                    let resolved = resolve_hint_path(session_dir, &path, &home);
-                    self.open_editor_tab(server_host, resolved.clone(), true, window, cx);
-                    if let Some(ln) = line {
-                        if let Some((g, idx)) = self.find_editor_tab(server_host, &resolved) {
-                            if let Some(ed) = self.groups[g].tabs[idx].editor_pane() {
-                                ed.update(cx, |pane, cx| pane.reveal_agent_line(ln, None, cx));
+                    let tree_root = if self.file_tree.server_host == server_host {
+                        self.file_tree.root_path.as_str()
+                    } else {
+                        ""
+                    };
+                    let candidates =
+                        collect_link_path_candidates(session_dir, tree_root, &home, &path);
+                    if candidates.len() <= 1 {
+                        let resolved = candidates
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| resolve_hint_path(session_dir, &path, &home));
+                        self.open_resolved_terminal_file(
+                            server_host,
+                            resolved,
+                            line,
+                            open_on_pc,
+                            Some(window),
+                            cx,
+                        );
+                        return;
+                    }
+                    // Probe candidate bases (session dir, Explorer root, default dir) so relative
+                    // paths still resolve cleanly even after `cd` or inside a different workspace.
+                    let host = server_host.to_string();
+                    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+                    self.rt.spawn(async move {
+                        let fallback = candidates[0].clone();
+                        for cand in candidates {
+                            if client.head_download(&cand).await.is_ok() {
+                                let _ = tx.send(cand);
+                                return;
                             }
                         }
-                    }
+                        let _ = tx.send(fallback);
+                    });
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(resolved) = rx.await {
+                            let _ = this.update(cx, |ws, cx| {
+                                ws.open_resolved_terminal_file(
+                                    &host, resolved, line, open_on_pc, None, cx,
+                                );
+                            });
+                        }
+                    })
+                    .detach();
                 } else if let Some(local) = local_existing_path(&path) {
                     if let Err(e) = updater::open_local_path(&local) {
                         self.show_toast(format!("Failed to open file: {e}"), true, cx);
                     }
+                }
+            }
+        }
+    }
+
+    fn open_resolved_terminal_file(
+        &mut self,
+        server_host: &str,
+        resolved: String,
+        line: Option<usize>,
+        open_on_pc: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if open_on_pc {
+            self.open_file_on_pc(server_host, resolved, cx);
+            return;
+        }
+        self.open_editor_tab_opt(server_host, resolved.clone(), true, window, cx);
+        if let Some(ln) = line {
+            if let Some((g, idx)) = self.find_editor_tab(server_host, &resolved) {
+                if let Some(ed) = self.groups[g].tabs[idx].editor_pane() {
+                    ed.update(cx, |pane, cx| pane.reveal_agent_line(ln, None, cx));
                 }
             }
         }
@@ -1960,14 +2139,14 @@ impl Workspace {
                 cx,
             )
         });
-        let dir_for_hint = dir_for_files.clone();
-        let dir_for_link = dir_for_files.clone();
+        let dir_for_hint = dir_for_files;
         let host_for_cbs = host.clone();
         let ws_ctx = cx.entity().clone();
         let ws_link = cx.entity().clone();
         let ws_exit = cx.entity().clone();
         let ws_hint = cx.entity().clone();
         let pane_for_ctx = pane.clone();
+        let pane_for_link = pane.clone();
         pane.update(cx, |p, _| {
             p.set_on_context_menu(move |pos, link_hit, w, cx| {
                 let p_c = pane_for_ctx.clone();
@@ -1977,14 +2156,14 @@ impl Workspace {
                 });
             });
             let h_link = host_for_cbs.clone();
-            let d_link = dir_for_link;
             p.set_on_open_link(move |kind, prefer_pc, w, cx| {
                 let h = h_link.clone();
-                let d = d_link.clone();
+                let p_l = pane_for_link.clone();
                 let ws_l = ws_link.clone();
                 w.defer(cx, move |w, cx| {
+                    let live_dir = p_l.read(cx).session.dir.clone();
                     ws_l.update(cx, |ws, cx| {
-                        ws.handle_terminal_link(&h, &d, kind, prefer_pc, w, cx);
+                        ws.handle_terminal_link(&h, &live_dir, kind, prefer_pc, w, cx);
                     });
                 });
             });
@@ -2040,6 +2219,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_editor_tab_opt(server_host, path, into_other_block, Some(window), cx);
+    }
+
+    fn open_editor_tab_opt(
+        &mut self,
+        server_host: &str,
+        path: String,
+        into_other_block: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.view_mode = ViewMode::Terminal;
         if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
             self.groups[g].active_idx = Some(idx);
@@ -2047,7 +2237,9 @@ impl Workspace {
             if into_other_block || !self.groups[1 - g].is_empty() {
                 self.split_open = true;
             }
-            self.groups[g].tabs[idx].focus(window, cx);
+            if let Some(w) = window {
+                self.groups[g].tabs[idx].focus(w, cx);
+            }
             cx.notify();
             return;
         }
@@ -2094,7 +2286,9 @@ impl Workspace {
             self.split_open = true;
         }
         self.tab_anim_seqs[target] = self.tab_anim_seqs[target].wrapping_add(1);
-        self.groups[target].tabs[idx].focus(window, cx);
+        if let Some(w) = window {
+            self.groups[target].tabs[idx].focus(w, cx);
+        }
         cx.notify();
     }
 
@@ -3621,28 +3815,8 @@ impl Workspace {
                     let p_cp = path;
                     let w_cp = ws.clone();
                     items.push(ContextEntry::item(
-                        icons::CLOUD_DOWNLOAD,
-                        "Open on PC",
-                        None,
-                        move |w, cx| {
-                            w_pc.update(cx, |ws, cx| {
-                                ws.handle_terminal_link(
-                                    &h_pc,
-                                    &d_pc,
-                                    TerminalLinkKind::File {
-                                        path: p_pc.clone(),
-                                        line,
-                                    },
-                                    true,
-                                    w,
-                                    cx,
-                                );
-                            });
-                        },
-                    ));
-                    items.push(ContextEntry::item(
                         icons::FILE_CODE,
-                        "Open in Code View",
+                        "Open in File View",
                         None,
                         move |w, cx| {
                             w_cv.update(cx, |ws, cx| {
@@ -3654,6 +3828,26 @@ impl Workspace {
                                         line,
                                     },
                                     false,
+                                    w,
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                    items.push(ContextEntry::item(
+                        icons::CLOUD_DOWNLOAD,
+                        "Open on PC",
+                        Some("Shift+Click"),
+                        move |w, cx| {
+                            w_pc.update(cx, |ws, cx| {
+                                ws.handle_terminal_link(
+                                    &h_pc,
+                                    &d_pc,
+                                    TerminalLinkKind::File {
+                                        path: p_pc.clone(),
+                                        line,
+                                    },
+                                    true,
                                     w,
                                     cx,
                                 );
@@ -4669,6 +4863,12 @@ impl Workspace {
                 badge: "ONBOARD".into(),
                 action: PaletteAction::OpenOnboard,
             },
+            PaletteItem {
+                title: "Check & Install Updates".into(),
+                subtitle: "1-click check, download, verify SHA-256 and relaunch".into(),
+                badge: "UPDATE".into(),
+                action: PaletteAction::CheckUpdates,
+            },
         ]);
 
         items
@@ -4723,6 +4923,9 @@ impl Workspace {
             }
             PaletteAction::OpenOnboard => {
                 self.open_onboard_modal(OnboardTab::Join, window, cx);
+            }
+            PaletteAction::CheckUpdates => {
+                self.check_for_updates(true, cx);
             }
         }
         cx.notify();
@@ -4969,6 +5172,366 @@ impl Workspace {
     }
 
     /// Scaled, rounded VS Code Title Bar with SRV logo, menubar, Command Center pill, and Layout Controls.
+    fn render_titlebar_update_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+        let cur_ver = updater::app_version();
+        let countdown = self.update_restart_countdown;
+
+        match &self.update_status {
+            UpdateStatus::Checking => div()
+                .id("tb-update-pill")
+                .h(theme::s(24.0))
+                .px(theme::s(9.0))
+                .rounded(theme::s(7.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::accent())
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .active(|s| s.opacity(0.75))
+                .tooltip(tooltip::tip("Checking Mirror & GitHub — Click to cancel", None))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(theme::s(5.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.cancel_update(cx);
+                    }),
+                )
+                .child(icons::icon(icons::REFRESH, 12.0, theme::accent_link()))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.5))
+                        .text_color(theme::accent_link())
+                        .child("Checking…"),
+                )
+                .with_animation(
+                    "tb-upd-check-pulse",
+                    Animation::new(Duration::from_millis(900))
+                        .repeat()
+                        .with_easing(gpui::pulsating_between(0.65, 1.0)),
+                    |el, v| el.opacity(v),
+                )
+                .into_any_element(),
+
+            UpdateStatus::Downloading {
+                version,
+                bytes_done,
+                bytes_total,
+                speed_bps,
+                source,
+                ..
+            } => {
+                let tot = (*bytes_total).max(*bytes_done).max(1);
+                let frac = ((*bytes_done as f64) / (tot as f64)).clamp(0.0, 1.0) as f32;
+                let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+                let spd = format_update_speed(*speed_bps);
+                let ver_s = version.as_deref().unwrap_or("update");
+                let tip_text = format!("Downloading {ver_s} via {source} ({spd}) — Click to cancel");
+                div()
+                    .id("tb-update-pill")
+                    .relative()
+                    .h(theme::s(24.0))
+                    .px(theme::s(9.0))
+                    .rounded(theme::s(7.0))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::accent())
+                    .overflow_hidden()
+                    .hover(|s| s.border_color(theme::accent_link()))
+                    .active(|s| s.opacity(0.8))
+                    .tooltip(tooltip::tip(tip_text, None))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(5.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.cancel_update(cx);
+                        }),
+                    )
+                    // Smooth inline progress fill behind text
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(relative(frac))
+                            .bg(theme::selection_tint()),
+                    )
+                    .child(icons::icon(icons::CLOUD_DOWNLOAD, 12.0, theme::accent_link()))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(10.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::ink_bright())
+                            .child(SharedString::from(format!("{pct}% · {spd}"))),
+                    )
+                    .into_any_element()
+            }
+
+            UpdateStatus::Verifying { version, .. } => {
+                let ver_s = version.as_deref().unwrap_or("update");
+                div()
+                    .id("tb-update-pill")
+                    .h(theme::s(24.0))
+                    .px(theme::s(9.0))
+                    .rounded(theme::s(7.0))
+                    .bg(theme::selection_tint())
+                    .border_1()
+                    .border_color(theme::accent())
+                    .tooltip(tooltip::tip(format!("Verifying SHA-256 for {ver_s}"), None))
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(5.0))
+                    .child(icons::icon(icons::CHECK, 12.0, theme::accent_link()))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(10.5))
+                            .text_color(theme::ink_bright())
+                            .child("Verifying…"),
+                    )
+                    .into_any_element()
+            }
+
+            UpdateStatus::Applied { version, .. } => {
+                let ver_tag = version.as_deref().unwrap_or("new build");
+                let label = if let Some(secs) = countdown {
+                    format!("{ver_tag} · Restart {secs}s")
+                } else {
+                    format!("{ver_tag} · Restart")
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(3.0))
+                    .child(
+                        div()
+                            .id("tb-update-pill")
+                            .h(theme::s(24.0))
+                            .px(theme::s(9.0))
+                            .rounded(theme::s(7.0))
+                            .bg(theme::ready_tint())
+                            .border_1()
+                            .border_color(theme::ready())
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip(
+                                format!("SRV {ver_tag} installed — Click to restart now"),
+                                None,
+                            ))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(5.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.restart_for_update(cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::ARROW_UP, 12.0, theme::ready()))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::ready())
+                                    .child(SharedString::from(label)),
+                            ),
+                    )
+                    .when(countdown.is_some(), |row| {
+                        row.child(
+                            div()
+                                .id("tb-update-cancel-restart")
+                                .w(theme::s(20.0))
+                                .h(theme::s(24.0))
+                                .rounded(theme::s(6.0))
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .tooltip(tooltip::tip("Cancel auto-restart", None))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|ws, _, _, cx| {
+                                        cx.stop_propagation();
+                                        ws.cancel_update(cx);
+                                    }),
+                                )
+                                .child(icons::icon(icons::CLOSE, 11.0, theme::ink_secondary())),
+                        )
+                    })
+                    .into_any_element()
+            }
+
+            UpdateStatus::UpToDate { latest } => {
+                let ver_label = latest
+                    .as_deref()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| format!("v{cur_ver}"));
+                div()
+                    .id("tb-update-pill")
+                    .h(theme::s(24.0))
+                    .px(theme::s(8.0))
+                    .rounded(theme::s(7.0))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::border_strong()))
+                    .active(|s| s.opacity(0.75))
+                    .tooltip(tooltip::tip(
+                        format!("Up to date ({ver_label}) — Click to check again"),
+                        None,
+                    ))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(4.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.check_for_updates(true, cx);
+                        }),
+                    )
+                    .child(icons::icon(icons::CHECK, 11.5, theme::ready()))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(10.5))
+                            .text_color(theme::ink_secondary())
+                            .child(SharedString::from(ver_label)),
+                    )
+                    .into_any_element()
+            }
+
+            UpdateStatus::ManualAction { message, .. } => div()
+                .id("tb-update-pill")
+                .h(theme::s(24.0))
+                .px(theme::s(8.0))
+                .rounded(theme::s(7.0))
+                .bg(theme::waiting_tint())
+                .border_1()
+                .border_color(theme::waiting())
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .active(|s| s.opacity(0.75))
+                .tooltip(tooltip::tip(message.clone(), None))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(theme::s(5.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.settings_tab = SettingsTab::Updates;
+                        ws.set_view_mode(ViewMode::Settings, Some(window), cx);
+                    }),
+                )
+                .child(icons::icon(icons::CLOUD_DOWNLOAD, 12.0, theme::waiting()))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.5))
+                        .text_color(theme::waiting())
+                        .child("Update"),
+                )
+                .into_any_element(),
+
+            UpdateStatus::Error(err) => div()
+                .id("tb-update-pill")
+                .h(theme::s(24.0))
+                .px(theme::s(8.0))
+                .rounded(theme::s(7.0))
+                .bg(theme::danger_tint())
+                .border_1()
+                .border_color(theme::danger())
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .active(|s| s.opacity(0.75))
+                .tooltip(tooltip::tip(
+                    format!("Update failed: {err} — Click to retry"),
+                    None,
+                ))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(theme::s(5.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.check_for_updates(true, cx);
+                    }),
+                )
+                .child(icons::icon(icons::REFRESH, 11.5, theme::danger()))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.5))
+                        .text_color(theme::danger())
+                        .child("Retry Update"),
+                )
+                .into_any_element(),
+
+            UpdateStatus::Idle => div()
+                .id("tb-update-pill")
+                .h(theme::s(24.0))
+                .px(theme::s(8.0))
+                .rounded(theme::s(7.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .hover(|s| {
+                    s.bg(theme::bg_elevated())
+                        .border_color(theme::border_strong())
+                        .text_color(theme::ink_bright())
+                })
+                .active(|s| s.opacity(0.75))
+                .tooltip(tooltip::tip(
+                    format!("SRV v{cur_ver} — Click to check & install updates in 1 click"),
+                    None,
+                ))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(theme::s(5.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.check_for_updates(true, cx);
+                    }),
+                )
+                .child(icons::icon(icons::REFRESH, 11.5, theme::ink_secondary()))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.5))
+                        .text_color(theme::ink_primary())
+                        .child("Update"),
+                )
+                .into_any_element(),
+        }
+    }
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_meta = self.active_session_info(cx);
         let cmd_center_label = match &active_meta {
@@ -5100,15 +5663,24 @@ impl Workspace {
                             .child("Ctrl+K"),
                     ),
             )
-            // Right: Layout Controls (Toggle Explorer, Toggle Composer, Dock Explorer L/R, Split Code|Agent)
+            // Right: 1-Click Update Pill + Layout Controls
             .child(
                 div()
                     .flex_1()
-                    .min_w(theme::s(120.0))
+                    .min_w(theme::s(180.0))
                     .flex()
                     .items_center()
                     .justify_end()
                     .gap(theme::s(2.0))
+                    .child(self.render_titlebar_update_pill(cx))
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(theme::s(14.0))
+                            .mx(theme::s(4.0))
+                            .flex_shrink_0()
+                            .bg(theme::border_subtle()),
+                    )
                     .child(titlebar_icon_btn(
                         "tb-toggle-sidebar",
                         "Toggle Primary Side Bar",
@@ -6679,10 +7251,7 @@ impl Workspace {
                                         cx.listener(move |ws, _, window, cx| {
                                             cx.stop_propagation();
                                             if can_restart {
-                                                if let Err(e) = updater::restart_self() {
-                                                    ws.update_status = UpdateStatus::Error(e.to_string());
-                                                    cx.notify();
-                                                }
+                                                ws.restart_for_update(cx);
                                             } else {
                                                 ws.settings_tab = SettingsTab::Updates;
                                                 ws.set_view_mode(ViewMode::Settings, Some(window), cx);
@@ -6784,7 +7353,7 @@ impl Workspace {
                             .px(theme::s(6.0))
                             .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
                             .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip("App Version & Updates", None))
+                            .tooltip(tooltip::tip("Click to check & install SRV updates (1-click)", None))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -6796,8 +7365,12 @@ impl Workspace {
                                 MouseButton::Left,
                                 cx.listener(|ws, _, window, cx| {
                                     cx.stop_propagation();
-                                    ws.settings_tab = SettingsTab::Updates;
-                                    ws.set_view_mode(ViewMode::Settings, Some(window), cx);
+                                    if matches!(ws.update_status, UpdateStatus::ManualAction { .. }) {
+                                        ws.settings_tab = SettingsTab::Updates;
+                                        ws.set_view_mode(ViewMode::Settings, Some(window), cx);
+                                    } else {
+                                        ws.check_for_updates(true, cx);
+                                    }
                                 }),
                             )
                             .child(SharedString::from(format!("v{}", updater::app_version()))),
@@ -8586,6 +9159,33 @@ fn resolve_hint_path(workdir: &str, raw: &str, tree_root: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), clean_raw)
 }
 
+fn collect_link_path_candidates(
+    session_dir: &str,
+    tree_root: &str,
+    default_dir: &str,
+    raw: &str,
+) -> Vec<String> {
+    let raw = raw.trim();
+    if raw.starts_with('/') || raw.starts_with("~/") {
+        return vec![raw.to_string()];
+    }
+    let mut out = Vec::new();
+    for base in [session_dir, tree_root, default_dir] {
+        let b = base.trim();
+        if b.is_empty() {
+            continue;
+        }
+        let cand = resolve_hint_path(b, raw, default_dir);
+        if !out.iter().any(|x| x == &cand) {
+            out.push(cand);
+        }
+    }
+    if out.is_empty() {
+        out.push(resolve_hint_path(session_dir, raw, default_dir));
+    }
+    out
+}
+
 fn local_existing_path(raw: &str) -> Option<PathBuf> {
     let clean = raw.trim();
     if clean.is_empty() {
@@ -8605,15 +9205,26 @@ fn local_existing_path(raw: &str) -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
+fn format_update_speed(bps: f64) -> String {
+    if bps >= 1024.0 * 1024.0 {
+        format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
+    } else if bps >= 1024.0 {
+        format!("{:.0} KB/s", bps / 1024.0)
+    } else {
+        format!("{:.0} B/s", bps.max(0.0))
+    }
+}
+
 fn should_open_on_pc_by_ext(path: &str) -> bool {
     let Some((_, ext)) = path.rsplit_once('.') else {
         return false;
     };
+    // Images (png/jpg/webp/gif/bmp/tiff/svg) and text/code/html/csv open directly inside SRV File View.
+    // Only non-viewable binary/office/archive/media containers download to open on the user's PC.
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "pdf" | "html"
-            | "htm" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "zip" | "tar"
-            | "gz" | "exe" | "dmg" | "deb" | "mp4" | "mov" | "mp3" | "wav" | "csv"
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "zip" | "tar" | "gz" | "7z"
+            | "rar" | "exe" | "dmg" | "deb" | "mp4" | "mov" | "mkv" | "mp3" | "wav" | "flac"
     )
 }
 
@@ -8712,9 +9323,27 @@ mod tests {
             resolve_hint_path("/root/srv", "/etc/hosts", "/root/srv"),
             "/etc/hosts"
         );
-        assert!(should_open_on_pc_by_ext("/tmp/clip.png"));
+        assert!(!should_open_on_pc_by_ext("/tmp/clip.png"));
+        assert!(!should_open_on_pc_by_ext("diagram.svg"));
+        assert!(!should_open_on_pc_by_ext("page.html"));
         assert!(should_open_on_pc_by_ext("report.PDF"));
         assert!(!should_open_on_pc_by_ext("src/main.rs"));
+        assert_eq!(
+            collect_link_path_candidates(
+                "~",
+                "/root/parserx-work",
+                "~",
+                "docs/superpowers/plans/p.md"
+            ),
+            vec![
+                "~/docs/superpowers/plans/p.md".to_string(),
+                "/root/parserx-work/docs/superpowers/plans/p.md".to_string(),
+            ]
+        );
+        assert_eq!(
+            collect_link_path_candidates("~", "/root/parserx-work", "~", "/tmp/a.md"),
+            vec!["/tmp/a.md".to_string()]
+        );
     }
 
     #[test]

@@ -1089,6 +1089,36 @@ impl Render for TerminalPane {
             .unwrap_or_default();
         let has_hover_link = !link_spans.is_empty();
 
+        let hovered_link_hint = self.hovered_link.as_ref().map(|lnk| match &lnk.kind {
+            TerminalLinkKind::Url(u) => {
+                let short = if u.chars().count() > 72 {
+                    format!("{}…", u.chars().take(71).collect::<String>())
+                } else {
+                    u.clone()
+                };
+                (short, "Click: Open in Browser")
+            }
+            TerminalLinkKind::File { path, line } => {
+                let mut label = if let Some(ln) = line {
+                    format!("{path}:{ln}")
+                } else {
+                    path.clone()
+                };
+                if label.chars().count() > 72 {
+                    let tail: String = label
+                        .chars()
+                        .rev()
+                        .take(70)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    label = format!("…{tail}");
+                }
+                (label, "Click: File View · Shift+Click: Open on PC")
+            }
+        });
+
         let term_el = TerminalElement::new(
             SharedString::from(format!("term-{}", self.session.id)),
             self.snapshot.clone(),
@@ -1125,18 +1155,31 @@ impl Render for TerminalPane {
                     } else {
                         None
                     };
-                    let direct_url_click = !mod_held
-                        && !this.emulator.mouse_mode()
-                        && !ev.modifiers.shift
-                        && matches!(
-                            click_link.as_ref().map(|l| &l.kind),
-                            Some(TerminalLinkKind::Url(_))
-                        );
+                    let direct_link_click = !mod_held
+                        && click_link
+                            .as_ref()
+                            .map(|l| l.allows_direct_click(this.emulator.mouse_mode()))
+                            .unwrap_or(false);
 
                     if mod_held && click_link.is_some() {
                         this.mouse_button_down = None;
                         this.last_mouse_cell = Some((col, row));
                         this.selecting = false;
+                        if this.emulator.clear_selection() {
+                            this.snapshot = Arc::new(this.emulator.snapshot());
+                        }
+                        this.pending_link_click = click_link.map(|l| (col, row, l));
+                        cx.notify();
+                        return;
+                    }
+
+                    if direct_link_click && this.emulator.mouse_mode() && !ev.modifiers.shift {
+                        this.mouse_button_down = None;
+                        this.last_mouse_cell = Some((col, row));
+                        this.selecting = true;
+                        this.emulator
+                            .start_selection(col, row, side, SelectionType::Simple);
+                        this.snapshot = Arc::new(this.emulator.snapshot());
                         this.pending_link_click = click_link.map(|l| (col, row, l));
                         cx.notify();
                         return;
@@ -1168,7 +1211,7 @@ impl Render for TerminalPane {
                             n if n >= 3 => SelectionType::Lines,
                             _ => SelectionType::Simple,
                         };
-                        this.pending_link_click = if direct_url_click {
+                        this.pending_link_click = if direct_link_click {
                             click_link.map(|l| (col, row, l))
                         } else {
                             None
@@ -1190,10 +1233,11 @@ impl Render for TerminalPane {
                 );
                 if !ev.dragging() {
                     let mod_held = ev.modifiers.control || ev.modifiers.platform;
-                    let candidate = this.snapshot.link_at(col, row).filter(|lnk| match lnk.kind {
-                        TerminalLinkKind::Url(_) => mod_held || !this.emulator.mouse_mode(),
-                        TerminalLinkKind::File { .. } => mod_held,
-                    });
+                    let mouse_mode = this.emulator.mouse_mode();
+                    let candidate = this
+                        .snapshot
+                        .link_at(col, row)
+                        .filter(|lnk| mod_held || lnk.allows_direct_click(mouse_mode));
                     if this.hovered_link != candidate {
                         this.hovered_link = candidate;
                         cx.notify();
@@ -1203,7 +1247,11 @@ impl Render for TerminalPane {
                 if this
                     .pending_link_click
                     .as_ref()
-                    .map(|(dc, dr, _)| (*dc, *dr) != (col, row))
+                    .map(|(dc, dr, lnk)| {
+                        !lnk.contains_cell(col, row)
+                            || dc.abs_diff(col) > 1
+                            || dr.abs_diff(row) > 1
+                    })
                     .unwrap_or(false)
                 {
                     this.pending_link_click = None;
@@ -1266,8 +1314,14 @@ impl Render for TerminalPane {
                         this.snapshot.rows,
                     );
                     if let Some((dcol, drow, link)) = this.pending_link_click.take() {
-                        if (col, row) == (dcol, drow) && !this.emulator.has_selection() {
+                        let within_slop = link.contains_cell(col, row)
+                            && dcol.abs_diff(col) <= 1
+                            && drow.abs_diff(row) <= 1;
+                        if within_slop {
                             this.selecting = false;
+                            if this.emulator.clear_selection() {
+                                this.snapshot = Arc::new(this.emulator.snapshot());
+                            }
                             if let Some(cb) = this.on_open_link.clone() {
                                 cb(link.kind, ev.modifiers.shift, window, cx);
                             }
@@ -1409,6 +1463,42 @@ impl Render for TerminalPane {
                         .child(SharedString::from(format!(
                             "↑ {scrolled} lines · Jump to bottom"
                         ))),
+                )
+            })
+            // Compact opaque link target preview pill on hover (bottom-left)
+            .when_some(hovered_link_hint, |el, (target_label, action_hint)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(theme::s(10.0))
+                        .left(theme::s(12.0))
+                        .max_w(theme::s(560.0))
+                        .px(theme::s(9.0))
+                        .py(theme::s(4.0))
+                        .rounded(theme::s(6.0))
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .shadow_md()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(8.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(11.0))
+                                .text_color(theme::accent_link())
+                                .whitespace_nowrap()
+                                .child(SharedString::from(target_label)),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::st(10.5))
+                                .text_color(theme::ink_muted())
+                                .whitespace_nowrap()
+                                .child(action_hint),
+                        ),
                 )
             })
             // Floating bottom-right notification toast (100% opaque surface so underlying terminal never bleeds through)
