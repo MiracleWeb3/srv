@@ -147,6 +147,9 @@ pub struct TerminalPane {
     out_tx: Option<mpsc::UnboundedSender<TerminalOutbound>>,
     pub connected: bool,
     pub exited: bool,
+    pub opened_at: Instant,
+    pub seen_in_server_list: bool,
+    pub keep_open_on_exit: bool,
     pub latency_ms: Option<u32>,
     pub status_toast: Option<(String, bool, u64, bool)>,
     toast_seq: u64,
@@ -175,6 +178,7 @@ pub struct TerminalPane {
     on_exit: Option<Rc<dyn Fn(String, &mut App)>>,
     on_file_hint: Option<Rc<dyn Fn(String, Option<usize>, &mut App)>>,
     on_alert: Option<Rc<dyn Fn(String, Option<String>, &mut App)>>,
+    on_user_input: Option<Rc<dyn Fn(String, bool, &mut App)>>,
     saw_initial_frame: bool,
     ever_had_frame: bool,
     stream_gen: u64,
@@ -218,6 +222,9 @@ impl TerminalPane {
             out_tx: None,
             connected: false,
             exited: false,
+            opened_at: Instant::now(),
+            seen_in_server_list: false,
+            keep_open_on_exit: false,
             latency_ms: None,
             status_toast: None,
             toast_seq: 0,
@@ -246,6 +253,7 @@ impl TerminalPane {
             on_exit: None,
             on_file_hint: None,
             on_alert: None,
+            on_user_input: None,
             saw_initial_frame: false,
             ever_had_frame: false,
             stream_gen: 0,
@@ -318,6 +326,16 @@ impl TerminalPane {
 
     pub fn set_on_alert(&mut self, cb: impl Fn(String, Option<String>, &mut App) + 'static) {
         self.on_alert = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_user_input(&mut self, cb: impl Fn(String, bool, &mut App) + 'static) {
+        self.on_user_input = Some(Rc::new(cb));
+    }
+
+    fn notify_user_input(&self, submitted: bool, cx: &mut App) {
+        if let Some(ref cb) = self.on_user_input {
+            cb(self.session.id.clone(), submitted, cx);
+        }
     }
 
     pub fn has_selection(&self) -> bool {
@@ -603,7 +621,10 @@ impl TerminalPane {
                                 }
                                 if frame.exited && !pane.exited {
                                     pane.exited = true;
-                                    if let Some(cb) = pane.on_exit.clone() {
+                                    // Keep tabs that exited immediately after launch open so the user can read the error output.
+                                    if pane.opened_at.elapsed() < Duration::from_secs(5) {
+                                        pane.keep_open_on_exit = true;
+                                    } else if let Some(cb) = pane.on_exit.clone() {
                                         pending_exit = Some((pane.session.id.clone(), cb));
                                     }
                                 }
@@ -700,6 +721,7 @@ impl TerminalPane {
         } else {
             format!("{path} ")
         };
+        self.notify_user_input(false, cx);
         self.send_raw_bytes(quoted.into_bytes());
         self.set_toast(format!("Inserted {}", path), false, cx);
     }
@@ -783,6 +805,7 @@ impl TerminalPane {
             self.set_toast("Session is read-only".into(), true, cx);
             return;
         }
+        self.notify_user_input(false, cx);
         let client = self.client.clone();
         let sid = self.session.id.clone();
         let bracketed = self.emulator.bracketed_paste();
@@ -1090,6 +1113,12 @@ impl TerminalPane {
                     self.prediction.reset();
                 }
             }
+            let submitted = !mods.shift
+                && !mods.alt
+                && !mods.control
+                && !mods.platform
+                && matches!(key.as_str(), "enter" | "return");
+            self.notify_user_input(submitted, cx);
             self.send_raw_bytes(bytes);
         }
     }
@@ -1134,6 +1163,7 @@ impl TerminalPane {
                 self.emulator.sgr_mouse(),
                 repeat,
             );
+            self.notify_user_input(false, cx);
             self.send_raw_bytes(bytes);
             return;
         }
@@ -1156,6 +1186,7 @@ impl TerminalPane {
                 self.emulator.app_cursor(),
                 lines.unsigned_abs() as usize,
             );
+            self.notify_user_input(false, cx);
             self.send_raw_bytes(bytes);
             return;
         }
@@ -1433,6 +1464,25 @@ impl Render for TerminalPane {
                         }
                         this.hovered_link = candidate;
                         cx.notify();
+                    }
+                    if this.emulator.mouse_any_motion_mode()
+                        && this.snapshot.display_offset == 0
+                        && !ev.modifiers.shift
+                        && this.last_mouse_cell != Some((col, row))
+                    {
+                        this.last_mouse_cell = Some((col, row));
+                        let bytes = encode_mouse_button(
+                            3,
+                            col,
+                            row,
+                            false,
+                            true,
+                            ev.modifiers.shift,
+                            ev.modifiers.alt,
+                            ev.modifiers.control,
+                            this.emulator.sgr_mouse(),
+                        );
+                        this.send_raw_bytes(bytes);
                     }
                     return;
                 }

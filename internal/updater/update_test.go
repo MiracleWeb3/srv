@@ -426,6 +426,49 @@ func TestApplyOptionsNativeInstallerCancelAndTamperFallback(t *testing.T) {
 	}
 }
 
+func TestEnsureNativeInstallerFailsOverOnStalledMirror(t *testing.T) {
+	prevIdle := installerIdleTimeout
+	installerIdleTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { installerIdleTimeout = prevIdle })
+
+	payload := []byte("#!/bin/sh\necho ok\n")
+	meta := manifestAsset{SHA256: sha256Hex(payload), Size: int64(len(payload))}
+
+	// Primary mirror sends a partial chunk then stalls indefinitely (0.0 MB/s).
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload[:4])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer stalledSrv.Close()
+
+	healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer healthySrv.Close()
+
+	gotPath, err := ensureNativeInstaller(
+		context.Background(),
+		&http.Client{},
+		stalledSrv.URL,
+		[]string{stalledSrv.URL, healthySrv.URL},
+		"srv-installer-linux-amd64",
+		meta,
+		t.TempDir(),
+		&bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("ensureNativeInstaller failed to fail over: %v", err)
+	}
+	if got := string(mustReadFile(t, gotPath)); got != string(payload) {
+		t.Fatalf("downloaded payload = %q, want %q", got, payload)
+	}
+}
+
 func mustReadFile(t *testing.T, p string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(p)

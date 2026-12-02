@@ -330,21 +330,65 @@ func isInteractiveTTY(out io.Writer) bool {
 	return isTTYWriter(out) && isTTYWriter(os.Stdin)
 }
 
+var (
+	installerIdleTimeout = 8 * time.Second
+	assetIdleTimeout     = 15 * time.Second
+)
+
+func withIdleTimeout(parent context.Context, total, idle time.Duration) (context.Context, func(), context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(parent, total)
+	if idle <= 0 || idle >= total {
+		return ctx, func() {}, cancel
+	}
+	timer := time.AfterFunc(idle, cancel)
+	touch := func() { timer.Reset(idle) }
+	stop := func() {
+		timer.Stop()
+		cancel()
+	}
+	return ctx, touch, stop
+}
+
+func orderDownloadBases(primary string, bases []string) []string {
+	var out []string
+	add := func(raw string) {
+		b := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if b == "" {
+			return
+		}
+		for _, prev := range out {
+			if prev == b {
+				return
+			}
+		}
+		out = append(out, b)
+	}
+	add(primary)
+	for _, b := range bases {
+		add(b)
+	}
+	return out
+}
+
 type progressReader struct {
-	r       io.Reader
-	total   int64
-	got     int64
-	label   string
-	out     io.Writer
-	tty     bool
-	start   time.Time
-	lastLog time.Time
+	r          io.Reader
+	total      int64
+	got        int64
+	label      string
+	out        io.Writer
+	tty        bool
+	start      time.Time
+	lastLog    time.Time
+	onProgress func()
 }
 
 func (p *progressReader) Read(buf []byte) (int, error) {
 	n, err := p.r.Read(buf)
 	if n > 0 {
 		p.got += int64(n)
+		if p.onProgress != nil {
+			p.onProgress()
+		}
 		if p.tty && p.out != nil && time.Since(p.lastLog) >= 80*time.Millisecond {
 			p.render(false)
 			p.lastLog = time.Now()
@@ -468,7 +512,7 @@ func downloadAndReplace(
 		fmt.Fprintf(out, "◆ Updating %s (%s)…\n", label, asset)
 	}
 
-	dlCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	dlCtx, touch, cancel := withIdleTimeout(ctx, 180*time.Second, assetIdleTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, strings.TrimRight(base, "/")+"/"+asset, nil)
 	if err != nil {
@@ -485,18 +529,20 @@ func downloadAndReplace(
 		tmp.Close()
 		return false, targetPath, fmt.Errorf("%s/%s: HTTP %d", base, asset, res.StatusCode)
 	}
+	touch()
 	totSize := expectedSize
 	if res.ContentLength > 0 {
 		totSize = res.ContentLength
 	}
 
 	pr := &progressReader{
-		r:     io.LimitReader(res.Body, 256<<20),
-		total: totSize,
-		label: label,
-		out:   out,
-		tty:   tty,
-		start: time.Now(),
+		r:          io.LimitReader(res.Body, 256<<20),
+		total:      totSize,
+		label:      label,
+		out:        out,
+		tty:        tty,
+		start:      time.Now(),
+		onProgress: touch,
 	}
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(tmp, h), pr); err != nil {
@@ -524,6 +570,35 @@ func downloadAndReplace(
 	return true, targetPath, nil
 }
 
+func downloadAndReplaceWithFallback(
+	ctx context.Context,
+	client *http.Client,
+	primaryBase string,
+	bases []string,
+	asset, expectedSum string,
+	expectedSize int64,
+	destPath, label string,
+	out io.Writer,
+) (updated bool, finalPath string, err error) {
+	ordered := orderDownloadBases(primaryBase, bases)
+	var lastErr error
+	tty := isTTYWriter(out)
+	for i, base := range ordered {
+		if i > 0 && out != nil && tty {
+			fmt.Fprintf(out, "\r  ↻ %-7s switching to %s…\n", label, hostLabel(base))
+		}
+		upd, fp, dlErr := downloadAndReplace(ctx, client, base, asset, expectedSum, expectedSize, destPath, label, out)
+		if dlErr == nil {
+			return upd, fp, nil
+		}
+		lastErr = dlErr
+		if ctx.Err() != nil {
+			return false, fp, lastErr
+		}
+	}
+	return false, destPath, lastErr
+}
+
 // CheckAndApply checks configured release feeds for a newer CLI binary matching the
 // current OS/arch, verifies SHA-256, and atomically replaces exePath.
 // Returns (true, nil) if the binary was replaced, (false, nil) if already up to date.
@@ -546,7 +621,7 @@ func CheckAndApply(ctx context.Context, client *http.Client, bases []string, exe
 	if !ok || meta.SHA256 == "" {
 		return false, fmt.Errorf("manifest missing checksum for %s", asset)
 	}
-	updated, _, err := downloadAndReplace(ctx, client, m.Base, asset, meta.SHA256, meta.Size, exePath, "srv", out)
+	updated, _, err := downloadAndReplaceWithFallback(ctx, client, m.Base, bases, asset, meta.SHA256, meta.Size, exePath, "srv", out)
 	return updated, err
 }
 
@@ -726,7 +801,9 @@ func fetchAssetSHA256(ctx context.Context, client *http.Client, base, asset stri
 func ensureNativeInstaller(
 	ctx context.Context,
 	client *http.Client,
-	base, instAsset string,
+	primaryBase string,
+	bases []string,
+	instAsset string,
 	meta manifestAsset,
 	cacheDirOverride string,
 	out io.Writer,
@@ -750,9 +827,39 @@ func ensureNativeInstaller(
 		return cached, nil
 	}
 
+	ordered := orderDownloadBases(primaryBase, bases)
+	tty := isTTYWriter(out)
+	var lastErr error
+	for i, base := range ordered {
+		if i > 0 && out != nil && tty {
+			fmt.Fprintf(out, "\r  ↻ Arcade  switching to %s…                              \n", hostLabel(base))
+		}
+		if err := downloadNativeInstallerFromBase(ctx, client, base, instAsset, meta, cacheDir, cached, out); err == nil {
+			return cached, nil
+		} else {
+			lastErr = err
+			if ctx.Err() != nil {
+				return "", lastErr
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no release bases available for native installer")
+	}
+	return "", lastErr
+}
+
+func downloadNativeInstallerFromBase(
+	ctx context.Context,
+	client *http.Client,
+	base, instAsset string,
+	meta manifestAsset,
+	cacheDir, cached string,
+	out io.Writer,
+) error {
 	tmp, err := os.CreateTemp(cacheDir, ".srv-inst-*")
 	if err != nil {
-		return "", err
+		return err
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -762,56 +869,58 @@ func ensureNativeInstaller(
 		}
 	}()
 
-	dlCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	dlCtx, touch, cancel := withIdleTimeout(ctx, 45*time.Second, installerIdleTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, strings.TrimRight(base, "/")+"/"+instAsset, nil)
 	if err != nil {
 		tmp.Close()
-		return "", err
+		return err
 	}
 	res, err := client.Do(req)
 	if err != nil {
 		tmp.Close()
-		return "", err
+		return err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		tmp.Close()
-		return "", fmt.Errorf("%s/%s: HTTP %d", base, instAsset, res.StatusCode)
+		return fmt.Errorf("%s/%s: HTTP %d", base, instAsset, res.StatusCode)
 	}
+	touch()
 	totSize := meta.Size
 	if res.ContentLength > 0 {
 		totSize = res.ContentLength
 	}
 	pr := &progressReader{
-		r:     io.LimitReader(res.Body, 32<<20),
-		total: totSize,
-		label: "Arcade",
-		out:   out,
-		tty:   isTTYWriter(out),
-		start: time.Now(),
+		r:          io.LimitReader(res.Body, 32<<20),
+		total:      totSize,
+		label:      "Arcade",
+		out:        out,
+		tty:        isTTYWriter(out),
+		start:      time.Now(),
+		onProgress: touch,
 	}
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(tmp, h), pr); err != nil {
 		tmp.Close()
-		return "", err
+		return err
 	}
 	pr.render(true)
 	if err := tmp.Chmod(0755); err != nil {
 		tmp.Close()
-		return "", err
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", err
+		return err
 	}
 	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), meta.SHA256) {
-		return "", errors.New("native installer checksum mismatch")
+		return errors.New("native installer checksum mismatch")
 	}
 	if err := replaceBinary(cached, tmpPath); err != nil {
-		return "", err
+		return err
 	}
 	cleanup = false
-	return cached, nil
+	return nil
 }
 
 func parseInstallerState(path string) map[string]string {
@@ -860,7 +969,7 @@ func tryRunNativeInstaller(
 		return false, false, false, nil
 	}
 
-	instBin, err := ensureNativeInstaller(ctx, client, m.Base, instAsset, meta, opts.CacheDir, out)
+	instBin, err := ensureNativeInstaller(ctx, client, m.Base, bases, instAsset, meta, opts.CacheDir, out)
 	if err != nil {
 		return false, false, false, nil
 	}
@@ -1088,7 +1197,7 @@ func ApplyOptions(ctx context.Context, opts Options, out io.Writer) (cliUpdated,
 
 	if opts.IncludeCLI {
 		meta := m.Assets[cliAsset]
-		upd, path, uerr := downloadAndReplace(ctx, client, m.Base, cliAsset, meta.SHA256, meta.Size, opts.CLIExe, "CLI", out)
+		upd, path, uerr := downloadAndReplaceWithFallback(ctx, client, m.Base, bases, cliAsset, meta.SHA256, meta.Size, opts.CLIExe, "CLI", out)
 		if uerr != nil {
 			return false, false, version, uerr
 		}
@@ -1107,7 +1216,7 @@ func ApplyOptions(ctx context.Context, opts Options, out io.Writer) (cliUpdated,
 
 	if wantDesktop {
 		if meta, ok := m.Assets[desktopAsset]; ok {
-			upd, path, uerr := downloadAndReplace(ctx, client, m.Base, desktopAsset, meta.SHA256, meta.Size, desktopPath, "Desktop", out)
+			upd, path, uerr := downloadAndReplaceWithFallback(ctx, client, m.Base, bases, desktopAsset, meta.SHA256, meta.Size, desktopPath, "Desktop", out)
 			if uerr != nil {
 				return cliUpdated, false, version, uerr
 			}

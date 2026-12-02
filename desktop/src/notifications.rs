@@ -12,6 +12,7 @@ const BUSY_MIN_DURATION: Duration = Duration::from_secs(2);
 const BUSY_BURST_CHANGES: u32 = 4;
 const BUSY_BURST_DURATION: Duration = Duration::from_millis(1200);
 const IDLE_DONE_QUIET: Duration = Duration::from_millis(4500);
+const USER_TYPING_ECHO_WINDOW: Duration = Duration::from_secs(4);
 const SESSION_ALERT_COOLDOWN: Duration = Duration::from_secs(6);
 const TERMINAL_ALERT_COOLDOWN: Duration = Duration::from_secs(4);
 const DONE_EXIT_DEDUP: Duration = Duration::from_secs(15);
@@ -71,6 +72,7 @@ struct TrackedSession {
     notified_idle: bool,
     last_alert_at: Option<Instant>,
     last_done_or_exit_at: Option<Instant>,
+    last_typing_at: Option<Instant>,
 }
 
 /// Tracks per-server, per-session lifecycle transitions across all connected nodes:
@@ -226,25 +228,34 @@ impl SessionNotifier {
                             });
                         }
                     } else if !s.exited && content_changed {
-                        let started = match prev.active_started_at {
-                            Some(t) if now.duration_since(prev.last_activity_at) < IDLE_DONE_QUIET => {
-                                prev.busy_changes = prev.busy_changes.saturating_add(1);
-                                t
+                        let from_user_typing = prev
+                            .last_typing_at
+                            .map(|t| now.duration_since(t) < USER_TYPING_ECHO_WINDOW)
+                            .unwrap_or(false);
+                        if !from_user_typing {
+                            let started = match prev.active_started_at {
+                                Some(t)
+                                    if now.duration_since(prev.last_activity_at)
+                                        < IDLE_DONE_QUIET =>
+                                {
+                                    prev.busy_changes = prev.busy_changes.saturating_add(1);
+                                    t
+                                }
+                                _ => {
+                                    prev.busy_changes = 1;
+                                    prev.active_started_at = Some(now);
+                                    now
+                                }
+                            };
+                            prev.last_activity_at = now;
+                            let span = now.duration_since(started);
+                            if (prev.busy_changes >= BUSY_MIN_CHANGES && span >= BUSY_MIN_DURATION)
+                                || (prev.busy_changes >= BUSY_BURST_CHANGES
+                                    && span >= BUSY_BURST_DURATION)
+                            {
+                                prev.was_busy = true;
+                                prev.notified_idle = false;
                             }
-                            _ => {
-                                prev.busy_changes = 1;
-                                prev.active_started_at = Some(now);
-                                now
-                            }
-                        };
-                        prev.last_activity_at = now;
-                        let span = now.duration_since(started);
-                        if (prev.busy_changes >= BUSY_MIN_CHANGES && span >= BUSY_MIN_DURATION)
-                            || (prev.busy_changes >= BUSY_BURST_CHANGES
-                                && span >= BUSY_BURST_DURATION)
-                        {
-                            prev.was_busy = true;
-                            prev.notified_idle = false;
                         }
                     } else if was_working && !actively_working {
                         // Just transitioned out of active work: anchor settle timer at `now`.
@@ -272,6 +283,7 @@ impl SessionNotifier {
                     notified_idle: !actively_working,
                     last_alert_at: None,
                     last_done_or_exit_at: None,
+                    last_typing_at: None,
                 };
                 if is_initialized && is_waiting {
                     tr.last_alert_at = Some(now);
@@ -328,6 +340,31 @@ impl SessionNotifier {
             });
         }
         events
+    }
+
+    /// Records local user keyboard/paste/scroll input so composing a prompt (without Enter)
+    /// never makes preview echoes look like an active agent run that fires a false `DONE` alert.
+    pub fn record_user_input(
+        &mut self,
+        server_host: &str,
+        session_id: &str,
+        submitted: bool,
+        now: Instant,
+    ) {
+        let key = format!("{server_host}:{session_id}");
+        if let Some(tr) = self.sessions.get_mut(&key) {
+            if submitted {
+                tr.last_typing_at = None;
+            } else {
+                tr.last_typing_at = Some(now);
+                if !tr.working {
+                    tr.was_busy = false;
+                    tr.notified_idle = true;
+                    tr.active_started_at = None;
+                    tr.busy_changes = 0;
+                }
+            }
+        }
     }
 
     pub fn record_terminal_alert(
@@ -467,6 +504,7 @@ pub fn is_status_chrome_line(line: &str) -> bool {
         || low.contains("shift+tab to")
         || low.contains("bypass permissions")
         || low.contains("auto-compact")
+        || (low.starts_with("[!] claude ") && low.contains("update"))
 }
 
 /// Detects whether an agent CLI (`agy`, `claude`, `codex`, `gemini`, etc.) is still actively
@@ -1401,6 +1439,82 @@ mod tests {
         assert!(evs[0].detail.as_deref().unwrap_or("").contains("429"));
         // Must not ALSO emit Completed after Stalled!
         assert!(notifier.poll_completed(t0 + Duration::from_secs(15)).is_empty());
+    }
+
+    #[test]
+    fn suppresses_false_done_while_user_is_typing_prompt_without_submitting() {
+        let mut notifier = SessionNotifier::new();
+        let t0 = Instant::now();
+
+        let idle = make_session(
+            "s1",
+            "alo",
+            "claude",
+            false,
+            false,
+            1000,
+            &[
+                "Ready.",
+                "❯ ",
+                "[!] claude 2.1.334 - paste: ! claude update",
+            ],
+        );
+        assert!(notifier.update("srv1", &[idle], t0).is_empty());
+
+        // User types a prompt over 5 seconds (without pressing Enter) -> server preview echoes each chunk.
+        for (i, draft) in [
+            "❯ я просто в claude",
+            "❯ я просто в claude пишу",
+            "❯ я просто в claude пишу запрос",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step_t = t0 + Duration::from_secs(1 + i as u64 * 2);
+            notifier.record_user_input("srv1", "s1", false, step_t);
+            let echoed = make_session(
+                "s1",
+                "alo",
+                "claude",
+                false,
+                false,
+                2000 + (i as i64) * 2000,
+                &[
+                    "Ready.",
+                    draft,
+                    "[!] claude 2.1.334 - paste: ! claude update",
+                ],
+            );
+            assert!(notifier
+                .update("srv1", &[echoed], step_t + Duration::from_millis(800))
+                .is_empty());
+        }
+
+        // User pauses typing to think — MUST NOT fire a false `DONE` notification!
+        assert!(notifier.poll_completed(t0 + Duration::from_secs(12)).is_empty());
+
+        // Once user presses Enter and agent runs + finishes, real `DONE` fires cleanly.
+        notifier.record_user_input("srv1", "s1", true, t0 + Duration::from_secs(13));
+        let work1 = make_session("s1", "alo", "claude", false, false, 14000, &["⠋ Reading files..."]);
+        assert!(notifier.update("srv1", &[work1], t0 + Duration::from_secs(14)).is_empty());
+        let done_view = make_session(
+            "s1",
+            "alo",
+            "claude",
+            false,
+            false,
+            18000,
+            &[
+                "Готово, поправил оба файла.",
+                "❯ ",
+                "[!] claude 2.1.334 - paste: ! claude update",
+            ],
+        );
+        assert!(notifier.update("srv1", &[done_view], t0 + Duration::from_secs(18)).is_empty());
+        let done = notifier.poll_completed(t0 + Duration::from_secs(24));
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].kind, NotificationKind::Completed);
+        assert_eq!(done[0].detail.as_deref(), Some("Готово, поправил оба файла."));
     }
 
     #[test]

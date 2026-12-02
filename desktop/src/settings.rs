@@ -54,6 +54,8 @@ pub struct DesktopSettings {
     pub explorer_order: Vec<String>,
     #[serde(default)]
     pub agent_usage: HashMap<String, u32>,
+    #[serde(default)]
+    pub recent_dirs: HashMap<String, Vec<String>>,
     #[serde(default = "default_true")]
     pub follow_agent_code: bool,
     #[serde(default = "default_cursor_shape")]
@@ -223,6 +225,7 @@ impl Default for DesktopSettings {
             composer_height: default_composer_height(),
             explorer_order: default_explorer_order(),
             agent_usage: HashMap::new(),
+            recent_dirs: HashMap::new(),
             follow_agent_code: true,
             terminal_cursor_shape: default_cursor_shape(),
             terminal_line_height: default_term_line_height(),
@@ -328,6 +331,42 @@ impl DesktopSettings {
         if self.download_dir.trim().is_empty() {
             self.download_dir = default_download_dir();
         }
+        self.recent_dirs.retain(|host, dirs| {
+            if host.trim().is_empty() {
+                return false;
+            }
+            let mut clean = Vec::new();
+            for d in dirs.iter() {
+                if let Some(norm) = normalize_recent_dir(d) {
+                    if !clean.contains(&norm) {
+                        clean.push(norm);
+                        if clean.len() >= MAX_RECENT_DIRS {
+                            break;
+                        }
+                    }
+                }
+            }
+            *dirs = clean;
+            !dirs.is_empty()
+        });
+    }
+
+    pub fn record_recent_dir(&mut self, server_host: &str, dir: &str) -> bool {
+        let host = server_host.trim();
+        if host.is_empty() {
+            return false;
+        }
+        let Some(norm) = normalize_recent_dir(dir) else {
+            return false;
+        };
+        let list = self.recent_dirs.entry(host.to_string()).or_default();
+        if list.first().map(|s| s.as_str()) == Some(norm.as_str()) {
+            return false;
+        }
+        list.retain(|d| d != &norm);
+        list.insert(0, norm);
+        list.truncate(MAX_RECENT_DIRS);
+        true
     }
 
     pub fn chunk_bytes(&self) -> u64 {
@@ -365,6 +404,24 @@ impl DesktopSettings {
             return PathBuf::from(home());
         }
         PathBuf::from(trimmed)
+    }
+}
+
+pub const MAX_RECENT_DIRS: usize = 12;
+
+pub fn normalize_recent_dir(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return None;
+    }
+    if trimmed == "/" {
+        return Some("/".to_string());
+    }
+    let clean = trimmed.trim_end_matches('/');
+    if clean.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(clean.to_string())
     }
 }
 
@@ -431,5 +488,24 @@ mod tests {
         assert_eq!(migrated.notify_sound_preset, "chime");
         assert!(migrated.notify_on_question && migrated.notify_on_completed && migrated.notify_on_error);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_dirs_tracks_mru_dedupes_and_clamps() {
+        let mut s = DesktopSettings::default();
+        assert!(s.record_recent_dir("srv1", "/root/srv/"));
+        assert!(!s.record_recent_dir("srv1", "/root/srv")); // already top
+        assert!(!s.record_recent_dir("srv1", "~")); // home skipped
+        assert!(s.record_recent_dir("srv1", "/root/parserx-work"));
+        assert!(s.record_recent_dir("srv1", "/root/srv"));
+        assert_eq!(
+            s.recent_dirs.get("srv1").unwrap(),
+            &vec!["/root/srv".to_string(), "/root/parserx-work".to_string()]
+        );
+        for i in 0..20 {
+            s.record_recent_dir("srv1", &format!("/tmp/dir-{i}"));
+        }
+        assert_eq!(s.recent_dirs.get("srv1").unwrap().len(), MAX_RECENT_DIRS);
+        assert_eq!(s.recent_dirs.get("srv1").unwrap()[0], "/tmp/dir-19");
     }
 }

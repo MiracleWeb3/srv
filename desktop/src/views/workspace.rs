@@ -856,10 +856,26 @@ impl Workspace {
                                                 {
                                                     let u = updated.clone();
                                                     pane.update(cx, |p, cx| {
+                                                        p.seen_in_server_list = true;
                                                         p.update_session_meta(u, cx);
                                                     });
-                                                } else if was_online == Some(true) {
-                                                    vanished.push(sid.to_string());
+                                                } else {
+                                                    let (seen, keep_open, age) = {
+                                                        let p = pane.read(cx);
+                                                        (
+                                                            p.seen_in_server_list,
+                                                            p.keep_open_on_exit,
+                                                            p.opened_at.elapsed(),
+                                                        )
+                                                    };
+                                                    if should_close_vanished_tab(
+                                                        was_online == Some(true),
+                                                        seen,
+                                                        keep_open,
+                                                        age,
+                                                    ) {
+                                                        vanished.push(sid.to_string());
+                                                    }
                                                 }
                                             }
                                         }
@@ -1287,6 +1303,27 @@ impl Workspace {
     fn persist_layout(&mut self) {
         self.settings.clamp();
         let _ = settings::save_atomic(&self.settings_path, &self.settings);
+    }
+
+    fn record_recent_dir(&mut self, server_host: &str, dir: &str) {
+        if self.settings.record_recent_dir(server_host, dir) {
+            self.persist_layout();
+        }
+    }
+
+    fn preferred_dir_for_server(&self, host: &str) -> String {
+        if self.file_tree.server_host == host && !self.file_tree.root_path.trim().is_empty() {
+            return self.file_tree.root_path.clone();
+        }
+        if let Some(recent) = self.settings.recent_dirs.get(host).and_then(|v| v.first()) {
+            if !recent.trim().is_empty() {
+                return recent.clone();
+            }
+        }
+        self.config
+            .server_by_host(host)
+            .map(|s| s.default_dir())
+            .unwrap_or_else(|| "~".into())
     }
 
     fn swap_blocks(&mut self, cx: &mut Context<Self>) {
@@ -1955,8 +1992,10 @@ impl Workspace {
             }
             SettingsAction::ResetDefaults => {
                 let usage = std::mem::take(&mut self.settings.agent_usage);
+                let recent_dirs = std::mem::take(&mut self.settings.recent_dirs);
                 self.settings = DesktopSettings::default();
                 self.settings.agent_usage = usage;
+                self.settings.recent_dirs = recent_dirs;
                 let dl = self.settings.download_dir.clone();
                 let mir = self.settings.custom_release_url.clone();
                 self.settings_download_input
@@ -2528,6 +2567,7 @@ impl Workspace {
         let host = server_host.to_string();
         let sid = session.id.clone();
         let dir_for_files = session.dir.clone();
+        self.record_recent_dir(server_host, &dir_for_files);
         let settings_snap = self.settings.clone();
         let pane = cx.new(|cx| {
             TerminalPane::new(
@@ -2546,6 +2586,7 @@ impl Workspace {
         let ws_exit = cx.entity().clone();
         let ws_hint = cx.entity().clone();
         let ws_alert = cx.entity().clone();
+        let ws_input = cx.entity().clone();
         let pane_for_ctx = pane.clone();
         let pane_for_link = pane.clone();
         let pane_for_alert = pane.clone();
@@ -2591,6 +2632,17 @@ impl Workspace {
                     ) {
                         ws.emit_session_notification(&nev, cx);
                     }
+                });
+            });
+            let h_input = host_for_cbs.clone();
+            p.set_on_user_input(move |input_sid, submitted, cx| {
+                ws_input.update(cx, |ws, _| {
+                    ws.session_notifier.record_user_input(
+                        &h_input,
+                        &input_sid,
+                        submitted,
+                        std::time::Instant::now(),
+                    );
                 });
             });
             let h_hint = host_for_cbs;
@@ -2937,7 +2989,7 @@ impl Workspace {
         let norm_cur = self.file_tree.root_path.trim_end_matches('/');
         let norm_new = dir.trim_end_matches('/');
         if self.file_tree.server_host != host || norm_cur != norm_new {
-            self.load_tree_root(&host, &dir, cx);
+            self.open_tree_root(&host, &dir, cx);
         }
     }
 
@@ -3176,7 +3228,7 @@ impl Workspace {
         self.files_expanded = true;
         self.settings.show_files_in_explorer = true;
         self.file_tree.selected = Some(path.to_string());
-        self.load_tree_root(host, parent, cx);
+        self.open_tree_root(host, parent, cx);
         cx.notify();
     }
 
@@ -3430,6 +3482,20 @@ impl Workspace {
     }
 
     fn load_tree_root(&mut self, server_host: &str, path: &str, cx: &mut Context<Self>) {
+        self.load_tree_root_inner(server_host, path, false, cx);
+    }
+
+    fn open_tree_root(&mut self, server_host: &str, path: &str, cx: &mut Context<Self>) {
+        self.load_tree_root_inner(server_host, path, true, cx);
+    }
+
+    fn load_tree_root_inner(
+        &mut self,
+        server_host: &str,
+        path: &str,
+        record_recent: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.clients.get(server_host).cloned() else {
             self.file_tree.error = Some("Select an HTTPS node to browse files".into());
             cx.notify();
@@ -3450,7 +3516,13 @@ impl Workspace {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
                     match res {
-                        Ok(listing) => ws.file_tree.apply_root_listing(&host, listing),
+                        Ok(listing) => {
+                            let canonical = listing.path.clone();
+                            ws.file_tree.apply_root_listing(&host, listing);
+                            if record_recent {
+                                ws.record_recent_dir(&host, &canonical);
+                            }
+                        }
                         Err(e) => {
                             ws.file_tree.loading.clear();
                             ws.file_tree.error = Some(e);
@@ -3588,7 +3660,7 @@ impl Workspace {
                 }
             }
             SidebarAction::SetTreeRoot(path) => {
-                self.load_tree_root(&resolved_file_host, &path, cx);
+                self.open_tree_root(&resolved_file_host, &path, cx);
             }
             SidebarAction::StartPathEdit => {
                 let cur = if self.file_tree.root_path.is_empty() {
@@ -3605,7 +3677,7 @@ impl Workspace {
                 let target = self.path_input.read(cx).value.trim().to_string();
                 self.path_editing = false;
                 if !target.is_empty() {
-                    self.load_tree_root(&resolved_file_host, &target, cx);
+                    self.open_tree_root(&resolved_file_host, &target, cx);
                     self.show_toast(format!("Opened {target}"), false, cx);
                 }
                 self.restore_focus(window, cx);
@@ -3734,11 +3806,7 @@ impl Workspace {
     }
 
     fn open_new_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let default_dir = self
-            .config
-            .server_by_host(&self.active_server)
-            .map(|s| s.default_dir())
-            .unwrap_or_else(|| "~".into());
+        let default_dir = self.preferred_dir_for_server(&self.active_server);
         self.open_new_session_modal_in_dir(default_dir, window, cx);
     }
 
@@ -3922,7 +3990,7 @@ impl Workspace {
                     });
                 }),
                 ContextEntry::item(icons::FOLDER_OPENED, "Open as Root", None, move |_, cx| {
-                    w2.update(cx, |ws, cx| ws.load_tree_root(&h2, &p2, cx));
+                    w2.update(cx, |ws, cx| ws.open_tree_root(&h2, &p2, cx));
                 }),
                 ContextEntry::Divider,
                 ContextEntry::item(icons::NEW_FILE, "New File...", None, move |w, cx| {
@@ -4559,7 +4627,7 @@ impl Workspace {
                         ws.sidebar_open = true;
                         ws.files_expanded = true;
                         ws.settings.show_files_in_explorer = true;
-                        ws.load_tree_root(&h7, &d7, cx);
+                        ws.open_tree_root(&h7, &d7, cx);
                     });
                 },
             ),
@@ -4664,6 +4732,7 @@ impl Workspace {
             Vec::new()
         };
 
+        let req_dir_for_recent = dir.clone();
         let req = CreateSessionReq {
             host: "local".into(),
             dir,
@@ -4685,6 +4754,16 @@ impl Workspace {
                     ws.new_session_modal.creating = false;
                     match res {
                         Ok(sess) => {
+                            let recorded_dir = if !sess.dir.trim().is_empty() {
+                                sess.dir.clone()
+                            } else {
+                                req_dir_for_recent
+                            };
+                            ws.record_recent_dir(&host, &recorded_dir);
+                            let entry = ws.sessions_by_server.entry(host.clone()).or_default();
+                            if !entry.iter().any(|s| s.id == sess.id) {
+                                entry.push(sess.clone());
+                            }
                             ws.new_session_modal.open = false;
                             ws.open_session_tab(&host, sess, false, cx);
                             if let Some(pane) = ws.active_pane() {
@@ -5560,6 +5639,16 @@ impl Workspace {
 
     fn send_quick_action(&mut self, cmd: &str, cx: &mut Context<Self>) {
         if let Some(pane) = self.active_pane() {
+            let (host, sid) = {
+                let p = pane.read(cx);
+                (p.server_host.clone(), p.session.id.clone())
+            };
+            self.session_notifier.record_user_input(
+                &host,
+                &sid,
+                cmd != "^C",
+                std::time::Instant::now(),
+            );
             pane.update(cx, |p, _| {
                 if cmd == "^C" {
                     p.send_raw_bytes(vec![0x03]);
@@ -5576,6 +5665,16 @@ impl Workspace {
             return;
         }
         if let Some(pane) = self.active_pane() {
+            let (host, sid) = {
+                let p = pane.read(cx);
+                (p.server_host.clone(), p.session.id.clone())
+            };
+            self.session_notifier.record_user_input(
+                &host,
+                &sid,
+                true,
+                std::time::Instant::now(),
+            );
             pane.update(cx, |p, _| p.send_text_and_enter(&txt));
             pane.read(cx).focus_handle.focus(window);
         }
@@ -8174,17 +8273,26 @@ impl Workspace {
     fn render_new_session_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let agents = self.available_agents(&self.active_server);
 
-        let quick_dirs: Vec<String> = self
+        let current_root = (self.file_tree.server_host == self.active_server
+            && !self.file_tree.root_path.trim().is_empty())
+        .then_some(self.file_tree.root_path.as_str());
+        let recent_dirs = self
+            .settings
+            .recent_dirs
+            .get(&self.active_server)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let live_sessions = self
+            .sessions_by_server
+            .get(&self.active_server)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let pinned_dirs = self
             .config
             .server_by_host(&self.active_server)
-            .map(|s| {
-                let mut d = s.pinned_dirs.clone();
-                if !d.contains(&"~".to_string()) {
-                    d.push("~".into());
-                }
-                d
-            })
-            .unwrap_or_else(|| vec!["~".into()]);
+            .map(|s| s.pinned_dirs.as_slice())
+            .unwrap_or(&[]);
+        let quick_dirs = collect_quick_dirs(current_root, recent_dirs, live_sessions, pinned_dirs);
 
         div()
             .id("new-sess-backdrop")
@@ -9918,6 +10026,58 @@ fn format_update_speed(bps: f64) -> String {
     }
 }
 
+/// Avoids closing a newly created tab when an in-flight `/api/events` snapshot arrives
+/// from before `POST /api/sessions` completed, or when a crashed startup tab is kept open.
+fn should_close_vanished_tab(
+    was_online: bool,
+    seen_in_server_list: bool,
+    keep_open_on_exit: bool,
+    age: Duration,
+) -> bool {
+    if !was_online || keep_open_on_exit {
+        return false;
+    }
+    seen_in_server_list || age >= Duration::from_secs(12)
+}
+
+fn collect_quick_dirs(
+    current_root: Option<&str>,
+    recent: &[String],
+    sessions: &[SessionInfo],
+    pinned: &[String],
+) -> Vec<String> {
+    const MAX_CHIPS: usize = 10;
+    let mut out: Vec<String> = Vec::new();
+    let push_dir = |out: &mut Vec<String>, raw: &str| {
+        if out.len() >= MAX_CHIPS - 1 {
+            return;
+        }
+        if let Some(norm) = settings::normalize_recent_dir(raw) {
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    };
+    if let Some(root) = current_root {
+        push_dir(&mut out, root);
+    }
+    for d in recent {
+        push_dir(&mut out, d);
+    }
+    let mut sorted_sessions: Vec<&SessionInfo> = sessions.iter().collect();
+    sorted_sessions.sort_by_key(|s| std::cmp::Reverse(s.updated.max(s.started)));
+    for s in sorted_sessions {
+        push_dir(&mut out, &s.dir);
+    }
+    for d in pinned {
+        push_dir(&mut out, d);
+    }
+    if !out.iter().any(|d| d == "~") {
+        out.push("~".into());
+    }
+    out
+}
+
 fn should_open_on_pc_by_ext(path: &str) -> bool {
     let Some((_, ext)) = path.rsplit_once('.') else {
         return false;
@@ -10065,5 +10225,54 @@ mod tests {
         assert_eq!(step_tab_slot([2, 2], true, 0, 0, Some(0), -1), Some((1, 1)));
         assert_eq!(nth_tab_slot([2, 2], true, 0, 2), Some((1, 0)));
         assert_eq!(nth_tab_slot([0, 0], true, 0, 0), None);
+    }
+
+    #[test]
+    fn quick_dirs_prioritizes_current_recent_and_live_sessions_before_pinned() {
+        let sessions = vec![
+            SessionInfo {
+                dir: "/root/old-proj".into(),
+                updated: 100,
+                ..Default::default()
+            },
+            SessionInfo {
+                dir: "/root/srv/".into(),
+                updated: 500,
+                ..Default::default()
+            },
+        ];
+        let recent = vec!["/root/parserx-work".to_string(), "/var/www".to_string()];
+        let pinned = vec![
+            "/money/qyzdar".to_string(),
+            "/root/parserx-work/".to_string(),
+            "/".to_string(),
+        ];
+        let chips = collect_quick_dirs(Some("/root/srv"), &recent, &sessions, &pinned);
+        assert_eq!(
+            chips,
+            vec![
+                "/root/srv",
+                "/root/parserx-work",
+                "/var/www",
+                "/root/old-proj",
+                "/money/qyzdar",
+                "/",
+                "~",
+            ]
+        );
+    }
+
+    #[test]
+    fn vanished_tab_guard_protects_fresh_and_early_exit_tabs() {
+        // Freshly created tab before server `/api/events` includes it must stay open.
+        assert!(!should_close_vanished_tab(true, false, false, Duration::from_millis(400)));
+        // Once seen in server list, vanishing means it genuinely closed remotely.
+        assert!(should_close_vanished_tab(true, true, false, Duration::from_millis(400)));
+        // After 12s grace without ever appearing, clean up.
+        assert!(should_close_vanished_tab(true, false, false, Duration::from_secs(12)));
+        // Early-exit startup error tab kept open for inspection must not auto-close.
+        assert!(!should_close_vanished_tab(true, true, true, Duration::from_secs(30)));
+        // Reconnecting from offline never drops tabs.
+        assert!(!should_close_vanished_tab(false, true, false, Duration::from_secs(30)));
     }
 }

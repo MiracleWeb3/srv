@@ -91,7 +91,15 @@ impl TerminalLink {
 
     /// True when a plain left-click (without Ctrl/Cmd) should open this link directly.
     pub fn allows_direct_click(&self, mouse_mode: bool) -> bool {
-        !mouse_mode || self.is_osc8 || self.styled_underline
+        if !mouse_mode || self.is_osc8 || self.styled_underline {
+            return true;
+        }
+        match &self.kind {
+            TerminalLinkKind::Url(_) => true,
+            TerminalLinkKind::File { path, line } => {
+                line.is_some() || is_direct_tui_file_path(path)
+            }
+        }
     }
 }
 
@@ -517,8 +525,13 @@ fn is_plausible_file_path(path: &str) -> bool {
         && b[0].is_ascii_alphabetic()
         && b[1] == b':'
         && (b[2] == b'\\' || b[2] == b'/');
-    if path.starts_with('/')
-        || path.starts_with("~/")
+    if path.starts_with('/') {
+        // Require a nested segment or extension so TUI slash commands (`/clear`, `/help`) aren't treated as files.
+        return path.len() >= 3
+            && !path.chars().all(|c| c == '/' || c == '.')
+            && (path[1..].contains('/') || path[1..].contains('.'));
+    }
+    if path.starts_with("~/")
         || path.starts_with("./")
         || path.starts_with("../")
         || is_win_abs
@@ -544,6 +557,42 @@ fn is_plausible_file_path(path: &str) -> bool {
             | "gif" | "svg" | "pdf" | "txt" | "log" | "csv" | "sh" | "ps1" | "exe" | "deb"
             | "dmg" | "doc" | "docx" | "xls" | "xlsx" | "c" | "h" | "cpp" | "hpp" | "java"
             | "sql"
+    )
+}
+
+fn is_direct_tui_file_path(path: &str) -> bool {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or("");
+    if base.is_empty() {
+        return false;
+    }
+    if let Some((stem, ext)) = base.rsplit_once('.') {
+        if !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 12
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+    }
+    matches!(
+        base,
+        ".env"
+            | ".gitignore"
+            | ".dockerignore"
+            | ".editorconfig"
+            | ".bashrc"
+            | ".zshrc"
+            | "Makefile"
+            | "Dockerfile"
+            | "Justfile"
+            | "Procfile"
+            | "Gemfile"
+            | "Rakefile"
+            | "Vagrantfile"
+            | "LICENSE"
+            | "README"
+            | "CHANGELOG"
     )
 }
 
@@ -752,6 +801,10 @@ impl TerminalEmulator {
         self.term
             .mode()
             .intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+    }
+
+    pub fn mouse_any_motion_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::MOUSE_MOTION)
     }
 
     pub fn sgr_mouse(&self) -> bool {
@@ -2055,6 +2108,11 @@ mod tests {
             encode_mouse_button(0, 12, 4, false, false, false, false, false, true),
             b"\x1b[<0;12;4m".to_vec()
         );
+        // Any-event hover motion (?1003h): button=3 + motion bit 32 => cb=35.
+        assert_eq!(
+            encode_mouse_button(3, 12, 4, false, true, false, false, false, true),
+            b"\x1b[<35;12;4M".to_vec()
+        );
     }
 
     #[test]
@@ -2165,6 +2223,47 @@ mod tests {
                 line: Some(7),
             }
         );
+    }
+
+    #[test]
+    fn allows_direct_click_on_colored_tui_paths_without_catching_slash_commands() {
+        let mut emu = TerminalEmulator::new(96, 6);
+        // Claude Code enables mouse mode and styles inline-code paths with color (no OSC 8, no underline).
+        emu.feed_bytes(b"\x1b[?1000h\x1b[?1006h");
+        emu.feed_bytes(
+            "● План записан: \x1b[38;2;140;160;240m/root/parserx-work/PLAN.md\x1b[0m. Сверяемся.\r\n"
+                .as_bytes(),
+        );
+        emu.feed_bytes(b"run /clear or /help in /root/parserx-work or open bot/outbox.py\r\n");
+
+        let snap = emu.snapshot();
+        assert!(emu.mouse_mode());
+
+        // Row 1: `/root/parserx-work/PLAN.md` starts at 1-based col 17 (`● ` + 14 Cyrillic/punct/space).
+        let hit_plan = snap.link_at(20, 1).expect("should detect PLAN.md path");
+        assert_eq!(
+            hit_plan.kind,
+            TerminalLinkKind::File {
+                path: "/root/parserx-work/PLAN.md".into(),
+                line: None,
+            }
+        );
+        assert!(!hit_plan.is_osc8);
+        assert!(!hit_plan.styled_underline);
+        assert!(hit_plan.allows_direct_click(true));
+
+        // Row 2: slash commands `/clear` and `/help` are NOT file links.
+        assert!(snap.link_at(6, 2).is_none());
+        assert!(snap.link_at(16, 2).is_none());
+
+        // Row 2: bare directory `/root/parserx-work` is detected (for Ctrl+Click) but doesn't hijack plain TUI click.
+        let hit_dir = snap.link_at(28, 2).expect("directory path detected");
+        assert!(!hit_dir.allows_direct_click(true));
+        assert!(hit_dir.allows_direct_click(false));
+
+        // Row 2: relative code path `bot/outbox.py` IS directly clickable in mouse-mode TUIs.
+        let hit_py = snap.link_at(55, 2).expect("relative py file detected");
+        assert!(hit_py.allows_direct_click(true));
     }
 
     #[test]
