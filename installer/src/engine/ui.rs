@@ -3,7 +3,7 @@
 //! explicit Cause-of-Death / Result overlay, clean Top Stat Bar, Hearts & Progress Gauges.
 
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::font::draw_big_centered;
+use crate::engine::font::{draw_big_centered, measure_big};
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Rgb, Theme};
 
 pub struct ActionBtn<'a> {
@@ -205,7 +205,9 @@ pub fn draw_start_card(
     keys: &[(&str, &str)],
     t: f32,
 ) {
-    let mw = canvas.w.saturating_sub(8).clamp(44, 72);
+    let big_w = measure_big(title, 1) as usize;
+    let desired_w = (big_w + 8).max(66);
+    let mw = desired_w.min(canvas.w.saturating_sub(6)).clamp(44, 92);
     let mh = (9 + legend.len() + keys.len().min(4)).min(canvas.h.saturating_sub(4));
     let x0 = (canvas.w.saturating_sub(mw)) / 2;
     let y0 = ((canvas.h.saturating_sub(mh)) / 2).max(2);
@@ -213,9 +215,9 @@ pub fn draw_start_card(
     let card_bg = lerp_rgb(th.bg, th.panel, 0.92);
     canvas.draw_panel(x0, y0, mw, mh, card_bg, th.accent, None, false);
 
-    // Big sculpted title or crisp header
+    // Big sculpted title or crisp header (guaranteed never to clip against border!)
     let mut r = y0 + 1;
-    if mh >= 15 && mw >= 54 {
+    if mh >= 15 && big_w + 6 <= mw {
         draw_big_centered(
             canvas,
             (x0 + mw / 2) as i32,

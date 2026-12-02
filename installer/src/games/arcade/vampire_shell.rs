@@ -6,7 +6,7 @@
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::hd::{draw_hd_gladiator, draw_hd_icon, HD_OUTLINE};
+use crate::engine::hd::{draw_hd_icon, draw_hd_vampire_unit, HD_OUTLINE};
 use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -529,33 +529,6 @@ impl VampireShell {
                 self.theme.bad,
             );
         }
-    }
-
-    /// Renders an animated flapping crimson-violet cyber-bat in native HD space.
-    fn draw_hd_bat(&self, canvas: &mut PixelCanvas, hcx: f32, hcy: f32, s: f32, flash: Option<Rgb>) {
-        let sx = s * 2.0;
-        let flap = (self.t * 14.0 + hcx * 0.1).sin() * s * 0.35;
-        let wing_hi = flash.unwrap_or(rgb(228, 72, 104));
-        let wing_lo = flash.unwrap_or(rgb(112, 34, 68));
-        let body = flash.unwrap_or(rgb(156, 86, 198));
-
-        let lw = [
-            (hcx, hcy),
-            (hcx - sx * 0.36, hcy - s * 0.38 + flap),
-            (hcx - sx * 0.68, hcy - s * 0.10 + flap),
-            (hcx - sx * 0.28, hcy + s * 0.24),
-        ];
-        let rw = [
-            (hcx, hcy),
-            (hcx + sx * 0.36, hcy - s * 0.38 + flap),
-            (hcx + sx * 0.68, hcy - s * 0.10 + flap),
-            (hcx + sx * 0.28, hcy + s * 0.24),
-        ];
-        canvas.fill_poly_grad_hd(&lw, wing_hi, wing_lo, Some(HD_OUTLINE));
-        canvas.fill_poly_grad_hd(&rw, wing_hi, wing_lo, Some(HD_OUTLINE));
-        canvas.fill_sphere_hd(hcx as i32, hcy as i32, (s * 0.24).max(1.8), body, rgb(238, 198, 252), wing_lo, Some(HD_OUTLINE));
-        canvas.set_hd((hcx - 2.0) as i32, (hcy - 1.0) as i32, rgb(252, 224, 96));
-        canvas.set_hd((hcx + 2.0) as i32, (hcy - 1.0) as i32, rgb(252, 224, 96));
     }
 
     /// Renders a gothic cyber-cathedral stone pillar with flickering wall brazier torchlight!
@@ -1207,14 +1180,14 @@ impl Game for VampireShell {
             canvas.stroke_ellipse_hd(cx, cy, (rx - 2).max(1), (ry - 1).max(1), rgb(240, 250, 255));
         }
 
-        // 5. Crisp 32-Bit HD Faceted XP Gems (`draw_hd_icon`!)
-        let gem_r = (st.h_px * 0.032).clamp(2.6, 4.4);
+        // 5. Crisp Proportional 32-Bit HD XP Gems (`draw_hd_icon`!)
+        let gem_r = (st.h_px * 0.022).clamp(2.0, 2.9);
         for g in &self.gems {
             if g.taken {
                 continue;
             }
             let gx = (st.hpx_x(g.x) + sx_hd) as i32;
-            let gy = (st.hpx_y(g.y + (self.t * 4.5 + g.x * 0.2).sin() * 0.9) + sy_hd) as i32;
+            let gy = (st.hpx_y(g.y + (self.t * 4.5 + g.x * 0.2).sin() * 0.8) + sy_hd) as i32;
             let kind = if g.val >= 3 {
                 "coin"
             } else if g.val == 2 {
@@ -1225,11 +1198,11 @@ impl Game for VampireShell {
             draw_hd_icon(canvas, gx, gy, gem_r, kind, self.t);
         }
 
-        // 6. Distinct HD Monster Waves & Towering Reaper Boss
-        let bat_s = st.entity_size(0.095);
-        let skel_s = st.entity_size(0.135);
-        let knight_s = st.entity_size(0.16);
-        let reaper_s = st.entity_size(0.24);
+        // 6. Theme-Matched Gothic Monster Waves & Towering Grim Reaper Boss (`draw_hd_vampire_unit`!)
+        let bat_s = st.entity_size(0.11);
+        let skel_s = st.entity_size(0.165);
+        let knight_s = st.entity_size(0.205);
+        let reaper_s = st.entity_size(0.29);
         for m in &self.monsters {
             if !m.alive {
                 continue;
@@ -1245,52 +1218,19 @@ impl Game for VampireShell {
             };
             let facing_r = self.px >= m.x;
             match m.kind {
-                MonsterKind::Bat => self.draw_hd_bat(canvas, mx, my, bat_s, flash),
+                MonsterKind::Bat => {
+                    draw_hd_vampire_unit(canvas, mx, my + bat_s * 0.45, bat_s, 1, self.t * 5.0 + m.x * 0.2, facing_r, flash);
+                }
                 MonsterKind::Skeleton => {
-                    draw_hd_gladiator(
-                        canvas,
-                        mx,
-                        my + skel_s * 0.46,
-                        skel_s,
-                        3,
-                        self.t * 7.0 + m.x * 0.1,
-                        facing_r,
-                        false,
-                        rgb(232, 228, 218),
-                        rgb(104, 226, 152),
-                        flash,
-                    );
+                    draw_hd_vampire_unit(canvas, mx, my + skel_s * 0.48, skel_s, 2, self.t * 6.5 + m.x * 0.1, facing_r, flash);
                 }
                 MonsterKind::Knight => {
-                    draw_hd_gladiator(
-                        canvas,
-                        mx,
-                        my + knight_s * 0.46,
-                        knight_s,
-                        0,
-                        self.t * 5.5 + m.x * 0.1,
-                        facing_r,
-                        false,
-                        rgb(164, 178, 202),
-                        rgb(232, 78, 98),
-                        flash,
-                    );
+                    canvas.radial_glow_hd(mx as i32, my as i32, (knight_s * 1.45) as i32, (knight_s * 0.72) as i32, rgb(186, 118, 242), 0.24);
+                    draw_hd_vampire_unit(canvas, mx, my + knight_s * 0.48, knight_s, 2, self.t * 5.0 + m.x * 0.1, facing_r, flash);
                 }
                 MonsterKind::Reaper => {
-                    canvas.radial_glow_hd(mx as i32, my as i32, (reaper_s * 1.8) as i32, (reaper_s * 0.95) as i32, rgb(228, 62, 86), 0.28);
-                    draw_hd_gladiator(
-                        canvas,
-                        mx,
-                        my + reaper_s * 0.46,
-                        reaper_s,
-                        5,
-                        self.t * 4.5,
-                        facing_r,
-                        m.slam_cd < 0.8,
-                        rgb(76, 62, 98),
-                        rgb(242, 74, 96),
-                        flash,
-                    );
+                    canvas.radial_glow_hd(mx as i32, my as i32, (reaper_s * 1.9) as i32, (reaper_s * 0.95) as i32, rgb(176, 72, 232), 0.30);
+                    draw_hd_vampire_unit(canvas, mx, my + reaper_s * 0.48, reaper_s, 3, self.t * 3.8, facing_r, flash);
                 }
             }
 
@@ -1348,20 +1288,20 @@ impl Game for VampireShell {
             }
         }
 
-        // 8. Shaded Orbiting Cyber-Blades & Sleek HD Gladiator Hunter (`16.5%` stage height!)
+        // 8. Shaded Orbiting Silver Blades & Gothic Vampire Hunter Hero (`18.5%` stage height!)
         let hx = st.hpx_x(self.px) + sx_hd;
         let hy = st.hpx_y(self.py) + sy_hd;
-        let hero_s = st.entity_size(0.165);
+        let hero_s = st.entity_size(0.185);
         for (bx, by) in self.blade_positions() {
             let bxh = st.hpx_x(bx) + sx_hd;
             let byh = st.hpx_y(by) + sy_hd;
-            let bs = (st.h_px * 0.045).clamp(3.0, 5.5);
+            let bs = (st.h_px * 0.036).clamp(2.5, 4.4);
             let spin = self.t * 10.0;
             let ca = spin.cos();
             let sa = spin.sin();
             let xf = |u: f32, v: f32| (bxh + (u * ca - v * sa) * 2.0, byh + (u * sa + v * ca));
             let blade = [xf(bs, 0.0), xf(0.0, -bs * 0.42), xf(-bs, 0.0), xf(0.0, bs * 0.42)];
-            canvas.radial_glow_hd(bxh as i32, byh as i32, (bs * 2.6) as i32, (bs * 1.4) as i32, rgb(104, 226, 252), 0.30);
+            canvas.radial_glow_hd(bxh as i32, byh as i32, (bs * 2.4) as i32, (bs * 1.3) as i32, rgb(104, 226, 252), 0.28);
             canvas.fill_poly_grad_hd(&blade, rgb(246, 252, 255), rgb(84, 206, 242), Some(HD_OUTLINE));
         }
 
@@ -1372,17 +1312,14 @@ impl Game for VampireShell {
             } else {
                 None
             };
-            draw_hd_gladiator(
+            draw_hd_vampire_unit(
                 canvas,
                 hx,
-                hy + hero_s * 0.46,
+                hy + hero_s * 0.48,
                 hero_s,
                 0,
                 self.walk_phase,
                 self.facing >= 0.0,
-                self.attack_vis_t > 0.0,
-                rgb(186, 134, 232),
-                rgb(104, 224, 252),
                 flash,
             );
         }

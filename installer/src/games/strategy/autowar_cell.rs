@@ -5,7 +5,7 @@
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::hd::draw_hd_gladiator;
+use crate::engine::hd::draw_hd_bio_cell;
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -52,12 +52,12 @@ impl CellKind {
         }
     }
 
-    fn class_id(self) -> usize {
+    fn bio_kind(self) -> usize {
         match self {
-            CellKind::Phalanx => 0, // Armored Shield Knight
-            CellKind::Virus => 3,   // Twin-Blade Assassin
-            CellKind::Mitosis => 2, // Crystal-Staff Bio-Mage
-            CellKind::Titan => 4,   // Heavy Siege Bio-Mech
+            CellKind::Phalanx => 0, // BioMacrophage
+            CellKind::Virus => 1,   // BioVirusStriker
+            CellKind::Mitosis => 2, // BioPlasmaMicrobe
+            CellKind::Titan => 3,   // BioMitosisBoss
         }
     }
 }
@@ -986,12 +986,12 @@ impl Game for AutowarCellGame {
             canvas.radial_glow_hd(px1 as i32, py1 as i32, 6, 3, pr.col, 0.40);
         }
 
-        // 4. 32-BIT HD SHADED MULTI-PART BIO-MECH UNITS (`draw_hd_gladiator` + cellular membranes + HD HP bars!)
-        // Sort by Y for clean isometric depth layering!
+        // 4. 32-BIT HD MICROSCOPIC BIO-ORGANISM UNITS (`draw_hd_bio_cell` + team membrane rings + HD HP bars!)
+        // Sort by Y for clean depth layering!
         let mut order: Vec<usize> = (0..self.units.len()).collect();
         order.sort_by(|&a, &b| self.units[a].ny.total_cmp(&self.units[b].ny));
 
-        let base_size = (ry as f32 * 0.26).clamp(8.0, 14.5);
+        let base_size = (ry as f32 * 0.25).clamp(8.0, 14.0);
         for &idx in &order {
             let u = &self.units[idx];
             let (ux, uy) = Self::norm_to_hd(&stage, u.nx, u.ny);
@@ -1002,38 +1002,44 @@ impl Game for AutowarCellGame {
                 CellKind::Mitosis => 0.96,
                 CellKind::Virus => 0.88,
             };
-            let size = (base_size * kind_scale * breath).clamp(8.0, 18.0);
-            let feet_y = uy + size * 0.42;
-
-            let (col_hi, col_acc, mem_col) = match (u.kind, u.ally) {
-                (CellKind::Phalanx, true) => (rgb(98, 214, 158), rgb(244, 212, 112), rgb(86, 218, 158)),
-                (CellKind::Phalanx, false) => (rgb(218, 86, 102), rgb(246, 178, 88), rgb(228, 92, 108)),
-                (CellKind::Virus, true) => (rgb(104, 218, 246), rgb(224, 250, 255), rgb(96, 216, 246)),
-                (CellKind::Virus, false) => (rgb(236, 118, 82), rgb(252, 216, 128), rgb(238, 112, 86)),
-                (CellKind::Mitosis, true) => (rgb(148, 232, 144), rgb(118, 248, 212), rgb(142, 236, 152)),
-                (CellKind::Mitosis, false) => (rgb(198, 116, 234), rgb(246, 198, 252), rgb(202, 112, 238)),
-                (CellKind::Titan, true) => (rgb(242, 202, 96), rgb(104, 228, 182), rgb(246, 206, 98)),
-                (CellKind::Titan, false) => (rgb(232, 78, 98), rgb(252, 168, 76), rgb(238, 86, 102)),
+            let size = (base_size * kind_scale * breath).clamp(7.5, 17.5);
+            let lunge = if u.atk_anim > 0.0 {
+                if u.facing_right { size * 0.22 } else { -size * 0.22 }
+            } else {
+                0.0
             };
 
-            // Translucent cellular membrane aura & organelle ring around each bio-mech!
+            let mem_col = if u.ally {
+                match u.kind {
+                    CellKind::Phalanx => rgb(86, 218, 158),
+                    CellKind::Virus => rgb(96, 216, 246),
+                    CellKind::Mitosis => rgb(142, 236, 152),
+                    CellKind::Titan => rgb(246, 206, 98),
+                }
+            } else {
+                match u.kind {
+                    CellKind::Phalanx => rgb(228, 92, 108),
+                    CellKind::Virus => rgb(238, 112, 86),
+                    CellKind::Mitosis => rgb(202, 112, 238),
+                    CellKind::Titan => rgb(238, 86, 102),
+                }
+            };
+
+            // Translucent team-colored cellular membrane aura & organelle ring!
             let mem_rx = (size * 1.15 * if u.div_anim > 0.0 { 1.25 } else { 1.0 }) as i32;
             let mem_ry = (size * 0.56) as i32;
-            canvas.radial_glow_hd(ux as i32, uy as i32, mem_rx + 4, mem_ry + 3, mem_col, if u.div_anim > 0.0 { 0.32 } else { 0.14 });
-            canvas.stroke_ellipse_hd(ux as i32, uy as i32, mem_rx, mem_ry, scale_rgb(mem_col, 0.58));
+            canvas.radial_glow_hd((ux + lunge) as i32, uy as i32, mem_rx + 4, mem_ry + 3, mem_col, if u.div_anim > 0.0 { 0.34 } else { 0.16 });
+            canvas.stroke_ellipse_hd((ux + lunge) as i32, uy as i32, mem_rx, mem_ry, scale_rgb(mem_col, 0.72));
 
-            // 32-bit HD Articulated Bio-Gladiator unit!
-            draw_hd_gladiator(
+            // 32-bit AI Pixel-Art Microscopic Bio-Organism Sprite!
+            draw_hd_bio_cell(
                 canvas,
-                ux,
-                feet_y,
+                ux + lunge,
+                uy,
                 size,
-                u.kind.class_id(),
+                u.kind.bio_kind(),
                 self.t * 6.0 + u.pulse_phase,
                 u.facing_right,
-                u.atk_anim > 0.0,
-                col_hi,
-                col_acc,
                 if u.hit_flash > 0.0 { Some(rgb(252, 248, 236)) } else { None },
             );
 
@@ -1050,8 +1056,8 @@ impl Game for AutowarCellGame {
                 let hp_col = if u.ally { self.th.good } else { self.th.bad };
                 draw_bar_hd(
                     canvas,
-                    ux as i32 - bw / 2,
-                    (feet_y - size - 3.0) as i32,
+                    (ux + lunge) as i32 - bw / 2,
+                    (uy - size * 0.58 - 3.0) as i32,
                     bw,
                     2,
                     u.hp / u.max_hp.max(1.0),

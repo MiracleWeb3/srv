@@ -5,7 +5,7 @@
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::hd::{draw_hd_felt_table, draw_hd_shotgun, HD_OUTLINE};
+use crate::engine::hd::{draw_hd_felt_table, draw_hd_noir_dealer, draw_hd_shotgun, HD_OUTLINE};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_start_card, draw_top_stats,
@@ -530,14 +530,14 @@ impl TtyBuckshot {
         self.fire_shot(false, target, sfx);
     }
 
-    /// 32/64-bit HD Procedural Hooded Noir Dealer Silhouette across the table!
+    /// 32-bit AI Pixel-Art Sinister Hooded Noir Dealer Bust across the table (`NoirDealer` + handcuffs)!
     fn draw_hd_dealer(&self, canvas: &mut PixelCanvas, hcx: f32, hcy: f32, s: f32) {
         let sx = s * 2.0;
         let recoil = if self.dealer_recoil > 0.0 { -s * 0.22 } else { 0.0 };
-        let cy = hcy + recoil + (self.t * 2.1).sin() * 0.8;
+        let cy = hcy + recoil;
         let hurt = self.dealer_recoil > 0.22;
 
-        // Atmospheric smoky rim halo behind hooded silhouette
+        // Atmospheric smoky rim halo behind hooded dealer
         let aura = if hurt {
             COL_RUBY_HI
         } else if self.turn == Turn::DealerThink {
@@ -545,75 +545,17 @@ impl TtyBuckshot {
         } else {
             rgb(142, 62, 74)
         };
-        canvas.radial_glow_hd(hcx as i32, cy as i32, (sx * 1.45) as i32, (s * 1.15) as i32, aura, 0.26);
+        canvas.radial_glow_hd(hcx as i32, cy as i32, (sx * 1.45) as i32, (s * 1.15) as i32, aura, 0.24);
 
-        // Draped noir trench shoulders
-        let coat_hi = if hurt { rgb(124, 42, 52) } else { rgb(46, 38, 56) };
-        let coat_lo = rgb(14, 11, 20);
-        let shoulders = [
-            (hcx - sx * 1.25, cy + s * 0.92),
-            (hcx - sx * 0.88, cy + s * 0.22),
-            (hcx - sx * 0.42, cy - s * 0.05),
-            (hcx + sx * 0.42, cy - s * 0.05),
-            (hcx + sx * 0.88, cy + s * 0.22),
-            (hcx + sx * 1.25, cy + s * 0.92),
-        ];
-        canvas.fill_poly_grad_hd(&shoulders, coat_hi, coat_lo, Some(HD_OUTLINE));
+        let flash = if hurt { Some(COL_RUBY_HI) } else { None };
+        draw_hd_noir_dealer(canvas, hcx, cy, (s * 2.15).clamp(16.0, 34.0), self.t, flash);
 
-        // Sculpted pointed Noir Cowl Hood
-        let hood_hi = if hurt { rgb(162, 52, 66) } else { rgb(66, 54, 78) };
-        let hood_lo = rgb(18, 14, 24);
-        let hood = [
-            (hcx, cy - s * 0.96),
-            (hcx + sx * 0.56, cy - s * 0.62),
-            (hcx + sx * 0.66, cy + s * 0.14),
-            (hcx + sx * 0.36, cy + s * 0.48),
-            (hcx - sx * 0.36, cy + s * 0.48),
-            (hcx - sx * 0.66, cy + s * 0.14),
-            (hcx - sx * 0.56, cy - s * 0.62),
-        ];
-        canvas.fill_poly_grad_hd(&hood, hood_hi, hood_lo, Some(HD_OUTLINE));
-
-        // Deep abyssal shadow cavity inside hood
-        canvas.fill_ellipse_hd(
-            hcx as i32,
-            (cy - s * 0.14) as i32,
-            (sx * 0.42) as i32,
-            (s * 0.50) as i32,
-            rgb(7, 6, 11),
-        );
-
-        // Piercing glowing eyes (crimson idle, blazing gold when aiming, narrow smirk)
-        let eye_col = if self.turn == Turn::DealerThink {
-            COL_GOLD_HI
-        } else {
-            rgb(246, 72, 88)
-        };
-        let eye_y = (cy - s * 0.20) as i32;
-        let eye_h = if self.dealer_smirk_t > 0.0 { 1 } else { 2 };
-        let look_x = (self.t * 1.4).sin() * sx * 0.03;
-        for side in [-1.0f32, 1.0] {
-            let ex = (hcx + side * sx * 0.18 + look_x) as i32;
-            canvas.radial_glow_hd(ex, eye_y, (sx * 0.20) as i32, (s * 0.22) as i32, eye_col, 0.52);
-            canvas.fill_rect_hd(ex - 2, eye_y - eye_h / 2, 4, eye_h, eye_col);
-            canvas.set_hd(ex, eye_y, rgb(255, 250, 240));
-        }
-
-        // Subtle skeletal grin glint inside shadow
-        let grin_y = (cy + s * 0.14) as i32;
-        let grin_w = (sx * if self.dealer_smirk_t > 0.0 { 0.32 } else { 0.22 }) as i32;
-        for gx in (-grin_w / 2..=grin_w / 2).step_by(3) {
-            canvas.fill_rect_hd(hcx as i32 + gx, grin_y, 2, 1, rgb(186, 178, 168));
-        }
-
-        // Gloved hands resting on table edge — or locked in gleaming steel Handcuffs!
-        let hand_y = cy + s * 0.78;
-        canvas.fill_sphere_hd((hcx - sx * 0.62) as i32, hand_y as i32, (s * 0.15).max(1.5), rgb(52, 46, 62), rgb(118, 110, 134), HD_OUTLINE, Some(HD_OUTLINE));
-        canvas.fill_sphere_hd((hcx + sx * 0.62) as i32, hand_y as i32, (s * 0.15).max(1.5), rgb(52, 46, 62), rgb(118, 110, 134), HD_OUTLINE, Some(HD_OUTLINE));
+        // Gleaming steel Handcuffs locked across foreground when dealer is cuffed!
         if self.dealer_cuffed {
-            canvas.stroke_ellipse_hd((hcx - sx * 0.62) as i32, hand_y as i32, (sx * 0.20) as i32, (s * 0.20) as i32, COL_SILVER_HI);
-            canvas.stroke_ellipse_hd((hcx + sx * 0.62) as i32, hand_y as i32, (sx * 0.20) as i32, (s * 0.20) as i32, COL_SILVER_HI);
-            canvas.aa_line_hd(hcx - sx * 0.42, hand_y, hcx + sx * 0.42, hand_y, COL_SILVER_HI, 0.95);
+            let hand_y = cy + s * 0.72;
+            canvas.stroke_ellipse_hd((hcx - sx * 0.56) as i32, hand_y as i32, (sx * 0.20) as i32, (s * 0.20) as i32, COL_SILVER_HI);
+            canvas.stroke_ellipse_hd((hcx + sx * 0.56) as i32, hand_y as i32, (sx * 0.20) as i32, (s * 0.20) as i32, COL_SILVER_HI);
+            canvas.aa_line_hd(hcx - sx * 0.36, hand_y, hcx + sx * 0.36, hand_y, COL_SILVER_HI, 0.95);
         }
     }
 

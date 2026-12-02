@@ -5,7 +5,9 @@
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::hd::{draw_hd_space_backdrop, draw_hd_worker, HD_OUTLINE};
+use crate::engine::hd::{
+    draw_hd_astronaut, draw_hd_freighter, draw_hd_space_backdrop, draw_hd_space_enemy, HD_OUTLINE,
+};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -640,43 +642,30 @@ impl CargoRustGame {
         );
     }
 
-    /// Draws an animated 32-bit shaded cargo freighter on the Star-Sector Map with volumetric thruster plume!
+    /// Draws an animated 32-bit AI Cargo Freighter on the Star-Sector Map with volumetric thruster plume!
     fn draw_map_freighter(
         canvas: &mut PixelCanvas,
         hx: f32,
         hy: f32,
         dir_x: f32,
-        body_hi: Rgb,
-        body_lo: Rgb,
         plume_col: Rgb,
         scale: f32,
         t: f32,
     ) {
-        let s = scale.clamp(3.0, 7.5);
-        let sx = s * 2.0;
+        let s = (scale * 1.9).clamp(7.0, 14.0);
         let d = if dir_x >= 0.0 { 1.0 } else { -1.0 };
         let fl = 0.75 + 0.25 * (t * 28.0).sin();
 
-        // Volumetric thruster plume behind ship
-        let plume = [
-            (hx - sx * d * 0.48, hy - s * 0.22),
-            (hx - sx * d * (0.55 + 0.65 * fl), hy),
-            (hx - sx * d * 0.48, hy + s * 0.22),
-        ];
-        canvas.radial_glow_hd((hx - sx * d * 0.65) as i32, hy as i32, (sx * 0.55) as i32, (s * 0.45) as i32, plume_col, 0.42);
-        canvas.fill_poly_grad_hd(&plume, rgb(252, 250, 230), plume_col, None);
-
-        // Armored cargo container hull + tapered prow
-        let hull = [
-            (hx + sx * d * 0.72, hy),
-            (hx + sx * d * 0.22, hy - s * 0.36),
-            (hx - sx * d * 0.52, hy - s * 0.34),
-            (hx - sx * d * 0.52, hy + s * 0.34),
-            (hx + sx * d * 0.22, hy + s * 0.36),
-        ];
-        canvas.fill_poly_grad_hd(&hull, body_hi, body_lo, Some(HD_OUTLINE));
-        // Glowing cockpit bridge window
-        canvas.fill_rect_hd((hx + sx * d * 0.24 - 1.5) as i32, (hy - 1.0) as i32, 3, 2, rgb(138, 236, 255));
+        // Volumetric thruster plume behind stern
+        canvas.radial_glow_hd(
+            (hx - s * d * 1.15) as i32,
+            hy as i32,
+            (s * 0.95 * fl) as i32,
+            (s * 0.42) as i32,
+            plume_col,
+            0.46,
+        );
+        draw_hd_freighter(canvas, hx, hy, s, dir_x < 0.0);
     }
 
     /// Renders the zoomed-out 64-bit Star-Sector Logistics Map (top 42% of viewport)!
@@ -717,10 +706,8 @@ impl CargoRustGame {
                 cx,
                 cy,
                 p1x - p0x,
-                rgb(138, 162, 188),
-                rgb(58, 72, 92),
                 rgb(92, 198, 242),
-                3.2,
+                3.6,
                 self.t + k as f32 * 2.0,
             );
         }
@@ -798,10 +785,8 @@ impl CargoRustGame {
             ship_hx,
             ship_hy,
             bx - ax,
-            rgb(244, 198, 96),
-            rgb(148, 96, 44),
             rgb(104, 218, 252),
-            5.2 * rad_scale,
+            5.6 * rad_scale,
             self.t,
         );
 
@@ -809,9 +794,20 @@ impl CargoRustGame {
         if self.pirate.active {
             let phx = mx0 as f32 + self.pirate.nx * mw as f32;
             let phy = my0 as f32 + self.pirate.ny * mh as f32;
-            let p_hi = if self.pirate.hit_flash > 0.0 { rgb(255, 252, 236) } else { rgb(242, 82, 98) };
-            let p_lo = rgb(124, 32, 46);
-            Self::draw_map_freighter(canvas, phx, phy, ship_hx - phx, p_hi, p_lo, rgb(252, 146, 62), 4.8 * rad_scale, self.t * 1.4);
+            let flash = if self.pirate.hit_flash > 0.0 {
+                Some(rgb(255, 252, 236))
+            } else {
+                None
+            };
+            draw_hd_space_enemy(
+                canvas,
+                phx,
+                phy,
+                (5.2 * rad_scale * 1.9).clamp(7.5, 13.0),
+                0,
+                self.t,
+                flash,
+            );
             // Pulsing red pirate lock-on ring + countdown
             let lock_r = (5.0 + 1.5 * (self.t * 9.0).sin()) as i32;
             canvas.stroke_ellipse_hd(phx as i32, phy as i32, lock_r * 2, lock_r, self.th.bad);
@@ -1317,24 +1313,28 @@ impl Game for CargoRustGame {
             );
         }
 
-        // 4. 32-bit HD EVA Engineer Crew walking along interior catwalk (`draw_hd_worker`)!
+        // 4. 32-bit HD EVA Space Astronaut Engineer walking along interior catwalk (`draw_hd_astronaut`)!
         let crew_hx = inner_x0 as f32 + (self.crew_pos + 0.5) * rw as f32;
         let crew_feet_y = (inner_y0 + inner_h - 3) as f32;
-        let crew_size = (inner_h as f32 * 0.48).clamp(7.0, 14.0);
+        let crew_size = (inner_h as f32 * 0.56).clamp(9.0, 16.0);
         let moving = (self.crew_pos - self.selected as f32).abs() > 0.05;
-        let eva_col = if self.crew_work_anim > 0.18 {
-            rgb(252, 214, 98)
-        } else {
-            rgb(238, 142, 62)
-        };
-        draw_hd_worker(
+        if self.crew_work_anim > 0.05 {
+            canvas.radial_glow_hd(
+                crew_hx as i32,
+                (crew_feet_y - crew_size * 0.5) as i32,
+                (crew_size * 1.2) as i32,
+                (crew_size * 0.65) as i32,
+                rgb(252, 214, 98),
+                0.34,
+            );
+        }
+        draw_hd_astronaut(
             canvas,
             crew_hx,
             crew_feet_y,
             crew_size,
             if moving { self.t * 10.0 } else { self.t * 2.0 },
-            self.crew_work_anim > 0.05,
-            eva_col,
+            self.selected as f32 >= self.crew_pos,
         );
 
         // Route progress pill cleanly tucked top-left of star map

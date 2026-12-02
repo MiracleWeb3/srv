@@ -1193,7 +1193,7 @@ impl Game for KatanaZero {
         }
 
         // 6. 32-Bit HD Soldiers (Gunner with laser sight, ShieldMech with energy shield, Blader)
-        let soldier_s = st.entity_size(0.175);
+        let soldier_s = st.entity_size(0.19);
         for e in &self.enemies {
             if !e.alive {
                 continue;
@@ -1245,7 +1245,7 @@ impl Game for KatanaZero {
                 EnemyKind::Blader => 2,
             };
             let esize = if e.kind == EnemyKind::ShieldMech {
-                st.entity_size(0.19)
+                st.entity_size(0.22)
             } else {
                 soldier_s
             };
@@ -1266,8 +1266,8 @@ impl Game for KatanaZero {
             );
         }
 
-        // 7. Glowing Phong Parryable Bullets + Parry Ring Indicator + Chronos Trajectories!
-        let br = (st.h_px * 0.026).clamp(1.8, 3.6);
+        // 7. Crisp Glowing Parryable Bullets + Parry Ring Indicator + Chronos Trajectories!
+        let br = (st.h_px * 0.018).clamp(1.4, 2.2);
         for b in &self.bullets {
             if !b.alive {
                 continue;
@@ -1308,7 +1308,7 @@ impl Game for KatanaZero {
         }
 
         // 8. Chronos Slow-Mo Afterimage Ghosts + Sleek 32/64-Bit HD Cyber-Samurai!
-        let hero_s = st.entity_size(0.175);
+        let hero_s = st.entity_size(0.20);
         for g in &self.ghosts {
             let f = (g.ttl / g.max_ttl).clamp(0.0, 1.0);
             let tint = lerp_rgb(rgb(26, 52, 86), rgb(88, 198, 238), f * 0.75);

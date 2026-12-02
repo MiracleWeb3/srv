@@ -1,6 +1,7 @@
-//! Ultra-fast 32-bit/64-bit AI-generated Pixel-Art Sprite Atlas (`hd_atlas.bin`).
+//! Ultra-fast 32-bit/64-bit AI-generated Pixel-Art Sprite Atlas (`hd_atlas.bin` — 52 theme-matched sprites!).
 //! Stores up to 255 TrueColor RGB shades per sprite at native `2×2` Quadrant HD aspect (`540×130`),
-//! decoded once on startup in <1ms via `OnceLock`, and blitted with zero allocations at 60 FPS!
+//! decoded once on startup in <1ms via `OnceLock`, and blitted with zero allocations using
+//! outline-preserving area-filtered downsampling so silhouettes stay razor-sharp at EVERY zoom level!
 
 #![allow(dead_code)]
 
@@ -13,50 +14,70 @@ static ATLAS_BYTES: &[u8] = include_bytes!("../assets/hd_atlas.bin");
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub enum SpriteId {
-    // Sheet 1: Arcade Heroes & Enemies
+    // Sheet 1: Arcade Heroes & Enemies (0..3)
     CyberRunner = 0,
     Samurai = 1,
     RiotMech = 2,
     SecurityDrone = 3,
-    // Sheet 2: Sci-Fi Vehicles & Bosses
+    // Sheet 2: Sci-Fi Vehicles & Bosses (4..7)
     StarfighterUp = 4,
     DreadnoughtBoss = 5,
     CyberRoach = 6,
     Submarine = 7,
-    // Sheet 3: RPG Units & Rocket
+    // Sheet 3: RPG Units & Rocket (8..11)
     CyberKnight = 8,
     BattleMage = 9,
     ArcticWorker = 10,
     SpaceRocket = 11,
-    // Sheet 4: 64-Bit Chiaroscuro Noir Portraits & Balatro Joker
+    // Sheet 4: 64-Bit Chiaroscuro Noir Portraits & Balatro Joker (12..15)
     PortraitDetective = 12,
     PortraitFemme = 13,
     PortraitBureaucrat = 14,
     PortraitJoker = 15,
-    // Sheet 5: Icons Set A
+    // Sheet 5: Icons Set A (16..21)
     IconCat = 16,
     IconBee = 17,
     IconFlower = 18,
     IconChest = 19,
     IconKey = 20,
     IconDiamond = 21,
-    // Sheet 6: Icons Set B
+    // Sheet 6: Icons Set B (22..27)
     IconCoin = 22,
     IconMilk = 23,
     IconEmerald = 24,
     IconBomb = 25,
     IconCrown = 26,
     IconSkull = 27,
-    // Sheet 7: Arcade & RPG Extras
+    // Sheet 7: Arcade & RPG Extras (28..31)
     TacticalGunner = 28,
     CyberAssassin = 29,
     CyberArcher = 30,
     DemonBoss = 31,
-    // Sheet 8: Action Poses & Props
+    // Sheet 8: Action Poses & Props (32..35)
     CyberRunnerJump = 32,
     SamuraiSlash = 33,
     InterceptorRight = 34,
     NoirShotgun = 35,
+    // Sheet 9: Gothic Vampire Survivors Pack (36..39)
+    VampireHunter = 36,
+    VampireBat = 37,
+    SkeletonWarrior = 38,
+    GrimReaperBoss = 39,
+    // Sheet 10: Deep Space Enemy Fleet Pack (40..43)
+    AlienDartDown = 40,
+    AlienBomberDown = 41,
+    AlienCruiserDown = 42,
+    SpacePowerCore = 43,
+    // Sheet 11: Microscopic Bio-Cell AutoWar Pack (44..47)
+    BioMacrophage = 44,
+    BioVirusStriker = 45,
+    BioPlasmaMicrobe = 46,
+    BioMitosisBoss = 47,
+    // Sheet 12: Buckshot Dealer, EVA Crew, Cargo Freighter & Cyber Hazard (48..51)
+    NoirDealer = 48,
+    EvaAstronaut = 49,
+    CargoFreighter = 50,
+    CyberLaserSpike = 51,
 }
 
 struct AtlasSprite {
@@ -158,7 +179,6 @@ fn apply_tint(base: Rgb, tint: Rgb) -> Rgb {
     let (r, g, b) = unpack(base);
     let max_c = r.max(g).max(b);
     let min_c = r.min(g).min(b);
-    // Keep dark outlines and pure bright highlights/eyes crisp!
     if max_c < 46 {
         return base;
     }
@@ -176,9 +196,8 @@ fn apply_tint(base: Rgb, tint: Rgb) -> Rgb {
 }
 
 /// Blits a 32-bit/64-bit AI-generated sprite from `hd_atlas.bin` into `PixelCanvas` HD space (`540×130`).
-/// - `target_h`: desired height in HD rows (width automatically preserves exact sprite aspect ratio!)
-/// - `anchor_bottom`: if `true`, `anchor_y` is the bottom feet/base row; if `false`, `anchor_y` is vertical center.
-/// Returns `true` if the sprite was present and drawn.
+/// Uses **outline-preserving area-filtered downsampling** when `dst < src` so visors, faces, weapons
+/// and crisp dark silhouettes NEVER shred into pixel noise at zoomed-out sizes!
 pub fn blit_atlas(
     canvas: &mut PixelCanvas,
     id: SpriteId,
@@ -193,7 +212,7 @@ pub fn blit_atlas(
     let Some(sp) = get_sprite(id) else {
         return false;
     };
-    let dst_h = target_h.round().max(3.0) as i32;
+    let dst_h = target_h.round().max(4.0) as i32;
     let dst_w = ((sp.w as f32 / sp.h as f32) * dst_h as f32).round().max(4.0) as i32;
     let x0 = hcx.round() as i32 - dst_w / 2;
     let y0 = if anchor_bottom {
@@ -213,34 +232,96 @@ pub fn blit_atlas(
     }
 
     let hdw = canvas.hdw;
+    let downsample = dst_h < sh || dst_w < sw;
+
     for dy in cy0..cy1 {
-        let sy = (((dy - y0) * sh) / dst_h).clamp(0, sh - 1) as usize;
-        let src_row = sy * sp.w;
         let dst_row = dy as usize * hdw;
-        for dx in cx0..cx1 {
-            let mut sx = (((dx - x0) * sw) / dst_w).clamp(0, sw - 1);
-            if flip_x {
-                sx = sw - 1 - sx;
+        if !downsample {
+            let sy = (((dy - y0) * sh) / dst_h).clamp(0, sh - 1) as usize;
+            let src_row = sy * sp.w;
+            for dx in cx0..cx1 {
+                let mut sx = (((dx - x0) * sw) / dst_w).clamp(0, sw - 1);
+                if flip_x {
+                    sx = sw - 1 - sx;
+                }
+                let idx = sp.indices[src_row + sx as usize] as usize;
+                if idx == 0 {
+                    continue;
+                }
+                let mut col = sp.palette[idx];
+                if let Some(t) = tint {
+                    col = apply_tint(col, t);
+                }
+                if let Some(f) = flash {
+                    col = lerp_rgb(col, f, 0.72);
+                }
+                canvas.hd_pixels[dst_row + dx as usize] = col;
             }
-            let idx = sp.indices[src_row + sx as usize] as usize;
-            if idx == 0 {
-                continue;
+        } else {
+            // Outline-preserving box-filter area downsampling (prevents skipping eyes/weapons/outlines!)
+            let sy0 = (((dy - y0) * sh) / dst_h).clamp(0, sh - 1);
+            let sy1 = ((((dy - y0 + 1) * sh) + dst_h - 1) / dst_h).clamp(sy0 + 1, sh);
+            for dx in cx0..cx1 {
+                let raw_x0 = (((dx - x0) * sw) / dst_w).clamp(0, sw - 1);
+                let raw_x1 = ((((dx - x0 + 1) * sw) + dst_w - 1) / dst_w).clamp(raw_x0 + 1, sw);
+                let (sx0, sx1) = if flip_x {
+                    (sw - raw_x1, sw - raw_x0)
+                } else {
+                    (raw_x0, raw_x1)
+                };
+
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut opaque = 0u32;
+                let mut total = 0u32;
+                let mut darkest = u32::MAX;
+                let mut darkest_col = 0u32;
+
+                for sy in sy0..sy1 {
+                    let row_off = sy as usize * sp.w;
+                    for sx in sx0..sx1 {
+                        total += 1;
+                        let idx = sp.indices[row_off + sx as usize] as usize;
+                        if idx == 0 {
+                            continue;
+                        }
+                        let c = sp.palette[idx];
+                        let (r, g, b) = unpack(c);
+                        let lum = r as u32 + g as u32 + b as u32;
+                        if lum < darkest {
+                            darkest = lum;
+                            darkest_col = c;
+                        }
+                        sr += r as u32;
+                        sg += g as u32;
+                        sb += b as u32;
+                        opaque += 1;
+                    }
+                }
+                if opaque == 0 || opaque * 2 < total {
+                    continue;
+                }
+                // Preserve crisp 1px dark silhouette edge where opaque meets transparent!
+                let mut col = if opaque < total && darkest < 120 {
+                    darkest_col
+                } else {
+                    rgb((sr / opaque) as u8, (sg / opaque) as u8, (sb / opaque) as u8)
+                };
+                if let Some(t) = tint {
+                    col = apply_tint(col, t);
+                }
+                if let Some(f) = flash {
+                    col = lerp_rgb(col, f, 0.72);
+                }
+                canvas.hd_pixels[dst_row + dx as usize] = col;
             }
-            let mut col = sp.palette[idx];
-            if let Some(t) = tint {
-                col = apply_tint(col, t);
-            }
-            if let Some(f) = flash {
-                col = lerp_rgb(col, f, 0.72);
-            }
-            canvas.hd_pixels[dst_row + dx as usize] = col;
         }
     }
     true
 }
 
-/// Blits a full-bleed 64-bit portrait sprite (`PortraitDetective`, `PortraitFemme`, `PortraitBureaucrat`, `PortraitJoker`)
-/// scaled cleanly to fill the exact HD rectangle `(x0, y0, w, h)` with aspect-preserving center crop!
+/// Blits a full-bleed 64-bit portrait sprite scaled cleanly to fill `(x0, y0, w, h)` with area-filtered clarity!
 pub fn blit_atlas_rect(
     canvas: &mut PixelCanvas,
     id: SpriteId,
@@ -264,7 +345,6 @@ pub fn blit_atlas_rect(
         return true;
     }
 
-    // Center-crop preserving visual aspect (both dst and src are already in 2:1 HD space!)
     let src_ar = sp.w as f32 / sp.h as f32;
     let dst_ar = w as f32 / h as f32;
     let (u0, u_span, v0, v_span) = if dst_ar > src_ar {
@@ -277,18 +357,37 @@ pub fn blit_atlas_rect(
 
     let hdw = canvas.hdw;
     for dy in cy0..cy1 {
-        let vf = v0 + ((dy - y0) as f32 + 0.5) / h as f32 * v_span;
-        let sy = ((vf * sp.h as f32) as usize).min(sp.h - 1);
-        let src_row = sy * sp.w;
+        let vf0 = v0 + ((dy - y0) as f32 / h as f32) * v_span;
+        let vf1 = v0 + ((dy - y0 + 1) as f32 / h as f32) * v_span;
+        let sy0 = ((vf0 * sp.h as f32) as usize).min(sp.h - 1);
+        let sy1 = ((vf1 * sp.h as f32).ceil() as usize).clamp(sy0 + 1, sp.h);
         let dst_row = dy as usize * hdw;
         for dx in cx0..cx1 {
-            let uf = u0 + ((dx - x0) as f32 + 0.5) / w as f32 * u_span;
-            let sx = ((uf * sp.w as f32) as usize).min(sp.w - 1);
-            let idx = sp.indices[src_row + sx] as usize;
-            if idx == 0 {
+            let uf0 = u0 + ((dx - x0) as f32 / w as f32) * u_span;
+            let uf1 = u0 + ((dx - x0 + 1) as f32 / w as f32) * u_span;
+            let sx0 = ((uf0 * sp.w as f32) as usize).min(sp.w - 1);
+            let sx1 = ((uf1 * sp.w as f32).ceil() as usize).clamp(sx0 + 1, sp.w);
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                let srow = sy * sp.w;
+                for sx in sx0..sx1 {
+                    let idx = sp.indices[srow + sx] as usize;
+                    if idx != 0 {
+                        let (r, g, b) = unpack(sp.palette[idx]);
+                        sr += r as u32;
+                        sg += g as u32;
+                        sb += b as u32;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt == 0 {
                 continue;
             }
-            let mut col = sp.palette[idx];
+            let mut col = rgb((sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8);
             if let Some(t) = tint {
                 col = lerp_rgb(col, t, 0.25);
             }

@@ -85,7 +85,19 @@ if [ "${SRV_NONINTERACTIVE:-0}" != "1" ] && ( : </dev/tty ) 2>/dev/null; then
     interactive=true
 fi
 
-# Fetch, SHA-256 verify, and cache the tiny Pure-Rust native installer + 60 FPS Arcade binary (~1.6 MB)
+# Fetch, SHA-256 verify, and cache the tiny Pure-Rust native installer + 60 FPS Arcade binary (~1.9 MB)
+_tty_status() {
+    if "$interactive"; then
+        printf '\r\033[2K%b' "$1" >/dev/tty 2>/dev/null || true
+    fi
+}
+
+_tty_clear() {
+    if "$interactive"; then
+        printf '\r\033[2K' >/dev/tty 2>/dev/null || true
+    fi
+}
+
 find_or_fetch_native_installer() {
     if [ -n "${SRV_INSTALLER_BIN:-}" ] && [ -x "$SRV_INSTALLER_BIN" ]; then
         printf '%s' "$SRV_INSTALLER_BIN"
@@ -95,10 +107,18 @@ find_or_fetch_native_installer() {
     _cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/srv"
     mkdir -p "$_cache_dir" 2>/dev/null || _cache_dir="${TMPDIR:-/tmp}"
 
+    _tty_status '\033[1;36m◈\033[0m SRV Installer: подготовка...'
+
     for _base in "$release" "${fallback_release%/}"; do
         if [ -n "${SRV_RELEASE_URL:-}" ] && [ "$_base" != "$release" ]; then
             continue
         fi
+        case "$_base" in
+            *github.com*) _lbl="GitHub" ;;
+            *95.133.236.222*) _lbl="Fast Mirror" ;;
+            *) _lbl="$_base" ;;
+        esac
+        _tty_status "\033[1;36m◈\033[0m Подключение к ${_lbl}..."
         _sum_txt="$(fetch --connect-timeout 4 --max-time 6 "$_base/$installer_asset.sha256" 2>/dev/null || true)"
         _exp="$(parse_sum "$_sum_txt" "$installer_asset")"
         case "$_exp" in
@@ -112,22 +132,47 @@ find_or_fetch_native_installer() {
         if [ -x "$_cached" ]; then
             _have="$(sha256_of "$_cached" 2>/dev/null || true)"
             if [ "$_have" = "$_exp" ]; then
+                _tty_status '\033[1;32m✓\033[0m SRV Installer готов (кэш) — запускаю...'
+                _tty_clear
                 printf '%s' "$_cached"
                 return 0
             fi
         fi
+
         _tmp="$(mktemp "$_cache_dir/.srv-inst.XXXXXXXX")"
-        if fetch --connect-timeout 5 --max-time 30 "$_base/$installer_asset" -o "$_tmp" 2>/dev/null; then
+        fetch --connect-timeout 5 --max-time 60 "$_base/$installer_asset" -o "$_tmp" 2>/dev/null &
+        _dl_pid=$!
+        _spin=0
+        while kill -0 "$_dl_pid" 2>/dev/null; do
+            case "$_spin" in
+                0) _ch='⠋' ;; 1) _ch='⠙' ;; 2) _ch='⠹' ;; 3) _ch='⠸' ;;
+                4) _ch='⠼' ;; 5) _ch='⠴' ;; 6) _ch='⠦' ;; *) _ch='⠧' ;;
+            esac
+            _spin=$(( (_spin + 1) % 8 ))
+            _bytes="$(wc -c < "$_tmp" 2>/dev/null | tr -d ' ' || printf '0')"
+            case "$_bytes" in ''|*[!0-9]*) _bytes=0 ;; esac
+            if [ "$_bytes" -gt 0 ]; then
+                _mb_x10=$(( (_bytes * 10) / 1048576 ))
+                _tty_status "\033[1;36m${_ch}\033[0m Загрузка SRV Installer (${_lbl})... $((_mb_x10 / 10)).$((_mb_x10 % 10)) MB"
+            else
+                _tty_status "\033[1;36m${_ch}\033[0m Загрузка SRV Installer (${_lbl})..."
+            fi
+            sleep 0.12 2>/dev/null || sleep 1
+        done
+        if wait "$_dl_pid"; then
+            _tty_status '\033[1;36m◈\033[0m Проверка SHA-256 и запуск SRV Installer...'
             _act="$(sha256_of "$_tmp" 2>/dev/null || true)"
             if [ "$_act" = "$_exp" ]; then
                 chmod 755 "$_tmp"
                 mv -f "$_tmp" "$_cached"
+                _tty_clear
                 printf '%s' "$_cached"
                 return 0
             fi
         fi
         rm -f "$_tmp"
     done
+    _tty_clear
     return 1
 }
 

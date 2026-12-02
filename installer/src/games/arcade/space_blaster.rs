@@ -7,14 +7,15 @@
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::hd::{
-    draw_hd_dreadnought, draw_hd_space_backdrop, draw_hd_starfighter, HD_OUTLINE,
+    draw_hd_dreadnought, draw_hd_space_backdrop, draw_hd_space_enemy, draw_hd_starfighter,
+    HD_OUTLINE,
 };
 use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
     draw_telegraph, draw_top_stats, fmt_num, ActionBtn,
 };
-use crate::engine::{rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
+use crate::engine::{rgb, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::arcade::{draw_bar_hd, shake_offset_hd, DeathInfo, Phase, Stage, WorldParticles};
 use crate::term::Key;
 
@@ -465,7 +466,7 @@ impl SpaceBlaster {
         }
     }
 
-    /// Renders distinct 32-bit HD Enemy ships: Dart Interceptor, Twin-Hull Bomber, Shielded Cruiser!
+    /// Renders distinct 32-bit AI Pixel-Art Alien Enemy ships: Dart Interceptor, Twin-Hull Bomber, Shielded Cruiser!
     fn draw_hd_enemy(&self, canvas: &mut PixelCanvas, e: &Enemy, hcx: f32, hcy: f32, s: f32) {
         let sx = s * 2.0;
         let flash = if e.flash > 0.0 {
@@ -473,70 +474,24 @@ impl SpaceBlaster {
         } else {
             None
         };
-        match e.kind {
-            EnemyKind::DartInterceptor => {
-                let hi = flash.unwrap_or(rgb(242, 92, 112));
-                let lo = flash.unwrap_or(rgb(128, 32, 48));
-                canvas.radial_glow_hd(hcx as i32, (hcy - s * 0.42) as i32, (sx * 0.25) as i32, (s * 0.25) as i32, rgb(252, 168, 72), 0.35);
-                let dart = [
-                    (hcx, hcy + s * 0.56),
-                    (hcx + sx * 0.52, hcy - s * 0.36),
-                    (hcx + sx * 0.18, hcy - s * 0.16),
-                    (hcx, hcy - s * 0.44),
-                    (hcx - sx * 0.18, hcy - s * 0.16),
-                    (hcx - sx * 0.52, hcy - s * 0.36),
-                ];
-                canvas.fill_poly_grad_hd(&dart, hi, lo, Some(HD_OUTLINE));
-                canvas.fill_sphere_hd(hcx as i32, (hcy + s * 0.04) as i32, (s * 0.15).max(1.5), rgb(252, 212, 86), rgb(255, 255, 232), lo, None);
-            }
-            EnemyKind::TwinBomber => {
-                let hi = flash.unwrap_or(rgb(236, 152, 74));
-                let lo = flash.unwrap_or(rgb(114, 58, 28));
-                let steel = flash.unwrap_or(rgb(122, 136, 160));
-                // Bridge wing connecting twin hulls
-                canvas.fill_rect_grad_v_hd((hcx - sx * 0.56) as i32, (hcy - s * 0.22) as i32, (sx * 1.12) as i32, (s * 0.36).max(3.0) as i32, steel, rgb(42, 48, 66));
-                // Twin armored catamaran pods
-                for side in [-0.38f32, 0.38] {
-                    let px = hcx + side * sx;
-                    let pod = [
-                        (px, hcy + s * 0.56),
-                        (px + sx * 0.16, hcy + s * 0.10),
-                        (px + sx * 0.14, hcy - s * 0.48),
-                        (px - sx * 0.14, hcy - s * 0.48),
-                        (px - sx * 0.16, hcy + s * 0.10),
-                    ];
-                    canvas.fill_poly_grad_hd(&pod, hi, lo, Some(HD_OUTLINE));
+        let kind_idx = match e.kind {
+            EnemyKind::DartInterceptor => 0,
+            EnemyKind::TwinBomber => 1,
+            EnemyKind::ShieldedCruiser => 2,
+        };
+        draw_hd_space_enemy(canvas, hcx, hcy, s, kind_idx, self.t, flash);
+        if e.kind == EnemyKind::ShieldedCruiser && e.shield_hp > 0 {
+            canvas.radial_glow_hd(hcx as i32, (hcy + s * 0.44) as i32, (sx * 0.65) as i32, (s * 0.25) as i32, rgb(104, 224, 252), 0.28);
+            let steps = 12;
+            let mut prev: Option<(f32, f32)> = None;
+            for i in 0..=steps {
+                let a = 0.22 + (i as f32 / steps as f32) * (std::f32::consts::PI - 0.44);
+                let px = hcx + a.cos() * sx * 0.66;
+                let py = hcy + a.sin() * s * 0.60;
+                if let Some((lx, ly)) = prev {
+                    canvas.aa_line_hd(lx, ly, px, py, rgb(124, 238, 255), 0.90);
                 }
-                // Central amber bomb bay core
-                canvas.fill_sphere_hd(hcx as i32, hcy as i32, (s * 0.18).max(1.8), rgb(252, 216, 94), rgb(255, 255, 238), rgb(232, 84, 96), Some(HD_OUTLINE));
-            }
-            EnemyKind::ShieldedCruiser => {
-                let hi = flash.unwrap_or(rgb(174, 134, 238));
-                let lo = flash.unwrap_or(rgb(68, 46, 118));
-                let hull = [
-                    (hcx, hcy + s * 0.54),
-                    (hcx + sx * 0.62, hcy + s * 0.04),
-                    (hcx + sx * 0.44, hcy - s * 0.46),
-                    (hcx - sx * 0.44, hcy - s * 0.46),
-                    (hcx - sx * 0.62, hcy + s * 0.04),
-                ];
-                canvas.fill_poly_grad_hd(&hull, hi, lo, Some(HD_OUTLINE));
-                canvas.fill_sphere_hd(hcx as i32, hcy as i32, (s * 0.20).max(1.8), rgb(104, 224, 252), rgb(255, 255, 255), hi, Some(HD_OUTLINE));
-                // Translucent curved frontal cyan energy shield while shield_hp > 0!
-                if e.shield_hp > 0 {
-                    canvas.radial_glow_hd(hcx as i32, (hcy + s * 0.48) as i32, (sx * 0.72) as i32, (s * 0.28) as i32, rgb(104, 224, 252), 0.30);
-                    let steps = 14;
-                    let mut prev: Option<(f32, f32)> = None;
-                    for i in 0..=steps {
-                        let a = 0.20 + (i as f32 / steps as f32) * (std::f32::consts::PI - 0.40);
-                        let px = hcx + a.cos() * sx * 0.72;
-                        let py = hcy + a.sin() * s * 0.66;
-                        if let Some((lx, ly)) = prev {
-                            canvas.aa_line_hd(lx, ly, px, py, rgb(118, 236, 255), 0.92);
-                        }
-                        prev = Some((px, py));
-                    }
-                }
+                prev = Some((px, py));
             }
         }
     }
@@ -1335,7 +1290,7 @@ impl Game for SpaceBlaster {
         }
 
         // 4. Distinct 32-Bit HD Enemy Ships
-        let e_base_s = st.entity_size(0.13);
+        let e_base_s = st.entity_size(0.145);
         for e in &self.enemies {
             if !e.alive {
                 continue;
@@ -1345,7 +1300,7 @@ impl Game for SpaceBlaster {
             let es = match e.kind {
                 EnemyKind::DartInterceptor => e_base_s * 0.90,
                 EnemyKind::TwinBomber => e_base_s * 1.10,
-                EnemyKind::ShieldedCruiser => e_base_s * 1.15,
+                EnemyKind::ShieldedCruiser => e_base_s * 1.20,
             };
             self.draw_hd_enemy(canvas, e, ex, ey, es);
             if e.telegraph > 0.0 {
@@ -1359,8 +1314,8 @@ impl Game for SpaceBlaster {
             }
         }
 
-        // 5. Glowing Phong Weapon / Shield Powerup Capsules
-        let pr = (st.h_px * 0.038).clamp(2.8, 4.8);
+        // 5. 32-Bit AI Glowing Power-Up Core Capsules (`SpacePowerCore`)
+        let pu_s = (st.h_px * 0.085).clamp(6.5, 10.0);
         for p in &self.powerups {
             if !p.alive {
                 continue;
@@ -1373,9 +1328,8 @@ impl Game for SpaceBlaster {
                 PowerKind::Homing => (WeaponKind::Homing.color(), "Р"),
                 PowerKind::Shield => (rgb(104, 216, 152), "Щ"),
             };
-            canvas.radial_glow_hd(px as i32, py as i32, (pr * 3.0) as i32, (pr * 1.8) as i32, col, 0.32);
-            canvas.fill_sphere_hd(px as i32, py as i32, pr, col, rgb(255, 255, 248), scale_rgb(col, 0.5), Some(HD_OUTLINE));
-            canvas.put_text(st.cell_x(p.x), st.cell_y(p.y), tag, th.bg, Some(col), true);
+            draw_hd_space_enemy(canvas, px, py, pu_s, 3, self.t, None);
+            canvas.put_text((st.cell_x(p.x) + 2).min(canvas.w.saturating_sub(2)), st.cell_y(p.y), tag, th.bg, Some(col), true);
         }
 
         // 6. Crisp HD Player & Enemy Shots

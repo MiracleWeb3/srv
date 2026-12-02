@@ -871,11 +871,11 @@ impl Game for TurboRoach {
                 );
             }
 
-            // 3. GLOSSY SHADED WATER PUDDLES WITH CONCENTRIC RIPPLE RINGS!
+            // 3. GLOSSY SHADED WATER PUDDLES WITH CONCENTRIC RIPPLE RINGS (proportional to roaches!)
             for (pi, &pud) in r.puddles.iter().enumerate() {
                 let px_hd = geom.track_hx0 + (pud * geom.track_hdw as f32).round() as i32;
-                let rx = (geom.track_hdw / 26).clamp(8, 18);
-                let ry = (geom.lane_h / 3).clamp(2, 5);
+                let rx = (geom.track_hdw / 42).clamp(5, 11);
+                let ry = (geom.lane_h / 4).clamp(2, 3);
                 // Soft water shadow & deep blue body
                 canvas.fill_ellipse_hd(px_hd, cy_lane, rx + 2, ry + 1, rgb(14, 34, 56));
                 canvas.fill_ellipse_hd(px_hd, cy_lane, rx, ry, rgb(28, 84, 138));

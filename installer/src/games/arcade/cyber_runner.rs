@@ -5,7 +5,10 @@
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::hd::{draw_hd_drone, draw_hd_megacity, draw_hd_runner, RunnerPose, HD_OUTLINE};
+use crate::engine::hd::{
+    draw_hd_drone, draw_hd_icon, draw_hd_laser_spike, draw_hd_megacity, draw_hd_runner, RunnerPose,
+    HD_OUTLINE,
+};
 use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -574,44 +577,6 @@ impl CyberRunner {
         let h = if self.slide_t > 0.0 { 9.0 } else { 17.5 };
         let w = if self.dash_t > 0.0 { 16.0 } else { 11.0 };
         (PLAYER_X - w * 0.5, self.py - h, PLAYER_X + w * 0.5, self.py)
-    }
-
-    /// Renders a 3D faceted ruby-crimson laser spike pyramid in native HD space.
-    fn draw_hd_spike(&self, canvas: &mut PixelCanvas, hcx: f32, feet_y: f32, s: f32) {
-        let sx = s * 2.0;
-        let pulse = 0.75 + 0.25 * (self.t * 8.0 + hcx * 0.05).sin();
-        canvas.radial_glow_hd(
-            hcx as i32,
-            (feet_y - s * 0.35) as i32,
-            (sx * 0.65) as i32,
-            (s * 0.55) as i32,
-            rgb(236, 74, 96),
-            0.22 * pulse,
-        );
-        // Metallic beveled anchor base
-        let base = [
-            (hcx - sx * 0.44, feet_y),
-            (hcx - sx * 0.36, feet_y - s * 0.16),
-            (hcx + sx * 0.36, feet_y - s * 0.16),
-            (hcx + sx * 0.44, feet_y),
-        ];
-        canvas.fill_poly_grad_hd(&base, rgb(118, 132, 156), rgb(44, 52, 68), Some(HD_OUTLINE));
-        // Left bright lit crystal facet
-        let left_f = [
-            (hcx, feet_y - s * 0.96),
-            (hcx - sx * 0.34, feet_y - s * 0.14),
-            (hcx, feet_y - s * 0.14),
-        ];
-        canvas.fill_poly_grad_hd(&left_f, rgb(255, 198, 204), rgb(228, 66, 90), Some(HD_OUTLINE));
-        // Right deep shadow crystal facet
-        let right_f = [
-            (hcx, feet_y - s * 0.96),
-            (hcx, feet_y - s * 0.14),
-            (hcx + sx * 0.34, feet_y - s * 0.14),
-        ];
-        canvas.fill_poly_grad_hd(&right_f, rgb(218, 62, 84), rgb(116, 26, 44), Some(HD_OUTLINE));
-        // Specular razor ridge along center
-        canvas.aa_line_hd(hcx, feet_y - s * 0.92, hcx, feet_y - s * 0.20, rgb(255, 240, 242), 0.9);
     }
 
     /// Renders a tall 3D beveled plasma shatter wall with glowing energy lattice.
@@ -1403,28 +1368,19 @@ impl Game for CyberRunner {
             canvas.radial_glow_hd((x0 + pw - 8.0) as i32, (y0 + ph + 1.0) as i32, 7, 3, rgb(96, 218, 246), 0.35);
         }
 
-        // 4. 3D Glowing Phong Coins
-        let coin_r = (st.h_px * 0.028).clamp(2.0, 3.8);
+        // 4. Compact 32-Bit AI Pixel-Art Gold Coins
+        let coin_r = (st.h_px * 0.025).clamp(2.2, 3.2);
         for c in &self.coins {
             if c.taken {
                 continue;
             }
             let cx = st.hpx_x(c.x) + sx_hd;
             let cy = st.hpx_y(c.y + (self.t * 5.0 + c.x * 0.15).sin() * 1.3) + sy_hd;
-            canvas.radial_glow_hd(cx as i32, cy as i32, (coin_r * 3.4) as i32, (coin_r * 1.9) as i32, rgb(248, 204, 86), 0.25);
-            canvas.fill_sphere_hd(
-                cx as i32,
-                cy as i32,
-                coin_r,
-                rgb(248, 206, 78),
-                rgb(255, 252, 224),
-                rgb(198, 126, 38),
-                Some(HD_OUTLINE),
-            );
+            draw_hd_icon(canvas, cx as i32, cy as i32, coin_r, "coin", self.t);
         }
 
         // 5. Collectible Shield & Magnet Power-Ups
-        let pu_r = (st.h_px * 0.042).clamp(3.0, 5.2);
+        let pu_r = (st.h_px * 0.030).clamp(2.4, 3.6);
         for pu in &self.powerups {
             if pu.taken {
                 continue;
@@ -1442,9 +1398,9 @@ impl Game for CyberRunner {
             canvas.put_text(st.cell_x(pu.x), st.cell_y(pu.y), tag, th.bg, Some(col), true);
         }
 
-        // 6. Obstacles (3D Faceted Laser Spikes, HD Hover Drones, Beveled Plasma Walls)
-        let spike_s = st.entity_size(0.115);
-        let drone_s = st.entity_size(0.115);
+        // 6. Obstacles (32-Bit AI Laser Spikes, HD Hover Drones, Beveled Plasma Walls)
+        let spike_s = st.entity_size(0.125);
+        let drone_s = st.entity_size(0.12);
         let wall_h = st.hlen_y(28.0);
         for o in &self.obstacles {
             if !o.alive {
@@ -1453,7 +1409,7 @@ impl Game for CyberRunner {
             let ox = st.hpx_x(o.x) + sx_hd;
             match o.kind {
                 ObsKind::Spike => {
-                    self.draw_hd_spike(canvas, ox, st.hpx_y(o.y) + sy_hd, spike_s);
+                    draw_hd_laser_spike(canvas, ox, st.hpx_y(o.y) + sy_hd, spike_s, self.t);
                 }
                 ObsKind::Drone => {
                     let cy = st.hpx_y(o.y) + sy_hd;
@@ -1551,10 +1507,10 @@ impl Game for CyberRunner {
             canvas.fill_sphere_hd(bx as i32, by as i32, r, outer, rgb(255, 252, 240), rim, Some(HD_OUTLINE));
         }
 
-        // 8. Sleek Zoomed-Out 32/64-Bit HD Cyber-Parkour Runner (`17.5%` stage height!)
+        // 8. Sleek Zoomed-Out 32/64-Bit HD Cyber-Parkour Runner (`20%` stage height, exact 1:1 atlas scale!)
         let hx = st.hpx_x(PLAYER_X) + sx_hd;
         let feet_y = st.hpx_y(self.py) + sy_hd;
-        let hero_s = st.entity_size(0.175);
+        let hero_s = st.entity_size(0.20);
         let pose = if self.dash_t > 0.0 {
             RunnerPose::Dash
         } else if self.slide_t > 0.0 {

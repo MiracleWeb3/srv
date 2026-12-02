@@ -287,6 +287,7 @@ fn render_active_game_frame(
 ) {
     let w = canvas.w;
     let h = canvas.h;
+    canvas.clear(th.bg);
     game.render(canvas);
 
     // Slim uncluttered bottom chrome strip on row h-1
@@ -906,6 +907,7 @@ fn run_benchmark() {
                     g.on_key(test_keys[frame], &mut sfx);
                 }
                 g.step(1.0 / 60.0, &mut sfx);
+                canvas.clear(THEMES[theme_index_by_key(meta.default_theme)].bg);
                 g.render(&mut canvas);
                 let rows = canvas.encode_rows(true);
                 assert_eq!(rows.len(), h, "{}: bad row count at {}x{}", meta.slug, w, h);

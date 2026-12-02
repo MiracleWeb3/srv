@@ -5,9 +5,11 @@
 
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::hd::{
-    draw_hd_cyber_roach, draw_hd_drone, draw_hd_gladiator, draw_hd_icon, draw_hd_noir_portrait,
-    draw_hd_rocket, draw_hd_runner, draw_hd_samurai, draw_hd_soldier, draw_hd_starfighter,
-    draw_hd_submarine, draw_hd_worker, RunnerPose, SamuraiPose,
+    draw_hd_astronaut, draw_hd_bio_cell, draw_hd_cyber_roach, draw_hd_drone, draw_hd_freighter,
+    draw_hd_gladiator, draw_hd_icon, draw_hd_noir_dealer, draw_hd_noir_portrait, draw_hd_rocket,
+    draw_hd_runner, draw_hd_samurai, draw_hd_shotgun, draw_hd_soldier, draw_hd_space_enemy,
+    draw_hd_starfighter, draw_hd_submarine, draw_hd_vampire_unit, draw_hd_worker, RunnerPose,
+    SamuraiPose,
 };
 use crate::engine::kits::{draw_card, draw_die_px, draw_wheel_px, Card, Suit};
 use crate::engine::sprite::{blit_sprite_centered, OUTLINE_DARK};
@@ -1086,6 +1088,11 @@ pub fn render_hero_preview(
                     draw_hd_gladiator(canvas, hcx as f32 - sz * 2.2, fy, sz, 0, t * 5.0, true, (t * 2.0).sin() > 0.2, rgb(104, 214, 242), rgb(246, 204, 96), None);
                     draw_hd_gladiator(canvas, hcx as f32 + sz * 2.2, fy, sz, 3, t * 5.0 + 1.4, false, (t * 2.0).sin() < -0.2, rgb(232, 92, 112), rgb(252, 206, 98), None);
                 }
+                "tty-buckshot" => {
+                    let ds = (ph as f32 * 0.62).clamp(12.0, 22.0);
+                    draw_hd_noir_dealer(canvas, hcx as f32, y0 as f32 + ph as f32 * 0.36, ds, t, None);
+                    draw_hd_shotgun(canvas, hcx as f32, y0 as f32 + ph as f32 * 0.78, (ph as f32 * 0.28).clamp(6.0, 11.0), false, None);
+                }
                 "tower-keno" | "scratch-tty" => {
                     let r = (ph as f32 * 0.32).clamp(5.0, 10.0);
                     draw_hd_icon(canvas, hcx - (r * 2.6) as i32, hcy, r, "chest", t);
@@ -1131,12 +1138,27 @@ pub fn render_hero_preview(
                     draw_hd_samurai(canvas, hcx - sz * 1.5, fy, sz, if slashing { SamuraiPose::Slash } else { SamuraiPose::Run }, t * 9.0, true, t, None);
                     draw_hd_soldier(canvas, hcx + sz * 2.1, fy, sz * 0.95, 1, t * 5.0, true, None);
                 }
-                "space-blaster" | "typerunner-kinetic" => {
-                    draw_hd_starfighter(canvas, hcx, hcy + (t * 3.0).sin() * 2.0, (ph as f32 * 0.42).clamp(7.0, 14.0), rgb(228, 240, 252), rgb(54, 108, 174), rgb(104, 232, 252), 1.0, t, slug == "typerunner-kinetic", None);
+                "space-blaster" => {
+                    let ship_s = (ph as f32 * 0.36).clamp(7.0, 12.0);
+                    draw_hd_space_enemy(canvas, hcx - ship_s * 2.2, y0 as f32 + ph as f32 * 0.30, ship_s * 0.9, 0, t, None);
+                    draw_hd_space_enemy(canvas, hcx + ship_s * 2.2, y0 as f32 + ph as f32 * 0.30, ship_s * 1.0, 2, t, None);
+                    draw_hd_starfighter(canvas, hcx, y0 as f32 + ph as f32 * 0.68 + (t * 3.0).sin() * 1.5, ship_s, rgb(228, 240, 252), rgb(54, 108, 174), rgb(104, 232, 252), 1.0, t, false, None);
                 }
-                "vampire-shell" | "autowar-cell" => {
-                    draw_hd_gladiator(canvas, hcx - sz * 1.6, fy, sz, 2, t * 6.0, true, true, rgb(108, 208, 244), rgb(238, 186, 86), None);
-                    draw_hd_gladiator(canvas, hcx + sz * 1.8, fy, sz * 0.9, 4, t * 4.5, false, false, rgb(224, 92, 114), rgb(246, 204, 96), None);
+                "typerunner-kinetic" => {
+                    draw_hd_starfighter(canvas, hcx, hcy + (t * 3.0).sin() * 2.0, (ph as f32 * 0.42).clamp(7.0, 14.0), rgb(228, 240, 252), rgb(54, 108, 174), rgb(104, 232, 252), 1.0, t, true, None);
+                }
+                "vampire-shell" => {
+                    draw_hd_vampire_unit(canvas, hcx - sz * 1.6, fy, sz * 0.95, 0, t * 6.0, true, None);
+                    draw_hd_vampire_unit(canvas, hcx, fy - sz * 0.45, sz * 0.58, 1, t * 8.0, false, None);
+                    draw_hd_vampire_unit(canvas, hcx + sz * 1.8, fy, sz * 1.08, 3, t * 4.5, false, None);
+                }
+                "autowar-cell" => {
+                    draw_hd_bio_cell(canvas, hcx - sz * 1.5, hcy, sz * 0.72, 0, t * 5.0, true, None);
+                    draw_hd_bio_cell(canvas, hcx + sz * 1.5, hcy, sz * 0.72, 1, t * 6.0, false, None);
+                }
+                "cargo-and-rust" => {
+                    draw_hd_freighter(canvas, hcx - sz * 1.1, y0 as f32 + ph as f32 * 0.38, (ph as f32 * 0.42).clamp(8.0, 14.0), false);
+                    draw_hd_astronaut(canvas, hcx + sz * 1.8, fy, sz * 0.78, t * 5.0, false);
                 }
                 "bureau-of-ash" => {
                     draw_hd_noir_portrait(canvas, x0 * 2 + 4, y0 + 2, pw * 2 - 8, ph - 4, 0, 0.35, t);

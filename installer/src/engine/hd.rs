@@ -75,15 +75,14 @@ pub fn draw_hd_megacity(
         }
     }
 
-    // Phong-shaded Moon / Planet with atmospheric halo
-    let mx = (hdw * 82) / 100;
-    let my = top_y + (h * 22) / 100;
-    let mr = (h as f32 * 0.13).clamp(4.0, 11.0);
-    canvas.radial_glow_hd(mx, my, (mr * 4.5) as i32, (mr * 2.4) as i32, moon_col, 0.16);
+    // Phong-shaded Moon / Planet with atmospheric halo (kept distant & proportional!)
+    let mx = (hdw * 84) / 100;
+    let my = top_y + (h * 20) / 100;
+    let mr = (h as f32 * 0.085).clamp(3.5, 7.5);
+    canvas.radial_glow_hd(mx, my, (mr * 4.0) as i32, (mr * 2.2) as i32, moon_col, 0.14);
     canvas.fill_sphere_hd(mx, my, mr, moon_col, rgb(255, 255, 250), sky_hor, None);
-    // Crescent shadow overlay for moon depth
     if biome % 3 == 0 {
-        canvas.fill_circle_hd(mx - (mr * 0.6) as i32, my - (mr * 0.12) as i32, (mr * 0.88) as i32, sky_top);
+        canvas.fill_circle_hd(mx - (mr * 0.55) as i32, my - (mr * 0.10) as i32, (mr * 0.85) as i32, sky_top);
     }
 
     // Layer 1 (Far): Hazy distant megastructures & spires
@@ -294,33 +293,30 @@ pub fn draw_hd_runner(
 
     match pose {
         RunnerPose::Dash => {
-            canvas.radial_glow_hd(hcx as i32, (feet_y - s * 0.5) as i32, (sx * 0.95) as i32, (s * 0.58) as i32, rgb(96, 224, 252), 0.42);
-            // Speed ghost afterimage behind runner
-            blit_atlas(canvas, SpriteId::CyberRunnerJump, hcx - sx * 0.36, feet_y - s * 0.06, s * 1.06, true, false, Some(rgb(88, 212, 248)), Some(rgb(96, 224, 252)));
-            blit_atlas(canvas, SpriteId::CyberRunnerJump, hcx, feet_y - s * 0.04, s * 1.10, true, false, None, flash);
+            canvas.radial_glow_hd(hcx as i32, (feet_y - s * 0.5) as i32, (sx * 0.85) as i32, (s * 0.50) as i32, rgb(96, 224, 252), 0.38);
+            blit_atlas(canvas, SpriteId::CyberRunnerJump, hcx - sx * 0.34, feet_y - s * 0.05, s * 0.96, true, false, Some(rgb(88, 212, 248)), Some(rgb(96, 224, 252)));
+            blit_atlas(canvas, SpriteId::CyberRunnerJump, hcx, feet_y - s * 0.03, s, true, false, None, flash);
         }
         RunnerPose::Jump => {
-            canvas.radial_glow_hd((hcx - sx * 0.14) as i32, (feet_y + 1.0) as i32, (sx * 0.34) as i32, (s * 0.28) as i32, rgb(250, 194, 82), 0.45);
-            blit_atlas(canvas, SpriteId::CyberRunnerJump, hcx, feet_y, s * 1.12, true, false, None, flash);
+            canvas.radial_glow_hd((hcx - sx * 0.12) as i32, (feet_y + 1.0) as i32, (sx * 0.30) as i32, (s * 0.24) as i32, rgb(250, 194, 82), 0.42);
+            blit_atlas(canvas, SpriteId::CyberRunnerJump, hcx, feet_y, s, true, false, None, flash);
         }
         RunnerPose::Slide => {
-            // Compact low aerodynamic crouch-slide with spark trail
             let sp_y = feet_y - 1.0;
-            canvas.radial_glow_hd((hcx - sx * 0.32) as i32, sp_y as i32, (sx * 0.38) as i32, (s * 0.16) as i32, rgb(104, 224, 252), 0.38);
-            blit_atlas(canvas, SpriteId::CyberRunner, hcx, feet_y + s * 0.06, s * 0.64, true, false, None, flash);
+            canvas.radial_glow_hd((hcx - sx * 0.28) as i32, sp_y as i32, (sx * 0.34) as i32, (s * 0.14) as i32, rgb(104, 224, 252), 0.36);
+            blit_atlas(canvas, SpriteId::CyberRunner, hcx, feet_y + s * 0.04, s * 0.62, true, false, None, flash);
         }
         RunnerPose::Run => {
-            let bob = (phase * 2.0).sin().abs() * s * 0.08;
-            let lean_x = (phase).sin() * 1.2;
-            let sp = if (phase * 0.5).sin() > 0.62 {
+            let bob = (phase * 2.0).sin().abs() * s * 0.06;
+            let lean_x = phase.sin() * 1.0;
+            let sp = if (phase * 0.5).sin() > 0.65 {
                 SpriteId::CyberRunnerJump
             } else {
                 SpriteId::CyberRunner
             };
-            // Subtle speed streak behind scarf
-            let sw = (sx * 0.30) as i32;
-            canvas.aa_line_hd(hcx - sx * 0.42, feet_y - s * 0.78 - bob, hcx - sx * 0.42 - sw as f32, feet_y - s * 0.78 - bob + (t * 14.0).sin() * 1.5, rgb(246, 198, 86), 0.45);
-            blit_atlas(canvas, sp, hcx + lean_x, feet_y - bob, s * 1.10, true, false, None, flash);
+            let sw = (sx * 0.24) as i32;
+            canvas.aa_line_hd(hcx - sx * 0.38, feet_y - s * 0.76 - bob, hcx - sx * 0.38 - sw as f32, feet_y - s * 0.76 - bob + (t * 14.0).sin() * 1.2, rgb(246, 198, 86), 0.42);
+            blit_atlas(canvas, sp, hcx + lean_x, feet_y - bob, s, true, false, None, flash);
         }
     }
 }
@@ -354,21 +350,21 @@ pub fn draw_hd_samurai(
 
     match pose {
         SamuraiPose::Slash => {
-            canvas.radial_glow_hd((hcx + sx * dir * 0.34) as i32, (feet_y - s * 0.52) as i32, (sx * 0.72) as i32, (s * 0.52) as i32, rgb(104, 232, 252), 0.45);
-            blit_atlas(canvas, SpriteId::SamuraiSlash, hcx + sx * dir * 0.14, feet_y, s * 1.14, true, flip, None, flash);
+            canvas.radial_glow_hd((hcx + sx * dir * 0.32) as i32, (feet_y - s * 0.50) as i32, (sx * 0.66) as i32, (s * 0.46) as i32, rgb(104, 232, 252), 0.42);
+            blit_atlas(canvas, SpriteId::SamuraiSlash, hcx + sx * dir * 0.12, feet_y, s * 1.04, true, flip, None, flash);
         }
         SamuraiPose::Roll => {
-            let cy = feet_y - s * 0.34;
-            canvas.radial_glow_hd(hcx as i32, cy as i32, (sx * 0.46) as i32, (s * 0.36) as i32, rgb(104, 224, 248), 0.35);
-            blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y + s * 0.04, s * 0.70, true, flip, Some(rgb(138, 224, 248)), flash);
+            let cy = feet_y - s * 0.32;
+            canvas.radial_glow_hd(hcx as i32, cy as i32, (sx * 0.42) as i32, (s * 0.32) as i32, rgb(104, 224, 248), 0.32);
+            blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y + s * 0.03, s * 0.66, true, flip, Some(rgb(138, 224, 248)), flash);
         }
         SamuraiPose::Jump => {
             let _ = t;
-            blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y, s * 1.12, true, flip, None, flash);
+            blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y, s, true, flip, None, flash);
         }
         SamuraiPose::Run => {
-            let bob = (phase * 2.0).sin().abs() * s * 0.07;
-            blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y - bob, s * 1.12, true, flip, None, flash);
+            let bob = (phase * 2.0).sin().abs() * s * 0.06;
+            blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y - bob, s, true, flip, None, flash);
         }
     }
 }
@@ -384,20 +380,20 @@ pub fn draw_hd_soldier(
     facing_left: bool,
     flash: Option<Rgb>,
 ) {
-    let s = size.clamp(10.0, 32.0);
+    let s = size.clamp(10.0, 34.0);
     let sx = s * 2.0;
     let bob = (phase * 2.0).sin().abs() * s * 0.04;
     let (sp, scale_mul, base_faces_right) = match kind {
-        1 => (SpriteId::RiotMech, 1.24, true),
-        2 => (SpriteId::CyberAssassin, 1.08, true),
-        3 => (SpriteId::DemonBoss, 1.38, true),
-        _ => (SpriteId::TacticalGunner, 1.12, true),
+        1 => (SpriteId::RiotMech, 1.18, true),
+        2 => (SpriteId::CyberAssassin, 0.98, true),
+        3 => (SpriteId::DemonBoss, 1.32, true),
+        _ => (SpriteId::TacticalGunner, 1.00, true),
     };
     let flip = if base_faces_right { facing_left } else { !facing_left };
-    canvas.fill_ellipse_hd(hcx as i32, feet_y as i32 + 1, (sx * 0.46 * scale_mul) as i32, (s * 0.09).max(1.0) as i32, rgb(7, 9, 15));
+    canvas.fill_ellipse_hd(hcx as i32, feet_y as i32 + 1, (sx * 0.42 * scale_mul) as i32, (s * 0.08).max(1.0) as i32, rgb(7, 9, 15));
     if kind == 1 {
         let dir = if facing_left { -1.0 } else { 1.0 };
-        canvas.radial_glow_hd((hcx + sx * dir * 0.34) as i32, (feet_y - s * 0.56) as i32, (sx * 0.34) as i32, (s * 0.46) as i32, rgb(98, 224, 248), 0.25);
+        canvas.radial_glow_hd((hcx + sx * dir * 0.30) as i32, (feet_y - s * 0.54) as i32, (sx * 0.30) as i32, (s * 0.42) as i32, rgb(98, 224, 248), 0.22);
     }
     blit_atlas(canvas, sp, hcx, feet_y - bob, s * scale_mul, true, flip, None, flash);
 }
@@ -412,14 +408,147 @@ pub fn draw_hd_drone(
     eye_col: Rgb,
     flash: Option<Rgb>,
 ) {
-    let s = size.clamp(7.0, 24.0);
+    let s = size.clamp(7.0, 22.0);
     let sx = s * 2.0;
-    let hover = (t * 4.5).sin() * s * 0.08;
+    let hover = (t * 4.5).sin() * s * 0.07;
     let cy = hcy + hover;
-    // Volumetric scanner glow & thruster underglow
-    canvas.radial_glow_hd(hcx as i32, (cy + s * 0.65) as i32, (sx * 0.42) as i32, (s * 0.55) as i32, eye_col, 0.20);
-    canvas.radial_glow_hd((hcx + sx * 0.16) as i32, cy as i32, (sx * 0.36) as i32, (s * 0.30) as i32, eye_col, 0.32);
-    blit_atlas(canvas, SpriteId::SecurityDrone, hcx, cy, s * 1.15, false, false, None, flash);
+    canvas.radial_glow_hd(hcx as i32, (cy + s * 0.55) as i32, (sx * 0.36) as i32, (s * 0.45) as i32, eye_col, 0.18);
+    canvas.radial_glow_hd((hcx + sx * 0.14) as i32, cy as i32, (sx * 0.30) as i32, (s * 0.26) as i32, eye_col, 0.28);
+    blit_atlas(canvas, SpriteId::SecurityDrone, hcx, cy, s, false, false, None, flash);
+}
+
+/// 32-bit Gothic Vampire Survivors theme-exact units (`kind`: 0=Hunter, 1=VampireBat, 2=Skeleton, 3=GrimReaperBoss).
+pub fn draw_hd_vampire_unit(
+    canvas: &mut PixelCanvas,
+    hcx: f32,
+    feet_y: f32,
+    size: f32,
+    kind: usize,
+    phase: f32,
+    facing_right: bool,
+    flash: Option<Rgb>,
+) {
+    let s = size.clamp(7.0, 36.0);
+    let sx = s * 2.0;
+    let bob = (phase * 2.0).sin().abs() * s * 0.05;
+    // Base orientations in gothic_vampire_survivors_sprites_v2: Hunter=Right, Bat=Center, Skeleton=Right, Reaper=Left
+    let (sp, flip, flying) = match kind {
+        0 => (SpriteId::VampireHunter, !facing_right, false),
+        1 => (SpriteId::VampireBat, !facing_right, true),
+        2 => (SpriteId::SkeletonWarrior, !facing_right, false),
+        _ => (SpriteId::GrimReaperBoss, facing_right, true),
+    };
+    if !flying {
+        canvas.fill_ellipse_hd(hcx as i32, feet_y as i32 + 1, (sx * 0.36) as i32, (s * 0.08).max(1.0) as i32, rgb(7, 8, 14));
+    } else {
+        canvas.fill_ellipse_hd(hcx as i32, (feet_y + 2.0) as i32, (sx * 0.30) as i32, 1, rgb(7, 8, 14));
+    }
+    if kind >= 3 {
+        canvas.radial_glow_hd(hcx as i32, (feet_y - s * 0.5) as i32, (sx * 0.55) as i32, (s * 0.52) as i32, rgb(176, 86, 236), 0.26);
+    }
+    let y_off = if flying { (phase * 3.0).sin() * s * 0.08 } else { bob };
+    blit_atlas(canvas, sp, hcx, feet_y - y_off, s, true, flip, None, flash);
+}
+
+/// 32-bit Deep Space Enemy Fleet (`kind`: 0=AlienDartDown, 1=AlienBomberDown, 2=AlienCruiserDown, 3=SpacePowerCore).
+pub fn draw_hd_space_enemy(
+    canvas: &mut PixelCanvas,
+    hcx: f32,
+    hcy: f32,
+    size: f32,
+    kind: usize,
+    t: f32,
+    flash: Option<Rgb>,
+) {
+    let s = size.clamp(6.0, 26.0);
+    let (sp, glow_col) = match kind {
+        0 => (SpriteId::AlienDartDown, rgb(242, 92, 68)),
+        1 => (SpriteId::AlienBomberDown, rgb(248, 178, 66)),
+        2 => (SpriteId::AlienCruiserDown, rgb(104, 224, 250)),
+        _ => (SpriteId::SpacePowerCore, rgb(252, 220, 102)),
+    };
+    let pulse = 0.22 + 0.12 * (t * 6.0).sin().abs();
+    canvas.radial_glow_hd(hcx as i32, hcy as i32, (s * 1.15) as i32, (s * 0.62) as i32, glow_col, pulse);
+    blit_atlas(canvas, sp, hcx, hcy, s, false, false, None, flash);
+}
+
+/// 32-bit Microscopic Bio-Cell AutoWar Units (`kind`: 0=Macrophage, 1=VirusStriker, 2=PlasmaMicrobe, 3=MitosisBoss).
+pub fn draw_hd_bio_cell(
+    canvas: &mut PixelCanvas,
+    hcx: f32,
+    hcy: f32,
+    size: f32,
+    kind: usize,
+    phase: f32,
+    facing_right: bool,
+    flash: Option<Rgb>,
+) {
+    let s = size.clamp(7.0, 28.0);
+    let wobble = (phase * 2.5).sin() * 0.7;
+    let (sp, glow_col) = match kind % 4 {
+        0 => (SpriteId::BioMacrophage, rgb(74, 212, 218)),
+        1 => (SpriteId::BioVirusStriker, rgb(236, 86, 82)),
+        2 => (SpriteId::BioPlasmaMicrobe, rgb(168, 126, 246)),
+        _ => (SpriteId::BioMitosisBoss, rgb(246, 188, 76)),
+    };
+    canvas.radial_glow_hd(hcx as i32, hcy as i32, (s * 1.1) as i32, (s * 0.6) as i32, glow_col, 0.20);
+    blit_atlas(canvas, sp, hcx, hcy + wobble, s, false, !facing_right, None, flash);
+}
+
+/// 32-bit Sinister Hooded Noir Casino Dealer Bust (for Buckshot Roulette).
+pub fn draw_hd_noir_dealer(
+    canvas: &mut PixelCanvas,
+    hcx: f32,
+    hcy: f32,
+    size: f32,
+    t: f32,
+    flash: Option<Rgb>,
+) {
+    let s = size.clamp(12.0, 40.0);
+    let breathe = (t * 2.1).sin() * 0.8;
+    canvas.radial_glow_hd(hcx as i32, (hcy - s * 0.08) as i32, (s * 1.4) as i32, (s * 0.75) as i32, rgb(146, 48, 62), 0.20);
+    blit_atlas(canvas, SpriteId::NoirDealer, hcx, hcy + breathe, s, false, false, None, flash);
+}
+
+/// 32-bit EVA Industrial Space Astronaut (for Cargo & Rust).
+pub fn draw_hd_astronaut(
+    canvas: &mut PixelCanvas,
+    hcx: f32,
+    feet_y: f32,
+    size: f32,
+    phase: f32,
+    facing_right: bool,
+) {
+    let s = size.clamp(8.0, 22.0);
+    let bob = (phase * 2.0).sin().abs() * s * 0.05;
+    canvas.fill_ellipse_hd(hcx as i32, feet_y as i32 + 1, (s * 0.65) as i32, 1, rgb(8, 10, 16));
+    blit_atlas(canvas, SpriteId::EvaAstronaut, hcx, feet_y - bob, s, true, !facing_right, None, None);
+}
+
+/// 32-bit Industrial Space Cargo Freighter (for Cargo & Rust).
+pub fn draw_hd_freighter(
+    canvas: &mut PixelCanvas,
+    hcx: f32,
+    hcy: f32,
+    size: f32,
+    flip_x: bool,
+) {
+    let s = size.clamp(7.0, 22.0);
+    blit_atlas(canvas, SpriteId::CargoFreighter, hcx, hcy, s, false, flip_x, None, None);
+}
+
+/// 32-bit Cyberpunk Crimson Crystal Laser Spike Hazard (for Cyber Runner).
+pub fn draw_hd_laser_spike(
+    canvas: &mut PixelCanvas,
+    hcx: f32,
+    feet_y: f32,
+    size: f32,
+    t: f32,
+) {
+    let s = size.clamp(7.0, 18.0);
+    let pulse = 0.24 + 0.14 * (t * 7.0).sin().abs();
+    canvas.radial_glow_hd(hcx as i32, (feet_y - s * 0.55) as i32, (s * 0.95) as i32, (s * 0.62) as i32, rgb(242, 68, 92), pulse);
+    blit_atlas(canvas, SpriteId::CyberLaserSpike, hcx, feet_y, s, true, false, None, None);
 }
 
 /// 64-bit AI Pixel-Art Starfighter (`pointing_right` selects horizontal Interceptor vs vertical Starfighter).
@@ -522,19 +651,17 @@ pub fn draw_hd_worker(
     size: f32,
     phase: f32,
     carrying: bool,
-    coat_col: Rgb,
+    _coat_col: Rgb,
 ) {
-    let s = size.clamp(8.0, 22.0);
+    let s = size.clamp(8.0, 20.0);
     let sx = s * 2.0;
-    let bob = (phase * 2.0).sin().abs() * s * 0.06;
-    canvas.fill_ellipse_hd(hcx as i32, feet_y as i32 + 1, (sx * 0.34) as i32, 1, rgb(8, 10, 15));
+    let bob = (phase * 2.0).sin().abs() * s * 0.05;
+    canvas.fill_ellipse_hd(hcx as i32, feet_y as i32 + 1, (sx * 0.32) as i32, 1, rgb(8, 10, 15));
     if carrying {
-        canvas.radial_glow_hd((hcx + sx * 0.14) as i32, (feet_y - s * 0.42) as i32, (sx * 0.42) as i32, (s * 0.34) as i32, rgb(250, 168, 72), 0.32);
+        canvas.radial_glow_hd((hcx + sx * 0.12) as i32, (feet_y - s * 0.40) as i32, (sx * 0.38) as i32, (s * 0.30) as i32, rgb(250, 168, 72), 0.30);
     }
-    let (r, g, b) = crate::engine::unpack(coat_col);
-    let is_orange = r > 180 && g > 90 && b < 110;
-    let tint = if is_orange { None } else { Some(coat_col) };
-    blit_atlas(canvas, SpriteId::ArcticWorker, hcx, feet_y - bob, s * 1.12, true, false, tint, None);
+    // Always preserve crisp warm native orange winter parka (no muddy olive/gray tint!)
+    blit_atlas(canvas, SpriteId::ArcticWorker, hcx, feet_y - bob, s, true, false, None, None);
 }
 
 /// 32-bit/64-bit AI Pixel-Art Tactical RPG / Gladiator Units:
@@ -559,12 +686,12 @@ pub fn draw_hd_gladiator(
     let lunge = if attacking { sx * dir * 0.16 } else { 0.0 };
 
     let (sp, mul) = match class_id % 6 {
-        0 => (SpriteId::CyberKnight, 1.15),
-        1 => (SpriteId::CyberArcher, 1.14),
-        2 => (SpriteId::BattleMage, 1.16),
-        3 => (SpriteId::CyberAssassin, 1.12),
-        4 => (SpriteId::RiotMech, 1.22),
-        _ => (SpriteId::DemonBoss, 1.32),
+        0 => (SpriteId::CyberKnight, 1.02),
+        1 => (SpriteId::CyberArcher, 1.00),
+        2 => (SpriteId::BattleMage, 1.02),
+        3 => (SpriteId::CyberAssassin, 0.98),
+        4 => (SpriteId::RiotMech, 1.14),
+        _ => (SpriteId::DemonBoss, 1.24),
     };
 
     canvas.fill_ellipse_hd((hcx + lunge) as i32, feet_y as i32 + 1, (sx * 0.44 * mul) as i32, (s * 0.09).max(1.0) as i32, rgb(7, 9, 15));
@@ -694,7 +821,7 @@ pub fn draw_hd_icon(
     kind: &str,
     t: f32,
 ) {
-    let target_h = (r_y * 2.05).clamp(7.0, 30.0);
+    let target_h = (r_y * 2.05).clamp(4.8, 30.0);
     let glow_r = (r_y * 1.15).max(4.0) as i32;
 
     if kind == "joker" {
