@@ -565,6 +565,25 @@ func TestFilesMkdirAndRecursiveDelete(t *testing.T) {
 	if w := call(http.MethodDelete, "api/files?path="+url.QueryEscape(parentDir)+"&recursive=1", nil, "worker1-token-1234567890ab"); w.Code != http.StatusNotFound {
 		t.Fatalf("recursive delete missing = %d, want 404", w.Code)
 	}
+
+	// Owner can edit files inside /root/... and /opt/... while /root, /opt, /etc, and worker policies remain blocked.
+	owner := viewer{role: "owner"}
+	worker := viewer{role: "team", policy: &GrantPolicy{AllowedDirs: []string{allowed}}}
+	if isProtectedFileMutationPath("/root/parserx-work/PLAN.md", "/root", owner) {
+		t.Fatalf("owner must be allowed to edit files inside /root/...")
+	}
+	if isProtectedFileMutationPath("/opt/app/config.yaml", "/root", owner) {
+		t.Fatalf("owner must be allowed to edit files inside /opt/...")
+	}
+	if !isProtectedFileMutationPath("/root", "/root", owner) || !isProtectedFileMutationPath("/opt", "/root", owner) {
+		t.Fatalf("exact /root and /opt directories must stay protected")
+	}
+	if !isProtectedFileMutationPath("/etc/passwd", "/root", owner) {
+		t.Fatalf("/etc must remain protected even for owner")
+	}
+	if !isProtectedFileMutationPath("/root/parserx-work/PLAN.md", "/home/srv-u-w", worker) {
+		t.Fatalf("worker must remain blocked from /root/...")
+	}
 }
 
 func TestWatchDirActivityStreamsExternalEdits(t *testing.T) {

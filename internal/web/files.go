@@ -965,6 +965,28 @@ func (h *hub) watchDirActivity(w http.ResponseWriter, r *http.Request, v viewer)
 	}
 }
 
+// isProtectedFileMutationPath guards destructive/write file API operations.
+// Restricted workers (`v.policy != nil`) remain strictly barred from all provisioning-protected
+// prefixes (including /root and /opt). Server owners (`v.policy == nil`) are still prevented from
+// mutating /, $HOME itself, /root itself, /opt itself, or core OS/daemon system trees (/etc, /usr,
+// /proc, /var/lib/srv-*, etc.), while freely editing project files inside /root/... and /opt/....
+func isProtectedFileMutationPath(abs, home string, v viewer) bool {
+	clean := filepath.Clean(abs)
+	if clean == "/" || (home != "" && clean == filepath.Clean(home)) {
+		return true
+	}
+	if v.policy != nil {
+		return isProtectedProvisionPath(clean)
+	}
+	if clean == "/root" || clean == "/opt" {
+		return true
+	}
+	if isWithin(clean, "/root") || isWithin(clean, "/opt") {
+		return false
+	}
+	return isProtectedProvisionPath(clean)
+}
+
 func (h *hub) writeFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil && v.policy.ReadOnly {
 		http.Error(w, "Read-only access", http.StatusForbidden)
@@ -975,7 +997,7 @@ func (h *hub) writeFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		writePathError(w, err)
 		return
 	}
-	if abs == "/" || abs == home || isProtectedProvisionPath(abs) {
+	if isProtectedFileMutationPath(abs, home, v) {
 		http.Error(w, "system path is protected", http.StatusForbidden)
 		return
 	}
@@ -1104,7 +1126,7 @@ func (h *hub) renameFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	if !decode(w, r, &req) {
 		return
 	}
-	fromAbs, _, err := h.resolveFilePath(req.From, v)
+	fromAbs, home, err := h.resolveFilePath(req.From, v)
 	if err != nil {
 		writePathError(w, err)
 		return
@@ -1114,7 +1136,7 @@ func (h *hub) renameFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		writePathError(w, err)
 		return
 	}
-	if isProtectedProvisionPath(fromAbs) || isProtectedProvisionPath(toAbs) {
+	if isProtectedFileMutationPath(fromAbs, home, v) || isProtectedFileMutationPath(toAbs, home, v) {
 		http.Error(w, "system path is protected", http.StatusForbidden)
 		return
 	}
@@ -1149,7 +1171,7 @@ func (h *hub) mkdirFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		writePathError(w, err)
 		return
 	}
-	if abs == "/" || abs == home || isProtectedProvisionPath(abs) {
+	if isProtectedFileMutationPath(abs, home, v) {
 		http.Error(w, "system path is protected", http.StatusForbidden)
 		return
 	}
@@ -1174,7 +1196,7 @@ func (h *hub) deleteFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		writePathError(w, err)
 		return
 	}
-	if abs == "/" || abs == home || isProtectedProvisionPath(abs) {
+	if isProtectedFileMutationPath(abs, home, v) {
 		http.Error(w, "cannot delete root or system directory", http.StatusForbidden)
 		return
 	}

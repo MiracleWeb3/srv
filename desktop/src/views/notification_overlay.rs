@@ -465,22 +465,24 @@ impl NotificationOverlay {
         }
         cx.notify();
 
-        let remaining = self.cards.len();
         let handle = self.own_handle;
         let on_closed = self.on_closed.clone();
         cx.spawn(async move |_, cx| {
             let _ = cx.update(|cx| {
-                if remaining == 0 {
-                    if let Some(h) = handle {
-                        let _ = h.update(cx, |_, window, _| {
-                            window.remove_window();
-                        });
-                    }
-                    on_closed(cx);
-                } else if let Some(h) = handle {
+                if let Some(h) = handle {
+                    let mut should_close = false;
                     let _ = h.update(cx, |ov, window, _| {
-                        ov.sync_window_geometry(window);
+                        // Re-check live card count so a card pushed during dismiss is never lost.
+                        if ov.cards.is_empty() {
+                            window.remove_window();
+                            should_close = true;
+                        } else {
+                            ov.sync_window_geometry(window);
+                        }
                     });
+                    if should_close {
+                        on_closed(cx);
+                    }
                 }
             });
         })

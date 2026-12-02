@@ -11,7 +11,8 @@ const BUSY_MIN_CHANGES: u32 = 2;
 const BUSY_MIN_DURATION: Duration = Duration::from_secs(2);
 const BUSY_BURST_CHANGES: u32 = 4;
 const BUSY_BURST_DURATION: Duration = Duration::from_millis(1200);
-const IDLE_DONE_QUIET: Duration = Duration::from_millis(4500);
+const IDLE_DONE_QUIET: Duration = Duration::from_millis(3000);
+const SHELL_BUSY_GAP: Duration = Duration::from_secs(6);
 const USER_TYPING_ECHO_WINDOW: Duration = Duration::from_secs(4);
 const SESSION_ALERT_COOLDOWN: Duration = Duration::from_secs(6);
 const TERMINAL_ALERT_COOLDOWN: Duration = Duration::from_secs(4);
@@ -71,6 +72,7 @@ struct TrackedSession {
     was_busy: bool,
     notified_idle: bool,
     last_alert_at: Option<Instant>,
+    last_bell_at: Option<Instant>,
     last_done_or_exit_at: Option<Instant>,
     last_typing_at: Option<Instant>,
 }
@@ -108,6 +110,7 @@ impl SessionNotifier {
 
             let title = s.display_title();
             let agent = s.agent.clone();
+            let is_shell = s.shell || agent.eq_ignore_ascii_case("shell");
             let preview_hash = hash_preview(&s.preview);
             let last_line = last_meaningful_line(&s.preview).unwrap_or_default();
             let detected_question = if s.exited {
@@ -233,28 +236,36 @@ impl SessionNotifier {
                             .map(|t| now.duration_since(t) < USER_TYPING_ECHO_WINDOW)
                             .unwrap_or(false);
                         if !from_user_typing {
-                            let started = match prev.active_started_at {
-                                Some(t)
-                                    if now.duration_since(prev.last_activity_at)
-                                        < IDLE_DONE_QUIET =>
+                            if is_shell {
+                                // Shell sessions have no standardized spinner: detect sustained output runs.
+                                let started = match prev.active_started_at {
+                                    Some(t)
+                                        if now.duration_since(prev.last_activity_at)
+                                            < SHELL_BUSY_GAP =>
+                                    {
+                                        prev.busy_changes = prev.busy_changes.saturating_add(1);
+                                        t
+                                    }
+                                    _ => {
+                                        prev.busy_changes = 1;
+                                        prev.active_started_at = Some(now);
+                                        now
+                                    }
+                                };
+                                prev.last_activity_at = now;
+                                let span = now.duration_since(started);
+                                if (prev.busy_changes >= BUSY_MIN_CHANGES
+                                    && span >= BUSY_MIN_DURATION)
+                                    || (prev.busy_changes >= BUSY_BURST_CHANGES
+                                        && span >= BUSY_BURST_DURATION)
                                 {
-                                    prev.busy_changes = prev.busy_changes.saturating_add(1);
-                                    t
+                                    prev.was_busy = true;
+                                    prev.notified_idle = false;
                                 }
-                                _ => {
-                                    prev.busy_changes = 1;
-                                    prev.active_started_at = Some(now);
-                                    now
-                                }
-                            };
-                            prev.last_activity_at = now;
-                            let span = now.duration_since(started);
-                            if (prev.busy_changes >= BUSY_MIN_CHANGES && span >= BUSY_MIN_DURATION)
-                                || (prev.busy_changes >= BUSY_BURST_CHANGES
-                                    && span >= BUSY_BURST_DURATION)
-                            {
-                                prev.was_busy = true;
-                                prev.notified_idle = false;
+                            } else if prev.was_busy {
+                                // AI agent already entered active work and is streaming its final lines:
+                                // keep the settle timer anchored until real non-chrome output stops.
+                                prev.last_activity_at = now;
                             }
                         }
                     } else if was_working && !actively_working {
@@ -282,6 +293,7 @@ impl SessionNotifier {
                     was_busy: actively_working,
                     notified_idle: !actively_working,
                     last_alert_at: None,
+                    last_bell_at: None,
                     last_done_or_exit_at: None,
                     last_typing_at: None,
                 };
@@ -381,27 +393,40 @@ impl SessionNotifier {
         let mut kind = classify_terminal_alert(cleaned.as_deref());
 
         if let Some(tr) = self.sessions.get_mut(&key) {
-            if tr
-                .last_alert_at
-                .map(|t| now.duration_since(t) < TERMINAL_ALERT_COOLDOWN)
-                .unwrap_or(false)
-            {
-                return None;
-            }
             // If the agent is still mid-task (e.g. step 4/6), downgrade non-urgent alerts to
             // a silent visual checkpoint (`Bell`) and preserve `was_busy` so real completion still alerts!
             if tr.working && matches!(kind, NotificationKind::Completed | NotificationKind::Bell) {
                 kind = NotificationKind::Bell;
-                tr.last_alert_at = Some(now);
+            }
+            if matches!(kind, NotificationKind::Bell) {
+                // If an agent just stopped spinning and is settling toward real `Completed`,
+                // suppress bare BEL so it doesn't flash a redundant checkpoint before `DONE`.
+                if cleaned.is_none() && tr.was_busy && !tr.working {
+                    return None;
+                }
+                if tr
+                    .last_bell_at
+                    .map(|t| now.duration_since(t) < TERMINAL_ALERT_COOLDOWN)
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                // Silent bells use their own cooldown so they NEVER swallow a real Done/Question alert.
+                tr.last_bell_at = Some(now);
             } else {
-                if !matches!(kind, NotificationKind::Bell) {
-                    tr.was_busy = false;
-                    tr.notified_idle = true;
-                    tr.active_started_at = None;
-                    tr.busy_changes = 0;
-                    if matches!(kind, NotificationKind::Completed | NotificationKind::Stalled) {
-                        tr.last_done_or_exit_at = Some(now);
-                    }
+                if tr
+                    .last_alert_at
+                    .map(|t| now.duration_since(t) < TERMINAL_ALERT_COOLDOWN)
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                tr.was_busy = false;
+                tr.notified_idle = true;
+                tr.active_started_at = None;
+                tr.busy_changes = 0;
+                if matches!(kind, NotificationKind::Completed | NotificationKind::Stalled) {
+                    tr.last_done_or_exit_at = Some(now);
                 }
                 tr.last_alert_at = Some(now);
             }
@@ -489,7 +514,22 @@ pub fn is_status_chrome_line(line: &str) -> bool {
     }
 
     let low = t.to_lowercase();
-    (low.starts_with("ctx ") && (low.contains('%') || low.contains('|')))
+    let is_pipe_hud = t.matches('|').count() >= 2
+        && (low.contains("model:")
+            || low.contains("ctx")
+            || low.contains("tokens")
+            || low.contains("elapsed")
+            || low.contains("cost")
+            || low.contains('%')
+            || low.contains("session:")
+            || low.contains("mode:"));
+    is_pipe_hud
+        || low.contains("[omc#")
+        || low.starts_with("└ tip:")
+        || low.starts_with("tip:")
+        || low.contains("? for shortcuts")
+        || low.contains("ctrl+b to run")
+        || (low.starts_with("ctx ") && (low.contains('%') || low.contains('|')))
         || low.contains("gem 5h")
         || low.contains("gem wk")
         || low.contains("claude/gpt")
@@ -510,7 +550,7 @@ pub fn is_status_chrome_line(line: &str) -> bool {
 /// Detects whether an agent CLI (`agy`, `claude`, `codex`, `gemini`, etc.) is still actively
 /// running a task / step / tool call, preventing premature "Done" alerts on mid-work pauses.
 pub fn is_actively_working(preview: &[String]) -> bool {
-    let tail_start = preview.len().saturating_sub(8);
+    let tail_start = preview.len().saturating_sub(14);
     let tail = &preview[tail_start..];
     let mut has_steps_checklist = false;
     let mut has_pending_step = false;
@@ -525,9 +565,24 @@ pub fn is_actively_working(preview: &[String]) -> bool {
             return true;
         }
         let low = t.to_lowercase();
+        // Claude Code / CLI starburst & quarter-circle active spinners (`✽ Simmering…`, `✻ Reading…`).
+        // Finished summaries (`✻ Baked for 1m 2s`) have no ellipsis and must NOT match as active.
+        if let Some(first) = t.chars().next() {
+            if matches!(
+                first,
+                '✢' | '✳' | '✶' | '✻' | '✽' | '◐' | '◓' | '◑' | '◒'
+            ) && (t.contains('…')
+                || t.contains("...")
+                || low.contains("esc to interrupt")
+                || low.contains("ctrl+b to run"))
+            {
+                return true;
+            }
+        }
         if low.starts_with("▸ work")
             || low.contains("▸ work |")
             || low.contains("esc to interrupt")
+            || low.contains("ctrl+b to run in background")
             || low.contains("ctrl+c to stop")
             || low.contains("ctrl+c to interrupt")
         {
@@ -599,7 +654,7 @@ pub fn detect_stalled_error(preview: &[String]) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    let tail_start = lines.len().saturating_sub(5);
+    let tail_start = lines.len().saturating_sub(8);
     let tail = &lines[tail_start..];
 
     const ERROR_PATTERNS: &[&str] = &[
@@ -645,7 +700,7 @@ pub fn detect_question_prompt(preview: &[String]) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    let tail_start = lines.len().saturating_sub(6);
+    let tail_start = lines.len().saturating_sub(8);
     let tail = &lines[tail_start..];
     let joined_low = tail.join("\n").to_lowercase();
 
@@ -1515,6 +1570,163 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].kind, NotificationKind::Completed);
         assert_eq!(done[0].detail.as_deref(), Some("Готово, поправил оба файла."));
+    }
+
+    #[test]
+    fn ignores_omc_statusline_ticks_and_passive_idle_noise_on_agent() {
+        let mut notifier = SessionNotifier::new();
+        let t0 = Instant::now();
+
+        let idle = make_session(
+            "alo1",
+            "alo",
+            "claude",
+            false,
+            false,
+            1000,
+            &[
+                "Готово, проверил логи.",
+                "────────────────────────────────────────",
+                "❯ ",
+                "[OMC#5.8.6L] | Model: deepseek-v4.1-flash | elapsed: 12s",
+            ],
+        );
+        assert!(notifier.update("srv1", &[idle], t0).is_empty());
+
+        // Continuous OMC statusline ticks and passive idle redraws while chat is idle MUST NEVER trigger DONE.
+        for (i, line) in [
+            "[OMC#5.8.6L] | Model: deepseek-v4.1-flash | elapsed: 14s",
+            "[OMC#5.8.6L] | Model: deepseek-v4.1-flash | elapsed: 16s",
+            "Some random plugin banner refresh",
+            "Another passive redraw line",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tick = make_session(
+                "alo1",
+                "alo",
+                "claude",
+                false,
+                false,
+                2000 + (i as i64) * 1500,
+                &[
+                    "Готово, проверил логи.",
+                    "────────────────────────────────────────",
+                    "❯ ",
+                    line,
+                ],
+            );
+            assert!(notifier
+                .update("srv1", &[tick], t0 + Duration::from_secs(2 + i as u64 * 2))
+                .is_empty());
+        }
+        assert!(notifier.poll_completed(t0 + Duration::from_secs(20)).is_empty());
+    }
+
+    #[test]
+    fn claude_starburst_spinner_fires_done_and_bare_bell_does_not_swallow_it() {
+        let mut notifier = SessionNotifier::new();
+        let t0 = Instant::now();
+
+        let idle = make_session("alo1", "alo", "claude", false, false, 1000, &["❯ "]);
+        assert!(notifier.update("srv1", &[idle], t0).is_empty());
+
+        // Claude Code active starburst spinner (non-Braille) above a multi-line OMC footer.
+        let working = make_session(
+            "alo1",
+            "alo",
+            "claude",
+            false,
+            false,
+            2000,
+            &[
+                "✽ Simmering… (12s · ↓ 450 tokens)",
+                "────────────────────────────────────────",
+                "❯ ",
+                "────────────────────────────────────────",
+                "[OMC#5.8.6L] | Model: claude-opus-4-6 | elapsed: 12s",
+            ],
+        );
+        assert!(notifier.update("srv1", &[working], t0 + Duration::from_secs(2)).is_empty());
+
+        // Mid-work bare BEL must NOT block the upcoming Completed notification.
+        let _ = notifier.record_terminal_alert(
+            "srv1",
+            "alo1",
+            "alo",
+            "claude",
+            None,
+            t0 + Duration::from_secs(4),
+        );
+
+        // Finished summary (`✻ Baked for 1m 2s` has no ellipsis -> NOT active) + real reply.
+        let finished = make_session(
+            "alo1",
+            "alo",
+            "claude",
+            false,
+            false,
+            5000,
+            &[
+                "✻ Baked for 1m 2s",
+                "Все тесты прошли, можно релизить.",
+                "────────────────────────────────────────",
+                "❯ ",
+                "[OMC#5.8.6L] | Model: claude-opus-4-6 | elapsed: 62s",
+            ],
+        );
+        assert!(notifier.update("srv1", &[finished], t0 + Duration::from_secs(5)).is_empty());
+
+        // Bare BEL right after finishing must not steal or cancel Completed.
+        assert!(notifier
+            .record_terminal_alert("srv1", "alo1", "alo", "claude", None, t0 + Duration::from_secs(6))
+            .is_none());
+
+        // OMC footer ticking after finish must NOT reset the settle timer!
+        let footer_tick = make_session(
+            "alo1",
+            "alo",
+            "claude",
+            false,
+            false,
+            7000,
+            &[
+                "✻ Baked for 1m 2s",
+                "Все тесты прошли, можно релизить.",
+                "────────────────────────────────────────",
+                "❯ ",
+                "[OMC#5.8.6L] | Model: claude-opus-4-6 | elapsed: 64s",
+            ],
+        );
+        assert!(notifier.update("srv1", &[footer_tick], t0 + Duration::from_secs(7)).is_empty());
+
+        let done = notifier.poll_completed(t0 + Duration::from_secs(9));
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].kind, NotificationKind::Completed);
+        assert_eq!(
+            done[0].detail.as_deref(),
+            Some("Все тесты прошли, можно релизить.")
+        );
+    }
+
+    #[test]
+    fn shell_session_still_detects_sustained_command_completion() {
+        let mut notifier = SessionNotifier::new();
+        let t0 = Instant::now();
+
+        let idle = make_session("sh1", "build", "shell", false, false, 1000, &["$ "]);
+        assert!(notifier.update("srv1", &[idle], t0).is_empty());
+
+        let s1 = make_session("sh1", "build", "shell", false, false, 2000, &["Compiling a v1"]);
+        let s2 = make_session("sh1", "build", "shell", false, false, 5000, &["Finished release"]);
+        assert!(notifier.update("srv1", &[s1], t0 + Duration::from_secs(2)).is_empty());
+        assert!(notifier.update("srv1", &[s2], t0 + Duration::from_secs(5)).is_empty());
+
+        let done = notifier.poll_completed(t0 + Duration::from_secs(9));
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].kind, NotificationKind::Completed);
+        assert_eq!(done[0].detail.as_deref(), Some("Finished release"));
     }
 
     #[test]

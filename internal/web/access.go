@@ -114,16 +114,16 @@ func (p *session) preview() Info {
 			lines = strings.Split(screen, "\n")
 		}
 	}
-	if len(lines) < 8 {
-		need := min(p.count, uint64(8-len(lines)))
+	if len(lines) < 16 {
+		need := min(p.count, uint64(16-len(lines)))
 		before := make([]string, 0, int(need))
 		for i := p.count - need; i < p.count; i++ {
 			before = append(before, command.Clean(p.lines[i%historyLines]))
 		}
 		lines = append(before, lines...)
 	}
-	info.Preview = lines[max(0, len(lines)-8):]
-	last := strings.ToLower(strings.Join(info.Preview[max(0, len(info.Preview)-6):], "\n"))
+	info.Preview = lines[max(0, len(lines)-16):]
+	last := strings.ToLower(strings.Join(info.Preview[max(0, len(info.Preview)-12):], "\n"))
 	info.Waiting = !info.Shell && !info.Exited && (strings.Contains(last, "(y/n)") ||
 		strings.Contains(last, "[y/n]") ||
 		strings.Contains(last, "[y/n/a]") ||

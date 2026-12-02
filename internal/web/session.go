@@ -44,6 +44,7 @@ type session struct {
 	done       chan struct{}
 	procMu     sync.Mutex
 	finished   bool
+	killGroup  func()
 	waited     chan error
 	receipts   map[string][32]byte
 	mouse      map[int]bool
@@ -73,7 +74,7 @@ func spawnWithID(l Launch, cmd *exec.Cmd, id string) (*session, error) {
 			os.RemoveAll(socketDir)
 		}
 	}
-	cleanup, err := prepareSessionGroup(cmd)
+	killGroup, cleanup, err := prepareSessionGroup(cmd)
 	if err != nil {
 		cleanSockets()
 		return nil, err
@@ -85,7 +86,7 @@ func spawnWithID(l Launch, cmd *exec.Cmd, id string) (*session, error) {
 		return nil, e
 	}
 	now := time.Now().UnixMilli()
-	s := &session{info: Info{Launch: l, ID: id, Started: now, Updated: now, Revision: secret(8)}, cmd: cmd, file: pt, vt: vt.NewEmulator(l.Cols, l.Rows), changed: make(chan struct{}), mouse: make(map[int]bool), waited: make(chan error, 1), receipts: make(map[string][32]byte), done: make(chan struct{})}
+	s := &session{info: Info{Launch: l, ID: id, Started: now, Updated: now, Revision: secret(8)}, cmd: cmd, file: pt, vt: vt.NewEmulator(l.Cols, l.Rows), changed: make(chan struct{}), mouse: make(map[int]bool), killGroup: killGroup, waited: make(chan error, 1), receipts: make(map[string][32]byte), done: make(chan struct{})}
 	s.vt.RegisterOscHandler(777, func(data []byte) bool {
 		if string(data) == "777;srv-shell" {
 			s.info.Shell = true
@@ -229,15 +230,25 @@ func (s *session) read() {
 }
 func (s *session) status() Info { s.mu.Lock(); defer s.mu.Unlock(); return s.info }
 func (s *session) terminate() {
-	// StartWithSize calls setsid and installs the controlling tty. The
-	// leader is already its own PGID (combining setsid and setpgid is invalid).
+	// Snapshot and kill descendants + PGIDs BEFORE killing the leader so setsid/sub-pgid
+	// agents (e.g. agy + MCP children) are never orphaned to PID 1 before cleanup.
 	s.procMu.Lock()
 	if !s.finished {
-		_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
 		killPTYJobs(s.cmd.Process.Pid)
+		if s.killGroup != nil {
+			s.killGroup()
+		}
+		_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+		_ = syscall.Kill(s.cmd.Process.Pid, syscall.SIGKILL)
 	}
 	s.procMu.Unlock()
-	<-s.done
+	select {
+	case <-s.done:
+	case <-time.After(600 * time.Millisecond):
+		// Unblock read() if a leaked external fd is still holding the PTY slave open.
+		_ = s.file.SetReadDeadline(time.Now())
+		<-s.done
+	}
 }
 
 func (s *session) resize(cols, rows int) error {

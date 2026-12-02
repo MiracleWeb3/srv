@@ -383,7 +383,7 @@ pub struct Workspace {
     sidebar_anim_seq: u64,
     composer_anim_seq: u64,
     tab_anim_seqs: [u64; 2],
-    closing_sessions: HashSet<String>,
+    closing_sessions: HashMap<(String, String), std::time::Instant>,
     auto_opened_servers: HashSet<String>,
     probed_agents: HashMap<String, HashSet<String>>,
     probing_servers: HashSet<String>,
@@ -652,7 +652,7 @@ impl Workspace {
             sidebar_anim_seq: 0,
             composer_anim_seq: 0,
             tab_anim_seqs: [0, 0],
-            closing_sessions: HashSet::new(),
+            closing_sessions: HashMap::new(),
             auto_opened_servers: HashSet::new(),
             probed_agents: HashMap::new(),
             probing_servers: HashSet::new(),
@@ -820,17 +820,24 @@ impl Workspace {
                             NodeEvent::Sessions(list) => {
                                 let was_online = ws.online_map.insert(ev_host.clone(), true);
 
-                                // Retire closing markers once the server confirms the session is gone.
+                                // Retire closing markers once the server confirms the session is gone
+                                // (or after 10s so a failed close never hides a live remote session forever).
                                 let live_ids: HashSet<String> =
                                     list.iter().map(|s| s.id.clone()).collect();
-                                ws.closing_sessions.retain(|sid| {
-                                    // Keep suppression only if the server still reports it briefly while POST /close finishes.
-                                    live_ids.contains(sid)
+                                let now_close = std::time::Instant::now();
+                                ws.closing_sessions.retain(|(h, sid), ts| {
+                                    h != &ev_host
+                                        || (live_ids.contains(sid)
+                                            && now_close.duration_since(*ts)
+                                                < Duration::from_secs(10))
                                 });
 
                                 let list: Vec<SessionInfo> = list
                                     .into_iter()
-                                    .filter(|s| !ws.closing_sessions.contains(&s.id))
+                                    .filter(|s| {
+                                        !ws.closing_sessions
+                                            .contains_key(&(ev_host.clone(), s.id.clone()))
+                                    })
                                     .collect();
 
                                 // Detect question/approval, exit, and work activity across all sessions.
@@ -1625,6 +1632,7 @@ impl Workspace {
             ep
         });
         let ws_ctx = cx.entity().clone();
+        let ws_toast = cx.entity().clone();
         let ed_for_ctx = pane.clone();
         pane.update(cx, |e, _| {
             e.set_on_context_menu(move |pos, w, cx| {
@@ -1633,6 +1641,13 @@ impl Workspace {
                 w.defer(cx, move |w, cx| {
                     ws_c.update(cx, |ws, cx| ws.show_editor_menu(e_c, pos, w, cx));
                 });
+            });
+            e.set_on_toast(move |msg, is_err, cx| {
+                let ws_t = ws_toast.clone();
+                cx.spawn(async move |cx| {
+                    let _ = ws_t.update(cx, |ws, cx| ws.show_toast(msg, is_err, cx));
+                })
+                .detach();
             });
         });
         let idx = self.groups[code_slot].tabs.len();
@@ -2732,6 +2747,7 @@ impl Workspace {
             )
         });
         let ws_ctx = cx.entity().clone();
+        let ws_toast = cx.entity().clone();
         let ed_for_ctx = pane.clone();
         pane.update(cx, |e, _| {
             e.set_on_context_menu(move |pos, w, cx| {
@@ -2740,6 +2756,13 @@ impl Workspace {
                 w.defer(cx, move |w, cx| {
                     ws_c.update(cx, |ws, cx| ws.show_editor_menu(e_c, pos, w, cx));
                 });
+            });
+            e.set_on_toast(move |msg, is_err, cx| {
+                let ws_t = ws_toast.clone();
+                cx.spawn(async move |cx| {
+                    let _ = ws_t.update(cx, |ws, cx| ws.show_toast(msg, is_err, cx));
+                })
+                .detach();
             });
         });
         let target = if into_other_block {
@@ -2787,11 +2810,54 @@ impl Workspace {
     fn collect_terminable_session(&self, tab: &OpenTab, cx: &App) -> Option<(String, String)> {
         if let TabKind::Terminal { session_id, pane } = &tab.kind {
             let p = pane.read(cx);
-            if !p.session.read_only && !p.exited {
+            if !p.session.read_only {
                 return Some((tab.server_host.clone(), session_id.clone()));
             }
         }
         None
+    }
+
+    fn send_close_session(&mut self, host: String, sid: String, cx: &mut Context<Self>) {
+        let key = (host.clone(), sid.clone());
+        self.closing_sessions
+            .insert(key.clone(), std::time::Instant::now());
+        if let Some(list) = self.sessions_by_server.get_mut(&host) {
+            list.retain(|s| s.id != sid);
+        }
+        let Some(client) = self.clients.get(&host).cloned() else {
+            self.closing_sessions.remove(&key);
+            return;
+        };
+        let sid_req = sid.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let mut res = client.close_session(&sid_req).await;
+            if let Err(ref err) = res {
+                let msg = err.to_string();
+                if msg.contains("404") || msg.to_lowercase().contains("not found") {
+                    res = Ok(());
+                } else {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    res = client.close_session(&sid_req).await;
+                    if let Err(ref err2) = res {
+                        let msg2 = err2.to_string();
+                        if msg2.contains("404") || msg2.to_lowercase().contains("not found") {
+                            res = Ok(());
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.closing_sessions.remove(&key);
+                    ws.show_toast(format!("Failed to close session: {err}"), true, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn terminate_unreferenced_sessions(
@@ -2799,7 +2865,11 @@ impl Workspace {
         candidates: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
+        let mut seen = HashSet::with_capacity(candidates.len());
         for (host, sid) in candidates {
+            if !seen.insert((host.clone(), sid.clone())) {
+                continue;
+            }
             let still_open = self.groups.iter().any(|g| {
                 g.tabs
                     .iter()
@@ -2808,26 +2878,7 @@ impl Workspace {
             if still_open {
                 continue;
             }
-            self.closing_sessions.insert(sid.clone());
-            if let Some(list) = self.sessions_by_server.get_mut(&host) {
-                list.retain(|s| s.id != sid);
-            }
-            if let Some(client) = self.clients.get(&host).cloned() {
-                let sid_req = sid.clone();
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                self.rt.spawn(async move {
-                    let _ = tx.send(client.close_session(&sid_req).await.map_err(|e| e.to_string()));
-                });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Err(err)) = rx.await {
-                        let _ = this.update(cx, |ws, cx| {
-                            ws.closing_sessions.remove(&sid);
-                            ws.show_toast(format!("Failed to close session: {err}"), true, cx);
-                        });
-                    }
-                })
-                .detach();
-            }
+            self.send_close_session(host, sid, cx);
         }
     }
 
@@ -4844,29 +4895,32 @@ impl Workspace {
     }
 
     fn close_remote_session(&mut self, server_host: String, session_id: String, cx: &mut Context<Self>) {
-        self.closing_sessions.insert(session_id.clone());
-        if let Some(list) = self.sessions_by_server.get_mut(&server_host) {
-            list.retain(|s| s.id != session_id);
+        // Close every open tab referencing this session across both split groups, then
+        // unconditionally terminate the remote session + agent process tree on the server.
+        let mut closed_any_tab = false;
+        for g_idx in 0..2 {
+            while let Some(idx) = self.groups[g_idx].tabs.iter().position(|t| {
+                t.server_host == server_host && t.session_id() == Some(session_id.as_str())
+            }) {
+                self.groups[g_idx].tabs.remove(idx);
+                let new_len = self.groups[g_idx].tabs.len();
+                adjust_active_on_close(&mut self.groups[g_idx].active_idx, idx, new_len);
+                closed_any_tab = true;
+            }
         }
-        if let Some((g, idx)) = self.find_session_tab(&server_host, &session_id) {
-            self.close_tab(g, idx, None, cx);
-        } else if let Some(client) = self.clients.get(&server_host).cloned() {
-            let sid = session_id.clone();
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            self.rt.spawn(async move {
-                let _ = tx.send(client.close_session(&sid).await.map_err(|e| e.to_string()));
-            });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Err(err)) = rx.await {
-                    let _ = this.update(cx, |ws, cx| {
-                        ws.closing_sessions.remove(&session_id);
-                        ws.show_toast(format!("Failed to close session: {err}"), true, cx);
-                    });
+        if closed_any_tab {
+            for g_idx in 0..2 {
+                if self.groups[g_idx].is_empty() && !self.groups[1 - g_idx].is_empty() {
+                    self.split_open = false;
+                    self.active_group = 1 - g_idx;
+                    break;
                 }
-            })
-            .detach();
-            cx.notify();
+            }
+            self.sync_explorer_to_active_session(cx);
+            self.sync_dir_activity_watch(cx);
         }
+        self.send_close_session(server_host, session_id, cx);
+        cx.notify();
     }
 
     fn open_onboard_modal(

@@ -2,11 +2,12 @@ use gpui::{
     div, img, prelude::*, px, relative, uniform_list, App, Context, CursorStyle,
     DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, MouseButton,
     ObjectFit, Pixels, Rgba, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString,
-    UniformListScrollHandle, Window,
+    TextRun, UniformListScrollHandle, Window,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
@@ -30,6 +31,77 @@ fn tab_spaces(tab_size: usize) -> &'static str {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DragEditorScrollX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragEditorScrollY;
+
+#[derive(Clone, Debug)]
+struct EditSnapshot {
+    lines: Vec<String>,
+    cursor_line: usize,
+    cursor_col: usize,
+    sel_anchor: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+fn char_class(ch: char) -> CharClass {
+    if ch.is_whitespace() {
+        CharClass::Space
+    } else if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn word_boundary_left(line: &str, col: usize) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = col.min(chars.len());
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    if i == 0 {
+        return 0;
+    }
+    let cls = char_class(chars[i - 1]);
+    while i > 0 && char_class(chars[i - 1]) == cls {
+        i -= 1;
+    }
+    i
+}
+
+fn word_boundary_right(line: &str, col: usize) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    let len = chars.len();
+    let mut i = col.min(len);
+    if i >= len {
+        return len;
+    }
+    let cls = char_class(chars[i]);
+    if cls == CharClass::Space {
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        return i;
+    }
+    while i < len && char_class(chars[i]) == cls {
+        i += 1;
+    }
+    while i < len && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn first_non_ws_col(line: &str) -> usize {
+    line.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+}
 
 fn expanded_visual_col(line: &str, char_col: usize, tab_size: usize) -> usize {
     let tw = tab_size.clamp(2, 8);
@@ -456,8 +528,13 @@ pub struct EditorPane {
 
     pub cursor_line: usize,
     pub cursor_col: usize,
+    desired_col: Option<usize>,
     sel_anchor: Option<(usize, usize)>,
     selecting: bool,
+    undo_stack: Vec<EditSnapshot>,
+    redo_stack: Vec<EditSnapshot>,
+    last_edit_at: Option<Instant>,
+    last_edit_was_typing: bool,
     pub agent_line: Option<usize>,
     pub agent_col: Option<usize>,
     pending_reveal_line: Option<usize>,
@@ -466,6 +543,9 @@ pub struct EditorPane {
     pub last_agent_note: Option<String>,
     scroll_x: f32,
     max_line_cols: usize,
+    measured_char_w: f32,
+    measured_font_bits: u32,
+    measured_font_family: String,
     scroll_handle: UniformListScrollHandle,
 
     pub search_open: bool,
@@ -478,9 +558,9 @@ pub struct EditorPane {
     editor_scroll_speed: f32,
     line_height_mult: f32,
     tab_size: usize,
-    pub status_toast: Option<(String, bool)>,
     pub focus_handle: FocusHandle,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
+    on_toast: Option<Rc<dyn Fn(String, bool, &mut App)>>,
 }
 
 impl EditorPane {
@@ -525,8 +605,13 @@ impl EditorPane {
             pending_remote: None,
             cursor_line: 0,
             cursor_col: 0,
+            desired_col: None,
             sel_anchor: None,
             selecting: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit_at: None,
+            last_edit_was_typing: false,
             agent_line: None,
             agent_col: None,
             pending_reveal_line: None,
@@ -535,6 +620,9 @@ impl EditorPane {
             last_agent_note: None,
             scroll_x: 0.0,
             max_line_cols: 0,
+            measured_char_w: (settings.editor_font_size * 0.60).max(6.0),
+            measured_font_bits: 0,
+            measured_font_family: String::new(),
             scroll_handle: UniformListScrollHandle::new(),
             search_open: false,
             search_query: String::new(),
@@ -545,9 +633,9 @@ impl EditorPane {
             editor_scroll_speed: settings.editor_scroll_speed.clamp(0.25, 3.0),
             line_height_mult: settings.editor_line_height.clamp(1.15, 1.80),
             tab_size: settings.editor_tab_size.clamp(2, 8),
-            status_toast: None,
             focus_handle,
             on_context_menu: None,
+            on_toast: None,
         };
         pane.start_watch(cx);
         if image_format_for_path(&pane.path).is_some() {
@@ -624,6 +712,10 @@ impl EditorPane {
         cb: impl Fn(gpui::Point<Pixels>, &mut Window, &mut App) + 'static,
     ) {
         self.on_context_menu = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_toast(&mut self, cb: impl Fn(String, bool, &mut App) + 'static) {
+        self.on_toast = Some(Rc::new(cb));
     }
 
     pub fn copy_all(&mut self, cx: &mut Context<Self>) {
@@ -909,6 +1001,9 @@ impl EditorPane {
     }
 
     pub fn reload_from_remote(&mut self, cx: &mut Context<Self>) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_edit_at = None;
         if let Some(prev) = self.pending_remote.take() {
             self.dirty = false;
             self.external_conflict = false;
@@ -999,25 +1094,130 @@ impl EditorPane {
     }
 
     pub fn set_toast(&mut self, msg: String, is_err: bool, cx: &mut Context<Self>) {
-        self.status_toast = Some((msg.clone(), is_err));
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(4))
-                .await;
-            let _ = this.update(cx, |pane, cx| {
-                if pane
-                    .status_toast
-                    .as_ref()
-                    .map(|(m, _)| m == &msg)
-                    .unwrap_or(false)
-                {
-                    pane.status_toast = None;
-                    cx.notify();
-                }
+        if let Some(cb) = self.on_toast.clone() {
+            cb(msg, is_err, cx);
+        }
+    }
+
+    fn push_undo(&mut self, is_typing: bool) {
+        let now = Instant::now();
+        let coalesce = is_typing
+            && self.last_edit_was_typing
+            && self
+                .last_edit_at
+                .map(|t| now.duration_since(t) < Duration::from_millis(700))
+                .unwrap_or(false)
+            && !self.undo_stack.is_empty();
+        if !coalesce {
+            if self.undo_stack.len() >= 128 {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(EditSnapshot {
+                lines: self.lines.clone(),
+                cursor_line: self.cursor_line,
+                cursor_col: self.cursor_col,
+                sel_anchor: self.sel_anchor,
             });
-        })
-        .detach();
+        }
+        self.redo_stack.clear();
+        self.last_edit_at = Some(now);
+        self.last_edit_was_typing = is_typing;
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(EditSnapshot {
+            lines: std::mem::replace(&mut self.lines, prev.lines),
+            cursor_line: self.cursor_line,
+            cursor_col: self.cursor_col,
+            sel_anchor: self.sel_anchor,
+        });
+        self.cursor_line = prev.cursor_line.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = prev.cursor_col;
+        self.clamp_cursor_col();
+        self.sel_anchor = prev.sel_anchor;
+        self.desired_col = None;
+        self.last_edit_was_typing = false;
+        self.mark_local_edit();
+        self.ensure_cursor_visible_y();
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(EditSnapshot {
+            lines: std::mem::replace(&mut self.lines, next.lines),
+            cursor_line: self.cursor_line,
+            cursor_col: self.cursor_col,
+            sel_anchor: self.sel_anchor,
+        });
+        self.cursor_line = next.cursor_line.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = next.cursor_col;
+        self.clamp_cursor_col();
+        self.sel_anchor = next.sel_anchor;
+        self.desired_col = None;
+        self.last_edit_was_typing = false;
+        self.mark_local_edit();
+        self.ensure_cursor_visible_y();
+        true
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let Some(((sl, sc), (el, ec))) = self.normalized_selection() else {
+            return false;
+        };
+        if self.lines.is_empty() || sl >= self.lines.len() {
+            self.sel_anchor = None;
+            return false;
+        }
+        let el = el.min(self.lines.len().saturating_sub(1));
+        if sl == el {
+            let b0 = Self::char_to_byte(&self.lines[sl], sc);
+            let b1 = Self::char_to_byte(&self.lines[sl], ec);
+            self.lines[sl].replace_range(b0.min(b1)..b0.max(b1), "");
+        } else {
+            let b0 = Self::char_to_byte(&self.lines[sl], sc);
+            let b1 = Self::char_to_byte(&self.lines[el], ec);
+            let tail = self.lines[el][b1..].to_string();
+            self.lines[sl].truncate(b0);
+            self.lines[sl].push_str(&tail);
+            self.lines.drain(sl + 1..=el);
+        }
+        self.cursor_line = sl;
+        self.cursor_col = sc;
+        self.sel_anchor = None;
+        self.desired_col = None;
+        true
+    }
+
+    fn insert_text_at_cursor(&mut self, txt: &str) {
+        self.delete_selection();
+        let clean = txt.replace("\r\n", "\n").replace('\r', "\n");
+        let mut parts = clean.split('\n');
+        if let Some(first) = parts.next() {
+            let b_idx = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
+            let tail = self.lines[self.cursor_line][b_idx..].to_string();
+            self.lines[self.cursor_line].truncate(b_idx);
+            self.lines[self.cursor_line].push_str(first);
+            let rest: Vec<&str> = parts.collect();
+            if rest.is_empty() {
+                self.cursor_col += first.chars().count();
+                self.lines[self.cursor_line].push_str(&tail);
+            } else {
+                for (offset, part) in rest.iter().enumerate() {
+                    self.lines
+                        .insert(self.cursor_line + 1 + offset, (*part).to_string());
+                }
+                self.cursor_line += rest.len();
+                self.cursor_col = self.lines[self.cursor_line].chars().count();
+                self.lines[self.cursor_line].push_str(&tail);
+            }
+            self.desired_col = None;
+        }
     }
 
     fn clamp_cursor_col(&mut self) {
@@ -1037,13 +1237,17 @@ impl EditorPane {
     }
 
     fn char_width_px(&self) -> f32 {
-        (f32::from(self.font_size) * 0.72).max(6.5)
+        self.measured_char_w.max(5.0)
+    }
+
+    fn row_height_px(&self) -> f32 {
+        (f32::from(self.font_size) * self.line_height_mult).round().max(14.0)
     }
 
     fn code_viewport_width(&self) -> f32 {
         let total = f32::from(self.scroll_handle.0.borrow().base_handle.bounds().size.width);
         let fallback = if total > 60.0 { total } else { 520.0 };
-        (fallback - 48.0).max(120.0)
+        (fallback - 58.0).max(120.0)
     }
 
     fn content_width_px(&self) -> f32 {
@@ -1052,6 +1256,65 @@ impl EditorPane {
 
     fn max_scroll_x(&self) -> f32 {
         (self.content_width_px() - self.code_viewport_width()).max(0.0)
+    }
+
+    fn max_scroll_y(&self) -> f32 {
+        let base = &self.scroll_handle.0.borrow().base_handle;
+        let vp_h = f32::from(base.bounds().size.height);
+        let est = ((self.lines.len() as f32) * self.row_height_px() + 12.0 - vp_h).max(0.0);
+        f32::from(base.max_offset().height).max(est)
+    }
+
+    fn scroll_vertical_by(&mut self, delta_y_px: f32) -> bool {
+        let max_y = self.max_scroll_y();
+        let base = &self.scroll_handle.0.borrow().base_handle;
+        let off = base.offset();
+        let next_y = (f32::from(off.y) + delta_y_px).clamp(-max_y, 0.0);
+        if (next_y - f32::from(off.y)).abs() >= 0.5 {
+            base.set_offset(gpui::point(off.x, px(next_y)));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ensure_cursor_visible_y(&mut self) {
+        let row_h = self.row_height_px();
+        let max_y = self.max_scroll_y();
+        let (vp_h, off_x, cur_top) = {
+            let base = &self.scroll_handle.0.borrow().base_handle;
+            let off = base.offset();
+            (f32::from(base.bounds().size.height), off.x, -f32::from(off.y))
+        };
+        if vp_h < row_h * 2.0 {
+            self.scroll_handle
+                .scroll_to_item(self.cursor_line, ScrollStrategy::Top);
+            return;
+        }
+        let row_top = 6.0 + (self.cursor_line as f32) * row_h;
+        let row_bot = row_top + row_h;
+        let margin = row_h.min(vp_h * 0.2);
+        let next_top = if row_top < cur_top + margin {
+            (row_top - margin).max(0.0)
+        } else if row_bot > cur_top + vp_h - margin {
+            (row_bot - vp_h + margin).min(max_y)
+        } else {
+            cur_top
+        };
+        if (next_top - cur_top).abs() >= 0.5 {
+            let base = &self.scroll_handle.0.borrow().base_handle;
+            base.set_offset(gpui::point(off_x, px(-next_top.clamp(0.0, max_y))));
+        }
+    }
+
+    fn visible_page_lines(&self) -> usize {
+        let vp_h = f32::from(self.scroll_handle.0.borrow().base_handle.bounds().size.height);
+        let row_h = self.row_height_px();
+        if vp_h > row_h * 3.0 {
+            ((vp_h / row_h).floor() as usize).saturating_sub(2).max(4)
+        } else {
+            24
+        }
     }
 
     fn recompute_max_line_cols(&mut self) {
@@ -1114,37 +1377,34 @@ impl EditorPane {
         cx: &mut Context<Self>,
     ) {
         let speed = self.editor_scroll_speed.clamp(0.25, 3.0);
-        let step_px = self.char_width_px() * 4.5;
-        let row_h = (f32::from(self.font_size) * self.line_height_mult).round().max(14.0);
-        let (dx_px, dy_px, dy_vert_px) = match event.delta {
-            ScrollDelta::Lines(pt) => (pt.x * step_px, pt.y * step_px, pt.y * row_h),
+        let step_x = self.char_width_px() * 4.0;
+        let row_h = self.row_height_px();
+        let (dx_px, dy_horiz_px, dy_vert_px) = match event.delta {
+            ScrollDelta::Lines(pt) => (pt.x * step_x, pt.y * step_x, pt.y * row_h),
             ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y), f32::from(pt.y)),
         };
-        let horiz = if dx_px.abs() > 0.01 {
-            -dx_px * speed
-        } else if event.modifiers.shift && dy_px.abs() > 0.01 {
-            -dy_px * speed
-        } else {
-            0.0
-        };
-        if horiz.abs() > 0.01 {
-            if event.modifiers.shift {
-                cx.stop_propagation();
-            }
+
+        if event.modifiers.shift {
+            cx.stop_propagation();
+            let horiz = if dx_px.abs() > 0.01 { -dx_px } else { -dy_horiz_px } * speed;
             if self.scroll_horizontal_by(horiz) {
                 cx.notify();
             }
             return;
         }
-        // Apply custom vertical scroll multiplier cleanly via UniformList's base ScrollHandle.
-        if !event.modifiers.shift && dy_vert_px.abs() > 0.01 && (speed - 1.0).abs() > 0.01 {
+
+        // Only treat wheel as horizontal when horizontal delta actually dominates vertical (prevents trackpad jitter from breaking vertical scroll).
+        if dx_px.abs() > 0.5 && dx_px.abs() > dy_vert_px.abs() {
             cx.stop_propagation();
-            let base = &self.scroll_handle.0.borrow().base_handle;
-            let off = base.offset();
-            let max_off = base.max_offset();
-            let next_y = (off.y + px(dy_vert_px * speed)).clamp(-max_off.height, px(0.0));
-            if next_y != off.y {
-                base.set_offset(gpui::point(off.x, next_y));
+            if self.scroll_horizontal_by(-dx_px * speed) {
+                cx.notify();
+            }
+            return;
+        }
+
+        if dy_vert_px.abs() > 0.01 {
+            cx.stop_propagation();
+            if self.scroll_vertical_by(dy_vert_px * speed) {
                 cx.notify();
             }
         }
@@ -1244,6 +1504,34 @@ impl EditorPane {
 
         // Handle typing inside inline search bar when open.
         if self.search_open {
+            if (mods.control || mods.platform) && !mods.alt && norm == Some('v') {
+                cx.stop_propagation();
+                let pasted = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| match clipboard::read_clipboard_or_primary() {
+                        Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
+                        _ => None,
+                    });
+                if let Some(txt) = pasted {
+                    self.search_query.push_str(&txt.replace(['\r', '\n'], " "));
+                    self.recompute_search_matches();
+                    if let Some(&first) = self.search_matches.first() {
+                        self.scroll_handle
+                            .scroll_to_item(first, ScrollStrategy::Center);
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            if (mods.control || mods.platform) && !mods.alt && norm == Some('u') {
+                cx.stop_propagation();
+                self.search_query.clear();
+                self.recompute_search_matches();
+                cx.notify();
+                return;
+            }
             match key.as_str() {
                 "escape" => {
                     cx.stop_propagation();
@@ -1259,7 +1547,11 @@ impl EditorPane {
                 }
                 "backspace" => {
                     cx.stop_propagation();
-                    self.search_query.pop();
+                    if mods.control || mods.alt {
+                        self.search_query.clear();
+                    } else {
+                        self.search_query.pop();
+                    }
                     self.recompute_search_matches();
                     if let Some(&first) = self.search_matches.first() {
                         self.scroll_handle
@@ -1269,7 +1561,16 @@ impl EditorPane {
                     return;
                 }
                 _ if !mods.control && !mods.alt && !mods.platform => {
-                    if let Some(ch_str) = ks.key_char.as_deref() {
+                    let ch_opt = ks.key_char.as_deref().or_else(|| {
+                        if key == "space" {
+                            Some(" ")
+                        } else if ks.key.chars().count() == 1 {
+                            Some(ks.key.as_str())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(ch_str) = ch_opt {
                         if !ch_str.is_empty() && !ch_str.chars().any(|c| c.is_control()) {
                             cx.stop_propagation();
                             self.search_query.push_str(ch_str);
@@ -1291,6 +1592,23 @@ impl EditorPane {
             return;
         }
 
+        // Ctrl/Cmd+Z -> Undo; Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y -> Redo.
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('z') {
+            cx.stop_propagation();
+            let changed = if mods.shift { self.redo() } else { self.undo() };
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && !mods.shift && norm == Some('y') {
+            cx.stop_propagation();
+            if self.redo() {
+                cx.notify();
+            }
+            return;
+        }
+
         // Ctrl/Cmd+A selects the entire file.
         if (mods.control || mods.platform) && !mods.alt && norm == Some('a') {
             cx.stop_propagation();
@@ -1299,6 +1617,7 @@ impl EditorPane {
             self.sel_anchor = Some((0, 0));
             self.cursor_line = last_line;
             self.cursor_col = last_col;
+            self.desired_col = None;
             cx.notify();
             return;
         }
@@ -1312,7 +1631,61 @@ impl EditorPane {
             return;
         }
 
-        // Ctrl/Cmd+V or Shift+Insert pastes clipboard text at cursor.
+        // Ctrl/Cmd+X cuts active selection (or current line when nothing selected).
+        if (mods.control || mods.platform) && !mods.alt && !mods.shift && norm == Some('x') {
+            cx.stop_propagation();
+            if let Some(sel) = self.selected_text() {
+                clipboard::copy_text_to_system(sel, cx);
+                self.push_undo(false);
+                self.delete_selection();
+                self.mark_local_edit();
+                self.ensure_cursor_visible_y();
+                cx.notify();
+            } else if let Some(line) = self.lines.get(self.cursor_line).cloned() {
+                clipboard::copy_text_to_system(format!("{line}\n"), cx);
+                self.push_undo(false);
+                if self.lines.len() > 1 {
+                    self.lines.remove(self.cursor_line);
+                    self.cursor_line = self.cursor_line.min(self.lines.len().saturating_sub(1));
+                } else {
+                    self.lines[0].clear();
+                }
+                self.clamp_cursor_col();
+                self.desired_col = None;
+                self.mark_local_edit();
+                self.ensure_cursor_visible_y();
+                cx.notify();
+            }
+            return;
+        }
+
+        // Ctrl/Cmd+Shift+K deletes current line (or all selected lines).
+        if (mods.control || mods.platform) && mods.shift && !mods.alt && norm == Some('k') {
+            cx.stop_propagation();
+            self.push_undo(false);
+            let (sl, el) = self
+                .normalized_selection()
+                .map(|((a, _), (b, _))| (a, b))
+                .unwrap_or((self.cursor_line, self.cursor_line));
+            let el = el.min(self.lines.len().saturating_sub(1));
+            if sl == 0 && el + 1 >= self.lines.len() {
+                self.lines = vec![String::new()];
+                self.cursor_line = 0;
+                self.cursor_col = 0;
+            } else {
+                self.lines.drain(sl..=el);
+                self.cursor_line = sl.min(self.lines.len().saturating_sub(1));
+                self.clamp_cursor_col();
+            }
+            self.sel_anchor = None;
+            self.desired_col = None;
+            self.mark_local_edit();
+            self.ensure_cursor_visible_y();
+            cx.notify();
+            return;
+        }
+
+        // Ctrl/Cmd+V or Shift+Insert pastes clipboard text at cursor (replacing active selection).
         if ((mods.control || mods.platform) && !mods.alt && norm == Some('v'))
             || (mods.shift && !mods.control && !mods.alt && key == "insert")
         {
@@ -1326,87 +1699,135 @@ impl EditorPane {
                     _ => None,
                 });
             if let Some(txt) = text_opt {
-                self.sel_anchor = None;
-                let clean = txt.replace("\r\n", "\n");
-                let mut parts = clean.split('\n');
-                if let Some(first) = parts.next() {
-                    let b_idx = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
-                    let tail = self.lines[self.cursor_line][b_idx..].to_string();
-                    self.lines[self.cursor_line].truncate(b_idx);
-                    self.lines[self.cursor_line].push_str(first);
-                    let rest: Vec<&str> = parts.collect();
-                    if rest.is_empty() {
-                        self.cursor_col += first.chars().count();
-                        self.lines[self.cursor_line].push_str(&tail);
-                    } else {
-                        for (offset, part) in rest.iter().enumerate() {
-                            self.lines
-                                .insert(self.cursor_line + 1 + offset, (*part).to_string());
-                        }
-                        self.cursor_line += rest.len();
-                        self.cursor_col = self.lines[self.cursor_line].chars().count();
-                        self.lines[self.cursor_line].push_str(&tail);
-                    }
-                    self.mark_local_edit();
-                    cx.notify();
-                }
+                self.push_undo(false);
+                self.insert_text_at_cursor(&txt);
+                self.mark_local_edit();
+                self.ensure_cursor_visible_y();
+                cx.notify();
             }
             return;
         }
 
-        match key.as_str() {
-            "up" if !mods.platform => {
-                cx.stop_propagation();
-                if mods.shift {
-                    if self.sel_anchor.is_none() {
-                        self.sel_anchor = Some((self.cursor_line, self.cursor_col));
-                    }
-                } else {
-                    self.sel_anchor = None;
-                }
+        // Alt+Up / Alt+Down moves current line (or selected lines) up/down like VS Code & Zed.
+        if mods.alt && !mods.control && !mods.platform && matches!(key.as_str(), "up" | "down") {
+            cx.stop_propagation();
+            let (sl, el) = self
+                .normalized_selection()
+                .map(|((a, _), (b, _))| (a, b))
+                .unwrap_or((self.cursor_line, self.cursor_line));
+            if key == "up" && sl > 0 {
+                self.push_undo(false);
+                let above = self.lines.remove(sl - 1);
+                self.lines.insert(el, above);
                 self.cursor_line = self.cursor_line.saturating_sub(1);
-                self.clamp_cursor_col();
-                self.scroll_handle
-                    .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
+                if let Some((al, ac)) = self.sel_anchor {
+                    self.sel_anchor = Some((al.saturating_sub(1), ac));
+                }
+                self.mark_local_edit();
+                self.ensure_cursor_visible_y();
+                cx.notify();
+            } else if key == "down" && el + 1 < self.lines.len() {
+                self.push_undo(false);
+                let below = self.lines.remove(el + 1);
+                self.lines.insert(sl, below);
+                self.cursor_line += 1;
+                if let Some((al, ac)) = self.sel_anchor {
+                    self.sel_anchor = Some((al + 1, ac));
+                }
+                self.mark_local_edit();
+                self.ensure_cursor_visible_y();
                 cx.notify();
             }
-            "down" if !mods.platform => {
+            return;
+        }
+
+        // Ctrl+Up / Ctrl+Down scrolls viewport without losing cursor.
+        if mods.control && !mods.shift && !mods.alt && !mods.platform && matches!(key.as_str(), "up" | "down") {
+            cx.stop_propagation();
+            let delta = if key == "up" { self.row_height_px() } else { -self.row_height_px() };
+            if self.scroll_vertical_by(delta) {
+                cx.notify();
+            }
+            return;
+        }
+
+        let word_mod = mods.control || (mods.alt && !mods.platform);
+
+        match key.as_str() {
+            "escape" if !mods.control && !mods.alt && !mods.platform => {
+                if self.sel_anchor.is_some() {
+                    cx.stop_propagation();
+                    self.sel_anchor = None;
+                    cx.notify();
+                }
+            }
+            "up" if !mods.alt => {
                 cx.stop_propagation();
                 if mods.shift {
                     if self.sel_anchor.is_none() {
                         self.sel_anchor = Some((self.cursor_line, self.cursor_col));
                     }
                 } else {
+                    if let Some(((sl, sc), _)) = self.normalized_selection() {
+                        self.cursor_line = sl;
+                        self.cursor_col = sc;
+                    }
                     self.sel_anchor = None;
                 }
-                if self.cursor_line + 1 < self.lines.len() {
-                    self.cursor_line += 1;
-                    self.clamp_cursor_col();
-                    self.scroll_handle
-                        .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
+                if mods.platform {
+                    self.cursor_line = 0;
+                    self.cursor_col = 0;
+                    self.desired_col = None;
+                } else {
+                    let target_col = self.desired_col.unwrap_or(self.cursor_col);
+                    self.desired_col = Some(target_col);
+                    if self.cursor_line > 0 {
+                        self.cursor_line -= 1;
+                        let len = self.lines[self.cursor_line].chars().count();
+                        self.cursor_col = target_col.min(len);
+                    } else {
+                        self.cursor_col = 0;
+                    }
                 }
+                self.ensure_cursor_visible_y();
+                self.ensure_cursor_visible_x();
+                cx.notify();
+            }
+            "down" if !mods.alt => {
+                cx.stop_propagation();
+                if mods.shift {
+                    if self.sel_anchor.is_none() {
+                        self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                    }
+                } else {
+                    if let Some((_, (el, ec))) = self.normalized_selection() {
+                        self.cursor_line = el;
+                        self.cursor_col = ec;
+                    }
+                    self.sel_anchor = None;
+                }
+                if mods.platform {
+                    self.cursor_line = self.lines.len().saturating_sub(1);
+                    self.cursor_col = self.lines[self.cursor_line].chars().count();
+                    self.desired_col = None;
+                } else {
+                    let target_col = self.desired_col.unwrap_or(self.cursor_col);
+                    self.desired_col = Some(target_col);
+                    if self.cursor_line + 1 < self.lines.len() {
+                        self.cursor_line += 1;
+                        let len = self.lines[self.cursor_line].chars().count();
+                        self.cursor_col = target_col.min(len);
+                    } else {
+                        self.cursor_col = self.lines[self.cursor_line].chars().count();
+                    }
+                }
+                self.ensure_cursor_visible_y();
+                self.ensure_cursor_visible_x();
                 cx.notify();
             }
             "pageup" if !mods.platform => {
                 cx.stop_propagation();
-                self.sel_anchor = None;
-                self.cursor_line = self.cursor_line.saturating_sub(24);
-                self.clamp_cursor_col();
-                self.scroll_handle
-                    .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
-                cx.notify();
-            }
-            "pagedown" if !mods.platform => {
-                cx.stop_propagation();
-                self.sel_anchor = None;
-                self.cursor_line = (self.cursor_line + 24).min(self.lines.len().saturating_sub(1));
-                self.clamp_cursor_col();
-                self.scroll_handle
-                    .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
-                cx.notify();
-            }
-            "left" if !mods.platform => {
-                cx.stop_propagation();
+                let step = self.visible_page_lines();
                 if mods.shift {
                     if self.sel_anchor.is_none() {
                         self.sel_anchor = Some((self.cursor_line, self.cursor_col));
@@ -1414,60 +1835,165 @@ impl EditorPane {
                 } else {
                     self.sel_anchor = None;
                 }
-                if self.cursor_col > 0 {
+                let target_col = self.desired_col.unwrap_or(self.cursor_col);
+                self.desired_col = Some(target_col);
+                self.cursor_line = self.cursor_line.saturating_sub(step);
+                self.cursor_col = target_col.min(self.lines[self.cursor_line].chars().count());
+                self.ensure_cursor_visible_y();
+                cx.notify();
+            }
+            "pagedown" if !mods.platform => {
+                cx.stop_propagation();
+                let step = self.visible_page_lines();
+                if mods.shift {
+                    if self.sel_anchor.is_none() {
+                        self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                    }
+                } else {
+                    self.sel_anchor = None;
+                }
+                let target_col = self.desired_col.unwrap_or(self.cursor_col);
+                self.desired_col = Some(target_col);
+                self.cursor_line = (self.cursor_line + step).min(self.lines.len().saturating_sub(1));
+                self.cursor_col = target_col.min(self.lines[self.cursor_line].chars().count());
+                self.ensure_cursor_visible_y();
+                cx.notify();
+            }
+            "left" => {
+                cx.stop_propagation();
+                self.desired_col = None;
+                if !mods.shift {
+                    if let Some(((sl, sc), _)) = self.normalized_selection() {
+                        self.cursor_line = sl;
+                        self.cursor_col = sc;
+                        self.sel_anchor = None;
+                        self.ensure_cursor_visible_y();
+                        self.ensure_cursor_visible_x();
+                        cx.notify();
+                        return;
+                    }
+                    self.sel_anchor = None;
+                } else if self.sel_anchor.is_none() {
+                    self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                }
+                if mods.platform {
+                    let indent_col = first_non_ws_col(&self.lines[self.cursor_line]);
+                    self.cursor_col = if self.cursor_col == indent_col { 0 } else { indent_col };
+                } else if word_mod {
+                    if self.cursor_col > 0 {
+                        self.cursor_col = word_boundary_left(&self.lines[self.cursor_line], self.cursor_col);
+                    } else if self.cursor_line > 0 {
+                        self.cursor_line -= 1;
+                        self.cursor_col = self.lines[self.cursor_line].chars().count();
+                    }
+                } else if self.cursor_col > 0 {
                     self.cursor_col -= 1;
                 } else if self.cursor_line > 0 {
                     self.cursor_line -= 1;
                     self.cursor_col = self.lines[self.cursor_line].chars().count();
                 }
+                self.ensure_cursor_visible_y();
                 self.ensure_cursor_visible_x();
                 cx.notify();
             }
-            "right" if !mods.platform => {
+            "right" => {
                 cx.stop_propagation();
-                if mods.shift {
-                    if self.sel_anchor.is_none() {
-                        self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                self.desired_col = None;
+                if !mods.shift {
+                    if let Some((_, (el, ec))) = self.normalized_selection() {
+                        self.cursor_line = el;
+                        self.cursor_col = ec;
+                        self.sel_anchor = None;
+                        self.ensure_cursor_visible_y();
+                        self.ensure_cursor_visible_x();
+                        cx.notify();
+                        return;
                     }
-                } else {
                     self.sel_anchor = None;
+                } else if self.sel_anchor.is_none() {
+                    self.sel_anchor = Some((self.cursor_line, self.cursor_col));
                 }
                 let len = self.lines[self.cursor_line].chars().count();
-                if self.cursor_col < len {
+                if mods.platform {
+                    self.cursor_col = len;
+                } else if word_mod {
+                    if self.cursor_col < len {
+                        self.cursor_col = word_boundary_right(&self.lines[self.cursor_line], self.cursor_col);
+                    } else if self.cursor_line + 1 < self.lines.len() {
+                        self.cursor_line += 1;
+                        self.cursor_col = 0;
+                    }
+                } else if self.cursor_col < len {
                     self.cursor_col += 1;
                 } else if self.cursor_line + 1 < self.lines.len() {
                     self.cursor_line += 1;
                     self.cursor_col = 0;
                 }
+                self.ensure_cursor_visible_y();
                 self.ensure_cursor_visible_x();
                 cx.notify();
             }
-            "home" if !mods.platform => {
+            "home" if !mods.alt => {
                 cx.stop_propagation();
+                self.desired_col = None;
                 if !mods.shift {
                     self.sel_anchor = None;
                 } else if self.sel_anchor.is_none() {
                     self.sel_anchor = Some((self.cursor_line, self.cursor_col));
                 }
-                self.cursor_col = 0;
+                if mods.control || mods.platform {
+                    self.cursor_line = 0;
+                    self.cursor_col = 0;
+                } else {
+                    let indent_col = first_non_ws_col(&self.lines[self.cursor_line]);
+                    self.cursor_col = if self.cursor_col == indent_col { 0 } else { indent_col };
+                }
+                self.ensure_cursor_visible_y();
                 self.ensure_cursor_visible_x();
                 cx.notify();
             }
-            "end" if !mods.platform => {
+            "end" if !mods.alt => {
                 cx.stop_propagation();
+                self.desired_col = None;
                 if !mods.shift {
                     self.sel_anchor = None;
                 } else if self.sel_anchor.is_none() {
                     self.sel_anchor = Some((self.cursor_line, self.cursor_col));
+                }
+                if mods.control || mods.platform {
+                    self.cursor_line = self.lines.len().saturating_sub(1);
                 }
                 self.cursor_col = self.lines[self.cursor_line].chars().count();
+                self.ensure_cursor_visible_y();
                 self.ensure_cursor_visible_x();
                 cx.notify();
             }
-            "backspace" if !mods.control && !mods.alt && !mods.platform => {
+            "backspace" if !mods.platform => {
                 cx.stop_propagation();
-                self.sel_anchor = None;
-                if self.cursor_col > 0 {
+                self.desired_col = None;
+                if self.normalized_selection().is_some() {
+                    self.push_undo(false);
+                    self.delete_selection();
+                    self.mark_local_edit();
+                } else if word_mod {
+                    if self.cursor_col > 0 {
+                        self.push_undo(false);
+                        let new_col = word_boundary_left(&self.lines[self.cursor_line], self.cursor_col);
+                        let b0 = Self::char_to_byte(&self.lines[self.cursor_line], new_col);
+                        let b1 = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
+                        self.lines[self.cursor_line].replace_range(b0..b1, "");
+                        self.cursor_col = new_col;
+                        self.mark_local_edit();
+                    } else if self.cursor_line > 0 {
+                        self.push_undo(false);
+                        let cur = self.lines.remove(self.cursor_line);
+                        self.cursor_line -= 1;
+                        self.cursor_col = self.lines[self.cursor_line].chars().count();
+                        self.lines[self.cursor_line].push_str(&cur);
+                        self.mark_local_edit();
+                    }
+                } else if self.cursor_col > 0 {
+                    self.push_undo(true);
                     let b_end = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
                     let b_start =
                         Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col - 1);
@@ -1475,34 +2001,58 @@ impl EditorPane {
                     self.cursor_col -= 1;
                     self.mark_local_edit();
                 } else if self.cursor_line > 0 {
+                    self.push_undo(false);
                     let cur = self.lines.remove(self.cursor_line);
                     self.cursor_line -= 1;
                     self.cursor_col = self.lines[self.cursor_line].chars().count();
                     self.lines[self.cursor_line].push_str(&cur);
                     self.mark_local_edit();
                 }
+                self.ensure_cursor_visible_y();
                 cx.notify();
             }
-            "delete" if !mods.control && !mods.alt && !mods.platform => {
+            "delete" if !mods.platform => {
                 cx.stop_propagation();
-                self.sel_anchor = None;
+                self.desired_col = None;
                 let len = self.lines[self.cursor_line].chars().count();
-                if self.cursor_col < len {
+                if self.normalized_selection().is_some() {
+                    self.push_undo(false);
+                    self.delete_selection();
+                    self.mark_local_edit();
+                } else if word_mod {
+                    if self.cursor_col < len {
+                        self.push_undo(false);
+                        let end_col = word_boundary_right(&self.lines[self.cursor_line], self.cursor_col);
+                        let b0 = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
+                        let b1 = Self::char_to_byte(&self.lines[self.cursor_line], end_col);
+                        self.lines[self.cursor_line].replace_range(b0..b1, "");
+                        self.mark_local_edit();
+                    } else if self.cursor_line + 1 < self.lines.len() {
+                        self.push_undo(false);
+                        let next = self.lines.remove(self.cursor_line + 1);
+                        self.lines[self.cursor_line].push_str(&next);
+                        self.mark_local_edit();
+                    }
+                } else if self.cursor_col < len {
+                    self.push_undo(true);
                     let b_start = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
                     let b_end =
                         Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col + 1);
                     self.lines[self.cursor_line].replace_range(b_start..b_end, "");
                     self.mark_local_edit();
                 } else if self.cursor_line + 1 < self.lines.len() {
+                    self.push_undo(false);
                     let next = self.lines.remove(self.cursor_line + 1);
                     self.lines[self.cursor_line].push_str(&next);
                     self.mark_local_edit();
                 }
+                self.ensure_cursor_visible_y();
                 cx.notify();
             }
             "enter" | "return" if !mods.control && !mods.alt && !mods.platform => {
                 cx.stop_propagation();
-                self.sel_anchor = None;
+                self.push_undo(false);
+                self.delete_selection();
                 let b_idx = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
                 let indent: String = self.lines[self.cursor_line]
                     .chars()
@@ -1515,29 +2065,89 @@ impl EditorPane {
                 self.lines.insert(self.cursor_line + 1, new_line);
                 self.cursor_line += 1;
                 self.cursor_col = new_col;
+                self.desired_col = None;
                 self.mark_local_edit();
-                self.scroll_handle
-                    .scroll_to_item(self.cursor_line, ScrollStrategy::Center);
+                self.ensure_cursor_visible_y();
                 cx.notify();
             }
-            "tab" if !mods.control && !mods.alt && !mods.platform => {
+            "tab" | "backtab" if !mods.control && !mods.alt && !mods.platform => {
                 cx.stop_propagation();
-                self.sel_anchor = None;
+                let outdent = mods.shift || key == "backtab";
                 let indent = if file_extension(&self.path) == "go" {
                     "\t"
                 } else {
                     tab_spaces(self.tab_size)
                 };
-                let b_idx = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
-                self.lines[self.cursor_line].insert_str(b_idx, indent);
-                self.cursor_col += indent.chars().count();
-                self.mark_local_edit();
-                cx.notify();
+                let indent_chars = indent.chars().count();
+                let multi_sel = self
+                    .normalized_selection()
+                    .filter(|((sl, _), (el, _))| sl != el);
+                if let Some(((sl, _), (el, _))) = multi_sel {
+                    self.push_undo(false);
+                    let el = el.min(self.lines.len().saturating_sub(1));
+                    for idx in sl..=el {
+                        if outdent {
+                            if self.lines[idx].starts_with('\t') {
+                                self.lines[idx].remove(0);
+                            } else {
+                                let sp = self.lines[idx]
+                                    .chars()
+                                    .take(self.tab_size)
+                                    .take_while(|c| *c == ' ')
+                                    .count();
+                                if sp > 0 {
+                                    self.lines[idx].drain(..sp);
+                                }
+                            }
+                        } else {
+                            self.lines[idx].insert_str(0, indent);
+                        }
+                    }
+                    self.clamp_cursor_col();
+                    self.mark_local_edit();
+                    cx.notify();
+                } else if outdent {
+                    let removed = if self.lines[self.cursor_line].starts_with('\t') {
+                        self.push_undo(false);
+                        self.lines[self.cursor_line].remove(0);
+                        1
+                    } else {
+                        let sp = self.lines[self.cursor_line]
+                            .chars()
+                            .take(self.tab_size)
+                            .take_while(|c| *c == ' ')
+                            .count();
+                        if sp > 0 {
+                            self.push_undo(false);
+                            self.lines[self.cursor_line].drain(..sp);
+                            sp
+                        } else {
+                            0
+                        }
+                    };
+                    if removed > 0 {
+                        self.cursor_col = self.cursor_col.saturating_sub(removed);
+                        self.desired_col = None;
+                        self.mark_local_edit();
+                        cx.notify();
+                    }
+                } else {
+                    self.push_undo(false);
+                    self.delete_selection();
+                    let b_idx = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
+                    self.lines[self.cursor_line].insert_str(b_idx, indent);
+                    self.cursor_col += indent_chars;
+                    self.desired_col = None;
+                    self.mark_local_edit();
+                    cx.notify();
+                }
             }
             _ if !mods.control && !mods.alt && !mods.platform => {
                 let text = ks.key_char.as_deref().or_else(|| {
                     if key == "space" {
                         Some(" ")
+                    } else if ks.key.chars().count() == 1 {
+                        Some(ks.key.as_str())
                     } else {
                         None
                     }
@@ -1545,12 +2155,11 @@ impl EditorPane {
                 if let Some(txt) = text {
                     if !txt.is_empty() && !txt.chars().any(|c| c.is_control()) {
                         cx.stop_propagation();
-                        self.sel_anchor = None;
-                        let b_idx =
-                            Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
-                        self.lines[self.cursor_line].insert_str(b_idx, txt);
-                        self.cursor_col += txt.chars().count();
+                        let had_sel = self.normalized_selection().is_some();
+                        self.push_undo(!had_sel);
+                        self.insert_text_at_cursor(txt);
                         self.mark_local_edit();
+                        self.ensure_cursor_visible_y();
                         cx.notify();
                     }
                 }
@@ -1576,11 +2185,33 @@ impl Focusable for EditorPane {
 
 impl Render for EditorPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let font_bits = f32::from(self.font_size).to_bits();
+        if self.measured_font_bits != font_bits || self.measured_font_family != self.font_family {
+            let base_font = theme::mono_font_with_family(&self.font_family, false, false);
+            let sample = "MMMMMMMMMM";
+            let run = TextRun {
+                len: sample.len(),
+                font: base_font,
+                color: theme::ink_primary().into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(sample),
+                self.font_size,
+                &[run],
+                None,
+            );
+            self.measured_char_w = (f32::from(shaped.width) / 10.0).max(5.0);
+            self.measured_font_bits = font_bits;
+            self.measured_font_family = self.font_family.clone();
+        }
         let focused = self.focus_handle.is_focused(window);
         let line_count = self.lines.len();
         let tw = self.tab_size;
         let ts = tab_spaces(tw);
-        let line_h = px((f32::from(self.font_size) * self.line_height_mult).round().max(14.0));
+        let line_h = px(self.row_height_px());
         let font_sz = self.font_size;
         let font_fam: SharedString = self.font_family.clone().into();
         let ext = file_extension(&self.path).to_string();
@@ -1608,6 +2239,23 @@ impl Render for EditorPane {
         let thumb_frac = (vp_w / content_w).clamp(0.08, 1.0);
         let thumb_left_frac = if max_scroll_x > 0.0 {
             (scroll_x / max_scroll_x).clamp(0.0, 1.0) * (1.0 - thumb_frac)
+        } else {
+            0.0
+        };
+
+        let max_scroll_y = self.max_scroll_y();
+        let (scroll_y, vp_h) = {
+            let base = &self.scroll_handle.0.borrow().base_handle;
+            (
+                (-f32::from(base.offset().y)).clamp(0.0, max_scroll_y),
+                f32::from(base.bounds().size.height).max(1.0),
+            )
+        };
+        let content_h = ((line_count as f32) * self.row_height_px() + 12.0).max(vp_h);
+        let show_vscroll = !self.loading && !self.binary && !showing_image && max_scroll_y > 0.5;
+        let vthumb_frac = (vp_h / content_h).clamp(0.06, 1.0);
+        let vthumb_top_frac = if max_scroll_y > 0.0 {
+            (scroll_y / max_scroll_y).clamp(0.0, 1.0) * (1.0 - vthumb_frac)
         } else {
             0.0
         };
@@ -2017,7 +2665,7 @@ impl Render for EditorPane {
                     .into_any_element()
             } else {
                 let entity = cx.entity().clone();
-                uniform_list(
+                let list_el = uniform_list(
                     SharedString::from(format!("ed-lines-{}", self.path)),
                     line_count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
@@ -2200,11 +2848,20 @@ impl Render for EditorPane {
                                             ed.sel_anchor = Some((idx, s));
                                             ed.cursor_line = idx;
                                             ed.cursor_col = e;
+                                            ed.desired_col = None;
+                                            ed.selecting = false;
+                                        } else if ev.click_count >= 3 {
+                                            let len = ed.lines.get(idx).map(|l| l.chars().count()).unwrap_or(0);
+                                            ed.sel_anchor = Some((idx, 0));
+                                            ed.cursor_line = idx;
+                                            ed.cursor_col = len;
+                                            ed.desired_col = None;
                                             ed.selecting = false;
                                         } else {
                                             ed.sel_anchor = Some((idx, col));
                                             ed.cursor_line = idx;
                                             ed.cursor_col = col;
+                                            ed.desired_col = None;
                                             ed.selecting = true;
                                         }
                                         ed.focus_handle.focus(window);
@@ -2301,8 +2958,75 @@ impl Render for EditorPane {
                 .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
                 .flex_1()
                 .h_full()
-                .py(px(6.0))
-                .into_any_element()
+                .py(px(6.0));
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .flex()
+                    .overflow_hidden()
+                    .child(list_el)
+                    .when(show_vscroll, |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("ed-vscroll-{}", self.path)))
+                                .w(px(10.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .px(px(2.0))
+                                .py(px(2.0))
+                                .bg(theme::bg_canvas())
+                                .border_l_1()
+                                .border_color(theme::border_subtle())
+                                .cursor(CursorStyle::PointingHand)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let b = this.scroll_handle.0.borrow().base_handle.bounds();
+                                        let track_h = f32::from(b.size.height).max(1.0);
+                                        let rel = ((f32::from(ev.position.y) - f32::from(b.origin.y)) / track_h)
+                                            .clamp(0.0, 1.0);
+                                        let max_y = this.max_scroll_y();
+                                        let base = &this.scroll_handle.0.borrow().base_handle;
+                                        let off = base.offset();
+                                        base.set_offset(gpui::point(off.x, px(-(rel * max_y))));
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_drag(DragEditorScrollY, |_, _, _, cx| cx.new(|_| EmptyDrag))
+                                .on_drag_move::<DragEditorScrollY>(cx.listener(
+                                    |this, ev: &DragMoveEvent<DragEditorScrollY>, _, cx| {
+                                        let track_h = f32::from(ev.bounds.size.height).max(1.0);
+                                        let rel = (f32::from(ev.event.position.y - ev.bounds.origin.y) / track_h)
+                                            .clamp(0.0, 1.0);
+                                        let max_y = this.max_scroll_y();
+                                        let base = &this.scroll_handle.0.borrow().base_handle;
+                                        let off = base.offset();
+                                        base.set_offset(gpui::point(off.x, px(-(rel * max_y))));
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .size_full()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .top(gpui::relative(vthumb_top_frac))
+                                                .h(gpui::relative(vthumb_frac))
+                                                .rounded(px(4.0))
+                                                .bg(theme::border_widget())
+                                                .hover(|s| s.bg(theme::accent())),
+                                        ),
+                                ),
+                        )
+                    })
+                    .into_any_element()
             })
             // Draggable & clickable VS Code horizontal scrollbar (shown whenever long lines overflow)
             .when(show_hscroll, |el| {
@@ -2383,53 +3107,6 @@ impl Render for EditorPane {
                         ),
                 )
             })
-            // Bottom-right toast notification (opaque surface so code lines beneath remain cleanly masked)
-            .when_some(self.status_toast.clone(), |el, (msg, is_err)| {
-                el.child(
-                    div()
-                        .id("ed-status-toast")
-                        .absolute()
-                        .bottom(theme::s(12.0))
-                        .right(theme::s(14.0))
-                        .max_w(theme::s(420.0))
-                        .px(theme::s(12.0))
-                        .py(theme::s(7.0))
-                        .rounded(theme::s(8.0))
-                        .bg(if is_err {
-                            theme::danger_surface()
-                        } else {
-                            theme::bg_surface()
-                        })
-                        .border_1()
-                        .border_color(if is_err {
-                            theme::danger()
-                        } else {
-                            theme::border_widget()
-                        })
-                        .shadow_lg()
-                        .text_size(theme::st(11.5))
-                        .font_weight(if is_err {
-                            gpui::FontWeight::MEDIUM
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(if is_err {
-                            theme::danger_ink()
-                        } else {
-                            theme::ink_bright()
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.status_toast = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(SharedString::from(msg)),
-                )
-            })
     }
 }
 
@@ -2492,5 +3169,19 @@ mod tests {
         assert_eq!(image_format_for_path("logo.svg"), Some(ImageFormat::Svg));
         assert_eq!(image_format_for_path("docs/plan.md"), None);
         assert_eq!(image_format_for_path("report.pdf"), None);
+    }
+
+    #[test]
+    fn word_boundaries_and_smart_home_handle_latin_and_cyrillic() {
+        let s = "    привет, world_42!";
+        assert_eq!(first_non_ws_col(s), 4);
+        assert_eq!(word_boundary_right(s, 0), 4);
+        assert_eq!(word_boundary_right(s, 4), 10);
+        assert_eq!(word_boundary_right(s, 10), 12);
+        assert_eq!(word_boundary_right(s, 12), 20);
+        assert_eq!(word_boundary_left(s, 21), 20);
+        assert_eq!(word_boundary_left(s, 20), 12);
+        assert_eq!(word_boundary_left(s, 12), 10);
+        assert_eq!(word_boundary_left(s, 10), 4);
     }
 }

@@ -4,4 +4,4 @@ package web
 
 import "os/exec"
 
-func prepareSessionGroup(*exec.Cmd) (func(), error) { return func() {}, nil }
+func prepareSessionGroup(*exec.Cmd) (func(), func(), error) { return func() {}, func() {}, nil }
