@@ -3,8 +3,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SfxKind {
@@ -27,9 +34,11 @@ pub enum SfxKind {
 
 pub struct Sfx {
     pub enabled: bool,
+    #[cfg_attr(windows, allow(dead_code))]
     player: Option<(&'static str, &'static [&'static str])>,
     cache: HashMap<SfxKind, PathBuf>,
     last_play: Instant,
+    #[cfg(not(windows))]
     children: Vec<Child>,
 }
 
@@ -41,16 +50,22 @@ impl Sfx {
             player,
             cache: HashMap::new(),
             last_play: Instant::now() - Duration::from_secs(1),
+            #[cfg(not(windows))]
             children: Vec::with_capacity(4),
         }
     }
 
     fn reap(&mut self) {
+        #[cfg(not(windows))]
         self.children.retain_mut(|ch| matches!(ch.try_wait(), Ok(None)));
     }
 
     pub fn play(&mut self, kind: SfxKind) {
-        if !self.enabled || self.player.is_none() {
+        if !self.enabled {
+            return;
+        }
+        #[cfg(not(windows))]
+        if self.player.is_none() {
             return;
         }
         self.reap();
@@ -62,6 +77,7 @@ impl Sfx {
         if !urgent && now.duration_since(self.last_play) < Duration::from_millis(75) {
             return;
         }
+        #[cfg(not(windows))]
         if !urgent && self.children.len() >= 3 {
             return;
         }
@@ -71,6 +87,16 @@ impl Sfx {
             Some(p) => p,
             None => return,
         };
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            // SND_ASYNC (0x1) | SND_NODEFAULT (0x2) | SND_FILENAME (0x20000)
+            unsafe {
+                PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), 0x0002_0003);
+            }
+        }
+        #[cfg(not(windows))]
         if let Some((cmd, args)) = self.player {
             match Command::new(cmd)
                 .args(args)
@@ -123,25 +149,32 @@ impl Sfx {
 }
 
 fn detect_player() -> Option<(&'static str, &'static [&'static str])> {
+    #[cfg(windows)]
+    {
+        return Some(("winmm", &[]));
+    }
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("afplay", &[])];
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     let candidates: &[(&str, &[&str])] = &[
         ("pw-play", &[]),
         ("paplay", &[]),
         ("aplay", &["-q"]),
     ];
 
-    let path_var = std::env::var_os("PATH")?;
-    for &(cmd, args) in candidates {
-        for dir in std::env::split_paths(&path_var) {
-            let full = dir.join(cmd);
-            if full.is_file() {
-                return Some((cmd, args));
+    #[cfg(not(windows))]
+    {
+        let path_var = std::env::var_os("PATH")?;
+        for &(cmd, args) in candidates {
+            for dir in std::env::split_paths(&path_var) {
+                let full = dir.join(cmd);
+                if full.is_file() {
+                    return Some((cmd, args));
+                }
             }
         }
+        None
     }
-    None
 }
 
 // (start_s, dur_s, f0, f1, wave: 0=sin, 1=soft_sq, 2=noise_mix, 3=noise, vol)

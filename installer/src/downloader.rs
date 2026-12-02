@@ -4,13 +4,59 @@ use crate::sha256::Sha256;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn curl_command() -> Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("curl.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("curl")
+    }
+}
+
+fn install_downloaded_binary(tmp_dest: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(tmp_dest, fs::Permissions::from_mode(0o755));
+        fs::rename(tmp_dest, dest)
+    }
+    #[cfg(windows)]
+    {
+        if !dest.exists() {
+            return fs::rename(tmp_dest, dest);
+        }
+        // Windows locks running .exe files against overwrite, but allows renaming them aside.
+        let mut backup = PathBuf::from(format!("{}.old", dest.display()));
+        if backup.exists() && fs::remove_file(&backup).is_err() {
+            backup = PathBuf::from(format!("{}.old.{}", dest.display(), std::process::id()));
+            let _ = fs::remove_file(&backup);
+        }
+        fs::rename(dest, &backup)?;
+        if let Err(e) = fs::rename(tmp_dest, dest) {
+            let _ = fs::rename(&backup, dest);
+            return Err(e);
+        }
+        let _ = fs::remove_file(&backup);
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AssetMeta {
@@ -179,13 +225,15 @@ pub fn spawn_download(
         };
 
         let mut items = Vec::new();
+        let cli_bin_name = if cfg.os_name == "windows" { "srv.exe" } else { "srv" };
+        let desk_bin_name = if cfg.os_name == "windows" { "srv-desktop.exe" } else { "srv-desktop" };
         if want_cli {
             if let Some(m) = primary.assets.get(&cfg.cli_asset) {
                 items.push(Arc::new(AssetProgress {
                     key: "cli",
                     label: "CLI",
                     asset: cfg.cli_asset.clone(),
-                    dest: cfg.bin_dir.join("srv"),
+                    dest: cfg.bin_dir.join(cli_bin_name),
                     sha256: m.sha256.clone(),
                     total: AtomicU64::new(m.size),
                     final_bytes: AtomicU64::new(0),
@@ -204,7 +252,7 @@ pub fn spawn_download(
                     key: "desktop",
                     label: "Desktop",
                     asset: cfg.desktop_asset.clone(),
-                    dest: cfg.bin_dir.join("srv-desktop"),
+                    dest: cfg.bin_dir.join(desk_bin_name),
                     sha256: m.sha256.clone(),
                     total: AtomicU64::new(m.size),
                     final_bytes: AtomicU64::new(0),
@@ -315,7 +363,7 @@ pub fn spawn_download(
 }
 
 fn curl_text(url: &str, timeout_s: u32) -> Option<String> {
-    let out = Command::new("curl")
+    let out = curl_command()
         .args([
             "-fsSL",
             "--compressed",
@@ -550,7 +598,7 @@ fn race_manifests(cfg: &DownloadConfig) -> (Option<HostManifest>, Option<HostMan
 }
 
 fn probe_range_target(url: &str) -> (String, u64, bool) {
-    let out = Command::new("curl")
+    let out = curl_command()
         .args([
             "-fsSL",
             "-I",
@@ -595,7 +643,7 @@ fn probe_range_target(url: &str) -> (String, u64, bool) {
 }
 
 fn run_curl_file(url: &str, out_path: &Path, byte_range: Option<(u64, u64)>) -> bool {
-    let mut cmd = Command::new("curl");
+    let mut cmd = curl_command();
     cmd.args([
         "-fsSL",
         "--proto", "=https",
@@ -740,8 +788,7 @@ fn download_one_asset(
                     last_err = format!("ошибка SHA-256 для {}", item.asset);
                     continue;
                 }
-                let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755));
-                if fs::rename(&tmp_dest, &item.dest).is_ok() {
+                if install_downloaded_binary(&tmp_dest, &item.dest).is_ok() {
                     item.final_bytes.store(written, Ordering::Relaxed);
                     if item.total.load(Ordering::Relaxed) == 0 {
                         item.total.store(written, Ordering::Relaxed);
@@ -769,24 +816,60 @@ fn download_one_asset(
 
 pub fn detect_running_desktop_pids() -> Vec<u32> {
     let my_pid = std::process::id();
-    let out = match Command::new("pgrep")
-        .args(["-x", "srv-desktop"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+    #[cfg(windows)]
     {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .filter_map(|t| t.parse::<u32>().ok())
-        .filter(|&p| p != my_pid)
-        .collect()
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", "IMAGENAME eq srv-desktop.exe", "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let out = match cmd.output() {
+            Ok(o) if o.status.success() => o,
+            _ => return Vec::new(),
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut pids = Vec::new();
+        for line in text.lines() {
+            let mut cols = line.split(',');
+            let img = cols.next().unwrap_or("").trim().trim_matches('"');
+            if img.eq_ignore_ascii_case("srv-desktop.exe") {
+                if let Some(pid_s) = cols.next() {
+                    if let Ok(p) = pid_s.trim().trim_matches('"').parse::<u32>() {
+                        if p > 1 && p != my_pid {
+                            pids.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        return pids;
+    }
+    #[cfg(not(windows))]
+    {
+        let out = match Command::new("pgrep")
+            .args(["-x", "srv-desktop"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(o) if o.status.success() => o,
+            _ => return Vec::new(),
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .filter_map(|t| t.parse::<u32>().ok())
+            .filter(|&p| p != my_pid)
+            .collect()
+    }
 }
 
 pub fn save_desktop_theme(theme_key: &str) {
-    let cfg_dir = if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+    let cfg_dir = if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(home_dir)
+            .join("srv")
+    } else if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
             PathBuf::from(xdg).join("srv")
         } else {
@@ -827,18 +910,31 @@ pub fn save_desktop_theme(theme_key: &str) {
     };
     let tmp = cfg_dir.join(format!("desktop.json.{}.tmp", std::process::id()));
     if fs::write(&tmp, content).is_ok() {
+        #[cfg(windows)]
+        let _ = fs::remove_file(&path);
         let _ = fs::rename(&tmp, &path);
     }
 }
 
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+    #[cfg(windows)]
+    {
+        return std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
 }
 
 pub fn current_username() -> String {
     std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "друг".to_string())
 }

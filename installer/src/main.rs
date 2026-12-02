@@ -358,12 +358,38 @@ fn run_full_installer(install_mode: &str) {
     let fallback = std::env::var("SRV_FALLBACK")
         .unwrap_or_else(|_| "https://get.95.133.236.222.sslip.io".into());
     let explicit = std::env::var("SRV_EXPLICIT").map(|v| !v.is_empty()).unwrap_or(false);
-    let bin_dir = PathBuf::from(
-        std::env::var("SRV_BIN").unwrap_or_else(|_| home_dir().join(".local/bin").to_string_lossy().into()),
-    );
-    let cli_asset = std::env::var("SRV_CLI_ASSET").unwrap_or_else(|_| "srv-linux-amd64".into());
-    let desktop_asset = std::env::var("SRV_DESKTOP_ASSET").unwrap_or_default();
-    let os_name = std::env::var("SRV_OS").unwrap_or_else(|_| "linux".into());
+    let bin_dir = PathBuf::from(std::env::var("SRV_BIN").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|p| PathBuf::from(p).join("SRV"))
+                .unwrap_or_else(|| home_dir().join("SRV"))
+                .to_string_lossy()
+                .into()
+        } else {
+            home_dir().join(".local/bin").to_string_lossy().into()
+        }
+    }));
+    let cli_asset = std::env::var("SRV_CLI_ASSET").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "srv-windows-amd64.exe".into()
+        } else {
+            "srv-linux-amd64".into()
+        }
+    });
+    let desktop_asset = std::env::var("SRV_DESKTOP_ASSET").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "srv-desktop-windows-amd64.exe".into()
+        } else {
+            String::new()
+        }
+    });
+    let os_name = std::env::var("SRV_OS").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "windows".into()
+        } else {
+            "linux".into()
+        }
+    });
     let icon_png = PathBuf::from(
         std::env::var("SRV_ICON_PNG")
             .unwrap_or_else(|_| home_dir().join(".local/share/icons/hicolor/512x512/apps/srv-desktop.png").to_string_lossy().into()),
@@ -926,7 +952,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
         started: true,
         done: false,
         fatal: String::new(),
-        version: "0.8.15".into(),
+        version: "0.8.16".into(),
         host_label: "Fast Mirror".into(),
         streams: 6,
         cur_bytes: 19_400_000,
@@ -942,7 +968,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
         started: true,
         done: true,
         fatal: String::new(),
-        version: "0.8.15".into(),
+        version: "0.8.16".into(),
         host_label: "Fast Mirror".into(),
         streams: 6,
         cur_bytes: 46_200_000,
@@ -957,7 +983,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
 
     match target {
         "step1" => {
-            render_step1_wizard(&mut canvas, &THEMES[0], "alex", 0, Some(("0.8.15", "Fast Mirror", 14, 13_600_000, 33_200_000)), true, 1.2);
+            render_step1_wizard(&mut canvas, &THEMES[0], "alex", 0, Some(("0.8.16", "Fast Mirror", 14, 13_600_000, 33_200_000)), true, 1.2);
         }
         "step2" => {
             render_step2_dialog(&mut canvas, &THEMES[0], 0, &dl_live, 1.6);

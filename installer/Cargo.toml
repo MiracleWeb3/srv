@@ -1,10 +1,10 @@
 [package]
 name = "srv-installer"
-version = "0.8.15"
+version = "0.8.16"
 edition = "2021"
 description = "Pure-Rust native interactive installer and 60 FPS pixel-art Arcade engine for SRV"
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [profile.release]

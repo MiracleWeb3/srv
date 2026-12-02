@@ -231,6 +231,12 @@ func TestDesktopAssetNamePlatforms(t *testing.T) {
 			t.Fatalf("DesktopAssetName(%s,%s) = (%q,%v), want (%q,%v)", tc.goos, tc.goarch, got, ok, tc.want, tc.ok)
 		}
 	}
+	if got, ok := InstallerAssetName("windows", "amd64"); !ok || got != "srv-installer-windows-amd64.exe" {
+		t.Fatalf("InstallerAssetName(windows,amd64) = (%q,%v)", got, ok)
+	}
+	if got, ok := InstallerAssetName("linux", "amd64"); !ok || got != "srv-installer-linux-amd64" {
+		t.Fatalf("InstallerAssetName(linux,amd64) = (%q,%v)", got, ok)
+	}
 }
 
 func TestApplyOptionsNativeInstallerOnlyWhenUpdateNeeded(t *testing.T) {

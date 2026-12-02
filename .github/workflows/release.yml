@@ -72,24 +72,36 @@ jobs:
 
   release-installer:
     needs: prepare-release
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.os == 'ubuntu-24.04'
         with:
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.os == 'windows-latest'
+        with:
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: installer
-          shared-key: release-installer-v1
+          shared-key: release-installer-v2-${{ matrix.os }}
           cache-on-failure: true
       - name: Install musl and ARM64 cross-linkers
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-      - name: Build and benchmark Pure-Rust srv-installer binaries
+      - name: Build and benchmark Pure-Rust srv-installer Linux binaries
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           mkdir -p dist
+          cargo test --release --manifest-path installer/Cargo.toml
           cargo build --release --manifest-path installer/Cargo.toml --target x86_64-unknown-linux-musl
           installer/target/x86_64-unknown-linux-musl/release/srv-installer --bench
           cp installer/target/x86_64-unknown-linux-musl/release/srv-installer dist/srv-installer-linux-amd64
@@ -97,7 +109,8 @@ jobs:
             cargo build --release --manifest-path installer/Cargo.toml --target aarch64-unknown-linux-gnu
           cp installer/target/aarch64-unknown-linux-gnu/release/srv-installer dist/srv-installer-linux-arm64
           (cd dist && sha256sum srv-installer-linux-amd64 > srv-installer-linux-amd64.sha256 && sha256sum srv-installer-linux-arm64 > srv-installer-linux-arm64.sha256)
-      - name: Upload srv-installer binaries & checksums
+      - name: Upload srv-installer Linux binaries & checksums
+        if: matrix.os == 'ubuntu-24.04'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.release_tag }}
@@ -113,6 +126,38 @@ jobs:
             sleep 3
           done
           [ "$ok" = "1" ]
+      - name: Build, test and benchmark Pure-Rust srv-installer Windows binary
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cargo test --release --manifest-path installer/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "installer tests failed" }
+          cargo build --release --manifest-path installer/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+          & installer/target/x86_64-pc-windows-msvc/release/srv-installer.exe --bench
+          if ($LASTEXITCODE -ne 0) { throw "installer bench failed" }
+          Copy-Item installer/target/x86_64-pc-windows-msvc/release/srv-installer.exe dist/srv-installer-windows-amd64.exe -Force
+          $h = (Get-FileHash -Algorithm SHA256 dist/srv-installer-windows-amd64.exe).Hash.ToLowerInvariant()
+          "$h  srv-installer-windows-amd64.exe" | Set-Content -Encoding ascii -NoNewline dist/srv-installer-windows-amd64.exe.sha256
+          Add-Content -Encoding ascii dist/srv-installer-windows-amd64.exe.sha256 ""
+      - name: Upload srv-installer Windows binary & checksum
+        if: matrix.os == 'windows-latest'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        shell: pwsh
+        run: |
+          $ok = $false
+          for ($i = 1; $i -le 3; $i++) {
+            gh release upload $env:TAG `
+              dist/srv-installer-windows-amd64.exe `
+              dist/srv-installer-windows-amd64.exe.sha256 `
+              --clobber
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $ok) { throw "gh release upload failed after retries" }
 
   release-cli:
     needs: prepare-release

@@ -57,10 +57,14 @@ func DesktopAssetName(goos, goarch string) (string, bool) {
 
 // InstallerAssetName returns the Pure-Rust interactive installer + Arcade binary filename when available.
 func InstallerAssetName(goos, goarch string) (string, bool) {
-	if goos == "linux" && (goarch == "amd64" || goarch == "arm64") {
+	switch {
+	case goos == "linux" && (goarch == "amd64" || goarch == "arm64"):
 		return fmt.Sprintf("srv-installer-%s-%s", goos, goarch), true
+	case goos == "windows" && goarch == "amd64":
+		return "srv-installer-windows-amd64.exe", true
+	default:
+		return "", false
 	}
-	return "", false
 }
 
 // ReleaseBases returns the ordered list of release base URLs to check.
@@ -677,6 +681,14 @@ func installerCacheDir(override string) string {
 		_ = os.MkdirAll(override, 0755)
 		return override
 	}
+	if runtime.GOOS == "windows" {
+		if la := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); la != "" {
+			d := filepath.Join(la, "SRV", "cache")
+			if os.MkdirAll(d, 0755) == nil {
+				return d
+			}
+		}
+	}
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 		d := filepath.Join(xdg, "srv")
 		if os.MkdirAll(d, 0755) == nil {
@@ -728,7 +740,11 @@ func ensureNativeInstaller(
 		return "", errors.New("missing valid checksum for native installer")
 	}
 	cacheDir := installerCacheDir(cacheDirOverride)
-	cached := filepath.Join(cacheDir, fmt.Sprintf("%s-%s", instAsset, meta.SHA256[:12]))
+	cacheName := fmt.Sprintf("%s-%s", instAsset, meta.SHA256[:12])
+	if strings.HasSuffix(instAsset, ".exe") {
+		cacheName = fmt.Sprintf("%s-%s.exe", strings.TrimSuffix(instAsset, ".exe"), meta.SHA256[:12])
+	}
+	cached := filepath.Join(cacheDir, cacheName)
 	if cur, err := fileSHA256(cached); err == nil && strings.EqualFold(cur, meta.SHA256) {
 		_ = os.Chmod(cached, 0755)
 		return cached, nil
@@ -934,7 +950,11 @@ func tryRunNativeInstaller(
 				pids = append(pids, p)
 			}
 		}
-		relaunchDesktopDetached(filepath.Join(binDir, "srv-desktop"), st["restart_old_desktop"] == "true", pids)
+		deskBin := "srv-desktop"
+		if goos == "windows" {
+			deskBin = "srv-desktop.exe"
+		}
+		relaunchDesktopDetached(filepath.Join(binDir, deskBin), st["restart_old_desktop"] == "true", pids)
 	}
 	return true, cliUpdated, desktopUpdated, nil
 }
@@ -1145,7 +1165,7 @@ func RunCLI(args []string, out io.Writer) error {
 			opts.Plain = true
 		case "-h", "--help":
 			fmt.Fprintln(out, "usage: srv update [--all|--desktop|--desktop-only|--cli|--check|--plain]")
-			fmt.Fprintln(out, "  Updates srv CLI (and srv-desktop automatically if installed) with SHA-256 verification and interactive Arcade UI on Linux TTY.")
+			fmt.Fprintln(out, "  Updates srv CLI (and srv-desktop automatically if installed) with SHA-256 verification and interactive Arcade UI on Linux & Windows TTY.")
 			return nil
 		default:
 			return fmt.Errorf("unknown flag %q (usage: srv update [--all|--desktop|--desktop-only|--cli|--check|--plain])", a)

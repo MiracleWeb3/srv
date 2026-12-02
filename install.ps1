@@ -1,4 +1,4 @@
-& {
+﻿& {
     $ErrorActionPreference = 'Stop'
     if ($env:OS -ne 'Windows_NT') {
         throw 'This installer requires Windows.'
@@ -12,6 +12,12 @@
     }
 
     $cliOnly = ($env:SRV_CLI_ONLY -eq '1') -or ($args -contains '-CliOnly') -or ($args -contains '--cli-only')
+    $arcadeOnly = ($args -contains '--arcade') -or ($args -contains '-Arcade')
+    $installMode = 'ask'
+    if ($cliOnly) { $installMode = 'cli' }
+    elseif (($args -contains '--desktop') -or ($args -contains '-Desktop')) { $installMode = 'both' }
+    elseif (($args -contains '--desktop-only') -or ($args -contains '-DesktopOnly')) { $installMode = 'desktop' }
+
     $primaryRelease = $env:SRV_RELEASE_URL
     if (-not $primaryRelease) {
         $primaryRelease = 'https://github.com/MiracleWeb3/srv/releases/latest/download'
@@ -21,6 +27,8 @@
 
     $directory = Join-Path $env:LOCALAPPDATA 'SRV'
     [void][IO.Directory]::CreateDirectory($directory)
+    $cacheDir = Join-Path $directory 'cache'
+    [void][IO.Directory]::CreateDirectory($cacheDir)
 
     function Install-VerifiedAsset([string]$AssetName, [string]$DestPath, [string]$ManifestText) {
         $escaped = [regex]::Escape($AssetName)
@@ -67,28 +75,143 @@
     }
 
     $cliDest = Join-Path $directory 'srv.exe'
-    $sums = $null
-    try {
-        $sums = Read-RemoteText "$release/SHA256SUMS"
-    } catch {
-        if (-not $env:SRV_RELEASE_URL) {
-            $release = $fallbackRelease
-            $sums = Read-RemoteText "$release/SHA256SUMS"
+    $desktopDest = Join-Path $directory 'srv-desktop.exe'
+    $cliInstalled = $false
+    $desktopInstalled = $false
+    $launchDesktop = $false
+    $restartOldDesktop = $false
+    $runningPids = ''
+    $receiptShown = $false
+    $usedNative = $false
+
+    $isInteractive = ($env:SRV_PLAIN -ne '1') -and ($env:SRV_NONINTERACTIVE -ne '1') -and [Environment]::UserInteractive -and (-not [Console]::IsOutputRedirected) -and (-not [Console]::IsInputRedirected)
+    $hasCurl = [bool](Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue)
+
+    if (($isInteractive -or $arcadeOnly) -and $hasCurl) {
+        $instAsset = 'srv-installer-windows-amd64.exe'
+        $nativeBin = $null
+        if ($env:SRV_INSTALLER_BIN -and (Test-Path -LiteralPath $env:SRV_INSTALLER_BIN)) {
+            $nativeBin = $env:SRV_INSTALLER_BIN
         } else {
-            throw
+            $bases = if ($env:SRV_RELEASE_URL) { @($release) } else { @($release, $fallbackRelease) }
+            foreach ($b in $bases) {
+                try {
+                    Write-Host -NoNewline "`r◈ Подключение к SRV Installer...   "
+                    $sumTxt = Read-RemoteText "$b/$instAsset.sha256"
+                    $m = [regex]::Match($sumTxt, "(?m)^([0-9a-fA-F]{64})[ \t]+\*?$([regex]::Escape($instAsset))\r?$")
+                    if (-not $m.Success) { continue }
+                    $exp = $m.Groups[1].Value.ToLowerInvariant()
+                    $short = $exp.Substring(0, 12)
+                    $cached = Join-Path $cacheDir "srv-installer-windows-amd64-$short.exe"
+                    if (Test-Path -LiteralPath $cached) {
+                        $have = (Get-FileHash -Algorithm SHA256 -LiteralPath $cached).Hash.ToLowerInvariant()
+                        if ($have -eq $exp) {
+                            $nativeBin = $cached
+                            break
+                        }
+                    }
+                    Write-Host -NoNewline "`r◈ Загрузка SRV Installer + 37 игр...   "
+                    $tmpInst = Join-Path $cacheDir ('.inst-' + [Guid]::NewGuid().ToString('N') + '.exe')
+                    try {
+                        Invoke-WebRequest -UseBasicParsing -Uri "$b/$instAsset" -OutFile $tmpInst
+                        $act = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmpInst).Hash.ToLowerInvariant()
+                        if ($act -eq $exp) {
+                            if (Test-Path -LiteralPath $cached) { [IO.File]::Delete($cached) }
+                            [IO.File]::Move($tmpInst, $cached)
+                            $nativeBin = $cached
+                            break
+                        }
+                    } finally {
+                        if (Test-Path -LiteralPath $tmpInst) { [IO.File]::Delete($tmpInst) }
+                    }
+                } catch {
+                    continue
+                }
+            }
+            Write-Host -NoNewline "`r                                              `r"
+        }
+
+        if ($nativeBin) {
+            if ($arcadeOnly) {
+                & $nativeBin --arcade
+                return
+            }
+            $stateFile = Join-Path ([IO.Path]::GetTempPath()) ('.srv-install-state-' + [Guid]::NewGuid().ToString('N'))
+            $prevEnv = @{}
+            $setVars = @{
+                SRV_PRIMARY       = $release
+                SRV_FALLBACK      = $fallbackRelease
+                SRV_EXPLICIT      = $(if ($env:SRV_RELEASE_URL) { '1' } else { '' })
+                SRV_INSTALL_MODE  = $installMode
+                SRV_BIN           = $directory
+                SRV_CLI_ASSET     = 'srv-windows-amd64.exe'
+                SRV_DESKTOP_ASSET = 'srv-desktop-windows-amd64.exe'
+                SRV_OS            = 'windows'
+                SRV_STATE_FILE    = $stateFile
+            }
+            foreach ($k in $setVars.Keys) {
+                $prevEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+                [Environment]::SetEnvironmentVariable($k, $setVars[$k], 'Process')
+            }
+            try {
+                & $nativeBin
+                $instCode = $LASTEXITCODE
+            } finally {
+                foreach ($k in $prevEnv.Keys) {
+                    [Environment]::SetEnvironmentVariable($k, $prevEnv[$k], 'Process')
+                }
+            }
+            if ($instCode -eq 130) {
+                if (Test-Path -LiteralPath $stateFile) { [IO.File]::Delete($stateFile) }
+                return
+            }
+            if ($instCode -eq 0 -and (Test-Path -LiteralPath $stateFile)) {
+                foreach ($line in (Get-Content -LiteralPath $stateFile)) {
+                    $idx = $line.IndexOf('=')
+                    if ($idx -gt 0) {
+                        $k = $line.Substring(0, $idx).Trim()
+                        $v = $line.Substring($idx + 1).Trim()
+                        switch ($k) {
+                            'cli_installed'       { $cliInstalled = ($v -eq 'true') }
+                            'desktop_installed'   { $desktopInstalled = ($v -eq 'true') }
+                            'launch_desktop'      { $launchDesktop = ($v -eq 'true') }
+                            'restart_old_desktop' { $restartOldDesktop = ($v -eq 'true') }
+                            'running_pids'        { $runningPids = $v }
+                            'receipt_shown'       { $receiptShown = ($v -eq 'true') }
+                        }
+                    }
+                }
+                [IO.File]::Delete($stateFile)
+                $usedNative = $true
+            } elseif (Test-Path -LiteralPath $stateFile) {
+                [IO.File]::Delete($stateFile)
+            }
         }
     }
-    Install-VerifiedAsset 'srv-windows-amd64.exe' $cliDest $sums
 
-    $desktopDest = Join-Path $directory 'srv-desktop.exe'
-    $desktopInstalled = $false
-    if (-not $cliOnly) {
+    if (-not $usedNative) {
+        $sums = $null
         try {
-            $dSums = Read-RemoteText "$release/srv-desktop-windows-amd64.exe.sha256"
-            Install-VerifiedAsset 'srv-desktop-windows-amd64.exe' $desktopDest $dSums
-            $desktopInstalled = $true
+            $sums = Read-RemoteText "$release/SHA256SUMS"
         } catch {
-            Write-Warning "SRV Desktop download failed ($($_.Exception.Message)); CLI installed."
+            if (-not $env:SRV_RELEASE_URL) {
+                $release = $fallbackRelease
+                $sums = Read-RemoteText "$release/SHA256SUMS"
+            } else {
+                throw
+            }
+        }
+        Install-VerifiedAsset 'srv-windows-amd64.exe' $cliDest $sums
+        $cliInstalled = $true
+
+        if (-not $cliOnly) {
+            try {
+                $dSums = Read-RemoteText "$release/srv-desktop-windows-amd64.exe.sha256"
+                Install-VerifiedAsset 'srv-desktop-windows-amd64.exe' $desktopDest $dSums
+                $desktopInstalled = $true
+            } catch {
+                Write-Warning "SRV Desktop download failed ($($_.Exception.Message)); CLI installed."
+            }
         }
     }
 
@@ -164,11 +287,31 @@
         }
     }
 
-    Write-Host "SRV CLI installed:     $cliDest"
-    if ($desktopInstalled) {
-        Write-Host "SRV Desktop installed: $desktopDest"
-        Write-Host 'Launch SRV from Desktop, Start Menu, or run: srv-desktop'
-    } else {
-        Write-Host 'Launch with: srv'
+    if (-not $receiptShown) {
+        Write-Host "SRV CLI installed:     $cliDest"
+        if ($desktopInstalled) {
+            Write-Host "SRV Desktop installed: $desktopDest"
+            Write-Host 'Launch SRV from Desktop, Start Menu, or run: srv-desktop'
+        } else {
+            Write-Host 'Launch with: srv'
+        }
+    }
+
+    if ($launchDesktop -and $desktopInstalled -and (Test-Path -LiteralPath $desktopDest)) {
+        if ($restartOldDesktop -and $runningPids) {
+            $kills = @()
+            foreach ($tok in ($runningPids -split '\s+')) {
+                if ($tok -match '^\d+$') { $kills += "taskkill /PID $tok /F >nul 2>&1" }
+            }
+            if ($kills.Count -gt 0) {
+                $safeBin = $desktopDest.Replace('"', '')
+                $cmdStr = "ping -n 2 127.0.0.1 >nul & $($kills -join ' & ') & ping -n 2 127.0.0.1 >nul & start `"`" `"$safeBin`""
+                Start-Process -FilePath 'cmd.exe' -ArgumentList '/d','/c',$cmdStr -WindowStyle Hidden
+            } else {
+                Start-Process -FilePath $desktopDest
+            }
+        } else {
+            Start-Process -FilePath $desktopDest
+        }
     }
 }
