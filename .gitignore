@@ -2,6 +2,7 @@ workspace.test
 .trail/
 graft/
 desktop/target/
+installer/target/
 dist/
 srv.exe
 /srv

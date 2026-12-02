@@ -62,17 +62,57 @@ jobs:
           - Full horizontal + vertical code editor scrolling with live agent diff gutter & follow mode
           EOF
 
-          mkdir -p /tmp/installer-games
-          cp scripts/installer-games/game-*.py /tmp/installer-games/
-          (cd /tmp/installer-games && for f in game-*.py; do sha256sum "$f" > "$f.sha256"; done)
-
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "SRV ${TAG}" --notes-file /tmp/release-notes.md --latest
-            gh release upload "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg /tmp/installer-games/game-*.py /tmp/installer-games/game-*.py.sha256 --clobber
+            gh release upload "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg --clobber
           else
-            gh release create "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg /tmp/installer-games/game-*.py /tmp/installer-games/game-*.py.sha256 \
+            gh release create "$TAG" install.sh install.ps1 desktop/assets/srv-desktop.png desktop/assets/srv-desktop.svg \
               --title "SRV ${TAG}" --notes-file /tmp/release-notes.md --latest
           fi
+
+  release-installer:
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: installer
+          shared-key: release-installer-v1
+          cache-on-failure: true
+      - name: Install musl and ARM64 cross-linkers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu
+      - name: Build and benchmark Pure-Rust srv-installer binaries
+        run: |
+          mkdir -p dist
+          cargo build --release --manifest-path installer/Cargo.toml --target x86_64-unknown-linux-musl
+          installer/target/x86_64-unknown-linux-musl/release/srv-installer --bench
+          cp installer/target/x86_64-unknown-linux-musl/release/srv-installer dist/srv-installer-linux-amd64
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo build --release --manifest-path installer/Cargo.toml --target aarch64-unknown-linux-gnu
+          cp installer/target/aarch64-unknown-linux-gnu/release/srv-installer dist/srv-installer-linux-arm64
+          (cd dist && sha256sum srv-installer-linux-amd64 > srv-installer-linux-amd64.sha256 && sha256sum srv-installer-linux-arm64 > srv-installer-linux-arm64.sha256)
+      - name: Upload srv-installer binaries & checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" \
+              dist/srv-installer-linux-amd64 \
+              dist/srv-installer-linux-amd64.sha256 \
+              dist/srv-installer-linux-arm64 \
+              dist/srv-installer-linux-arm64.sha256 \
+              --clobber; then ok=1; break; fi
+            sleep 3
+          done
+          [ "$ok" = "1" ]
 
   release-cli:
     needs: prepare-release
@@ -211,7 +251,7 @@ jobs:
           if (-not $ok) { throw "gh release upload failed after retries" }
 
   publish-manifest:
-    needs: [prepare-release, release-cli, release-desktop]
+    needs: [prepare-release, release-cli, release-desktop, release-installer]
     if: always() && needs.prepare-release.result == 'success'
     runs-on: ubuntu-24.04
     steps:
