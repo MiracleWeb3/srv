@@ -113,11 +113,17 @@ BLOCKS = " ▏▎▍▌▋▊▉█"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 GAME_CHOICES = [
-    ("cyber-runner", "◆", "Cyber Runner", "Неоновый спринт, трамплины ▲, комбо · [Space]×2 [↓]"),
-    ("geometry-dash", "■", "Geometry Dash", "Неоновый куб, платформы, орбы ◎, батуты · [Space]"),
-    ("katana-zero", "»", "Katana ZERO", "Слэш катаной, отбивание пуль, Chronos · [Space/↓]"),
-    ("space-blaster", "▲", "Space Blaster", "Аркадный шутер, волны, боссы, Нова · [←/→ Space]"),
-    ("none", "─", "Без игры", "Только быстрая многопоточная загрузка и прогресс"),
+    ("cyber-runner", "◆", 51, "Cyber Runner", "TrueColor спринт, трамплины ▲, Fever-комбо · [Space]×2 [↓]"),
+    ("geometry-dash", "■", 226, "Geometry Dash", "Неоновый куб, 3D-платформы, орбы ◎, бит · [Space]"),
+    ("katana-zero", "»", 201, "Katana ZERO", "Катаны, отбивание пуль, Chronos-фильтр · [Space/↓]"),
+    ("space-blaster", "▲", 208, "Space Blaster", "Шутер, Нова-луч, апгрейды [W]/[S], Босс · [←/→ Space]"),
+    ("vampire-shell", "@", 141, "Vampire Shell", "Horde Survivor: цепная молния, орбитали, Shockwave · [WASD]"),
+    ("crash-ascent", "↗", 82, "Crash // Ascent", "Braille-ракета, Provably Fair HMAC-SHA256 · [Space] Out"),
+    ("mines-depth", "◈", 49, "Mines // Depth", "5×5 кристаллы/мины, живой множитель и шанс · [Space/c]"),
+    ("tty-buckshot", "✕", 196, "TTY Buckshot", "Русская рулетка vs AI Дилер + Лупа/Пиво/Пила · [←→ Space]"),
+    ("blackjack", "♠", 220, "Blackjack 21", "6-колодный шуз, карты, Hi-Lo Count & Heat · [Space/↓/→]"),
+    ("degen-tick", "▊", 46, "Degen Tick x1000", "Свечи Jump-Diffusion, x1000 LONG/SHORT, LIQ · [↑/↓ Space]"),
+    ("none", "─", 244, "Без игры", "Только быстрая многопоточная загрузка и прогресс"),
 ]
 
 THEME_CHOICES = [
@@ -1003,11 +1009,11 @@ def main():
                     want_cli, want_desktop = True, False
 
             # --- WIZARD STEP 2: On-Demand Mini-Game Selection ---
-            game_menu_items = [(g, 51 if s == "cyber-runner" else (226 if s == "geometry-dash" else (201 if s == "katana-zero" else (208 if s == "space-blaster" else 244))), n, d) for s, g, n, d in GAME_CHOICES]
+            game_menu_items = [(g, col, n, d) for _s, g, col, n, d in GAME_CHOICES]
             gpick = run_menu(
                 lambda: " SRV Installer · Во что поиграем пока идёт загрузка? ",
                 [
-                    ("  Подгрузится только выбранная игра (~15 KB) — лишнее не качается!", 250, False),
+                    ("  Подгрузится только выбранная игра (~18 KB) — лишнее не качается!", 250, False),
                     ("  Выбери игру на время установки:", 246, False),
                 ],
                 game_menu_items,
@@ -1306,7 +1312,7 @@ def main():
                             show_game = not show_game
                     elif game is not None and show_game:
                         if ev == "space":
-                            game.on_key("action" if chosen_game in ("katana-zero", "space-blaster") else "jump")
+                            game.on_key("jump" if chosen_game in ("cyber-runner", "geometry-dash") else "action")
                         elif ev == "up":
                             game.on_key("jump")
                         elif ev == "down":
