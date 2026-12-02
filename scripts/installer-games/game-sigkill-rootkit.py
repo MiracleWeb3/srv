@@ -2,240 +2,327 @@ import math
 import random
 import time
 
+_SENTINEL = object()
+_SPARK_BARS = "▁▂▃▄▅▆▇█"
+
+_DEFAULT_THEME = {
+    "key": "blackice",
+    "name": "BLACK-ICE MAINFRAME",
+    "bg": (6, 10, 14),
+    "bg2": (10, 16, 22),
+    "panel": (12, 20, 28),
+    "border": (44, 96, 114),
+    "text": (226, 244, 242),
+    "muted": (108, 142, 152),
+    "accent": (72, 236, 248),
+    "accent2": (196, 118, 255),
+    "good": (78, 248, 152),
+    "warn": (252, 206, 72),
+    "bad": (252, 68, 98),
+    "gold": (255, 226, 98),
+}
+
+# Dynamic topologies per sector: (name, rel_x, rel_y) and edges
+_TOPOLOGIES = (
+    # Sector 1: 6-node classic diamond
+    (
+        (
+            ("GW", 0.09, 0.50),
+            ("WEB", 0.34, 0.24),
+            ("DB", 0.34, 0.76),
+            ("AUTH", 0.64, 0.24),
+            ("CRON", 0.64, 0.76),
+            ("VAULT", 0.90, 0.50),
+        ),
+        ((0, 1), (0, 2), (1, 3), (2, 4), (1, 4), (2, 3), (3, 5), (4, 5)),
+    ),
+    # Sector 2: 8-node dual-ring mainframe
+    (
+        (
+            ("GW", 0.08, 0.50),
+            ("DMZ", 0.27, 0.50),
+            ("WEB", 0.45, 0.20),
+            ("DB", 0.45, 0.80),
+            ("API", 0.65, 0.50),
+            ("AUTH", 0.74, 0.20),
+            ("CACHE", 0.74, 0.80),
+            ("VAULT", 0.92, 0.50),
+        ),
+        ((0, 1), (1, 2), (1, 3), (2, 4), (3, 4), (2, 5), (3, 6), (4, 5), (4, 6), (5, 7), (6, 7)),
+    ),
+    # Sector 3+: 9-node Black-Ice Citadel
+    (
+        (
+            ("GW", 0.08, 0.50),
+            ("DMZ", 0.26, 0.24),
+            ("PROXY", 0.26, 0.76),
+            ("WEB", 0.48, 0.20),
+            ("API", 0.48, 0.50),
+            ("DB", 0.48, 0.80),
+            ("AUTH", 0.71, 0.24),
+            ("HSM", 0.71, 0.76),
+            ("VAULT", 0.92, 0.50),
+        ),
+        ((0, 1), (0, 2), (1, 3), (1, 4), (2, 4), (2, 5), (3, 6), (4, 6), (4, 7), (5, 7), (6, 8), (7, 8)),
+    ),
+)
+
+_HEX_TOKENS = (
+    "0x7f45", "0x4c46", "ptrace", "0x9090", "sys_io", "0xdead", "chmod0",
+    "0xbabe", "fork()", "mmap()", "0xc0de", "setuid", "0xfeed", "pipe2 ",
+)
+
 
 def _clamp(v):
     return 0 if v < 0 else (255 if v > 255 else int(v))
 
 
+def _rgb(c):
+    return (_clamp(c[0]), _clamp(c[1]), _clamp(c[2]))
+
+
 def _lerp_rgb(c1, c2, t):
-    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    if t <= 0.0:
+        return c1
+    if t >= 1.0:
+        return c2
     return (
-        int(c1[0] + (c2[0] - c1[0]) * t),
-        int(c1[1] + (c2[1] - c1[1]) * t),
-        int(c1[2] + (c2[2] - c1[2]) * t),
+        _clamp(c1[0] + (c2[0] - c1[0]) * t),
+        _clamp(c1[1] + (c2[1] - c1[1]) * t),
+        _clamp(c1[2] + (c2[2] - c1[2]) * t),
     )
 
 
-_SPARK_BARS = "▁▂▃▄▅▆▇█"
+def _add_rgb(base, glow, f):
+    return (
+        _clamp(base[0] + glow[0] * f),
+        _clamp(base[1] + glow[1] * f),
+        _clamp(base[2] + glow[2] * f),
+    )
 
 
 class Game:
-    TITLE = "SIGKILL // ROOTKIT"
-    CONTROLS = "[←→] Узел · [Space] Эксплойт · [↑] Nice · [↓] DD-Stun · [m] Звук"
+    V2_KEYS = True
+    TITLE = "SIGKILL // BLACK-ICE INTRUSION"
+    CONTROLS = "[←→↑↓/WASD/1-9] Узел · [Space/Enter] Эксплойт · [z/e] Nice · [x/c] DD-Trap · [r] Рестарт · [?] Легенда"
 
     def __init__(self, width, height, sfx):
-        self.w = width
-        self.h = height  # Dynamically scales 7..22+ playfield rows
+        self.w = max(40, int(width))
+        self.h = max(14, int(height))
         self.sfx = sfx
 
-        self.auto_mode = True
-        self.ever_played = False
-        self.last_input_t = 0.0
-        self.crashed_after_done = False
-        self.crash_timer = 0.0
         self.best = 0
+        self.score = 0.0
+        self.ever_played = False
+        self.auto_mode = False
+        self.last_input_t = 0.0
         self.border_flash = 0.0
         self.border_flash_col = 51
+        self.crashed_after_done = False
+        self.crash_timer = 0.0
+        self.show_help = False
+        self.log_lines = []
+
+        self.theme = {k: (_rgb(v) if isinstance(v, (tuple, list)) and len(v) == 3 else v) for k, v in _DEFAULT_THEME.items()}
+        self._ansi_cache = {}
+        self._bg_ch = []
+        self._bg_fg = []
+        self._bg_bg = []
 
         self.t = 0.0
         self.hitstop_t = 0.0
         self.shake_t = 0.0
         self.shake_mag = 0.0
 
-        self._reset_run()
+        self.nodes = []
+        self.edges = []
+        self.adj = {}
+        self._edge_pts = {}
 
-    def _build_network(self):
+        self._compute_layout()
+        self._rebuild_bg()
+        self._reset_run(initial=True)
+
+    def _compute_layout(self):
+        self.wide = self.w >= 110
+        self.has_pipe_panel = self.wide and self.h >= 28
+        if self.wide:
+            self.side_w = max(36, min(56, int(self.w * 0.30)))
+            self.ax0 = 1
+            self.ax1 = self.w - self.side_w - 2
+            self.ay0 = 2
+            self.ay1 = (self.h - 10) if self.has_pipe_panel else (self.h - 3)
+            self.sx0 = self.ax1 + 2
+        else:
+            self.side_w = 0
+            self.ax0 = 1
+            self.ax1 = self.w - 2
+            self.ay0 = 2
+            self.ay1 = self.h - 4
+            self.sx0 = self.w
+        self.aw = max(32, self.ax1 - self.ax0 + 1)
+        self.ah = max(9, self.ay1 - self.ay0 + 1)
+        self.big_cards = self.aw >= 78 and self.ah >= 17
+
+    def set_theme(self, theme):
+        if isinstance(theme, dict):
+            merged = dict(_DEFAULT_THEME)
+            merged.update(theme)
+            self.theme = {
+                k: (_rgb(v) if isinstance(v, (tuple, list)) and len(v) == 3 else v)
+                for k, v in merged.items()
+            }
+            self._ansi_cache.clear()
+            self._rebuild_bg()
+
+    def resize(self, width, height):
+        self.w = max(40, int(width))
+        self.h = max(14, int(height))
+        self._compute_layout()
+        self._ansi_cache.clear()
+        self._rebuild_bg()
+        # Reposition existing nodes cleanly WITHOUT losing sector, ownership, or progress!
+        self._layout_nodes()
+        self._rebuild_edge_cache()
+        if self.nodes:
+            nf = self.nodes[self.wd_from]
+            nt = self.nodes[self.wd_to]
+            self.wd_x = nf["c"] + (nt["c"] - nf["c"]) * self.wd_prog
+            self.wd_y = nf["r"] + (nt["r"] - nf["r"]) * self.wd_prog
+
+    def _rebuild_bg(self):
         w, h = self.w, self.h
-        has_console = h >= 12
-        g_top = 1
-        g_bot = (h - 4) if has_console else (h - 1)
-        g_span = max(4, g_bot - g_top)
+        th = self.theme
+        bg = th["bg"]
+        bg2 = th["bg2"]
+        panel = th["panel"]
+        border = th["border"]
+        muted = th["muted"]
+        grid_fg = _lerp_rgb(bg, border, 0.25)
 
-        if h < 10:
-            r_top = 2
-            r_mid = 3
-            r_bot = min(h - 1, 5)
-        else:
-            r_mid = g_top + g_span // 2
-            r_top = max(g_top + 2, g_top + g_span // 4)
-            r_bot = min(g_bot - 1, g_bot - g_span // 4)
-            if r_bot <= r_mid:
-                r_bot = min(g_bot, r_mid + 2)
-            if r_top >= r_mid:
-                r_top = max(g_top + 1, r_mid - 2)
+        ch_rows = [[" "] * w for _ in range(h)]
+        fg_rows = [[None] * w for _ in range(h)]
+        bg_rows = [[bg] * w for _ in range(h)]
 
-        c0 = max(6, int(round(w * 0.10)))
-        c1 = max(c0 + 11, int(round(w * 0.32)))
-        c2 = max(c1 + 12, int(round(w * 0.60)))
-        c3 = min(w - 7, max(c2 + 12, int(round(w * 0.87))))
+        # Row 0 & Row h-1 (CPU Sparkline + CRON Countdown)
+        for c in range(w):
+            bg_rows[0][c] = panel
+            bg_rows[h - 1][c] = panel
+        if not self.wide and h - 2 >= 1:
+            for c in range(w):
+                bg_rows[h - 2][c] = bg2
 
-        self.nodes = [
-            {"name": "GW", "r": r_mid, "c": c0, "prog": 1.0, "owned": True, "oom_t": 0.0, "noise": 0.0},
-            {"name": "WEB", "r": r_top, "c": c1, "prog": 0.0, "owned": False, "oom_t": 0.0, "noise": 0.0},
-            {"name": "DB", "r": r_bot, "c": c1, "prog": 0.0, "owned": False, "oom_t": 0.0, "noise": 0.0},
-            {"name": "AUTH", "r": r_top, "c": c2, "prog": 0.0, "owned": False, "oom_t": 0.0, "noise": 0.0},
-            {"name": "CRON", "r": r_bot, "c": c2, "prog": 0.0, "owned": False, "oom_t": 0.0, "noise": 0.0},
-            {"name": "VAULT", "r": r_mid, "c": c3, "prog": 0.0, "owned": False, "oom_t": 0.0, "noise": 0.0},
-        ]
-        self.edges = [
-            (0, 1), (0, 2),
-            (1, 3), (2, 4),
-            (1, 4), (2, 3),
-            (3, 5), (4, 5),
-        ]
-        self.adj = {i: [] for i in range(6)}
-        for u, v in self.edges:
-            self.adj[u].append(v)
-            self.adj[v].append(u)
+        # Mainframe Topology Map interior & subtle radar ticks
+        ax0, ax1, ay0, ay1 = self.ax0, self.ax1, self.ay0, self.ay1
+        for r in range(ay0, ay1 + 1):
+            frac = abs((r - ay0) / float(max(1, ay1 - ay0)) - 0.5) * 2.0
+            row_col = _lerp_rgb(bg, bg2, 0.14 + 0.24 * frac)
+            br = bg_rows[r]
+            for c in range(ax0, ax1 + 1):
+                br[c] = row_col
+            if (r - ay0) % 6 == 3:
+                for c in range(ax0 + 8, ax1 - 6, 16):
+                    ch_rows[r][c] = "┼"
+                    fg_rows[r][c] = grid_fg
 
-        self.selected = 1
-        self.active_node = None
-        self.nice_mode = False
-        self.dd_cd = 0.0
+        # Topology Map Frame
+        top_r = ay0 - 1
+        bot_r = ay1 + 1
+        l_c = ax0 - 1
+        r_c = ax1 + 1
+        for c in range(l_c, r_c + 1):
+            if 0 <= top_r < h:
+                ch_rows[top_r][c] = "╭" if c == l_c else ("╮" if c == r_c else "─")
+                fg_rows[top_r][c] = border
+                bg_rows[top_r][c] = bg2
+            if 0 <= bot_r < h:
+                ch_rows[bot_r][c] = "╰" if c == l_c else ("╯" if c == r_c else "─")
+                fg_rows[bot_r][c] = border
+                bg_rows[bot_r][c] = bg2
+        for r in range(ay0, ay1 + 1):
+            ch_rows[r][l_c] = "│"
+            fg_rows[r][l_c] = border
+            bg_rows[r][l_c] = bg2
+            ch_rows[r][r_c] = "│"
+            fg_rows[r][r_c] = border
+            bg_rows[r][r_c] = bg2
+        map_t = " BLACK-ICE MAINFRAME TOPOLOGY "
+        if 0 <= top_r < h and len(map_t) + 4 < self.aw:
+            tx = ax0 + 2
+            for i, ch in enumerate(map_t):
+                ch_rows[top_r][tx + i] = ch
+                fg_rows[top_r][tx + i] = th["accent"]
 
-        self.wd_from = 5
-        self.wd_to = 3
-        self.wd_prog = 0.0
-        self.wd_stun = 0.0
-        self.wd_x = float(self.nodes[5]["c"])
-        self.wd_y = float(self.nodes[5]["r"])
+        # Bottom-Left Exploit Pipe Visualizer Panel (wide & tall)
+        if self.has_pipe_panel:
+            pr0 = ay1 + 2
+            pr1 = h - 2
+            for r in range(pr0, pr1 + 1):
+                for c in range(l_c, r_c + 1):
+                    bg_rows[r][c] = panel
+                ch_rows[r][l_c] = "│"
+                fg_rows[r][l_c] = border
+                ch_rows[r][r_c] = "│"
+                fg_rows[r][r_c] = border
+            for c in range(l_c, r_c + 1):
+                ch_rows[pr0][c] = "╭" if c == l_c else ("╮" if c == r_c else "─")
+                fg_rows[pr0][c] = border
+                ch_rows[pr1][c] = "╰" if c == l_c else ("╯" if c == r_c else "─")
+                fg_rows[pr1][c] = border
+            pt = " EXPLOIT PIPE & HEX STREAM "
+            for i, ch in enumerate(pt):
+                if l_c + 2 + i < r_c:
+                    ch_rows[pr0][l_c + 2 + i] = ch
+                    fg_rows[pr0][l_c + 2 + i] = th["gold"]
 
-        self.cron_node = 1
-        self.cron_t = 4.6
-        self.cron_wait = 0.0
+        # Right Live Process Tree & Intrusion Log Panel (wide)
+        if self.wide:
+            sx0 = self.sx0
+            sw = w - sx0
+            for r in range(1, h - 1):
+                for c in range(sx0, w):
+                    bg_rows[r][c] = panel
+                ch_rows[r][sx0] = "│"
+                fg_rows[r][sx0] = border
+                ch_rows[r][w - 1] = "│"
+                fg_rows[r][w - 1] = border
+            for c in range(sx0, w):
+                ch_rows[1][c] = "╭" if c == sx0 else ("╮" if c == w - 1 else "─")
+                fg_rows[1][c] = border
+                ch_rows[h - 2][c] = "╰" if c == sx0 else ("╯" if c == w - 1 else "─")
+                fg_rows[h - 2][c] = border
+            rt = " KERNEL PSTREE & TELEMETRY "
+            tx = sx0 + max(2, (sw - len(rt)) // 2)
+            for i, ch in enumerate(rt):
+                if sx0 < tx + i < w - 1:
+                    ch_rows[1][tx + i] = ch
+                    fg_rows[1][tx + i] = th["gold"]
+            div_rows = [12, 20] if h >= 30 else ([10, 16] if h >= 22 else [])
+            for dr in div_rows:
+                if 3 < dr < h - 4:
+                    ch_rows[dr][sx0] = "├"
+                    fg_rows[dr][sx0] = border
+                    ch_rows[dr][w - 1] = "┤"
+                    fg_rows[dr][w - 1] = border
+                    for c in range(sx0 + 1, w - 1):
+                        ch_rows[dr][c] = "─"
+                        fg_rows[dr][c] = _lerp_rgb(panel, muted, 0.45)
 
-    def _reset_run(self):
-        self.score = 0.0
-        self.sector = 1
-        self.vaults = 0
-        self.ghost_streak = 0
-        self.alert = 8.0
-        self.cpu_hist = [0.15] * 36
-        self.hist_t = 0.0
-        self.auto_think_t = 0.35
-        self.last_event = "READY: SELECT REACHABLE NODE -> [Space] EXPLOIT"
-        self.particles = []
-        self.popups = []
-        self._build_network()
+        self._bg_ch = ch_rows
+        self._bg_fg = fg_rows
+        self._bg_bg = bg_rows
 
-    def _sparks(self, x, y, count, rgb0, rgb1=(40, 20, 65)):
-        for _ in range(count):
-            ttl = random.uniform(0.18, 0.45)
-            self.particles.append([
-                x + random.uniform(-0.8, 0.8),
-                y + random.uniform(-0.4, 0.4),
-                random.uniform(-16.0, 16.0),
-                random.uniform(-6.0, 6.0),
-                random.choice(["✦", "✧", "*", "·", "°"]),
-                ttl,
-                ttl,
-                rgb0,
-                rgb1,
-            ])
+    def _log(self, txt, col):
+        c = self.theme.get(col, self.theme["text"]) if isinstance(col, str) else _rgb(col)
+        self.log_lines.insert(0, (txt, c))
+        if len(self.log_lines) > 12:
+            del self.log_lines[12:]
 
-    def _popup(self, x, y, txt, rgb):
-        x = max(1.0, min(float(self.w - len(txt) - 1), float(x)))
-        y = max(1.1, min(float(self.h - 1.1), float(y)))
-        self.popups.append([x, y, txt, 0.85, rgb])
-
-    def _shake(self, dur, mag=1.0):
-        self.shake_t = max(self.shake_t, dur)
-        self.shake_mag = max(self.shake_mag, mag)
-
-    def _take_control(self):
-        self.last_input_t = time.monotonic()
-        self.ever_played = True
-        if self.auto_mode:
-            self.auto_mode = False
-            self.crash_timer = 0.0
-            self._reset_run()
-
-    def _is_reachable(self, idx):
-        if self.nodes[idx]["owned"]:
-            return False
-        return any(self.nodes[nb]["owned"] for nb in self.adj[idx])
-
-    def _first_reachable(self):
-        for i in range(1, 6):
-            if self._is_reachable(i):
-                return i
-        return None
-
-    def _trigger_exploit(self, from_user=False):
-        idx = self.selected
-        if self.active_node == idx:
-            self.active_node = None
-            self.last_event = f"PIPE DETACHED FROM [{self.nodes[idx]['name']}]"
-            if from_user:
-                self.sfx.play("select")
-            return
-        if not self._is_reachable(idx):
-            nxt = self._first_reachable()
-            if nxt is None:
-                return
-            self.selected = nxt
-            idx = nxt
-        self.active_node = idx
-        n = self.nodes[idx]
-        if self.cron_node == idx:
-            self.last_event = f"CRON MASK ACTIVE ON [{n['name']}] — ZERO NOISE EXPLOIT!"
-        else:
-            self.last_event = f"EXPLOITING [{n['name']}] ({'NICE -n 19 STEALTH' if self.nice_mode else 'RAW HIGH-NOISE'})"
-        if from_user:
-            self.sfx.play("laser" if self.cron_node == idx else "select")
-            if self.cron_node == idx:
-                self._popup(n["c"] - 4, n["r"] - 1, "CRON MASK!", (85, 255, 145))
-            else:
-                self._popup(n["c"] - 4, n["r"] - 1, f"EXEC {n['name']}", (255, 220, 95))
-
-    def _deploy_dd(self, from_user=False):
-        if self.dd_cd > 0:
-            return
-        idx = self.selected
-        self.dd_cd = 5.5
-        n = self.nodes[idx]
-        n["oom_t"] = 4.8
-        self._sparks(n["c"], n["r"], 14, (235, 140, 255), (115, 35, 195))
-        self.border_flash = 0.16
-        self.border_flash_col = 135
-        if math.hypot((self.wd_x - n["c"]) * 0.5, self.wd_y - n["r"]) <= 5.5 or self.wd_to == idx:
-            self.wd_stun = max(self.wd_stun, 3.8)
-            self.hitstop_t = 0.045
-            self._shake(0.20, 1.1)
-            self.last_event = f"dd if=/dev/zero -> WATCHDOG OOM-SWAPPED AT [{n['name']}]!"
-            if from_user:
-                self.sfx.play("boost")
-                self._popup(n["c"] - 4, n["r"] - 1, "OOM STUN!", (225, 130, 255))
-        else:
-            self.last_event = f"dd OOM DECOY ARMED ON [{n['name']}] (4.8s)"
-            if from_user:
-                self.sfx.play("deflect")
-                self._popup(n["c"] - 3, n["r"] - 1, "DD TRAP!", (210, 125, 255))
-
-    def on_key(self, action):
-        self._take_control()
-        if self.crash_timer > 0:
-            return
-        if action == "left":
-            self.selected = (self.selected - 1) % 6
-            self.sfx.play("select")
-        elif action == "right":
-            self.selected = (self.selected + 1) % 6
-            self.sfx.play("select")
-        elif action == "action":
-            self._trigger_exploit(from_user=True)
-        elif action == "jump":
-            self.nice_mode = not self.nice_mode
-            self.sfx.play("slowmo")
-            n = self.nodes[self.selected]
-            lbl = "NICE -n 19" if self.nice_mode else "RAW SPEED"
-            self.last_event = f"PRIORITY SWITCHED: {lbl}"
-            self._popup(n["c"] - 4, max(1.1, n["r"] - 1), lbl, (95, 235, 255) if self.nice_mode else (255, 185, 75))
-        elif action in ("down", "slow"):
-            self._deploy_dd(from_user=True)
+    def _set_delta(self, key, txt, col):
+        self.deltas[key] = [txt, col, 1.35]
 
     @staticmethod
-    def _bresenham(x0, y0, x1, y1):
+    def _bresenham(x0, y0, x1, y1, max_steps=320):
         pts = []
         dx = abs(x1 - x0)
         dy = -abs(y1 - y0)
@@ -243,7 +330,7 @@ class Game:
         sy = 1 if y0 < y1 else -1
         err = dx + dy
         x, y = x0, y0
-        for _ in range(160):
+        for _ in range(max_steps):
             pts.append((x, y))
             if x == x1 and y == y1:
                 break
@@ -256,12 +343,275 @@ class Game:
                 y += sy
         return pts
 
+    def _layout_nodes(self):
+        pad_x = 9 if self.big_cards else 6
+        pad_y = 3 if self.big_cards else 2
+        x_lo = self.ax0 + pad_x
+        x_hi = max(x_lo + 4, self.ax1 - pad_x)
+        y_lo = self.ay0 + pad_y
+        y_hi = max(y_lo + 2, self.ay1 - pad_y)
+        for nd in self.nodes:
+            nd["c"] = int(round(x_lo + nd["rx"] * (x_hi - x_lo)))
+            nd["r"] = int(round(y_lo + nd["ry"] * (y_hi - y_lo)))
+
+    def _rebuild_edge_cache(self):
+        self._edge_pts = {}
+        max_steps = self.w + self.h + 32
+        for u, v in self.edges:
+            nu, nv = self.nodes[u], self.nodes[v]
+            pts = self._bresenham(nu["c"], nu["r"], nv["c"], nv["r"], max_steps)
+            self._edge_pts[(u, v)] = pts
+
+    def _build_network(self):
+        topo_idx = min(len(_TOPOLOGIES) - 1, max(0, self.sector - 1))
+        node_specs, edge_specs = _TOPOLOGIES[topo_idx]
+        self.nodes = []
+        for idx, (nm, rx, ry) in enumerate(node_specs):
+            self.nodes.append({
+                "idx": idx,
+                "name": nm,
+                "rx": rx,
+                "ry": ry,
+                "r": self.ay0 + 2,
+                "c": self.ax0 + 6,
+                "prog": 1.0 if idx == 0 else 0.0,
+                "owned": (idx == 0),
+                "oom_t": 0.0,
+                "noise": 0.0,
+            })
+        self.edges = list(edge_specs)
+        self.adj = {i: [] for i in range(len(self.nodes))}
+        for u, v in self.edges:
+            self.adj[u].append(v)
+            self.adj[v].append(u)
+        self._layout_nodes()
+        self._rebuild_edge_cache()
+
+        self.vault_idx = len(self.nodes) - 1
+        self.selected = 1
+        self.active_node = None
+        self.nice_mode = False
+        self.dd_cd = 0.0
+        self.dd_deny_t = 0.0
+
+        self.wd_from = self.vault_idx
+        self.wd_to = self.adj[self.vault_idx][0]
+        self.wd_prog = 0.0
+        self.wd_stun = 0.0
+        self.wd_x = float(self.nodes[self.wd_from]["c"])
+        self.wd_y = float(self.nodes[self.wd_from]["r"])
+        self.radar_ang = 0.0
+
+        self.cron_node = 1
+        self.cron_t = 5.2
+        self.cron_wait = 0.0
+
+    def _reset_run(self, initial=False):
+        self.state = "PLAYING"  # PLAYING | GAMEOVER
+        self.score = 0.0
+        self.sector = 1
+        self.vaults = 0
+        self.ghost_streak = 0
+        self.max_ghost = 0
+        self.alert = 6.0
+        self.trace_rate = 0.0
+        self.cpu_hist = [0.14] * max(260, self.w)
+        self.hist_t = 0.0
+        self.particles = []
+        self.popups = []
+        self.deltas = {}
+        self.crash_timer = 0.0
+        self._build_network()
+        self.log_lines = []
+        self._log("Connected to GW [1] — Breach VAULT to advance!", "accent")
+        self._log("Exploit CRON green nodes for 0% TRACE stealth!", "good")
+        if not initial:
+            self._log("Session reset — Black-Ice Sector 1 live", "gold")
+
+    def _sparks(self, x, y, count, rgb0, rgb1=(40, 20, 65)):
+        if len(self.particles) > 90:
+            count = max(1, count // 2)
+        for _ in range(count):
+            ttl = random.uniform(0.18, 0.44)
+            self.particles.append([
+                x + random.uniform(-0.8, 0.8),
+                y + random.uniform(-0.4, 0.4),
+                random.uniform(-16.0, 16.0),
+                random.uniform(-6.0, 6.0),
+                random.choice(("✦", "✧", "*", "·", "+")),
+                ttl,
+                ttl,
+                rgb0,
+                rgb1,
+            ])
+
+    def _popup(self, x, y, txt, rgb):
+        # Always push popups clear of node card top borders!
+        px = max(float(self.ax0 + 1), min(float(self.ax1 - len(txt) - 1), float(x)))
+        py = max(float(self.ay0), min(float(self.ay1 - 1), float(y)))
+        self.popups.append([px, py, txt, 0.90, rgb])
+
+    def _shake(self, dur, mag=1.0):
+        self.shake_t = max(self.shake_t, dur)
+        self.shake_mag = max(self.shake_mag, mag)
+
+    def _is_reachable(self, idx):
+        if not (0 <= idx < len(self.nodes)):
+            return False
+        if self.nodes[idx]["owned"]:
+            return False
+        return any(self.nodes[nb]["owned"] for nb in self.adj[idx])
+
+    def _first_reachable(self):
+        for i in range(1, len(self.nodes)):
+            if self._is_reachable(i):
+                return i
+        return None
+
+    def _move_spatial(self, dx, dy):
+        cur = self.nodes[self.selected]
+        best_i = None
+        best_score = 1e9
+        for i, nd in enumerate(self.nodes):
+            if i == self.selected or i == 0:
+                continue
+            vx = float(nd["c"] - cur["c"])
+            vy = float(nd["r"] - cur["r"]) * 2.2
+            dot = vx * dx + vy * dy
+            if dot <= 1.0:
+                continue
+            dist = math.hypot(vx, vy)
+            # Penalize nodes off-axis from desired direction
+            perp = abs(vx * dy - vy * dx)
+            sc = dist + perp * 1.45
+            if sc < best_score:
+                best_score = sc
+                best_i = i
+        if best_i is not None:
+            self.selected = best_i
+            self.sfx.play("select")
+        else:
+            # Wrap smoothly among non-GW nodes if at edge
+            step = 1 if (dx > 0 or dy > 0) else -1
+            n_inner = len(self.nodes) - 1
+            if n_inner > 0:
+                self.selected = 1 + ((self.selected - 1 + step) % n_inner)
+                self.sfx.play("select")
+
+    def _trigger_exploit(self):
+        idx = self.selected
+        n = self.nodes[idx]
+        if self.active_node == idx:
+            self.active_node = None
+            self.sfx.play("select")
+            self._log(f"Pipe detached from [{n['name']}] — TRACE cooling down", "accent")
+            return
+        if n["owned"]:
+            self.sfx.play("select")
+            self._log(f"[{n['name']}] is already ROOTED — pick an OPEN node!", "muted")
+            self._popup(n["c"] - 5, n["r"] - 3, "ALREADY ROOT", self.theme["muted"])
+            return
+        if not self._is_reachable(idx):
+            self.sfx.play("select")
+            self._log(f"ROUTE BLOCKED: Root a node adjacent to [{n['name']}] first!", "warn")
+            self._popup(n["c"] - 6, n["r"] - 3, "ROUTE BLOCKED!", self.theme["warn"])
+            return
+        self.active_node = idx
+        if self.cron_node == idx:
+            self.sfx.play("laser")
+            self._log(f"CRON MASK active on [{n['name']}] ({self.cron_t:.1f}s) — 0% TRACE!", "good")
+            self._popup(n["c"] - 5, n["r"] - 3, "CRON MASK!", self.theme["good"])
+        else:
+            self.sfx.play("select")
+            m = "NICE -n 19" if self.nice_mode else "RAW BRUTE"
+            self._log(f"Piping exploit -> [{n['name']}] ({m})", "accent" if self.nice_mode else "warn")
+            self._popup(n["c"] - 5, n["r"] - 3, f"EXEC {n['name']}", self.theme["warn"])
+
+    def _deploy_dd(self):
+        if self.dd_cd > 0.0:
+            self.dd_deny_t = 0.45
+            self.sfx.play("select")
+            self._log(f"DD OOM-Trap cooling down ({self.dd_cd:.1f}s left)", "muted")
+            return
+        idx = self.selected
+        if idx == 0:
+            self.dd_deny_t = 0.45
+            self.sfx.play("select")
+            self._log("Cannot trap [GW] — WATCHDOG never enters gateway!", "warn")
+            return
+        self.dd_cd = 5.5
+        n = self.nodes[idx]
+        n["oom_t"] = 5.0
+        self._sparks(n["c"], n["r"], 14, self.theme["accent2"], self.theme["accent"])
+        self.border_flash = 0.16
+        self.border_flash_col = 135
+        if math.hypot((self.wd_x - n["c"]) * 0.5, self.wd_y - n["r"]) <= 6.5 or self.wd_to == idx:
+            self.wd_stun = max(self.wd_stun, 4.0)
+            self.hitstop_t = 0.042
+            self._shake(0.20, 1.1)
+            self.sfx.play("boost")
+            self._log(f"dd if=/dev/zero -> WATCHDOG OOM-STUNNED at [{n['name']}]!", "accent2")
+            self._popup(n["c"] - 5, n["r"] - 3, "OOM STUN 4s!", self.theme["accent2"])
+        else:
+            self.sfx.play("deflect")
+            self._log(f"dd OOM decoy armed on [{n['name']}] (5.0s)", "accent2")
+            self._popup(n["c"] - 4, n["r"] - 3, "DD ARMED!", self.theme["accent2"])
+
+    def on_key(self, action):
+        self.last_input_t = time.monotonic()
+        if action == "help":
+            self.show_help = not self.show_help
+            self.sfx.play("select")
+            return
+        if self.show_help:
+            if action in ("esc", "space", "enter"):
+                self.show_help = False
+                self.sfx.play("select")
+            return
+        if action == "restart":
+            self.ever_played = True
+            self.sfx.play("select")
+            self._reset_run(initial=False)
+            return
+
+        self.ever_played = True
+        if self.state == "GAMEOVER":
+            if action in ("space", "enter", "action"):
+                self.sfx.play("select")
+                self._reset_run(initial=False)
+            return
+
+        if action == "left":
+            self._move_spatial(-1.0, 0.0)
+        elif action == "right":
+            self._move_spatial(1.0, 0.0)
+        elif action in ("up", "jump"):
+            self._move_spatial(0.0, -1.0)
+        elif action == "down":
+            self._move_spatial(0.0, 1.0)
+        elif action in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
+            ni = int(action) - 1
+            if 0 <= ni < len(self.nodes):
+                self.selected = ni
+                self.sfx.play("select")
+        elif action in ("space", "enter"):
+            self._trigger_exploit()
+        elif action == "action":
+            self.nice_mode = not self.nice_mode
+            self.sfx.play("slowmo")
+            lbl = "NICE -n 19 (STEALTH)" if self.nice_mode else "RAW BRUTE (FAST)"
+            self._log(f"Exploit priority -> {lbl}", "accent" if self.nice_mode else "warn")
+            n = self.nodes[self.selected]
+            self._popup(n["c"] - 5, n["r"] - 3, "NICE -n 19" if self.nice_mode else "RAW BRUTE", self.theme["accent"] if self.nice_mode else self.theme["warn"])
+        elif action == "slow":
+            self._deploy_dd()
+
     def _pick_wd_target(self, cur):
         target = None
         if self.active_node is not None and self.active_node != self.cron_node:
             target = self.active_node
         else:
-            best_n = 0.22
+            best_n = 0.20
             for i, nd in enumerate(self.nodes):
                 if nd["noise"] > best_n:
                     best_n = nd["noise"]
@@ -293,178 +643,175 @@ class Game:
         self.active_node = None
         if masked or self.alert < 35.0:
             self.ghost_streak += 1
+            self.max_ghost = max(self.max_ghost, self.ghost_streak)
 
-        if idx == 5:
+        if idx == self.vault_idx:
             self.vaults += 1
-            stealth_bonus = int(max(0.0, 100.0 - self.alert) * 2.5)
+            stealth_bonus = int(max(0.0, 100.0 - self.alert) * 2.8)
             mult = 1.0 + min(1.5, self.ghost_streak * 0.15)
-            pts = int((450 + self.sector * 150 + stealth_bonus) * mult)
+            pts = int((500 + self.sector * 160 + stealth_bonus) * mult)
             self.score += pts
+            self.best = max(self.best, int(self.score))
+            self._set_delta("score", f"+{pts}", self.theme["gold"])
             self.sector += 1
             self.alert = max(5.0, self.alert * 0.35)
-            self.hitstop_t = 0.065
-            self._shake(0.32, 1.5)
+            self.hitstop_t = 0.062
+            self._shake(0.30, 1.5)
             self.border_flash = 0.28
             self.border_flash_col = 82
-            self._sparks(nd["c"], nd["r"], 26, (175, 255, 195), (45, 235, 145))
-            self.last_event = f"KERNEL VAULT BREACHED! +{pts} (GHOST x{max(1, self.ghost_streak)}) -> NET {self.sector}"
-            if not self.auto_mode:
-                self.sfx.play("win")
-                self._popup(nd["c"] - 9, max(1.4, nd["r"] - 1), f"VAULT ROOT +{pts}!", (130, 255, 170))
+            self._sparks(nd["c"], nd["r"], 24, self.theme["good"], self.theme["accent"])
+            self.sfx.play("win")
+            self._log(f"VAULT BREACHED! +{pts} (GHOST x{max(1, self.ghost_streak)}) -> SECTOR {self.sector}", "good")
+            self._popup(nd["c"] - 8, nd["r"] - 3, f"VAULT +{pts}!", self.theme["good"])
             self._build_network()
         else:
-            pts = int((110 + self.sector * 25) * (1.35 if masked else 1.0))
+            pts = int((120 + self.sector * 30) * (1.35 if masked else 1.0))
             self.score += pts
-            self.hitstop_t = 0.030
+            self.best = max(self.best, int(self.score))
+            self._set_delta("score", f"+{pts}", self.theme["good"])
+            self.hitstop_t = 0.028
             self._shake(0.12, 0.7)
             self.border_flash = 0.14
             self.border_flash_col = 51
-            self._sparks(nd["c"], nd["r"], 12, (140, 255, 225), (35, 175, 155))
-            self.last_event = f"ROOT ACCESS ON [{nd['name']}] +{pts}{' (CRON STEALTH!)' if masked else ''}"
-            if not self.auto_mode:
-                self.sfx.play("coin")
-                self._popup(nd["c"] - 4, max(1.1, nd["r"] - 1), f"ROOT +{pts}", (95, 255, 190))
+            self._sparks(nd["c"], nd["r"], 12, self.theme["good"], self.theme["accent"])
+            self.sfx.play("coin")
+            self._log(f"ROOTED [{nd['name']}] +{pts}" + (" (CRON STEALTH!)" if masked else ""), "good")
+            self._popup(nd["c"] - 5, nd["r"] - 3, f"ROOT +{pts}", self.theme["good"])
             nxt = self._first_reachable()
             if nxt is not None:
                 self.selected = nxt
 
-        if not self.auto_mode and int(self.score) > self.best:
-            self.best = int(self.score)
-
     def step(self, dt, download_done=False):
-        dt = min(dt, 0.05)
+        dt = min(0.05, max(0.0, float(dt)))
         self.t += dt
         self.border_flash = max(0.0, self.border_flash - dt)
+        self.dd_deny_t = max(0.0, self.dd_deny_t - dt)
         self.crash_timer = max(0.0, self.crash_timer - dt)
-        self.dd_cd = max(0.0, self.dd_cd - dt)
-        self.wd_stun = max(0.0, self.wd_stun - dt)
         self.shake_t = max(0.0, self.shake_t - dt)
-        if self.shake_t == 0:
+        if self.shake_t <= 0.0:
             self.shake_mag = 0.0
 
-        if self.hitstop_t > 0:
+        for k in list(self.deltas.keys()):
+            self.deltas[k][2] -= dt
+            if self.deltas[k][2] <= 0.0:
+                del self.deltas[k]
+
+        if self.show_help or self.state == "GAMEOVER":
+            return
+
+        if self.hitstop_t > 0.0:
             self.hitstop_t = max(0.0, self.hitstop_t - dt)
             return
 
+        self.dd_cd = max(0.0, self.dd_cd - dt)
+        self.wd_stun = max(0.0, self.wd_stun - dt)
+        self.radar_ang = (self.radar_ang + dt * 4.4) % (2.0 * math.pi)
+
         self.particles = [
             [p[0] + p[2] * dt, p[1] + p[3] * dt, p[2], p[3], p[4], p[5] - dt, p[6], p[7], p[8]]
-            for p in self.particles if p[5] - dt > 0 and 0 <= p[0] < self.w and 1 <= p[1] < self.h
+            for p in self.particles if p[5] - dt > 0.0 and self.ax0 <= p[0] <= self.ax1 and self.ay0 <= p[1] <= self.ay1
         ]
-        self.popups = [
-            [p[0], p[1] - dt * 1.15, p[2], p[3] - dt, p[4]]
-            for p in self.popups if p[3] - dt > 0
-        ]
+        self.popups = [[p[0], p[1] - dt * 1.1, p[2], p[3] - dt, p[4]] for p in self.popups if p[3] - dt > 0.0]
 
-        if self.crash_timer > 0:
-            return
-
-        # CRON green mask window rotation
+        # CRON Mask rotation with explicit expiry warning!
         if self.cron_node is not None:
+            prev_t = self.cron_t
             self.cron_t -= dt
-            if self.cron_t <= 0 or self.nodes[self.cron_node]["owned"]:
+            if prev_t > 1.2 >= self.cron_t and self.active_node == self.cron_node:
+                self._log(f"WARN: CRON mask on [{self.nodes[self.cron_node]['name']}] ending in 1.2s!", "warn")
+            if self.cron_t <= 0.0 or self.nodes[self.cron_node]["owned"]:
+                old_n = self.nodes[self.cron_node]["name"]
+                if self.active_node == self.cron_node and not self.nodes[self.cron_node]["owned"]:
+                    self._log(f"CRON expired on [{old_n}] — pipe now noisy!", "bad")
                 self.cron_node = None
                 self.cron_wait = 1.0
         else:
             self.cron_wait -= dt
-            if self.cron_wait <= 0:
-                unowned = [i for i in range(1, 6) if not self.nodes[i]["owned"]]
+            if self.cron_wait <= 0.0:
+                unowned = [i for i in range(1, len(self.nodes)) if not self.nodes[i]["owned"]]
                 if unowned:
                     reach = [i for i in unowned if self._is_reachable(i)]
                     self.cron_node = random.choice(reach if reach else unowned)
-                    self.cron_t = 4.8
+                    self.cron_t = 5.2
+                    self._log(f"CRON window opened on [{self.nodes[self.cron_node]['name']}] (5.2s)", "good")
 
         for nd in self.nodes:
             nd["oom_t"] = max(0.0, nd["oom_t"] - dt)
-            nd["noise"] = max(0.0, nd["noise"] - dt * 0.28)
+            nd["noise"] = max(0.0, nd["noise"] - dt * 0.25)
 
-        # Autopilot tactical AI
-        if self.auto_mode:
-            self.auto_think_t -= dt
-            if self.auto_think_t <= 0:
-                self.auto_think_t = 0.35
-                reach = [i for i in range(1, 6) if self._is_reachable(i)]
-                if reach:
-                    if self.cron_node in reach:
-                        best_i = self.cron_node
-                    else:
-                        best_i = max(
-                            reach,
-                            key=lambda i: math.hypot(self.nodes[i]["c"] - self.wd_x, (self.nodes[i]["r"] - self.wd_y) * 2.5),
-                        )
-                    self.selected = best_i
-                    self.active_node = best_i
-                    wd_dist = math.hypot((self.nodes[best_i]["c"] - self.wd_x) * 0.5, self.nodes[best_i]["r"] - self.wd_y)
-                    self.nice_mode = (self.cron_node != best_i) and (wd_dist < 11.0 or self.alert > 48.0)
-                    if (wd_dist < 7.5 or self.wd_to == best_i) and self.dd_cd <= 0 and self.cron_node != best_i:
-                        self._deploy_dd(False)
-
-        # Active exploit progression
-        cur_load = 0.12
+        # Active exploit pipe progression
+        cur_load = 0.14
         if self.active_node is not None:
             nd = self.nodes[self.active_node]
             if nd["owned"]:
                 self.active_node = None
+                self.trace_rate = -11.5
             else:
                 masked = (self.cron_node == self.active_node)
-                diff = 1.65 if self.active_node == 5 else (1.18 if self.active_node in (3, 4) else 0.88)
-                spd = 0.44 / diff
+                diff = 1.65 if self.active_node == self.vault_idx else (1.15 if self.active_node >= len(self.nodes) - 3 else 0.88)
+                spd = 0.45 / diff
                 if masked:
-                    spd *= 1.70
+                    spd *= 1.75
                 elif self.nice_mode:
-                    spd *= 0.62
+                    spd *= 0.64
                 nd["prog"] = min(1.0, nd["prog"] + spd * dt)
                 if masked:
                     cur_load = 0.28
+                    self.trace_rate = 0.0
                     nd["noise"] = max(0.0, nd["noise"] - dt * 0.4)
                 else:
                     noise_rate = 0.22 if self.nice_mode else 0.72
                     alert_rate = 4.0 if self.nice_mode else 12.5
+                    self.trace_rate = alert_rate
                     nd["noise"] = min(1.0, nd["noise"] + noise_rate * dt)
                     self.alert = min(100.0, self.alert + alert_rate * dt)
-                    cur_load = 0.45 if self.nice_mode else 0.92
-                if random.random() < 0.28:
-                    col = (75, 255, 145) if masked else ((85, 225, 255) if self.nice_mode else (255, 205, 75))
-                    self._sparks(nd["c"], nd["r"], 1, col, (30, 50, 85))
+                    cur_load = 0.46 if self.nice_mode else 0.92
+                if random.random() < 0.24:
+                    col = self.theme["good"] if masked else (self.theme["accent"] if self.nice_mode else self.theme["warn"])
+                    self._sparks(nd["c"], nd["r"], 1, col, self.theme["border"])
                 if nd["prog"] >= 1.0:
                     self._crack_node(self.active_node)
         else:
-            self.alert = max(0.0, self.alert - dt * 11.5)
+            if self.alert < 99.9:
+                self.trace_rate = -11.5 if self.alert > 0.1 else 0.0
+                self.alert = max(0.0, self.alert - dt * 11.5)
 
-        # WATCHDOG movement along graph edges
-        if self.wd_stun <= 0:
-            wd_spd = 0.52 + self.sector * 0.08 + (self.alert * 0.004)
+        # WATCHDOG Daemon patrolling edges
+        if self.wd_stun <= 0.0:
+            wd_spd = 0.48 + self.sector * 0.07 + (self.alert * 0.0035)
             self.wd_prog += dt * wd_spd
             if self.wd_prog >= 1.0:
                 self.wd_prog = 0.0
                 arrived = self.wd_to
                 self.wd_from = arrived
-                if self.nodes[arrived]["oom_t"] > 0:
-                    self.wd_stun = 3.8
+                if self.nodes[arrived]["oom_t"] > 0.0:
+                    self.wd_stun = 4.0
                     self.nodes[arrived]["oom_t"] = 0.0
-                    self.score += 85
+                    self.score += 100
+                    self.best = max(self.best, int(self.score))
+                    self._set_delta("score", "+100", self.theme["accent2"])
                     self.hitstop_t = 0.042
                     self._shake(0.18, 1.0)
                     self.border_flash = 0.18
                     self.border_flash_col = 135
-                    self._sparks(self.nodes[arrived]["c"], self.nodes[arrived]["r"], 14, (235, 150, 255), (125, 35, 205))
-                    self.last_event = f"WATCHDOG CAUGHT IN OOM TRAP AT [{self.nodes[arrived]['name']}] +85!"
-                    if not self.auto_mode:
-                        self.sfx.play("boost")
-                        self._popup(self.nodes[arrived]["c"] - 4, max(1.1, self.nodes[arrived]["r"] - 1), "WD OOM +85!", (225, 140, 255))
+                    self._sparks(self.nodes[arrived]["c"], self.nodes[arrived]["r"], 14, self.theme["accent2"], self.theme["accent"])
+                    self.sfx.play("boost")
+                    self._log(f"WATCHDOG caught in OOM trap at [{self.nodes[arrived]['name']}] +100!", "accent2")
+                    self._popup(self.nodes[arrived]["c"] - 5, self.nodes[arrived]["r"] - 3, "WD OOM +100!", self.theme["accent2"])
                 elif self.active_node == arrived and self.cron_node != arrived:
                     self.active_node = None
                     self.ghost_streak = 0
                     self.nodes[arrived]["prog"] = max(0.0, self.nodes[arrived]["prog"] - 0.35)
-                    self.alert = min(100.0, self.alert + (18.0 if self.auto_mode else 34.0))
+                    self.alert = min(100.0, self.alert + 32.0)
                     self.hitstop_t = 0.048
                     self._shake(0.24, 1.35)
                     self.border_flash = 0.24
                     self.border_flash_col = 196
-                    self._sparks(self.nodes[arrived]["c"], self.nodes[arrived]["r"], 14, (255, 215, 155), (255, 35, 65))
-                    self.last_event = f"!! SIGKILL INTERCEPT AT [{self.nodes[arrived]['name']}] — TRACE SPIKED !!"
-                    if not self.auto_mode:
-                        self.sfx.play("deflect")
-                        self._popup(self.nodes[arrived]["c"] - 4, max(1.1, self.nodes[arrived]["r"] - 1), "SIGKILL HIT!", (255, 85, 105))
+                    self._sparks(self.nodes[arrived]["c"], self.nodes[arrived]["r"], 14, self.theme["gold"], self.theme["bad"])
+                    self.sfx.play("deflect")
+                    self._set_delta("trace", "+32%", self.theme["bad"])
+                    self._log(f"SIGKILL INTERCEPT at [{self.nodes[arrived]['name']}]! TRACE +32%!", "bad")
+                    self._popup(self.nodes[arrived]["c"] - 6, self.nodes[arrived]["r"] - 3, "SIGKILL +32%!", self.theme["bad"])
                 self.wd_to = self._pick_wd_target(arrived)
 
         nf = self.nodes[self.wd_from]
@@ -472,353 +819,521 @@ class Game:
         self.wd_x = nf["c"] + (nt["c"] - nf["c"]) * self.wd_prog
         self.wd_y = nf["r"] + (nt["r"] - nf["r"]) * self.wd_prog
 
+        # Full-width CPU Sparkline history (never truncated at 64!)
         self.hist_t += dt
-        if self.hist_t >= 0.09:
+        if self.hist_t >= 0.08:
             self.hist_t = 0.0
-            jitter = random.uniform(-0.08, 0.08)
-            val = max(0.05, min(1.0, cur_load + self.alert * 0.004 + jitter))
+            val = max(0.05, min(1.0, cur_load + self.alert * 0.004 + random.uniform(-0.07, 0.07)))
             self.cpu_hist.append(val)
-            if len(self.cpu_hist) > 64:
-                self.cpu_hist.pop(0)
+            max_len = max(260, self.w)
+            if len(self.cpu_hist) > max_len:
+                del self.cpu_hist[: len(self.cpu_hist) - max_len]
 
         if self.alert >= 99.9:
-            if self.auto_mode:
-                self.alert = 30.0
-            else:
-                self.best = max(self.best, int(self.score))
-                self.crash_timer = 0.55
-                self.sfx.play("crash")
-                self.border_flash = 0.30
-                self.border_flash_col = 196
-                if download_done:
-                    self.crashed_after_done = True
-                self._reset_run()
-
-        if not self.auto_mode and int(self.score) > self.best:
-            self.best = int(self.score)
+            self.best = max(self.best, int(self.score))
+            self.state = "GAMEOVER"
+            self.crash_timer = 0.55
+            self.border_flash = 0.30
+            self.border_flash_col = 196
+            self.sfx.play("crash")
+            self._log("TRACE HIT 100% — SIGKILL: CONNECTION TERMINATED!", "bad")
 
     def render(self, use_color):
         w, h = self.w, self.h
-        has_console = h >= 12
-        card_mode = h >= 11
-        chars = [[" "] * w for _ in range(h)]
-        fgs = [[None] * w for _ in range(h)]
-        alert_tint = int((self.alert / 100.0) * 16)
-        bgs = [
-            [[9, 12, 18] if r == 0 else [_clamp(6 + alert_tint), 10, 15 + min(10, r // 2)] for _ in range(w)]
-            for r in range(h)
-        ]
+        th = self.theme
+        ch_rows = [r[:] for r in self._bg_ch]
+        fg_rows = [r[:] for r in self._bg_fg]
+        bg_rows = [r[:] for r in self._bg_bg]
 
-        sh_x = int(round(random.uniform(-self.shake_mag, self.shake_mag))) if self.shake_t > 0 else 0
-        sh_y = int(round(random.uniform(-0.5 * self.shake_mag, 0.5 * self.shake_mag))) if self.shake_t > 0 else 0
+        ax0, ax1, ay0, ay1 = self.ax0, self.ax1, self.ay0, self.ay1
+        sh_x = int(round(random.uniform(-self.shake_mag, self.shake_mag))) if self.shake_t > 0.0 else 0
+        sh_y = int(round(random.uniform(-0.5 * self.shake_mag, 0.5 * self.shake_mag))) if self.shake_t > 0.0 else 0
 
-        def add_glow(r0, c0, rgb, rad_r, rad_c, strength=1.0):
+        def put_map(r, c, ch, fg, bg_ov=None):
+            rr = r + sh_y
+            cc = c + sh_x
+            if ay0 <= rr <= ay1 and ax0 <= cc <= ax1:
+                ch_rows[rr][cc] = ch
+                fg_rows[rr][cc] = fg
+                if bg_ov is not None:
+                    bg_rows[rr][cc] = bg_ov
+
+        def put_map_str(r, c, s, fg, bg_ov=None):
+            rr = r + sh_y
+            if not (ay0 <= rr <= ay1):
+                return
+            cr = ch_rows[rr]
+            fr = fg_rows[rr]
+            br = bg_rows[rr]
+            bc = c + sh_x
+            for i, ch in enumerate(s):
+                cc = bc + i
+                if ax0 <= cc <= ax1:
+                    cr[cc] = ch
+                    fr[cc] = fg
+                    if bg_ov is not None:
+                        br[cc] = bg_ov
+
+        def put_ui(r, c, s, fg, bg_ov=None):
+            if not (0 <= r < h):
+                return
+            cr = ch_rows[r]
+            fr = fg_rows[r]
+            br = bg_rows[r]
+            for i, ch in enumerate(s):
+                cc = c + i
+                if 0 <= cc < w:
+                    cr[cc] = ch
+                    fr[cc] = fg
+                    if bg_ov is not None:
+                        br[cc] = bg_ov
+
+        def stamp_glow(r0, c0, rgb, rad_r, rad_c, strength=0.28):
             if not use_color:
                 return
-            r0 += sh_y
-            c0 += sh_x
-            r_min, r_max = max(1, r0 - rad_r), min(h - 1, r0 + rad_r)
-            c_min, c_max = max(0, c0 - rad_c), min(w - 1, c0 + rad_c)
-            rr_s, rc_s = max(1.0, float(rad_r)), max(1.0, float(rad_c))
+            rr0 = r0 + sh_y
+            cc0 = c0 + sh_x
+            r_min = max(ay0, rr0 - rad_r)
+            r_max = min(ay1, rr0 + rad_r)
+            c_min = max(ax0, cc0 - rad_c)
+            c_max = min(ax1, cc0 + rad_c)
+            inv_r2 = 1.0 / max(1.0, float(rad_r * rad_r))
+            inv_c2 = 1.0 / max(1.0, float(rad_c * rad_c))
             for rr in range(r_min, r_max + 1):
-                dr = (rr - r0) / rr_s
+                dr2 = (rr - rr0) * (rr - rr0) * inv_r2
+                br = bg_rows[rr]
                 for cc in range(c_min, c_max + 1):
-                    dc = (cc - c0) / rc_s
-                    d = math.sqrt(dr * dr + dc * dc)
-                    if d < 1.0:
-                        f = (1.0 - d) * (1.0 - d) * strength
-                        bg = bgs[rr][cc]
-                        bg[0] = _clamp(bg[0] + rgb[0] * f)
-                        bg[1] = _clamp(bg[1] + rgb[1] * f)
-                        bg[2] = _clamp(bg[2] + rgb[2] * f)
-
-        def put(r, c, ch, fg, shake=True):
-            if shake:
-                r += sh_y
-                c += sh_x
-            if 0 <= r < h and 0 <= c < w:
-                chars[r][c] = ch
-                fgs[r][c] = fg
-
-        def put_str(r, c, s, fg, shake=True):
-            for i, ch in enumerate(s):
-                put(r, c + i, ch, fg, shake=shake)
+                    d2 = dr2 + (cc - cc0) * (cc - cc0) * inv_c2
+                    if d2 < 1.0:
+                        br[cc] = _add_rgb(br[cc], rgb, (1.0 - d2) * strength)
 
         pulse = 0.5 + 0.5 * math.sin(self.t * 9.0)
 
-        # Draw network graph edges first (highlight active pipe AND WATCHDOG hunting wire!)
-        for u, v in self.edges:
+        # 1. Cached Network Edges with Live Packet Streams!
+        for (u, v), pts in self._edge_pts.items():
             nu, nv = self.nodes[u], self.nodes[v]
-            pts = self._bresenham(nu["c"], nu["r"], nv["c"], nv["r"])
             both_owned = nu["owned"] and nv["owned"]
-            is_pipe = (
-                self.active_node is not None
-                and ((u == self.active_node and nv["owned"]) or (v == self.active_node and nu["owned"]))
-            )
-            is_wd_wire = (
-                self.wd_stun <= 0
-                and ((u == self.wd_from and v == self.wd_to) or (v == self.wd_from and u == self.wd_to))
-            )
+            is_pipe = (self.active_node is not None and ((u == self.active_node and nv["owned"]) or (v == self.active_node and nu["owned"])))
+            is_wd_wire = (self.wd_stun <= 0.0 and ((u == self.wd_from and v == self.wd_to) or (v == self.wd_from and u == self.wd_to)))
             if is_pipe:
                 masked = (self.cron_node == self.active_node)
-                ecol = (75, 255, 145) if masked else ((75, 220, 255) if self.nice_mode else (255, 195, 65))
+                ecol = th["good"] if masked else (th["accent"] if self.nice_mode else th["warn"])
             elif is_wd_wire:
-                ecol = (225, 65, 95)
+                ecol = th["bad"]
             elif both_owned:
-                ecol = (40, 175, 130)
+                ecol = _lerp_rgb(th["border"], th["good"], 0.65)
             else:
-                ecol = (42, 56, 78)
+                ecol = _lerp_rgb(th["bg2"], th["border"], 0.72)
 
-            pkt_idx = int((self.t * 16.0) % max(1, len(pts)))
+            n_pts = max(1, len(pts))
+            p0 = int((self.t * 18.0) % n_pts)
+            p1 = (p0 + n_pts // 2) % n_pts
             for i, (lx, ly) in enumerate(pts):
-                if not (1 <= ly < h and 0 <= lx < w):
-                    continue
                 if i > 0:
                     dx = lx - pts[i - 1][0]
                     dy = ly - pts[i - 1][1]
                     ch = "─" if dy == 0 else ("│" if dx == 0 else ("╲" if (dx * dy > 0) else "╱"))
                 else:
                     ch = "─"
-                if is_pipe and (i == pkt_idx or i == (pkt_idx + len(pts) // 2) % len(pts)):
-                    put(ly, lx, "•", (255, 255, 255))
-                    add_glow(ly, lx, ecol, 1, 2, 0.34)
+                if is_pipe and (i == p0 or i == p1):
+                    put_map(ly, lx, "●", (255, 255, 255))
+                elif is_wd_wire and i == p0:
+                    put_map(ly, lx, "▸", th["gold"])
                 else:
-                    put(ly, lx, ch, ecol)
-                    if (is_pipe or is_wd_wire) and i % 3 == 0:
-                        add_glow(ly, lx, ecol, 1, 1, 0.16)
+                    put_map(ly, lx, ch, ecol)
 
-        # Sparks (drawn under host node cards so node labels stay razor-sharp!)
+        # 2. Rotating WATCHDOG Sweep Radar Beam (drawn under cards so cards stay crisp!)
+        wdr, wdc = int(round(self.wd_y)), int(round(self.wd_x))
+        if self.wd_stun <= 0.0:
+            radar_col = _lerp_rgb(th["bg2"], th["bad"], 0.55)
+            for step_r in range(2, 7):
+                rx = int(round(self.wd_x + math.cos(self.radar_ang) * step_r * 1.9))
+                ry = int(round(self.wd_y + math.sin(self.radar_ang) * step_r * 0.85))
+                put_map(ry, rx, "·" if step_r > 4 else "∘", radar_col)
+            for ai in range(12):
+                a = 2.0 * math.pi * ai / 12.0
+                put_map(int(round(self.wd_y + 2.8 * math.sin(a))), int(round(self.wd_x + 5.8 * math.cos(a))), "·", radar_col)
+
+        # 3. Sparks
         for px, py, _, _, ch, ttl, mttl, rgb0, rgb1 in self.particles:
-            frac = 1.0 - ttl / max(0.01, mttl)
-            put(int(round(py)), int(round(px)), ch, _lerp_rgb(rgb0, rgb1, frac))
+            put_map(int(round(py)), int(round(px)), ch, _lerp_rgb(rgb0, rgb1, 1.0 - ttl / max(0.01, mttl)))
 
-        # Draw Host Nodes (rich 3-row boxed cards when h >= 11, crisp badge when compact)
+        # 4. Crisp Host Node Cards (PROGRESS ALWAYS VISIBLE even during CRON & OOM!)
         for i, nd in enumerate(self.nodes):
             r, c = nd["r"], nd["c"]
             is_sel = (i == self.selected)
             is_act = (i == self.active_node)
             is_cron = (i == self.cron_node)
-            is_oom = (nd["oom_t"] > 0)
-            is_wd_target = (i == self.wd_to and self.wd_stun <= 0 and not nd["owned"])
+            is_oom = (nd["oom_t"] > 0.0)
+            is_wd_tgt = (i == self.wd_to and self.wd_stun <= 0.0)
             reach = self._is_reachable(i)
 
             if is_oom:
-                glow = (205, 85, 255)
-                col = (235, 160, 255)
+                col = th["accent2"]
             elif is_cron:
-                glow = (45, 255, 120)
-                col = (150, 255, 185)
+                col = th["good"]
             elif nd["owned"]:
-                glow = (45, 235, 165)
-                col = (110, 255, 200)
+                col = _lerp_rgb(th["good"], th["accent"], 0.35)
             elif is_act:
-                glow = (85, 220, 255) if self.nice_mode else (255, 190, 55)
-                col = (195, 245, 255) if self.nice_mode else (255, 235, 130)
+                col = th["accent"] if self.nice_mode else th["warn"]
             elif reach:
-                glow = (95, 165, 235)
-                col = (185, 215, 245)
+                col = th["accent"]
             else:
-                glow = (45, 55, 85)
-                col = (105, 120, 150)
+                col = th["muted"]
 
-            strength = (0.44 if is_cron or is_act or is_oom else 0.25) + (0.12 * pulse if is_sel or is_cron else 0.0)
-            add_glow(r, c, glow, 2 if card_mode else 1, 5 if card_mode else 4, strength)
+            card_bg = _lerp_rgb(th["bg"], th["panel"], 0.85 if is_sel else 0.55)
+            if is_cron or is_act or is_sel:
+                stamp_glow(r, c, col, 2, 7, 0.22 + (0.08 * pulse if is_sel else 0.0))
 
-            if is_oom:
-                tag = "OOM!"
-                tcol = (235, 135, 255)
-            elif is_cron:
-                tag = "CRON"
-                tcol = (85, 255, 145)
-            elif nd["owned"]:
-                tag = "ROOT"
-                tcol = (65, 225, 155)
-            elif nd["prog"] > 0.01:
-                filled = int(round(nd["prog"] * 5)) if card_mode else int(round(nd["prog"] * 4))
-                bars = 5 if card_mode else 4
-                tag = ("▓" * filled) + ("░" * (bars - filled))
-                tcol = (255, 215, 85) if not self.nice_mode else (95, 235, 255)
-            elif i == 5:
-                tag = "LOCK"
-                tcol = (255, 120, 95)
-            elif reach:
-                tag = "OPEN"
-                tcol = (145, 195, 245)
-            else:
-                tag = "----"
-                tcol = (75, 88, 112)
+            tl, tr, bl, br, hz, vt = ("╔", "╗", "╚", "╝", "═", "║") if is_sel else ("┌", "┐", "└", "┘", "─", "│")
+            bcol = th["gold"] if is_sel else col
 
-            if card_mode:
-                # 3-row boxed host node card: ┌─AUTH─┐ / │ ▓▓▓░ │ / └CRON──┘
-                bw = 9
-                x0 = max(0, min(w - bw, c - bw // 2))
-                tl, tr, bl, br, hz, vt = ("╔", "╗", "╚", "╝", "═", "║") if is_sel else ("┌", "┐", "└", "┘", "─", "│")
-                bcol = (255, 245, 135) if is_sel else col
-                nm = nd["name"][:5]
-                pl = (bw - 2 - len(nm)) // 2
-                pr = bw - 2 - len(nm) - pl
-                put_str(r - 1, x0, tl + hz * pl + nm + hz * pr + tr, bcol)
-                put_str(r - 1, x0 + 1 + pl, nm, (255, 255, 255) if is_sel else col)
-                mid_s = tag.center(bw - 2)[: bw - 2]
-                put(r, x0, vt, bcol)
-                put_str(r, x0 + 1, mid_s, tcol)
-                put(r, x0 + bw - 1, vt, bcol)
-                warn_mark = "!WD!" if is_wd_target else ("EXEC" if is_act else "")
-                if warn_mark:
-                    wl = (bw - 2 - len(warn_mark)) // 2
-                    wr = bw - 2 - len(warn_mark) - wl
-                    put_str(r + 1, x0, bl + hz * wl + warn_mark + hz * wr + br, bcol)
-                    put_str(r + 1, x0 + 1 + wl, warn_mark, (255, 85, 105) if is_wd_target else (255, 225, 95))
+            if self.big_cards:
+                # 15x5 detailed node card: title, ALWAYS-VISIBLE progress bar, status/timer row!
+                bw = 15
+                x0 = max(ax0, min(ax1 - bw + 1, c - bw // 2))
+                head = f"[{i + 1}] {nd['name']}"
+                top_s = tl + hz + head[: bw - 4] + hz * max(0, bw - 3 - len(head[: bw - 4])) + tr
+                put_map_str(r - 2, x0, top_s, bcol, bg_ov=card_bg)
+                put_map_str(r - 2, x0 + 2, head[: bw - 4], (255, 255, 255) if is_sel else col, bg_ov=card_bg)
+
+                # Line -1: Progress bar (NEVER hidden by CRON or OOM!)
+                if nd["owned"]:
+                    mid1 = " ROOT ACCESS "
+                    m1c = th["good"]
+                elif nd["prog"] > 0.005 or is_act:
+                    pct = int(round(nd["prog"] * 100))
+                    fl = int(round(nd["prog"] * 8))
+                    mid1 = f" {'▓' * fl}{'░' * (8 - fl)} {pct:2d}%"
+                    m1c = th["good"] if is_cron else (th["accent"] if self.nice_mode else th["warn"])
+                elif reach:
+                    mid1 = " [OPEN NODE] "
+                    m1c = th["accent"]
+                elif i == self.vault_idx:
+                    mid1 = " LOCKED VAULT"
+                    m1c = th["bad"]
                 else:
-                    put_str(r + 1, x0, bl + hz * (bw - 2) + br, bcol)
+                    mid1 = "   LOCKED    "
+                    m1c = th["muted"]
+                put_map_str(r - 1, x0, vt + mid1[: bw - 2].ljust(bw - 2) + vt, bcol, bg_ov=card_bg)
+                put_map_str(r - 1, x0 + 1, mid1[: bw - 2].ljust(bw - 2), m1c, bg_ov=card_bg)
+
+                # Line 0: Live countdown timers (CRON / OOM / NOISE)
+                if is_cron:
+                    mid2 = f" CRON {self.cron_t:3.1f}s !"
+                    m2c = th["good"]
+                elif is_oom:
+                    mid2 = f" OOM  {nd['oom_t']:3.1f}s !"
+                    m2c = th["accent2"]
+                elif nd["noise"] > 0.05:
+                    mid2 = f" NOISE {int(nd['noise'] * 100):3d}%  "
+                    m2c = th["warn"]
+                else:
+                    mid2 = " IDLE · SAFE " if not nd["owned"] else " PIVOT READY "
+                    m2c = th["muted"]
+                put_map_str(r, x0, vt + mid2[: bw - 2].ljust(bw - 2) + vt, bcol, bg_ov=card_bg)
+                put_map_str(r, x0 + 1, mid2[: bw - 2].ljust(bw - 2), m2c, bg_ov=card_bg)
+
+                # Line +1: Action / Watchdog threat strip
+                if is_wd_tgt:
+                    mid3 = " ! WD TARGET "
+                    m3c = th["bad"]
+                elif is_act:
+                    mid3 = " >> PIPING << "
+                    m3c = th["gold"]
+                elif is_sel:
+                    mid3 = " [Space]PIPE "
+                    m3c = th["gold"]
+                else:
+                    mid3 = "             "
+                    m3c = th["muted"]
+                put_map_str(r + 1, x0, vt + mid3[: bw - 2].ljust(bw - 2) + vt, bcol, bg_ov=card_bg)
+                put_map_str(r + 1, x0 + 1, mid3[: bw - 2].ljust(bw - 2), m3c, bg_ov=card_bg)
+
+                put_map_str(r + 2, x0, bl + hz * (bw - 2) + br, bcol, bg_ov=card_bg)
             else:
-                lbl = f"[{nd['name']}]"
-                if is_sel:
-                    lbl = f"▸{lbl}◂"
-                start_c = c - len(lbl) // 2
-                for k, ch in enumerate(lbl):
-                    ch_col = (255, 250, 145) if (is_sel and ch in ("▸", "◂")) else col
-                    put(r, start_c + k, ch, ch_col)
-                sub_r = r + 1 if r < h - 1 else r - 1
-                sub_tag = "!WD!" if (is_wd_target and not is_cron and nd["prog"] < 0.01) else tag
-                sub_col = (255, 80, 100) if sub_tag == "!WD!" else tcol
-                sc = c - len(sub_tag) // 2
-                put_str(sub_r, sc, sub_tag, sub_col)
+                # Compact 11x3 card (still shows progress + CRON/OOM countdown simultaneously!)
+                bw = 11
+                x0 = max(ax0, min(ax1 - bw + 1, c - bw // 2))
+                head = f"{i + 1}:{nd['name'][:5]}"
+                put_map_str(r - 1, x0, tl + head.center(bw - 2, hz) + tr, bcol, bg_ov=card_bg)
+                if nd["owned"]:
+                    m_s = "  ROOT   "
+                    mc = th["good"]
+                elif nd["prog"] > 0.005 or is_act:
+                    fl = int(round(nd["prog"] * 5))
+                    m_s = f"{'▓' * fl}{'░' * (5 - fl)} {int(nd['prog'] * 100):2d}%"
+                    mc = th["good"] if is_cron else (th["accent"] if self.nice_mode else th["warn"])
+                else:
+                    m_s = "  OPEN   " if reach else "  LOCK   "
+                    mc = th["accent"] if reach else th["muted"]
+                put_map_str(r, x0, vt + m_s[: bw - 2].ljust(bw - 2) + vt, bcol, bg_ov=card_bg)
+                put_map_str(r, x0 + 1, m_s[: bw - 2].ljust(bw - 2), mc, bg_ov=card_bg)
+                ft = f"CRON{self.cron_t:.0f}s" if is_cron else (f"OOM{nd['oom_t']:.0f}s" if is_oom else ("!WD!" if is_wd_tgt else ""))
+                put_map_str(r + 1, x0, bl + ft.center(bw - 2, hz) + br, th["bad"] if is_wd_tgt else bcol, bg_ov=card_bg)
 
-        # Draw Roaming Crimson WATCHDOG Daemon
-        wdr, wdc = int(round(self.wd_y)), int(round(self.wd_x))
-        if self.wd_stun > 0:
-            add_glow(wdr, wdc, (195, 85, 255), 2, 4, 0.45)
-            put_str(wdr, wdc - 1, "✕ZZ", (235, 165, 255))
+        # 5. Roaming WATCHDOG Daemon (offset onto top-right rim if perched right on a node card!)
+        wd_draw_r, wd_draw_c = wdr, wdc
+        if self.wd_prog < 0.16 or self.wd_prog > 0.84:
+            wd_draw_r = max(ay0, wdr - (2 if self.big_cards else 1))
+            wd_draw_c = min(ax1 - 3, wdc + (6 if self.big_cards else 4))
+        if self.wd_stun > 0.0:
+            stamp_glow(wd_draw_r, wd_draw_c, th["accent2"], 2, 4, 0.34)
+            put_map_str(wd_draw_r, wd_draw_c - 2, f"✕ZZ{self.wd_stun:.0f}", th["accent2"])
         else:
-            add_glow(wdr, wdc, (255, 35, 65), 2, 4, 0.48 + 0.16 * pulse)
-            for k, ch in enumerate("◈WD"):
-                put(wdr, wdc - 1 + k, ch, (255, 235, 150) if k == 0 else (255, 65, 95))
+            stamp_glow(wd_draw_r, wd_draw_c, th["bad"], 2, 4, 0.40 + 0.12 * pulse)
+            put_map_str(wd_draw_r, wd_draw_c - 2, "◈[WD]", th["bad"], bg_ov=_lerp_rgb(th["bg"], th["bad"], 0.25))
 
-        # Tall-mode Live Kernel Pipe & Daemon Console (bottom 3 playfield rows when h >= 12)
-        if has_console:
-            cr = h - 3
-            put_str(cr, 0, "─" * w, (45, 62, 92), shake=False)
+        # 6. Popups
+        for px, py, txt, ttl, rgb in self.popups:
+            ri = max(ay0, min(ay1, int(round(py))))
+            ci = max(ax0, min(ax1 - len(txt), int(round(px))))
+            put_map_str(ri, ci, txt, _lerp_rgb(th["muted"], rgb, min(1.0, ttl * 2.0)))
+
+        # Row 0 Top HUD (with live TRACE trend rate!)
+        al_i = int(round(self.alert))
+        al_col = th["bad"] if al_i >= 70 else (th["warn"] if al_i >= 40 else th["good"])
+        tr_arrow = f"▲+{self.trace_rate:.1f}/s" if self.trace_rate > 0.1 else (f"▼{self.trace_rate:.1f}/s" if self.trace_rate < -0.1 else "─0.0/s")
+        tr_d = self.deltas.get("trace")
+        mode_s = "NICE -n 19" if self.nice_mode else "RAW BRUTE"
+        dd_s = "DD:READY" if self.dd_cd <= 0.05 else f"DD:{self.dd_cd:.1f}s"
+        left_h = f"TRACE {al_i:3d}% {tr_arrow}" + (f" {tr_d[0]}" if tr_d else "")
+        put_ui(0, 1, left_h, al_col)
+        c_pos = 1 + len(left_h) + 2
+        put_ui(0, c_pos, f"[{mode_s}]", th["accent"] if self.nice_mode else th["warn"])
+        c_pos += len(mode_s) + 4
+        put_ui(0, c_pos, f"[{dd_s}]", th["bad"] if self.dd_deny_t > 0.0 else (th["accent2"] if self.dd_cd <= 0.05 else th["muted"]))
+        c_pos += len(dd_s) + 4
+        put_ui(0, c_pos, f"GHOST x{max(1, self.ghost_streak)}", th["good"] if self.ghost_streak >= 2 else th["muted"])
+
+        right_h = f"SECTOR {self.sector} ({len(self.nodes)} NODES) · SCORE {int(self.score):06d} · BEST {self.best:06d}"
+        put_ui(0, max(c_pos + 12, w - len(right_h) - 1), right_h, th["gold"])
+
+        # Bottom-Left Exploit Pipe Visualizer (wide & tall)
+        if self.has_pipe_panel:
+            pr = ay1 + 3
+            pw = self.aw - 2
             if self.active_node is not None:
                 an = self.nodes[self.active_node]
-                filt = " | cron-mask" if self.cron_node == self.active_node else (" | nice -n 19" if self.nice_mode else " | raw-brute")
-                pipe_cmd = f" $ exploit{filt} -> [{an['name']}] ({int(an['prog'] * 100):3d}%)"
-                pcol = (95, 255, 155) if self.cron_node == self.active_node else ((95, 230, 255) if self.nice_mode else (255, 215, 85))
+                masked = (self.cron_node == self.active_node)
+                filt = "cron-mask (0% TRACE)" if masked else ("nice -n 19 (+4%/s)" if self.nice_mode else "raw-brute (+12.5%/s)")
+                bw = max(12, min(28, pw - 42))
+                fl = int(round(an["prog"] * bw))
+                pcol = th["good"] if masked else (th["accent"] if self.nice_mode else th["warn"])
+                put_ui(pr, ax0 + 1, f"$ ssh-pivot [GW] ══▸ [{an['name']}]  │  {filt}"[:pw], pcol)
+                put_ui(pr + 1, ax0 + 1, f"  PAYLOAD [{'█' * fl}{'░' * (bw - fl)}] {int(an['prog']*100):3d}%  │  NOISE {int(an['noise']*100):3d}%"[:pw], pcol)
+                # Animated hex stream
+                off = int(self.t * 10) % len(_HEX_TOKENS)
+                hx = " ".join(_HEX_TOKENS[(off + k) % len(_HEX_TOKENS)] for k in range(14))
+                put_ui(pr + 3, ax0 + 1, f"  STREAM  > {hx}"[:pw], th["muted"])
+                put_ui(pr + 4, ax0 + 1, "  [Space] Detach to cool TRACE  ·  [z/e] Toggle NICE  ·  [x/c] DD-Trap"[:pw], th["accent"])
             else:
                 sn = self.nodes[self.selected]
-                pipe_cmd = f" $ idle · cursor=[{sn['name']}] · press [Space] to pipe exploit"
-                pcol = (140, 175, 215)
-            put_str(cr + 1, 0, pipe_cmd[: w - 1], pcol, shake=False)
+                st_str = "OWNED (ROOT)" if sn["owned"] else ("OPEN — READY TO PIPE" if self._is_reachable(self.selected) else "LOCKED — ROOT ADJACENT FIRST")
+                put_ui(pr, ax0 + 1, f"$ idle · cursor=[{self.selected + 1}] {sn['name']} ({st_str})"[:pw], th["accent"])
+                put_ui(pr + 1, ax0 + 1, f"  TRACE COOLING: {al_i:3d}% ({tr_arrow})  ·  VAULT: [{self.vault_idx + 1}] {self.nodes[self.vault_idx]['name']}"[:pw], th["good"] if al_i < 40 else th["warn"])
+                route_s = " ──▸ ".join(f"[{nd['idx'] + 1}]{nd['name']}" for nd in self.nodes[:6])
+                put_ui(pr + 2, ax0 + 1, f"  TOPOLOGY: {route_s}"[:pw], th["border"])
+                put_ui(pr + 3, ax0 + 1, "  [↑↓←→/1-9] Select Node  ·  [Space] Pipe Exploit  ·  [x/c] Arm DD OOM-Trap"[:pw], th["muted"])
 
-            wd_st = (
-                f"WD:OOM({self.wd_stun:.1f}s)"
-                if self.wd_stun > 0
-                else f"WD->{self.nodes[self.wd_to]['name']}"
-            )
-            ev_line = f" > {self.last_event}"
-            avail = max(12, w - len(wd_st) - 3)
-            put_str(cr + 2, 0, ev_line[:avail], (165, 195, 225), shake=False)
-            put_str(cr + 2, max(avail + 1, w - len(wd_st) - 1), wd_st, (225, 140, 255) if self.wd_stun > 0 else (255, 80, 105), shake=False)
-
-        # Popups & Crash Overlay
-        if self.crash_timer > 0:
-            msg = "!! SIGKILL: TRACED !!"
-            mc = max(1, (w - len(msg)) // 2)
-            mr = h // 2
-            add_glow(mr, w // 2, (255, 35, 65), 2, 10, 0.55)
-            put_str(mr, mc, msg, (255, 225, 225), shake=False)
-
-        for px, py, txt, ttl, rgb in self.popups:
-            ri = max(1, min(h - 1, int(round(py))))
-            ci = int(round(px))
-            col = _lerp_rgb((35, 42, 65), rgb, min(1.0, ttl * 2.1))
-            put_str(ri, ci, txt, col, shake=False)
-
-        # Row 0 HUD
-        al_i = int(round(self.alert))
-        mode_s = "NICE" if self.nice_mode else "RAW "
-        dd_s = "DD:OK" if self.dd_cd <= 0.05 else f"DD:{int(math.ceil(self.dd_cd))}s"
-        left_h = f"TRACE {al_i:3d}% · {mode_s} · {dd_s}"
-        al_col = (255, 65, 95) if al_i >= 70 else ((255, 205, 75) if al_i >= 40 else (90, 245, 165))
-        for i, ch in enumerate(left_h):
-            if i < 10:
-                col = al_col
-            elif i < 17:
-                col = (90, 235, 255) if self.nice_mode else (255, 190, 85)
+        # Right Live Process Tree & Intrusion Log (wide)
+        if self.wide:
+            sx = self.sx0 + 2
+            sw = w - sx - 2
+            put_ui(2, sx, "PID   PROCESS        STATE", th["gold"])
+            put_ui(3, sx, "1     systemd        [BLACK-ICE ONLINE]"[:sw], th["muted"])
+            wd_st = f"OOM STUN {self.wd_stun:.1f}s" if self.wd_stun > 0.0 else f"HUNT -> {self.nodes[self.wd_to]['name']}"
+            put_ui(4, sx, f"├─42  watchdogd      [{wd_st}]"[:sw], th["accent2"] if self.wd_stun > 0.0 else th["bad"])
+            cr_st = f"MASK {self.nodes[self.cron_node]['name']} {self.cron_t:.1f}s" if self.cron_node is not None else f"ROTATING {self.cron_wait:.1f}s"
+            put_ui(5, sx, f"├─88  crond          [{cr_st}]"[:sw], th["good"] if self.cron_node is not None else th["muted"])
+            if self.active_node is not None:
+                an = self.nodes[self.active_node]
+                ep_st = f"{an['name']} {int(an['prog']*100)}% {'NICE' if self.nice_mode else 'RAW'}"
+                ep_c = th["accent"] if self.nice_mode else th["warn"]
             else:
-                col = (215, 130, 255) if self.dd_cd <= 0.05 else (115, 125, 155)
-            put(0, 1 + i, ch, col, shake=False)
+                ep_st = "IDLE (COOLING)"
+                ep_c = th["muted"]
+            put_ui(6, sx, f"├─199 exploit_pipe   [{ep_st}]"[:sw], ep_c)
+            armed = [nd for nd in self.nodes if nd["oom_t"] > 0.0]
+            dd_st = f"{armed[0]['name']} {armed[0]['oom_t']:.1f}s" if armed else ("READY [x/c]" if self.dd_cd <= 0.05 else f"CD {self.dd_cd:.1f}s")
+            put_ui(7, sx, f"├─214 dd_oom_trap    [{dd_st}]"[:sw], th["accent2"] if armed or self.dd_cd <= 0.05 else th["muted"])
+            owned_cnt = sum(1 for nd in self.nodes if nd["owned"])
+            put_ui(8, sx, f"└─307 rootkit_pivot  [{owned_cnt}/{len(self.nodes)} NODES]"[:sw], th["good"])
 
-        right_h = f"AUTO · {int(self.score):04d}" if self.auto_mode else f"NET {self.sector} · {int(self.score):05d}"
-        rx = max(len(left_h) + 2, w - len(right_h) - 1)
-        put_str(0, rx, right_h, (255, 225, 95) if not self.auto_mode else (105, 205, 245), shake=False)
+            # Trace Gauge
+            tw = max(8, min(18, sw - 15))
+            tf = min(tw, int(round((self.alert / 100.0) * tw)))
+            put_ui(10, sx, f"TRACE [{'█' * tf}{'░' * (tw - tf)}] {al_i:3d}%"[:sw], al_col)
 
-        rows = []
-        for r in range(h):
-            if not use_color:
-                rows.append("".join(chars[r]))
-                continue
-            out, cur_fg, cur_bg = [], None, None
-            for c in range(w):
-                ch, fg, bg = chars[r][c], fgs[r][c], tuple(bgs[r][c])
-                if fg != cur_fg or bg != cur_bg:
-                    codes = []
-                    if bg != cur_bg:
-                        codes.append(f"48;2;{bg[0]};{bg[1]};{bg[2]}")
-                        cur_bg = bg
-                    if fg != cur_fg:
-                        codes.append("39" if fg is None else f"38;2;{fg[0]};{fg[1]};{fg[2]}")
-                        cur_fg = fg
-                    out.append(f"\x1b[{';'.join(codes)}m")
-                out.append(ch)
-            out.append("\x1b[0m")
-            rows.append("".join(out))
+            sec2 = 13 if h >= 30 else 11
+            if sec2 + 6 < h - 3:
+                put_ui(sec2, sx, "INTRUSION TELEMETRY", th["gold"])
+                put_ui(sec2 + 1, sx, f"SECTOR : {self.sector}  ·  VAULTS: {self.vaults}"[:sw], th["text"])
+                put_ui(sec2 + 2, sx, f"GHOST  : x{max(1, self.ghost_streak)} (MAX x{max(1, self.max_ghost)})"[:sw], th["good"])
+                sc_d = self.deltas.get("score")
+                put_ui(sec2 + 3, sx, (f"SCORE  : {int(self.score):06d}" + (f" {sc_d[0]}" if sc_d else ""))[:sw], th["gold"])
+                put_ui(sec2 + 4, sx, f"RATE   : TRACE {tr_arrow} · {mode_s}"[:sw], al_col)
+                put_ui(sec2 + 5, sx, "KEYS: [1-9]Node [Space]Pipe [z]Nice"[:sw], th["muted"])
 
-        # Bottom Row (index h): Live CPU Sparkline + CRON Green Mask Window Rail
-        cron_name = self.nodes[self.cron_node]["name"] if self.cron_node is not None else "WAIT"
-        cron_tag = f" CRON:{cron_name:<5s} "
-        spark_w = max(8, w - len(cron_tag) - 6)
+            log_top = 21 if h >= 30 else 17
+            if log_top < h - 3:
+                put_ui(log_top, sx, "INTRUSION LOG", th["gold"])
+                avail = max(1, (h - 2) - (log_top + 1))
+                for li, (ltxt, lcol) in enumerate(self.log_lines[:avail]):
+                    col = lcol if li == 0 else _lerp_rgb(th["muted"], lcol, max(0.35, 1.0 - li * 0.13))
+                    put_ui(log_top + 1 + li, sx, (("▸ " if li == 0 else "  ") + ltxt)[:sw], col)
+        else:
+            if self.log_lines:
+                ltxt, lcol = self.log_lines[0]
+                put_ui(h - 2, 1, f"▸ {ltxt}"[: w - 2], lcol)
+
+        # Row h-1: VISIBLE Full-Width CPU Sparkline + CRON Countdown Rail!
+        cron_tag = f" CRON:{self.nodes[self.cron_node]['name']} {self.cron_t:3.1f}s " if self.cron_node is not None else f" CRON:WAIT {self.cron_wait:3.1f}s "
+        prefix = " CPU:"
+        spark_w = max(8, w - len(prefix) - len(cron_tag))
         hist_slice = self.cpu_hist[-spark_w:]
         if len(hist_slice) < spark_w:
-            hist_slice = [0.1] * (spark_w - len(hist_slice)) + hist_slice
-        spark_str = "".join(_SPARK_BARS[min(7, max(0, int(v * 7.99)))] for v in hist_slice)
-        rail_text = f" CPU:{spark_str}{cron_tag}"
-        if len(rail_text) < w:
-            rail_text += "─" * (w - len(rail_text))
-        else:
-            rail_text = rail_text[:w]
+            hist_slice = [0.12] * (spark_w - len(hist_slice)) + hist_slice
+        put_ui(h - 1, 0, prefix, th["accent"])
+        cr_b = ch_rows[h - 1]
+        fr_b = fg_rows[h - 1]
+        for i, v in enumerate(hist_slice[:spark_w]):
+            c = len(prefix) + i
+            if c < w:
+                cr_b[c] = _SPARK_BARS[min(7, max(0, int(v * 7.99)))]
+                fr_b[c] = th["bad"] if v > 0.72 else (th["warn"] if v > 0.45 else th["good"])
+        cron_bg = _lerp_rgb(th["panel"], th["good"], 0.25) if self.cron_node is not None else th["panel"]
+        put_ui(h - 1, w - len(cron_tag), cron_tag, th["good"] if self.cron_node is not None else th["muted"], bg_ov=cron_bg)
 
+        # Overlays
+        if self.state == "GAMEOVER":
+            self._draw_gameover_overlay(ch_rows, fg_rows, bg_rows)
+        if self.show_help:
+            self._draw_help_overlay(ch_rows, fg_rows, bg_rows)
+
+        return self._encode_rows(ch_rows, fg_rows, bg_rows, use_color)
+
+    def _draw_box(self, ch_rows, fg_rows, bg_rows, r0, c0, bh, bw, title, border_col, fill_bg):
+        h, w = self.h, self.w
+        for r in range(r0, min(h, r0 + bh)):
+            for c in range(c0, min(w, c0 + bw)):
+                bg_rows[r][c] = fill_bg
+                ch_rows[r][c] = " "
+                fg_rows[r][c] = self.theme["text"]
+        for c in range(c0, min(w, c0 + bw)):
+            if 0 <= r0 < h:
+                ch_rows[r0][c] = "╔" if c == c0 else ("╗" if c == c0 + bw - 1 else "═")
+                fg_rows[r0][c] = border_col
+            rb = r0 + bh - 1
+            if 0 <= rb < h:
+                ch_rows[rb][c] = "╚" if c == c0 else ("╝" if c == c0 + bw - 1 else "═")
+                fg_rows[rb][c] = border_col
+        for r in range(r0 + 1, min(h, r0 + bh - 1)):
+            if 0 <= c0 < w:
+                ch_rows[r][c0] = "║"
+                fg_rows[r][c0] = border_col
+            if 0 <= c0 + bw - 1 < w:
+                ch_rows[r][c0 + bw - 1] = "║"
+                fg_rows[r][c0 + bw - 1] = border_col
+        if title:
+            t = f" {title} "
+            tc = c0 + max(1, (bw - len(t)) // 2)
+            for i, ch in enumerate(t):
+                if c0 < tc + i < c0 + bw - 1 and 0 <= r0 < h:
+                    ch_rows[r0][tc + i] = ch
+                    fg_rows[r0][tc + i] = self.theme["gold"]
+
+    def _put_box_line(self, ch_rows, fg_rows, r, c, txt, fg):
+        if not (0 <= r < self.h):
+            return
+        for i, ch in enumerate(txt):
+            cc = c + i
+            if 0 <= cc < self.w:
+                ch_rows[r][cc] = ch
+                fg_rows[r][cc] = fg
+
+    def _draw_gameover_overlay(self, ch_rows, fg_rows, bg_rows):
+        th = self.theme
+        bw = min(self.w - 4, 58)
+        bh = min(self.h - 4, 12)
+        c0 = max(1, (self.w - bw) // 2)
+        r0 = max(1, (self.h - bh) // 2)
+        self._draw_box(ch_rows, fg_rows, bg_rows, r0, c0, bh, bw, "SIGKILL // CONNECTION TERMINATED", th["bad"], th["panel"])
+        lines = [
+            ("Black-Ice TRACE reached 100% — rootkit session purged.", th["bad"]),
+            (f"Final Score : {int(self.score):06d}   (Best: {self.best:06d})", th["gold"]),
+            (f"Sector      : {self.sector}   Vaults Breached: {self.vaults}", th["text"]),
+            (f"Max Ghost   : x{max(1, self.max_ghost)} stealth multiplier", th["good"]),
+            ("", th["text"]),
+            ("Press [r] or [Space] to open a fresh intrusion tunnel!", th["accent"]),
+        ]
+        for i, (txt, col) in enumerate(lines):
+            if r0 + 2 + i < r0 + bh - 1:
+                self._put_box_line(ch_rows, fg_rows, r0 + 2 + i, c0 + 3, txt[: bw - 6], col)
+
+    def _draw_help_overlay(self, ch_rows, fg_rows, bg_rows):
+        th = self.theme
+        bw = min(self.w - 4, 72)
+        bh = min(self.h - 2, 17)
+        c0 = max(1, (self.w - bw) // 2)
+        r0 = max(1, (self.h - bh) // 2)
+        self._draw_box(ch_rows, fg_rows, bg_rows, r0, c0, bh, bw, "SIGKILL // BLACK-ICE INTRUSION LEGEND", th["accent"], th["panel"])
+        lines = [
+            ("GOAL: Pivot from [1] GW across OPEN nodes and breach VAULT!", th["gold"]),
+            ("CONTROLS:", th["accent"]),
+            ("  [Arrows/WASD/hjkl] 2D Node Select   [1-9] Direct Node Jump", th["text"]),
+            ("  [Space/Enter] Attach / Detach Exploit Pipe (Idle cools TRACE!)", th["text"]),
+            ("  [z/e/f] Toggle NICE -n 19 (quiet) vs RAW BRUTE (fast/loud)", th["text"]),
+            ("  [x/c] Deploy dd OOM-Trap (stuns WATCHDOG 4s)   [r] Restart", th["text"]),
+            ("TACTICS & SYMBOLS:", th["accent"]),
+            ("  CRON (Green) : 0% TRACE & 1.75x speed while countdown lasts!", th["good"]),
+            ("  ◈[WD]        : Crimson WATCHDOG hunts noisy pipes (+32% TRACE!)", th["bad"]),
+            ("  OOM (Violet) : Armed dd trap freezes WATCHDOG on arrival (+100)", th["accent2"]),
+            ("Press [?], [Esc], or [Space] to return to the mainframe.", th["muted"]),
+        ]
+        for i, (txt, col) in enumerate(lines):
+            if r0 + 2 + i < r0 + bh - 1:
+                self._put_box_line(ch_rows, fg_rows, r0 + 2 + i, c0 + 3, txt[: bw - 6], col)
+
+    def _encode_rows(self, ch_rows, fg_rows, bg_rows, use_color):
         if not use_color:
-            rows.append(rail_text)
-            return rows
-
-        cron_start = 5 + spark_w
-        out, cur_fg, cur_bg = [], None, None
-        for c in range(w):
-            ch = rail_text[c]
-            if c < 5:
-                fg, bg = (120, 155, 195), (9, 12, 20)
-            elif c < cron_start:
-                v = hist_slice[c - 5]
-                fg = _lerp_rgb((55, 225, 165), (255, 65, 95), v)
-                bg = (10, 14, 22)
-            elif c < cron_start + len(cron_tag):
-                if self.cron_node is not None:
-                    fg, bg = (130, 255, 165), (14, 42, 24)
-                else:
-                    fg, bg = (105, 120, 145), (12, 14, 22)
-            else:
-                fg, bg = (52, 70, 95), (9, 12, 20)
-            if fg != cur_fg or bg != cur_bg:
-                codes = []
-                if bg != cur_bg:
-                    codes.append(f"48;2;{bg[0]};{bg[1]};{bg[2]}")
-                    cur_bg = bg
-                if fg != cur_fg:
-                    codes.append(f"38;2;{fg[0]};{fg[1]};{fg[2]}")
-                    cur_fg = fg
-                out.append(f"\x1b[{';'.join(codes)}m")
-            out.append(ch)
-        out.append("\x1b[0m")
-        rows.append("".join(out))
-        return rows
+            return ["".join(r) for r in ch_rows]
+        w, h = self.w, self.h
+        cache = self._ansi_cache
+        if len(cache) > 8192:
+            cache.clear()
+        out_rows = []
+        for r in range(h):
+            cr = ch_rows[r]
+            fr = fg_rows[r]
+            br = bg_rows[r]
+            out = []
+            app = out.append
+            cur_fg = _SENTINEL
+            cur_bg = _SENTINEL
+            run_start = 0
+            for c in range(w):
+                fg = fr[c]
+                bg = br[c]
+                if fg is not cur_fg or bg is not cur_bg:
+                    if fg != cur_fg or bg != cur_bg:
+                        if c > run_start:
+                            app("".join(cr[run_start:c]))
+                        run_start = c
+                        key = (fg, bg)
+                        esc = cache.get(key)
+                        if esc is None:
+                            b0, b1, b2 = bg
+                            if fg is None:
+                                esc = f"\x1b[39;48;2;{b0};{b1};{b2}m"
+                            else:
+                                esc = f"\x1b[38;2;{fg[0]};{fg[1]};{fg[2]};48;2;{b0};{b1};{b2}m"
+                            cache[key] = esc
+                        app(esc)
+                        cur_fg = fg
+                        cur_bg = bg
+            if w > run_start:
+                app("".join(cr[run_start:w]))
+            app("\x1b[0m")
+            out_rows.append("".join(out))
+        return out_rows

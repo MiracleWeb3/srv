@@ -7,36 +7,88 @@ def _clamp(v):
     return 0 if v < 0 else (255 if v > 255 else int(v))
 
 
-def _lerp_rgb(c1, c2, t):
+def _rgb(c):
+    return (_clamp(c[0]), _clamp(c[1]), _clamp(c[2]))
+
+
+def _mix(c1, c2, t):
     t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
     return (
-        int(c1[0] + (c2[0] - c1[0]) * t),
-        int(c1[1] + (c2[1] - c1[1]) * t),
-        int(c1[2] + (c2[2] - c1[2]) * t),
+        _clamp(c1[0] + (c2[0] - c1[0]) * t),
+        _clamp(c1[1] + (c2[1] - c1[1]) * t),
+        _clamp(c1[2] + (c2[2] - c1[2]) * t),
     )
 
 
-SUSPECT_POOL = ["VANCE", "KIRA", "ORLOV", "SLOAN", "NORA", "KANE", "VERA", "COLE"]
-CRIME_POOL = ["VAULT HEIST", "LAB THEFT", "CIPHER LEAK", "DOCK MURDER", "SAFE CRACK"]
-TIME_POOL = ["20:00", "21:00", "22:00", "23:00"]
-LOC_POOL = ["DOCKS", "METRO", "LOUNGE", "HOTEL", "ROOF", "CAFE", "CLUB", "YARD"]
+DEFAULT_THEME = {
+    "key": "noir1949",
+    "name": "PRECINCT 14 · 1949",
+    "bg": (11, 11, 13),
+    "bg2": (18, 17, 21),
+    "panel": (23, 22, 26),
+    "border": (110, 96, 76),
+    "text": (242, 234, 218),
+    "muted": (142, 136, 130),
+    "accent": (242, 186, 86),
+    "accent2": (106, 212, 236),
+    "good": (86, 232, 146),
+    "warn": (248, 196, 78),
+    "bad": (244, 74, 92),
+    "gold": (254, 220, 112),
+}
+
+SUSPECT_POOL = [
+    ("VANCE",  "LOCKSMITH"),
+    ("KIRA",   "NIGHT NURSE"),
+    ("ORLOV",  "DOCK FOREMAN"),
+    ("SLOAN",  "JAZZ PIANIST"),
+    ("NORA",   "BOOKKEEPER"),
+    ("KANE",   "CAB DRIVER"),
+    ("VERA",   "ARCHIVIST"),
+    ("COLE",   "PAWNBROKER"),
+    ("MIRA",   "CHEMIST"),
+    ("ROOK",   "BELLHOP"),
+    ("VALE",   "PRESS AGENT"),
+    ("DUKE",   "SECURITY"),
+]
+
+CRIME_POOL = [
+    "VAULT HEIST",
+    "LAB THEFT",
+    "CIPHER LEAK",
+    "DOCK MURDER",
+    "SAFE CRACK",
+    "LEDGER ARSON",
+    "EMERALD LIFT",
+    "BLACKMAIL",
+]
+
+TIME_POOL = ["20:00", "21:00", "22:00", "23:00", "00:30"]
+LOC_POOL = ["DOCKS", "METRO", "LOUNGE", "HOTEL", "ROOF", "CAFE", "CLUB", "YARD", "DEPOT", "PIER 9"]
+
 FORENSIC_PAIRS = [
-    ("Burglar forced the lock!", "LOCK INTACT (KEY USED)"),
-    ("Cameras were dead all night!", "CCTV ONLINE AT CRIME"),
-    ("I never wore leather gloves!", "GLOVE FIBER AT SCENE"),
-    ("I left the building at 19:00!", "BADGE EXIT LOG: 23:30"),
+    ("The thief forced the brass lock!", "LOCK INTACT (MASTER KEY USED)"),
+    ("All hallway cameras were dead!",   "CCTV TAPE ACTIVE AT CRIME"),
+    ("I never owned leather gloves!",    "LEATHER FIBER FOUND AT SCENE"),
+    ("I clocked out early at 19:00!",    "GATE BADGE EXIT LOG: 23:45"),
+    ("I never touched that safe dial!",  "PARTIAL THUMBPRINT ON DIAL"),
+    ("The alley was bone-dry all night!","MUDDY BOOTPRINT MATCHES SHOE"),
+    ("I don't even smoke Turkish cigs!", "TURKISH ASH BY THE VAULT"),
+    ("I called home from a payphone!",   "SWITCHBOARD LOG: ZERO CALLS"),
 ]
 
 
 class Game:
+    V2_KEYS = True
     TITLE = "THE BUREAU OF ASH"
-    CONTROLS = "[←/→] Допрос · [↑/↓] Улики · [Space] Уличить · [m] Звук"
+    CONTROLS = "[←/→] Подозреваемый · [↑/↓] Улика · [1-3/4-7] Выбор · [Space/Enter] Уличить · [c] Совет · [r] Новое дело · [?] Легенда"
 
     def __init__(self, width, height, sfx):
         self.w = width
-        self.h = height  # dynamically scales 7..22 rows, 52..112 cols
+        self.h = height
         self.sfx = sfx
 
+        self.theme = dict(DEFAULT_THEME)
         self.case_num = 0
         self.solved = 0
         self.streak = 0
@@ -44,13 +96,15 @@ class Game:
         self.best = 0
         self.trust = 3
 
-        self.auto_mode = True
         self.ever_played = False
+        self.auto_mode = False
         self.last_input_t = 0.0
         self.crashed_after_done = False
         self.crash_timer = 0.0
         self.border_flash = 0.0
         self.border_flash_col = 214
+        self.show_help = False
+        self.log_lines = []
 
         self.t = 0.0
         self.ecg_phase = 0.0
@@ -58,34 +112,161 @@ class Game:
         self.shake_t = 0.0
         self.shake_mag = 0.0
         self.case_state = "INTERROGATE"  # INTERROGATE | SOLVED | LAWYER
-        self.state_t = 0.0
-        self.auto_step_t = 0.55
+        self.link_flash_t = 0.0
+        self.link_ok = False
 
         self.sel_suspect = 0
         self.sel_evid = 0
         self.show_hint = False
-        self.feedback = "[Space] CONTRADICT! Match lie & evidence"
-        self.feedback_rgb = (180, 195, 225)
+        self.feedback = "COMPARE ALIBIS WITH EVIDENCE · [Space/Enter] CONTRADICT!"
+        self.feedback_key = "accent"
         self.feedback_t = 0.0
+        self.delta_text = ""
+        self.delta_key = "gold"
+        self.delta_t = 0.0
 
         self.particles = []
         self.popups = []
-
         self.suspects = []
         self.evidence = []
         self.culprit_idx = 0
         self.crime_name = "VAULT HEIST"
         self.crime_time = "21:00"
+
+        self._bg_ch = []
+        self._bg_fg = []
+        self._bg_bg = []
+        self._ansi_fg = {}
+        self._ansi_bg = {}
+        self._pal = {}
+        self._rebuild_bg()
         self._generate_case()
 
-    def _generate_case(self):
+    def _log(self, msg, key="text"):
+        self.log_lines.append((msg, key))
+        if len(self.log_lines) > 8:
+            self.log_lines = self.log_lines[-8:]
+
+    def _flash_delta(self, msg, key):
+        self.delta_text = msg
+        self.delta_key = key
+        self.delta_t = 1.75
+
+    def set_theme(self, theme):
+        merged = dict(DEFAULT_THEME)
+        if isinstance(theme, dict):
+            for k, v in theme.items():
+                if isinstance(v, (tuple, list)) and len(v) == 3:
+                    merged[k] = _rgb(v)
+                else:
+                    merged[k] = v
+        self.theme = merged
+        self._rebuild_bg()
+
+    def resize(self, width, height):
+        self.w = width
+        self.h = height
+        self._rebuild_bg()
+        self.particles = [p for p in self.particles if 0 <= p[0] < self.w and 0 <= p[1] < self.h]
+
+    def _rebuild_bg(self):
+        th = self.theme
+        bg = _rgb(th["bg"])
+        bg2 = _rgb(th["bg2"])
+        panel = _rgb(th["panel"])
+        border = _rgb(th["border"])
+        text = _rgb(th["text"])
+        muted = _rgb(th["muted"])
+        accent = _rgb(th["accent"])
+        accent2 = _rgb(th["accent2"])
+        good = _rgb(th["good"])
+        warn = _rgb(th["warn"])
+        bad = _rgb(th["bad"])
+        gold = _rgb(th["gold"])
+
+        room_dark = _mix(bg, (0, 0, 0), 0.25)
+        lamp_glow = _mix(bg2, accent, 0.16)
+        dossier_bg = _mix(panel, (36, 30, 22), 0.35)
+        crt_bg = _mix(bg, (6, 22, 16), 0.55)
+        card_bg = _mix(panel, bg, 0.30)
+        card_sel = _mix(panel, accent2, 0.22)
+        claim_bg = _mix(panel, accent, 0.15)
+        panic_bg = _mix(panel, bad, 0.24)
+        slat_fg = _mix(bg2, border, 0.22)
+
+        self._pal = {
+            "bg": bg, "bg2": bg2, "panel": panel, "border": border,
+            "text": text, "muted": muted, "accent": accent, "accent2": accent2,
+            "good": good, "warn": warn, "bad": bad, "gold": gold,
+            "room_dark": room_dark, "lamp_glow": lamp_glow,
+            "dossier_bg": dossier_bg, "crt_bg": crt_bg,
+            "card_bg": card_bg, "card_sel": card_sel,
+            "claim_bg": claim_bg, "panic_bg": panic_bg,
+        }
+        self._ansi_fg.clear()
+        self._ansi_bg.clear()
+
+        w, h = self.w, self.h
+        ch = [[" "] * w for _ in range(h)]
+        fg = [[muted] * w for _ in range(h)]
+        bg_m = [[bg] * w for _ in range(h)]
+
+        wide = w >= 110
+        stage_w = int(w * 0.72) if wide else w
+        hud_x = stage_w if wide else w
+
+        # 1949 Noir Interrogation Room backdrop: warm lamp cone on left + venetian blind slats on right wall
+        lamp_cx = max(14, int(stage_w * 0.22))
+        for r in range(h):
+            for c in range(stage_w):
+                if r == 0:
+                    bg_m[r][c] = bg2
+                    continue
+                # Soft conical overhead lamp light around suspect chair
+                dx = (c - lamp_cx) / max(10.0, stage_w * 0.32)
+                dy = (r - 6.0) / max(8.0, h * 0.55)
+                cone = max(0.0, 1.0 - (dx * dx + dy * dy) * 0.75)
+                bg_m[r][c] = _mix(room_dark, lamp_glow, cone * 0.65)
+                # Subtle Venetian blind window only in upper-right empty wall (rows 3..4)
+                if 3 <= r <= 4 and stage_w - 22 <= c <= stage_w - 4:
+                    ch[r][c] = "─"
+                    fg[r][c] = slat_fg
+
+        # Right Command HUD panel
+        if wide and hud_x < w:
+            for r in range(h):
+                ch[r][hud_x] = "│"
+                fg[r][hud_x] = border
+                bg_m[r][hud_x] = panel
+                for c in range(hud_x + 1, w):
+                    bg_m[r][c] = bg2 if r == 0 else panel
+                    fg[r][c] = text
+            if h > 2:
+                for c in range(hud_x + 1, w):
+                    ch[2][c] = "─"
+                    fg[2][c] = border
+
+        self._bg_ch = ch
+        self._bg_fg = fg
+        self._bg_bg = bg_m
+
+    def _generate_case(self, reset_run=False):
+        if reset_run:
+            self.case_num = 0
+            self.solved = 0
+            self.streak = 0
+            self.score = 0.0
+            self.log_lines = []
+            self.delta_t = 0.0
+        self.particles = []
+        self.popups = []
         self.case_num += 1
         self.trust = 3
         self.case_state = "INTERROGATE"
-        self.state_t = 0.0
         self.show_hint = False
+        self.link_flash_t = 0.0
 
-        names = random.sample(SUSPECT_POOL, 3)
+        picked_s = random.sample(SUSPECT_POOL, 3)
         locs = random.sample(LOC_POOL, 3)
         self.crime_name = random.choice(CRIME_POOL)
         self.crime_time = random.choice(TIME_POOL)
@@ -97,51 +278,55 @@ class Game:
         ok_i = 0
 
         self.suspects = []
-        for idx, name in enumerate(names):
+        for idx, (name, role) in enumerate(picked_s):
             is_guilty = (idx == self.culprit_idx)
             if is_guilty:
-                claim_p1 = f"At {bad_loc} @ {self.crime_time}"
                 self.suspects.append({
                     "name": name,
+                    "role": role,
                     "guilty": True,
-                    "phase": 1,  # 1=alibi lie, 2=forensic lie, 3=confessed
-                    "claim_p1": claim_p1,
+                    "phase": 1,
+                    "claim_p1": f"I was at {bad_loc} @ {self.crime_time}.",
                     "claim_p2": panic_claim,
                     "tag_p1": "alibi",
                     "tag_p2": "forensic",
-                    "stress": 10.0,
-                    "target_stress": 10.0,
-                    "bpm": 72.0,
-                    "target_bpm": 72.0,
+                    "loc": bad_loc,
+                    "stress": 12.0,
+                    "target_stress": 12.0,
+                    "bpm": 74.0,
+                    "target_bpm": 74.0,
                     "sweat_y": 0.0,
                 })
             else:
                 loc = ok_locs[ok_i]
                 ok_i += 1
+                base_bpm = float(random.randint(68, 76))
                 self.suspects.append({
                     "name": name,
+                    "role": role,
                     "guilty": False,
                     "phase": 1,
-                    "claim_p1": f"At {loc} @ {self.crime_time}",
+                    "claim_p1": f"I was at {loc} @ {self.crime_time}.",
                     "claim_p2": "",
                     "tag_p1": None,
                     "tag_p2": None,
+                    "loc": loc,
                     "stress": 8.0,
                     "target_stress": 8.0,
-                    "bpm": float(random.randint(68, 76)),
-                    "target_bpm": 72.0,
+                    "bpm": base_bpm,
+                    "target_bpm": base_bpm,
                     "sweat_y": 0.0,
                 })
 
         self.evidence = [
-            {"text": f"{bad_loc} SHUT @ {self.crime_time}", "tag": "alibi", "kind": "ALIBI"},
-            {"text": f"{ok_locs[0]} OPEN @ {self.crime_time}", "tag": "ok0", "kind": "LOG  "},
-            {"text": f"{ok_locs[1]} OPEN @ {self.crime_time}", "tag": "ok1", "kind": "LOG  "},
-            {"text": forensic_ev, "tag": "forensic", "kind": "LAB  "},
+            {"text": f"{bad_loc} CLOSED @ {self.crime_time}", "tag": "alibi",    "kind": "ALIBI LOG", "loc": bad_loc},
+            {"text": f"{ok_locs[0]} OPEN @ {self.crime_time}", "tag": "ok0",      "kind": "ALIBI LOG", "loc": ok_locs[0]},
+            {"text": f"{ok_locs[1]} OPEN @ {self.crime_time}", "tag": "ok1",      "kind": "ALIBI LOG", "loc": ok_locs[1]},
+            {"text": forensic_ev,                              "tag": "forensic", "kind": "LAB REPORT", "loc": None},
         ]
         random.shuffle(self.evidence)
 
-        # Built-in solvability proof: unique contradiction for Phase 1 and Phase 2
+        # Solvability guarantee: exactly 1 Phase-1 contradiction & 1 Phase-2 contradiction
         p1_hits = [
             (si, ei)
             for si, s in enumerate(self.suspects)
@@ -158,84 +343,106 @@ class Game:
 
         self.sel_suspect = (self.culprit_idx + 1) % 3
         self.sel_evid = 0
-        self.feedback = "[Space] CONTRADICT! Match alibi & evid"
-        self.feedback_rgb = (175, 195, 225)
+        self.feedback = "SPOT THE FAKE ALIBI · PRESS [Space/Enter] TO CONTRADICT!"
+        self.feedback_key = "accent"
         self.feedback_t = 0.0
+        self._log(f"CASE #{self.case_num:02d}: {self.crime_name} @ {self.crime_time}", "gold")
 
     def _current_claim(self, s):
         if s["phase"] == 1:
             return s["claim_p1"], s["tag_p1"]
         if s["phase"] == 2:
             return s["claim_p2"], s["tag_p2"]
-        return "I DID IT! I CONFESS!", None
+        return "ALRIGHT! I DID IT! STOP THE TAPE!", None
 
-    def _sparks(self, x, y, count, rgb0, rgb1=(180, 35, 55)):
+    def _sparks(self, x, y, count, col0, col1):
         for _ in range(count):
-            ttl = random.uniform(0.18, 0.48)
+            ttl = random.uniform(0.18, 0.50)
             self.particles.append([
-                x + random.uniform(-1.2, 1.2),
-                y + random.uniform(-0.4, 0.4),
-                random.uniform(-15.0, 15.0),
-                random.uniform(-5.5, 5.5),
-                random.choice(["✦", "✧", "*", "·", "'"]),
+                x + random.uniform(-1.5, 1.5),
+                y + random.uniform(-0.5, 0.5),
+                random.uniform(-18.0, 18.0),
+                random.uniform(-6.5, 6.5),
+                random.choice(("✦", "✧", "*", "·", "'")),
                 ttl,
                 ttl,
-                rgb0,
-                rgb1,
+                col0,
+                col1,
             ])
 
-    def _popup(self, x, y, txt, rgb):
-        self.popups.append([float(x), float(y), txt, 1.05, rgb])
-
-    def _take_control(self):
-        self.last_input_t = time.monotonic()
-        if self.auto_mode:
-            self.auto_mode = False
-            self.ever_played = True
-            self.case_num = 0
-            self.solved = 0
-            self.streak = 0
-            self.score = 0.0
-            self.crash_timer = 0.0
-            self._generate_case()
+    def _popup(self, x, y, txt, key):
+        self.popups.append([float(x), float(y), txt, 1.20, key])
 
     def on_key(self, action):
-        self._take_control()
-        if self.crash_timer > 0:
+        self.ever_played = True
+        self.last_input_t = time.monotonic()
+
+        if action == "help":
+            self.show_help = not self.show_help
+            self.sfx.play("select")
             return
-        if self.case_state != "INTERROGATE":
-            if action in ("action", "slow"):
-                self._generate_case()
+        if self.show_help:
+            if action in ("esc", "space", "enter"):
+                self.show_help = False
                 self.sfx.play("select")
             return
+
+        if action == "restart":
+            self._generate_case(reset_run=True)
+            self.sfx.play("select")
+            return
+
+        if self.crash_timer > 0:
+            return
+
+        if self.case_state != "INTERROGATE":
+            if action in ("space", "enter", "action"):
+                reset_all = (self.case_state == "LAWYER")
+                self._generate_case(reset_run=reset_all)
+                self.sfx.play("select")
+            return
+
         if action == "left":
             self.sel_suspect = (self.sel_suspect - 1) % 3
             self.sfx.play("select")
         elif action == "right":
             self.sel_suspect = (self.sel_suspect + 1) % 3
             self.sfx.play("select")
-        elif action == "jump":
+        elif action in ("up", "jump"):
             self.sel_evid = (self.sel_evid - 1) % len(self.evidence)
             self.sfx.play("select")
         elif action == "down":
             self.sel_evid = (self.sel_evid + 1) % len(self.evidence)
             self.sfx.play("select")
+        elif action in ("1", "2", "3"):
+            self.sel_suspect = int(action) - 1
+            self.sfx.play("select")
+        elif action in ("4", "5", "6", "7"):
+            idx = int(action) - 4
+            if idx < len(self.evidence):
+                self.sel_evid = idx
+                self.sfx.play("select")
         elif action == "slow":
             self.show_hint = not self.show_hint
+            self._log("DETECTIVE NOTEBOOK " + ("OPENED" if self.show_hint else "CLOSED"), "accent2")
             self.sfx.play("select")
-        elif action == "action":
-            self._contradict(from_user=True)
+        elif action in ("space", "enter", "action"):
+            self._contradict()
 
-    def _contradict(self, from_user=False, download_done=False):
+    def _contradict(self):
         if self.case_state != "INTERROGATE":
             return
         s = self.suspects[self.sel_suspect]
         ev = self.evidence[self.sel_evid]
         _, req_tag = self._current_claim(s)
-        py_mid = max(2.0, min(self.h - 3.0, self.h * 0.35))
+        stage_w = int(self.w * 0.72) if self.w >= 110 else self.w
+        px_mid = stage_w * 0.35
+        py_mid = max(4.0, self.h * 0.38)
+        self.link_flash_t = 0.85
 
         if req_tag is not None and ev["tag"] == req_tag:
-            self.hitstop_t = 0.052
+            self.link_ok = True
+            self.hitstop_t = 0.05
             self.shake_t = 0.28
             self.shake_mag = 1.4
             if s["phase"] == 1:
@@ -244,74 +451,74 @@ class Game:
                 s["target_bpm"] = 124.0
                 s["bpm"] = 118.0
                 self.score += 100
-                self.border_flash = 0.28
+                self.best = max(self.best, int(self.score))
+                self.border_flash = 0.30
                 self.border_flash_col = 208
-                self._sparks(9.0, py_mid, 18, (255, 235, 130), (255, 75, 55))
-                self.feedback = ">> CONTRADICTION! ALIBI CRACKED! PRESS AGAIN! <<"
-                self.feedback_rgb = (255, 215, 95)
-                self.feedback_t = 1.8
-                if from_user:
-                    self.sfx.play("deflect")
-                    self._popup(20.0, py_mid, "CONTRADICT! 124 BPM!", (255, 200, 85))
+                self._sparks(px_mid, py_mid, 20, self._pal["gold"], self._pal["bad"])
+                self.feedback = f"ALIBI CRACKED! {s['name']} PANICS (124 BPM) -> HIT WITH LAB REPORT!"
+                self.feedback_key = "gold"
+                self.feedback_t = 2.0
+                self._flash_delta("+100 ALIBI CRACK!", "gold")
+                self._log(f"CRACKED {s['name']}'S ALIBI! PULSE -> 124 BPM", "warn")
+                self._popup(px_mid, py_mid, "CONTRADICTION! 124 BPM!", "gold")
+                self.sfx.play("deflect")
             else:
                 s["phase"] = 3
                 s["target_stress"] = 100.0
                 s["target_bpm"] = 135.0
                 s["bpm"] = 135.0
                 self.case_state = "SOLVED"
-                self.state_t = 0.0
                 self.solved += 1
                 self.streak = min(5, self.streak + 1) if self.trust == 3 else 1
                 bonus = (250 + self.trust * 50) * self.streak
                 self.score += bonus
-                if not self.auto_mode:
-                    self.best = max(self.best, int(self.score))
-                    self.sfx.play("win")
-                self.border_flash = 0.34
+                self.best = max(self.best, int(self.score))
+                self.border_flash = 0.36
                 self.border_flash_col = 226
-                self._sparks(9.0, py_mid, 24, (255, 245, 155), (105, 255, 175))
-                self.feedback = f">> CONFESSED! {s['name']} GUILTY! +{bonus} (x{self.streak}) <<"
-                self.feedback_rgb = (120, 255, 165)
-                self.feedback_t = 2.0
-                if from_user:
-                    self._popup(20.0, py_mid, f"BROKEN! 135 BPM +{bonus}", (125, 255, 170))
+                self._sparks(px_mid, py_mid, 26, self._pal["gold"], self._pal["good"])
+                self.feedback = f"CONFESSION! {s['name']} GUILTY! +{bonus} PTS (x{self.streak}) · [Space/Enter] NEXT CASE"
+                self.feedback_key = "good"
+                self.feedback_t = 2.4
+                self._flash_delta(f"+{bonus} CASE SOLVED!", "good")
+                self._log(f"{s['name']} CONFESSED (135 BPM)! +{bonus} PTS", "good")
+                self._popup(px_mid, py_mid, f"CONFESSED! +{bonus}", "good")
+                self.sfx.play("win")
         else:
+            self.link_ok = False
             self.trust -= 1
             self.streak = 0
-            self.hitstop_t = 0.045
+            self.hitstop_t = 0.04
             self.shake_t = 0.24
             self.shake_mag = 1.2
-            self.border_flash = 0.26
+            self.border_flash = 0.28
             self.border_flash_col = 196
-            self._sparks(24.0, py_mid + 1.0, 12, (255, 115, 120), (165, 25, 40))
-            if from_user:
-                self.sfx.play("crash")
+            self._sparks(px_mid, py_mid + 2.0, 12, self._pal["bad"], self._pal["warn"])
+            self.sfx.play("crash")
             if self.trust <= 0:
                 self.case_state = "LAWYER"
-                self.state_t = 0.0
-                self.feedback = "LAWYER CALLED! CASE DISMISSED · [Space] NEW CASE"
-                self.feedback_rgb = (255, 85, 105)
-                if not self.auto_mode:
-                    self.crash_timer = 0.45
-                    self.score = 0.0
-                    self.solved = 0
-                    if download_done:
-                        self.crashed_after_done = True
+                self.crash_timer = 0.35
+                self.feedback = "LAWYER WALKED IN! CASE DISMISSED · [Space/Enter] NEW INVESTIGATION"
+                self.feedback_key = "bad"
+                self._flash_delta("CASE DISMISSED!", "bad")
+                self._log(f"WRONG ACCUSATION ON {s['name']} -> LAWYER CALLED!", "bad")
             else:
-                self.feedback = f"NO CONTRADICTION! TRUST {self.trust}/3 LEFT"
-                self.feedback_rgb = (255, 105, 115)
-                self.feedback_t = 1.5
-                if from_user:
-                    self._popup(22.0, py_mid + 1.0, "FALSE LEAD! -1", (255, 85, 105))
+                self.feedback = f"NO CONTRADICTION AGAINST {s['name']}! TRUST {self.trust}/3 LEFT"
+                self.feedback_key = "bad"
+                self.feedback_t = 1.6
+                self._flash_delta(f"-1 TRUST ({self.trust}/3)", "bad")
+                self._log(f"MISSED: {s['name']} vs {ev['kind']} (-1 TRUST)", "bad")
+                self._popup(px_mid, py_mid + 1.0, "FALSE LEAD! -1", "bad")
 
     def step(self, dt, download_done=False):
-        dt = min(dt, 0.05)
+        dt = min(0.05, max(0.0, dt))
         self.t += dt
         self.border_flash = max(0.0, self.border_flash - dt)
         self.crash_timer = max(0.0, self.crash_timer - dt)
         self.feedback_t = max(0.0, self.feedback_t - dt)
+        self.delta_t = max(0.0, self.delta_t - dt)
+        self.link_flash_t = max(0.0, self.link_flash_t - dt)
         self.shake_t = max(0.0, self.shake_t - dt)
-        if self.shake_t == 0:
+        if self.shake_t == 0.0:
             self.shake_mag = 0.0
 
         if self.hitstop_t > 0:
@@ -327,80 +534,124 @@ class Game:
         cur_s = self.suspects[self.sel_suspect]
         self.ecg_phase = (self.ecg_phase + dt * (cur_s["bpm"] / 60.0)) % 100.0
 
-        self.particles = [
-            [p[0] + p[2] * dt, p[1] + p[3] * dt, p[2], p[3], p[4], p[5] - dt, p[6], p[7], p[8]]
-            for p in self.particles if p[5] - dt > 0 and 0 <= p[0] < self.w and 1 <= p[1] < self.h
-        ]
-        self.popups = [
-            [p[0], p[1] - dt * 0.85, p[2], p[3] - dt, p[4]]
-            for p in self.popups if p[3] - dt > 0
-        ]
+        if self.particles:
+            w, h = self.w, self.h
+            self.particles = [
+                [p[0] + p[2] * dt, p[1] + p[3] * dt, p[2], p[3], p[4], p[5] - dt, p[6], p[7], p[8]]
+                for p in self.particles if p[5] - dt > 0 and 0 <= p[0] < w and 0 <= p[1] < h
+            ]
+        if self.popups:
+            self.popups = [
+                [p[0], p[1] - dt * 1.1, p[2], p[3] - dt, p[4]]
+                for p in self.popups if p[3] - dt > 0
+            ]
 
-        if self.case_state != "INTERROGATE":
-            self.state_t += dt
-            if self.state_t >= 1.75:
-                self._generate_case()
-            return
-
-        if self.auto_mode:
-            self.auto_step_t -= dt
-            if self.auto_step_t <= 0:
-                self.auto_step_t = 0.50
-                if self.sel_suspect != self.culprit_idx:
-                    self.sel_suspect = (self.sel_suspect + 1) % 3
-                else:
-                    s = self.suspects[self.culprit_idx]
-                    _, req_tag = self._current_claim(s)
-                    if self.evidence[self.sel_evid]["tag"] != req_tag:
-                        self.sel_evid = (self.sel_evid + 1) % len(self.evidence)
-                    else:
-                        self._contradict(from_user=False, download_done=download_done)
-                        self.auto_step_t = 0.85
+    def _encode_rows(self, ch_buf, fg_buf, bg_buf, use_color):
+        if not use_color:
+            return ["".join(row) for row in ch_buf]
+        afg = self._ansi_fg
+        abg = self._ansi_bg
+        rows = []
+        for r in range(self.h):
+            rch = ch_buf[r]
+            rfg = fg_buf[r]
+            rbg = bg_buf[r]
+            out = []
+            cur_fg = None
+            cur_bg = None
+            for c in range(self.w):
+                fg = rfg[c]
+                bg = rbg[c]
+                if fg is not cur_fg or bg is not cur_bg:
+                    if fg != cur_fg and bg != cur_bg:
+                        s_fg = afg.get(fg)
+                        if s_fg is None:
+                            s_fg = f"38;2;{fg[0]};{fg[1]};{fg[2]}"
+                            afg[fg] = s_fg
+                        s_bg = abg.get(bg)
+                        if s_bg is None:
+                            s_bg = f"48;2;{bg[0]};{bg[1]};{bg[2]}"
+                            abg[bg] = s_bg
+                        out.append(f"\x1b[{s_fg};{s_bg}m")
+                    elif fg != cur_fg:
+                        s_fg = afg.get(fg)
+                        if s_fg is None:
+                            s_fg = f"38;2;{fg[0]};{fg[1]};{fg[2]}"
+                            afg[fg] = s_fg
+                        out.append(f"\x1b[{s_fg}m")
+                    elif bg != cur_bg:
+                        s_bg = abg.get(bg)
+                        if s_bg is None:
+                            s_bg = f"48;2;{bg[0]};{bg[1]};{bg[2]}"
+                            abg[bg] = s_bg
+                        out.append(f"\x1b[{s_bg}m")
+                    cur_fg = fg
+                    cur_bg = bg
+                out.append(rch[c])
+            out.append("\x1b[0m")
+            rows.append("".join(out))
+        if len(afg) > 512:
+            afg.clear()
+        if len(abg) > 512:
+            abg.clear()
+        return rows
 
     def render(self, use_color):
         w, h = self.w, self.h
-        chars = [[" "] * w for _ in range(h)]
-        fgs = [[None] * w for _ in range(h)]
-        bgs = [[[13, 10, 14] if r == 0 else [10, 9, 13 + (r % 2)] for _ in range(w)] for r in range(h)]
+        pal = self._pal
+        ch_buf = [row[:] for row in self._bg_ch]
+        fg_buf = [row[:] for row in self._bg_fg]
+        bg_buf = [row[:] for row in self._bg_bg]
 
         sh_x = int(round(random.uniform(-self.shake_mag, self.shake_mag))) if self.shake_t > 0 else 0
         sh_y = int(round(random.uniform(-0.5 * self.shake_mag, 0.5 * self.shake_mag))) if self.shake_t > 0 else 0
 
-        def add_glow(r0, c0, rgb, rad_r, rad_c, strength=1.0):
-            if not use_color:
-                return
-            r0 += sh_y
-            c0 += sh_x
-            r_min, r_max = max(1, r0 - rad_r), min(h - 2, r0 + rad_r)
-            c_min, c_max = max(0, c0 - rad_c), min(w - 1, c0 + rad_c)
-            rr_s, rc_s = max(1.0, float(rad_r)), max(1.0, float(rad_c))
-            for rr in range(r_min, r_max + 1):
-                dr = (rr - r0) / rr_s
-                for cc in range(c_min, c_max + 1):
-                    dc = (cc - c0) / rc_s
-                    d = math.sqrt(dr * dr + dc * dc)
-                    if d < 1.0:
-                        f = (1.0 - d) * (1.0 - d) * strength
-                        bg = bgs[rr][cc]
-                        bg[0] = _clamp(bg[0] + rgb[0] * f)
-                        bg[1] = _clamp(bg[1] + rgb[1] * f)
-                        bg[2] = _clamp(bg[2] + rgb[2] * f)
-
-        def put(r, c, ch, fg, shake=True, bg_override=None):
+        def put(r, c, ch, fg, bg=None, shake=False):
             if shake:
                 r += sh_y
                 c += sh_x
             if 0 <= r < h and 0 <= c < w:
-                chars[r][c] = ch
-                fgs[r][c] = fg
-                if bg_override is not None:
-                    bgs[r][c] = list(bg_override)
+                ch_buf[r][c] = ch
+                fg_buf[r][c] = fg
+                if bg is not None:
+                    bg_buf[r][c] = bg
 
-        def put_str(r, c, txt, fg, shake=False, bg_override=None):
+        def put_str(r, c, txt, fg, bg=None, shake=False, max_x=None):
+            if shake:
+                r += sh_y
+                c += sh_x
+            if r < 0 or r >= h:
+                return
+            lim = w if max_x is None else min(w, max_x)
+            row_c = ch_buf[r]
+            row_f = fg_buf[r]
+            row_b = bg_buf[r]
             for i, ch in enumerate(txt):
-                if c + i < w - 1:
-                    put(r, c + i, ch, fg, shake=shake, bg_override=bg_override)
+                cc = c + i
+                if cc < 0:
+                    continue
+                if cc >= lim:
+                    break
+                row_c[cc] = ch
+                row_f[cc] = fg
+                if bg is not None:
+                    row_b[cc] = bg
 
+        def draw_box(r0, c0, bw, bh, title, bfg, fill_bg, title_fg=None):
+            if bw < 2 or bh < 2:
+                return
+            put_str(r0, c0, "╭" + "─" * (bw - 2) + "╮", bfg, fill_bg)
+            for rr in range(r0 + 1, r0 + bh - 1):
+                if 0 <= rr < h:
+                    put_str(rr, c0, "│" + " " * (bw - 2) + "│", bfg, fill_bg)
+            put_str(r0 + bh - 1, c0, "╰" + "─" * (bw - 2) + "╯", bfg, fill_bg)
+            if title:
+                t_s = f" {title} "[: max(0, bw - 4)]
+                put_str(r0, c0 + 2, t_s, title_fg or bfg, fill_bg)
+
+        wide = w >= 110
+        stage_w = int(w * 0.72) if wide else w
+        mid = stage_w // 2
         s = self.suspects[self.sel_suspect]
         stress = s["stress"]
         bpm = int(round(s["bpm"]))
@@ -408,18 +659,14 @@ class Game:
         cracked = s["phase"] == 3
         pulse = 0.5 + 0.5 * math.sin(self.t * (10.0 if stressed else 4.0))
 
-        large_mode = (h >= 12 and w >= 66)
-        lamp_rgb = _lerp_rgb((235, 165, 75), (245, 55, 75), min(1.0, stress / 100.0))
-        frame_c = _lerp_rgb((155, 125, 90), (255, 95, 105), min(1.0, stress / 100.0))
-        face_c = _lerp_rgb((235, 215, 185), (255, 175, 165), min(1.0, stress / 100.0))
-        ecg_base_col = _lerp_rgb((65, 235, 140), (255, 65, 85), min(1.0, max(0.0, (s["bpm"] - 75.0) / 55.0)))
+        ecg_col = _mix(pal["good"], pal["bad"], min(1.0, max(0.0, (s["bpm"] - 76.0) / 52.0)))
+        frame_c = _mix(pal["border"], pal["bad"], min(1.0, stress / 100.0))
+        face_c = _mix(pal["text"], pal["warn"], min(0.65, stress / 100.0))
 
+        # Expressive eyes & mouth
         if cracked:
-            eye_s = "(x)   (x)"
-            eye_l = " (x)     (x) "
-            brow_l = " ╲__     __/ "
-            mouth_s = " (─────) "
-            mouth_l = "   (─────)   "
+            eye_l, brow_l, mouth_l = " (x)     (x) ", " ╲__     __/ ", "   (─────)   "
+            eye_s, mouth_s = "(x)   (x)", " (─────) "
         elif stressed:
             dart = int(self.t * 4.8) % 3
             if dart == 0:
@@ -439,330 +686,307 @@ class Game:
             mouth_s = "  ─────  "
             mouth_l = "   ───────   "
 
-        if not large_mode:
-            # COMPACT MODE (h = 7..11): 13x5 portrait + right interrogation desk
-            add_glow(2, 7, lamp_rgb, 3, 9, 0.34 if not stressed else 0.44)
-            nm = s["name"][:7]
-            p_rows = [
-                (f"╭─{nm:^9s}─╮", frame_c),
-                (f"│ {eye_s} │", face_c),
-                ("│    └─┘    │", face_c),
-                (f"│ {mouth_s} │", face_c),
-                (f"╰─STR:{int(stress):3d}%──╯", frame_c),
-            ]
-            for ri, (line, col) in enumerate(p_rows):
-                for ci, ch in enumerate(line):
-                    fg = frame_c if ch in ("╭", "╮", "╰", "╯", "│", "─") else col
-                    put(1 + ri, 1 + ci, ch, fg)
-            sweat_row = int(s["sweat_y"]) if stressed and not cracked else -1
-            if 0 <= sweat_row <= 2:
-                put(2 + sweat_row, 12, "'", (115, 235, 255))
+        # Row 0: Room Header Strip
+        hdr_l = f"INTERROGATION ROOM 4B · 1949 · CASE #{self.case_num:02d}: {self.crime_name} @ {self.crime_time}"
+        put_str(0, 2, hdr_l[: stage_w - 20], pal["accent"], pal["bg2"], max_x=stage_w - 1)
+        pips = "●" * self.trust + "○" * max(0, 3 - self.trust)
+        tr_s = f"TRUST [{pips}]"
+        put_str(0, max(2, stage_w - len(tr_s) - 2), tr_s, pal["good"] if self.trust == 3 else (pal["warn"] if self.trust == 2 else pal["bad"]), pal["bg2"], max_x=stage_w - 1)
 
-            px0 = 15
-            avail = max(20, w - 1 - px0)
-
-            # Row 1: Suspect tabs
-            cx = px0
+        if h >= 26:
+            # --- FULL 1949 NOIR INTERROGATION ROOM (160x40 / 240x56) ---
+            # Row 2: Suspect Selector Tabs across top of stage
+            tab_w = min(28, (stage_w - 8) // 3)
+            tx0 = max(3, (stage_w - (3 * tab_w + 4)) // 2)
             for idx, sp in enumerate(self.suspects):
                 sel = (idx == self.sel_suspect)
-                tag = f"{'▸' if sel else ' '}{idx + 1}:{sp['name']}"
-                if sp["phase"] == 2:
-                    tag += "!"
-                elif sp["phase"] == 3:
-                    tag += "*"
-                t_fg = (255, 235, 130) if sel else (130, 125, 145)
-                t_bg = (48, 34, 24) if sel else None
-                for ch in tag:
-                    if cx < w - 1:
-                        put(1, cx, ch, t_fg, shake=False, bg_override=t_bg)
-                        cx += 1
-                cx += 1
+                st_b = "CONFESSED" if sp["phase"] == 3 else ("CRACKED!" if sp["phase"] == 2 else "CALM")
+                tx = tx0 + idx * (tab_w + 2)
+                t_fg = pal["gold"] if sel else pal["muted"]
+                t_bg = pal["claim_bg"] if sel else pal["card_bg"]
+                tag = f"{'▸' if sel else ' '}[{idx + 1}] {sp['name']} ({st_b})"
+                put_str(2, tx, tag[:tab_w].ljust(tab_w), t_fg, t_bg, max_x=stage_w - 2)
 
-            # Row 2: 1-row ECG Oscilloscope
-            bpm_txt = f" {bpm:3d} BPM"
-            ecg_lbl = "ECG "
-            ecg_w = max(8, avail - len(ecg_lbl) - len(bpm_txt))
-            put_str(2, px0, ecg_lbl, (125, 145, 165))
-            for i in range(ecg_w):
-                ph = (self.ecg_phase - i * (0.14 if bpm < 100 else 0.19)) % 1.0
-                if 0.03 <= ph < 0.09:
-                    ch, glow_m = "~", 0.75
-                elif 0.13 <= ph < 0.17:
-                    ch, glow_m = "╲", 0.90
-                elif 0.17 <= ph < 0.23:
-                    ch, glow_m = "╱" if ph < 0.20 else "│", 1.0
-                    if i % 3 == 0:
-                        add_glow(2, px0 + len(ecg_lbl) + i, ecg_base_col, 1, 2, 0.22)
-                elif 0.23 <= ph < 0.28:
-                    ch, glow_m = "╲", 0.90
-                elif 0.36 <= ph < 0.44:
-                    ch, glow_m = "~", 0.70
-                else:
-                    ch, glow_m = "─", 0.42
-                put(2, px0 + len(ecg_lbl) + i, ch, _lerp_rgb((28, 42, 48), ecg_base_col, glow_m), shake=False)
-            bpm_col = _lerp_rgb(ecg_base_col, (255, 245, 180), pulse * 0.45 if stressed else 0.0)
-            put_str(2, px0 + len(ecg_lbl) + ecg_w, bpm_txt, bpm_col)
+            # Swinging Overhead Tungsten Lamp above Suspect Dossier (Rows 3..4)
+            sway = int(round(math.sin(self.t * 1.8) * 2.0))
+            lamp_c = max(8, 16 + sway)
+            put_str(3, lamp_c - 2, "══╤══", pal["gold"])
+            put_str(4, lamp_c - 3, " ╱░░░╲ ", _mix(pal["gold"], pal["bad"], min(1.0, stress / 100.0)))
 
-            # Row 3: Claim
-            claim_txt, _ = self._current_claim(s)
-            c_col = (255, 225, 145) if s["phase"] == 2 else ((130, 255, 175) if cracked else (240, 235, 220))
-            put_str(3, px0, f"CLAIM: \"{claim_txt}\""[:avail], c_col)
-
-            # Row 4: Evidence
-            ev = self.evidence[self.sel_evid]
-            put_str(4, px0, f"▸EVID {self.sel_evid + 1}/{len(self.evidence)}: {ev['text']}"[:avail], (115, 235, 255), bg_override=(18, 30, 44))
-
-            # Row 5: Feedback
-            fb_col = _lerp_rgb(self.feedback_rgb, (255, 255, 220), pulse * 0.5) if self.feedback_t > 0 else self.feedback_rgb
-            put_str(5, px0, self.feedback[:avail], fb_col)
-
-            # If h is 8..11, show extra evidence list lines cleanly!
-            if h >= 9:
-                for ei, evi in enumerate(self.evidence):
-                    rr = 6 + ei
-                    if rr >= h - 1:
-                        break
-                    sel_e = (ei == self.sel_evid)
-                    put_str(
-                        rr,
-                        2,
-                        f"{'▸' if sel_e else ' '} [{ei + 1}] {evi['kind']} · {evi['text']}"[: max(10, w - 4)],
-                        (120, 240, 255) if sel_e else (120, 128, 152),
-                        bg_override=(18, 32, 46) if sel_e else None,
-                    )
-        else:
-            # FULL NOIR INTERROGATION ROOM (h >= 12, w >= 66)
-            # Overhead swinging tungsten lamp + conical warm/crimson spotlight on portrait!
-            sway = int(round(math.sin(self.t * 1.9) * 1.4))
-            lamp_c = 10 + sway
-            add_glow(2, lamp_c, lamp_rgb, 4, 10, 0.36 if not stressed else 0.48)
-            add_glow(6, 10, lamp_rgb, 5, 11, 0.24 if not stressed else 0.36)
-            put_str(1, max(1, lamp_c - 2), "═╤═", (255, 235, 165))
-            put_str(2, max(1, lamp_c - 1), "╱░╲", _lerp_rgb((255, 220, 120), (255, 95, 95), min(1.0, stress / 100.0)))
-
-            # Large Expressive ASCII Suspect Portrait (19 cols x 9 rows, rows 3..11)
-            nm = s["name"][:9]
-            hat_c = _lerp_rgb((82, 72, 86), (135, 62, 72), min(1.0, stress / 100.0))
-            coat_c = (78, 72, 92)
-            st_bars = int(round((stress / 100.0) * 8))
-            st_meter = ("█" * st_bars) + ("░" * (8 - st_bars))
-            big_rows = [
-                (f"╭───{nm:^9s}───╮", frame_c),
-                ("│   ▄███████▄   │", hat_c),
-                (f"│ {brow_l} │", face_c),
-                (f"│ {eye_l} │", face_c),
-                ("│      └─┘      │", face_c),
-                (f"│ {mouth_l} │", face_c),
-                ("│  ╱╲_______╱╲  │", coat_c),
-                (f"│ STR {st_meter} │", _lerp_rgb((235, 195, 95), (255, 70, 90), min(1.0, stress / 100.0))),
-                (f"╰───{bpm:3d} BPM────╯", frame_c),
+            # Left Zone (Rows 5..18): Large Framed Suspect Dossier Card + Portrait
+            dw = 27
+            dx0 = 3
+            draw_box(5, dx0, dw, 14, f"DOSSIER: {s['name']}", frame_c, pal["dossier_bg"], pal["gold"] if stressed else pal["accent"])
+            put_str(6, dx0 + 2, f"ROLE: {s['role']:<16s}"[: dw - 4], pal["muted"], pal["dossier_bg"])
+            hat_c = _mix(pal["border"], pal["bad"], min(0.5, stress / 100.0))
+            st_bars = int(round((stress / 100.0) * 10))
+            st_bar = "█" * st_bars + "░" * (10 - st_bars)
+            p_art = [
+                ("    ▄▄█████████▄▄    ", hat_c),
+                ("  ▄███████████████▄  ", hat_c),
+                (f"    {brow_l}    ", face_c),
+                (f"    {eye_l}    ", face_c),
+                ("         └─┘         ", face_c),
+                (f"    {mouth_l}    ", face_c),
+                ("   ╱╲___________╱╲   ", pal["muted"]),
+                ("  ╱  │  ║   ║  │  ╲  ", pal["muted"]),
             ]
-            for ri, (line, col) in enumerate(big_rows):
-                rr = 3 + ri
-                if rr >= h - 1:
-                    break
-                for ci, ch in enumerate(line):
-                    fg = frame_c if ch in ("╭", "╮", "╰", "╯", "│", "─") and ri in (0, 8) else (frame_c if ci in (0, len(line) - 1) else col)
-                    put(rr, 1 + ci, ch, fg)
-
-            # Falling animated sweat drops "'" on temple when stressed, or cigar smoke when calm!
+            for ri, (pl, pc) in enumerate(p_art):
+                put_str(7 + ri, dx0 + 3, pl[: dw - 6], pc, pal["dossier_bg"], shake=True)
+            # Animated sweat drops on temple when stressed, or slow noir smoke curl when calm
             if stressed and not cracked:
                 sy1 = int(s["sweat_y"])
-                sy2 = int((s["sweat_y"] + 1.8) % 4.0)
-                if 0 <= sy1 <= 3 and 5 + sy1 < h - 1:
-                    put(5 + sy1, 15, "'", (125, 240, 255))
-                if 0 <= sy2 <= 3 and 5 + sy2 < h - 1:
-                    put(5 + sy2, 3, "'", (105, 215, 245))
+                sy2 = int((s["sweat_y"] + 2.0) % 4.0)
+                put(9 + sy1, dx0 + 21, "'", pal["accent2"], pal["dossier_bg"])
+                put(9 + sy2, dx0 + 5, "'", pal["accent2"], pal["dossier_bg"])
             elif not cracked:
-                # Subtle drifting noir smoke curl on right of portrait
-                sm_x = 16 + int(round(math.sin(self.t * 2.5)))
-                put(7, sm_x, "~", (105, 102, 118))
-                put(6, sm_x + (1 if int(self.t * 2) % 2 == 0 else -1), "·", (80, 78, 96))
+                sm_x = dx0 + 21 + int(round(math.sin(self.t * 2.2)))
+                put(11, sm_x, "~", pal["muted"], pal["dossier_bg"])
+                put(10, sm_x + (1 if int(self.t * 2) % 2 == 0 else -1), "·", pal["border"], pal["dossier_bg"])
 
-            # Right Interrogation Desk (cols 20 .. w-2)
-            px0 = 20
-            avail = max(28, w - 1 - px0)
+            put_str(16, dx0 + 2, f"STRESS {st_bar} {int(stress):3d}%"[: dw - 4], ecg_col, pal["dossier_bg"])
+            st_txt = "STATUS: CONFESSED!" if cracked else ("STATUS: PANICKING!" if stressed else "STATUS: COMPOSED")
+            put_str(17, dx0 + 2, st_txt[: dw - 4], pal["good"] if cracked else (pal["bad"] if stressed else pal["muted"]), pal["dossier_bg"])
 
-            # Row 1: Suspect Selector Tabs
+            # Right-Upper Stage Zone (Rows 5..12): LIVE 5-ROW ECG HEARTBEAT OSCILLOSCOPE MONITOR!
+            ex0 = dx0 + dw + 2
+            ew = max(30, stage_w - ex0 - 3)
+            draw_box(5, ex0, ew, 8, "POLYGRAPH · LIVE ECG MONITOR (72-135 BPM)", ecg_col, pal["crt_bg"], ecg_col)
+            ecg_w = max(14, ew - 16)
+            freq_step = 0.085 if bpm < 95 else (0.115 if bpm < 128 else 0.140)
+            grid_fg = _mix(pal["crt_bg"], pal["good"], 0.25)
+            hi_ecg = _mix(ecg_col, pal["text"], 0.45)
+            dim_ecg = _mix(pal["crt_bg"], ecg_col, 0.55)
+            # Rows inside CRT: 6, 7, 8, 9, 10 (baseline row = 9, R-peak = 6..8, S-dip = 10)
+            for i in range(ecg_w):
+                xx = ex0 + 2 + i
+                if i % 8 == 0:
+                    put(6, xx, "·", grid_fg, pal["crt_bg"])
+                    put(8, xx, "·", grid_fg, pal["crt_bg"])
+                    put(10, xx, "·", grid_fg, pal["crt_bg"])
+                ph = (self.ecg_phase - i * freq_step) % 1.0
+                if 0.04 <= ph < 0.11:
+                    # P-wave bump
+                    put(8, xx, "▄", dim_ecg, pal["crt_bg"])
+                    put(9, xx, "─", dim_ecg, pal["crt_bg"])
+                elif 0.15 <= ph < 0.18:
+                    # Q-dip
+                    put(9, xx, "╲", ecg_col, pal["crt_bg"])
+                    put(10, xx, "╰", ecg_col, pal["crt_bg"])
+                elif 0.18 <= ph < 0.22:
+                    # Towering R-PEAK across 4 rows!
+                    put(6, xx, "▲" if ph < 0.20 else "│", hi_ecg, pal["crt_bg"])
+                    put(7, xx, "│", hi_ecg, pal["crt_bg"])
+                    put(8, xx, "│", ecg_col, pal["crt_bg"])
+                    put(9, xx, "│", ecg_col, pal["crt_bg"])
+                elif 0.22 <= ph < 0.26:
+                    # S-drop down to row 10
+                    put(7, xx, "╲", ecg_col, pal["crt_bg"])
+                    put(8, xx, "╲", ecg_col, pal["crt_bg"])
+                    put(9, xx, "╲", ecg_col, pal["crt_bg"])
+                    put(10, xx, "╱", ecg_col, pal["crt_bg"])
+                elif 0.34 <= ph < 0.45:
+                    # T-wave recovery swell
+                    put(8, xx, "~", dim_ecg, pal["crt_bg"])
+                    put(9, xx, "─", dim_ecg, pal["crt_bg"])
+                else:
+                    put(9, xx, "─", dim_ecg, pal["crt_bg"])
+
+            # Right side of ECG monitor: Big numeric BPM + state alert
+            bx_r = ex0 + 3 + ecg_w
+            bpm_c = _mix(ecg_col, pal["gold"], pulse * 0.45 if stressed else 0.0)
+            put_str(6, bx_r, f" {bpm:3d} BPM ", bpm_c, pal["crt_bg"], max_x=ex0 + ew - 1)
+            st_lbl = " PANIC!  " if bpm >= 130 else (" SPIKE!  " if bpm >= 110 else " NORMAL  ")
+            put_str(8, bx_r, st_lbl, bpm_c, pal["crt_bg"], max_x=ex0 + ew - 1)
+            put_str(10, bx_r, " ♥ PULSE " if int(self.t * (bpm / 30.0)) % 2 == 0 else " · PULSE ", ecg_col, pal["crt_bg"], max_x=ex0 + ew - 1)
+            put_str(11, ex0 + 2, "BASELINE 72 BPM · ALIBI LIE SPIKE 124 BPM · BREAKDOWN 135 BPM"[: ew - 4], pal["muted"], pal["crt_bg"])
+
+            # Right-Mid Stage Zone (Rows 13..18): ACTIVE STATEMENT + CONTRADICTION LINK!
+            claim_txt, _ = self._current_claim(s)
+            st_bg = pal["panic_bg"] if s["phase"] == 2 else pal["claim_bg"]
+            st_bdr = pal["good"] if cracked else (pal["bad"] if s["phase"] == 2 else pal["gold"])
+            ph_lbl = "CONFESSION ON TAPE" if cracked else ("PHASE 2 PANIC EXCUSE!" if s["phase"] == 2 else "PHASE 1 ALIBI STATEMENT")
+            draw_box(13, ex0, ew, 6, f"{s['name']} · {ph_lbl}", st_bdr, st_bg, st_bdr)
+            put_str(15, ex0 + 3, f"\"{claim_txt}\""[: ew - 6], pal["text"], st_bg)
+            ev_sel = self.evidence[self.sel_evid]
+            if self.link_flash_t > 0:
+                l_col = pal["good"] if self.link_ok else pal["bad"]
+                l_txt = "═══✦ CONTRADICTION PROVEN! ✦═══" if self.link_ok else "═══✕ NO MATCH — FALSE LEAD ✕═══"
+            else:
+                l_col = pal["accent2"]
+                l_txt = f"LINKED CARD #{self.sel_evid + 1}: [{ev_sel['kind']}] {ev_sel['text']}"
+            put_str(17, ex0 + 3, l_txt[: ew - 6], l_col, st_bg)
+
+            # Visual Alibi Contradiction Link Connectors (Row 19..20)
+            link_r = 19
+            link_c = pal["good"] if (self.link_flash_t > 0 and self.link_ok) else (pal["bad"] if self.link_flash_t > 0 else pal["accent"])
+            put_str(link_r, dx0 + 2, f"── {self.feedback[: stage_w - 10]} "[: stage_w - 6], pal.get(self.feedback_key, pal["gold"]), max_x=stage_w - 2)
+            put_str(link_r + 1, max(3, mid - 24), "▼  COMPARE STATEMENT AGAINST EVIDENCE CARDS BELOW  ▼", link_c, max_x=stage_w - 3)
+
+            # Lower Stage Zone: 4 BIG FRAMED EVIDENCE CARDS (2x2 Grid!)
+            ev_top = 21
+            cw = max(32, (stage_w - 10) // 2)
+            ch_card = min(6, max(4, (h - ev_top - 4) // 2))
+            for ei, evi in enumerate(self.evidence):
+                row_g = ei // 2
+                col_g = ei % 2
+                cx = 3 + col_g * (cw + 2)
+                cy = ev_top + row_g * (ch_card + 1)
+                if cy + ch_card >= h - 1:
+                    break
+                sel_e = (ei == self.sel_evid)
+                loc_match = (evi["loc"] is not None and evi["loc"] == s["loc"] and s["phase"] == 1)
+                bdr_e = pal["gold"] if sel_e else (pal["accent2"] if evi["kind"] == "LAB REPORT" else pal["border"])
+                bg_e = pal["card_sel"] if sel_e else pal["card_bg"]
+                key_num = ei + 4
+                title_e = f"{'▸' if sel_e else ' '}[{key_num}] CARD #{ei + 1} · {evi['kind']}"
+                draw_box(cy, cx, cw, ch_card, title_e, bdr_e, bg_e, pal["gold"] if sel_e else pal["accent2"])
+                put_str(cy + 1, cx + 2, evi["text"][: cw - 4], pal["text"] if sel_e else pal["muted"], bg_e)
+                if ch_card >= 5:
+                    if loc_match:
+                        tag_l = f"✦ MATCHES SUSPECT LOCATION ({s['loc']})!"
+                        put_str(cy + 2, cx + 2, tag_l[: cw - 4], pal["warn"], bg_e)
+                    elif evi["kind"] == "LAB REPORT":
+                        put_str(cy + 2, cx + 2, "FORENSIC EVIDENCE · USE ON PANIC EXCUSES"[: cw - 4], pal["accent2"], bg_e)
+                    else:
+                        put_str(cy + 2, cx + 2, "PRECINCT ALIBI VERIFICATION RECORD"[: cw - 4], pal["muted"], bg_e)
+                    if sel_e:
+                        put_str(cy + 3, cx + 2, "[Space/Enter] SLAM THIS EVIDENCE!"[: cw - 4], pal["gold"], bg_e)
+
+            # Bottom hint / notebook row (h-2 and h-1)
+            if self.show_hint:
+                tip = "NOTEBOOK: 1) Find suspect whose location is CLOSED in ALIBI LOG. 2) Break their panic excuse with LAB REPORT!"
+                put_str(h - 2, 3, tip[: stage_w - 6], pal["warn"], pal["claim_bg"], max_x=stage_w - 2)
+            foot = "[←/→ or 1-3] SUSPECT · [↑/↓ or 4-7] EVIDENCE · [Space/Enter] CONTRADICT! · [c] HINT · [?] MANUAL"
+            put_str(h - 1, max(2, mid - len(foot) // 2), foot[: stage_w - 4], pal["accent"], max_x=stage_w - 2)
+        else:
+            # --- COMPACT MODE (80x20 .. 109x25) ---
+            nm = s["name"][:9]
+            draw_box(2, 2, 15, 7, nm, frame_c, pal["dossier_bg"], pal["accent"])
+            put_str(3, 4, f" {eye_s} ", face_c, pal["dossier_bg"])
+            put_str(4, 4, "    └─┘    ", face_c, pal["dossier_bg"])
+            put_str(5, 4, f" {mouth_s} ", face_c, pal["dossier_bg"])
+            put_str(6, 4, f"STR:{int(stress):3d}%   ", ecg_col, pal["dossier_bg"])
+            put_str(7, 4, f"{bpm:3d} BPM    ", ecg_col, pal["dossier_bg"])
+
+            px0 = 19
+            avail = max(22, stage_w - px0 - 2)
+            # Suspect tabs
             cx = px0
             for idx, sp in enumerate(self.suspects):
                 sel = (idx == self.sel_suspect)
-                st_ch = "*" if sp["phase"] == 3 else ("!" if sp["phase"] == 2 else " ")
-                tag = f"{'▸' if sel else ' '}[{idx + 1}] {sp['name']}{st_ch}"
-                t_fg = (255, 235, 130) if sel else (130, 125, 148)
-                t_bg = (52, 36, 24) if sel else (16, 14, 20)
-                for ch in tag:
-                    if cx < w - 1:
-                        put(1, cx, ch, t_fg, shake=False, bg_override=t_bg)
-                        cx += 1
-                cx += 2
+                tag = f"{'▸' if sel else ' '}[{idx + 1}]{sp['name']}{'!' if sp['phase'] == 2 else ('*' if sp['phase'] == 3 else '')}"
+                put_str(2, cx, tag, pal["gold"] if sel else pal["muted"], pal["claim_bg"] if sel else None, max_x=stage_w - 2)
+                cx += len(tag) + 2
 
-            # Rows 2..4: 3-ROW HIGH-RES ECG OSCILLOSCOPE WAVEFORM!
-            bpm_txt = f" {bpm:3d} BPM"
-            ecg_lbl = "ECG "
-            ecg_w = max(12, avail - len(ecg_lbl) - len(bpm_txt))
-            put_str(3, px0, ecg_lbl, (130, 150, 175))
-            freq_step = 0.11 if bpm < 95 else (0.14 if bpm < 128 else 0.16)
+            # 3-row ECG strip (rows 3..5)
+            ecg_w = max(12, avail - 13)
+            put_str(4, px0, "ECG ", pal["muted"])
             for i in range(ecg_w):
-                xx = px0 + len(ecg_lbl) + i
-                ph = (self.ecg_phase - i * freq_step) % 1.0
-                # Default faint oscilloscope grid dot
-                if i % 6 == 0:
-                    put(2, xx, "·", (26, 36, 40), shake=False)
-                    put(4, xx, "·", (26, 36, 40), shake=False)
-                if 0.03 <= ph < 0.09:
-                    put(3, xx, "▀", _lerp_rgb((30, 50, 50), ecg_base_col, 0.72), shake=False)
-                elif 0.13 <= ph < 0.16:
-                    put(3, xx, "╲", ecg_base_col, shake=False)
-                    put(4, xx, "╰", ecg_base_col, shake=False)
-                elif 0.16 <= ph < 0.21:
-                    # Towering R-PEAK across top & middle rows!
-                    put(2, xx, "╱" if ph < 0.185 else "│", _lerp_rgb(ecg_base_col, (255, 255, 230), 0.45), shake=False)
-                    put(3, xx, "│", ecg_base_col, shake=False)
-                    if i % 2 == 0:
-                        add_glow(2, xx, ecg_base_col, 1, 2, 0.26)
+                xx = px0 + 4 + i
+                ph = (self.ecg_phase - i * (0.12 if bpm < 100 else 0.16)) % 1.0
+                if 0.16 <= ph < 0.21:
+                    put(3, xx, "╱" if ph < 0.185 else "│", pal["gold"], pal["crt_bg"])
+                    put(4, xx, "│", ecg_col, pal["crt_bg"])
                 elif 0.21 <= ph < 0.25:
-                    put(2, xx, "╲", ecg_base_col, shake=False)
-                    put(3, xx, "╲", ecg_base_col, shake=False)
-                    put(4, xx, "╱", ecg_base_col, shake=False)
-                elif 0.34 <= ph < 0.44:
-                    put(3, xx, "~", _lerp_rgb((28, 48, 48), ecg_base_col, 0.78), shake=False)
+                    put(4, xx, "╲", ecg_col, pal["crt_bg"])
+                    put(5, xx, "╱", ecg_col, pal["crt_bg"])
                 else:
-                    put(3, xx, "─", _lerp_rgb((24, 38, 42), ecg_base_col, 0.48), shake=False)
+                    put(4, xx, "─", ecg_col, pal["crt_bg"])
+            put_str(4, px0 + 4 + ecg_w, f" {bpm:3d} BPM", ecg_col, max_x=stage_w - 2)
 
-            bpm_col = _lerp_rgb(ecg_base_col, (255, 245, 180), pulse * 0.45 if stressed else 0.0)
-            put_str(3, px0 + len(ecg_lbl) + ecg_w, bpm_txt, bpm_col)
-            st_lbl = "ALARM!" if bpm >= 125 else ("SPIKE!" if bpm >= 100 else "CALM  ")
-            put_str(2, px0 + len(ecg_lbl) + ecg_w + 1, st_lbl, bpm_col)
-
-            # Row 5: Active Suspect Claim Box
             claim_txt, _ = self._current_claim(s)
-            c_col = (255, 225, 145) if s["phase"] == 2 else ((130, 255, 175) if cracked else (245, 238, 222))
-            c_bg = (42, 26, 22) if s["phase"] == 2 else (20, 18, 26)
-            put_str(5, px0, f"CLAIM: \"{claim_txt}\""[:avail].ljust(min(avail, 44)), c_col, bg_override=c_bg)
+            put_str(6, px0, f"CLAIM: \"{claim_txt}\""[:avail], pal["gold"] if s["phase"] == 2 else pal["text"], pal["claim_bg"], max_x=stage_w - 2)
+            put_str(8, px0, self.feedback[:avail], pal.get(self.feedback_key, pal["gold"]), max_x=stage_w - 2)
 
-            # Rows 6..10: FULL MULTI-EVIDENCE CASEBOARD (all 4 cards visible!)
-            put_str(6, px0, "EVIDENCE DOSSIER ([↑/↓] select, [Space] CONTRADICT):"[:avail], (145, 165, 195))
+            # 4 evidence lines (rows 10..13)
             for ei, evi in enumerate(self.evidence):
-                rr = 7 + ei
-                if rr >= h - 2:
+                rr = 10 + ei
+                if rr >= h - 3:
                     break
                 sel_e = (ei == self.sel_evid)
-                prefix = "▸" if sel_e else " "
-                line = f"{prefix}[{ei + 1}] {evi['kind']} │ {evi['text']}"[:avail]
-                if sel_e:
-                    line = line.ljust(min(avail, 44))
-                    add_glow(rr, px0 + 12, (70, 215, 255), 1, 10, 0.18)
-                put_str(
-                    rr,
-                    px0,
-                    line,
-                    (130, 245, 255) if sel_e else (140, 145, 168),
-                    bg_override=(18, 36, 52) if sel_e else None,
-                )
+                line = f"{'▸' if sel_e else ' '}[{ei + 4}] {evi['kind']:<10s} │ {evi['text']}"
+                put_str(rr, 2, line[: stage_w - 4].ljust(min(stage_w - 4, 72)), pal["gold"] if sel_e else pal["text"], pal["card_sel"] if sel_e else pal["card_bg"], max_x=stage_w - 2)
 
-            # Feedback Banner below evidence list
-            fb_r = min(h - 2, 11)
-            fb_col = _lerp_rgb(self.feedback_rgb, (255, 255, 220), pulse * 0.5) if self.feedback_t > 0 else self.feedback_rgb
-            put_str(fb_r, px0, self.feedback[:avail], fb_col)
+            # Last 2 log lines
+            for li, (ltxt, lkey) in enumerate(self.log_lines[-2:]):
+                if 15 + li < h - 1:
+                    put_str(15 + li, 2, f"› {ltxt}"[: stage_w - 4], pal.get(lkey, pal["muted"]), max_x=stage_w - 2)
+            put_str(h - 1, 2, "[←/→] Suspect · [↑/↓] Evidence · [Space] CONTRADICT · [c] Hint · [?] Help"[: stage_w - 4], pal["accent"])
 
-            # Extra bottom section (h >= 15): Full 3-Suspect Alibi Timeline Cross-Reference Table!
-            if h >= 15:
-                ty = 13
-                put_str(ty, 2, "─" * max(10, w - 4), (54, 46, 58))
-                if ty + 1 < h - 1:
-                    put_str(
-                        ty + 1,
-                        2,
-                        f"ALIBI CROSS-CHECK ({self.crime_name} @ {self.crime_time}) · [←/→] Focus Suspect",
-                        (235, 185, 105),
-                    )
-                for idx, sp in enumerate(self.suspects):
-                    rr = ty + 2 + idx
-                    if rr >= h - 1:
-                        break
-                    sel = (idx == self.sel_suspect)
-                    clm, _ = self._current_claim(sp)
-                    status = "CONFESSED" if sp["phase"] == 3 else ("PANICKING" if sp["phase"] == 2 else "COMPOSED ")
-                    st_col = (125, 255, 170) if sp["phase"] == 3 else ((255, 185, 85) if sp["phase"] == 2 else (145, 150, 175))
-                    row_txt = f"{'▸' if sel else ' '} {idx + 1}. {sp['name']:<6s} │ {int(sp['bpm']):3d} BPM │ {status} │ \"{clm}\""
-                    put_str(
-                        rr,
-                        2,
-                        row_txt[: max(10, w - 4)],
-                        (255, 240, 185) if sel else st_col,
-                        bg_override=(34, 24, 22) if sel else None,
-                    )
+        # --- RIGHT COMMAND HUD & PERSISTENT INTERROGATION LOG ---
+        if wide:
+            hx = stage_w + 2
+            hw = w - hx - 1
+            put_str(0, hx, "BUREAU CASE FILE"[:hw], pal["gold"], pal["bg2"])
+            put_str(1, hx, f"FILE #{self.case_num:02d} · {self.crime_name}"[:hw], pal["accent"], pal["panel"])
 
-        # Particles & popups
-        for px, py, _, _, ch, ttl, mttl, rgb0, rgb1 in self.particles:
-            put(int(round(py)), int(round(px)), ch, _lerp_rgb(rgb0, rgb1, 1.0 - ttl / max(0.01, mttl)))
-        for px, py, txt, ttl, rgb in self.popups:
+            if self.delta_t > 0:
+                put_str(3, hx, f"★ {self.delta_text}"[:hw].ljust(hw), pal.get(self.delta_key, pal["gold"]), pal["claim_bg"])
+            else:
+                put_str(3, hx, f"CRIME TIME: {self.crime_time}"[:hw], pal["text"], pal["panel"])
+
+            put_str(5, hx, f"SCORE      {int(self.score):>8d}"[:hw], pal["gold"], pal["panel"])
+            put_str(6, hx, f"BEST       {self.best:>8d}"[:hw], pal["text"], pal["panel"])
+            put_str(7, hx, f"SOLVED     {self.solved:>8d}"[:hw], pal["good"], pal["panel"])
+            put_str(8, hx, f"STREAK     {'x' + str(max(1, self.streak)):>8s}"[:hw], pal["accent2"], pal["panel"])
+            put_str(9, hx, f"TRUST      {pips:>8s}"[:hw], pal["good"] if self.trust == 3 else pal["bad"], pal["panel"])
+
+            # All 3 Suspects Cross-Check Summary
+            put_str(11, hx, "─" * hw, pal["border"], pal["panel"])
+            put_str(12, hx, "SUSPECT CROSS-CHECK"[:hw], pal["accent"], pal["panel"])
+            for idx, sp in enumerate(self.suspects):
+                rr = 13 + idx * 2
+                if rr + 1 >= h - 10:
+                    break
+                sel = (idx == self.sel_suspect)
+                st_c = pal["good"] if sp["phase"] == 3 else (pal["bad"] if sp["phase"] == 2 else pal["text"])
+                put_str(rr, hx, f"{'▸' if sel else ' '}[{idx + 1}] {sp['name']:<7s} {int(sp['bpm']):3d} BPM"[:hw], pal["gold"] if sel else st_c, pal["panel"])
+                clm, _ = self._current_claim(sp)
+                put_str(rr + 1, hx, f"    {clm}"[:hw], pal["muted"], pal["panel"])
+
+            # Persistent Event Log (8 lines)
+            log_r = min(h - 11, 20)
+            if log_r + 3 < h:
+                put_str(log_r, hx, "─" * hw, pal["border"], pal["panel"])
+                put_str(log_r + 1, hx, "INTERROGATION TRANSCRIPT"[:hw], pal["accent"], pal["panel"])
+                max_ev = min(8, h - log_r - 3)
+                for i, (ltxt, lkey) in enumerate(self.log_lines[-max_ev:]):
+                    put_str(log_r + 2 + i, hx, f"› {ltxt}"[:hw], pal.get(lkey, pal["text"]), pal["panel"])
+
+        # Particles & Popups
+        for px, py, _, _, ch, ttl, mttl, c0, c1 in self.particles:
+            put(int(round(py)), int(round(px)), ch, _mix(c0, c1, 1.0 - ttl / max(0.01, mttl)))
+        for px, py, txt, ttl, key in self.popups:
             ri = max(1, min(h - 2, int(round(py))))
-            ci = max(1, min(w - len(txt) - 1, int(round(px))))
-            col = _lerp_rgb((35, 28, 32), rgb, min(1.0, ttl * 2.0))
-            for i, ch in enumerate(txt):
-                put(ri, ci + i, ch, col, shake=False)
+            ci = max(1, min(stage_w - len(txt) - 2, int(round(px))))
+            put_str(ri, ci, txt, pal.get(key, pal["gold"]), pal["bg2"])
 
-        # Bottom playfield row (h - 1): Noir case brief / optional hint
-        if self.show_hint:
-            brief = "NOTE: Match SHUT location to alibi first, then break their panic excuse with LAB!"
-            b_col = (255, 220, 125)
-        else:
-            brief = f"FILE #{self.case_num:02d}: {self.crime_name} @ {self.crime_time} · [←/→] Suspect · [↑/↓] Card · [Space] CONTRADICT"
-            b_col = (145, 138, 160)
-        put_str(h - 1, 1, brief[: max(1, w - 2)], b_col)
+        # Centered Help & Symbol Legend Overlay
+        if self.show_help:
+            ow = min(w - 4, 68)
+            oh = min(h - 2, 17)
+            ox = (w - ow) // 2
+            oy = (h - oh) // 2
+            draw_box(oy, ox, ow, oh, "THE BUREAU OF ASH · DETECTIVE MANUAL", pal["gold"], pal["panel"], pal["gold"])
+            lines = [
+                ("GOAL: Catch the lone liar in 2 phases before Trust hits 0!", pal["text"]),
+                ("HOW TO CRACK A CASE:", pal["accent"]),
+                ("  PHASE 1 (ALIBI): Two suspects' places were OPEN; the culprit's", pal["text"]),
+                ("    claimed location was CLOSED @ crime time. Slam that ALIBI LOG!", pal["warn"]),
+                ("  PHASE 2 (PANIC): Culprit's pulse spikes to 124 BPM & they sweat.", pal["text"]),
+                ("    They invent a frantic excuse -> slam the LAB REPORT to break!", pal["good"]),
+                ("POLYGRAPH SIGNALS:", pal["accent"]),
+                ("  72 BPM (Green)  = Composed     124 BPM (Amber) = Alibi Cracked", pal["good"]),
+                ("  135 BPM (Red)   = Confessed    Sweat drops '   = High Stress", pal["bad"]),
+                ("CONTROLS:", pal["accent"]),
+                ("  [←/→] or [1-3] Focus Suspect    [↑/↓] or [4-7] Select Evidence", pal["text"]),
+                ("  [Space/Enter]  Slam Contradiction (or Advance Next Case)", pal["text"]),
+                ("  [c/x] Toggle Detective Hint     [r] Instant New Run", pal["text"]),
+                ("Press [?], [Esc], or [Space] to resume interrogation.", pal["gold"]),
+            ]
+            for i, (txt, col) in enumerate(lines):
+                if oy + 1 + i < oy + oh - 1:
+                    put_str(oy + 1 + i, ox + 2, txt[: ow - 4], col, pal["panel"])
 
-        # Row 0: Top HUD
-        pips = "●" * self.trust + "○" * max(0, 3 - self.trust)
-        st_tag = f" x{self.streak}" if self.streak > 1 else ""
-        left_h = (
-            f"BUREAU OF ASH · CASE #{self.case_num:02d}{st_tag}"
-            if not self.auto_mode
-            else f"AUTO DEMO · BUREAU #{self.case_num:02d}"
-        )
-        right_h = f"TRUST {pips} · SOLVED {self.solved} · BEST {self.best}"
-        if len(left_h) + len(right_h) + 3 > w:
-            right_h = f"TR {pips} · S:{self.solved} · B:{self.best}"
-            left_h = left_h[: max(8, w - len(right_h) - 3)]
-        put_str(0, 1, left_h, (245, 195, 105))
-        rhx = max(len(left_h) + 2, w - len(right_h) - 1)
-        for i, ch in enumerate(right_h):
-            if rhx + i < w:
-                put(0, rhx + i, ch, (255, 230, 130), shake=False)
-
-        rows = []
-        for r in range(h):
-            if not use_color:
-                rows.append("".join(chars[r]))
-                continue
-            out, cur_fg, cur_bg = [], None, None
-            for c in range(w):
-                ch, fg, bg = chars[r][c], fgs[r][c], tuple(bgs[r][c])
-                if fg != cur_fg or bg != cur_bg:
-                    codes = []
-                    if bg != cur_bg:
-                        codes.append(f"48;2;{bg[0]};{bg[1]};{bg[2]}")
-                        cur_bg = bg
-                    if fg != cur_fg:
-                        codes.append("39" if fg is None else f"38;2;{fg[0]};{fg[1]};{fg[2]}")
-                        cur_fg = fg
-                    out.append(f"\x1b[{';'.join(codes)}m")
-                out.append(ch)
-            out.append("\x1b[0m")
-            rows.append("".join(out))
-
-        # Bottom rail (row height + 1): Suspect Stress / Composure bar
-        fill = int(round((min(100.0, max(0.0, stress)) / 100.0) * w))
-        if not use_color:
-            rows.append(("━" * fill) + ("─" * (w - fill)))
-            return rows
-        rail = []
-        if fill > 0:
-            rc = _lerp_rgb((245, 190, 85), (255, 65, 85), min(1.0, stress / 100.0))
-            rail.append(f"\x1b[38;2;{rc[0]};{rc[1]};{rc[2]};48;2;36;18;20m{'━' * fill}")
-        if fill < w:
-            rail.append(f"\x1b[38;2;65;55;68;48;2;12;10;15m{'─' * (w - fill)}")
-        rail.append("\x1b[0m")
-        rows.append("".join(rail))
-        return rows
+        return self._encode_rows(ch_buf, fg_buf, bg_buf, use_color)

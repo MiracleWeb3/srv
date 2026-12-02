@@ -10,16 +10,37 @@ def _clamp(v):
     return 0 if v < 0 else (255 if v > 255 else int(v))
 
 
+def _rgb(c):
+    return (_clamp(c[0]), _clamp(c[1]), _clamp(c[2]))
+
+
 def _lerp_rgb(c1, c2, t):
-    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    if t <= 0.0:
+        return _rgb(c1)
+    if t >= 1.0:
+        return _rgb(c2)
     return (
-        int(c1[0] + (c2[0] - c1[0]) * t),
-        int(c1[1] + (c2[1] - c1[1]) * t),
-        int(c1[2] + (c2[2] - c1[2]) * t),
+        _clamp(c1[0] + (c2[0] - c1[0]) * t),
+        _clamp(c1[1] + (c2[1] - c1[1]) * t),
+        _clamp(c1[2] + (c2[2] - c1[2]) * t),
     )
 
 
-# Compact 5x3 width-1 safe rounded pip dice
+def _scale_rgb(c, f):
+    return (_clamp(c[0] * f), _clamp(c[1] * f), _clamp(c[2] * f))
+
+
+# HUGE 9x5 (9 wide x 5 tall) 3D-ready pipped casino dice
+DIE_9x5 = {
+    1: ("╭───────╮", "│       │", "│   ●   │", "│       │", "╰───────╯"),
+    2: ("╭───────╮", "│ ●     │", "│       │", "│     ● │", "╰───────╯"),
+    3: ("╭───────╮", "│ ●     │", "│   ●   │", "│     ● │", "╰───────╯"),
+    4: ("╭───────╮", "│ ●   ● │", "│       │", "│ ●   ● │", "╰───────╯"),
+    5: ("╭───────╮", "│ ●   ● │", "│   ●   │", "│ ●   ● │", "╰───────╯"),
+    6: ("╭───────╮", "│ ●   ● │", "│ ●   ● │", "│ ●   ● │", "╰───────╯"),
+}
+
+# Compact 5x3 dice fallback for small terminals
 DIE_5x3 = {
     1: ("╭   ╮", "│ ● │", "╰   ╯"),
     2: ("╭●  ╮", "│   │", "╰  ●╯"),
@@ -29,27 +50,10 @@ DIE_5x3 = {
     6: ("╭● ●╮", "│● ●│", "╰● ●╯"),
 }
 
-# Lush 9x5 multi-row dot-pip casino dice for tall windows
-DIE_9x5 = {
-    1: ("┌───────┐", "│       │", "│   ●   │", "│       │", "└───────┘"),
-    2: ("┌───────┐", "│ ●     │", "│       │", "│     ● │", "└───────┘"),
-    3: ("┌───────┐", "│ ●     │", "│   ●   │", "│     ● │", "└───────┘"),
-    4: ("┌───────┐", "│ ●   ● │", "│       │", "│ ●   ● │", "└───────┘"),
-    5: ("┌───────┐", "│ ●   ● │", "│   ●   │", "│ ●   ● │", "└───────┘"),
-    6: ("┌───────┐", "│ ●   ● │", "│ ●   ● │", "│ ●   ● │", "└───────┘"),
-}
-
 POINTS = (4, 5, 6, 8, 9, 10)
-BETS = (
-    ("PASS", "PASS LINE", "PASS", 1.41),
-    ("DONT", "DON'T PASS", "DON'T", 1.36),
-    ("FIELD", "FIELD 1-ROLL", "FIELD", 2.78),
-    ("PLACE68", "PLACE 6/8", "PL 6/8", 1.52),
-)
-# Multiples of 60 so 2:1, 3:2, 6:5, 1:2, 2:3, 5:6, 7:6 all pay exact integers!
-BET_SIZES = (60, 120, 240, 300)
+POINT_LABELS = {4: "4", 5: "5", 6: "SIX", 8: "8", 9: "NIN", 10: "10"}
 
-# Vegas 3x-4x-5x Free Odds limits & exact 0.00% House Edge payout ratios
+# Vegas 3x-4x-5x Free Odds limits & true 0.00% HE ratios (pass_str, dont_str)
 ODDS_INFO = {
     4: (3, "2:1", "1:2"),
     5: (4, "3:2", "2:3"),
@@ -59,31 +63,100 @@ ODDS_INFO = {
     10: (3, "2:1", "1:2"),
 }
 
+# 6 authentic independent felt slots
+ZONES = (
+    ("PASS", "PASS LINE", "PASS", "1:1", 1.41, "Win 7/11 Come-Out or Point"),
+    ("DONT", "DON'T PASS", "DON'T", "1:1", 1.36, "Win 2/3 (Bar 12) or 7-Out"),
+    ("ODDS", "FREE ODDS", "ODDS", "TRUE", 0.00, "3x-4x-5x True Odds (0.00% HE!)"),
+    ("FIELD", "FIELD 1-ROLL", "FIELD", "1-3x", 2.78, "2(2:1) 12(3:1) 3,4,9,10,11(1:1)"),
+    ("PLACE6", "PLACE 6", "PL 6", "7:6", 1.52, "Works on Point ON · Wins on 6"),
+    ("PLACE8", "PLACE 8", "PL 8", "7:6", 1.52, "Works on Point ON · Wins on 8"),
+)
+
+# Multiples of 60 so 2:1, 3:2, 6:5, 1:2, 2:3, 5:6, 7:6 ALL pay exact integers!
+BET_SIZES = (60, 120, 240, 300)
+
+DEFAULT_THEME = {
+    "key": "vegas",
+    "name": "VEGAS PIT",
+    "bg": (6, 26, 17),
+    "bg2": (10, 36, 23),
+    "panel": (14, 24, 20),
+    "border": (118, 148, 108),
+    "text": (246, 243, 232),
+    "muted": (152, 182, 162),
+    "accent": (245, 204, 88),
+    "accent2": (108, 224, 238),
+    "good": (102, 236, 152),
+    "warn": (248, 198, 76),
+    "bad": (242, 82, 98),
+    "gold": (255, 222, 98),
+}
+
+_SENTINEL = object()
+
+
+def _dice_callout(d1, d2):
+    tot = d1 + d2
+    hard = (d1 == d2)
+    if tot == 2:
+        return "SNAKE EYES!"
+    if tot == 3:
+        return "ACE-DEUCE!"
+    if tot == 11:
+        return "YO-ELEVEN!"
+    if tot == 12:
+        return "BOXCARS!"
+    if tot == 7:
+        return "SEVEN!"
+    if hard and tot in (4, 6, 8, 10):
+        return f"HARD {tot}!"
+    return f"EASY {tot}" if tot in (4, 6, 8, 10) else f"ROLL {tot}"
+
 
 class Game:
-    TITLE = "CASINO CRAPS"
-    CONTROLS = "[←/→] Ставка · [↑] Free Odds · [↓] Фишки · [Space] Бросок"
+    V2_KEYS = True
+    TITLE = "DOWNTOWN VEGAS CRAPS PIT"
+    CONTROLS = "[←/→] Зона · [↑/↓ или 1-4] Фишка · [Enter] Поставить · [Space] Бросок · [c] Снять · [r] Рестарт · [?]"
 
     def __init__(self, width, height, sfx):
         self.w = width
-        self.h = height  # Dynamically scales 7..22
+        self.h = height
         self.sfx = sfx
+
+        self.theme = dict(DEFAULT_THEME)
+        self._ansi_cache = {}
+        self._bg_ch = []
+        self._bg_fg = []
+        self._bg_bg = []
 
         self.server_seed = secrets.token_hex(16)
         self.nonce = 0
+        self.commit_short = hashlib.sha256(self.server_seed.encode()).hexdigest()[:6]
 
-        self.bankroll = 1000
-        self.best = 1000
-        self.score = 1000.0
-        self.bet_idx = 0
+        # Start with 1200 CR (20 x 60 — exact integer multiple for every Craps ratio!)
+        self.bankroll = 1200
+        self.best = 1200
+        self.score = 1200.0
+        self.zone_idx = 0
         self.size_idx = 1  # 120 CR
+        self.rebuy_count = 0
 
-        # Craps Table State Machine: COME_OUT (puck OFF) <-> POINT_ON (puck ON)
+        # Craps Table State Machine: COME_OUT (Puck OFF) <-> POINT_ON (Puck ON)
         self.phase = "COME_OUT"
         self.point = None
         self.line_type = None   # "PASS" | "DONT" | None
         self.line_bet = 0
-        self.free_odds = 0      # 0.00% House Edge Free Odds!
+        self.free_odds = 0      # 0.00% HE Free Odds (strictly multiple of 60)
+        self.field_bet = 0      # 1-roll Field
+        self.place6_bet = 0     # Place 6 (7:6, OFF on Come-Out, WORKING on Point ON)
+        self.place8_bet = 0     # Place 8 (7:6, OFF on Come-Out, WORKING on Point ON)
+
+        # Shooter Streak Meter
+        self.shooter_rolls = 0
+        self.points_made = 0
+        self.best_streak = 0
+        self.total_rolls = 0
 
         self.d1 = 4
         self.d2 = 3
@@ -91,24 +164,185 @@ class Game:
         self.disp_d2 = 3
         self.rolling = False
         self.roll_t = 0.0
-        self.roll_dur = 0.65
+        self.roll_dur = 0.64
 
-        self.history = [7, 6, 8, 11, 4, 9, 5, 10]
-        self.banner = "COME-OUT ROLL (PUCK OFF) · [Space] ROLL"
-        self.banner_rgb = (255, 226, 110)
+        # Clean empty history (no fake pre-filled rolls!)
+        self.history = []
+        self.delta_val = 0
+        self.delta_t = 0.0
+        self.banner = "COME-OUT ROLL (PUCK OFF) · [Enter] PLACE PASS/DON'T · [Space] ROLL!"
+        self.banner_rgb = self.theme["gold"]
 
-        self.shake_t = 0.0
-        self.shake_mag = 0.0
-        self.crash_timer = 0.0
+        self.log_lines = []
+        self.show_help = False
+        self.ever_played = False
+        self.auto_mode = False
+        self.last_input_t = 0.0
         self.border_flash = 0.0
         self.border_flash_col = 82
-        self.auto_mode = True
-        self.ever_played = False
-        self.last_input_t = 0.0
         self.crashed_after_done = False
+        self.crash_timer = 0.0
+
         self.t = 0.0
-        self.auto_cd = 0.70
+        self.shake_t = 0.0
+        self.shake_mag = 0.0
         self.particles = []
+
+        self._rebuild_bg()
+        self._log(f"Downtown Vegas Pit · PF#{self.commit_short} · 1200 CR", self.c_gold)
+        self._log("3x-4x-5x Free Odds = 0.00% House Edge!", self.c_accent2)
+
+    def _log(self, msg, rgb=None):
+        col = _rgb(rgb) if rgb is not None else self.c_text
+        self.log_lines.append((msg, col))
+        if len(self.log_lines) > 16:
+            self.log_lines = self.log_lines[-16:]
+
+    def _flash_delta(self, amount):
+        if amount != 0:
+            self.delta_val = amount
+            self.delta_t = 2.4
+
+    def _total_on_table(self):
+        return self.line_bet + self.free_odds + self.field_bet + self.place6_bet + self.place8_bet
+
+    def _sync_score(self):
+        total_eq = self.bankroll + self._total_on_table()
+        self.score = float(total_eq)
+        self.best = max(self.best, int(self.bankroll))
+
+    def _update_colors(self):
+        th = self.theme
+        self.c_bg = _rgb(th["bg"])
+        self.c_bg2 = _rgb(th["bg2"])
+        self.c_panel = _rgb(th["panel"])
+        self.c_border = _rgb(th["border"])
+        self.c_felt = _lerp_rgb(th["bg"], (8, 44, 24), 0.40)
+        self.c_felt_hi = _lerp_rgb(th["bg2"], (14, 58, 32), 0.40)
+        self.c_rail = _lerp_rgb(th["border"], (142, 82, 42), 0.45)
+        self.c_rail_bg = _lerp_rgb(th["bg"], (52, 26, 14), 0.45)
+        self.c_text = _rgb(th["text"])
+        self.c_muted = _rgb(th["muted"])
+        self.c_accent = _rgb(th["accent"])
+        self.c_accent2 = _rgb(th["accent2"])
+        self.c_good = _rgb(th["good"])
+        self.c_warn = _rgb(th["warn"])
+        self.c_bad = _rgb(th["bad"])
+        self.c_gold = _rgb(th["gold"])
+
+    def set_theme(self, theme):
+        merged = dict(DEFAULT_THEME)
+        if isinstance(theme, dict):
+            for k, v in theme.items():
+                if isinstance(v, (tuple, list)) and len(v) == 3:
+                    merged[k] = _rgb(v)
+                else:
+                    merged[k] = v
+        self.theme = merged
+        self._ansi_cache.clear()
+        self._rebuild_bg()
+
+    def resize(self, width, height):
+        self.w = max(40, int(width))
+        self.h = max(14, int(height))
+        self.particles = [
+            p for p in self.particles if 0 <= p[0] < self.w and 1 <= p[1] < self.h - 1
+        ]
+        self._rebuild_bg()
+
+    def _layout_metrics(self):
+        w, h = self.w, self.h
+        wide = w >= 110
+        hud_w = max(32, min(44, int(w * 0.28))) if wide else 0
+        stage_w = (w - hud_w) if wide else w
+        return wide, stage_w, hud_w
+
+    def _rebuild_bg(self):
+        self._update_colors()
+        w, h = self.w, self.h
+        wide, stage_w, hud_w = self._layout_metrics()
+
+        bg_ch = [[" "] * w for _ in range(h)]
+        bg_fg = [[self.c_muted] * w for _ in range(h)]
+        bg_bg = [[self.c_bg] * w for _ in range(h)]
+
+        for c in range(w):
+            bg_bg[0][c] = self.c_panel
+            bg_bg[h - 1][c] = self.c_panel
+
+        # Vegas Craps Pit emerald table with padded mahogany/brass bumper wall
+        tx0, ty0 = 1, 1
+        tx1, ty1 = stage_w - 2, h - 2
+        cx = (tx0 + tx1) * 0.5
+        cy = (ty0 + ty1) * 0.46
+        rx = max(8.0, (tx1 - tx0) * 0.54)
+        ry = max(4.0, (ty1 - ty0) * 0.54)
+        felt_mid = _lerp_rgb(self.c_felt, self.c_felt_hi, 0.55)
+        felt_lit = _lerp_rgb(self.c_felt_hi, self.c_accent, 0.08)
+
+        for r in range(ty0, ty1 + 1):
+            dy = (r - cy) / ry
+            dy2 = dy * dy
+            rb, rc, rf = bg_bg[r], bg_ch[r], bg_fg[r]
+            for c in range(tx0, tx1 + 1):
+                if r == ty0 or r == ty1 or c == tx0 or c == tx1:
+                    rb[c] = self.c_rail_bg
+                    rf[c] = self.c_rail
+                    if r == ty0 and c == tx0:
+                        rc[c] = "╔"
+                    elif r == ty0 and c == tx1:
+                        rc[c] = "╗"
+                    elif r == ty1 and c == tx0:
+                        rc[c] = "╚"
+                    elif r == ty1 and c == tx1:
+                        rc[c] = "╝"
+                    elif r == ty0 or r == ty1:
+                        rc[c] = "═"
+                    else:
+                        rc[c] = "║"
+                else:
+                    dx = (c - cx) / rx
+                    d2 = dx * dx + dy2
+                    if d2 < 0.25:
+                        rb[c] = felt_lit
+                    elif d2 < 0.62:
+                        rb[c] = felt_mid
+                    else:
+                        rb[c] = self.c_felt
+
+        inlay = "══◈ DOWNTOWN VEGAS CRAPS PIT · 3x-4x-5x FREE ODDS ◈══"
+        ix = max(3, (tx0 + tx1) // 2 - len(inlay) // 2)
+        for i, ch in enumerate(inlay):
+            if ix + i < tx1 - 1:
+                bg_ch[ty0][ix + i] = ch
+                bg_fg[ty0][ix + i] = self.c_gold
+
+        # Rubber diamond backwall pattern inside left/right edges of craps tub
+        for r in range(ty0 + 3, ty1 - 2, 2):
+            if tx0 + 1 < tx1 - 1:
+                bg_ch[r][tx0 + 1] = "◆"
+                bg_fg[r][tx0 + 1] = self.c_border
+                bg_ch[r][tx1 - 1] = "◆"
+                bg_fg[r][tx1 - 1] = self.c_border
+
+        if wide and hud_w >= 26:
+            px0, px1 = stage_w, w - 1
+            for r in range(1, h - 1):
+                for c in range(px0, px1 + 1):
+                    bg_bg[r][c] = self.c_bg2
+                bg_ch[r][px0], bg_fg[r][px0] = "│", self.c_border
+                bg_ch[r][px1], bg_fg[r][px1] = "│", self.c_border
+            for c in range(px0 + 1, px1):
+                bg_ch[1][c], bg_fg[1][c] = "─", self.c_border
+                bg_ch[h - 2][c], bg_fg[h - 2][c] = "─", self.c_border
+            bg_ch[1][px0], bg_fg[1][px0] = "╭", self.c_border
+            bg_ch[1][px1], bg_fg[1][px1] = "╮", self.c_border
+            bg_ch[h - 2][px0], bg_fg[h - 2][px0] = "╰", self.c_border
+            bg_ch[h - 2][px1], bg_fg[h - 2][px1] = "╯", self.c_border
+
+        self._bg_ch = bg_ch
+        self._bg_fg = bg_fg
+        self._bg_bg = bg_bg
 
     def _pf_roll(self):
         self.nonce += 1
@@ -117,7 +351,7 @@ class Game:
         for idx in range(2):
             cur = 0
             while True:
-                msg = f"craps:{self.nonce}:{idx}:{cur}".encode()
+                msg = f"vegas-craps:{self.nonce}:{idx}:{cur}".encode()
                 dig = hmac.new(self.server_seed.encode(), msg, hashlib.sha256).digest()
                 v = int.from_bytes(dig[:4], "big")
                 if v < limit:
@@ -126,37 +360,21 @@ class Game:
                 cur += 1
         return dice[0], dice[1]
 
-    def _sparks(self, x, y, count, rgb0, rgb1=(145, 25, 45)):
+    def _sparks_center(self, count, rgb0, rgb1):
+        _, stage_w, _ = self._layout_metrics()
+        cx = stage_w * 0.5
+        cy = self.h * 0.44
         for _ in range(count):
-            ttl = random.uniform(0.22, 0.52)
+            ang = random.uniform(0.0, math.tau)
+            ttl = random.uniform(0.24, 0.54)
             self.particles.append([
-                x + random.uniform(-1.8, 1.8),
-                y + random.uniform(-0.5, 0.5),
-                random.uniform(-18.0, 18.0),
-                random.uniform(-6.0, 6.0),
-                random.choice(["✦", "✧", "*", "·"]),
-                ttl,
-                ttl,
-                rgb0,
-                rgb1,
+                cx + math.cos(ang) * random.uniform(6.0, 14.0),
+                cy + math.sin(ang) * random.uniform(2.0, 5.0),
+                math.cos(ang) * random.uniform(8.0, 16.0),
+                math.sin(ang) * random.uniform(2.5, 6.0),
+                random.choice(("✦", "✧", "★", "·")),
+                ttl, ttl, _rgb(rgb0), _rgb(rgb1),
             ])
-
-    def _take_control(self):
-        self.last_input_t = time.monotonic()
-        if self.auto_mode:
-            self.auto_mode = False
-            self.ever_played = True
-            self.bankroll = 1000
-            self.best = 1000
-            self.score = 1000.0
-            self.phase = "COME_OUT"
-            self.point = None
-            self.line_type = None
-            self.line_bet = 0
-            self.free_odds = 0
-            self.rolling = False
-            self.banner = "COME-OUT ROLL · [←/→] BET · [Space] ROLL"
-            self.banner_rgb = (115, 245, 255)
 
     def _max_free_odds(self):
         if self.phase != "POINT_ON" or not self.line_bet or self.point not in ODDS_INFO:
@@ -164,615 +382,936 @@ class Game:
         return self.line_bet * ODDS_INFO[self.point][0]
 
     def _effective_he(self):
-        bid, _, _, base_he = BETS[self.bet_idx]
-        if self.line_type in ("PASS", "DONT") and self.line_bet > 0:
-            base = 1.41 if self.line_type == "PASS" else 1.36
-            if self.free_odds > 0:
-                return base * self.line_bet / float(self.line_bet + self.free_odds)
-            return base
-        return base_he
+        # Compute weighted blended House Edge across all active table bets!
+        tot_w = self._total_on_table()
+        if tot_w > 0:
+            weighted = 0.0
+            if self.line_bet > 0:
+                weighted += self.line_bet * (1.41 if self.line_type == "PASS" else 1.36)
+            # free_odds contributes 0.00% * free_odds!
+            weighted += self.field_bet * 2.78
+            weighted += (self.place6_bet + self.place8_bet) * 1.52
+            return weighted / float(tot_w)
+        return ZONES[self.zone_idx][4]
 
-    def _add_free_odds(self, from_user=False):
-        if self.phase != "POINT_ON" or not self.line_bet:
-            self.banner = "SET A POINT ON PASS/DON'T TO ADD 0.00% ODDS!"
-            self.banner_rgb = (255, 210, 95)
-            if from_user:
+    def _ensure_bankroll(self):
+        if self.bankroll < BET_SIZES[0] and self._total_on_table() == 0:
+            self.rebuy_count += 1
+            self.bankroll += 1200
+            self._flash_delta(1200)
+            self._log(f"VEGAS MARKER #{self.rebuy_count}: +1200 CR", self.c_warn)
+            self.banner = f"PIT CREDIT LINE #{self.rebuy_count}: +1200 CR ADDED!"
+            self.banner_rgb = self.c_warn
+
+    def _place_on_zone(self, zid=None):
+        self._ensure_bankroll()
+        if zid is None:
+            zid = ZONES[self.zone_idx][0]
+        chip = BET_SIZES[self.size_idx]
+        # Snap strictly to multiple of 60!
+        afford = (self.bankroll // 60) * 60
+        amt = min(chip, afford)
+
+        if zid == "ODDS":
+            if self.phase != "POINT_ON" or self.line_bet <= 0:
+                self.banner = "FREE ODDS ONLY AVAILABLE WHEN PUCK IS ON & PASS/DON'T ACTIVE!"
+                self.banner_rgb = self.c_warn
+                self.sfx.play("deflect")
+                return False
+            max_o = self._max_free_odds()
+            room = ((max_o - self.free_odds) // 60) * 60
+            if room < 60:
+                self.banner = f"MAX {ODDS_INFO[self.point][0]}x FREE ODDS ACTIVE ({self.free_odds} CR · 0.00% HE)!"
+                self.banner_rgb = self.c_good
                 self.sfx.play("select")
-            return
-        max_o = self._max_free_odds()
-        if self.free_odds >= max_o:
-            self.banner = f"MAX {ODDS_INFO[self.point][0]}x FREE ODDS ACTIVE (0.00% HE)!"
-            self.banner_rgb = (115, 250, 175)
-            if from_user:
-                self.sfx.play("select")
-            return
-        add_amt = min(self.line_bet, max_o - self.free_odds, self.bankroll)
-        if add_amt < 60:
-            self.banner = "LOW BANKROLL FOR MORE ODDS!"
-            self.banner_rgb = (255, 120, 110)
-            return
-        self.bankroll -= add_amt
-        self.free_odds += add_amt
-        ratio = ODDS_INFO[self.point][1] if self.line_type == "PASS" else ODDS_INFO[self.point][2]
-        self.banner = f"FREE ODDS +{add_amt} ({ratio} · 0.00% HE!)"
-        self.banner_rgb = (100, 255, 195)
-        self.border_flash = 0.20
-        self.border_flash_col = 51
-        if from_user or not self.auto_mode:
+                return False
+            add_o = min(amt, room)
+            if add_o < 60:
+                self.banner = "NEED AT LEAST 60 CR FOR FREE ODDS!"
+                self.banner_rgb = self.c_bad
+                self.sfx.play("deflect")
+                return False
+            self.bankroll -= add_o
+            self.free_odds += add_o
+            ratio = ODDS_INFO[self.point][1 if self.line_type == "PASS" else 2]
+            self.banner = f"ADDED +{add_o} FREE ODDS ({ratio} · 0.00% HE -> NET {self._effective_he():.2f}%)"
+            self.banner_rgb = self.c_accent2
+            self.border_flash = 0.18
+            self.border_flash_col = 51
+            self._log(f"+{add_o} Free Odds @ {ratio} (Net HE {self._effective_he():.2f}%)", self.c_accent2)
+            self._sync_score()
             self.sfx.play("boost")
+            return True
 
-    def _start_roll(self, from_user=False):
-        if self.rolling:
-            return
-        if self.bankroll < BET_SIZES[0] and self.line_bet == 0:
-            self.bankroll = 1000
-        bid = BETS[self.bet_idx][0]
+        if amt < 60:
+            self.banner = "LOW BANKROLL (MIN CHIP 60 CR) · [Space] ROLL ACTIVE BETS"
+            self.banner_rgb = self.c_warn
+            self.sfx.play("deflect")
+            return False
 
-        if self.line_bet == 0 and bid in ("PASS", "DONT"):
-            wager = min(self.bankroll, BET_SIZES[self.size_idx])
-            wager = (wager // 60) * 60
-            if wager < 60:
-                self.bankroll = 1000
-                wager = BET_SIZES[self.size_idx]
-            self.bankroll -= wager
-            self.line_type = bid
-            self.line_bet = wager
+        if zid in ("PASS", "DONT"):
+            if self.phase == "POINT_ON":
+                self.banner = "LINE BETS LOCKED ON POINT ON! STACK FREE ODDS, FIELD, OR PLACE 6/8!"
+                self.banner_rgb = self.c_warn
+                self.sfx.play("deflect")
+                return False
+            if self.line_type is not None and self.line_type != zid:
+                self.banner = f"ALREADY ON {self.line_type}! PRESS [c] TO SWITCH LINE SIDE"
+                self.banner_rgb = self.c_warn
+                self.sfx.play("deflect")
+                return False
+            self.bankroll -= amt
+            self.line_type = zid
+            self.line_bet += amt
+            self.banner = f"STAKED +{amt} ON {zid} LINE (TOTAL {self.line_bet} CR) · [Space] COME-OUT ROLL!"
+            self.banner_rgb = self.c_gold
+            self._sync_score()
+            self.sfx.play("select")
+            return True
+
+        if zid == "FIELD":
+            self.bankroll -= amt
+            self.field_bet += amt
+            self.banner = f"FIELD 1-ROLL +{amt} (TOTAL {self.field_bet} CR) · [Space] ROLL!"
+            self.banner_rgb = self.c_accent2
+            self._sync_score()
+            self.sfx.play("select")
+            return True
+
+        if zid == "PLACE6":
+            self.bankroll -= amt
+            self.place6_bet += amt
+            st = "WORKING!" if self.phase == "POINT_ON" else "OFF ON COME-OUT"
+            self.banner = f"PLACE 6 (7:6) +{amt} (TOTAL {self.place6_bet} · {st})"
+            self.banner_rgb = self.c_accent2
+            self._sync_score()
+            self.sfx.play("select")
+            return True
+
+        if zid == "PLACE8":
+            self.bankroll -= amt
+            self.place8_bet += amt
+            st = "WORKING!" if self.phase == "POINT_ON" else "OFF ON COME-OUT"
+            self.banner = f"PLACE 8 (7:6) +{amt} (TOTAL {self.place8_bet} · {st})"
+            self.banner_rgb = self.c_accent2
+            self._sync_score()
+            self.sfx.play("select")
+            return True
+
+        return False
+
+    def _take_down(self):
+        # Take down removable bets (everything except a contract PASS LINE bet during POINT_ON)
+        refund = 0
+        removed = []
+        if self.free_odds > 0:
+            refund += self.free_odds
+            removed.append(f"ODDS {self.free_odds}")
             self.free_odds = 0
+        if self.field_bet > 0:
+            refund += self.field_bet
+            removed.append(f"FIELD {self.field_bet}")
+            self.field_bet = 0
+        if self.place6_bet > 0:
+            refund += self.place6_bet
+            removed.append(f"PL6 {self.place6_bet}")
+            self.place6_bet = 0
+        if self.place8_bet > 0:
+            refund += self.place8_bet
+            removed.append(f"PL8 {self.place8_bet}")
+            self.place8_bet = 0
+        if self.line_bet > 0:
+            if self.line_type == "PASS" and self.phase == "POINT_ON":
+                pass  # Contract bet!
+            else:
+                refund += self.line_bet
+                removed.append(f"{self.line_type} {self.line_bet}")
+                self.line_bet = 0
+                self.line_type = None
+
+        if refund > 0:
+            self.bankroll += refund
+            self._sync_score()
+            self.banner = f"TOOK DOWN +{refund} CR ({', '.join(removed)})"
+            self.banner_rgb = self.c_accent2
+            self._log(f"Took down +{refund} CR ({', '.join(removed)})", self.c_muted)
+            self.sfx.play("select")
+        elif self.line_type == "PASS" and self.phase == "POINT_ON":
+            self.banner = "PASS LINE IS A CONTRACT BET — CANNOT REMOVE UNTIL POINT OR 7!"
+            self.banner_rgb = self.c_warn
+            self._log("Pass Line is contract-locked until Point or 7", self.c_warn)
+            self.sfx.play("deflect")
+        else:
+            self.banner = "NO REMOVABLE CHIPS ON TABLE · [Enter] PLACE BET"
+            self.banner_rgb = self.c_muted
+            self.sfx.play("select")
+
+    def _start_roll(self):
+        if self.rolling:
+            self._resolve_roll()
+            return
+
+        if self._total_on_table() == 0:
+            # Zero-friction start: stage 1 chip on hovered valid slot (fallback to PASS on Come-Out)
+            zid = ZONES[self.zone_idx][0]
+            if zid == "ODDS" or (self.phase == "POINT_ON" and zid in ("PASS", "DONT")):
+                zid = "FIELD" if self.phase == "POINT_ON" else "PASS"
+            if not self._place_on_zone(zid):
+                return
 
         self.d1, self.d2 = self._pf_roll()
         self.rolling = True
         self.roll_t = 0.0
-        self.roll_dur = 0.62 if from_user else 0.50
-        if from_user or not self.auto_mode:
-            self.sfx.play("jump")
+        self.roll_dur = 0.62
+        self.banner = f"SHOOTER COMING OUT... TABLE ACTION: {self._total_on_table()} CR"
+        self.banner_rgb = self.c_gold
+        self.sfx.play("jump")
 
     def _resolve_roll(self):
         self.rolling = False
         self.disp_d1, self.disp_d2 = self.d1, self.d2
         total = self.d1 + self.d2
+        call = _dice_callout(self.d1, self.d2)
+        self.total_rolls += 1
         self.history.insert(0, total)
-        if len(self.history) > 14:
+        if len(self.history) > 16:
             self.history.pop()
 
-        bid = BETS[self.bet_idx][0]
-        net_msg = ""
-        won_flag = False
-        lost_flag = False
+        # CRITICAL FIX: capture had_odds BEFORE resetting self.free_odds!
+        had_odds = self.free_odds > 0
+        net_delta = 0
+        events = []
+        won_any = False
+        lost_any = False
 
-        if self.line_bet == 0 and bid in ("FIELD", "PLACE68"):
-            wager = min(self.bankroll, BET_SIZES[self.size_idx])
-            wager = (wager // 60) * 60
-            if wager >= 60:
-                if bid == "FIELD":
-                    self.bankroll -= wager
-                    if total == 2:
-                        self.bankroll += wager * 3
-                        net_msg = f"SNAKE EYES 2! FIELD 2:1 (+{wager * 2})"
-                        won_flag = True
-                    elif total == 12:
-                        self.bankroll += wager * 4
-                        net_msg = f"MIDNIGHT 12! FIELD 3:1 (+{wager * 3})"
-                        won_flag = True
-                    elif total in (3, 4, 9, 10, 11):
-                        self.bankroll += wager * 2
-                        net_msg = f"ROLLED {total}! FIELD WIN (+{wager})"
-                        won_flag = True
-                    else:
-                        net_msg = f"ROLLED {total} · FIELD LOST (-{wager})"
-                        lost_flag = True
-                elif bid == "PLACE68":
-                    if total in (6, 8):
-                        profit = (wager * 7) // 6
-                        self.bankroll += profit
-                        net_msg = f"HIT {total}! PLACE 6/8 7:6 (+{profit})"
-                        won_flag = True
-                    elif total == 7:
-                        self.bankroll -= wager
-                        net_msg = f"SEVEN OUT! PLACE 6/8 LOST (-{wager})"
-                        lost_flag = True
-                    else:
-                        net_msg = f"ROLLED {total} · PLACE 6/8 STAYS LIVE"
+        # 1. Resolve independent 1-Roll FIELD bet
+        if self.field_bet > 0:
+            fw = self.field_bet
+            self.field_bet = 0
+            if total == 2:
+                self.bankroll += fw * 3
+                net_delta += fw * 2
+                events.append(f"FIELD 2:1 +{fw * 2}")
+                won_any = True
+            elif total == 12:
+                self.bankroll += fw * 4
+                net_delta += fw * 3
+                events.append(f"FIELD 3:1 +{fw * 3}")
+                won_any = True
+            elif total in (3, 4, 9, 10, 11):
+                self.bankroll += fw * 2
+                net_delta += fw
+                events.append(f"FIELD +{fw}")
+                won_any = True
+            else:
+                net_delta -= fw
+                events.append(f"FIELD -{fw}")
+                lost_any = True
 
+        # 2. Resolve independent PLACE 6 & PLACE 8 (authentic: OFF on Come-Out, WORKING on Point ON!)
+        if self.phase == "POINT_ON":
+            if self.place6_bet > 0:
+                if total == 6:
+                    prof = (self.place6_bet * 7) // 6
+                    self.bankroll += prof
+                    net_delta += prof
+                    events.append(f"PL6(7:6) +{prof}")
+                    won_any = True
+                elif total == 7:
+                    net_delta -= self.place6_bet
+                    events.append(f"PL6 -{self.place6_bet}")
+                    self.place6_bet = 0
+                    lost_any = True
+            if self.place8_bet > 0:
+                if total == 8:
+                    prof = (self.place8_bet * 7) // 6
+                    self.bankroll += prof
+                    net_delta += prof
+                    events.append(f"PL8(7:6) +{prof}")
+                    won_any = True
+                elif total == 7:
+                    net_delta -= self.place8_bet
+                    events.append(f"PL8 -{self.place8_bet}")
+                    self.place8_bet = 0
+                    lost_any = True
+
+        # 3. Resolve Line Bet + Free Odds + Puck State Machine + Shooter Streak
         if self.phase == "COME_OUT":
+            self.shooter_rolls += 1
             if total in (7, 11):
                 if self.line_type == "PASS":
                     win = self.line_bet
                     self.bankroll += self.line_bet + win
-                    net_msg = f"NATURAL {total}! PASS WINS +{win} CR!"
-                    won_flag = True
+                    net_delta += win
+                    events.insert(0, f"NATURAL {total}! PASS +{win}")
+                    won_any = True
                     self.line_bet = 0
                     self.line_type = None
                 elif self.line_type == "DONT":
-                    net_msg = f"NATURAL {total}! DON'T PASS LOSES -{self.line_bet}"
-                    lost_flag = True
+                    net_delta -= self.line_bet
+                    events.insert(0, f"NATURAL {total}! DON'T -{self.line_bet}")
+                    lost_any = True
                     self.line_bet = 0
                     self.line_type = None
-                elif not net_msg:
-                    net_msg = f"NATURAL {total} ON COME-OUT!"
+                else:
+                    events.insert(0, f"NATURAL {total} (COME-OUT)")
             elif total in (2, 3, 12):
                 if self.line_type == "PASS":
-                    net_msg = f"CRAPS {total}! PASS LINE LOSES -{self.line_bet}"
-                    lost_flag = True
+                    net_delta -= self.line_bet
+                    events.insert(0, f"CRAPS {total}! PASS -{self.line_bet}")
+                    lost_any = True
                     self.line_bet = 0
                     self.line_type = None
                 elif self.line_type == "DONT":
                     if total == 12:
                         self.bankroll += self.line_bet
-                        net_msg = "CRAPS 12! BAR 12 PUSH (RETURNED)"
+                        events.insert(0, "CRAPS 12 BAR PUSH")
                     else:
                         win = self.line_bet
                         self.bankroll += self.line_bet + win
-                        net_msg = f"CRAPS {total}! DON'T PASS WINS +{win}!"
-                        won_flag = True
+                        net_delta += win
+                        events.insert(0, f"CRAPS {total}! DON'T +{win}")
+                        won_any = True
                     self.line_bet = 0
                     self.line_type = None
-                elif not net_msg:
-                    net_msg = f"CRAPS {total} ON COME-OUT!"
+                else:
+                    events.insert(0, f"CRAPS {total} (COME-OUT)")
             else:
                 self.phase = "POINT_ON"
                 self.point = total
-                ratio = ODDS_INFO[total][1] if self.line_type != "DONT" else ODDS_INFO[total][2]
-                if not net_msg:
-                    net_msg = f"POINT IS {total}! [↑] ADD 0% ODDS ({ratio})"
+                ratio = ODDS_INFO[total][1 if self.line_type != "DONT" else 2]
+                events.insert(0, f"POINT SET TO {total}! ({ratio} FREE ODDS OPEN)")
         else:
             pt = self.point
             if total == pt:
+                self.shooter_rolls += 1
+                self.points_made += 1
+                self.best_streak = max(self.best_streak, self.shooter_rolls)
                 if self.line_type == "PASS":
-                    line_win = self.line_bet
-                    odds_win = 0
+                    lw = self.line_bet
+                    ow = 0
                     if self.free_odds > 0:
                         if pt in (4, 10):
-                            odds_win = self.free_odds * 2
+                            ow = self.free_odds * 2
                         elif pt in (5, 9):
-                            odds_win = (self.free_odds * 3) // 2
+                            ow = (self.free_odds * 3) // 2
                         else:
-                            odds_win = (self.free_odds * 6) // 5
-                    self.bankroll += self.line_bet + line_win + self.free_odds + odds_win
-                    net_msg = f"POINT {pt} HIT! +{line_win} LINE +{odds_win} ODDS!"
-                    won_flag = True
+                            ow = (self.free_odds * 6) // 5
+                    self.bankroll += self.line_bet + lw + self.free_odds + ow
+                    net_delta += lw + ow
+                    od_s = f" +{ow} ODDS!" if ow else ""
+                    events.insert(0, f"★ POINT {pt} HIT! +{lw} LINE{od_s}")
+                    won_any = True
                 elif self.line_type == "DONT":
                     loss = self.line_bet + self.free_odds
-                    net_msg = f"POINT {pt} HIT! DON'T LOSES -{loss}"
-                    lost_flag = True
-                elif not net_msg:
-                    net_msg = f"POINT {pt} MADE! PUCK OFF"
+                    net_delta -= loss
+                    events.insert(0, f"POINT {pt} HIT! DON'T -{loss}")
+                    lost_any = True
+                else:
+                    events.insert(0, f"POINT {pt} MADE! PUCK OFF")
                 self.phase = "COME_OUT"
                 self.point = None
                 self.line_bet = 0
                 self.line_type = None
                 self.free_odds = 0
             elif total == 7:
+                self.best_streak = max(self.best_streak, self.shooter_rolls)
                 if self.line_type == "DONT":
-                    line_win = self.line_bet
-                    odds_win = 0
+                    lw = self.line_bet
+                    ow = 0
                     if self.free_odds > 0:
                         if pt in (4, 10):
-                            odds_win = self.free_odds // 2
+                            ow = self.free_odds // 2
                         elif pt in (5, 9):
-                            odds_win = (self.free_odds * 2) // 3
+                            ow = (self.free_odds * 2) // 3
                         else:
-                            odds_win = (self.free_odds * 5) // 6
-                    self.bankroll += self.line_bet + line_win + self.free_odds + odds_win
-                    net_msg = f"SEVEN OUT! DON'T WINS +{line_win} +{odds_win} ODDS!"
-                    won_flag = True
+                            ow = (self.free_odds * 5) // 6
+                    self.bankroll += self.line_bet + lw + self.free_odds + ow
+                    net_delta += lw + ow
+                    od_s = f" +{ow} ODDS!" if ow else ""
+                    events.insert(0, f"★ SEVEN OUT! DON'T +{lw}{od_s}")
+                    won_any = True
                 elif self.line_type == "PASS":
                     loss = self.line_bet + self.free_odds
-                    net_msg = f"SEVEN OUT! PASS LOSES -{loss} CR"
-                    lost_flag = True
-                elif not net_msg:
-                    net_msg = "SEVEN OUT! PUCK BACK TO OFF"
+                    net_delta -= loss
+                    events.insert(0, f"SEVEN OUT! PASS -{loss}")
+                    lost_any = True
+                else:
+                    events.insert(0, "SEVEN OUT! NEW SHOOTER")
+                self.shooter_rolls = 0
+                self.points_made = 0
                 self.phase = "COME_OUT"
                 self.point = None
                 self.line_bet = 0
                 self.line_type = None
                 self.free_odds = 0
             else:
-                if not net_msg:
-                    hard = " HARD!" if self.d1 == self.d2 else ""
-                    net_msg = f"ROLLED {total}{hard} · POINT STAYS {pt}"
+                self.shooter_rolls += 1
+                self.best_streak = max(self.best_streak, self.shooter_rolls)
+                if not events:
+                    events.append(f"{call} ({self.d1}+{self.d2}) · POINT STAYS {pt}")
 
-        self.best = max(self.best, int(self.bankroll))
-        self.score = float(self.bankroll)
-        self.banner = net_msg
+        self._sync_score()
+        self._flash_delta(net_delta)
+        summary = " · ".join(events)
+        self.banner = f"[{self.d1}+{self.d2}={total:2d} {call}] {summary}"
 
-        sy = 3.0 if self.h < 12 else self.h * 0.50
-        if won_flag:
-            self.banner_rgb = (110, 255, 160)
-            self.border_flash = 0.34
-            self.border_flash_col = 82
+        log_col = self.c_good if (won_any and net_delta >= 0) else (self.c_bad if (lost_any and net_delta < 0) else self.c_gold)
+        self._log(f"#{self.total_rolls} [{self.d1}+{self.d2}={total}] {summary}", log_col)
+
+        if won_any and net_delta >= 0:
+            big = had_odds or net_delta >= 240
+            self.banner_rgb = self.c_gold if big else self.c_good
+            self.border_flash = 0.36 if big else 0.24
+            self.border_flash_col = 226 if big else 82
             self.shake_t = 0.16
             self.shake_mag = 1.0
-            self._sparks(14.0, sy, 20, (255, 240, 115), (45, 220, 130))
-            if not self.auto_mode:
-                self.sfx.play("win" if self.free_odds > 0 else "coin")
-        elif lost_flag:
-            self.banner_rgb = (255, 95, 110)
-            self.border_flash = 0.26
+            self._sparks_center(22 if big else 14, self.c_gold, self.c_good)
+            self.sfx.play("win" if big else "coin")
+        elif lost_any and net_delta < 0:
+            self.banner_rgb = self.c_bad
+            self.border_flash = 0.24
             self.border_flash_col = 196
             self.shake_t = 0.20
-            self.shake_mag = 1.2
-            self.crash_timer = 0.26
-            self._sparks(14.0, sy, 12, (255, 105, 95), (145, 20, 35))
-            if not self.auto_mode:
-                self.sfx.play("crash")
+            self.shake_mag = 1.1
+            self.crash_timer = 0.24
+            self._sparks_center(12, self.c_bad, (150, 26, 38))
+            self.sfx.play("crash")
         else:
-            self.banner_rgb = (255, 226, 110)
-            if not self.auto_mode:
-                self.sfx.play("deflect")
+            self.banner_rgb = self.c_gold
+            self.sfx.play("deflect")
+
+    def _reset_session(self):
+        self.server_seed = secrets.token_hex(16)
+        self.nonce = 0
+        self.commit_short = hashlib.sha256(self.server_seed.encode()).hexdigest()[:6]
+        self.bankroll = 1200
+        self.best = 1200
+        self.score = 1200.0
+        self.rebuy_count = 0
+        self.phase = "COME_OUT"
+        self.point = None
+        self.line_type = None
+        self.line_bet = 0
+        self.free_odds = 0
+        self.field_bet = 0
+        self.place6_bet = 0
+        self.place8_bet = 0
+        self.shooter_rolls = 0
+        self.points_made = 0
+        self.best_streak = 0
+        self.total_rolls = 0
+        self.rolling = False
+        self.history.clear()
+        self.delta_val = 0
+        self.delta_t = 0.0
+        self.particles.clear()
+        self.log_lines.clear()
+        self.banner = "FRESH VEGAS CRAPS TABLE · [Enter] BET · [Space] COME-OUT ROLL!"
+        self.banner_rgb = self.c_gold
+        self._log(f"Fresh Craps Pit · PF#{self.commit_short} · 1200 CR", self.c_gold)
 
     def on_key(self, action):
-        self._take_control()
-        if self.rolling:
+        self.ever_played = True
+        self.last_input_t = time.monotonic()
+
+        if action == "help":
+            self.show_help = not self.show_help
+            self.sfx.play("select")
             return
+        if self.show_help:
+            if action in ("esc", "space", "enter"):
+                self.show_help = False
+                self.sfx.play("select")
+            return
+
+        if action == "restart":
+            self.sfx.play("select")
+            self._reset_session()
+            return
+
+        if action == "space":
+            self._start_roll()
+            return
+
+        if self.rolling:
+            if action in ("slow", "enter", "action"):
+                self._resolve_roll()
+            return
+
         if action == "left":
-            if self.line_type == "PASS" and self.phase == "POINT_ON":
-                self.banner = "PASS LINE IS A CONTRACT BET UNTIL 7 OR POINT!"
-                self.banner_rgb = (255, 200, 95)
-            else:
-                self.bet_idx = (self.bet_idx - 1) % len(BETS)
+            self.zone_idx = (self.zone_idx - 1) % len(ZONES)
+            z = ZONES[self.zone_idx]
+            self.banner = f"ZONE: {z[1]} ({z[3]} · HE {z[4]:.2f}%) — {z[5]}"
+            self.banner_rgb = self.c_accent2
             self.sfx.play("select")
         elif action == "right":
-            if self.line_type == "PASS" and self.phase == "POINT_ON":
-                self.banner = "PASS LINE IS A CONTRACT BET UNTIL 7 OR POINT!"
-                self.banner_rgb = (255, 200, 95)
-            else:
-                self.bet_idx = (self.bet_idx + 1) % len(BETS)
+            self.zone_idx = (self.zone_idx + 1) % len(ZONES)
+            z = ZONES[self.zone_idx]
+            self.banner = f"ZONE: {z[1]} ({z[3]} · HE {z[4]:.2f}%) — {z[5]}"
+            self.banner_rgb = self.c_accent2
             self.sfx.play("select")
-        elif action == "jump":
-            self._add_free_odds(from_user=True)
+        elif action in ("up", "jump"):
+            self.size_idx = min(len(BET_SIZES) - 1, self.size_idx + 1)
+            self.banner = f"CHIP SIZE: {BET_SIZES[self.size_idx]} CR · [Enter] PLACE ON {ZONES[self.zone_idx][1]}"
+            self.banner_rgb = self.c_gold
+            self.sfx.play("select")
         elif action == "down":
-            self.size_idx = (self.size_idx + 1) % len(BET_SIZES)
+            self.size_idx = max(0, self.size_idx - 1)
+            self.banner = f"CHIP SIZE: {BET_SIZES[self.size_idx]} CR · [Enter] PLACE ON {ZONES[self.zone_idx][1]}"
+            self.banner_rgb = self.c_gold
             self.sfx.play("select")
-        elif action == "action":
-            self._start_roll(from_user=True)
+        elif action in ("1", "2", "3", "4"):
+            self.size_idx = int(action) - 1
+            self.banner = f"CHIP SIZE: {BET_SIZES[self.size_idx]} CR · [Enter] PLACE ON {ZONES[self.zone_idx][1]}"
+            self.banner_rgb = self.c_gold
+            self.sfx.play("select")
+        elif action in ("enter", "action"):
+            self._place_on_zone()
         elif action == "slow":
-            if self.free_odds > 0:
-                self.bankroll += self.free_odds
-                self.banner = f"TOOK DOWN +{self.free_odds} FREE ODDS"
-                self.banner_rgb = (130, 225, 255)
-                self.free_odds = 0
-                self.sfx.play("select")
-            elif self.line_type == "DONT" and self.line_bet > 0:
-                self.bankroll += self.line_bet
-                self.banner = f"TOOK DOWN DON'T PASS (+{self.line_bet})"
-                self.banner_rgb = (130, 225, 255)
-                self.line_bet = 0
-                self.line_type = None
-                self.sfx.play("select")
+            self._take_down()
 
     def step(self, dt, download_done=False):
-        dt = min(dt, 0.05)
+        dt = min(0.05, max(0.0, dt))
         self.t += dt
         self.border_flash = max(0.0, self.border_flash - dt)
         self.crash_timer = max(0.0, self.crash_timer - dt)
+        self.delta_t = max(0.0, self.delta_t - dt)
         self.shake_t = max(0.0, self.shake_t - dt)
         if self.shake_t == 0.0:
             self.shake_mag = 0.0
 
-        self.particles = [
-            [p[0] + p[2] * dt, p[1] + p[3] * dt, p[2], p[3], p[4], p[5] - dt, p[6], p[7], p[8]]
-            for p in self.particles if p[5] - dt > 0 and 0 <= p[0] < self.w and 1 <= p[1] < self.h
-        ]
+        if self.particles:
+            nxt = []
+            for p in self.particles:
+                ttl = p[5] - dt
+                if ttl > 0.0:
+                    nx = p[0] + p[2] * dt
+                    ny = p[1] + p[3] * dt
+                    if 1.0 <= nx < self.w - 1 and 1.0 <= ny < self.h - 1:
+                        p[0], p[1], p[5] = nx, ny, ttl
+                        nxt.append(p)
+            self.particles = nxt
 
         if self.rolling:
+            prev_tick = int(self.roll_t * 22.0)
             self.roll_t += dt
-            if int(self.roll_t * 22) != int((self.roll_t - dt) * 22):
+            if int(self.roll_t * 22.0) != prev_tick:
                 self.disp_d1 = random.randint(1, 6)
                 self.disp_d2 = random.randint(1, 6)
             if self.roll_t >= self.roll_dur:
                 self._resolve_roll()
-            return
-
-        if self.auto_mode:
-            self.auto_cd -= dt
-            if self.auto_cd <= 0.0:
-                if self.phase == "POINT_ON" and self.line_bet > 0 and self.free_odds == 0:
-                    self._add_free_odds(from_user=False)
-                    self.auto_cd = 0.65
-                else:
-                    if self.phase == "COME_OUT":
-                        self.bet_idx = random.choice((0, 0, 1))
-                    self._start_roll(from_user=False)
-                    self.auto_cd = 1.05
 
     def render(self, use_color):
         w, h = self.w, self.h
-        chars = [[" "] * w for _ in range(h)]
-        fgs = [[None] * w for _ in range(h)]
-        bgs = [[[10, 15, 16] if r == 0 else [6, 28 + (r == 1) * 4, 18] for _ in range(w)] for r in range(h)]
+        wide, stage_w, hud_w = self._layout_metrics()
+
+        chars = [row[:] for row in self._bg_ch]
+        fgs = [row[:] for row in self._bg_fg]
+        bgs = [row[:] for row in self._bg_bg]
 
         sh_x = int(round(random.uniform(-self.shake_mag, self.shake_mag))) if self.shake_t > 0 else 0
-        sh_y = int(round(random.uniform(-0.4 * self.shake_mag, 0.4 * self.shake_mag))) if self.shake_t > 0 else 0
 
-        def add_glow(r0, c0, rgb, rad_r, rad_c, strength=1.0):
-            if not use_color:
-                return
-            r0 += sh_y
-            c0 += sh_x
-            r_min, r_max = max(1, r0 - rad_r), min(h - 1, r0 + rad_r)
-            c_min, c_max = max(0, c0 - rad_c), min(w - 1, c0 + rad_c)
-            rr_s, rc_s = max(1.0, float(rad_r)), max(1.0, float(rad_c))
-            for rr in range(r_min, r_max + 1):
-                dr = (rr - r0) / rr_s
-                for cc in range(c_min, c_max + 1):
-                    dc = (cc - c0) / rc_s
-                    d = math.sqrt(dr * dr + dc * dc)
-                    if d < 1.0:
-                        f = (1.0 - d) * (1.0 - d) * strength
-                        bg = bgs[rr][cc]
-                        bg[0] = _clamp(bg[0] + rgb[0] * f)
-                        bg[1] = _clamp(bg[1] + rgb[1] * f)
-                        bg[2] = _clamp(bg[2] + rgb[2] * f)
-
-        def put(r, c, ch, fg, bg=None, shake=True):
+        def put(r, c, ch, fg, bg=None, shake=False):
             if shake:
-                r += sh_y
                 c += sh_x
             if 0 <= r < h and 0 <= c < w:
                 chars[r][c] = ch
                 fgs[r][c] = fg
                 if bg is not None:
-                    bgs[r][c] = [_clamp(bg[0]), _clamp(bg[1]), _clamp(bg[2])]
+                    bgs[r][c] = bg
 
-        def put_str(r, c, txt, fg, bg=None, shake=True):
+        def put_str(r, c, txt, fg, bg=None, max_x=None):
+            if r < 0 or r >= h:
+                return
+            lim = w if max_x is None else min(w, max_x)
+            rc, rf, rb = chars[r], fgs[r], bgs[r]
             for i, ch in enumerate(txt):
-                put(r, c + i, ch, fg, bg=bg, shake=shake)
+                cc = c + i
+                if cc < 0:
+                    continue
+                if cc >= lim:
+                    break
+                rc[cc] = ch
+                rf[cc] = fg
+                if bg is not None:
+                    rb[cc] = bg
 
-        def draw_box(r0, c0, bw, bh, title, border_fg, fill_bg):
-            for cc in range(c0, min(w, c0 + bw)):
-                put(r0, cc, "─", border_fg, bg=fill_bg, shake=False)
-                put(r0 + bh - 1, cc, "─", border_fg, bg=fill_bg, shake=False)
-            for rr in range(r0 + 1, min(h, r0 + bh - 1)):
-                put(rr, c0, "│", border_fg, bg=fill_bg, shake=False)
-                put(rr, c0 + bw - 1, "│", border_fg, bg=fill_bg, shake=False)
-                for cc in range(c0 + 1, min(w - 1, c0 + bw - 1)):
-                    put(rr, cc, " ", border_fg, bg=fill_bg, shake=False)
-            put(r0, c0, "╭", border_fg, bg=fill_bg, shake=False)
-            put(r0, c0 + bw - 1, "╮", border_fg, bg=fill_bg, shake=False)
-            put(r0 + bh - 1, c0, "╰", border_fg, bg=fill_bg, shake=False)
-            put(r0 + bh - 1, c0 + bw - 1, "╯", border_fg, bg=fill_bg, shake=False)
-            if title:
-                t_s = f" {title} "[: max(0, bw - 4)]
-                put_str(r0, c0 + 2, t_s, border_fg, bg=fill_bg, shake=False)
+        def draw_box(r0, c0, bw, bh, title, b_fg, fill_bg):
+            if bw < 3 or bh < 2:
+                return
+            r1 = min(h - 1, r0 + bh - 1)
+            c1 = min(w - 1, c0 + bw - 1)
+            for rr in range(max(0, r0 + 1), r1):
+                rc, rf, rb = chars[rr], fgs[rr], bgs[rr]
+                for cc in range(max(0, c0 + 1), c1):
+                    rc[cc] = " "
+                    rf[cc] = self.c_text
+                    rb[cc] = fill_bg
+                put(rr, c0, "│", b_fg, fill_bg)
+                put(rr, c1, "│", b_fg, fill_bg)
+            put_str(r0, c0, "╭" + "─" * max(0, c1 - c0 - 1) + "╮", b_fg, fill_bg)
+            put_str(r1, c0, "╰" + "─" * max(0, c1 - c0 - 1) + "╯", b_fg, fill_bg)
+            if title and bw > 6:
+                t = f" {title} "[: bw - 4]
+                put_str(r0, c0 + 2, t, b_fg, fill_bg)
 
         eff_he = self._effective_he()
+        inner_l = 3
+        inner_r = stage_w - 3
+        inner_w = max(20, inner_r - inner_l)
+        scx = inner_l + inner_w // 2
 
-        # Row 0: HUD
-        puck_s = f"PUCK:ON[{self.point}]" if self.phase == "POINT_ON" else "PUCK:OFF"
-        left_h = f"{puck_s} · NET HE {eff_he:.2f}%" if not self.auto_mode else f"AUTO · {puck_s} · HE {eff_he:.2f}%"
-        right_h = f"BANK {self.bankroll} · PEAK {self.best}"
-        if len(left_h) + len(right_h) + 3 > w:
-            left_h = f"{puck_s} HE {eff_he:.2f}%"
-        put_str(0, 1, left_h, (105, 245, 210) if self.phase == "POINT_ON" else (255, 215, 95), shake=False)
-        put_str(0, max(len(left_h) + 2, w - len(right_h) - 1), right_h, (255, 238, 125), shake=False)
-
-        if h < 12:
-            # --- COMPACT MODE (7..11 rows) ---
-            add_glow(3, 9, (220, 65, 65) if self.rolling else (65, 225, 140), 2, 10, 0.28)
-            puck_lbl = "[OFF]" if self.phase == "COME_OUT" else "[ON] "
-            put_str(1, 2, puck_lbl, (230, 230, 235) if self.phase == "COME_OUT" else (18, 22, 26),
-                    bg=(32, 34, 42) if self.phase == "COME_OUT" else (245, 245, 250), shake=False)
-            bx = 9
-            box_gap = 1 if w < 64 else 2
-            for pt in POINTS:
-                lbl = {4: " 4 ", 5: " 5 ", 6: "SIX", 8: " 8 ", 9: "NIN", 10: "10 "}[pt]
-                is_pt = (self.point == pt)
-                tok = f"●{lbl}●" if is_pt else f"[{lbl}]"
-                put_str(1, bx, tok, (15, 20, 22) if is_pt else (165, 215, 180),
-                        bg=(255, 228, 90) if is_pt else (12, 46, 28), shake=False)
-                bx += len(tok) + box_gap
-
-            j1 = int(round(math.sin(self.t * 36.0) * 1.2)) if self.rolling else 0
-            j2 = int(round(math.cos(self.t * 40.0) * 1.2)) if self.rolling else 0
-            die_bg = (190, 28, 42) if use_color else None
-            for ri in range(3):
-                for i, ch in enumerate(DIE_5x3[self.disp_d1][ri]):
-                    put(2 + ri, 3 + j1 + i, ch, (255, 250, 238) if ch == "●" else (255, 195, 195), bg=die_bg)
-                for i, ch in enumerate(DIE_5x3[self.disp_d2][ri]):
-                    put(2 + ri, 10 + j2 + i, ch, (255, 250, 238) if ch == "●" else (255, 195, 195), bg=die_bg)
-
-            rx = 18
-            avail = max(10, w - rx - 1)
-            tot = self.disp_d1 + self.disp_d2
-            put_str(2, rx, f"SUM [{self.disp_d1}+{self.disp_d2}={tot:2d}]  {self.banner}"[:avail], self.banner_rgb, shake=False)
-            if self.line_bet > 0:
-                pt_ratio = f" ({ODDS_INFO[self.point][1 if self.line_type == 'PASS' else 2]})" if self.point in ODDS_INFO else ""
-                put_str(3, rx, f"{self.line_type}: {self.line_bet} + FREE ODDS: {self.free_odds}{pt_ratio}"[:avail],
-                        (115, 250, 210) if self.free_odds > 0 else (235, 240, 225), shake=False)
-            else:
-                put_str(3, rx, f"STAGED: {BETS[self.bet_idx][1]} · {BET_SIZES[self.size_idx]} CR"[:avail], (210, 235, 215), shake=False)
-            if self.phase == "POINT_ON" and self.line_bet > 0:
-                r4 = f"0% ODDS -> NET HE {eff_he:.2f}% ([↑]+ODDS)"
-            else:
-                r4 = f"BASE HE {BETS[self.bet_idx][3]:.2f}% · ODDS 2:1 3:2 6:5"
-            put_str(4, rx, r4[:avail], (255, 222, 115), shake=False)
-            tab_r, ctrl_r = 5, 6
+        # --- ROW 0: TOP HEADER ---
+        puck_s = f"PUCK:ON [{self.point}]" if self.phase == "POINT_ON" else "PUCK:OFF (COME-OUT)"
+        if w >= 100:
+            lh = f" ◆ VEGAS CRAPS PIT · {puck_s} · NET HE {eff_he:.2f}% · PF#{self.commit_short} "
+            rh = f" BANK {self.bankroll} CR · TABLE {self._total_on_table()} CR · PEAK {self.best} CR · [?] "
         else:
-            # --- LUSH TALL VEGAS CRAPS TABLE (12..22 rows, width 56..112) ---
-            # Row 1: Action / Callout Banner
-            btxt = self.banner[: max(1, w - 2)]
-            put_str(1, max(1, (w - len(btxt)) // 2), btxt, self.banner_rgb, shake=False)
+            lh = f" ◆ CRAPS · {puck_s} · HE {eff_he:.2f}% "
+            rh = f" BANK {self.bankroll} · BET {self._total_on_table()} · [?] "
+        put_str(0, 1, lh, self.c_gold if self.phase == "POINT_ON" else self.c_accent2, self.c_panel, max_x=w - 2)
+        put_str(0, max(len(lh) + 1, w - len(rh) - 1), rh, self.c_gold, self.c_panel)
 
-            # Rows 2..4: Full Craps Point Boxes Apron (OFF puck + 4, 5, SIX, 8, NIN, 10 with True Odds labels!)
-            pt_w = 8 if w >= 68 else 7
-            apron_w = 7 + 6 * pt_w + 1
-            apron_c = max(1, (w - apron_w) // 2)
-            # Puck box (OFF when COME_OUT)
-            off_hi = (self.phase == "COME_OUT")
-            put_str(2, apron_c, "┌─────┐", (220, 225, 230) if off_hi else (95, 135, 108), shake=False)
-            put_str(3, apron_c, "│ OFF │" if off_hi else "│  ·  │",
-                    (255, 255, 255) if off_hi else (95, 135, 108),
-                    bg=(36, 38, 48) if off_hi else (10, 36, 22), shake=False)
-            put_str(4, apron_c, "└─────┘", (220, 225, 230) if off_hi else (95, 135, 108), shake=False)
+        # --- 1. TOP POINT BOXES APRON & DEALER PUCK (OFF / ON) ---
+        apron_r = 2
+        apron_h = 4 if h >= 28 else 3
+        puck_w = 9 if inner_w >= 66 else 7
+        pt_w = min(14, max(8, (inner_w - puck_w - 4) // 6))
+        tot_aw = puck_w + 6 * pt_w + 1
+        ac0 = max(inner_l, scx - tot_aw // 2)
 
-            for i, pt in enumerate(POINTS):
-                pc = apron_c + 7 + i * pt_w
-                is_pt = (self.point == pt)
-                lbl = {4: "4", 5: "5", 6: "SIX", 8: "8", 9: "NIN", 10: "10"}[pt]
-                ratio = ODDS_INFO[pt][1 if self.line_type != "DONT" else 2]
-                bcol = (255, 232, 85) if is_pt else (125, 185, 145)
-                fill = (42, 88, 48) if is_pt else (10, 40, 24)
-                top_lbl = "● ON ●" if is_pt else f" {ratio} "
-                put_str(2, pc, "┌" + top_lbl.center(pt_w - 2, "─") + "┐", (255, 245, 120) if is_pt else bcol, shake=False)
-                put_str(3, pc, "│" + lbl.center(pt_w - 2) + "│", (255, 248, 125) if is_pt else (225, 242, 230), bg=fill, shake=False)
-                put_str(4, pc, "└" + ("─" * (pt_w - 2)) + "┘", bcol, shake=False)
-                if is_pt:
-                    add_glow(3, pc + pt_w // 2, (255, 228, 85), 2, 7, 0.38)
+        off_hi = (self.phase == "COME_OUT")
+        off_b = (240, 242, 248) if off_hi else self.c_border
+        off_bg = (36, 40, 52) if off_hi else self.c_felt
+        draw_box(apron_r, ac0, puck_w, apron_h, "", off_b, off_bg)
+        put_str(apron_r + 1, ac0 + 1, ("● OFF ●" if off_hi else "  OFF  ").center(puck_w - 2)[: puck_w - 2],
+                (255, 255, 255) if off_hi else self.c_muted, off_bg)
+        if apron_h >= 4:
+            put_str(apron_r + 2, ac0 + 1, ("PUCK" if off_hi else "····").center(puck_w - 2)[: puck_w - 2],
+                    self.c_accent2 if off_hi else self.c_muted, off_bg)
 
-            # Center Section: Large 9x5 Multi-Row Dot-Pip Dice (left) + Felt Bet Layout (right)
-            dice_r = 5 if h < 15 else 6
-            use_big = (w >= 62 and h >= 13)
-            dw = 9 if use_big else 5
-            dh = 5 if use_big else 3
-            d_art = DIE_9x5 if use_big else DIE_5x3
-            j1 = int(round(math.sin(self.t * 36.0) * 1.4)) if self.rolling else 0
-            j2 = int(round(math.cos(self.t * 40.0) * 1.4)) if self.rolling else 0
-            d1_c = 3 + j1
-            d2_c = d1_c + dw + 2 + j2 - j1
-            add_glow(dice_r + dh // 2, d1_c + dw, (235, 55, 65) if self.rolling else (65, 225, 135), 3, 14, 0.30)
+        for idx_p, pt in enumerate(POINTS):
+            pc = ac0 + puck_w + 1 + idx_p * pt_w
+            is_pt = (self.point == pt)
+            lbl = POINT_LABELS[pt]
+            ratio = ODDS_INFO[pt][1 if self.line_type != "DONT" else 2]
+            pb = self.c_gold if is_pt else self.c_border
+            pbg = _lerp_rgb(self.c_felt, (92, 118, 38), 0.60) if is_pt else self.c_felt
+            draw_box(apron_r, pc, pt_w, apron_h, "", pb, pbg)
+            if is_pt:
+                # Glowing ivory-white Vegas ON puck!
+                put_str(apron_r, pc + 1, "● ON ●".center(pt_w - 2, "─")[: pt_w - 2], (18, 20, 24), (248, 246, 236))
+            else:
+                put_str(apron_r, pc + 1, f" {ratio} ".center(pt_w - 2, "─")[: pt_w - 2], self.c_muted, pbg)
+            put_str(apron_r + 1, pc + 1, lbl.center(pt_w - 2)[: pt_w - 2],
+                    self.c_gold if is_pt else self.c_text, pbg)
+            if apron_h >= 4:
+                pl_amt = self.place6_bet if pt == 6 else (self.place8_bet if pt == 8 else 0)
+                sub = f"●{pl_amt}" if pl_amt > 0 else f"ODDS {ratio}"
+                put_str(apron_r + 2, pc + 1, sub.center(pt_w - 2)[: pt_w - 2],
+                        self.c_accent2 if pl_amt > 0 else self.c_muted, pbg)
 
-            die_bg = (195, 28, 44) if use_color else None
-            for ri in range(dh):
-                for ci, ch in enumerate(d_art[self.disp_d1][ri]):
-                    put(dice_r + ri, d1_c + ci, ch, (255, 252, 240) if ch == "●" else (255, 185, 185), bg=die_bg)
-                for ci, ch in enumerate(d_art[self.disp_d2][ri]):
-                    put(dice_r + ri, d2_c + ci, ch, (255, 252, 240) if ch == "●" else (255, 185, 185), bg=die_bg)
-
-            tot = self.disp_d1 + self.disp_d2
-            sum_s = f"[ {self.disp_d1} + {self.disp_d2} = {tot:2d} ]"
-            if dice_r + dh < h - 2:
-                put_str(dice_r + dh, d1_c + max(0, (dw * 2 + 2 - len(sum_s)) // 2), sum_s, (255, 238, 115), shake=False)
-
-            # Right Panel: Felt Bet Zones + Live Free Odds & House Edge Matrix
-            rc0 = d1_c + dw * 2 + 5
-            rw = max(24, w - rc0 - 2)
-            box_h = min(6, max(5, h - dice_r - 3))
-            if rc0 + rw <= w:
-                draw_box(dice_r, rc0, rw, box_h, "TABLE ACTION & 0.00% FREE ODDS", (255, 215, 88), (10, 38, 24))
-                if self.line_bet > 0:
-                    ratio = ODDS_INFO[self.point][1 if self.line_type == "PASS" else 2] if self.point in ODDS_INFO else "1:1"
-                    l1 = f"ACTIVE: {self.line_type} [{self.line_bet} CR] + ODDS [{self.free_odds} CR @ {ratio}]"
-                    l2 = f"ODDS HOUSE EDGE: 0.00%  ->  BLENDED NET HE: {eff_he:.2f}%"
+        # --- 2. IMMEDIATE WIN / LOSE RULE RIBBON ---
+        rule_r = apron_r + apron_h + (1 if h >= 26 else 0)
+        if self.phase == "COME_OUT":
+            if inner_w >= 86:
+                r_str = " COME-OUT (PUCK OFF) ▸ PASS WIN: 7, 11  │  CRAPS: 2, 3, 12  │  SET POINT: 4,5,6,8,9,10 "
+            else:
+                r_str = " COME-OUT ▸ WIN: 7,11 │ CRAPS: 2,3,12 │ POINT: 4,5,6,8,9,10 "
+            r_fg = self.c_accent2
+        else:
+            pt = self.point
+            if self.line_type == "DONT":
+                if inner_w >= 86:
+                    r_str = f" POINT IS {pt} (PUCK ON) ▸ DON'T PASS WINS ON: 7  │  LOSES ON: {pt}  │  ODDS {ODDS_INFO[pt][2]} (0.00% HE!) "
                 else:
-                    l1 = f"STAGED: {BETS[self.bet_idx][1]} [{BET_SIZES[self.size_idx]} CR]"
-                    l2 = f"BASE HOUSE EDGE: {BETS[self.bet_idx][3]:.2f}%  (FREE ODDS = 0.00% HE)"
-                put_str(dice_r + 1, rc0 + 2, l1[: rw - 4], (115, 250, 215) if self.free_odds > 0 else (255, 240, 125), bg=(10, 38, 24), shake=False)
-                put_str(dice_r + 2, rc0 + 2, l2[: rw - 4], (230, 245, 225), bg=(10, 38, 24), shake=False)
-                if box_h >= 5:
-                    l3 = "ODDS: 4/10=2:1 · 5/9=3:2 · 6/8=6:5 (3-4-5x)"
-                    put_str(dice_r + 3, rc0 + 2, l3[: rw - 4], (175, 215, 185), bg=(10, 38, 24), shake=False)
-                if box_h >= 6:
-                    l4 = "FIELD: 2(2:1) 12(3:1) 3,4,9,10,11(1:1) · PL6/8"
-                    put_str(dice_r + 4, rc0 + 2, l4[: rw - 4], (160, 200, 175), bg=(10, 38, 24), shake=False)
+                    r_str = f" POINT {pt} ▸ DON'T WIN: 7 │ LOSE: {pt} │ ODDS {ODDS_INFO[pt][2]} (0% HE) "
+            else:
+                if inner_w >= 86:
+                    r_str = f" POINT IS {pt} (PUCK ON) ▸ PASS WINS ON: {pt}  │  SEVEN OUT LOSES ON: 7  │  ODDS {ODDS_INFO[pt][1]} (0.00% HE!) "
+                else:
+                    r_str = f" POINT {pt} ▸ PASS WIN: {pt} │ 7-OUT LOSE: 7 │ ODDS {ODDS_INFO[pt][1]} (0% HE) "
+            r_fg = self.c_gold
+        put_str(rule_r, max(inner_l, scx - len(r_str) // 2), r_str[:inner_w], r_fg, self.c_panel, max_x=inner_r)
 
-            # Visual Blended House Edge Meter (when h >= 15)
-            he_r = dice_r + box_h + 1
-            if he_r < h - 2:
-                bar_w = min(28, max(10, w - 42))
-                he_frac = min(1.0, eff_he / 3.0)
-                filled = int(round(he_frac * bar_w))
-                m_col = (95, 250, 165) if eff_he < 0.7 else ((255, 220, 85) if eff_he < 1.6 else (255, 110, 110))
-                pre = f"LIVE TABLE EDGE {eff_he:4.2f}% ["
-                mx = max(2, (w - (len(pre) + bar_w + 18)) // 2)
-                put_str(he_r, mx, pre, m_col, shake=False)
-                for bi in range(bar_w):
-                    put(he_r, mx + len(pre) + bi, "█" if bi < filled else "░", m_col if bi < filled else (45, 78, 56), shake=False)
-                put_str(he_r, mx + len(pre) + bar_w, "] (LOWER=BETTER!)", (185, 220, 195), shake=False)
+        # --- 3. CENTER DICE PIT WITH HUGE 5x9 3D PIPPED CASINO DICE ---
+        use_big_dice = (h >= 22 and inner_w >= 52)
+        dw, dh = (9, 5) if use_big_dice else (5, 3)
+        dart = DIE_9x5 if use_big_dice else DIE_5x3
 
-            # Visual Craps Felt Layout Lanes (when tall window h >= 18)
-            felt_r = he_r + 2
-            if felt_r + 2 < h - 2:
-                fw = min(w - 6, 92)
-                fc = (w - fw) // 2
-                draw_box(felt_r, fc, fw, 3, "CRAPS TABLE FELT LANES", (135, 195, 155), (8, 34, 22))
-                p_chip = f"[{self.line_bet}+{self.free_odds}]" if (self.line_type == "PASS" and self.line_bet) else "[ ]"
-                d_chip = f"[{self.line_bet}+{self.free_odds}]" if (self.line_type == "DONT" and self.line_bet) else "[ ]"
-                lanes = f"PASS LINE {p_chip}  │  DON'T PASS BAR 12 {d_chip}  │  FIELD 2·3·4·9·10·11·12  │  PLACE 6/8"
-                put_str(felt_r + 1, fc + max(2, (fw - len(lanes)) // 2), lanes[: fw - 4], (235, 245, 225), bg=(8, 34, 22), shake=False)
+        # Calculate vertical room between rule ribbon and bottom felt betting grid
+        grid_h = 8 if h >= 32 else (6 if h >= 24 else 4)
+        grid_r = max(rule_r + dh + 3, h - (5 if h >= 32 else 4) - grid_h)
+        pit_top = rule_r + 1
+        pit_bot = grid_r - 1
+        pit_cy = (pit_top + pit_bot) // 2
+        die_r = max(pit_top + 1, pit_cy - dh // 2)
 
-            tab_r, ctrl_r = h - 2, h - 1
+        # Safe tumble offset (guarantees dice NEVER collide or clip edges!)
+        if self.rolling:
+            u = min(1.0, self.roll_t / max(0.01, self.roll_dur))
+            arc = int(round(abs(math.sin(u * math.pi * 3.0)) * (1.0 - u) * (2.0 if h >= 26 else 1.0)))
+            j1 = int(round(math.sin(self.t * 32.0) * 2.0))
+            j2 = int(round(math.cos(self.t * 36.0) * 2.0))
+        else:
+            arc, j1, j2 = 0, 0, 0
 
-        # Bet Selector Bar
-        parts = []
-        for idx, (bid, bname, bshort, bhe) in enumerate(BETS):
-            lbl = bshort if w < 64 else f"{bname} ({bhe:.2f}%)"
-            parts.append((f"[{lbl}]" if idx == self.bet_idx else lbl, idx == self.bet_idx))
-        tot_l = sum(len(t) for t, _ in parts) + len(parts) - 1
-        if tot_l > w - 2:
-            parts = [(f"[{b[2]}]" if i == self.bet_idx else b[2], i == self.bet_idx) for i, b in enumerate(BETS)]
-            tot_l = sum(len(t) for t, _ in parts) + len(parts) - 1
-        cx = max(1, (w - tot_l) // 2)
-        for idx, (tok, sel) in enumerate(parts):
-            put_str(tab_r, cx, tok, (15, 20, 20) if sel else (165, 208, 182), bg=(255, 218, 82) if sel else None, shake=False)
-            cx += len(tok) + 1
+        d_gap = 8 if inner_w >= 64 else 5
+        d1_c = scx - dw - d_gap // 2 + j1
+        d2_c = scx + (d_gap - d_gap // 2) + j2
+        # Clamp strictly so d1 and d2 keep at least 2 cols gap
+        if d1_c + dw + 2 > d2_c:
+            d2_c = d1_c + dw + 2
 
-        # Controls Row
-        sz = BET_SIZES[self.size_idx]
-        c_txt = f"CHIP: {sz} CR [↓] · [↑] ADD 0% ODDS · [c] TAKE DOWN · [Space] ROLL"
-        if len(c_txt) > w - 2:
-            c_txt = f"CHIP:{sz} [↓] · [↑]0%ODDS · [Space]ROLL"
-        put_str(ctrl_r, max(1, (w - len(c_txt)) // 2), c_txt[: w - 2], (185, 228, 202), shake=False)
+        die_red = (196, 26, 42)
+        die_edge = (255, 198, 198)
+        die_pip = (255, 252, 242)
+        die_side = (128, 16, 28)
+        felt_sh = _scale_rgb(self.c_felt, 0.45)
 
-        # Sparks
+        def draw_3d_die(dr, dc, val):
+            # 3D right crimson bevel + bottom felt drop shadow
+            for ri in range(dh):
+                for ci, ch in enumerate(dart[val][ri]):
+                    put(dr + ri, dc + ci, ch, die_pip if ch == "●" else die_edge, die_red, shake=True)
+                if dc + dw < inner_r:
+                    put(dr + ri, dc + dw, "▐", die_side, felt_sh, shake=True)
+            if dr + dh < pit_bot + 1:
+                for ci in range(1, dw + 1):
+                    if dc + ci < inner_r:
+                        put(dr + dh, dc + ci, "░", self.c_bg, felt_sh, shake=True)
+
+        draw_3d_die(max(pit_top, die_r - arc), d1_c, self.disp_d1)
+        draw_3d_die(max(pit_top, die_r - (arc // 2)), d2_c, self.disp_d2)
+
+        # Dice Sum & Callout plaque cleanly below dice
+        tot = self.disp_d1 + self.disp_d2
+        call = _dice_callout(self.disp_d1, self.disp_d2)
+        sum_plaque = f" ◆ {self.disp_d1} + {self.disp_d2} = {tot:2d}  ({call}) ◆ "
+        sum_r = min(pit_bot, die_r + dh + 1)
+        if sum_r > die_r + dh - 1 and sum_r < grid_r:
+            put_str(sum_r, max(inner_l, scx - len(sum_plaque) // 2), sum_plaque,
+                    self.c_gold if not self.rolling else self.c_warn, self.c_panel, max_x=inner_r)
+
+        # --- 4. INTERACTIVE CRAPS FELT BETTING ZONES + VISUAL CHIP STACKS ---
+        # 2 rows x 3 columns of big authentic felt zones (or 1x6 compact on 80x20)
+        zone_amounts = {
+            "PASS": self.line_bet if self.line_type == "PASS" else 0,
+            "DONT": self.line_bet if self.line_type == "DONT" else 0,
+            "ODDS": self.free_odds,
+            "FIELD": self.field_bet,
+            "PLACE6": self.place6_bet,
+            "PLACE8": self.place8_bet,
+        }
+
+        if grid_h >= 6:
+            # 2x3 spacious felt zone boxes with chip stacks!
+            z_bh = 3 if grid_h < 8 else 4
+            z_bw = max(16, (inner_w - 4) // 3)
+            gz0 = max(inner_l, scx - (z_bw * 3 + 4) // 2)
+            for idx_z, (zid, zname, zshort, zpay, zhe, zdesc) in enumerate(ZONES):
+                zr = grid_r + (idx_z // 3) * z_bh
+                zc = gz0 + (idx_z % 3) * (z_bw + 2)
+                if zr + z_bh > h - 3:
+                    continue
+                sel = (idx_z == self.zone_idx)
+                amt = zone_amounts[zid]
+                b_fg = self.c_gold if sel else (self.c_accent2 if amt > 0 else self.c_border)
+                f_bg = _lerp_rgb(self.c_felt, self.c_gold, 0.22) if sel else (
+                    _lerp_rgb(self.c_felt, self.c_accent2, 0.16) if amt > 0 else self.c_panel
+                )
+                draw_box(zr, zc, z_bw, z_bh, "", b_fg, f_bg)
+                hdr = f"▶ {zname} ◀" if sel else f"  {zname}  "
+                put_str(zr + 1, zc + 1, hdr.center(z_bw - 2)[: z_bw - 2],
+                        self.c_gold if sel else self.c_text, f_bg)
+                if z_bh >= 4:
+                    if amt > 0:
+                        chips = "◉" * min(5, max(1, amt // 60))
+                        c_line = f"{chips} {amt} CR"
+                        put_str(zr + 2, zc + 1, c_line.center(z_bw - 2)[: z_bw - 2], self.c_gold, f_bg)
+                    else:
+                        info = f"{zpay} · HE {zhe:.2f}%"
+                        put_str(zr + 2, zc + 1, info.center(z_bw - 2)[: z_bw - 2], self.c_muted, f_bg)
+                else:
+                    if amt > 0:
+                        put_str(zr + 1, zc + z_bw - 8, f"●{amt:4d}", self.c_gold, f_bg)
+        else:
+            # Compact 1x6 felt bar for 80x20
+            seg = max(10, inner_w // 6)
+            for idx_z, (zid, zname, zshort, zpay, zhe, _) in enumerate(ZONES):
+                zc = inner_l + idx_z * seg
+                sel = (idx_z == self.zone_idx)
+                amt = zone_amounts[zid]
+                tok = f"{zshort}:{amt}" if amt > 0 else zshort
+                if sel:
+                    tok = f"[{tok}]"
+                put_str(grid_r + 1, zc, tok.center(seg - 1)[: seg - 1],
+                        (18, 16, 12) if sel else (self.c_gold if amt > 0 else self.c_text),
+                        self.c_gold if sel else (self.c_panel if amt > 0 else self.c_felt), max_x=inner_r)
+
+        # Chip rack above banner (if space)
+        chip_r = h - 4
+        if chip_r > grid_r + (grid_h if grid_h >= 6 else 2):
+            c_parts = []
+            for ci, sz in enumerate(BET_SIZES):
+                sel = (ci == self.size_idx)
+                c_parts.append((f"[{ci+1}:{sz}]" if sel else f" {ci+1}:{sz} ", sel))
+            tot_cl = 6 + sum(len(t) for t, _ in c_parts) + len(c_parts) - 1
+            cx = max(inner_l, scx - tot_cl // 2)
+            put_str(chip_r, cx, "CHIPS:", self.c_muted)
+            cx += 6
+            for tok, sel in c_parts:
+                put_str(chip_r, cx, tok, (18, 16, 12) if sel else self.c_text,
+                        self.c_gold if sel else self.c_panel, max_x=inner_r)
+                cx += len(tok) + 1
+
+        # Action / Outcome Banner (row h - 3)
+        btxt = f" {self.banner} "[:inner_w]
+        put_str(h - 3, max(inner_l, scx - len(btxt) // 2), btxt, self.banner_rgb, self.c_panel, max_x=inner_r)
+
+        # --- 5. RIGHT COMMAND HUD: SHOOTER STREAK METER + LIVE HE + PIT LOG ---
+        if wide and hud_w >= 26:
+            hx = stage_w + 2
+            hw = hud_w - 4
+            put_str(2, hx, "★ DOWNTOWN VEGAS PIT ★"[:hw], self.c_gold, self.c_bg2)
+            put_str(3, hx, f"PF#{self.commit_short} · ROLLS #{self.total_rolls}"[:hw], self.c_muted, self.c_bg2)
+            put_str(4, hx, "─" * hw, self.c_border, self.c_bg2)
+
+            put_str(5, hx, "BANKROLL", self.c_muted, self.c_bg2)
+            bs = f"{self.bankroll} CR"
+            put_str(6, hx, bs, self.c_gold, self.c_bg2)
+            if self.delta_t > 0.0 and self.delta_val != 0:
+                sgn = "+" if self.delta_val > 0 else ""
+                ds = f" {sgn}{self.delta_val}"
+                put_str(6, hx + len(bs) + 1, ds[: max(0, hw - len(bs) - 1)],
+                        self.c_good if self.delta_val > 0 else self.c_bad, self.c_bg2)
+
+            put_str(8, hx, f"ON TABLE: {self._total_on_table()} CR"[:hw], self.c_accent2, self.c_bg2)
+            put_str(9, hx, f"PEAK    : {self.best} CR"[:hw], self.c_text, self.c_bg2)
+
+            # Shooter Streak Meter!
+            put_str(11, hx, "─" * hw, self.c_border, self.c_bg2)
+            if self.shooter_rolls >= 8 or self.points_made >= 2:
+                st_lbl, st_col = "★ HOT SHOOTER! ★", self.c_gold
+            elif self.shooter_rolls >= 4 or self.points_made >= 1:
+                st_lbl, st_col = "▲ WARMING UP ▲", self.c_good
+            else:
+                st_lbl, st_col = "● FRESH SHOOTER", self.c_accent2
+            put_str(12, hx, f"STREAK: {st_lbl}"[:hw], st_col, self.c_bg2)
+            bar_w = max(8, hw - 16)
+            sf = min(bar_w, int(round((min(10, self.shooter_rolls) / 10.0) * bar_w)))
+            put_str(13, hx, f"ROLLS {self.shooter_rolls:2d} [" + "█" * sf + "░" * (bar_w - sf) + "]", st_col, self.c_bg2)
+            put_str(14, hx, f"POINTS MADE: {self.points_made} · BEST: {self.best_streak}"[:hw], self.c_text, self.c_bg2)
+
+            # Blended Live House Edge Gauge (rewards adding 3-4-5x Free Odds!)
+            put_str(16, hx, "─" * hw, self.c_border, self.c_bg2)
+            he_col = self.c_good if eff_he < 0.70 else (self.c_warn if eff_he < 1.60 else self.c_bad)
+            hb = max(8, hw - 15)
+            hf = min(hb, int(round(min(1.0, eff_he / 3.0) * hb)))
+            put_str(17, hx, f"NET HE {eff_he:4.2f}% [" + "█" * hf + "░" * (hb - hf) + "]", he_col, self.c_bg2)
+            put_str(18, hx, "LOWER = BETTER (ODDS=0.00%!)"[:hw], self.c_muted, self.c_bg2)
+
+            # Recent Roll Chips
+            put_str(20, hx, "RECENT ROLLS", self.c_gold, self.c_bg2)
+            if self.history:
+                rx = hx
+                for rn in self.history[:10]:
+                    tok = f"{rn:2d}"
+                    if rx + 3 > hx + hw:
+                        break
+                    rbg = (168, 32, 46) if rn == 7 else ((24, 132, 74) if rn == 11 else ((126, 54, 24) if rn in (2, 3, 12) else self.c_panel))
+                    put_str(21, rx, tok, (250, 248, 240), rbg)
+                    rx += 3
+            else:
+                put_str(21, hx, "(No rolls yet)"[:hw], self.c_muted, self.c_bg2)
+
+            # Pit Event Log
+            log_r = 23
+            if log_r + 3 < h - 2:
+                put_str(log_r, hx, "─" * hw, self.c_border, self.c_bg2)
+                put_str(log_r + 1, hx, "PIT EVENT LOG", self.c_accent2, self.c_bg2)
+                avail_log = max(1, (h - 2) - (log_r + 2))
+                for li, (ltxt, lcol) in enumerate(self.log_lines[-avail_log:]):
+                    put_str(log_r + 2 + li, hx, ("▸ " + ltxt)[:hw], lcol, self.c_bg2)
+
+        # --- SAFE CELEBRATION PARTICLES ---
         for px, py, _, _, ch, ttl, mttl, rgb0, rgb1 in self.particles:
-            put(int(round(py)), int(round(px)), ch, _lerp_rgb(rgb0, rgb1, 1.0 - ttl / max(0.01, mttl)))
+            pr, pc = int(round(py)), int(round(px))
+            if 2 <= pr < h - 3 and 2 <= pc < stage_w - 2 and chars[pr][pc] == " ":
+                put(pr, pc, ch, _lerp_rgb(rgb0, rgb1, 1.0 - ttl / max(0.01, mttl)))
+
+        # --- BOTTOM CONTROLS BAR (Row h - 1) ---
+        if w >= 100:
+            ctrl = f" [←/→] Зона · [↑/↓/1-4] Фишка ({BET_SIZES[self.size_idx]}) · [Enter] Ставка · [Space] Бросок · [c] Снять · [r] Рестарт · [?] "
+        else:
+            ctrl = f" [←→]Зона · [↑↓/1-4]{BET_SIZES[self.size_idx]} · [Enter]Ставка · [Space]Бросок · [c]Снять · [?] "
+        put_str(h - 1, max(1, (w - len(ctrl)) // 2), ctrl[: w - 2], self.c_text, self.c_panel)
+
+        # --- HELP & LEGEND OVERLAY ([?]) ---
+        if self.show_help:
+            mw = min(w - 6, 76)
+            mh = min(h - 4, 19)
+            mr = max(1, (h - mh) // 2)
+            mc = max(2, (w - mw) // 2)
+            draw_box(mr, mc, mw, mh, "★ DOWNTOWN VEGAS CRAPS — RULES & KEYS [?] ★", self.c_gold, self.c_panel)
+            help_rows = (
+                ("PHASE 1 — COME-OUT ROLL (PUCK OFF):", self.c_gold),
+                ("  PASS LINE (1.41% HE) : Wins on 7, 11 | Loses on 2, 3, 12 | Else sets POINT.", self.c_text),
+                ("  DON'T PASS (1.36% HE): Wins on 2, 3 | Push on 12 (Bar 12) | Loses on 7, 11.", self.c_text),
+                ("PHASE 2 — POINT IS ON (PUCK ON [4,5,6,8,9,10]):", self.c_gold),
+                ("  PASS wins if Point rolls before 7. DON'T PASS wins if 7 rolls before Point.", self.c_text),
+                ("  3x-4x-5x FREE ODDS (0.00% HOUSE EDGE!): Pays true odds 2:1 (4/10), 3:2 (5/9),", self.c_good),
+                ("  6:5 (6/8) on Pass (inverse on Don't) — slashes your Net House Edge!", self.c_good),
+                ("SIDE BETS (STACKABLE ANYTIME):", self.c_accent2),
+                ("  FIELD (1-Roll): 2 pays 2:1, 12 pays 3:1, 3/4/9/10/11 pay 1:1.", self.c_text),
+                ("  PLACE 6 & PLACE 8 (1.52% HE): Pay 7:6 on hit (OFF on Come-Out, ON on Point).", self.c_text),
+                ("CONTROLS:", self.c_gold),
+                ("  [←/→] Select Zone  | [↑/↓ or 1-4] Chip Size (60/120/240/300)", self.c_text),
+                ("  [Enter] Stack Chip | [Space] Roll / Quick Stop | [c] Take Down | [r] Restart", self.c_text),
+                ("  Press [?], [Space], or [Esc] to return to the Craps Pit.", self.c_good),
+            )
+            for idx_h, (htxt, hcol) in enumerate(help_rows):
+                if mr + 2 + idx_h < mr + mh - 1:
+                    put_str(mr + 2 + idx_h, mc + 2, htxt[: mw - 4], hcol, self.c_panel)
+
+        # --- FAST RLE TRUECOLOR ANSI ENCODER (EXACTLY h ROWS) ---
+        if not use_color:
+            return ["".join(chars[r]) for r in range(h)]
+
+        cache = self._ansi_cache
+        if len(cache) > 4096:
+            cache.clear()
 
         rows = []
         for r in range(h):
-            if not use_color:
-                rows.append("".join(chars[r]))
-                continue
-            out, cur_fg, cur_bg = [], None, None
+            rc = chars[r]
+            rf = fgs[r]
+            rb = bgs[r]
+            out = []
+            cur_fg = _SENTINEL
+            cur_bg = _SENTINEL
+            run_start = 0
             for c in range(w):
-                ch, fg, bg = chars[r][c], fgs[r][c], tuple(bgs[r][c])
+                fg = rf[c]
+                bg = rb[c]
                 if fg != cur_fg or bg != cur_bg:
-                    codes = []
-                    if bg != cur_bg:
-                        codes.append(f"48;2;{bg[0]};{bg[1]};{bg[2]}")
-                        cur_bg = bg
-                    if fg != cur_fg:
-                        codes.append("39" if fg is None else f"38;2;{fg[0]};{fg[1]};{fg[2]}")
-                        cur_fg = fg
-                    out.append(f"\x1b[{';'.join(codes)}m")
-                out.append(ch)
+                    if c > run_start:
+                        out.append("".join(rc[run_start:c]))
+                    run_start = c
+                    key = (fg, bg)
+                    esc = cache.get(key)
+                    if esc is None:
+                        if fg is None:
+                            esc = f"\x1b[39;48;2;{bg[0]};{bg[1]};{bg[2]}m"
+                        else:
+                            esc = f"\x1b[38;2;{fg[0]};{fg[1]};{fg[2]};48;2;{bg[0]};{bg[1]};{bg[2]}m"
+                        cache[key] = esc
+                    out.append(esc)
+                    cur_fg = fg
+                    cur_bg = bg
+            if w > run_start:
+                out.append("".join(rc[run_start:w]))
             out.append("\x1b[0m")
             rows.append("".join(out))
-
-        # Bottom Rail (Row h): Recent rolls
-        if not use_color:
-            s = "ROLLS: " + " ".join(f"[{n}]" for n in self.history)
-            rows.append(s[:w].ljust(w))
-            return rows
-
-        bar = [("─", (48, 86, 62), (8, 18, 13)) for _ in range(w)]
-        pos = 1
-        for ch in " ROLLS: ":
-            if pos < w:
-                bar[pos] = (ch, (175, 215, 190), (8, 18, 13))
-                pos += 1
-        for n in self.history:
-            tok = f" {n} " if n < 10 else f"{n:2d} "
-            if pos + len(tok) + 1 >= w:
-                break
-            if n == 7:
-                cbg = (165, 32, 46)
-            elif n in (2, 3, 12):
-                cbg = (120, 48, 22)
-            elif n == 11:
-                cbg = (22, 128, 72)
-            else:
-                cbg = (24, 68, 52)
-            for ch in tok:
-                bar[pos] = (ch, (248, 248, 240), cbg)
-                pos += 1
-            bar[pos] = (" ", (90, 120, 100), (8, 18, 13))
-            pos += 1
-        out, cur_fg, cur_bg = [], None, None
-        for ch, fg, bg in bar:
-            if fg != cur_fg or bg != cur_bg:
-                out.append(f"\x1b[38;2;{fg[0]};{fg[1]};{fg[2]};48;2;{bg[0]};{bg[1]};{bg[2]}m")
-                cur_fg, cur_bg = fg, bg
-            out.append(ch)
-        out.append("\x1b[0m")
-        rows.append("".join(out))
         return rows
