@@ -624,15 +624,35 @@ impl Game for VampireShell {
             },
             Phase::Playing => match key {
                 Key::Left => {
-                    self.vx = (self.vx - 72.0).clamp(-142.0, 142.0);
+                    self.vx = if self.vx > 0.0 {
+                        -112.0
+                    } else {
+                        (self.vx - 88.0).clamp(-160.0, 160.0)
+                    };
                     self.facing = -1.0;
                 }
                 Key::Right => {
-                    self.vx = (self.vx + 72.0).clamp(-142.0, 142.0);
+                    self.vx = if self.vx < 0.0 {
+                        112.0
+                    } else {
+                        (self.vx + 88.0).clamp(-160.0, 160.0)
+                    };
                     self.facing = 1.0;
                 }
-                Key::Up => self.vy = (self.vy - 52.0).clamp(-92.0, 92.0),
-                Key::Down => self.vy = (self.vy + 52.0).clamp(-92.0, 92.0),
+                Key::Up => {
+                    self.vy = if self.vy > 0.0 {
+                        -76.0
+                    } else {
+                        (self.vy - 62.0).clamp(-104.0, 104.0)
+                    };
+                }
+                Key::Down => {
+                    self.vy = if self.vy < 0.0 {
+                        76.0
+                    } else {
+                        (self.vy + 62.0).clamp(-104.0, 104.0)
+                    };
+                }
                 Key::Space | Key::Action => self.trigger_shockwave(sfx),
                 Key::Restart => {
                     self.reset_run();
@@ -678,7 +698,7 @@ impl Game for VampireShell {
         if spd_mag > 4.0 {
             self.walk_phase += dt * 10.0;
         }
-        let damp = (1.0 - dt * 5.6).clamp(0.0, 1.0);
+        let damp = (1.0 - dt * 3.8).clamp(0.0, 1.0);
         self.vx *= damp;
         self.vy *= damp;
 

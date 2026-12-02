@@ -1,6 +1,6 @@
 use gpui::{
     div, prelude::*, px, relative, Animation, AnimationExt, AnyElement, AnyWindowHandle, App,
-    ClipboardItem, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable,
+    Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, Pixels, Point, SharedString, Window, WindowHandle,
 };
 use std::collections::{HashMap, HashSet};
@@ -2385,12 +2385,39 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.clients.get(server_host).cloned() else {
+            self.show_toast("Connect to a server first to upload files", true, cx);
             return;
         };
-        for local_path in paths {
-            if !local_path.is_file() {
-                continue;
+        let target_dir = if remote_dir.trim().is_empty() {
+            "~".to_string()
+        } else {
+            remote_dir
+        };
+        let mut upload_files: Vec<PathBuf> = Vec::new();
+        for p in paths {
+            if p.is_file() {
+                upload_files.push(p);
+            } else if p.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&p) {
+                    for entry in rd.flatten() {
+                        let ep = entry.path();
+                        if ep.is_file() && upload_files.len() < 64 {
+                            upload_files.push(ep);
+                        }
+                    }
+                }
             }
+        }
+        if upload_files.is_empty() {
+            self.show_toast("No readable files to upload", true, cx);
+            return;
+        }
+        self.show_toast(
+            format!("Uploading {} file(s) to {}...", upload_files.len(), target_dir),
+            false,
+            cx,
+        );
+        for local_path in upload_files {
             let fname = local_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -2399,10 +2426,10 @@ impl Workspace {
             let id = self.next_transfer_id;
             self.next_transfer_id += 1;
             let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let rpath = if remote_dir.ends_with('/') {
-                format!("{remote_dir}{fname}")
+            let rpath = if target_dir.ends_with('/') {
+                format!("{target_dir}{fname}")
             } else {
-                format!("{remote_dir}/{fname}")
+                format!("{target_dir}/{fname}")
             };
             self.transfers.insert(
                 0,
@@ -2427,7 +2454,7 @@ impl Workspace {
                 id,
                 client.clone(),
                 local_path,
-                remote_dir.clone(),
+                target_dir.clone(),
                 self.settings.clone(),
                 cancel_flag,
                 self.transfer_tx.clone(),
@@ -3127,7 +3154,7 @@ impl Workspace {
     }
 
     fn copy_to_clipboard(&mut self, label: &str, text: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        clipboard::copy_text_to_system(text.to_string(), cx);
         self.show_toast(format!("Copied {label}"), false, cx);
     }
 

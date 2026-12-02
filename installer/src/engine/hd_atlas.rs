@@ -319,6 +319,20 @@ fn blit_sprite_entry(
     let hdw = canvas.hdw;
     let downsample = dst_h < sh || dst_w < sw;
 
+    // Precompute tinted/flashed palette once per sprite call (avoids per-pixel float math!).
+    let pal_len = sp.palette.len().min(256);
+    let mut eff_pal = [0u32; 256];
+    for i in 1..pal_len {
+        let mut c = sp.palette[i];
+        if let Some(t) = tint {
+            c = apply_tint(c, t);
+        }
+        if let Some(f) = flash {
+            c = lerp_rgb(c, f, 0.72);
+        }
+        eff_pal[i] = c;
+    }
+
     for dy in cy0..cy1 {
         let dst_row = dy as usize * hdw;
         if !downsample {
@@ -333,14 +347,7 @@ fn blit_sprite_entry(
                 if idx == 0 {
                     continue;
                 }
-                let mut col = sp.palette[idx];
-                if let Some(t) = tint {
-                    col = apply_tint(col, t);
-                }
-                if let Some(f) = flash {
-                    col = lerp_rgb(col, f, 0.72);
-                }
-                canvas.hd_pixels[dst_row + dx as usize] = col;
+                canvas.hd_pixels[dst_row + dx as usize] = eff_pal[idx];
             }
         } else {
             // Outline-preserving box-filter area downsampling (prevents skipping eyes/weapons/outlines!)
@@ -518,29 +525,55 @@ pub fn fill_tiled_hd(
     let hdw = canvas.hdw;
     let a = blend_alpha.clamp(0.0, 1.0);
     let dk = darken.clamp(0.05, 1.4);
+    let opaque_blend = a >= 0.99;
+
+    // Pre-darken tile palette (<=64 colors) once instead of per pixel!
+    let pal_len = t_main.palette.len().min(256);
+    let mut eff_pal = [0u32; 256];
+    let scale_needed = (dk - 1.0).abs() > 0.02;
+    for i in 1..pal_len {
+        eff_pal[i] = if scale_needed {
+            crate::engine::scale_rgb(t_main.palette[i], dk)
+        } else {
+            t_main.palette[i]
+        };
+    }
+
+    let tw_u = t_main.w;
+    let start_tx = (cx0 + scroll_x).rem_euclid(tw) as usize;
+    let mut ty = (cy0 + scroll_y).rem_euclid(th) as usize;
 
     for dy in cy0..cy1 {
-        let wy = dy + scroll_y;
-        let ty = wy.rem_euclid(th) as usize;
         let dst_row = dy as usize * hdw;
-        let srow = ty * t_main.w;
-        for dx in cx0..cx1 {
-            let wx = dx + scroll_x;
-            let tx = wx.rem_euclid(tw) as usize;
-            let idx = t_main.indices[srow + tx] as usize;
-            if idx == 0 {
-                continue;
+        let srow = ty * tw_u;
+        let mut tx = start_tx;
+        if opaque_blend {
+            for dx in cx0..cx1 {
+                let idx = t_main.indices[srow + tx] as usize;
+                if idx != 0 {
+                    canvas.hd_pixels[dst_row + dx as usize] = eff_pal[idx];
+                }
+                tx += 1;
+                if tx == tw_u {
+                    tx = 0;
+                }
             }
-            let mut col = t_main.palette[idx];
-            if (dk - 1.0).abs() > 0.02 {
-                col = crate::engine::scale_rgb(col, dk);
+        } else {
+            for dx in cx0..cx1 {
+                let idx = t_main.indices[srow + tx] as usize;
+                if idx != 0 {
+                    let dst = canvas.hd_pixels[dst_row + dx as usize];
+                    canvas.hd_pixels[dst_row + dx as usize] = lerp_rgb(dst, eff_pal[idx], a);
+                }
+                tx += 1;
+                if tx == tw_u {
+                    tx = 0;
+                }
             }
-            if a >= 0.99 {
-                canvas.hd_pixels[dst_row + dx as usize] = col;
-            } else {
-                let dst = canvas.hd_pixels[dst_row + dx as usize];
-                canvas.hd_pixels[dst_row + dx as usize] = lerp_rgb(dst, col, a);
-            }
+        }
+        ty += 1;
+        if ty == t_main.h {
+            ty = 0;
         }
     }
 }
@@ -567,39 +600,55 @@ pub fn fill_tiled_ellipse_hd(
     let th = t_main.h as i32;
     let y0 = (cy - ry).max(0);
     let y1 = (cy + ry).min(canvas.hdh as i32 - 1);
-    let x0 = (cx - rx).max(0);
-    let x1 = (cx + rx).min(canvas.hdw as i32 - 1);
-    let inv_rx2 = 1.0 / (rx as f32 * rx as f32);
-    let inv_ry2 = 1.0 / (ry as f32 * ry as f32);
+    let inv_ry = 1.0 / ry as f32;
+    let rx_f = rx as f32;
     let a = blend_alpha.clamp(0.0, 1.0);
     let dk = darken.clamp(0.05, 1.4);
+    let opaque_blend = a >= 0.99;
     let hdw = canvas.hdw;
+    let tw_u = t_main.w;
+
+    let pal_len = t_main.palette.len().min(256);
+    let mut eff_pal = [0u32; 256];
+    let scale_needed = (dk - 1.0).abs() > 0.02;
+    for i in 1..pal_len {
+        eff_pal[i] = if scale_needed {
+            crate::engine::scale_rgb(t_main.palette[i], dk)
+        } else {
+            t_main.palette[i]
+        };
+    }
 
     for dy in y0..=y1 {
-        let ddy = (dy - cy) as f32;
-        let ry_term = ddy * ddy * inv_ry2;
-        if ry_term > 1.0 {
+        let ny = (dy - cy) as f32 * inv_ry;
+        let rem = 1.0 - ny * ny;
+        if rem < 0.0 {
+            continue;
+        }
+        let span = (rem.sqrt() * rx_f) as i32;
+        let sx0 = (cx - span).max(0);
+        let sx1 = (cx + span).min(canvas.hdw as i32 - 1);
+        if sx0 > sx1 {
             continue;
         }
         let ty = dy.rem_euclid(th) as usize;
         let dst_row = dy as usize * hdw;
-        let srow = ty * t_main.w;
-        for dx in x0..=x1 {
-            let ddx = (dx - cx) as f32;
-            if ddx * ddx * inv_rx2 + ry_term > 1.0 {
-                continue;
-            }
-            let tx = dx.rem_euclid(tw) as usize;
+        let srow = ty * tw_u;
+        let mut tx = sx0.rem_euclid(tw) as usize;
+        for dx in sx0..=sx1 {
             let idx = t_main.indices[srow + tx] as usize;
-            if idx == 0 {
-                continue;
+            if idx != 0 {
+                let col = eff_pal[idx];
+                canvas.hd_pixels[dst_row + dx as usize] = if opaque_blend {
+                    col
+                } else {
+                    lerp_rgb(canvas.hd_pixels[dst_row + dx as usize], col, a)
+                };
             }
-            let mut col = t_main.palette[idx];
-            if (dk - 1.0).abs() > 0.02 {
-                col = crate::engine::scale_rgb(col, dk);
+            tx += 1;
+            if tx == tw_u {
+                tx = 0;
             }
-            let dst = canvas.hd_pixels[dst_row + dx as usize];
-            canvas.hd_pixels[dst_row + dx as usize] = if a >= 0.99 { col } else { lerp_rgb(dst, col, a) };
         }
     }
 }

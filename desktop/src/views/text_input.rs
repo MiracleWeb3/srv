@@ -1,5 +1,5 @@
 use gpui::{
-    div, prelude::*, px, App, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent,
+    div, prelude::*, px, App, Context, FocusHandle, Focusable, KeyDownEvent,
     SharedString, Window,
 };
 use std::rc::Rc;
@@ -178,21 +178,25 @@ impl TextInput {
             return;
         }
 
-        if (mods.control || mods.platform) && norm == Some('c') {
+        if ((mods.control || mods.platform) && norm == Some('c'))
+            || (mods.control && !mods.shift && !mods.alt && key == "insert")
+        {
             cx.stop_propagation();
             if !self.value.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
+                clipboard::copy_text_to_system(self.value.clone(), cx);
             }
             return;
         }
 
-        if (mods.control || mods.platform) && norm == Some('v') {
+        if ((mods.control || mods.platform) && norm == Some('v'))
+            || (mods.shift && !mods.control && !mods.alt && key == "insert")
+        {
             cx.stop_propagation();
             let text_opt = cx
                 .read_from_clipboard()
                 .and_then(|item| item.text())
                 .filter(|s| !s.is_empty())
-                .or_else(|| match clipboard::read_clipboard() {
+                .or_else(|| match clipboard::read_clipboard_or_primary() {
                     Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
                     _ => None,
                 });

@@ -23,9 +23,9 @@ use crate::engine::catalog_art::{find_meta, GAMES};
 use crate::engine::{theme_index_by_key, Game, Rng, Theme, THEMES};
 use crate::term::{is_interrupted, Key, Tty};
 use crate::wizard::{
-    build_receipt_lines, overlay_completion_toast, overlay_pause_modal, render_download_dashboard,
-    render_game_browser, render_step1_wizard, render_step2_dialog, render_step4_themes,
-    DESKTOP_THEMES, DlSummary,
+    browser_layout, build_receipt_lines, overlay_completion_toast, overlay_pause_modal,
+    render_download_dashboard, render_game_browser, render_step1_wizard, render_step2_dialog,
+    render_step4_themes, DESKTOP_THEMES, DlSummary,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -96,7 +96,7 @@ fn run_standalone_arcade(initial_slug: Option<&str>) {
     let mut game: Option<Box<dyn Game>> = initial_slug.map(|slug| {
         let m = find_meta(slug);
         theme_idx = theme_index_by_key(m.default_theme);
-        let mut g = games::create_game(slug, tty.cols, tty.rows.saturating_sub(2));
+        let mut g = games::create_game(slug, tty.cols, tty.rows);
         g.set_theme(THEMES[theme_idx]);
         g
     });
@@ -132,7 +132,7 @@ fn run_standalone_arcade(initial_slug: Option<&str>) {
         if tty.refresh_size() {
             canvas.resize(tty.cols, tty.rows);
             if let Some(ref mut g) = game {
-                g.resize(tty.cols, tty.rows.saturating_sub(2));
+                g.resize(tty.cols, tty.rows);
             }
         }
 
@@ -151,17 +151,7 @@ fn run_standalone_arcade(initial_slug: Option<&str>) {
                 continue;
             }
             if browser_open {
-                let (filtered, _, _, gcols) = render_game_browser(
-                    &mut canvas,
-                    &THEMES[theme_idx],
-                    cat_idx,
-                    sel,
-                    scroll_row,
-                    active_slug.as_deref(),
-                    &dl_mock,
-                    sfx.enabled,
-                    elapsed,
-                );
+                let (filtered, gcols) = browser_layout(tty.cols, cat_idx);
                 let tot = filtered.len().max(1);
                 match k {
                     Key::Up => { sel = sel.saturating_sub(gcols); sfx.play(SfxKind::Select); }
@@ -180,7 +170,7 @@ fn run_standalone_arcade(initial_slug: Option<&str>) {
                     Key::Restart => {
                         let pick = &GAMES[rng.range_usize(0, GAMES.len())];
                         theme_idx = theme_index_by_key(pick.default_theme);
-                        let mut g = games::create_game(pick.slug, tty.cols, tty.rows.saturating_sub(2));
+                        let mut g = games::create_game(pick.slug, tty.cols, tty.rows);
                         g.set_theme(THEMES[theme_idx]);
                         active_slug = Some(pick.slug.to_string());
                         game = Some(g);
@@ -190,7 +180,7 @@ fn run_standalone_arcade(initial_slug: Option<&str>) {
                     Key::Enter | Key::Space => {
                         let pick = filtered[sel.min(tot - 1)];
                         theme_idx = theme_index_by_key(pick.default_theme);
-                        let mut g = games::create_game(pick.slug, tty.cols, tty.rows.saturating_sub(2));
+                        let mut g = games::create_game(pick.slug, tty.cols, tty.rows);
                         g.set_theme(THEMES[theme_idx]);
                         active_slug = Some(pick.slug.to_string());
                         game = Some(g);
@@ -266,8 +256,9 @@ fn run_standalone_arcade(initial_slug: Option<&str>) {
             }
         }
 
-        let rows = canvas.encode_rows(true);
-        tty.flush_rows(rows);
+        let w = canvas.w;
+        let h = canvas.h;
+        tty.flush_canvas(w, h, canvas.encode_cells(true));
 
         let spent = now.elapsed();
         if spent < frame_dur {
@@ -456,7 +447,8 @@ fn run_full_installer(install_mode: &str) {
                 .as_ref()
                 .map(|(v, l, lat, cs, ds)| (v.as_str(), l.as_str(), *lat, *cs, *ds));
             render_step1_wizard(&mut canvas, &THEMES[theme_idx], &username, pick, pref, sfx.enabled, now.duration_since(t0_all).as_secs_f32());
-            tty.flush_rows(canvas.encode_rows(true));
+            let (cw, ch) = (canvas.w, canvas.h);
+            tty.flush_canvas(cw, ch, canvas.encode_cells(true));
 
             let mut confirmed = false;
             for k in tty.poll_keys(Duration::from_millis(16)) {
@@ -520,7 +512,8 @@ fn run_full_installer(install_mode: &str) {
         if let Some(ts) = toast_started_at {
             overlay_completion_toast(&mut canvas, &THEMES[theme_idx], &dls, ts.elapsed().as_secs_f32());
         }
-        tty.flush_rows(canvas.encode_rows(true));
+        let (cw, ch) = (canvas.w, canvas.h);
+        tty.flush_canvas(cw, ch, canvas.encode_cells(true));
 
         let mut chosen = false;
         for k in tty.poll_keys(Duration::from_millis(16)) {
@@ -530,6 +523,7 @@ fn run_full_installer(install_mode: &str) {
                 Key::Digit(1) => { dialog_sel = 0; sfx.play(SfxKind::Select); }
                 Key::Digit(2) => { dialog_sel = 1; sfx.play(SfxKind::Select); }
                 Key::Digit(3) => { dialog_sel = 2; sfx.play(SfxKind::Select); }
+                Key::Tab | Key::Games => { sfx.play(SfxKind::Confirm); enter_mode = 0; chosen = true; break; }
                 Key::Theme => { theme_idx = (theme_idx + 1) % THEMES.len(); sfx.play(SfxKind::Select); }
                 Key::Mute => { sfx.enabled = !sfx.enabled; }
                 Key::Finish if dls.done => { enter_mode = 3; chosen = true; break; }
@@ -605,17 +599,7 @@ fn run_full_installer(install_mode: &str) {
                 break;
             }
             if browser_open {
-                let (filtered, _, _, gcols) = render_game_browser(
-                    &mut canvas,
-                    &THEMES[theme_idx],
-                    cat_idx,
-                    sel,
-                    scroll_row,
-                    active_slug.as_deref(),
-                    &dls,
-                    sfx.enabled,
-                    elapsed,
-                );
+                let (filtered, gcols) = browser_layout(tty.cols, cat_idx);
                 let tot = filtered.len().max(1);
                 match k {
                     Key::Up => { sel = sel.saturating_sub(gcols); sfx.play(SfxKind::Select); }
@@ -666,7 +650,7 @@ fn run_full_installer(install_mode: &str) {
                 match k {
                     Key::Tab | Key::Games => { browser_open = true; show_dashboard = false; sfx.play(SfxKind::Select); }
                     Key::Theme => { theme_idx = (theme_idx + 1) % THEMES.len(); sfx.play(SfxKind::Select); }
-                    Key::Esc if dls.done => { finish_requested = true; }
+                    Key::Esc | Key::Enter | Key::Space if dls.done => { finish_requested = true; }
                     _ => {}
                 }
             } else if pause_open {
@@ -694,6 +678,7 @@ fn run_full_installer(install_mode: &str) {
                             }
                         }
                     }
+                    Key::Quit if dls.done => { finish_requested = true; }
                     _ => {}
                 }
             } else {
@@ -754,7 +739,8 @@ fn run_full_installer(install_mode: &str) {
             overlay_completion_toast(&mut canvas, &THEMES[theme_idx], &dls, ts.elapsed().as_secs_f32());
         }
 
-        tty.flush_rows(canvas.encode_rows(true));
+        let (cw, ch) = (canvas.w, canvas.h);
+        tty.flush_canvas(cw, ch, canvas.encode_cells(true));
 
         let spent = now.elapsed();
         if spent < frame_dur {
@@ -794,7 +780,8 @@ fn run_full_installer(install_mode: &str) {
                 canvas.resize(tty.cols, tty.rows);
             }
             render_step4_themes(&mut canvas, &THEMES[theme_idx], tsel, &final_dl, &running_pids, now.duration_since(t0_all).as_secs_f32());
-            tty.flush_rows(canvas.encode_rows(true));
+            let (cw, ch) = (canvas.w, canvas.h);
+            tty.flush_canvas(cw, ch, canvas.encode_cells(true));
 
             let mut done_pick = false;
             for k in tty.poll_keys(Duration::from_millis(16)) {
@@ -939,7 +926,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
         started: true,
         done: false,
         fatal: String::new(),
-        version: "0.8.14".into(),
+        version: "0.8.15".into(),
         host_label: "Fast Mirror".into(),
         streams: 6,
         cur_bytes: 19_400_000,
@@ -955,7 +942,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
         started: true,
         done: true,
         fatal: String::new(),
-        version: "0.8.14".into(),
+        version: "0.8.15".into(),
         host_label: "Fast Mirror".into(),
         streams: 6,
         cur_bytes: 46_200_000,
@@ -970,7 +957,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
 
     match target {
         "step1" => {
-            render_step1_wizard(&mut canvas, &THEMES[0], "alex", 0, Some(("0.8.14", "Fast Mirror", 14, 13_600_000, 33_200_000)), true, 1.2);
+            render_step1_wizard(&mut canvas, &THEMES[0], "alex", 0, Some(("0.8.15", "Fast Mirror", 14, 13_600_000, 33_200_000)), true, 1.2);
         }
         "step2" => {
             render_step2_dialog(&mut canvas, &THEMES[0], 0, &dl_live, 1.6);

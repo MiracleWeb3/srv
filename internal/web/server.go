@@ -899,7 +899,7 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	if mobile {
 		screen = &streamScreen{desktop: desktop, noClipboard: !s.writable(p, vScope)}
 	}
-	conn.SetReadLimit(160 << 10)
+	conn.SetReadLimit(4 << 20)
 	conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(90 * time.Second)) })
 	go func() {

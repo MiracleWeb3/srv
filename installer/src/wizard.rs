@@ -629,6 +629,20 @@ pub fn render_step2_dialog(
     canvas.put_text_centered(0, w, h - 1, foot, th.muted, Some(th.panel), false);
 }
 
+/// O(1) pure layout helper for Game Browser key handling (avoids re-rendering the entire canvas per keypress!).
+pub fn browser_layout(w: usize, cat_idx: usize) -> (Vec<&'static GameMeta>, usize) {
+    let cat = Category::ALL[cat_idx.min(Category::ALL.len() - 1)];
+    let filtered: Vec<&'static GameMeta> = GAMES
+        .iter()
+        .filter(|g| cat == Category::All || g.category == cat)
+        .collect();
+    let show_right = w >= 104;
+    let right_w = if show_right { ((w as f32) * 0.42).round() as usize } else { 0 };
+    let left_w = if show_right { w - right_w - 1 } else { w };
+    let grid_cols: usize = if left_w >= 88 { 2 } else { 1 };
+    (filtered, grid_cols)
+}
+
 /// STEP 3A: Completely Redesigned Full-Screen SRV Arcade Game Catalog Browser!
 /// Solves every issue in `/tmp/clip_1796177574_4148773568.png`:
 /// - Left ~58%: Spacious 2-column visual Game Cards with unique 12×8 pixel-art icons + genre badges

@@ -9,6 +9,14 @@
 use crate::engine::{add_rgb, lerp_rgb, unpack, Rgb};
 use std::fmt::Write;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EncodedCell {
+    pub ch: char,
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub bold: bool,
+}
+
 #[derive(Clone, Copy)]
 struct OverlayCell {
     ch: char,
@@ -33,6 +41,7 @@ pub struct PixelCanvas {
     /// Packed `hdw * hdh` 24-bit TrueColor RGB pixel buffer (`4 * w * h` pixels).
     pub hd_pixels: Vec<Rgb>,
     overlays: Vec<OverlayCell>,
+    cells: Vec<EncodedCell>,
     row_bufs: Vec<String>,
 }
 
@@ -168,6 +177,15 @@ impl PixelCanvas {
                 };
                 w * h
             ],
+            cells: vec![
+                EncodedCell {
+                    ch: ' ',
+                    fg: 0,
+                    bg: 0,
+                    bold: false,
+                };
+                w * h
+            ],
             row_bufs: (0..h).map(|_| String::with_capacity(w * 22)).collect(),
         }
     }
@@ -191,6 +209,15 @@ impl PixelCanvas {
                 ch: '\0',
                 fg: 0,
                 bg: TRANSPARENT_BG,
+                bold: false,
+            },
+        );
+        self.cells.resize(
+            w * h,
+            EncodedCell {
+                ch: ' ',
+                fg: 0,
+                bg: 0,
                 bold: false,
             },
         );
@@ -1007,6 +1034,68 @@ impl PixelCanvas {
             self.put_char(col, r, '┃', border, Some(bg), true);
             self.put_char(col + w - 1, r, '┃', border, Some(bg), true);
         }
+    }
+
+    /// Zero-allocation flat cell encoder for ultra-fast cell-level differential terminal flushes.
+    pub fn encode_cells(&mut self, use_color: bool) -> &[EncodedCell] {
+        let w = self.w;
+        let h = self.h;
+        let hdw = self.hdw;
+        const QUADS_BW: [char; 16] = [
+            ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
+        ];
+        for r in 0..h {
+            let top_off = (r * 2) * hdw;
+            let bot_off = top_off + hdw;
+            let row_off = r * w;
+            for c in 0..w {
+                let ov = self.overlays[row_off + c];
+                let cx = c * 2;
+                let cell = if !use_color {
+                    if ov.ch != '\0' {
+                        EncodedCell { ch: ov.ch, fg: 0xFFFFFF, bg: 0, bold: ov.bold }
+                    } else {
+                        let lum = |col: Rgb| (col >> 16) + ((col >> 8) & 0xFF) + (col & 0xFF);
+                        let m = (if lum(self.hd_pixels[top_off + cx]) > 180 { 1 } else { 0 })
+                            | (if lum(self.hd_pixels[top_off + cx + 1]) > 180 { 2 } else { 0 })
+                            | (if lum(self.hd_pixels[bot_off + cx]) > 180 { 4 } else { 0 })
+                            | (if lum(self.hd_pixels[bot_off + cx + 1]) > 180 { 8 } else { 0 });
+                        EncodedCell { ch: QUADS_BW[m], fg: 0xFFFFFF, bg: 0, bold: false }
+                    }
+                } else if ov.ch != '\0' {
+                    let bg_col = if ov.bg == TRANSPARENT_BG {
+                        avg4_rgb(
+                            self.hd_pixels[top_off + cx],
+                            self.hd_pixels[top_off + cx + 1],
+                            self.hd_pixels[bot_off + cx],
+                            self.hd_pixels[bot_off + cx + 1],
+                        )
+                    } else {
+                        ov.bg
+                    };
+                    EncodedCell {
+                        ch: ov.ch,
+                        fg: if ov.ch == ' ' { 0 } else { ov.fg },
+                        bg: bg_col,
+                        bold: ov.bold && ov.ch != ' ',
+                    }
+                } else {
+                    let tl = self.hd_pixels[top_off + cx];
+                    let tr = self.hd_pixels[top_off + cx + 1];
+                    let bl = self.hd_pixels[bot_off + cx];
+                    let br = self.hd_pixels[bot_off + cx + 1];
+                    let (qch, qfg, qbg) = encode_quadrant_cell(tl, tr, bl, br);
+                    EncodedCell {
+                        ch: qch,
+                        fg: if qch == ' ' { 0 } else { qfg },
+                        bg: qbg,
+                        bold: false,
+                    }
+                };
+                self.cells[row_off + c] = cell;
+            }
+        }
+        &self.cells[..w * h]
     }
 
     /// Blazing-fast RLE TrueColor 2×2 Quadrant HD + overlay encoder.

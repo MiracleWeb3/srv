@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,6 +30,7 @@ pub struct Sfx {
     player: Option<(&'static str, &'static [&'static str])>,
     cache: HashMap<SfxKind, PathBuf>,
     last_play: Instant,
+    children: Vec<Child>,
 }
 
 impl Sfx {
@@ -40,19 +41,28 @@ impl Sfx {
             player,
             cache: HashMap::new(),
             last_play: Instant::now() - Duration::from_secs(1),
+            children: Vec::with_capacity(4),
         }
+    }
+
+    fn reap(&mut self) {
+        self.children.retain_mut(|ch| matches!(ch.try_wait(), Ok(None)));
     }
 
     pub fn play(&mut self, kind: SfxKind) {
         if !self.enabled || self.player.is_none() {
             return;
         }
+        self.reap();
         let now = Instant::now();
         let urgent = matches!(
             kind,
             SfxKind::Win | SfxKind::DownloadDone | SfxKind::Crash | SfxKind::Deflect
         );
-        if !urgent && now.duration_since(self.last_play) < Duration::from_millis(42) {
+        if !urgent && now.duration_since(self.last_play) < Duration::from_millis(75) {
+            return;
+        }
+        if !urgent && self.children.len() >= 3 {
             return;
         }
         self.last_play = now;
@@ -62,15 +72,16 @@ impl Sfx {
             None => return,
         };
         if let Some((cmd, args)) = self.player {
-            let res = Command::new(cmd)
+            match Command::new(cmd)
                 .args(args)
                 .arg(&path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
-            if res.is_err() {
-                self.player = None;
+                .spawn()
+            {
+                Ok(child) => self.children.push(child),
+                Err(_) => self.player = None,
             }
         }
     }

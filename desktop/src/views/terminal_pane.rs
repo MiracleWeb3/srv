@@ -1,5 +1,5 @@
 use gpui::{
-    div, prelude::*, px, relative, Animation, AnimationExt, App, ClipboardItem, Context,
+    div, prelude::*, px, relative, Animation, AnimationExt, App, Context,
     CursorStyle, ExternalPaths, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels,
     ScrollDelta, ScrollWheelEvent, SharedString, Window,
 };
@@ -326,7 +326,7 @@ impl TerminalPane {
 
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(text) = self.emulator.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            clipboard::copy_text_to_system(text, cx);
             self.set_toast("Copied selection".into(), false, cx);
             true
         } else {
@@ -394,7 +394,7 @@ impl TerminalPane {
     pub fn copy_screen(&mut self, cx: &mut Context<Self>) {
         let text = self.snapshot.plain_lines().join("\n");
         let trimmed = text.trim_end().to_string();
-        cx.write_to_clipboard(ClipboardItem::new_string(trimmed));
+        clipboard::copy_text_to_system(trimmed, cx);
         self.set_toast("Copied terminal view".into(), false, cx);
     }
 
@@ -598,7 +598,7 @@ impl TerminalPane {
                                     let _ = pane.emulator.take_bell_fired();
                                 }
                                 if !frame.clipboard.is_empty() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(frame.clipboard));
+                                    clipboard::copy_text_to_system(frame.clipboard, cx);
                                     pane.set_toast("Copied to clipboard".into(), false, cx);
                                 }
                                 if frame.exited && !pane.exited {
@@ -788,14 +788,25 @@ impl TerminalPane {
         let bracketed = self.emulator.bracketed_paste();
         let out_tx = self.out_tx.clone();
         let rt = self.rt.clone();
+        let gpui_fallback_text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty());
         let (res_tx, res_rx) = tokio::sync::oneshot::channel::<Result<Option<String>, String>>();
 
         rt.spawn(async move {
             let started = Instant::now();
-            let payload = tokio::task::spawn_blocking(clipboard::read_clipboard)
+            let payload = tokio::task::spawn_blocking(clipboard::read_clipboard_or_primary)
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.map_err(|e| e.to_string()));
+
+            let payload = match payload {
+                Ok(ClipboardPayload::Empty) | Err(_) if gpui_fallback_text.is_some() => {
+                    Ok(ClipboardPayload::Text(gpui_fallback_text.unwrap()))
+                }
+                other => other,
+            };
 
             match payload {
                 Ok(ClipboardPayload::Image {
@@ -973,17 +984,20 @@ impl TerminalPane {
             return;
         }
 
-        // Ctrl+V / Ctrl+Shift+V / Cmd+V: native image/text clipboard paste.
-        if (mods.control || mods.platform) && !mods.alt && norm == Some('v') {
+        // Ctrl+V / Ctrl+Shift+V / Cmd+V / Shift+Insert: native image/text clipboard paste.
+        if ((mods.control || mods.platform) && !mods.alt && norm == Some('v'))
+            || (mods.shift && !mods.control && !mods.alt && !mods.platform && key == "insert")
+        {
             cx.stop_propagation();
             self.paste_from_clipboard(cx);
             return;
         }
 
-        // Cmd+C (macOS) or Ctrl+Shift+C (all platforms): copy active selection (or visible view).
-        if ((mods.platform && !mods.control) || (mods.control && mods.shift))
+        // Cmd+C (macOS), Ctrl+Shift+C, or Ctrl+Insert: copy active selection (or visible view).
+        if (((mods.platform && !mods.control) || (mods.control && mods.shift))
             && !mods.alt
-            && norm == Some('c')
+            && norm == Some('c'))
+            || (mods.control && !mods.shift && !mods.alt && !mods.platform && key == "insert")
         {
             cx.stop_propagation();
             if !self.copy_selection(cx) {
@@ -1624,7 +1638,9 @@ impl Render for TerminalPane {
             )
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_2().border_color(theme::accent()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                cx.stop_propagation();
                 this.handle_dropped_paths(paths, cx);
             }))
             .relative()

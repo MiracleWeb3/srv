@@ -1,5 +1,6 @@
 //! Zero-bloat POSIX TTY controller (raw/cbreak, SIGWINCH, Russian+Latin key decoder, diff ANSI flush, OS/OSC-9 push).
 
+use crate::engine::canvas::EncodedCell;
 use std::ffi::CString;
 use std::os::unix::io::RawFd;
 use std::process::{Command, Stdio};
@@ -58,10 +59,50 @@ pub struct Tty {
     orig: libc::termios,
     in_alt: bool,
     buf: Vec<u8>,
-    prev_rows: Vec<String>,
-    out_scratch: String,
+    prev_cells: Vec<EncodedCell>,
+    prev_w: usize,
+    prev_h: usize,
+    out_buf: Vec<u8>,
     pub cols: usize,
     pub rows: usize,
+}
+
+#[inline]
+fn push_u8_ascii(buf: &mut Vec<u8>, v: u8) {
+    if v >= 100 {
+        buf.push(b'0' + (v / 100));
+        buf.push(b'0' + ((v / 10) % 10));
+        buf.push(b'0' + (v % 10));
+    } else if v >= 10 {
+        buf.push(b'0' + (v / 10));
+        buf.push(b'0' + (v % 10));
+    } else {
+        buf.push(b'0' + v);
+    }
+}
+
+#[inline]
+fn push_usize_ascii(buf: &mut Vec<u8>, mut v: usize) {
+    let mut tmp = [0u8; 10];
+    let mut len = 0usize;
+    loop {
+        tmp[len] = b'0' + (v % 10) as u8;
+        len += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while len > 0 {
+        len -= 1;
+        buf.push(tmp[len]);
+    }
+}
+
+#[inline]
+fn push_char_utf8(buf: &mut Vec<u8>, ch: char) {
+    let mut enc = [0u8; 4];
+    buf.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
 }
 
 impl Tty {
@@ -83,7 +124,8 @@ impl Tty {
         }
 
         let mut raw = orig;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_iflag &= !(libc::IXON | libc::IXOFF);
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
         raw.c_cc[libc::VMIN] = 0;
         raw.c_cc[libc::VTIME] = 0;
         unsafe {
@@ -99,8 +141,10 @@ impl Tty {
             orig,
             in_alt: false,
             buf: Vec::with_capacity(512),
-            prev_rows: Vec::new(),
-            out_scratch: String::with_capacity(65536),
+            prev_cells: Vec::new(),
+            prev_w: 0,
+            prev_h: 0,
+            out_buf: Vec::with_capacity(65536),
             cols: cols.max(52),
             rows: rows.max(16),
         };
@@ -111,7 +155,9 @@ impl Tty {
     pub fn enter_alt(&mut self) {
         if !self.in_alt {
             self.in_alt = true;
-            self.prev_rows.clear();
+            self.prev_cells.clear();
+            self.prev_w = 0;
+            self.prev_h = 0;
             self.write_all(b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
         }
     }
@@ -119,14 +165,18 @@ impl Tty {
     pub fn leave_alt(&mut self) {
         if self.in_alt {
             self.in_alt = false;
-            self.prev_rows.clear();
+            self.prev_cells.clear();
+            self.prev_w = 0;
+            self.prev_h = 0;
             self.write_all(b"\x1b[0m\x1b[?1049l\x1b[?25h");
         }
     }
 
     #[allow(dead_code)]
     pub fn invalidate(&mut self) {
-        self.prev_rows.clear();
+        self.prev_cells.clear();
+        self.prev_w = 0;
+        self.prev_h = 0;
     }
 
     pub fn refresh_size(&mut self) -> bool {
@@ -139,7 +189,9 @@ impl Tty {
             if nc != self.cols || nr != self.rows {
                 self.cols = nc;
                 self.rows = nr;
-                self.prev_rows.clear();
+                self.prev_cells.clear();
+                self.prev_w = 0;
+                self.prev_h = 0;
                 self.write_all(b"\x1b[2J\x1b[H");
                 return true;
             }
@@ -147,37 +199,116 @@ impl Tty {
         false
     }
 
-    /// Synchronized differential row flush (zero flicker, transmits only changed rows).
-    pub fn flush_rows(&mut self, rows: &[String]) {
-        use std::fmt::Write;
-        self.out_scratch.clear();
-        self.out_scratch.push_str("\x1b[?2026h");
-        let prev_n = self.prev_rows.len();
-        let cur_n = rows.len();
+    /// Synchronized cell-level differential flush (zero heap copies, transmits ONLY changed spans!).
+    pub fn flush_canvas(&mut self, w: usize, h: usize, cells: &[EncodedCell]) {
+        if cells.len() < w * h {
+            return;
+        }
+        let full_redraw = self.prev_w != w || self.prev_h != h || self.prev_cells.len() != w * h;
+        self.out_buf.clear();
+        self.out_buf.extend_from_slice(b"\x1b[?2026h");
+
         let mut any_diff = false;
-        for (idx, line) in rows.iter().enumerate() {
-            if idx >= prev_n || self.prev_rows[idx] != *line {
-                let _ = write!(self.out_scratch, "\x1b[{};1H{}\x1b[0m\x1b[K", idx + 1, line);
+        let mut cur_fg: u32 = u32::MAX;
+        let mut cur_bg: u32 = u32::MAX;
+        let mut cur_bold = false;
+        let mut cur_r: usize = usize::MAX;
+        let mut cur_c: usize = usize::MAX;
+
+        for r in 0..h {
+            let row_off = r * w;
+            let mut c = 0usize;
+            while c < w {
+                if !full_redraw && self.prev_cells[row_off + c] == cells[row_off + c] {
+                    c += 1;
+                    continue;
+                }
                 any_diff = true;
+                // Emit cursor position unless cursor is already at (r, c), or bridge tiny <=3-cell gaps.
+                if cur_r != r || cur_c != c {
+                    self.out_buf.extend_from_slice(b"\x1b[");
+                    push_usize_ascii(&mut self.out_buf, r + 1);
+                    self.out_buf.push(b';');
+                    push_usize_ascii(&mut self.out_buf, c + 1);
+                    self.out_buf.push(b'H');
+                    cur_r = r;
+                    cur_c = c;
+                }
+
+                // Emit contiguous run of dirty cells (bridging tiny <=3 unchanged cells to save CUP bytes).
+                while c < w {
+                    if !full_redraw && self.prev_cells[row_off + c] == cells[row_off + c] {
+                        let mut gap = 1usize;
+                        while gap <= 3 && c + gap < w && self.prev_cells[row_off + c + gap] == cells[row_off + c + gap] {
+                            gap += 1;
+                        }
+                        if gap > 3 || c + gap >= w {
+                            break;
+                        }
+                    }
+                    let cell = cells[row_off + c];
+                    if cur_bold && !cell.bold {
+                        self.out_buf.extend_from_slice(b"\x1b[22m");
+                        cur_bold = false;
+                    }
+                    let need_bold_on = !cur_bold && cell.bold;
+                    let need_fg = cell.ch != ' ' && (cell.fg != cur_fg || need_bold_on);
+                    let need_bg = cell.bg != cur_bg;
+                    if need_bold_on || need_fg || need_bg {
+                        self.out_buf.extend_from_slice(b"\x1b[");
+                        let mut first = true;
+                        if need_bold_on {
+                            self.out_buf.push(b'1');
+                            cur_bold = true;
+                            first = false;
+                        }
+                        if need_fg {
+                            if !first {
+                                self.out_buf.push(b';');
+                            }
+                            self.out_buf.extend_from_slice(b"38;2;");
+                            push_u8_ascii(&mut self.out_buf, ((cell.fg >> 16) & 0xFF) as u8);
+                            self.out_buf.push(b';');
+                            push_u8_ascii(&mut self.out_buf, ((cell.fg >> 8) & 0xFF) as u8);
+                            self.out_buf.push(b';');
+                            push_u8_ascii(&mut self.out_buf, (cell.fg & 0xFF) as u8);
+                            cur_fg = cell.fg;
+                            first = false;
+                        }
+                        if need_bg {
+                            if !first {
+                                self.out_buf.push(b';');
+                            }
+                            self.out_buf.extend_from_slice(b"48;2;");
+                            push_u8_ascii(&mut self.out_buf, ((cell.bg >> 16) & 0xFF) as u8);
+                            self.out_buf.push(b';');
+                            push_u8_ascii(&mut self.out_buf, ((cell.bg >> 8) & 0xFF) as u8);
+                            self.out_buf.push(b';');
+                            push_u8_ascii(&mut self.out_buf, (cell.bg & 0xFF) as u8);
+                            cur_bg = cell.bg;
+                        }
+                        self.out_buf.push(b'm');
+                    }
+                    push_char_utf8(&mut self.out_buf, cell.ch);
+                    c += 1;
+                    cur_c += 1;
+                }
             }
         }
-        if cur_n < prev_n {
-            for idx in cur_n..prev_n {
-                let _ = write!(self.out_scratch, "\x1b[{};1H\x1b[0m\x1b[K", idx + 1);
-            }
-            any_diff = true;
-        }
+
         if !any_diff {
             return;
         }
-        self.out_scratch.push_str("\x1b[?2026l");
-        let bytes = self.out_scratch.as_bytes().to_vec();
-        self.write_all(&bytes);
+        self.out_buf.extend_from_slice(b"\x1b[0m\x1b[?2026l");
+        write_all_fd(self.fd, &self.out_buf);
 
-        self.prev_rows.resize(cur_n, String::new());
-        for (dst, src) in self.prev_rows.iter_mut().zip(rows.iter()) {
-            dst.clear();
-            dst.push_str(src);
+        if full_redraw {
+            self.prev_cells.clear();
+            self.prev_cells.extend_from_slice(&cells[..w * h]);
+            self.prev_w = w;
+            self.prev_h = h;
+        } else {
+            self.prev_cells.copy_from_slice(&cells[..w * h]);
         }
     }
 
@@ -228,33 +359,7 @@ impl Tty {
     }
 
     pub fn write_all(&self, data: &[u8]) {
-        let mut sent = 0usize;
-        while sent < data.len() {
-            let n = unsafe {
-                libc::write(
-                    self.fd,
-                    data[sent..].as_ptr() as *const libc::c_void,
-                    data.len() - sent,
-                )
-            };
-            if n > 0 {
-                sent += n as usize;
-            } else if n < 0 {
-                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EINTR {
-                    let mut pfd = libc::pollfd {
-                        fd: self.fd,
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    unsafe { libc::poll(&mut pfd, 1, 30) };
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
+        write_all_fd(self.fd, data);
     }
 
     pub fn poll_keys(&mut self, wait: Duration) -> Vec<Key> {
@@ -271,7 +376,16 @@ impl Tty {
             }
         }
         self.read_nonblock();
-        self.parse_keys()
+        let raw_keys = self.parse_keys();
+        // Coalesce consecutive duplicate OS key-repeat bursts arriving in the same frame batch
+        // while preserving distinct key chords (e.g. Left + Space) in exact order!
+        let mut out = Vec::with_capacity(raw_keys.len());
+        for k in raw_keys {
+            if out.last().copied() != Some(k) {
+                out.push(k);
+            }
+        }
+        out
     }
 
     fn read_nonblock(&mut self) {
@@ -322,6 +436,20 @@ impl Tty {
                         end += 1;
                     }
                     if end >= self.buf.len() {
+                        // Brief 2ms peek for split CSI sequence over SSH/PTY
+                        let mut pfd = libc::pollfd {
+                            fd: self.fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        if unsafe { libc::poll(&mut pfd, 1, 2) } > 0 {
+                            self.read_nonblock();
+                            while end < self.buf.len() && !(0x40..=0x7E).contains(&self.buf[end]) {
+                                end += 1;
+                            }
+                        }
+                    }
+                    if end >= self.buf.len() {
                         if self.buf.len() - i < 16 {
                             break;
                         }
@@ -330,16 +458,8 @@ impl Tty {
                     }
                     let seq = &self.buf[i..=end];
                     i = end + 1;
-                    match seq {
-                        b"\x1b[A" | b"\x1b[1A" => out.push(Key::Up),
-                        b"\x1b[B" | b"\x1b[1B" => out.push(Key::Down),
-                        b"\x1b[C" | b"\x1b[1C" => out.push(Key::Right),
-                        b"\x1b[D" | b"\x1b[1D" => out.push(Key::Left),
-                        b"\x1b[5~" => out.push(Key::PgUp),
-                        b"\x1b[6~" => out.push(Key::PgDn),
-                        b"\x1b[11~" => out.push(Key::Help),
-                        b"\x1b[12~" => out.push(Key::Finish),
-                        _ => {}
+                    if let Some(k) = decode_csi(seq) {
+                        out.push(k);
                     }
                 } else if self.buf[i + 1] == b'O' {
                     if i + 2 >= self.buf.len() {
@@ -376,7 +496,7 @@ impl Tty {
                     b't' | b'T' => out.push(Key::Theme),
                     b'm' | b'M' => out.push(Key::Mute),
                     b'g' | b'G' => out.push(Key::Games),
-                    b'?' => out.push(Key::Help),
+                    b'?' | b'/' => out.push(Key::Help),
                     b'q' | b'Q' => out.push(Key::Quit),
                     b'0'..=b'9' => out.push(Key::Digit(b - b'0')),
                     _ => {}
@@ -434,5 +554,110 @@ fn query_size(fd: RawFd) -> Option<(usize, usize)> {
         Some((ws.ws_col as usize, ws.ws_row as usize))
     } else {
         None
+    }
+}
+
+fn write_all_fd(fd: RawFd, data: &[u8]) {
+    let mut sent = 0usize;
+    while sent < data.len() {
+        let n = unsafe {
+            libc::write(
+                fd,
+                data[sent..].as_ptr() as *const libc::c_void,
+                data.len() - sent,
+            )
+        };
+        if n > 0 {
+            sent += n as usize;
+        } else if n < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EINTR {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut pfd, 1, 30) };
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Decodes standard ANSI CSI, modified arrows (`\x1b[1;2A`), F1/F2, Shift+Tab, and Kitty `CSI u`.
+fn decode_csi(seq: &[u8]) -> Option<Key> {
+    if seq.len() < 3 || seq[0] != 0x1b || seq[1] != b'[' {
+        return None;
+    }
+    let last = *seq.last()?;
+    let params = &seq[2..seq.len() - 1];
+    match last {
+        b'A' => Some(Key::Up),
+        b'B' => Some(Key::Down),
+        b'C' => Some(Key::Right),
+        b'D' => Some(Key::Left),
+        b'Z' => Some(Key::Tab),
+        b'P' => Some(Key::Help),
+        b'Q' => Some(Key::Finish),
+        b'~' => match params {
+            b"5" => Some(Key::PgUp),
+            b"6" => Some(Key::PgDn),
+            b"11" => Some(Key::Help),
+            b"12" => Some(Key::Finish),
+            _ => None,
+        },
+        b'u' => {
+            // Kitty Keyboard Protocol: CSI <codepoint>[;modifiers[:event_type]] u
+            let s = std::str::from_utf8(params).ok()?;
+            // Ignore key-release events (event_type == 3 in `mod:3`)
+            if s.contains(":3") {
+                return None;
+            }
+            let cp: u32 = s.split([';', ':']).next()?.parse().ok()?;
+            match cp {
+                13 => Some(Key::Enter),
+                9 => Some(Key::Tab),
+                27 => Some(Key::Esc),
+                32 => Some(Key::Space),
+                b if b < 128 => match b as u8 {
+                    b'w' | b'W' | b'k' | b'K' => Some(Key::Up),
+                    b's' | b'S' | b'j' | b'J' => Some(Key::Down),
+                    b'a' | b'A' | b'h' | b'H' => Some(Key::Left),
+                    b'd' | b'D' | b'l' | b'L' => Some(Key::Right),
+                    b'z' | b'Z' | b'e' | b'E' | b'f' | b'F' => Some(Key::Action),
+                    b'x' | b'X' | b'c' | b'C' => Some(Key::Alt),
+                    b'r' | b'R' => Some(Key::Restart),
+                    b't' | b'T' => Some(Key::Theme),
+                    b'm' | b'M' => Some(Key::Mute),
+                    b'g' | b'G' => Some(Key::Games),
+                    b'?' | b'/' => Some(Key::Help),
+                    b'q' | b'Q' => Some(Key::Quit),
+                    d @ b'0'..=b'9' => Some(Key::Digit(d - b'0')),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_standard_modified_and_kitty_csi_sequences() {
+        assert_eq!(decode_csi(b"\x1b[A"), Some(Key::Up));
+        assert_eq!(decode_csi(b"\x1b[1;2C"), Some(Key::Right));
+        assert_eq!(decode_csi(b"\x1b[1;5D"), Some(Key::Left));
+        assert_eq!(decode_csi(b"\x1b[Z"), Some(Key::Tab));
+        assert_eq!(decode_csi(b"\x1b[1;1Q"), Some(Key::Finish));
+        assert_eq!(decode_csi(b"\x1b[32u"), Some(Key::Space));
+        assert_eq!(decode_csi(b"\x1b[119;1u"), Some(Key::Up));
+        assert_eq!(decode_csi(b"\x1b[32;1:3u"), None); // ignore key release
     }
 }

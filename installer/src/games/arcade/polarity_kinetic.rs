@@ -576,10 +576,18 @@ impl Game for PolarityKinetic {
                 _ => {}
             },
             Phase::Playing => match key {
-                Key::Left => self.vx = (self.vx - 76.0).clamp(-155.0, 155.0),
-                Key::Right => self.vx = (self.vx + 76.0).clamp(-155.0, 155.0),
-                Key::Up => self.vy = (self.vy - 52.0).clamp(-92.0, 92.0),
-                Key::Down => self.vy = (self.vy + 52.0).clamp(-92.0, 92.0),
+                Key::Left => {
+                    self.vx = if self.vx > 0.0 { -116.0 } else { (self.vx - 90.0).clamp(-168.0, 168.0) };
+                }
+                Key::Right => {
+                    self.vx = if self.vx < 0.0 { 116.0 } else { (self.vx + 90.0).clamp(-168.0, 168.0) };
+                }
+                Key::Up => {
+                    self.vy = if self.vy > 0.0 { -76.0 } else { (self.vy - 62.0).clamp(-104.0, 104.0) };
+                }
+                Key::Down => {
+                    self.vy = if self.vy < 0.0 { 76.0 } else { (self.vy + 62.0).clamp(-104.0, 104.0) };
+                }
                 Key::Space | Key::Action => self.flip_polarity(sfx),
                 Key::Alt | Key::Enter => self.trigger_super_beam(sfx),
                 Key::Restart => {
@@ -628,7 +636,7 @@ impl Game for PolarityKinetic {
 
         self.px = (self.px + self.vx * dt).clamp(18.0, self.world_w - 18.0);
         self.py = (self.py + self.vy * dt).clamp(32.0, 90.0);
-        let damp = (1.0 - dt * 5.8).clamp(0.0, 1.0);
+        let damp = (1.0 - dt * 3.8).clamp(0.0, 1.0);
         self.vx *= damp;
         self.vy *= damp;
 

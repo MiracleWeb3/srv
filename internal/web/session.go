@@ -292,7 +292,7 @@ func (s *session) write(in input) error {
 	return s.writeOnce(in, "")
 }
 func (s *session) writeOnce(in input, key string) error {
-	if len(in.Text) > 128<<10 {
+	if len(in.Text) > 4<<20 {
 		return errors.New("input too long")
 	}
 	s.inputMu.Lock()

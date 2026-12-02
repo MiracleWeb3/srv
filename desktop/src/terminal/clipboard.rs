@@ -173,15 +173,47 @@ pub fn read_clipboard() -> Result<ClipboardPayload> {
         Ok(ClipboardPayload::Empty)
     });
 
-    if let Ok(payload) = res {
-        return Ok(payload);
+    if let Ok(ref payload) = res {
+        if !matches!(payload, ClipboardPayload::Empty) {
+            return res;
+        }
     }
 
     #[cfg(target_os = "linux")]
     {
-        use std::process::{Command, Stdio};
-        if let Ok(out) = Command::new("xclip")
-            .args(["-selection", "clipboard", "-o"])
+        if let Some(text) = read_linux_cli_text(false) {
+            return Ok(ClipboardPayload::Text(text));
+        }
+    }
+
+    res
+}
+
+/// Reads clipboard text with a Linux PRIMARY fallback (for Shift+Insert).
+pub fn read_clipboard_or_primary() -> Result<ClipboardPayload> {
+    match read_clipboard() {
+        Ok(ClipboardPayload::Empty) | Err(_) => {
+            #[cfg(target_os = "linux")]
+            if let Some(text) = read_linux_cli_text(true) {
+                return Ok(ClipboardPayload::Text(text));
+            }
+            read_clipboard()
+        }
+        other => other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_cli_text(primary: bool) -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let mut cmd = Command::new("wl-paste");
+        cmd.arg("--no-newline");
+        if primary {
+            cmd.arg("--primary");
+        }
+        if let Ok(out) = cmd
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -189,20 +221,113 @@ pub fn read_clipboard() -> Result<ClipboardPayload> {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
                 if !text.is_empty() {
-                    return Ok(ClipboardPayload::Text(text));
+                    return Some(text);
                 }
             }
         }
     }
+    if std::env::var_os("DISPLAY").is_some() {
+        let sel = if primary { "primary" } else { "clipboard" };
+        if let Ok(out) = Command::new("xclip")
+            .args(["-selection", sel, "-o"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        let xsel_flag = if primary { "-op" } else { "-ob" };
+        if let Ok(out) = Command::new("xsel")
+            .arg(xsel_flag)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
+}
 
-    res
+#[cfg(target_os = "linux")]
+fn pipe_to_cmd(bin: &str, args: &[&str], bytes: &[u8]) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(bytes);
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_cli_clipboard(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut ok = false;
+    // Write both Wayland (wl-copy) and X11 (xclip/xsel) CLIPBOARD + PRIMARY so pasting via
+    // Ctrl+V OR Shift+Insert into Chrome/Firefox/Electron/XWayland always works reliably.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if pipe_to_cmd("wl-copy", &[], bytes) {
+            ok = true;
+            let _ = pipe_to_cmd("wl-copy", &["--primary"], bytes);
+        }
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        if pipe_to_cmd("xclip", &["-selection", "clipboard", "-i"], bytes) {
+            ok = true;
+            let _ = pipe_to_cmd("xclip", &["-selection", "primary", "-i"], bytes);
+        } else if pipe_to_cmd("xsel", &["--clipboard", "--input"], bytes) {
+            ok = true;
+            let _ = pipe_to_cmd("xsel", &["--primary", "--input"], bytes);
+        }
+    }
+    ok
 }
 
 pub fn write_clipboard_text(text: &str) -> Result<()> {
-    with_clipboard(|cb| {
+    #[cfg(target_os = "linux")]
+    let cli_ok = write_linux_cli_clipboard(text);
+
+    let arboard_res = with_clipboard(|cb| {
         cb.set_text(text.to_string())
             .context("failed to set system clipboard text")
-    })
+    });
+
+    #[cfg(target_os = "linux")]
+    if cli_ok {
+        return Ok(());
+    }
+    arboard_res
+}
+
+/// Writes text to BOTH GPUI clipboard/primary AND the native OS clipboard (asynchronously on Linux
+/// via wl-copy / xclip / xsel + arboard) so pasting into external browsers works with Ctrl+V & Shift+Insert.
+pub fn copy_text_to_system(text: String, cx: &mut gpui::App) {
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    cx.write_to_primary(gpui::ClipboardItem::new_string(text.clone()));
+    std::thread::spawn(move || {
+        let _ = write_clipboard_text(&text);
+    });
 }
 
 /// Formats pasted text for a VT terminal, using bracketed paste (`\x1b[200~...\x1b[201~`)

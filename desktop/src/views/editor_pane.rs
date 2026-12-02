@@ -1,5 +1,5 @@
 use gpui::{
-    div, img, prelude::*, px, relative, uniform_list, App, ClipboardItem, Context, CursorStyle,
+    div, img, prelude::*, px, relative, uniform_list, App, Context, CursorStyle,
     DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, MouseButton,
     ObjectFit, Pixels, Rgba, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString,
     UniformListScrollHandle, Window,
@@ -628,7 +628,7 @@ impl EditorPane {
 
     pub fn copy_all(&mut self, cx: &mut Context<Self>) {
         let content = self.lines.join("\n");
-        cx.write_to_clipboard(ClipboardItem::new_string(content));
+        clipboard::copy_text_to_system(content, cx);
         self.set_toast(format!("Copied {} lines", self.lines.len()), false, cx);
     }
 
@@ -674,10 +674,10 @@ impl EditorPane {
 
     pub fn copy_selection_or_line(&mut self, cx: &mut Context<Self>) {
         if let Some(sel) = self.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+            clipboard::copy_text_to_system(sel, cx);
             self.set_toast("Copied selection".into(), false, cx);
         } else if let Some(line) = self.lines.get(self.cursor_line) {
-            cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+            clipboard::copy_text_to_system(line.clone(), cx);
             self.set_toast("Copied line".into(), false, cx);
         }
     }
@@ -1303,21 +1303,25 @@ impl EditorPane {
             return;
         }
 
-        // Ctrl/Cmd+C copies active selection (or current line when nothing selected).
-        if (mods.control || mods.platform) && !mods.alt && norm == Some('c') {
+        // Ctrl/Cmd+C or Ctrl+Insert copies active selection (or current line when nothing selected).
+        if ((mods.control || mods.platform) && !mods.alt && norm == Some('c'))
+            || (mods.control && !mods.shift && !mods.alt && key == "insert")
+        {
             cx.stop_propagation();
             self.copy_selection_or_line(cx);
             return;
         }
 
-        // Ctrl/Cmd+V pastes clipboard text at cursor.
-        if (mods.control || mods.platform) && !mods.alt && norm == Some('v') {
+        // Ctrl/Cmd+V or Shift+Insert pastes clipboard text at cursor.
+        if ((mods.control || mods.platform) && !mods.alt && norm == Some('v'))
+            || (mods.shift && !mods.control && !mods.alt && key == "insert")
+        {
             cx.stop_propagation();
             let text_opt = cx
                 .read_from_clipboard()
                 .and_then(|item| item.text())
                 .filter(|s| !s.is_empty())
-                .or_else(|| match clipboard::read_clipboard() {
+                .or_else(|| match clipboard::read_clipboard_or_primary() {
                     Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
                     _ => None,
                 });

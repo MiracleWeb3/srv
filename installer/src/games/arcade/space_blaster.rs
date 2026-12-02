@@ -582,10 +582,18 @@ impl Game for SpaceBlaster {
                 _ => {}
             },
             Phase::Playing => match key {
-                Key::Left => self.vx = (self.vx - 74.0).clamp(-155.0, 155.0),
-                Key::Right => self.vx = (self.vx + 74.0).clamp(-155.0, 155.0),
-                Key::Up => self.vy = (self.vy - 52.0).clamp(-96.0, 96.0),
-                Key::Down => self.vy = (self.vy + 52.0).clamp(-96.0, 96.0),
+                Key::Left => {
+                    self.vx = if self.vx > 0.0 { -116.0 } else { (self.vx - 90.0).clamp(-168.0, 168.0) };
+                }
+                Key::Right => {
+                    self.vx = if self.vx < 0.0 { 116.0 } else { (self.vx + 90.0).clamp(-168.0, 168.0) };
+                }
+                Key::Up => {
+                    self.vy = if self.vy > 0.0 { -76.0 } else { (self.vy - 62.0).clamp(-106.0, 106.0) };
+                }
+                Key::Down => {
+                    self.vy = if self.vy < 0.0 { 76.0 } else { (self.vy + 62.0).clamp(-106.0, 106.0) };
+                }
                 Key::Space => {
                     if self.nova_charge >= 100.0 && self.nova_t <= 0.0 {
                         self.nova_charge = 0.0;
@@ -684,7 +692,7 @@ impl Game for SpaceBlaster {
         // Agile velocity damping across zoomed-out arena
         self.px = (self.px + self.vx * dt).clamp(16.0, self.world_w - 16.0);
         self.py = (self.py + self.vy * dt).clamp(36.0, 90.0);
-        let damp = (1.0 - dt * 5.8).clamp(0.0, 1.0);
+        let damp = (1.0 - dt * 3.8).clamp(0.0, 1.0);
         self.vx *= damp;
         self.vy *= damp;
 

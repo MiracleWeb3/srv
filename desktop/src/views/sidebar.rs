@@ -816,7 +816,9 @@ pub fn render_sidebar(
                                         cx,
                                     );
                                 })
+                                .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::accent_tint()))
                                 .on_drop(move |paths: &ExternalPaths, w, cx| {
+                                    cx.stop_propagation();
                                     act_drop_root(
                                         SidebarAction::DropFiles(
                                             paths.paths().to_vec(),
@@ -898,6 +900,13 @@ pub fn render_sidebar(
         }
     }
 
+    let act_sidebar_drop = on_action.clone();
+    let sidebar_drop_dir = if props.file_tree.root_path.is_empty() {
+        "~".to_string()
+    } else {
+        props.file_tree.root_path.clone()
+    };
+
     div()
         .w(px(props.width_px))
         .h_full()
@@ -905,6 +914,15 @@ pub fn render_sidebar(
         .when(!props.docked_right, |el| el.border_r_1())
         .when(props.docked_right, |el| el.border_l_1())
         .border_color(theme::border_subtle())
+        .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::accent()))
+        .on_drop(move |paths: &ExternalPaths, w, cx| {
+            cx.stop_propagation();
+            act_sidebar_drop(
+                SidebarAction::DropFiles(paths.paths().to_vec(), sidebar_drop_dir.clone()),
+                w,
+                cx,
+            );
+        })
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -1073,6 +1091,7 @@ fn render_tree_row(
         .flex()
         .items_center()
         .when_some(row_hov_backdrop, |el, b| el.child(b))
+        .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::accent_tint()))
         .on_drop(move |paths: &ExternalPaths, w, cx| {
             cx.stop_propagation();
             act_drop(

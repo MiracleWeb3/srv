@@ -1263,7 +1263,23 @@ impl NodeClient {
                                 outbound = out_rx.recv() => {
                                     match outbound {
                                         Some(TerminalOutbound::RawBytes(bytes)) => {
-                                            if write.send(Message::Binary(bytes.into())).await.is_err() {
+                                            // Chunk large pastes into <=16 KiB frames (preserving UTF-8 codepoints)
+                                            // so we never trip legacy 128 KiB server/PTY read limits or stall pongs.
+                                            const CHUNK: usize = 16 * 1024;
+                                            let mut send_err = false;
+                                            let chunks = split_ws_raw_chunks(&bytes, CHUNK);
+                                            let multi = chunks.len() > 1;
+                                            for (idx, chunk) in chunks.into_iter().enumerate() {
+                                                if write.send(Message::Binary(chunk.to_vec().into())).await.is_err() {
+                                                    send_err = true;
+                                                    break;
+                                                }
+                                                if multi && idx + 1 > 0 {
+                                                    missed_pongs = 0;
+                                                    tokio::time::sleep(Duration::from_millis(3)).await;
+                                                }
+                                            }
+                                            if send_err {
                                                 break;
                                             }
                                         }
@@ -1661,4 +1677,51 @@ pub fn spawn_join_server(
         display.push(a);
     }
     spawn_srv_cli(rt, args, display, "join")
+}
+
+/// Splits raw terminal byte payloads into safe WebSocket binary chunks (preserving UTF-8 boundaries)
+/// so huge clipboard pastes never exceed server read limits or drop the terminal stream.
+pub(crate) fn split_ws_raw_chunks(bytes: &[u8], max_chunk: usize) -> Vec<&[u8]> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_chunk.max(64);
+    if bytes.len() <= cap {
+        return vec![bytes];
+    }
+    let mut out = Vec::with_capacity((bytes.len() + cap - 1) / cap);
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let mut end = (start + cap).min(bytes.len());
+        // Step back up to 3 bytes to avoid splitting a multi-byte UTF-8 sequence when possible.
+        if end < bytes.len() {
+            let mut back = 0usize;
+            while end > start + 1 && back < 3 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+                end -= 1;
+                back += 1;
+            }
+        }
+        out.push(&bytes[start..end]);
+        start = end;
+    }
+    out
+}
+
+#[cfg(test)]
+mod ws_chunk_tests {
+    use super::split_ws_raw_chunks;
+
+    #[test]
+    fn chunks_large_utf8_paste_without_splitting_codepoints() {
+        let s = "привет мир! ".repeat(4000); // ~76 KB UTF-8 Cyrillic
+        let chunks = split_ws_raw_chunks(s.as_bytes(), 16 * 1024);
+        assert!(chunks.len() >= 4);
+        let mut rebuilt = Vec::new();
+        for c in chunks {
+            assert!(c.len() <= 16 * 1024);
+            assert!(std::str::from_utf8(c).is_ok(), "split mid-UTF-8 char");
+            rebuilt.extend_from_slice(c);
+        }
+        assert_eq!(rebuilt, s.as_bytes());
+    }
 }
