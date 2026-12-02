@@ -6,7 +6,8 @@
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::hd::{draw_hd_icon, draw_hd_vampire_unit, HD_OUTLINE};
+use crate::engine::hd::{draw_hd_brazier_fire, draw_hd_icon, draw_hd_vampire_unit, HD_OUTLINE};
+use crate::engine::hd_atlas::{fill_tiled_hd, TileId};
 use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -554,17 +555,8 @@ impl VampireShell {
             (hcx - pw * 0.54, hcy + ph * 0.42),
         ];
         canvas.fill_poly_grad_hd(&col_poly, rgb(64, 54, 82), rgb(26, 22, 36), Some(HD_OUTLINE));
-        // Brazier flame sphere on top of pillar
-        let fy = hcy - ph * 0.58;
-        canvas.fill_sphere_hd(
-            hcx as i32,
-            fy as i32,
-            (ph * 0.24 * flick).max(1.8),
-            rgb(252, 186, 72),
-            rgb(255, 250, 214),
-            rgb(228, 78, 56),
-            None,
-        );
+        // Animated 4-frame PixelLab Brazier Fire Object State on top of gothic pillar!
+        draw_hd_brazier_fire(canvas, hcx, hcy - ph * 0.36, (ph * 0.95).clamp(8.0, 16.0), 0.72, self.t + phase);
     }
 }
 
@@ -1100,27 +1092,21 @@ impl Game for VampireShell {
         let (sx_hd, sy_hd) = shake_offset_hd(self.shake, self.t, st.scale);
         let hdw = canvas.hdw as i32;
 
-        // 1. Zoomed-Out Textured Cyber-Cathedral Arena Floor
+        // 1. Seamless PixelLab AAP-64 Gothic Cathedral Stone Tileset Floor!
         canvas.fill_rect_grad_v_hd(0, st.top_px, hdw, (st.bot_px - st.top_px).max(8), rgb(14, 11, 20), rgb(21, 15, 28));
-        // Subtle gothic stone flagstones
-        let tile_x = (36.0 * st.scale).round().max(22.0) as i32;
-        let tile_y = (16.0 * st.scale).round().max(10.0) as i32;
-        let seam = rgb(28, 22, 38);
-        let hi_seam = rgb(36, 28, 48);
-        let mut gy = st.top_px;
-        let mut row_i = 0;
-        while gy < st.bot_px {
-            canvas.fill_rect_hd(0, gy, hdw, 1, seam);
-            let x_off = if row_i % 2 == 0 { 0 } else { tile_x / 2 };
-            let mut gx = x_off;
-            while gx < hdw {
-                canvas.fill_rect_hd(gx, gy, 1, tile_y.min(st.bot_px - gy), seam);
-                canvas.set_hd(gx + 1, gy + 1, hi_seam);
-                gx += tile_x;
-            }
-            gy += tile_y;
-            row_i += 1;
-        }
+        fill_tiled_hd(
+            canvas,
+            0,
+            st.top_px,
+            hdw,
+            (st.bot_px - st.top_px).max(8),
+            TileId::CathedralStone,
+            false,
+            0,
+            0,
+            0.55,
+            0.80,
+        );
         // Central cyber-cathedral arcane rune circle inlaid into floor
         let ccx = (hdw / 2) as i32;
         let ccy = ((st.top_px + st.bot_px) / 2) as i32;

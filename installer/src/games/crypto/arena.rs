@@ -7,6 +7,7 @@ use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::font::draw_big_centered;
 use crate::engine::hd::{draw_hd_gladiator, HD_OUTLINE};
+use crate::engine::hd_atlas::{fill_tiled_hd, TileId};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_start_card, draw_top_stats,
@@ -742,8 +743,9 @@ impl Game for GladiatorArena {
 
         // Perspective tiled sandstone & marble Colosseum floor!
         canvas.fill_rect_grad_v_hd(st.hx0(), floor_hy, st.hdw(), floor_h, rgb(64, 50, 38), rgb(34, 25, 20));
-        // Wall baseboard cornice
+        // Wall baseboard cornice + seamless PixelLab stone Colosseum floor texture!
         canvas.fill_rect_grad_v_hd(st.hx0(), floor_hy - 1, st.hdw(), 3, rgb(104, 82, 64), rgb(48, 36, 28));
+        fill_tiled_hd(canvas, st.hx0(), floor_hy + 2, st.hdw(), (floor_h - 2).max(1), TileId::CathedralStone, false, 0, 0, 0.85, 0.34);
 
         // Perspective stone tile grid lines
         let seam_c = rgb(44, 34, 26);

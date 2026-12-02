@@ -6,8 +6,10 @@
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::hd::{
-    draw_hd_astronaut, draw_hd_freighter, draw_hd_space_backdrop, draw_hd_space_enemy, HD_OUTLINE,
+    draw_hd_astronaut, draw_hd_brazier_fire, draw_hd_freighter, draw_hd_space_backdrop,
+    draw_hd_space_enemy, HD_OUTLINE,
 };
+use crate::engine::hd_atlas::{fill_tiled_hd, TileId};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -1220,9 +1222,10 @@ impl Game for CargoRustGame {
                 }
             }
 
-            // Catwalk steel deck grating
+            // Riveted steel catwalk deck grating (PixelLab BunkerSnow lower tileset!)
             let floor_y = inner_y0 + inner_h - 3;
             canvas.fill_rect_hd(rx + 1, floor_y, rwidth - 2, 2, rgb(74, 80, 92));
+            fill_tiled_hd(canvas, rx + 1, floor_y, rwidth - 2, 2, TileId::BunkerSnow, false, 0, 0, 0.90, 0.55);
 
             // Hull Breach visual: jagged dark fissure venting cyan starlight streaks
             if rm.breach > 1.0 {
@@ -1237,16 +1240,14 @@ impl Game for CargoRustGame {
                 }
             }
 
-            // Volumetric HD flames when on fire!
+            // Animated 4-frame PixelLab Fire Object State when compartment is on fire!
             if rm.fire > 1.0 {
-                let fcnt = (rwidth / 16).clamp(2, 5);
-                let fh = ((rm.fire / 100.0) * (inner_h as f32 * 0.60)).clamp(4.0, (inner_h - 4).max(4) as f32);
+                let inten = (rm.fire / 100.0).clamp(0.25, 1.15);
+                let fcnt = (rwidth / 26).clamp(1, 3);
+                let fsize = (inner_h as f32 * (0.38 + inten * 0.26)).clamp(7.0, 16.0);
                 for f in 0..fcnt {
-                    let fx = rx as f32 + 6.0 + f as f32 * ((rwidth - 12).max(4) as f32 / fcnt.max(1) as f32);
-                    let sway = (self.t * 12.0 + f as f32 * 1.9).sin() * 2.5;
-                    let tri = [(fx - 4.0, floor_y as f32), (fx + sway, floor_y as f32 - fh), (fx + 4.0, floor_y as f32)];
-                    canvas.fill_poly_grad_hd(&tri, rgb(252, 214, 96), rgb(218, 66, 48), None);
-                    canvas.radial_glow_hd(fx as i32, (floor_y as f32 - fh * 0.4) as i32, 12, 6, rgb(246, 132, 56), 0.32);
+                    let fx = rx as f32 + (rwidth as f32 * (f as f32 + 0.5) / fcnt as f32);
+                    draw_hd_brazier_fire(canvas, fx, floor_y as f32, fsize, inten, self.t + f as f32 * 0.7);
                 }
             }
 

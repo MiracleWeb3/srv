@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::client::SessionInfo;
@@ -773,32 +772,115 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
-/// Synthesizes a clean 16-bit PCM mono WAV (44.1 kHz) chime with warm harmonics
-/// and smooth attack/decay envelope. Zero audio crate dependencies required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundPreset {
+    Chime,
+    Bell,
+    Ping,
+    Retro,
+    Subtle,
+}
+
+impl SoundPreset {
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "bell" => Self::Bell,
+            "ping" => Self::Ping,
+            "retro" => Self::Retro,
+            "subtle" => Self::Subtle,
+            _ => Self::Chime,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Chime => "chime",
+            Self::Bell => "bell",
+            Self::Ping => "ping",
+            Self::Retro => "retro",
+            Self::Subtle => "subtle",
+        }
+    }
+}
+
+/// Synthesizes a clean 16-bit PCM mono WAV (44.1 kHz) alert in the chosen preset & volume.
+/// Zero audio crate dependencies required.
 pub fn synthesize_chime_wav(kind: NotificationKind) -> Vec<u8> {
+    synthesize_chime_wav_with(kind, SoundPreset::Chime, 0.75)
+}
+
+pub fn synthesize_chime_wav_with(
+    kind: NotificationKind,
+    preset: SoundPreset,
+    volume: f32,
+) -> Vec<u8> {
     const SAMPLE_RATE: u32 = 44_100;
-    // (start_sec, duration_sec, freq_hz, volume)
-    let notes: &[(f32, f32, f32, f32)] = match kind {
-        // Rising two-tone question chime (E5 -> B5)
-        NotificationKind::Question => &[
+    let gain = volume.clamp(0.0, 1.0);
+    // (start_sec, duration_sec, freq_hz, rel_vol)
+    let notes: &[(f32, f32, f32, f32)] = match (preset, kind) {
+        (SoundPreset::Chime, NotificationKind::Question) => &[
             (0.00, 0.16, 659.25, 0.50),
             (0.12, 0.30, 987.77, 0.56),
         ],
-        // Uplifting major chord arpeggio (C5 -> E5 -> G5)
-        NotificationKind::Completed => &[
+        (SoundPreset::Chime, NotificationKind::Completed) => &[
             (0.00, 0.16, 523.25, 0.44),
             (0.09, 0.18, 659.25, 0.46),
             (0.18, 0.34, 783.99, 0.52),
         ],
-        // Clear descending alert tone for stalled / error / stopped (G4 -> D4)
-        NotificationKind::Stalled | NotificationKind::Exited => &[
+        (SoundPreset::Chime, NotificationKind::Stalled | NotificationKind::Exited) => &[
             (0.00, 0.18, 392.00, 0.48),
             (0.14, 0.30, 293.66, 0.50),
         ],
-        // Soft bell (unused for silent checkpoints, kept for completeness)
-        NotificationKind::Bell => &[
+        (SoundPreset::Chime, NotificationKind::Bell) => &[
             (0.00, 0.22, 880.00, 0.42),
             (0.02, 0.18, 1318.51, 0.18),
+        ],
+        (SoundPreset::Bell, NotificationKind::Question) => &[
+            (0.00, 0.34, 1046.50, 0.48),
+            (0.06, 0.36, 1318.51, 0.38),
+        ],
+        (SoundPreset::Bell, NotificationKind::Completed) => &[
+            (0.00, 0.38, 880.00, 0.46),
+            (0.08, 0.42, 1318.51, 0.44),
+        ],
+        (SoundPreset::Bell, _) => &[
+            (0.00, 0.28, 587.33, 0.46),
+            (0.12, 0.32, 440.00, 0.42),
+        ],
+        (SoundPreset::Ping, NotificationKind::Question) => &[(0.00, 0.18, 1174.66, 0.50)],
+        (SoundPreset::Ping, NotificationKind::Completed) => &[
+            (0.00, 0.12, 987.77, 0.44),
+            (0.08, 0.20, 1479.98, 0.46),
+        ],
+        (SoundPreset::Ping, _) => &[
+            (0.00, 0.12, 523.25, 0.46),
+            (0.10, 0.18, 392.00, 0.46),
+        ],
+        (SoundPreset::Retro, NotificationKind::Question) => &[
+            (0.00, 0.08, 587.33, 0.42),
+            (0.08, 0.08, 880.00, 0.44),
+            (0.16, 0.14, 1174.66, 0.46),
+        ],
+        (SoundPreset::Retro, NotificationKind::Completed) => &[
+            (0.00, 0.07, 523.25, 0.40),
+            (0.07, 0.07, 659.25, 0.42),
+            (0.14, 0.07, 783.99, 0.44),
+            (0.21, 0.16, 1046.50, 0.46),
+        ],
+        (SoundPreset::Retro, _) => &[
+            (0.00, 0.09, 392.00, 0.44),
+            (0.09, 0.18, 261.63, 0.44),
+        ],
+        (SoundPreset::Subtle, NotificationKind::Question) => &[
+            (0.00, 0.07, 740.00, 0.30),
+            (0.07, 0.09, 987.77, 0.28),
+        ],
+        (SoundPreset::Subtle, NotificationKind::Completed) => &[
+            (0.00, 0.08, 660.00, 0.28),
+        ],
+        (SoundPreset::Subtle, _) => &[
+            (0.00, 0.08, 440.00, 0.30),
+            (0.08, 0.10, 349.23, 0.28),
         ],
     };
 
@@ -809,11 +891,17 @@ pub fn synthesize_chime_wav(kind: NotificationKind) -> Vec<u8> {
         + 0.04;
     let num_samples = (total_sec * SAMPLE_RATE as f32) as usize;
     let mut mix = vec![0.0f32; num_samples];
+    let decay_k = match preset {
+        SoundPreset::Bell => 3.0,
+        SoundPreset::Ping => 6.8,
+        SoundPreset::Subtle => 9.5,
+        _ => 4.2,
+    };
 
     for &(start, dur, freq, vol) in notes {
         let start_idx = (start * SAMPLE_RATE as f32) as usize;
         let len = (dur * SAMPLE_RATE as f32) as usize;
-        let attack = (0.006 * SAMPLE_RATE as f32).max(1.0);
+        let attack = (0.005 * SAMPLE_RATE as f32).max(1.0);
         for i in 0..len {
             let idx = start_idx + i;
             if idx >= num_samples {
@@ -824,11 +912,20 @@ pub fn synthesize_chime_wav(kind: NotificationKind) -> Vec<u8> {
                 (i as f32) / attack
             } else {
                 let p = (i as f32 - attack) / (len as f32 - attack).max(1.0);
-                (-4.2 * p).exp() * (1.0 - p * 0.15)
+                (-decay_k * p).exp() * (1.0 - p * 0.15)
             };
             let w = 2.0 * std::f32::consts::PI * freq * t;
-            let wave = w.sin() + 0.28 * (2.0 * w).sin() + 0.10 * (3.0 * w).sin();
-            mix[idx] += wave * env * vol * 0.65;
+            let wave = match preset {
+                SoundPreset::Retro => {
+                    let sq = if w.sin() >= 0.0 { 0.65 } else { -0.65 };
+                    0.55 * sq + 0.45 * w.sin()
+                }
+                SoundPreset::Bell => w.sin() + 0.35 * (2.76 * w).sin() + 0.14 * (5.40 * w).sin(),
+                SoundPreset::Ping => w.sin() + 0.12 * (2.0 * w).sin(),
+                SoundPreset::Subtle => w.sin(),
+                SoundPreset::Chime => w.sin() + 0.28 * (2.0 * w).sin() + 0.10 * (3.0 * w).sin(),
+            };
+            mix[idx] += wave * env * vol * gain * 0.85;
         }
     }
 
@@ -856,36 +953,38 @@ pub fn synthesize_chime_wav(kind: NotificationKind) -> Vec<u8> {
     wav
 }
 
-fn cached_chime_path(kind: NotificationKind) -> Option<PathBuf> {
-    static QUESTION_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    static COMPLETED_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    static EXITED_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    static BELL_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-    let (cell, slug) = match kind {
-        NotificationKind::Question => (&QUESTION_PATH, "question"),
-        NotificationKind::Completed => (&COMPLETED_PATH, "completed"),
-        NotificationKind::Stalled | NotificationKind::Exited => (&EXITED_PATH, "exited"),
-        NotificationKind::Bell => (&BELL_PATH, "bell"),
+fn cached_chime_path(kind: NotificationKind, preset: SoundPreset, volume: f32) -> Option<PathBuf> {
+    let slug = match kind {
+        NotificationKind::Question => "question",
+        NotificationKind::Completed => "completed",
+        NotificationKind::Stalled | NotificationKind::Exited => "exited",
+        NotificationKind::Bell => "bell",
     };
-
-    cell.get_or_init(|| {
-        let path = std::env::temp_dir().join(format!("srv-sfx-{slug}-v1.wav"));
-        let wav = synthesize_chime_wav(kind);
-        let tmp = std::env::temp_dir().join(format!("srv-sfx-{slug}-{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &wav).is_ok() {
-            if std::fs::rename(&tmp, &path).is_ok() {
-                return Some(path);
-            }
-            let _ = std::fs::remove_file(&tmp);
+    let vol_pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let path = std::env::temp_dir().join(format!(
+        "srv-sfx-{slug}-{}-{vol_pct}-v2.wav",
+        preset.key()
+    ));
+    if path.is_file() {
+        return Some(path);
+    }
+    let wav = synthesize_chime_wav_with(kind, preset, volume);
+    let tmp = std::env::temp_dir().join(format!(
+        "srv-sfx-{slug}-{}-{vol_pct}-{}.tmp",
+        preset.key(),
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, &wav).is_ok() {
+        if std::fs::rename(&tmp, &path).is_ok() {
+            return Some(path);
         }
-        if std::fs::write(&path, &wav).is_ok() {
-            Some(path)
-        } else {
-            None
-        }
-    })
-    .clone()
+        let _ = std::fs::remove_file(&tmp);
+    }
+    if std::fs::write(&path, &wav).is_ok() {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 fn should_play_sound_now() -> bool {
@@ -903,12 +1002,20 @@ fn should_play_sound_now() -> bool {
         .is_ok()
 }
 
-pub fn play_notification_sound(kind: NotificationKind, bypass_cooldown: bool) {
+pub fn play_notification_sound_with(
+    kind: NotificationKind,
+    preset: SoundPreset,
+    volume: f32,
+    bypass_cooldown: bool,
+) {
+    if volume <= 0.01 {
+        return;
+    }
     if !bypass_cooldown && (!kind.should_play_sound() || !should_play_sound_now()) {
         return;
     }
     std::thread::spawn(move || {
-        let Some(wav_path) = cached_chime_path(kind) else {
+        let Some(wav_path) = cached_chime_path(kind, preset, volume) else {
             return;
         };
         play_wav_blocking(&wav_path, kind);
@@ -1333,6 +1440,31 @@ mod tests {
                 .max()
                 .unwrap_or(0);
             assert!(max_amp > 5000, "chime {kind:?} was too quiet: {max_amp}");
+        }
+    }
+
+    #[test]
+    fn synthesizes_all_sound_presets_and_respects_volume() {
+        for preset in [
+            SoundPreset::Chime,
+            SoundPreset::Bell,
+            SoundPreset::Ping,
+            SoundPreset::Retro,
+            SoundPreset::Subtle,
+        ] {
+            let loud = synthesize_chime_wav_with(NotificationKind::Completed, preset, 1.0);
+            let quiet = synthesize_chime_wav_with(NotificationKind::Completed, preset, 0.2);
+            let muted = synthesize_chime_wav_with(NotificationKind::Completed, preset, 0.0);
+            let peak = |wav: &[u8]| {
+                wav[44..]
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                    .max()
+                    .unwrap_or(0)
+            };
+            assert!(peak(&loud) > peak(&quiet), "preset {preset:?} loud <= quiet");
+            assert!(peak(&quiet) > 100, "preset {preset:?} quiet too silent");
+            assert_eq!(peak(&muted), 0, "preset {preset:?} muted not silent");
         }
     }
 }

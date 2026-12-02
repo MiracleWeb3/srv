@@ -3,6 +3,7 @@ workspace.test
 graft/
 desktop/target/
 installer/target/
+installer/assets_cache/
 dist/
 srv.exe
 /srv

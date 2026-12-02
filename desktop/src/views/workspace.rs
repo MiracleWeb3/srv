@@ -997,8 +997,10 @@ impl Workspace {
                             if ws.external_update_prompted.as_deref() != Some(newer_ver.as_str()) {
                                 ws.external_update_prompted = Some(newer_ver.clone());
                                 if ws.settings.notify_sound {
-                                    notifications::play_notification_sound(
+                                    notifications::play_notification_sound_with(
                                         NotificationKind::Completed,
+                                        ws.settings.sound_preset(),
+                                        ws.settings.notify_sound_volume,
                                         false,
                                     );
                                 }
@@ -1026,8 +1028,15 @@ impl Workspace {
     }
 
     fn emit_session_notification(&mut self, ev: &SessionNotification, cx: &mut Context<Self>) {
+        if !self.settings.allows_notification_kind(ev.kind) {
+            return;
+        }
+        let app_focused = cx.active_window() == Some(self.main_window);
+        if app_focused && self.settings.notify_background_only {
+            return;
+        }
         let visual = self.settings.notify_on_waiting;
-        let sound = self.settings.notify_sound;
+        let sound = self.settings.notify_sound && self.settings.notify_sound_volume > 0.01;
         if !visual && !sound {
             return;
         }
@@ -1036,7 +1045,12 @@ impl Workspace {
         // Only important events (Question, Completed, Stalled/Exited) play audible chimes;
         // intermediate checkpoints (`Bell`) stay visual-only.
         if sound && important {
-            notifications::play_notification_sound(ev.kind, false);
+            notifications::play_notification_sound_with(
+                ev.kind,
+                self.settings.sound_preset(),
+                self.settings.notify_sound_volume,
+                false,
+            );
         }
         if !visual {
             return;
@@ -1062,7 +1076,6 @@ impl Workspace {
             Some((ev.server_host.clone(), ev.session_id.clone()))
         };
         let eyebrow = format!("{tag} · {}", ev.server_host.to_uppercase());
-        let app_focused = cx.active_window() == Some(self.main_window);
 
         if app_focused {
             // Inside focused SRV: ALWAYS show our clean architectural in-app card for every
@@ -1078,6 +1091,8 @@ impl Workspace {
             if important || !is_active_tab {
                 self.push_toast(tone, eyebrow, label, ev.detail.clone(), target, ttl, cx);
             }
+        } else if !self.settings.notify_system_overlay {
+            // User disabled floating desktop overlay / OS push — keep quiet when unfocused.
         } else if notification_overlay::supports_system_overlay() {
             // Background on X11/Windows: render our own gorgeous floating system-wide GPUI overlay card
             // directly on the desktop instead of the plain OS notification daemon (with automatic
@@ -1777,11 +1792,77 @@ impl Workspace {
             SettingsAction::ToggleNotifySound => {
                 self.settings.notify_sound = !self.settings.notify_sound;
             }
-            SettingsAction::TestNotification => {
-                if self.settings.notify_sound {
-                    notifications::play_notification_sound(NotificationKind::Question, true);
+            SettingsAction::ToggleNotifyBackgroundOnly => {
+                self.settings.notify_background_only = !self.settings.notify_background_only;
+            }
+            SettingsAction::ToggleNotifySystemOverlay => {
+                self.settings.notify_system_overlay = !self.settings.notify_system_overlay;
+            }
+            SettingsAction::ToggleNotifyOnQuestion => {
+                self.settings.notify_on_question = !self.settings.notify_on_question;
+            }
+            SettingsAction::ToggleNotifyOnCompleted => {
+                self.settings.notify_on_completed = !self.settings.notify_on_completed;
+            }
+            SettingsAction::ToggleNotifyOnError => {
+                self.settings.notify_on_error = !self.settings.notify_on_error;
+            }
+            SettingsAction::ToggleNotifyOnBell => {
+                self.settings.notify_on_bell = !self.settings.notify_on_bell;
+            }
+            SettingsAction::NotifyVolumeDelta(d) => {
+                self.settings.notify_sound_volume =
+                    ((self.settings.notify_sound_volume + d) * 10.0).round() / 10.0;
+                self.settings.clamp();
+                if self.settings.notify_sound && self.settings.notify_sound_volume > 0.01 {
+                    notifications::play_notification_sound_with(
+                        NotificationKind::Question,
+                        self.settings.sound_preset(),
+                        self.settings.notify_sound_volume,
+                        true,
+                    );
                 }
-                if notification_overlay::supports_system_overlay() {
+            }
+            SettingsAction::NotifyVolumeReset => {
+                self.settings.notify_sound_volume = 0.75;
+                if self.settings.notify_sound {
+                    notifications::play_notification_sound_with(
+                        NotificationKind::Question,
+                        self.settings.sound_preset(),
+                        self.settings.notify_sound_volume,
+                        true,
+                    );
+                }
+            }
+            SettingsAction::SetNotifySoundPreset(preset) => {
+                self.settings.notify_sound_preset = preset;
+                self.settings.clamp();
+                notifications::play_notification_sound_with(
+                    NotificationKind::Completed,
+                    self.settings.sound_preset(),
+                    self.settings.notify_sound_volume.max(0.25),
+                    true,
+                );
+            }
+            SettingsAction::TestNotificationSound(kind) => {
+                notifications::play_notification_sound_with(
+                    kind,
+                    self.settings.sound_preset(),
+                    self.settings.notify_sound_volume.max(0.25),
+                    true,
+                );
+                return;
+            }
+            SettingsAction::TestNotification => {
+                if self.settings.notify_sound && self.settings.notify_sound_volume > 0.01 {
+                    notifications::play_notification_sound_with(
+                        NotificationKind::Question,
+                        self.settings.sound_preset(),
+                        self.settings.notify_sound_volume,
+                        true,
+                    );
+                }
+                if self.settings.notify_system_overlay && notification_overlay::supports_system_overlay() {
                     self.toast_seq = self.toast_seq.wrapping_add(1);
                     let card = ToastCardData {
                         id: self.toast_seq,
@@ -7987,7 +8068,16 @@ impl Workspace {
                             .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
                             .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip("Waiting Sessions & Command Palette", Some("Ctrl+K")))
+                            .tooltip(tooltip::tip(
+                                if !self.settings.notify_on_waiting && !self.settings.notify_sound {
+                                    "Notifications & Sounds Muted · Click for Settings · Right-click to toggle sound"
+                                } else if !self.settings.notify_sound {
+                                    "Sounds Muted · Click for Notification Settings · Right-click to unmute"
+                                } else {
+                                    "Notifications & Sounds Settings · Right-click to mute sound"
+                                },
+                                None,
+                            ))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -7996,7 +8086,23 @@ impl Workspace {
                                 MouseButton::Left,
                                 cx.listener(|ws, _, window, cx| {
                                     cx.stop_propagation();
-                                    ws.open_palette(window, cx);
+                                    ws.settings_tab = SettingsTab::Notifications;
+                                    ws.set_view_mode(ViewMode::Settings, Some(window), cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.settings.notify_sound = !ws.settings.notify_sound;
+                                    let _ = settings::save_atomic(&ws.settings_path, &ws.settings);
+                                    let msg = if ws.settings.notify_sound {
+                                        "Alert sounds enabled"
+                                    } else {
+                                        "Alert sounds muted"
+                                    };
+                                    ws.show_toast(msg, false, cx);
+                                    cx.notify();
                                 }),
                             )
                             .child(icons::icon(
@@ -8004,10 +8110,28 @@ impl Workspace {
                                 13.0,
                                 if waiting_cnt > 0 {
                                     theme::waiting()
+                                } else if !self.settings.notify_sound || !self.settings.notify_on_waiting {
+                                    theme::ink_muted()
                                 } else {
                                     theme::ink_primary()
                                 },
                             ))
+                            .when(!self.settings.notify_on_waiting && !self.settings.notify_sound, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(theme::st(9.5))
+                                        .text_color(theme::ink_muted())
+                                        .child("OFF"),
+                                )
+                            })
+                            .when(self.settings.notify_on_waiting && !self.settings.notify_sound, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(theme::st(9.5))
+                                        .text_color(theme::ink_muted())
+                                        .child("MUTE"),
+                                )
+                            })
                             .when(waiting_cnt > 0, |el| {
                                 el.child(
                                     div()

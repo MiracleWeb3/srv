@@ -7,7 +7,9 @@
 #![allow(dead_code)]
 
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::hd_atlas::{blit_atlas, blit_atlas_rect, SpriteId};
+use crate::engine::hd_atlas::{
+    blit_anim, blit_atlas, blit_atlas_rect, fill_tiled_hd, AnimId, SpriteId, TileId,
+};
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Rgb};
 
 pub const HD_OUTLINE: Rgb = rgb(8, 10, 16);
@@ -252,8 +254,25 @@ pub fn draw_hd_felt_table(
         }
     }
 
-    // Subtle polished wood & brass outer rail
+    // Blend seamless PixelLab AAP-64 woven velvet baize texture across the table felt!
+    fill_tiled_hd(
+        canvas,
+        4,
+        top_y + 3,
+        (hdw - 8).max(0),
+        (bot_y - top_y - 6).max(0),
+        TileId::VelvetTable,
+        false,
+        0,
+        0,
+        0.58,
+        0.24,
+    );
+
+    // Polished mahogany & brass outer rail (textured with upper rail tile + crisp highlight bevel)
     if bot_y - top_y >= 16 && hdw >= 40 {
+        fill_tiled_hd(canvas, 2, top_y + 1, hdw - 4, 3, TileId::VelvetTable, true, 0, 0, 0.85, 0.55);
+        fill_tiled_hd(canvas, 2, bot_y - 4, hdw - 4, 3, TileId::VelvetTable, true, 0, 0, 0.78, 0.55);
         canvas.stroke_rect_hd(2, top_y + 1, hdw - 4, bot_y - top_y - 2, rail_wood);
         canvas.stroke_rect_hd(3, top_y + 2, hdw - 6, bot_y - top_y - 4, scale_rgb(rail_wood, 1.35));
         canvas.stroke_rect_hd(5, top_y + 3, hdw - 10, bot_y - top_y - 6, scale_rgb(gold_trim, 0.55));
@@ -307,16 +326,13 @@ pub fn draw_hd_runner(
             blit_atlas(canvas, SpriteId::CyberRunner, hcx, feet_y + s * 0.04, s * 0.62, true, false, None, flash);
         }
         RunnerPose::Run => {
-            let bob = (phase * 2.0).sin().abs() * s * 0.06;
-            let lean_x = phase.sin() * 1.0;
-            let sp = if (phase * 0.5).sin() > 0.65 {
-                SpriteId::CyberRunnerJump
-            } else {
-                SpriteId::CyberRunner
-            };
+            let bob = (phase * 2.0).sin().abs() * s * 0.03;
+            let frame = (phase.abs() * 1.35) as usize % 4;
             let sw = (sx * 0.24) as i32;
             canvas.aa_line_hd(hcx - sx * 0.38, feet_y - s * 0.76 - bob, hcx - sx * 0.38 - sw as f32, feet_y - s * 0.76 - bob + (t * 14.0).sin() * 1.2, rgb(246, 198, 86), 0.42);
-            blit_atlas(canvas, sp, hcx + lean_x, feet_y - bob, s, true, false, None, flash);
+            if !blit_anim(canvas, AnimId::RunnerRun, frame, hcx, feet_y - bob, s, true, false, None, flash) {
+                blit_atlas(canvas, SpriteId::CyberRunner, hcx, feet_y - bob, s, true, false, None, flash);
+            }
         }
     }
 }
@@ -351,7 +367,10 @@ pub fn draw_hd_samurai(
     match pose {
         SamuraiPose::Slash => {
             canvas.radial_glow_hd((hcx + sx * dir * 0.32) as i32, (feet_y - s * 0.50) as i32, (sx * 0.66) as i32, (s * 0.46) as i32, rgb(104, 232, 252), 0.42);
-            blit_atlas(canvas, SpriteId::SamuraiSlash, hcx + sx * dir * 0.12, feet_y, s * 1.04, true, flip, None, flash);
+            let frame = ((t * 18.0) as usize) % 4;
+            if !blit_anim(canvas, AnimId::SamuraiSlash, frame, hcx + sx * dir * 0.12, feet_y, s * 1.04, true, flip, None, flash) {
+                blit_atlas(canvas, SpriteId::SamuraiSlash, hcx + sx * dir * 0.12, feet_y, s * 1.04, true, flip, None, flash);
+            }
         }
         SamuraiPose::Roll => {
             let cy = feet_y - s * 0.32;
@@ -359,12 +378,14 @@ pub fn draw_hd_samurai(
             blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y + s * 0.03, s * 0.66, true, flip, Some(rgb(138, 224, 248)), flash);
         }
         SamuraiPose::Jump => {
-            let _ = t;
             blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y, s, true, flip, None, flash);
         }
         SamuraiPose::Run => {
-            let bob = (phase * 2.0).sin().abs() * s * 0.06;
-            blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y - bob, s, true, flip, None, flash);
+            let bob = (phase * 2.0).sin().abs() * s * 0.03;
+            let frame = (phase.abs() * 1.35) as usize % 4;
+            if !blit_anim(canvas, AnimId::SamuraiRun, frame, hcx, feet_y - bob, s, true, flip, None, flash) {
+                blit_atlas(canvas, SpriteId::Samurai, hcx, feet_y - bob, s, true, flip, None, flash);
+            }
         }
     }
 }
@@ -382,7 +403,8 @@ pub fn draw_hd_soldier(
 ) {
     let s = size.clamp(10.0, 34.0);
     let sx = s * 2.0;
-    let bob = (phase * 2.0).sin().abs() * s * 0.04;
+    let bob = (phase * 2.0).sin().abs() * s * 0.03;
+    let frame = (phase.abs() * 1.2) as usize % 4;
     let (sp, scale_mul, base_faces_right) = match kind {
         1 => (SpriteId::RiotMech, 1.18, true),
         2 => (SpriteId::CyberAssassin, 0.98, true),
@@ -394,6 +416,9 @@ pub fn draw_hd_soldier(
     if kind == 1 {
         let dir = if facing_left { -1.0 } else { 1.0 };
         canvas.radial_glow_hd((hcx + sx * dir * 0.30) as i32, (feet_y - s * 0.54) as i32, (sx * 0.30) as i32, (s * 0.42) as i32, rgb(98, 224, 248), 0.22);
+    }
+    if kind == 0 && blit_anim(canvas, AnimId::SoldierWalk, frame, hcx, feet_y - bob, s * scale_mul, true, flip, None, flash) {
+        return;
     }
     blit_atlas(canvas, sp, hcx, feet_y - bob, s * scale_mul, true, flip, None, flash);
 }
@@ -417,7 +442,7 @@ pub fn draw_hd_drone(
     blit_atlas(canvas, SpriteId::SecurityDrone, hcx, cy, s, false, false, None, flash);
 }
 
-/// 32-bit Gothic Vampire Survivors theme-exact units (`kind`: 0=Hunter, 1=VampireBat, 2=Skeleton, 3=GrimReaperBoss).
+/// 32-bit Gothic Vampire Survivors theme-exact animated units (`kind`: 0=Hunter, 1=VampireBat, 2=Skeleton, 3=GrimReaperBoss).
 pub fn draw_hd_vampire_unit(
     canvas: &mut PixelCanvas,
     hcx: f32,
@@ -430,13 +455,13 @@ pub fn draw_hd_vampire_unit(
 ) {
     let s = size.clamp(7.0, 36.0);
     let sx = s * 2.0;
-    let bob = (phase * 2.0).sin().abs() * s * 0.05;
-    // Base orientations in gothic_vampire_survivors_sprites_v2: Hunter=Right, Bat=Center, Skeleton=Right, Reaper=Left
-    let (sp, flip, flying) = match kind {
-        0 => (SpriteId::VampireHunter, !facing_right, false),
-        1 => (SpriteId::VampireBat, !facing_right, true),
-        2 => (SpriteId::SkeletonWarrior, !facing_right, false),
-        _ => (SpriteId::GrimReaperBoss, facing_right, true),
+    let bob = (phase * 2.0).sin().abs() * s * 0.03;
+    let frame = (phase.abs() * 1.4) as usize % 4;
+    let (anim, sp, flip, flying) = match kind {
+        0 => (AnimId::VampireHunterWalk, SpriteId::VampireHunter, !facing_right, false),
+        1 => (AnimId::VampireBatFlap, SpriteId::VampireBat, !facing_right, true),
+        2 => (AnimId::SkeletonWalk, SpriteId::SkeletonWarrior, !facing_right, false),
+        _ => (AnimId::ReaperFloat, SpriteId::GrimReaperBoss, facing_right, true),
     };
     if !flying {
         canvas.fill_ellipse_hd(hcx as i32, feet_y as i32 + 1, (sx * 0.36) as i32, (s * 0.08).max(1.0) as i32, rgb(7, 8, 14));
@@ -446,8 +471,53 @@ pub fn draw_hd_vampire_unit(
     if kind >= 3 {
         canvas.radial_glow_hd(hcx as i32, (feet_y - s * 0.5) as i32, (sx * 0.55) as i32, (s * 0.52) as i32, rgb(176, 86, 236), 0.26);
     }
-    let y_off = if flying { (phase * 3.0).sin() * s * 0.08 } else { bob };
-    blit_atlas(canvas, sp, hcx, feet_y - y_off, s, true, flip, None, flash);
+    let y_off = if flying { (phase * 3.0).sin() * s * 0.05 } else { bob };
+    if !blit_anim(canvas, anim, frame, hcx, feet_y - y_off, s, true, flip, None, flash) {
+        blit_atlas(canvas, sp, hcx, feet_y - y_off, s, true, flip, None, flash);
+    }
+}
+
+/// Animated 4-frame PixelLab Object State: Gothic Iron Brazier / Coal Furnace Fire Loop!
+/// `intensity`: `0.0..0.25` = smoldering cold embers, `0.25..0.85` = steady hearth, `>0.85` = overdrive flare-up!
+pub fn draw_hd_brazier_fire(
+    canvas: &mut PixelCanvas,
+    hcx: f32,
+    feet_y: f32,
+    size: f32,
+    intensity: f32,
+    t: f32,
+) {
+    let s = size.clamp(7.0, 28.0);
+    let inten = intensity.clamp(0.0, 1.3);
+    let speed = 5.5 + inten * 5.0;
+    let frame = ((t * speed) as usize) % 4;
+    let flick = 0.78 + 0.22 * (t * 11.0 + hcx * 0.1).sin();
+    let glow_col = if inten > 0.88 {
+        rgb(255, 213, 65)
+    } else if inten < 0.28 {
+        rgb(180, 32, 42)
+    } else {
+        rgb(250, 106, 10)
+    };
+    if inten > 0.08 {
+        canvas.radial_glow_hd(
+            hcx as i32,
+            (feet_y - s * 0.45) as i32,
+            (s * (1.8 + inten * 1.1) * flick) as i32,
+            (s * (0.95 + inten * 0.55) * flick) as i32,
+            glow_col,
+            (0.18 + inten * 0.22).min(0.45) * flick,
+        );
+    }
+    let tint = if inten < 0.25 {
+        Some(rgb(115, 65, 59))
+    } else if inten > 0.92 {
+        Some(rgb(255, 213, 65))
+    } else {
+        None
+    };
+    let draw_s = s * (0.85 + inten * 0.22);
+    blit_anim(canvas, AnimId::FireBrazierLoop, frame, hcx, feet_y, draw_s, true, false, tint, None);
 }
 
 /// 32-bit Deep Space Enemy Fleet (`kind`: 0=AlienDartDown, 1=AlienBomberDown, 2=AlienCruiserDown, 3=SpacePowerCore).
@@ -472,7 +542,7 @@ pub fn draw_hd_space_enemy(
     blit_atlas(canvas, sp, hcx, hcy, s, false, false, None, flash);
 }
 
-/// 32-bit Microscopic Bio-Cell AutoWar Units (`kind`: 0=Macrophage, 1=VirusStriker, 2=PlasmaMicrobe, 3=MitosisBoss).
+/// 32-bit Microscopic Bio-Cell AutoWar Animated Units (`kind`: 0=Macrophage, 1=VirusStriker, 2=PlasmaMicrobe, 3=MitosisBoss).
 pub fn draw_hd_bio_cell(
     canvas: &mut PixelCanvas,
     hcx: f32,
@@ -484,7 +554,8 @@ pub fn draw_hd_bio_cell(
     flash: Option<Rgb>,
 ) {
     let s = size.clamp(7.0, 28.0);
-    let wobble = (phase * 2.5).sin() * 0.7;
+    let wobble = (phase * 2.5).sin() * 0.6;
+    let frame = (phase.abs() * 1.3) as usize % 4;
     let (sp, glow_col) = match kind % 4 {
         0 => (SpriteId::BioMacrophage, rgb(74, 212, 218)),
         1 => (SpriteId::BioVirusStriker, rgb(236, 86, 82)),
@@ -492,6 +563,12 @@ pub fn draw_hd_bio_cell(
         _ => (SpriteId::BioMitosisBoss, rgb(246, 188, 76)),
     };
     canvas.radial_glow_hd(hcx as i32, hcy as i32, (s * 1.1) as i32, (s * 0.6) as i32, glow_col, 0.20);
+    if kind % 4 == 0 && blit_anim(canvas, AnimId::BioMacrophageSwim, frame, hcx, hcy + wobble, s, false, !facing_right, None, flash) {
+        return;
+    }
+    if kind % 4 == 1 && blit_anim(canvas, AnimId::BioVirusSwim, frame, hcx, hcy + wobble, s, false, !facing_right, None, flash) {
+        return;
+    }
     blit_atlas(canvas, sp, hcx, hcy + wobble, s, false, !facing_right, None, flash);
 }
 
@@ -510,7 +587,7 @@ pub fn draw_hd_noir_dealer(
     blit_atlas(canvas, SpriteId::NoirDealer, hcx, hcy + breathe, s, false, false, None, flash);
 }
 
-/// 32-bit EVA Industrial Space Astronaut (for Cargo & Rust).
+/// 32-bit EVA Industrial Space Astronaut Animated Walk (for Cargo & Rust).
 pub fn draw_hd_astronaut(
     canvas: &mut PixelCanvas,
     hcx: f32,
@@ -520,9 +597,12 @@ pub fn draw_hd_astronaut(
     facing_right: bool,
 ) {
     let s = size.clamp(8.0, 22.0);
-    let bob = (phase * 2.0).sin().abs() * s * 0.05;
+    let bob = (phase * 2.0).sin().abs() * s * 0.03;
+    let frame = (phase.abs() * 1.2) as usize % 4;
     canvas.fill_ellipse_hd(hcx as i32, feet_y as i32 + 1, (s * 0.65) as i32, 1, rgb(8, 10, 16));
-    blit_atlas(canvas, SpriteId::EvaAstronaut, hcx, feet_y - bob, s, true, !facing_right, None, None);
+    if !blit_anim(canvas, AnimId::AstronautWalk, frame, hcx, feet_y - bob, s, true, !facing_right, None, None) {
+        blit_atlas(canvas, SpriteId::EvaAstronaut, hcx, feet_y - bob, s, true, !facing_right, None, None);
+    }
 }
 
 /// 32-bit Industrial Space Cargo Freighter (for Cargo & Rust).
@@ -576,7 +656,10 @@ pub fn draw_hd_starfighter(
         blit_atlas(canvas, SpriteId::InterceptorRight, hcx, hcy, s * 1.25, false, false, tint, flash);
     } else {
         canvas.radial_glow_hd(hcx as i32, (hcy + s * 0.58) as i32, (sx * 0.42 * fl) as i32, (s * 0.48 * fl) as i32, canopy, 0.44);
-        blit_atlas(canvas, SpriteId::StarfighterUp, hcx, hcy, s * 1.25, false, false, None, flash);
+        let frame = ((t * 10.0) as usize) % 4;
+        if !blit_anim(canvas, AnimId::StarfighterFly, frame, hcx, hcy, s * 1.25, false, false, None, flash) {
+            blit_atlas(canvas, SpriteId::StarfighterUp, hcx, hcy, s * 1.25, false, false, None, flash);
+        }
     }
 }
 
@@ -640,10 +723,13 @@ pub fn draw_hd_cyber_roach(
     let (r, g, b) = crate::engine::unpack(body_col);
     let is_default_copper = r > 200 && g > 100 && g < 160 && b < 100;
     let tint = if is_default_copper { None } else { Some(body_col) };
-    blit_atlas(canvas, SpriteId::CyberRoach, hcx, hcy + vib, s * 1.25, false, false, tint, None);
+    let frame = (phase.abs() * 1.4) as usize % 4;
+    if !blit_anim(canvas, AnimId::CyberRoachScurry, frame, hcx, hcy + vib, s * 1.25, false, false, tint, None) {
+        blit_atlas(canvas, SpriteId::CyberRoach, hcx, hcy + vib, s * 1.25, false, false, tint, None);
+    }
 }
 
-/// 32-bit AI Pixel-Art Arctic Parka Bunker Worker holding glowing coal lantern crate!
+/// 32-bit AI Pixel-Art Arctic Parka Bunker Worker Animated Walk holding glowing coal lantern!
 pub fn draw_hd_worker(
     canvas: &mut PixelCanvas,
     hcx: f32,
@@ -655,17 +741,19 @@ pub fn draw_hd_worker(
 ) {
     let s = size.clamp(8.0, 20.0);
     let sx = s * 2.0;
-    let bob = (phase * 2.0).sin().abs() * s * 0.05;
+    let bob = (phase * 2.0).sin().abs() * s * 0.03;
+    let frame = (phase.abs() * 1.25) as usize % 4;
     canvas.fill_ellipse_hd(hcx as i32, feet_y as i32 + 1, (sx * 0.32) as i32, 1, rgb(8, 10, 15));
     if carrying {
         canvas.radial_glow_hd((hcx + sx * 0.12) as i32, (feet_y - s * 0.40) as i32, (sx * 0.38) as i32, (s * 0.30) as i32, rgb(250, 168, 72), 0.30);
     }
-    // Always preserve crisp warm native orange winter parka (no muddy olive/gray tint!)
-    blit_atlas(canvas, SpriteId::ArcticWorker, hcx, feet_y - bob, s, true, false, None, None);
+    if !blit_anim(canvas, AnimId::ArcticWorkerWalk, frame, hcx, feet_y - bob, s, true, false, None, None) {
+        blit_atlas(canvas, SpriteId::ArcticWorker, hcx, feet_y - bob, s, true, false, None, None);
+    }
 }
 
 /// 32-bit/64-bit AI Pixel-Art Tactical RPG / Gladiator Units:
-/// `class_id`: 0=CyberKnight, 1=CyberArcher, 2=BattleMage, 3=CyberAssassin, 4=RiotMech, 5=DemonBoss.
+/// `class_id`: 0=CyberKnight (4-frame animated!), 1=CyberArcher, 2=BattleMage, 3=CyberAssassin, 4=RiotMech, 5=DemonBoss.
 pub fn draw_hd_gladiator(
     canvas: &mut PixelCanvas,
     hcx: f32,
@@ -682,7 +770,7 @@ pub fn draw_hd_gladiator(
     let s = size.clamp(9.0, 32.0);
     let sx = s * 2.0;
     let dir = if facing_right { 1.0 } else { -1.0 };
-    let bob = (phase * 2.0).sin().abs() * s * 0.05;
+    let bob = (phase * 2.0).sin().abs() * s * 0.03;
     let lunge = if attacking { sx * dir * 0.16 } else { 0.0 };
 
     let (sp, mul) = match class_id % 6 {
@@ -699,6 +787,12 @@ pub fn draw_hd_gladiator(
         canvas.radial_glow_hd((hcx + lunge + sx * dir * 0.30) as i32, (feet_y - s * 0.55) as i32, (sx * 0.42) as i32, (s * 0.38) as i32, col_accent, 0.36);
     }
     let _ = col_hi;
+    if class_id % 6 == 0 {
+        let frame = if attacking { ((phase.abs() * 2.4) as usize) % 4 } else { ((phase.abs() * 0.9) as usize) % 4 };
+        if blit_anim(canvas, AnimId::GladiatorFight, frame, hcx + lunge, feet_y - bob, s * mul, true, !facing_right, None, flash) {
+            return;
+        }
+    }
     blit_atlas(canvas, sp, hcx + lunge, feet_y - bob, s * mul, true, !facing_right, None, flash);
 }
 

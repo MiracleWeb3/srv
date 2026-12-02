@@ -17,6 +17,7 @@ pub enum SettingsTab {
     All,
     Appearance,
     Workbench,
+    Notifications,
     Terminal,
     Editor,
     Transfers,
@@ -29,10 +30,11 @@ impl SettingsTab {
             Self::All => 0,
             Self::Appearance => 1,
             Self::Workbench => 2,
-            Self::Terminal => 3,
-            Self::Editor => 4,
-            Self::Transfers => 5,
-            Self::Updates => 6,
+            Self::Notifications => 3,
+            Self::Terminal => 4,
+            Self::Editor => 5,
+            Self::Transfers => 6,
+            Self::Updates => 7,
         }
     }
 
@@ -41,6 +43,7 @@ impl SettingsTab {
             Self::All => "All",
             Self::Appearance => "Appearance",
             Self::Workbench => "Workbench",
+            Self::Notifications => "Notifications & Sounds",
             Self::Terminal => "Terminal",
             Self::Editor => "Code Editor",
             Self::Transfers => "Transfers",
@@ -53,6 +56,7 @@ const ALL_SETTINGS_TABS: &[SettingsTab] = &[
     SettingsTab::All,
     SettingsTab::Appearance,
     SettingsTab::Workbench,
+    SettingsTab::Notifications,
     SettingsTab::Terminal,
     SettingsTab::Editor,
     SettingsTab::Transfers,
@@ -87,6 +91,16 @@ pub enum SettingsAction {
     ToggleCopyOnSelect,
     ToggleNotifyOnWaiting,
     ToggleNotifySound,
+    ToggleNotifyBackgroundOnly,
+    ToggleNotifySystemOverlay,
+    ToggleNotifyOnQuestion,
+    ToggleNotifyOnCompleted,
+    ToggleNotifyOnError,
+    ToggleNotifyOnBell,
+    NotifyVolumeDelta(f32),
+    NotifyVolumeReset,
+    SetNotifySoundPreset(String),
+    TestNotificationSound(crate::notifications::NotificationKind),
     TestNotification,
     SetEditorTabSize(usize),
     TerminalScrollDelta(f32),
@@ -353,76 +367,6 @@ pub fn render_settings_view(
                     move |w, cx| cb(SettingsAction::ToggleAutoOpenSession, w, cx)
                 },
             ),
-            toggle_row(
-                "SRV Overlay Notifications",
-                "Architectural notification cards inside SRV and floating over all apps when in background (replaces OS popups on X11/Windows)",
-                settings.notify_on_waiting,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifyOnWaiting, w, cx)
-                },
-            ),
-            toggle_row(
-                "Sound Alerts (Important Events Only)",
-                "Audible chimes only when an agent finishes, asks a question, or stops/errors — mid-work checkpoints stay silent",
-                settings.notify_sound,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifySound, w, cx)
-                },
-            ),
-            div()
-                .py(theme::s(4.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(theme::s(12.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::s(2.0))
-                        .child(
-                            div()
-                                .text_size(theme::st(12.5))
-                                .text_color(theme::ink_primary())
-                                .child("Test Sound & Push Notification"),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::st(11.0))
-                                .text_color(theme::ink_muted())
-                                .child("Play the chime and send a live OS notification right now"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("settings-test-notification-btn")
-                        .flex_shrink_0()
-                        .px(theme::s(12.0))
-                        .py(theme::s(4.5))
-                        .rounded(theme::s(6.0))
-                        .bg(theme::bg_input())
-                        .border_1()
-                        .border_color(theme::border_strong())
-                        .hover(|s| s.bg(theme::bg_input_hover()).border_color(theme::accent()))
-                        .active(|s| s.opacity(0.75))
-                        .text_size(theme::st(11.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::ink_primary())
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, {
-                            let cb = on_action.clone();
-                            move |_, w, cx| {
-                                cx.stop_propagation();
-                                cb(SettingsAction::TestNotification, w, cx);
-                            }
-                        })
-                        .child("Test Alert"),
-                )
-                .into_any_element(),
             choice_row_owned(
                 "Default New-Session Agent",
                 &settings.default_agent,
@@ -432,6 +376,168 @@ pub fn render_settings_view(
                     move |val, w, cx| cb(SettingsAction::SetDefaultAgent(val), w, cx)
                 },
             ),
+        ]
+    };
+
+    let make_notif_delivery_rows = || {
+        vec![
+            toggle_row(
+                "Enable Notifications",
+                "Master switch for in-app cards, floating desktop overlays, and OS alerts",
+                settings.notify_on_waiting,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnWaiting, w, cx)
+                },
+            ),
+            toggle_row(
+                "Only When SRV Is in Background",
+                "Suppress alerts and sounds while you are actively viewing the SRV window",
+                settings.notify_background_only,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyBackgroundOnly, w, cx)
+                },
+            ),
+            toggle_row(
+                "Floating System Overlay / OS Push",
+                "Show desktop-wide cards over other apps when unfocused (disable for in-app cards only)",
+                settings.notify_system_overlay,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifySystemOverlay, w, cx)
+                },
+            ),
+            toggle_row(
+                "Questions & Approvals",
+                "Notify when an agent asks a question or waits for permission",
+                settings.notify_on_question,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnQuestion, w, cx)
+                },
+            ),
+            toggle_row(
+                "Task Completed (Done)",
+                "Notify when an agent finishes a run and settles back to idle",
+                settings.notify_on_completed,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnCompleted, w, cx)
+                },
+            ),
+            toggle_row(
+                "Errors, Stalls & Exits",
+                "Notify on rate limits, crashes, stalls, or exited sessions",
+                settings.notify_on_error,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnError, w, cx)
+                },
+            ),
+            toggle_row(
+                "Checkpoints & Terminal Bell",
+                "Show silent visual cards for background tab progress pings and BEL",
+                settings.notify_on_bell,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnBell, w, cx)
+                },
+            ),
+        ]
+    };
+
+    let make_notif_sound_rows = || {
+        use crate::notifications::NotificationKind;
+        let cb_q = on_action.clone();
+        let cb_d = on_action.clone();
+        let cb_e = on_action.clone();
+        let cb_card = on_action.clone();
+        vec![
+            toggle_row(
+                "Enable Sound Alerts",
+                "Master switch for audible chimes (right-click the status bar bell to mute anytime)",
+                settings.notify_sound,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifySound, w, cx)
+                },
+            ),
+            stepper_row(
+                "Sound Volume",
+                "Volume level for synthesized alert chimes (0% mutes audio)",
+                format!("{}%", (settings.notify_sound_volume * 100.0).round() as i32),
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::NotifyVolumeDelta(-0.10), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::NotifyVolumeDelta(0.10), w, cx)
+                },
+                Some(Box::new({
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::NotifyVolumeReset, w, cx)
+                })),
+            ),
+            choice_row(
+                "Sound Style",
+                &settings.notify_sound_preset,
+                &[
+                    ("Warm Chime", "chime"),
+                    ("Soft Bell", "bell"),
+                    ("Glass Ping", "ping"),
+                    ("Arcade Blip", "retro"),
+                    ("Quiet Tick", "subtle"),
+                ],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetNotifySoundPreset(val.to_string()), w, cx)
+                },
+            ),
+            div()
+                .py(theme::s(6.0))
+                .flex()
+                .flex_col()
+                .gap(theme::s(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme::s(2.0))
+                        .child(
+                            div()
+                                .text_size(theme::st(12.5))
+                                .text_color(theme::ink_primary())
+                                .child("Preview Sounds & Alert Card"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::st(11.0))
+                                .text_color(theme::ink_muted())
+                                .child("Audition each event tone or trigger a live notification card right now"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(theme::s(6.0))
+                        .child(small_btn("test-snd-question", "Question Tone", move |w, cx| {
+                            cb_q(SettingsAction::TestNotificationSound(NotificationKind::Question), w, cx);
+                        }))
+                        .child(small_btn("test-snd-done", "Done Tone", move |w, cx| {
+                            cb_d(SettingsAction::TestNotificationSound(NotificationKind::Completed), w, cx);
+                        }))
+                        .child(small_btn("test-snd-error", "Error Tone", move |w, cx| {
+                            cb_e(SettingsAction::TestNotificationSound(NotificationKind::Stalled), w, cx);
+                        }))
+                        .child(small_btn("settings-test-notification-btn", "Test Alert Card", move |w, cx| {
+                            cb_card(SettingsAction::TestNotification, w, cx);
+                        })),
+                )
+                .into_any_element(),
         ]
     };
 
@@ -715,6 +821,20 @@ pub fn render_settings_view(
                 ))
                 .child(two_col_row(
                     section_block(
+                        "Notifications & Delivery",
+                        "Choose which agent lifecycle events trigger alerts and whether they appear only in background.",
+                        make_notif_delivery_rows(),
+                    )
+                    .into_any_element(),
+                    section_block(
+                        "Sound Alerts & Chimes",
+                        "Adjust alert volume, switch chime styles, and audition tones directly.",
+                        make_notif_sound_rows(),
+                    )
+                    .into_any_element(),
+                ))
+                .child(two_col_row(
+                    section_block(
                         "Terminal & Agent Streaming",
                         "Tune PTY rendering, cursor style, clipboard convenience, predictive echo, and wheel speed.",
                         term_rows,
@@ -767,9 +887,25 @@ pub fn render_settings_view(
                 )
                 .into_any_element(),
                 section_block(
-                    "Sessions & Notifications",
-                    "Configure startup session restore, waiting-agent alerts, and default AI agent.",
+                    "Sessions & Startup",
+                    "Configure startup session restore and default AI agent.",
                     make_wb_session_rows(),
+                )
+                .into_any_element(),
+            ));
+        }
+        SettingsTab::Notifications => {
+            content = content.child(two_col_row(
+                section_block(
+                    "Notifications & Delivery",
+                    "Choose which events notify you, background-only mode, and floating desktop overlays.",
+                    make_notif_delivery_rows(),
+                )
+                .into_any_element(),
+                section_block(
+                    "Sound Alerts & Chimes",
+                    "Configure sound volume, pick your preferred chime style, and test tones live.",
+                    make_notif_sound_rows(),
                 )
                 .into_any_element(),
             ));

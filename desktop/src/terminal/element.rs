@@ -88,6 +88,30 @@ impl RowShapeCache {
         let side = if frac >= cw * 0.5 { Side::Right } else { Side::Left };
         (col, row, side)
     }
+
+    /// Returns signed scroll-lines per tick when dragging a selection near or past the
+    /// top/bottom edges of the terminal viewport: `+1..=5` scrolls up into history,
+    /// `-1..=-5` scrolls down toward live output, `0` inside the safe center zone.
+    pub fn drag_scroll_delta(&self, pos: gpui::Point<Pixels>) -> i32 {
+        let lh = f32::from(self.line_height);
+        let h = f32::from(self.last_bounds.size.height);
+        if lh < 1.0 || h < lh * 3.0 {
+            return 0;
+        }
+        let top = f32::from(self.last_bounds.origin.y);
+        let bottom = top + h;
+        let y = f32::from(pos.y);
+        let margin = (lh * 0.85).min(h * 0.15);
+        if y <= top + margin {
+            let over = (top + margin - y).max(0.0);
+            ((over / (lh * 1.4)).floor() as i32 + 1).clamp(1, 5)
+        } else if y >= bottom - margin {
+            let over = (y - (bottom - margin)).max(0.0);
+            -(((over / (lh * 1.4)).floor() as i32 + 1).clamp(1, 5))
+        } else {
+            0
+        }
+    }
 }
 
 pub fn hash_row(row: &[SnapshotCell], last_non_blank: usize) -> u64 {
@@ -607,5 +631,22 @@ mod tests {
         assert_eq!(hash_row(&row_a, 2), hash_row(&row_a, 2));
         assert_ne!(hash_row(&row_a, 2), hash_row(&row_b, 2));
         assert_ne!(hash_row(&row_a, 2), hash_row(&row_c, 2));
+    }
+
+    #[test]
+    fn drag_scroll_delta_scrolls_at_top_and_bottom_edges_only() {
+        let mut cache = RowShapeCache::default();
+        cache.line_height = px(16.0);
+        cache.last_bounds = Bounds {
+            origin: point(px(100.0), px(50.0)),
+            size: size(px(600.0), px(320.0)),
+        };
+        assert_eq!(cache.drag_scroll_delta(point(px(200.0), px(200.0))), 0);
+        // Near & above top edge -> positive delta (scroll up into history)
+        assert!(cache.drag_scroll_delta(point(px(200.0), px(52.0))) >= 1);
+        assert!(cache.drag_scroll_delta(point(px(200.0), px(10.0))) > 1);
+        // Near & below bottom edge -> negative delta (scroll down toward live output)
+        assert!(cache.drag_scroll_delta(point(px(200.0), px(368.0))) <= -1);
+        assert!(cache.drag_scroll_delta(point(px(200.0), px(420.0))) < -1);
     }
 }

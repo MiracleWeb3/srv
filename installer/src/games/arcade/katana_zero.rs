@@ -9,6 +9,7 @@ use crate::engine::font::{draw_big, measure_big};
 use crate::engine::hd::{
     draw_hd_megacity, draw_hd_samurai, draw_hd_soldier, SamuraiPose, HD_OUTLINE,
 };
+use crate::engine::hd_atlas::{draw_tiled_platform_hd, TileId};
 use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -1152,13 +1153,14 @@ impl Game for KatanaZero {
             canvas.put_text(cc, cr, &lbl, r_top, None, true);
         }
 
-        // 4. Wet Rooftop Floor Deck & Specular Neon Reflections
+        // 4. Wet Textured Cyber-Rooftop Floor Deck & Specular Neon Reflections
         let deck_h = (st.bot_px - ground_i).max(6);
+        let shift = (self.scroll * st.hdw / self.world_w) as i32;
         canvas.fill_rect_grad_v_hd(0, ground_i, hdw, deck_h, rgb(28, 36, 52), rgb(12, 16, 26));
+        draw_tiled_platform_hd(canvas, 0, ground_i, hdw, deck_h.min(14), TileId::CyberPlatform, shift);
         canvas.fill_rect_hd(0, ground_i, hdw, 2, rgb(92, 134, 174));
         // Mirrored wet rooftop neon puddles!
         let tile_step = (38.0 * st.scale).round().max(22.0) as i32;
-        let shift = (self.scroll * st.hdw / self.world_w) as i32;
         let mut tx = -(shift.rem_euclid(tile_step));
         let mut p_idx = shift.div_euclid(tile_step);
         while tx < hdw {

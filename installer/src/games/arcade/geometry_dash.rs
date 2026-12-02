@@ -6,6 +6,7 @@
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::hd::{draw_hd_starfighter, HD_OUTLINE};
+use crate::engine::hd_atlas::{draw_tiled_platform_hd, TileId};
 use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -1036,6 +1037,7 @@ impl Game for GeometryDash {
         canvas.fill_rect_hd(0, ceil_i, hdw, 2, if self.mode != Mode::Cube || self.grav_dir < 0.0 { mode_acc } else { rgb(56, 70, 96) });
         let deck_h = (st.bot_px - ground_i).max(4);
         canvas.fill_rect_grad_v_hd(0, ground_i, hdw, deck_h, rgb(28, 35, 54), rgb(12, 16, 26));
+        draw_tiled_platform_hd(canvas, 0, ground_i, hdw, deck_h.min(14), TileId::CyberPlatform, g_shift);
         canvas.fill_rect_hd(0, ground_i, hdw, 2, mode_acc);
 
         // 2. Sector progress gauge cleanly along top rail

@@ -74,6 +74,22 @@ pub struct DesktopSettings {
     pub notify_on_waiting: bool,
     #[serde(default = "default_true")]
     pub notify_sound: bool,
+    #[serde(default)]
+    pub notify_background_only: bool,
+    #[serde(default = "default_true")]
+    pub notify_system_overlay: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_question: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_completed: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_error: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_bell: bool,
+    #[serde(default = "default_notify_volume")]
+    pub notify_sound_volume: f32,
+    #[serde(default = "default_sound_preset")]
+    pub notify_sound_preset: String,
     #[serde(default = "default_auto")]
     pub default_agent: String,
     #[serde(default = "default_auto")]
@@ -164,6 +180,12 @@ fn default_tab_size() -> usize {
 fn default_auto() -> String {
     "auto".to_string()
 }
+fn default_notify_volume() -> f32 {
+    0.75
+}
+fn default_sound_preset() -> String {
+    "chime".to_string()
+}
 fn default_download_dir() -> String {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -211,6 +233,14 @@ impl Default for DesktopSettings {
             auto_open_session: true,
             notify_on_waiting: true,
             notify_sound: true,
+            notify_background_only: false,
+            notify_system_overlay: true,
+            notify_on_question: true,
+            notify_on_completed: true,
+            notify_on_error: true,
+            notify_on_bell: true,
+            notify_sound_volume: default_notify_volume(),
+            notify_sound_preset: default_sound_preset(),
             default_agent: default_auto(),
             update_source: default_auto(),
             custom_release_url: String::new(),
@@ -258,6 +288,14 @@ impl DesktopSettings {
         if self.default_agent.trim().is_empty() {
             self.default_agent = default_auto();
         }
+        self.notify_sound_volume = if self.notify_sound_volume.is_finite() {
+            self.notify_sound_volume.clamp(0.0, 1.0)
+        } else {
+            default_notify_volume()
+        };
+        self.notify_sound_preset = crate::notifications::SoundPreset::from_key(&self.notify_sound_preset)
+            .key()
+            .to_string();
         self.update_source = match self.update_source.trim().to_ascii_lowercase().as_str() {
             "mirror" | "mirror-first" => "mirror",
             "github" | "github-first" => "github",
@@ -294,6 +332,20 @@ impl DesktopSettings {
 
     pub fn chunk_bytes(&self) -> u64 {
         (self.transfer_chunk_mb.clamp(1, 8) as u64) * 1024 * 1024
+    }
+
+    pub fn allows_notification_kind(&self, kind: crate::notifications::NotificationKind) -> bool {
+        use crate::notifications::NotificationKind;
+        match kind {
+            NotificationKind::Question => self.notify_on_question,
+            NotificationKind::Completed => self.notify_on_completed,
+            NotificationKind::Stalled | NotificationKind::Exited => self.notify_on_error,
+            NotificationKind::Bell => self.notify_on_bell,
+        }
+    }
+
+    pub fn sound_preset(&self) -> crate::notifications::SoundPreset {
+        crate::notifications::SoundPreset::from_key(&self.notify_sound_preset)
     }
 
     pub fn resolved_download_dir(&self) -> PathBuf {
@@ -369,12 +421,15 @@ mod tests {
         assert_eq!(loaded, s);
 
         // Legacy partial config JSON migrates cleanly with defaults + clamps.
-        fs::write(&path, r#"{"theme":"deus-ex","terminal_line_height":9.0,"update_source":"BAD"}"#).unwrap();
+        fs::write(&path, r#"{"theme":"deus-ex","terminal_line_height":9.0,"update_source":"BAD","notify_sound_volume":5.0,"notify_sound_preset":"NOPE"}"#).unwrap();
         let migrated = load_or_default(&path);
         assert_eq!(migrated.theme, "deus-ex");
         assert_eq!(migrated.terminal_line_height, 1.60);
         assert_eq!(migrated.update_source, "auto");
         assert!(migrated.notify_on_waiting);
+        assert_eq!(migrated.notify_sound_volume, 1.0);
+        assert_eq!(migrated.notify_sound_preset, "chime");
+        assert!(migrated.notify_on_question && migrated.notify_on_completed && migrated.notify_on_error);
         let _ = fs::remove_dir_all(&dir);
     }
 }

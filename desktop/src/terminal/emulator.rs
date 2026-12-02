@@ -2028,6 +2028,20 @@ mod tests {
         assert!(emu.has_selection());
         assert_eq!(emu.selected_text().as_deref(), Some("hello"));
 
+        // Drag selection across scrolled history (start while scrolled up, scroll down, extend selection).
+        let mut emu2 = TerminalEmulator::new(32, 6);
+        for i in 1..=12 {
+            emu2.feed_bytes(format!("line_{i:02}\r\n").as_bytes());
+        }
+        emu2.scroll_lines(6);
+        assert!(emu2.snapshot().display_offset >= 6);
+        emu2.start_selection(1, 1, Side::Left, SelectionType::Simple);
+        emu2.scroll_lines(-6);
+        assert_eq!(emu2.snapshot().display_offset, 0);
+        emu2.update_selection(8, 5, Side::Right);
+        let sel = emu2.selected_text().unwrap_or_default();
+        assert!(sel.contains("line_02") && sel.contains("line_12"), "unexpected scrolled selection: {sel:?}");
+
         // SGR mouse button press/drag/release encoding.
         assert_eq!(
             encode_mouse_button(0, 10, 4, true, false, false, false, false, true),

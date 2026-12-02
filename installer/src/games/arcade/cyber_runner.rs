@@ -9,6 +9,7 @@ use crate::engine::hd::{
     draw_hd_drone, draw_hd_icon, draw_hd_laser_spike, draw_hd_megacity, draw_hd_runner, RunnerPose,
     HD_OUTLINE,
 };
+use crate::engine::hd_atlas::{draw_tiled_platform_hd, TileId};
 use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -1315,12 +1316,13 @@ impl Game for CyberRunner {
             2 => (rgb(248, 178, 86), rgb(244, 152, 74), rgb(104, 210, 236)),
             _ => (rgb(96, 214, 242), rgb(84, 198, 236), rgb(228, 108, 144)),
         };
+        let road_shift = (self.scroll * st.hdw / self.world_w) as i32;
         canvas.fill_rect_grad_v_hd(0, ground_i, hdw, deck_h, rgb(28, 35, 52), rgb(12, 16, 26));
+        draw_tiled_platform_hd(canvas, 0, ground_i, hdw, deck_h.min(14), TileId::CyberPlatform, road_shift);
         canvas.fill_rect_hd(0, ground_i, hdw, 2, curb_col);
         canvas.fill_rect_alpha_hd(0, ground_i + 2, hdw, 2, curb_col, 0.28);
 
         // Wet specular skyline reflections & puddle streaks along highway surface
-        let road_shift = (self.scroll * st.hdw / self.world_w) as i32;
         let puddle_step = (44.0 * st.scale).round().max(26.0) as i32;
         let mut px_r = -(road_shift.rem_euclid(puddle_step));
         let mut p_idx = road_shift.div_euclid(puddle_step);
@@ -1362,6 +1364,7 @@ impl Game for CyberRunner {
                 (x0 + 4.0, y0 + ph),
             ];
             canvas.fill_poly_grad_hd(&deck, rgb(52, 74, 106), rgb(22, 30, 46), Some(HD_OUTLINE));
+            draw_tiled_platform_hd(canvas, (x0 + 2.0) as i32, y0 as i32, (pw - 4.0).max(2.0) as i32, ph as i32, TileId::CyberPlatform, road_shift);
             canvas.fill_rect_hd(x0 as i32, y0 as i32, pw as i32, 1, rgb(118, 232, 255));
             // Hover emitter glow nodes under platform ends
             canvas.radial_glow_hd((x0 + 8.0) as i32, (y0 + ph + 1.0) as i32, 7, 3, rgb(96, 218, 246), 0.35);

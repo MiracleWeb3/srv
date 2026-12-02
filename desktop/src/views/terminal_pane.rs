@@ -163,6 +163,8 @@ pub struct TerminalPane {
     term_scroll_accum: f32,
     tui_scroll_accum: f32,
     selecting: bool,
+    drag_pointer_pos: Option<gpui::Point<Pixels>>,
+    drag_autoscroll_armed: bool,
     mouse_button_down: Option<(u8, usize, usize)>,
     last_mouse_cell: Option<(usize, usize)>,
     hovered_link: Option<TerminalLink>,
@@ -232,6 +234,8 @@ impl TerminalPane {
             term_scroll_accum: 0.0,
             tui_scroll_accum: 0.0,
             selecting: false,
+            drag_pointer_pos: None,
+            drag_autoscroll_armed: false,
             mouse_button_down: None,
             last_mouse_cell: None,
             hovered_link: None,
@@ -328,6 +332,63 @@ impl TerminalPane {
         } else {
             false
         }
+    }
+
+    fn ensure_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.drag_autoscroll_armed || !self.selecting {
+            return;
+        }
+        self.drag_autoscroll_armed = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(55))
+                    .await;
+                let keep_going = this
+                    .update(cx, |pane, cx| {
+                        if !pane.selecting {
+                            pane.drag_autoscroll_armed = false;
+                            return false;
+                        }
+                        let Some(pos) = pane.drag_pointer_pos else {
+                            pane.drag_autoscroll_armed = false;
+                            return false;
+                        };
+                        let delta = pane.row_cache.borrow().drag_scroll_delta(pos);
+                        if delta == 0 {
+                            pane.drag_autoscroll_armed = false;
+                            return false;
+                        }
+                        if pane.emulator.alt_screen() && pane.snapshot.display_offset == 0 {
+                            pane.drag_autoscroll_armed = false;
+                            return false;
+                        }
+                        pane.emulator.scroll_lines(delta);
+                        let (col, raw_row, side) = pane.row_cache.borrow().cell_coords_and_side(
+                            pos,
+                            pane.snapshot.cols,
+                            pane.snapshot.rows,
+                        );
+                        let row = if delta > 0 {
+                            1
+                        } else if delta < 0 {
+                            pane.snapshot.rows.max(1)
+                        } else {
+                            raw_row
+                        };
+                        pane.last_mouse_cell = Some((col, row));
+                        pane.emulator.update_selection(col, row, side);
+                        pane.snapshot = Arc::new(pane.emulator.snapshot());
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn copy_screen(&mut self, cx: &mut Context<Self>) {
@@ -1335,6 +1396,14 @@ impl Render for TerminalPane {
                     this.snapshot.rows,
                 );
                 if !ev.dragging() {
+                    if this.selecting {
+                        this.selecting = false;
+                        this.drag_pointer_pos = None;
+                        if this.copy_on_select && this.emulator.has_selection() {
+                            this.copy_selection(cx);
+                        }
+                        cx.notify();
+                    }
                     let mod_held = ev.modifiers.control || ev.modifiers.platform;
                     let mouse_mode = this.emulator.mouse_mode();
                     let candidate = this
@@ -1366,9 +1435,13 @@ impl Render for TerminalPane {
                     this.pending_link_click = None;
                 }
                 if this.selecting {
+                    this.drag_pointer_pos = Some(ev.position);
                     this.last_mouse_cell = Some((col, row));
                     this.emulator.update_selection(col, row, side);
                     this.snapshot = Arc::new(this.emulator.snapshot());
+                    if this.row_cache.borrow().drag_scroll_delta(ev.position) != 0 {
+                        this.ensure_drag_autoscroll(cx);
+                    }
                     cx.notify();
                     return;
                 }
@@ -1440,6 +1513,7 @@ impl Render for TerminalPane {
                     }
                     if this.selecting {
                         this.selecting = false;
+                        this.drag_pointer_pos = None;
                         if ev.click_count <= 1 && this.last_mouse_cell == Some((col, row)) && !this.emulator.has_selection() {
                             this.emulator.clear_selection();
                             this.snapshot = Arc::new(this.emulator.snapshot());
@@ -1460,6 +1534,21 @@ impl Render for TerminalPane {
                             this.emulator.sgr_mouse(),
                         );
                         this.send_raw_bytes(bytes);
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.selecting {
+                        this.selecting = false;
+                        this.drag_pointer_pos = None;
+                        if this.copy_on_select && this.emulator.has_selection() {
+                            this.copy_selection(cx);
+                        }
+                        cx.notify();
+                    } else {
+                        this.mouse_button_down = None;
                     }
                 }),
             )

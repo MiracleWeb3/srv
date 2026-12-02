@@ -939,7 +939,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
         started: true,
         done: false,
         fatal: String::new(),
-        version: "0.8.12".into(),
+        version: "0.8.13".into(),
         host_label: "Fast Mirror".into(),
         streams: 6,
         cur_bytes: 19_400_000,
@@ -955,7 +955,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
         started: true,
         done: true,
         fatal: String::new(),
-        version: "0.8.12".into(),
+        version: "0.8.13".into(),
         host_label: "Fast Mirror".into(),
         streams: 6,
         cur_bytes: 46_200_000,
@@ -970,7 +970,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
 
     match target {
         "step1" => {
-            render_step1_wizard(&mut canvas, &THEMES[0], "alex", 0, Some(("0.8.12", "Fast Mirror", 14, 13_600_000, 33_200_000)), true, 1.2);
+            render_step1_wizard(&mut canvas, &THEMES[0], "alex", 0, Some(("0.8.13", "Fast Mirror", 14, 13_600_000, 33_200_000)), true, 1.2);
         }
         "step2" => {
             render_step2_dialog(&mut canvas, &THEMES[0], 0, &dl_live, 1.6);

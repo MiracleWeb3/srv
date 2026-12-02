@@ -7,6 +7,7 @@
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::hd::{draw_hd_icon, draw_hd_submarine, HD_OUTLINE};
+use crate::engine::hd_atlas::{fill_tiled_hd, TileId};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -1265,6 +1266,9 @@ impl Game for DepthGame {
                         };
                         let base = lerp_rgb(dark_w, lit_w, (light * 0.85).clamp(0.0, 1.0));
                         canvas.fill_rect_hd(cx0, cy0, draw_w, draw_h, base);
+                        if light > 0.25 {
+                            fill_tiled_hd(canvas, cx0, cy0, draw_w, draw_h, TileId::AbyssalCave, false, gx * 8, gy * 8, vis_k * 0.72, 0.24);
+                        }
                         // Gentle floating bioluminescent plankton
                         if ((gx * 11 + gy * 17) % 6 == 0) && tcx < x_max {
                             let by = sy + ((self.t * 3.0 + gx as f32) as i32).rem_euclid(th.max(1));
@@ -1277,6 +1281,7 @@ impl Game for DepthGame {
                         let top_c = scale_rgb(rgb(72, 92, 112), vis_k);
                         let bot_c = scale_rgb(rgb(36, 48, 62), vis_k);
                         canvas.fill_rect_grad_v_hd(cx0, cy0, draw_w, draw_h, top_c, bot_c);
+                        fill_tiled_hd(canvas, cx0, cy0, draw_w, draw_h, TileId::AbyssalCave, true, gx * 6, gy * 6, vis_k, 0.72);
                         if sy >= y_min && sy < y_max {
                             canvas.fill_rect_hd(cx0, sy, draw_w, 1, scale_rgb(rgb(104, 126, 146), vis_k));
                         }

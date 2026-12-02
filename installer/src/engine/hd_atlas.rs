@@ -80,6 +80,43 @@ pub enum SpriteId {
     CyberLaserSpike = 51,
 }
 
+/// 16 × 4-frame native AAP-64 Pixel-Art Animations (atlas slots `52..=115`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum AnimId {
+    RunnerRun = 0,
+    SamuraiRun = 1,
+    SamuraiSlash = 2,
+    VampireHunterWalk = 3,
+    VampireBatFlap = 4,
+    SkeletonWalk = 5,
+    ReaperFloat = 6,
+    StarfighterFly = 7,
+    BioMacrophageSwim = 8,
+    ArcticWorkerWalk = 9,
+    AstronautWalk = 10,
+    CyberRoachScurry = 11,
+    GladiatorFight = 12,
+    FireBrazierLoop = 13,
+    SoldierWalk = 14,
+    BioVirusSwim = 15,
+}
+
+/// 6 × 4-tile seamless AAP-64 Terrain Tilesets with 45-degree corners (atlas slots `116..=139`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum TileId {
+    CathedralStone = 0,
+    CyberPlatform = 1,
+    AbyssalCave = 2,
+    BunkerSnow = 3,
+    BioPetri = 4,
+    VelvetTable = 5,
+}
+
+const ANIM_BASE_SLOT: usize = 52;
+const TILE_BASE_SLOT: usize = 116;
+
 struct AtlasSprite {
     w: usize,
     h: usize,
@@ -169,9 +206,24 @@ fn load_atlas() -> Atlas {
 }
 
 #[inline]
-fn get_sprite(id: SpriteId) -> Option<&'static AtlasSprite> {
+fn get_slot(slot: usize) -> Option<&'static AtlasSprite> {
     let atlas = ATLAS.get_or_init(load_atlas);
-    atlas.sprites.get(id as usize).filter(|s| s.w > 0 && s.h > 0)
+    atlas.sprites.get(slot).filter(|s| s.w > 0 && s.h > 0)
+}
+
+#[inline]
+fn get_sprite(id: SpriteId) -> Option<&'static AtlasSprite> {
+    get_slot(id as usize)
+}
+
+#[inline]
+fn get_anim_frame(anim: AnimId, frame_idx: usize) -> Option<&'static AtlasSprite> {
+    get_slot(ANIM_BASE_SLOT + (anim as usize) * 4 + (frame_idx & 3))
+}
+
+#[inline]
+fn get_tile(tile: TileId, variant: usize) -> Option<&'static AtlasSprite> {
+    get_slot(TILE_BASE_SLOT + (tile as usize) * 4 + (variant & 3))
 }
 
 #[inline]
@@ -212,6 +264,39 @@ pub fn blit_atlas(
     let Some(sp) = get_sprite(id) else {
         return false;
     };
+    blit_sprite_entry(canvas, sp, hcx, anchor_y, target_h, anchor_bottom, flip_x, tint, flash)
+}
+
+/// Blits one frame (`frame_idx % 4`) of a 4-frame AAP-64 PixelLab/fallback animation strip!
+pub fn blit_anim(
+    canvas: &mut PixelCanvas,
+    anim: AnimId,
+    frame_idx: usize,
+    hcx: f32,
+    anchor_y: f32,
+    target_h: f32,
+    anchor_bottom: bool,
+    flip_x: bool,
+    tint: Option<Rgb>,
+    flash: Option<Rgb>,
+) -> bool {
+    let Some(sp) = get_anim_frame(anim, frame_idx) else {
+        return false;
+    };
+    blit_sprite_entry(canvas, sp, hcx, anchor_y, target_h, anchor_bottom, flip_x, tint, flash)
+}
+
+fn blit_sprite_entry(
+    canvas: &mut PixelCanvas,
+    sp: &AtlasSprite,
+    hcx: f32,
+    anchor_y: f32,
+    target_h: f32,
+    anchor_bottom: bool,
+    flip_x: bool,
+    tint: Option<Rgb>,
+    flash: Option<Rgb>,
+) -> bool {
     let dst_h = target_h.round().max(4.0) as i32;
     let dst_w = ((sp.w as f32 / sp.h as f32) * dst_h as f32).round().max(4.0) as i32;
     let x0 = hcx.round() as i32 - dst_w / 2;
@@ -395,4 +480,142 @@ pub fn blit_atlas_rect(
         }
     }
     true
+}
+
+/// Seamlessly tiles a 32×16 HD AAP-64 PixelLab terrain tileset across `(x0, y0, w, h)` with
+/// deterministic multi-tile variation (`lower` + `variant` accent tiles) and optional alpha blend.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_tiled_hd(
+    canvas: &mut PixelCanvas,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    tile: TileId,
+    use_upper: bool,
+    scroll_x: i32,
+    scroll_y: i32,
+    darken: f32,
+    blend_alpha: f32,
+) {
+    let Some(t_main) = get_tile(tile, if use_upper { 1 } else { 0 }) else {
+        return;
+    };
+    let tw = t_main.w as i32;
+    let th = t_main.h as i32;
+    if tw == 0 || th == 0 {
+        return;
+    }
+
+    let cx0 = x0.max(0);
+    let cy0 = y0.max(0);
+    let cx1 = (x0 + w).min(canvas.hdw as i32);
+    let cy1 = (y0 + h).min(canvas.hdh as i32);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+
+    let hdw = canvas.hdw;
+    let a = blend_alpha.clamp(0.0, 1.0);
+    let dk = darken.clamp(0.05, 1.4);
+
+    for dy in cy0..cy1 {
+        let wy = dy + scroll_y;
+        let ty = wy.rem_euclid(th) as usize;
+        let dst_row = dy as usize * hdw;
+        let srow = ty * t_main.w;
+        for dx in cx0..cx1 {
+            let wx = dx + scroll_x;
+            let tx = wx.rem_euclid(tw) as usize;
+            let idx = t_main.indices[srow + tx] as usize;
+            if idx == 0 {
+                continue;
+            }
+            let mut col = t_main.palette[idx];
+            if (dk - 1.0).abs() > 0.02 {
+                col = crate::engine::scale_rgb(col, dk);
+            }
+            if a >= 0.99 {
+                canvas.hd_pixels[dst_row + dx as usize] = col;
+            } else {
+                let dst = canvas.hd_pixels[dst_row + dx as usize];
+                canvas.hd_pixels[dst_row + dx as usize] = lerp_rgb(dst, col, a);
+            }
+        }
+    }
+}
+
+/// Fills an elliptical zone (e.g., Petri dish or Colosseum sand floor) with seamless AAP-64 tiles!
+#[allow(clippy::too_many_arguments)]
+pub fn fill_tiled_ellipse_hd(
+    canvas: &mut PixelCanvas,
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    tile: TileId,
+    darken: f32,
+    blend_alpha: f32,
+) {
+    if rx <= 2 || ry <= 2 {
+        return;
+    }
+    let Some(t_main) = get_tile(tile, 0) else {
+        return;
+    };
+    let tw = t_main.w as i32;
+    let th = t_main.h as i32;
+    let y0 = (cy - ry).max(0);
+    let y1 = (cy + ry).min(canvas.hdh as i32 - 1);
+    let x0 = (cx - rx).max(0);
+    let x1 = (cx + rx).min(canvas.hdw as i32 - 1);
+    let inv_rx2 = 1.0 / (rx as f32 * rx as f32);
+    let inv_ry2 = 1.0 / (ry as f32 * ry as f32);
+    let a = blend_alpha.clamp(0.0, 1.0);
+    let dk = darken.clamp(0.05, 1.4);
+    let hdw = canvas.hdw;
+
+    for dy in y0..=y1 {
+        let ddy = (dy - cy) as f32;
+        let ry_term = ddy * ddy * inv_ry2;
+        if ry_term > 1.0 {
+            continue;
+        }
+        let ty = dy.rem_euclid(th) as usize;
+        let dst_row = dy as usize * hdw;
+        let srow = ty * t_main.w;
+        for dx in x0..=x1 {
+            let ddx = (dx - cx) as f32;
+            if ddx * ddx * inv_rx2 + ry_term > 1.0 {
+                continue;
+            }
+            let tx = dx.rem_euclid(tw) as usize;
+            let idx = t_main.indices[srow + tx] as usize;
+            if idx == 0 {
+                continue;
+            }
+            let mut col = t_main.palette[idx];
+            if (dk - 1.0).abs() > 0.02 {
+                col = crate::engine::scale_rgb(col, dk);
+            }
+            let dst = canvas.hd_pixels[dst_row + dx as usize];
+            canvas.hd_pixels[dst_row + dx as usize] = if a >= 0.99 { col } else { lerp_rgb(dst, col, a) };
+        }
+    }
+}
+
+/// Draws a crisp beveled horizontal platform / highway strip textured from a sidescroller tileset.
+pub fn draw_tiled_platform_hd(
+    canvas: &mut PixelCanvas,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    tile: TileId,
+    scroll_x: i32,
+) {
+    if w <= 2 || h <= 1 {
+        return;
+    }
+    fill_tiled_hd(canvas, x0, y0, w, h, tile, false, scroll_x, -y0, 0.92, 0.85);
 }

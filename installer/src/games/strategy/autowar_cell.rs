@@ -6,6 +6,7 @@
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::hd::draw_hd_bio_cell;
+use crate::engine::hd_atlas::{fill_tiled_ellipse_hd, TileId};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -939,6 +940,18 @@ impl Game for AutowarCellGame {
                 canvas.hd_pixels[off + px as usize] = col;
             }
         }
+
+        // Blend seamless PixelLab AAP-64 organic microscopic agar culture texture inside glass dish!
+        fill_tiled_ellipse_hd(
+            canvas,
+            cx,
+            cy,
+            (rx as f32 * 0.94) as i32,
+            (ry as f32 * 0.94) as i32,
+            TileId::BioPetri,
+            0.70,
+            0.34,
+        );
 
         // Subtle curved top-left glass reflection arc inside petri rim
         for i in 0..34 {

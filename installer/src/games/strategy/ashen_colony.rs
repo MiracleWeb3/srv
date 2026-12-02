@@ -5,7 +5,8 @@
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::hd::{draw_hd_worker, HD_OUTLINE};
+use crate::engine::hd::{draw_hd_brazier_fire, draw_hd_worker, HD_OUTLINE};
+use crate::engine::hd_atlas::{fill_tiled_hd, TileId};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -728,9 +729,10 @@ impl AshenColonyGame {
         };
         canvas.fill_rect_grad_v_hd(x0, y0, w, h, wall_top, wall_bot);
 
-        // Floor deck steel plating
+        // Floor deck riveted steel plating (PixelLab BunkerSnow lower tileset!)
         let floor_y = y0 + h - 3;
         canvas.fill_rect_hd(x0, floor_y, w, 3, floor_col);
+        fill_tiled_hd(canvas, x0, floor_y, w, 3, TileId::BunkerSnow, false, 0, 0, 0.85, 0.55);
         canvas.fill_rect_hd(x0, floor_y, w, 1, lerp_rgb(floor_col, rgb(164, 182, 198), 0.35));
 
         // Thermal steam radiator pipe along upper back wall of every room!
@@ -1136,31 +1138,16 @@ impl Game for AshenColonyGame {
         canvas.stroke_rect_hd(core_x, core_y, core_w, core_h, HD_OUTLINE);
         canvas.fill_sphere_hd(bk_cx, core_y + 2, (core_w as f32 * 0.24).clamp(2.5, 6.0), rgb(172, 138, 86), rgb(252, 232, 178), rgb(72, 54, 34), Some(HD_OUTLINE));
 
-        // Glowing recessed firebox hearth with multi-layered roaring flames!
+        // Glowing recessed firebox hearth with live PixelLab Object State Fire Loop!
         let hear_w = (core_w - 6).max(6);
         let hear_x = bk_cx - hear_w / 2;
         let hear_h = (core_h * 66 / 100).max(5);
         let hear_y = core_y + core_h - hear_h - 2;
         canvas.fill_rect_hd(hear_x, hear_y, hear_w, hear_h, rgb(22, 16, 18));
         if self.coal > 0 {
-            let flame_frac = (0.32 + self.throttle as f32 * 0.16 + if self.overdrive { 0.20 } else { 0.0 }).min(1.0);
-            let fh = (hear_h as f32 * flame_frac).max(3.0);
-            let sway = (self.t * 11.0).sin() * 2.5;
+            let intensity = (0.25 + self.throttle as f32 * 0.20 + if self.overdrive { 0.32 } else { 0.0 }).clamp(0.15, 1.25);
             let base_y = (hear_y + hear_h) as f32;
-            let outer_flame = [
-                (hear_x as f32 + 1.0, base_y),
-                (bk_cx as f32 + sway, base_y - fh),
-                ((hear_x + hear_w - 1) as f32, base_y),
-            ];
-            let inner_flame = [
-                ((bk_cx - hear_w / 4) as f32, base_y),
-                (bk_cx as f32 - sway * 0.6, base_y - fh * 0.68),
-                ((bk_cx + hear_w / 4) as f32, base_y),
-            ];
-            let f_top = if self.overdrive { rgb(255, 118, 58) } else { rgb(246, 152, 56) };
-            canvas.fill_poly_grad_hd(&outer_flame, f_top, rgb(212, 64, 48), None);
-            canvas.fill_poly_grad_hd(&inner_flame, rgb(255, 250, 198), rgb(252, 198, 88), None);
-            canvas.radial_glow_hd(bk_cx, (base_y - fh * 0.45) as i32, hear_w + 10, (fh as i32) + 5, f_top, 0.36);
+            draw_hd_brazier_fire(canvas, bk_cx as f32, base_y, (hear_h as f32 * 0.92).clamp(8.0, 22.0), intensity, self.t);
         }
         // Horizontal iron boiler grate bars
         let mut gy = hear_y + 2;
