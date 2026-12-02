@@ -1031,9 +1031,11 @@ impl Workspace {
         if !visual && !sound {
             return;
         }
+        let important = ev.kind.should_play_sound();
+
         // Only important events (Question, Completed, Stalled/Exited) play audible chimes;
         // intermediate checkpoints (`Bell`) stay visual-only.
-        if sound && ev.kind.should_play_sound() {
+        if sound && important {
             notifications::play_notification_sound(ev.kind, false);
         }
         if !visual {
@@ -1042,7 +1044,7 @@ impl Workspace {
 
         let (tone, tag, ttl) = match ev.kind {
             NotificationKind::Question => (ToastTone::Attention, "QUESTION", 6200),
-            NotificationKind::Completed => (ToastTone::Success, "DONE", 4400),
+            NotificationKind::Completed => (ToastTone::Success, "DONE", 4600),
             NotificationKind::Stalled => (ToastTone::Error, "STOPPED", 6200),
             NotificationKind::Exited => (ToastTone::Error, "STOPPED", 5000),
             NotificationKind::Bell => (ToastTone::Info, "CHECKPOINT", 3600),
@@ -1063,7 +1065,9 @@ impl Workspace {
         let app_focused = cx.active_window() == Some(self.main_window);
 
         if app_focused {
-            // Inside focused SRV: ONLY show our clean architectural in-app card — never duplicate with OS push!
+            // Inside focused SRV: ALWAYS show our clean architectural in-app card for every
+            // sound-worthy event (never play a phantom chime with no visible card!), and show
+            // silent checkpoints only for background tabs.
             let is_active_tab = self
                 .active_tab()
                 .and_then(|t| {
@@ -1071,17 +1075,13 @@ impl Workspace {
                         .map(|sid| t.server_host == ev.server_host && sid == ev.session_id)
                 })
                 .unwrap_or(false);
-            if !is_active_tab
-                || matches!(
-                    ev.kind,
-                    NotificationKind::Question | NotificationKind::Stalled
-                )
-            {
+            if important || !is_active_tab {
                 self.push_toast(tone, eyebrow, label, ev.detail.clone(), target, ttl, cx);
             }
         } else if notification_overlay::supports_system_overlay() {
             // Background on X11/Windows: render our own gorgeous floating system-wide GPUI overlay card
-            // directly on the desktop instead of the plain OS notification daemon!
+            // directly on the desktop instead of the plain OS notification daemon (with automatic
+            // OS fallback if the WM/GPU refuses to open a popup window).
             self.toast_seq = self.toast_seq.wrapping_add(1);
             let card = ToastCardData {
                 id: self.toast_seq,
@@ -1094,21 +1094,34 @@ impl Workspace {
                 target_session: target,
                 restart_on_click: false,
             };
-            self.push_system_overlay_card(card, cx);
-        } else if ev.kind.should_play_sound() {
+            self.push_system_overlay_card(
+                card,
+                if important { Some(ev.clone()) } else { None },
+                sound,
+                cx,
+            );
+        } else if important {
             // Wayland background fallback: only for important events (never checkpoints, never while focused).
             notifications::dispatch_os_fallback(ev, sound);
         }
     }
 
-    fn push_system_overlay_card(&mut self, card: ToastCardData, cx: &mut Context<Self>) {
-        let existing = self.overlay_window;
+    fn push_system_overlay_card(
+        &mut self,
+        card: ToastCardData,
+        os_fallback: Option<SessionNotification>,
+        suppress_os_sound: bool,
+        cx: &mut Context<Self>,
+    ) {
         let main_win = self.main_window;
         cx.spawn(async move |this, cx| {
             let _ = cx.update(|cx| {
+                let existing = this.upgrade().and_then(|e| e.read(cx).overlay_window);
                 if let Some(handle) = existing {
                     if handle
-                        .update(cx, |ov, _, cx| ov.push_card(card.clone(), cx))
+                        .update(cx, |ov, window, cx| {
+                            ov.push_card(card.clone(), window, cx);
+                        })
                         .is_ok()
                     {
                         return;
@@ -1143,11 +1156,32 @@ impl Workspace {
                         });
                     }
                 });
-                let opened =
-                    notification_overlay::open_overlay_window(card, on_click, on_closed, cx);
-                if let Some(ws_ent) = this.upgrade() {
-                    ws_ent.update(cx, |ws, _| {
-                        ws.overlay_window = opened;
+                let opened = notification_overlay::open_overlay_window(
+                    card.clone(),
+                    on_click,
+                    on_closed,
+                    cx,
+                );
+                if opened.is_some() {
+                    if let Some(ws_ent) = this.upgrade() {
+                        ws_ent.update(cx, |ws, _| {
+                            ws.overlay_window = opened;
+                        });
+                    }
+                } else if let Some(ev) = os_fallback {
+                    // Never lose a sound-worthy notification if the compositor rejects PopUp.
+                    notifications::dispatch_os_fallback(&ev, suppress_os_sound);
+                } else if let Some(ws_ent) = this.upgrade() {
+                    ws_ent.update(cx, |ws, cx| {
+                        ws.push_toast(
+                            card.tone,
+                            card.eyebrow,
+                            card.title,
+                            card.detail,
+                            card.target_session,
+                            card.ttl_ms,
+                            cx,
+                        );
                     });
                 }
             });
@@ -1763,7 +1797,7 @@ impl Workspace {
                         target_session: None,
                         restart_on_click: false,
                     };
-                    self.push_system_overlay_card(card, cx);
+                    self.push_system_overlay_card(card, None, self.settings.notify_sound, cx);
                 } else {
                     self.push_toast(
                         ToastTone::Attention,

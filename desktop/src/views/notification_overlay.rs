@@ -213,9 +213,178 @@ pub fn render_toast_card(
     }
 }
 
-/// Floating, borderless, transparent, always-on-top GPUI system notification window.
-/// Renders the exact same architectural SRV cards over every app on the desktop and
-/// automatically closes itself once the last notification exits.
+pub const OVERLAY_CARD_W: f32 = 340.0;
+pub const OVERLAY_CARD_H: f32 = 82.0;
+
+pub fn overlay_logical_size(card_count: usize) -> (gpui::Pixels, gpui::Pixels) {
+    let n = card_count.clamp(1, 2) as f32;
+    (theme::s(OVERLAY_CARD_W), theme::s(OVERLAY_CARD_H * n))
+}
+
+fn overlay_physical_size(card_count: usize, scale_factor: f32) -> (u32, u32) {
+    let (w, h) = overlay_logical_size(card_count);
+    let scale = if scale_factor.is_finite() && scale_factor > 0.1 {
+        scale_factor
+    } else {
+        1.0
+    };
+    (
+        (f32::from(w) * scale).round().max(1.0) as u32,
+        (f32::from(h) * scale).round().max(1.0) as u32,
+    )
+}
+
+/// Full-bleed opaque card row used inside the floating system-wide `NotificationOverlay` window.
+/// Zero transparent margins or rounded cutouts guarantees X11 compositors (Picom, KWin, Compiz)
+/// never apply backdrop blur or capture clicks outside the card itself.
+fn render_overlay_card_row(
+    t: &ToastCardData,
+    with_top_divider: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = t.id;
+    let ttl_ms = t.ttl_ms;
+    let (rail_color, badge_bg, icon_svg) = match t.tone {
+        ToastTone::Attention => (theme::waiting(), theme::waiting_tint(), icons::BELL),
+        ToastTone::Success => (theme::ready(), theme::ready_tint(), icons::CHECK),
+        ToastTone::Error => (theme::danger(), theme::danger_tint(), icons::CLOSE),
+        ToastTone::Info => (theme::accent(), theme::accent_tint(), icons::BELL),
+    };
+    let card_bg = if matches!(t.tone, ToastTone::Error) {
+        theme::danger_surface()
+    } else {
+        theme::bg_surface()
+    };
+
+    div()
+        .id(SharedString::from(format!("sys-toast-card-{id}")))
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .bg(card_bg)
+        .when(with_top_divider, |d| {
+            d.border_t_1().border_color(theme::border_subtle())
+        })
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(div().w(px(3.0)).flex_shrink_0().bg(rail_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(theme::s(11.0))
+                        .py(theme::s(8.0))
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(10.0))
+                        .child(
+                            div()
+                                .w(theme::s(24.0))
+                                .h(theme::s(24.0))
+                                .rounded(theme::s(6.0))
+                                .flex_shrink_0()
+                                .bg(badge_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icons::icon(icon_svg, 13.0, rail_color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(theme::s(1.5))
+                                .child(
+                                    div()
+                                        .text_size(theme::st(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rail_color)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(t.eyebrow.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::st(12.2))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if matches!(t.tone, ToastTone::Error) {
+                                            theme::danger_ink()
+                                        } else {
+                                            theme::ink_bright()
+                                        })
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(t.title.clone())),
+                                )
+                                .when_some(t.detail.clone(), |col, d| {
+                                    col.child(
+                                        div()
+                                            .text_size(theme::st(11.0))
+                                            .text_color(theme::ink_secondary())
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(SharedString::from(d)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("sys-toast-x-{id}")))
+                                .w(theme::s(20.0))
+                                .h(theme::s(20.0))
+                                .rounded(theme::s(5.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.7))
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_dismiss(window, cx);
+                                })
+                                .child(icons::icon(icons::CLOSE, 11.5, theme::ink_muted())),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .h(px(2.0))
+                .w_full()
+                .flex_shrink_0()
+                .bg(theme::border_subtle())
+                .child(
+                    div()
+                        .h_full()
+                        .bg(rail_color)
+                        .with_animation(
+                            SharedString::from(format!("sys-toast-bar-{id}")),
+                            Animation::new(Duration::from_millis(ttl_ms)),
+                            |bar, d| bar.w(gpui::relative(1.0 - d)),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Floating, borderless, exact-card-sized, opaque, always-on-top GPUI system notification window.
+/// Renders crisp architectural SRV cards over every app on the desktop without any transparent
+/// surround (so compositors never blur or eat clicks outside the card) and automatically closes
+/// itself once the last notification exits.
 pub struct NotificationOverlay {
     cards: Vec<ToastCardData>,
     own_handle: Option<WindowHandle<Self>>,
@@ -225,11 +394,24 @@ pub struct NotificationOverlay {
 
 impl NotificationOverlay {
     fn new(
+        first_card: ToastCardData,
         on_click: Rc<dyn Fn(ToastCardData, &mut App)>,
         on_closed: Rc<dyn Fn(&mut App)>,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let id = first_card.id;
+        let ttl_ms = first_card.ttl_ms;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ttl_ms))
+                .await;
+            let _ = this.update(cx, |ov, cx| {
+                ov.dismiss_card(id, cx);
+            });
+        })
+        .detach();
         Self {
-            cards: Vec::new(),
+            cards: vec![first_card],
             own_handle: None,
             on_click,
             on_closed,
@@ -240,13 +422,28 @@ impl NotificationOverlay {
         self.own_handle = Some(handle);
     }
 
-    pub fn push_card(&mut self, card: ToastCardData, cx: &mut Context<Self>) {
+    fn sync_window_geometry(&self, window: &mut Window) {
+        let count = self.cards.len().clamp(1, 2);
+        let (w, h) = overlay_logical_size(count);
+        window.resize(size(w, h));
+        let (phys_w, phys_h) = overlay_physical_size(count, window.scale_factor());
+        crate::window_icon::configure_notification_overlay(phys_w, phys_h);
+        window.refresh();
+    }
+
+    pub fn push_card(
+        &mut self,
+        card: ToastCardData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = card.id;
         let ttl_ms = card.ttl_ms;
         self.cards.push(card);
         while self.cards.len() > 2 {
             self.cards.remove(0);
         }
+        self.sync_window_geometry(window);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -261,41 +458,31 @@ impl NotificationOverlay {
     }
 
     pub fn dismiss_card(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(card) = self.cards.iter_mut().find(|c| c.id == id) else {
-            return;
-        };
-        if card.exiting {
+        let prev_len = self.cards.len();
+        self.cards.retain(|c| c.id != id);
+        if self.cards.len() == prev_len {
             return;
         }
-        card.exiting = true;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(185))
-                .await;
-            let close_target = this
-                .update(cx, |ov, cx| {
-                    ov.cards.retain(|c| c.id != id);
-                    cx.notify();
-                    if ov.cards.is_empty() {
-                        Some((ov.own_handle, ov.on_closed.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .ok()
-                .flatten();
-            if let Some((handle, on_closed)) = close_target {
-                let _ = cx.update(|cx| {
+        let remaining = self.cards.len();
+        let handle = self.own_handle;
+        let on_closed = self.on_closed.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                if remaining == 0 {
                     if let Some(h) = handle {
                         let _ = h.update(cx, |_, window, _| {
                             window.remove_window();
                         });
                     }
                     on_closed(cx);
-                });
-            }
+                } else if let Some(h) = handle {
+                    let _ = h.update(cx, |ov, window, _| {
+                        ov.sync_window_geometry(window);
+                    });
+                }
+            });
         })
         .detach();
     }
@@ -309,22 +496,21 @@ impl Render for NotificationOverlay {
         div()
             .id("srv-system-notify-overlay")
             .size_full()
-            .bg(gpui::transparent_black())
+            .overflow_hidden()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_widget())
             .flex()
             .flex_col()
-            .justify_end()
-            .items_end()
-            .p(theme::s(12.0))
-            .gap(theme::s(8.0))
-            .children(self.cards.iter().map(|t| {
+            .children(self.cards.iter().enumerate().map(|(idx, t)| {
                 let card_clone = t.clone();
                 let id = t.id;
                 let ent_click = entity.clone();
                 let ent_dismiss = entity.clone();
                 let cb = on_click_cb.clone();
-                render_toast_card(
+                render_overlay_card_row(
                     t,
-                    "sys-toast",
+                    idx > 0,
                     move |_, cx| {
                         cb(card_clone.clone(), cx);
                         if let Some(e) = ent_click.upgrade() {
@@ -341,8 +527,8 @@ impl Render for NotificationOverlay {
     }
 }
 
-/// Opens a new floating system-wide GPUI overlay window positioned at the bottom-right of
-/// the primary display.
+/// Opens a new floating, exact-card-sized, opaque system-wide GPUI overlay window positioned at
+/// the bottom-right of the primary display.
 pub fn open_overlay_window(
     first_card: ToastCardData,
     on_click: Rc<dyn Fn(ToastCardData, &mut App)>,
@@ -354,10 +540,9 @@ pub fn open_overlay_window(
         .map(|d| d.bounds())
         .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))));
 
-    let w = theme::s(364.0);
-    let h = theme::s(216.0);
-    let margin_x = px(14.0);
-    let margin_y = px(42.0);
+    let (w, h) = overlay_logical_size(1);
+    let margin_x = px(16.0);
+    let margin_y = px(20.0);
     let origin = point(
         (disp.origin.x + disp.size.width - w - margin_x).max(disp.origin.x),
         (disp.origin.y + disp.size.height - h - margin_y).max(disp.origin.y),
@@ -377,6 +562,7 @@ pub fn open_overlay_window(
         .open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(w, h)),
                 titlebar,
                 focus: false,
                 show: true,
@@ -384,19 +570,47 @@ pub fn open_overlay_window(
                 is_movable: false,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: WindowBackgroundAppearance::Opaque,
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some("srv-desktop-notify".into()),
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|_| NotificationOverlay::new(on_click, on_closed)),
+            move |window, cx| {
+                // Pin exact physical dimensions + override_redirect BEFORE frame 0 draws so
+                // tiling/auto-maximize WMs never stretch or flash the notification full-screen.
+                let (phys_w, phys_h) = overlay_physical_size(1, window.scale_factor());
+                crate::window_icon::configure_notification_overlay(phys_w, phys_h);
+                window.refresh();
+                cx.new(|cx| NotificationOverlay::new(first_card, on_click, on_closed, cx))
+            },
         )
         .ok()?;
 
-    let _ = handle.update(cx, |ov, _, cx| {
+    let _ = handle.update(cx, |ov, window, cx| {
         ov.set_window_handle(handle);
-        ov.push_card(first_card, cx);
+        window.refresh();
+        cx.notify();
     });
-    crate::window_icon::configure_notification_overlay();
     Some(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_physical_size_scales_and_clamps_card_count() {
+        let (w0, h0) = overlay_physical_size(0, 1.0);
+        let (w1, h1) = overlay_physical_size(1, 1.0);
+        let (w2, h2) = overlay_physical_size(2, 1.0);
+        let (w9, h9) = overlay_physical_size(9, 1.0);
+        assert_eq!((w0, h0), (w1, h1));
+        assert_eq!(w1, w2);
+        assert!((h2 as i32 - (h1 * 2) as i32).abs() <= 1);
+        assert_eq!((w2, h2), (w9, h9));
+
+        let (w_hi, h_hi) = overlay_physical_size(1, 1.5);
+        assert!(w_hi > w1 && h_hi > h1);
+        assert!(w_hi <= 800 && h_hi <= 260);
+    }
 }

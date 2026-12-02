@@ -108,165 +108,392 @@ pub fn apply() {
 #[cfg(not(target_os = "linux"))]
 pub fn apply() {}
 
-/// Configures our floating GPUI `WindowKind::PopUp` notification overlay window on X11 so it
-/// floats always-on-top over all apps & workspaces, has zero titlebar/decorations, stays out of
-/// the taskbar/Alt-Tab, and never steals keyboard focus.
+/// Pins our floating GPUI `WindowKind::PopUp` notification overlay window on X11 as an
+/// `override_redirect` popup at the exact bottom-right physical coordinates `(target_w, target_h)`.
+/// This guarantees tiling WMs and auto-maximize rules can never stretch the popup full-screen
+/// (which caused compositors like Picom/KWin to blur and eat the entire desktop), keeps it
+/// above all apps & workspaces, removes titlebar/borders, and prevents focus stealing.
 #[cfg(target_os = "linux")]
-pub fn configure_notification_overlay() {
+pub fn configure_notification_overlay(target_w: u32, target_h: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    use x11rb::connection::Connection;
+    use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
+    use x11rb::protocol::xproto::{
+        AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, EventMask,
+        PropMode, StackMode, UnmapNotifyEvent, UNMAP_NOTIFY_EVENT,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    static OVERLAY_CFG_GEN: AtomicU64 = AtomicU64::new(0);
+    let my_gen = OVERLAY_CFG_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let target_w = target_w.max(1);
+    let target_h = target_h.max(1);
     let my_pid = std::process::id();
-    std::thread::spawn(move || {
-        use std::time::Duration;
-        use x11rb::connection::Connection;
-        use x11rb::protocol::xproto::{
-            AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, PropMode,
-        };
-        use x11rb::wrapper::ConnectionExt as _;
 
-        let Ok((conn, screen_num)) = x11rb::connect(None) else {
-            return;
-        };
-        let root = conn.setup().roots[screen_num].root;
+    struct OverlayAtoms {
+        net_wm_pid: u32,
+        net_wm_type: u32,
+        type_notif: u32,
+        net_wm_state: u32,
+        state_above: u32,
+        state_skip_taskbar: u32,
+        state_skip_pager: u32,
+        state_sticky: u32,
+        motif_hints: u32,
+        wm_hints: u32,
+        net_client_list: u32,
+        net_workarea: u32,
+        kde_blur: Option<u32>,
+    }
 
-        let atom = |name: &[u8]| -> Option<u32> {
-            conn.intern_atom(false, name)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.atom)
-        };
+    fn intern(conn: &impl Connection, name: &[u8]) -> Option<u32> {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+    }
 
-        let (
-            Some(net_wm_pid),
-            Some(net_wm_type),
-            Some(type_notif),
-            Some(net_wm_state),
-            Some(state_above),
-            Some(state_skip_taskbar),
-            Some(state_skip_pager),
-            Some(state_sticky),
-            Some(motif_hints),
-            Some(wm_hints),
-            Some(net_client_list),
-        ) = (
-            atom(b"_NET_WM_PID"),
-            atom(b"_NET_WM_WINDOW_TYPE"),
-            atom(b"_NET_WM_WINDOW_TYPE_NOTIFICATION"),
-            atom(b"_NET_WM_STATE"),
-            atom(b"_NET_WM_STATE_ABOVE"),
-            atom(b"_NET_WM_STATE_SKIP_TASKBAR"),
-            atom(b"_NET_WM_STATE_SKIP_PAGER"),
-            atom(b"_NET_WM_STATE_STICKY"),
-            atom(b"_MOTIF_WM_HINTS"),
-            atom(b"WM_HINTS"),
-            atom(b"_NET_CLIENT_LIST"),
-        )
-        else {
-            return;
-        };
+    fn load_atoms(conn: &impl Connection) -> Option<OverlayAtoms> {
+        Some(OverlayAtoms {
+            net_wm_pid: intern(conn, b"_NET_WM_PID")?,
+            net_wm_type: intern(conn, b"_NET_WM_WINDOW_TYPE")?,
+            type_notif: intern(conn, b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?,
+            net_wm_state: intern(conn, b"_NET_WM_STATE")?,
+            state_above: intern(conn, b"_NET_WM_STATE_ABOVE")?,
+            state_skip_taskbar: intern(conn, b"_NET_WM_STATE_SKIP_TASKBAR")?,
+            state_skip_pager: intern(conn, b"_NET_WM_STATE_SKIP_PAGER")?,
+            state_sticky: intern(conn, b"_NET_WM_STATE_STICKY")?,
+            motif_hints: intern(conn, b"_MOTIF_WM_HINTS")?,
+            wm_hints: intern(conn, b"WM_HINTS")?,
+            net_client_list: intern(conn, b"_NET_CLIENT_LIST")?,
+            net_workarea: intern(conn, b"_NET_WORKAREA")?,
+            kde_blur: intern(conn, b"_KDE_NET_WM_BLUR_BEHIND_REGION"),
+        })
+    }
 
-        for _ in 0..25 {
-            let mut candidates: Vec<u32> = Vec::new();
-            if let Ok(Ok(tree)) = conn.query_tree(root).map(|c| c.reply()) {
-                candidates.extend(tree.children);
+    fn is_our_overlay(conn: &impl Connection, atoms: &OverlayAtoms, wid: u32, my_pid: u32) -> bool {
+        let pid = conn
+            .get_property(false, wid, atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|p| p.value32().and_then(|mut it| it.next()));
+        if pid != Some(my_pid) {
+            return false;
+        }
+        let is_notif = conn
+            .get_property(false, wid, atoms.net_wm_type, AtomEnum::ATOM, 0, 8)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|p| p.value32().map(|mut it| it.any(|a| a == atoms.type_notif)))
+            .unwrap_or(false);
+        if is_notif {
+            return true;
+        }
+        conn.get_property(false, wid, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|p| {
+                p.value
+                    .windows(b"srv-desktop-notify".len())
+                    .any(|w| w == b"srv-desktop-notify")
+            })
+            .unwrap_or(false)
+    }
+
+    fn find_overlay_windows(
+        conn: &impl Connection,
+        root: u32,
+        atoms: &OverlayAtoms,
+        my_pid: u32,
+    ) -> Vec<u32> {
+        use std::collections::VecDeque;
+
+        let mut found = Vec::new();
+        let mut visited = Vec::new();
+
+        // BFS from root (direct children first: finds override_redirect & fresh windows immediately;
+        // descends up to depth 3 if a reparenting WM wrapped the window in a frame).
+        let mut queue: VecDeque<(u32, u8)> = VecDeque::from([(root, 0)]);
+        while let Some((parent, depth)) = queue.pop_front() {
+            if depth >= 3 {
+                continue;
             }
-            if let Ok(Ok(prop)) = conn
-                .get_property(false, root, net_client_list, AtomEnum::WINDOW, 0, 4096)
-                .map(|c| c.reply())
-            {
-                if let Some(iter) = prop.value32() {
-                    for w in iter {
-                        if !candidates.contains(&w) {
-                            candidates.push(w);
-                        }
+            let Ok(Ok(tree)) = conn.query_tree(parent).map(|c| c.reply()) else {
+                continue;
+            };
+            for wid in tree.children {
+                if visited.contains(&wid) {
+                    continue;
+                }
+                visited.push(wid);
+                if is_our_overlay(conn, atoms, wid, my_pid) {
+                    found.push(wid);
+                } else if depth + 1 < 3 {
+                    queue.push_back((wid, depth + 1));
+                }
+            }
+            if !found.is_empty() {
+                return found;
+            }
+        }
+
+        // Fallback: check _NET_CLIENT_LIST in case a WM nested deeper than 3 frames.
+        if let Ok(Ok(prop)) = conn
+            .get_property(false, root, atoms.net_client_list, AtomEnum::WINDOW, 0, 4096)
+            .map(|c| c.reply())
+        {
+            if let Some(iter) = prop.value32() {
+                for wid in iter {
+                    if !visited.contains(&wid) && is_our_overlay(conn, atoms, wid, my_pid) {
+                        found.push(wid);
                     }
                 }
             }
+        }
+        found
+    }
 
-            let mut configured = false;
-            for wid in candidates {
-                let pid = conn
-                    .get_property(false, wid, net_wm_pid, AtomEnum::CARDINAL, 0, 1)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .and_then(|p| p.value32().and_then(|mut it| it.next()));
-                if pid != Some(my_pid) {
-                    continue;
-                }
-                let is_notif = conn
-                    .get_property(false, wid, net_wm_type, AtomEnum::ATOM, 0, 8)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .and_then(|p| p.value32().map(|mut it| it.any(|a| a == type_notif)))
-                    .unwrap_or(false);
-                if !is_notif {
-                    continue;
-                }
+    fn compute_target_pos(
+        conn: &impl Connection,
+        root: u32,
+        atoms: &OverlayAtoms,
+        screen_w: i32,
+        screen_h: i32,
+        target_w: u32,
+        target_h: u32,
+    ) -> (i32, i32) {
+        let (area_x, area_y, area_r, area_b) = conn
+            .get_property(false, root, atoms.net_workarea, AtomEnum::CARDINAL, 0, 4)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|p| {
+                let mut it = p.value32()?;
+                let wx = it.next()? as i32;
+                let wy = it.next()? as i32;
+                let ww = it.next()? as i32;
+                let wh = it.next()? as i32;
+                (ww > 0 && wh > 0).then_some((
+                    wx.max(0),
+                    wy.max(0),
+                    (wx + ww).min(screen_w),
+                    (wy + wh).min(screen_h),
+                ))
+            })
+            .unwrap_or((0, 0, screen_w, (screen_h - 48).max(1)));
+        let margin = 16;
+        let x = (area_r - target_w as i32 - margin).max(area_x);
+        let y = (area_b - target_h as i32 - margin).max(area_y);
+        (x, y)
+    }
 
-                // 1. Strip any WM titlebar/borders via Motif hints.
-                let _ = conn.change_property32(
-                    PropMode::REPLACE,
-                    wid,
-                    motif_hints,
-                    motif_hints,
-                    &[2, 0, 0, 0, 0],
-                );
-                // 2. Mark non-focus-stealing via ICCCM WM_HINTS (InputHint=1, input=0).
-                let _ = conn.change_property32(
-                    PropMode::REPLACE,
-                    wid,
-                    wm_hints,
-                    wm_hints,
-                    &[1, 0, 0, 0, 0, 0, 0, 0, 0],
-                );
-                // 3. Pin always-on-top, sticky across workspaces, skip taskbar & pager.
-                let states = [
-                    state_above,
-                    state_skip_taskbar,
-                    state_skip_pager,
-                    state_sticky,
-                ];
-                let _ = conn.change_property32(
-                    PropMode::REPLACE,
-                    wid,
-                    net_wm_state,
-                    AtomEnum::ATOM,
-                    &states,
-                );
-                // Send EWMH _NET_WM_STATE_ADD messages so running WMs apply immediately.
-                for pair in [
-                    [1, state_above, state_sticky, 2, 0],
-                    [1, state_skip_taskbar, state_skip_pager, 2, 0],
-                ] {
-                    let msg = ClientMessageEvent::new(32, wid, net_wm_state, pair);
-                    let _ = conn.send_event(
-                        false,
-                        root,
-                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                        msg,
-                    );
+    fn pin_window(
+        conn: &impl Connection,
+        root: u32,
+        atoms: &OverlayAtoms,
+        wid: u32,
+        target_x: i32,
+        target_y: i32,
+        target_w: u32,
+        target_h: u32,
+        only_if_drifted: bool,
+    ) {
+        let already_or = conn
+            .get_window_attributes(wid)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|a| a.override_redirect)
+            .unwrap_or(false);
+        let parent = conn
+            .query_tree(wid)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|t| t.parent)
+            .unwrap_or(root);
+
+        if only_if_drifted && already_or && parent == root {
+            if let Ok(Ok(geom)) = conn.get_geometry(wid).map(|c| c.reply()) {
+                let pos_ok = (geom.x as i32 - target_x).abs() <= 2
+                    && (geom.y as i32 - target_y).abs() <= 2;
+                let size_ok = geom.width as u32 == target_w && geom.height as u32 == target_h;
+                if pos_ok && size_ok {
+                    return;
                 }
-                let _ = conn.flush();
-                configured = true;
             }
-            if configured {
+        }
+
+        // 1. Lock ICCCM min_size == max_size == exact card dimensions so WMs can never stretch it.
+        let mut size_hints = WmSizeHints::new();
+        size_hints.position = Some((
+            WmSizeHintsSpecification::ProgramSpecified,
+            target_x,
+            target_y,
+        ));
+        size_hints.size = Some((
+            WmSizeHintsSpecification::ProgramSpecified,
+            target_w as i32,
+            target_h as i32,
+        ));
+        size_hints.min_size = Some((target_w as i32, target_h as i32));
+        size_hints.max_size = Some((target_w as i32, target_h as i32));
+        let _ = size_hints.set_normal_hints(conn, wid);
+
+        // 2. Strip decorations, disable focus stealing, clear maximize/fullscreen, strip KDE blur.
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            wid,
+            atoms.motif_hints,
+            atoms.motif_hints,
+            &[2, 0, 0, 0, 0],
+        );
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            wid,
+            atoms.wm_hints,
+            atoms.wm_hints,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            wid,
+            atoms.net_wm_state,
+            AtomEnum::ATOM,
+            &[
+                atoms.state_above,
+                atoms.state_skip_taskbar,
+                atoms.state_skip_pager,
+                atoms.state_sticky,
+            ],
+        );
+        if let Some(blur_atom) = atoms.kde_blur {
+            let _ = conn.delete_property(wid, blur_atom);
+        }
+
+        // 3. Withdraw from WM management and re-map as an override_redirect popup directly on root.
+        if !already_or || parent != root {
+            let _ = conn.unmap_window(wid);
+            let unmap_ev = UnmapNotifyEvent {
+                response_type: UNMAP_NOTIFY_EVENT,
+                sequence: 0,
+                event: root,
+                window: wid,
+                from_configure: false,
+            };
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                unmap_ev,
+            );
+            let _ = conn.change_window_attributes(
+                wid,
+                &ChangeWindowAttributesAux::new().override_redirect(1),
+            );
+            if parent != root {
+                let _ = conn.reparent_window(wid, root, target_x as i16, target_y as i16);
+            }
+            let _ = conn.configure_window(
+                wid,
+                &ConfigureWindowAux::new()
+                    .x(target_x)
+                    .y(target_y)
+                    .width(target_w)
+                    .height(target_h)
+                    .stack_mode(StackMode::ABOVE),
+            );
+            let _ = conn.map_window(wid);
+        }
+
+        // 4. Enforce exact physical bottom-right bounds & raise to top of stack.
+        let _ = conn.configure_window(
+            wid,
+            &ConfigureWindowAux::new()
+                .x(target_x)
+                .y(target_y)
+                .width(target_w)
+                .height(target_h)
+                .stack_mode(StackMode::ABOVE),
+        );
+        let _ = conn.flush();
+        let _ = conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+    }
+
+    fn apply_pass(my_pid: u32, target_w: u32, target_h: u32, only_if_drifted: bool) -> bool {
+        let Ok((conn, screen_num)) = x11rb::connect(None) else {
+            return false;
+        };
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let screen_w = screen.width_in_pixels as i32;
+        let screen_h = screen.height_in_pixels as i32;
+        let Some(atoms) = load_atoms(&conn) else {
+            return false;
+        };
+        let (target_x, target_y) =
+            compute_target_pos(&conn, root, &atoms, screen_w, screen_h, target_w, target_h);
+        let windows = find_overlay_windows(&conn, root, &atoms, my_pid);
+        for wid in &windows {
+            pin_window(
+                &conn,
+                root,
+                &atoms,
+                *wid,
+                target_x,
+                target_y,
+                target_w,
+                target_h,
+                only_if_drifted,
+            );
+        }
+        !windows.is_empty()
+    }
+
+    // Immediate synchronous pass before GPUI draws frame 0 (eliminates full-screen flash).
+    let pinned_now = apply_pass(my_pid, target_w, target_h, false);
+
+    // Lightweight anti-race guard in case the WM processed GPUI's initial MapRequest slightly late.
+    std::thread::spawn(move || {
+        for (delay_ms, check_drift_only) in [(35, pinned_now), (140, true)] {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            if OVERLAY_CFG_GEN.load(Ordering::SeqCst) != my_gen {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            let found = apply_pass(my_pid, target_w, target_h, check_drift_only);
+            if !found && check_drift_only {
+                return;
+            }
         }
     });
 }
 
-/// Pins our floating GPUI `WindowKind::PopUp` notification overlay window always-on-top and
-/// non-activating on Windows without any extra crate dependencies.
+/// Pins our floating GPUI `WindowKind::PopUp` notification overlay window always-on-top,
+/// non-activating, and anchored at the exact bottom-right work-area position on Windows.
 #[cfg(target_os = "windows")]
-pub fn configure_notification_overlay() {
+pub fn configure_notification_overlay(target_w: u32, target_h: u32) {
+    let target_w = target_w.max(1) as i32;
+    let target_h = target_h.max(1) as i32;
     std::thread::spawn(move || {
         use std::time::Duration;
+
+        #[repr(C)]
+        struct Rect {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
 
         #[link(name = "user32")]
         extern "system" {
             fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
             fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
             fn SetWindowLongW(hwnd: isize, n_index: i32, dw_new_long: i32) -> i32;
+            fn SystemParametersInfoW(
+                ui_action: u32,
+                ui_param: u32,
+                pv_param: *mut Rect,
+                f_win_ini: u32,
+            ) -> i32;
             fn SetWindowPos(
                 hwnd: isize,
                 hwnd_insert_after: isize,
@@ -283,8 +510,7 @@ pub fn configure_notification_overlay() {
         const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
         const WS_EX_NOACTIVATE: i32 = 0x0800_0000;
         const HWND_TOPMOST: isize = -1;
-        const SWP_NOSIZE: u32 = 0x0001;
-        const SWP_NOMOVE: u32 = 0x0002;
+        const SPI_GETWORKAREA: u32 = 0x0030;
         const SWP_NOACTIVATE: u32 = 0x0010;
         const SWP_SHOWWINDOW: u32 = 0x0040;
 
@@ -299,14 +525,24 @@ pub fn configure_notification_overlay() {
                         GWL_EXSTYLE,
                         ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     );
+                    let mut work = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1040,
+                    };
+                    let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work, 0);
+                    let margin = 16;
+                    let x = (work.right - target_w - margin).max(work.left);
+                    let y = (work.bottom - target_h - margin).max(work.top);
                     SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        x,
+                        y,
+                        target_w,
+                        target_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
                 return;
@@ -317,7 +553,7 @@ pub fn configure_notification_overlay() {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub fn configure_notification_overlay() {}
+pub fn configure_notification_overlay(_target_w: u32, _target_h: u32) {}
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -331,5 +567,129 @@ mod tests {
         assert_eq!(data.len(), 2 + 64 * 64);
         let center = data[2 + 32 * 64 + 32];
         assert_eq!(center >> 24, 0xFF);
+    }
+
+    #[test]
+    fn configure_overlay_unmaximizes_reparented_x11_window_to_exact_card_bounds() {
+        use x11rb::connection::Connection;
+        use x11rb::properties::WmSizeHints;
+        use x11rb::protocol::xproto::{
+            AtomEnum, ConnectionExt, CreateWindowAux, MapState, PropMode, WindowClass,
+        };
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let Ok((conn, screen_num)) = x11rb::connect(None) else {
+            // Headless CI without DISPLAY: skip live X11 round-trip cleanly.
+            return;
+        };
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let sw = screen.width_in_pixels as u32;
+        let sh = screen.height_in_pixels as u32;
+        if sw < 640 || sh < 480 {
+            return;
+        }
+
+        let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let net_wm_pid = atom(b"_NET_WM_PID");
+        let net_wm_type = atom(b"_NET_WM_WINDOW_TYPE");
+        let type_notif = atom(b"_NET_WM_WINDOW_TYPE_NOTIFICATION");
+        let net_workarea = atom(b"_NET_WORKAREA");
+        let kde_blur = atom(b"_KDE_NET_WM_BLUR_BEHIND_REGION");
+
+        // Simulate a 29px top panel via _NET_WORKAREA and a reparenting WM that maximized the popup.
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            net_workarea,
+            AtomEnum::CARDINAL,
+            &[0, 29, sw, sh - 29],
+        );
+        let wm_frame = conn.generate_id().unwrap();
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            wm_frame,
+            root,
+            0,
+            29,
+            sw as u16,
+            (sh - 29) as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        conn.map_window(wm_frame).unwrap();
+
+        let wid = conn.generate_id().unwrap();
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            wid,
+            wm_frame,
+            0,
+            0,
+            sw as u16,
+            (sh - 29) as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        conn.change_property32(
+            PropMode::REPLACE,
+            wid,
+            net_wm_pid,
+            AtomEnum::CARDINAL,
+            &[std::process::id()],
+        )
+        .unwrap();
+        conn.change_property32(
+            PropMode::REPLACE,
+            wid,
+            net_wm_type,
+            AtomEnum::ATOM,
+            &[type_notif],
+        )
+        .unwrap();
+        conn.change_property32(PropMode::REPLACE, wid, kde_blur, AtomEnum::CARDINAL, &[0])
+            .unwrap();
+        conn.map_window(wid).unwrap();
+        conn.flush().unwrap();
+        let _ = conn.get_input_focus().unwrap().reply();
+
+        let target_w = 382u32;
+        let target_h = 92u32;
+        configure_notification_overlay(target_w, target_h);
+
+        let attrs = conn.get_window_attributes(wid).unwrap().reply().unwrap();
+        let tree = conn.query_tree(wid).unwrap().reply().unwrap();
+        let geom = conn.get_geometry(wid).unwrap().reply().unwrap();
+        let hints = WmSizeHints::get_normal_hints(&conn, wid)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .expect("WM_NORMAL_HINTS must be set");
+        let blur_prop = conn
+            .get_property(false, wid, kde_blur, AtomEnum::CARDINAL, 0, 8)
+            .unwrap()
+            .reply()
+            .unwrap();
+
+        assert!(attrs.override_redirect, "overlay must be override_redirect");
+        assert_eq!(attrs.map_state, MapState::VIEWABLE, "overlay must remain mapped");
+        assert_eq!(tree.parent, root, "overlay must be reparented back to root");
+        assert_eq!(geom.width as u32, target_w);
+        assert_eq!(geom.height as u32, target_h);
+        assert_eq!(geom.x as i32, sw as i32 - target_w as i32 - 16);
+        assert_eq!(geom.y as i32, sh as i32 - target_h as i32 - 16);
+        assert_eq!(hints.min_size, Some((target_w as i32, target_h as i32)));
+        assert_eq!(hints.max_size, Some((target_w as i32, target_h as i32)));
+        assert!(blur_prop.value.is_empty(), "KDE blur hint must be removed");
+
+        let _ = conn.destroy_window(wid);
+        let _ = conn.destroy_window(wm_frame);
+        let _ = conn.flush();
     }
 }
