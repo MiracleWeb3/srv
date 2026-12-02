@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -230,4 +231,200 @@ func TestDesktopAssetNamePlatforms(t *testing.T) {
 			t.Fatalf("DesktopAssetName(%s,%s) = (%q,%v), want (%q,%v)", tc.goos, tc.goarch, got, ok, tc.want, tc.ok)
 		}
 	}
+}
+
+func TestApplyOptionsNativeInstallerOnlyWhenUpdateNeeded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell mock")
+	}
+	dir := t.TempDir()
+	cacheDir := t.TempDir()
+	cliExe := filepath.Join(dir, "srv")
+	deskExe := filepath.Join(dir, "srv-desktop")
+	invLog := filepath.Join(dir, "invocations.log")
+	_ = os.WriteFile(cliExe, []byte("old-cli"), 0755)
+	_ = os.WriteFile(deskExe, []byte("old-desk"), 0755)
+
+	newCLI := []byte("new-cli-0.8.14")
+	newDesk := []byte("new-desk-0.8.14")
+
+	// Fake srv-installer script that records its env, writes updated binaries, and writes SRV_STATE_FILE.
+	fakeInstaller := []byte(fmt.Sprintf(`#!/bin/sh
+set -eu
+printf 'mode=%%s bin=%%s desk=%%s\n' "$SRV_INSTALL_MODE" "$SRV_BIN" "$SRV_DESKTOP_ASSET" >> %q
+if [ "$SRV_INSTALL_MODE" = "both" ] || [ "$SRV_INSTALL_MODE" = "cli" ]; then
+    printf '%%s' %q > "$SRV_BIN/srv"
+    chmod 755 "$SRV_BIN/srv"
+    cli_ok=true
+else
+    cli_ok=false
+fi
+if [ "$SRV_INSTALL_MODE" = "both" ] || [ "$SRV_INSTALL_MODE" = "desktop" ]; then
+    printf '%%s' %q > "$SRV_BIN/srv-desktop"
+    chmod 755 "$SRV_BIN/srv-desktop"
+    desk_ok=true
+else
+    desk_ok=false
+fi
+cat > "$SRV_STATE_FILE" <<EOF
+release=$SRV_PRIMARY
+cli_installed=$cli_ok
+desktop_installed=$desk_ok
+launch_desktop=false
+restart_old_desktop=false
+receipt_shown=true
+EOF
+`, invLog, string(newCLI), string(newDesk)))
+
+	srv := makeMockReleaseServer(t, "0.8.14", 0, map[string][]byte{
+		"srv-linux-amd64":           newCLI,
+		"srv-desktop-linux-amd64":   newDesk,
+		"srv-installer-linux-amd64": fakeInstaller,
+	})
+	defer srv.Close()
+
+	baseOpts := Options{
+		IncludeCLI:  true,
+		AutoDesktop: true,
+		GOOS:        "linux",
+		GOARCH:      "amd64",
+		CLIExe:      cliExe,
+		DesktopExe:  deskExe,
+		CacheDir:    cacheDir,
+		ForceNative: true,
+		Bases:       []string{srv.URL},
+		Client:      srv.Client(),
+	}
+
+	// 1) Both outdated -> launches native installer with mode=both.
+	var out bytes.Buffer
+	cu, du, ver, err := ApplyOptions(context.Background(), baseOpts, &out)
+	if err != nil || !cu || !du || ver != "0.8.14" {
+		t.Fatalf("first update = (%v,%v,%q,%v), want (true,true,0.8.14,nil)", cu, du, ver, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, ".srv-desktop-version")); strings.TrimSpace(string(got)) != "0.8.14" {
+		t.Fatalf("version stamp = %q, want 0.8.14", got)
+	}
+	cachedPath := filepath.Join(cacheDir, "srv-installer-linux-amd64-"+sha256Hex(fakeInstaller)[:12])
+	if _, err := os.Stat(cachedPath); err != nil {
+		t.Fatalf("expected cached installer at %s: %v", cachedPath, err)
+	}
+
+	// 2) Already up to date -> MUST NOT invoke native installer!
+	out.Reset()
+	cu, du, ver, err = ApplyOptions(context.Background(), baseOpts, &out)
+	if err != nil || cu || du || ver != "0.8.14" {
+		t.Fatalf("up-to-date = (%v,%v,%q,%v), want (false,false,0.8.14,nil)", cu, du, ver, err)
+	}
+	logLines := strings.Split(strings.TrimSpace(string(mustReadFile(t, invLog))), "\n")
+	if len(logLines) != 1 || !strings.Contains(logLines[0], "mode=both") {
+		t.Fatalf("expected exactly 1 invocation (mode=both), got: %v", logLines)
+	}
+
+	// 3) Only Desktop outdated -> launches native installer with mode=desktop.
+	_ = os.WriteFile(deskExe, []byte("older-desk"), 0755)
+	cu, du, _, err = ApplyOptions(context.Background(), baseOpts, &out)
+	if err != nil || cu || !du {
+		t.Fatalf("desktop-only update = (%v,%v,%v), want (false,true,nil)", cu, du, err)
+	}
+	logLines = strings.Split(strings.TrimSpace(string(mustReadFile(t, invLog))), "\n")
+	if len(logLines) != 2 || !strings.Contains(logLines[1], "mode=desktop") {
+		t.Fatalf("expected second invocation mode=desktop, got: %v", logLines)
+	}
+
+	// 4) Plain mode skips native installer even when update is needed.
+	_ = os.WriteFile(cliExe, []byte("older-cli"), 0755)
+	plainOpts := baseOpts
+	plainOpts.Plain = true
+	cu, du, _, err = ApplyOptions(context.Background(), plainOpts, &out)
+	if err != nil || !cu || du {
+		t.Fatalf("plain update = (%v,%v,%v), want (true,false,nil)", cu, du, err)
+	}
+	logLines = strings.Split(strings.TrimSpace(string(mustReadFile(t, invLog))), "\n")
+	if len(logLines) != 2 {
+		t.Fatalf("plain mode should not invoke native installer, got: %v", logLines)
+	}
+}
+
+func TestApplyOptionsNativeInstallerCancelAndTamperFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell mock")
+	}
+	dir := t.TempDir()
+	cacheDir := t.TempDir()
+	cliExe := filepath.Join(dir, "srv")
+	_ = os.WriteFile(cliExe, []byte("old-cli"), 0755)
+	newCLI := []byte("new-cli-v2")
+
+	// Cancel exit code 130 must NOT fall back to plain download.
+	cancelScript := []byte("#!/bin/sh\nexit 130\n")
+	cancelSrv := makeMockReleaseServer(t, "0.8.14", 0, map[string][]byte{
+		"srv-linux-amd64":           newCLI,
+		"srv-installer-linux-amd64": cancelScript,
+	})
+	defer cancelSrv.Close()
+
+	cu, du, _, err := ApplyOptions(context.Background(), Options{
+		IncludeCLI:  true,
+		GOOS:        "linux",
+		GOARCH:      "amd64",
+		CLIExe:      cliExe,
+		CacheDir:    cacheDir,
+		ForceNative: true,
+		Bases:       []string{cancelSrv.URL},
+		Client:      cancelSrv.Client(),
+	}, &bytes.Buffer{})
+	if err != nil || cu || du {
+		t.Fatalf("cancelled native update = (%v,%v,%v), want (false,false,nil)", cu, du, err)
+	}
+	if got := string(mustReadFile(t, cliExe)); got != "old-cli" {
+		t.Fatalf("cancelled update mutated cli: %q", got)
+	}
+
+	// Tampered installer binary must be rejected and fall back cleanly to plain Go download.
+	tamperSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest.json":
+			_ = json.NewEncoder(w).Encode(latestJSON{
+				Version: "0.8.14",
+				Assets: map[string]manifestAsset{
+					"srv-linux-amd64":           {SHA256: sha256Hex(newCLI), Size: int64(len(newCLI))},
+					"srv-installer-linux-amd64": {SHA256: strings.Repeat("a", 64), Size: 10},
+				},
+			})
+		case "/srv-linux-amd64":
+			_, _ = w.Write(newCLI)
+		case "/srv-installer-linux-amd64":
+			_, _ = w.Write([]byte("corrupted!"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tamperSrv.Close()
+
+	cu, _, _, err = ApplyOptions(context.Background(), Options{
+		IncludeCLI:  true,
+		GOOS:        "linux",
+		GOARCH:      "amd64",
+		CLIExe:      cliExe,
+		CacheDir:    t.TempDir(),
+		ForceNative: true,
+		Bases:       []string{tamperSrv.URL},
+		Client:      tamperSrv.Client(),
+	}, &bytes.Buffer{})
+	if err != nil || !cu {
+		t.Fatalf("tampered installer fallback = (%v,%v), want (true,nil)", cu, err)
+	}
+	if got := string(mustReadFile(t, cliExe)); got != string(newCLI) {
+		t.Fatalf("fallback cli = %q, want %q", got, newCLI)
+	}
+}
+
+func mustReadFile(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

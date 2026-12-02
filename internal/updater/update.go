@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -52,6 +53,14 @@ func DesktopAssetName(goos, goarch string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// InstallerAssetName returns the Pure-Rust interactive installer + Arcade binary filename when available.
+func InstallerAssetName(goos, goarch string) (string, bool) {
+	if goos == "linux" && (goarch == "amd64" || goarch == "arm64") {
+		return fmt.Sprintf("srv-installer-%s-%s", goos, goarch), true
+	}
+	return "", false
 }
 
 // ReleaseBases returns the ordered list of release base URLs to check.
@@ -311,6 +320,10 @@ func isTTYWriter(w io.Writer) bool {
 	}
 	fi, err := f.Stat()
 	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+}
+
+func isInteractiveTTY(out io.Writer) bool {
+	return isTTYWriter(out) && isTTYWriter(os.Stdin)
 }
 
 type progressReader struct {
@@ -606,15 +619,328 @@ type Options struct {
 	IncludeDesktop bool // explicit --desktop / --all (install even if absent)
 	AutoDesktop    bool // update desktop automatically if already installed
 	CheckOnly      bool
+	Plain          bool   // disable interactive srv-installer Arcade UI (--plain / SRV_PLAIN=1)
 	GOOS           string
 	GOARCH         string
 	CLIExe         string
 	DesktopExe     string // optional override for tests
+	CacheDir       string // optional override for srv-installer cache directory (tests)
+	ForceNative    bool   // test hook: treat out as an interactive TTY
 	Bases          []string
 	Client         *http.Client
 }
 
+func dirWritable(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".srv-wprobe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func resolveInstallBinDir(cliExe, desktopPath string, needCLI bool) string {
+	target := cliExe
+	if (!needCLI || target == "") && desktopPath != "" {
+		target = desktopPath
+	}
+	if target != "" {
+		dir := filepath.Dir(target)
+		if dirWritable(dir) {
+			return dir
+		}
+		if fb, ok := userFallbackPath(target); ok {
+			fbDir := filepath.Dir(fb)
+			if dirWritable(fbDir) {
+				return fbDir
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		fbDir := filepath.Join(home, ".local", "bin")
+		_ = os.MkdirAll(fbDir, 0755)
+		return fbDir
+	}
+	return "."
+}
+
+func installerCacheDir(override string) string {
+	if override != "" {
+		_ = os.MkdirAll(override, 0755)
+		return override
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+		d := filepath.Join(xdg, "srv")
+		if os.MkdirAll(d, 0755) == nil {
+			return d
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		d := filepath.Join(home, ".cache", "srv")
+		if os.MkdirAll(d, 0755) == nil {
+			return d
+		}
+	}
+	return os.TempDir()
+}
+
+func fetchAssetSHA256(ctx context.Context, client *http.Client, base, asset string) (string, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(base, "/")+"/"+asset+".sha256", nil)
+	if err != nil {
+		return "", false
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	body, readErr := io.ReadAll(io.LimitReader(res.Body, 16<<10))
+	res.Body.Close()
+	if readErr != nil || res.StatusCode != http.StatusOK {
+		return "", false
+	}
+	return parseChecksum(string(body), asset)
+}
+
+func ensureNativeInstaller(
+	ctx context.Context,
+	client *http.Client,
+	base, instAsset string,
+	meta manifestAsset,
+	cacheDirOverride string,
+	out io.Writer,
+) (string, error) {
+	if override := strings.TrimSpace(os.Getenv("SRV_INSTALLER_BIN")); override != "" {
+		if fi, err := os.Stat(override); err == nil && !fi.IsDir() {
+			return override, nil
+		}
+	}
+	if !isValidHex64(meta.SHA256) {
+		return "", errors.New("missing valid checksum for native installer")
+	}
+	cacheDir := installerCacheDir(cacheDirOverride)
+	cached := filepath.Join(cacheDir, fmt.Sprintf("%s-%s", instAsset, meta.SHA256[:12]))
+	if cur, err := fileSHA256(cached); err == nil && strings.EqualFold(cur, meta.SHA256) {
+		_ = os.Chmod(cached, 0755)
+		return cached, nil
+	}
+
+	tmp, err := os.CreateTemp(cacheDir, ".srv-inst-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	dlCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, strings.TrimRight(base, "/")+"/"+instAsset, nil)
+	if err != nil {
+		tmp.Close()
+		return "", err
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		tmp.Close()
+		return "", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		tmp.Close()
+		return "", fmt.Errorf("%s/%s: HTTP %d", base, instAsset, res.StatusCode)
+	}
+	totSize := meta.Size
+	if res.ContentLength > 0 {
+		totSize = res.ContentLength
+	}
+	pr := &progressReader{
+		r:     io.LimitReader(res.Body, 32<<20),
+		total: totSize,
+		label: "Arcade",
+		out:   out,
+		tty:   isTTYWriter(out),
+		start: time.Now(),
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), pr); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	pr.render(true)
+	if err := tmp.Chmod(0755); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), meta.SHA256) {
+		return "", errors.New("native installer checksum mismatch")
+	}
+	if err := replaceBinary(cached, tmpPath); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return cached, nil
+}
+
+func parseInstallerState(path string) map[string]string {
+	res := map[string]string{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return res
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			res[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	return res
+}
+
+func tryRunNativeInstaller(
+	ctx context.Context,
+	client *http.Client,
+	opts Options,
+	m *hostManifest,
+	bases []string,
+	goos, goarch, cliAsset, desktopAsset string,
+	needCLI, needDesktop bool,
+	desktopPath string,
+	out io.Writer,
+) (handled, cliUpdated, desktopUpdated bool, err error) {
+	instAsset, ok := InstallerAssetName(goos, goarch)
+	if !ok {
+		return false, false, false, nil
+	}
+	// Real srv-installer downloads via curl; skip cleanly if curl is absent on minimal images.
+	if strings.TrimSpace(os.Getenv("SRV_INSTALLER_BIN")) == "" {
+		if _, lookErr := exec.LookPath("curl"); lookErr != nil {
+			return false, false, false, nil
+		}
+	}
+	meta, hasMeta := m.Assets[instAsset]
+	if !hasMeta || !isValidHex64(meta.SHA256) {
+		if sum, ok := fetchAssetSHA256(ctx, client, m.Base, instAsset); ok {
+			meta = manifestAsset{SHA256: sum}
+			hasMeta = true
+		}
+	}
+	if !hasMeta {
+		return false, false, false, nil
+	}
+
+	instBin, err := ensureNativeInstaller(ctx, client, m.Base, instAsset, meta, opts.CacheDir, out)
+	if err != nil {
+		return false, false, false, nil
+	}
+
+	installMode := "cli"
+	if needCLI && needDesktop {
+		installMode = "both"
+	} else if needDesktop {
+		installMode = "desktop"
+	}
+
+	binDir := resolveInstallBinDir(opts.CLIExe, desktopPath, needCLI)
+	fallback := DefaultMirrorBase
+	if strings.EqualFold(m.Base, DefaultMirrorBase) {
+		fallback = DefaultGitHubBase
+	}
+	for _, b := range bases {
+		b = strings.TrimRight(b, "/")
+		if b != "" && b != m.Base {
+			fallback = b
+			break
+		}
+	}
+
+	stateF, err := os.CreateTemp("", ".srv-update-state-*")
+	if err != nil {
+		return false, false, false, nil
+	}
+	statePath := stateF.Name()
+	_ = stateF.Close()
+	defer os.Remove(statePath)
+
+	home, _ := os.UserHomeDir()
+	deskAssetEnv := ""
+	if needDesktop {
+		deskAssetEnv = desktopAsset
+	}
+	explicitEnv := ""
+	if strings.TrimSpace(os.Getenv("SRV_RELEASE_URL")) != "" {
+		explicitEnv = "1"
+	}
+
+	cmd := exec.CommandContext(ctx, instBin)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = out
+	cmd.Stderr = os.Stderr
+	cmd.Env = append(os.Environ(),
+		"SRV_PRIMARY="+m.Base,
+		"SRV_FALLBACK="+fallback,
+		"SRV_EXPLICIT="+explicitEnv,
+		"SRV_INSTALL_MODE="+installMode,
+		"SRV_BIN="+binDir,
+		"SRV_CLI_ASSET="+cliAsset,
+		"SRV_DESKTOP_ASSET="+deskAssetEnv,
+		"SRV_OS="+goos,
+		"SRV_ICON_PNG="+filepath.Join(home, ".local", "share", "icons", "hicolor", "512x512", "apps", "srv-desktop.png"),
+		"SRV_ICON_SVG="+filepath.Join(home, ".local", "share", "icons", "hicolor", "scalable", "apps", "srv-desktop.svg"),
+		"SRV_STATE_FILE="+statePath,
+	)
+
+	if runErr := cmd.Run(); runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			if exitErr.ExitCode() == 130 {
+				return true, false, false, nil
+			}
+			return true, false, false, runErr
+		}
+		// Failed to start installer binary -> fall back to plain Go downloader.
+		return false, false, false, nil
+	}
+
+	st := parseInstallerState(statePath)
+	cliUpdated = st["cli_installed"] == "true"
+	desktopUpdated = st["desktop_installed"] == "true"
+
+	if desktopUpdated && m.Version != "" && goos != "windows" {
+		_ = os.WriteFile(filepath.Join(binDir, ".srv-desktop-version"), []byte(m.Version+"\n"), 0644)
+	}
+	if cliUpdated && opts.CLIExe != "" && filepath.Dir(opts.CLIExe) != binDir && out != nil {
+		fmt.Fprintf(out, "  ℹ %s доступен только для чтения; добавь %s в начало PATH\n", opts.CLIExe, binDir)
+	}
+	if st["launch_desktop"] == "true" && desktopUpdated {
+		var pids []int
+		for _, f := range strings.Fields(st["running_pids"]) {
+			if p, perr := strconv.Atoi(f); perr == nil && p > 1 {
+				pids = append(pids, p)
+			}
+		}
+		relaunchDesktopDetached(filepath.Join(binDir, "srv-desktop"), st["restart_old_desktop"] == "true", pids)
+	}
+	return true, cliUpdated, desktopUpdated, nil
+}
+
 // ApplyOptions executes a full CLI + Desktop update with parallel mirror racing and SHA-256 verification.
+// On interactive Linux TTYs, launches the Pure-Rust srv-installer Arcade UI whenever an update is needed.
 func ApplyOptions(ctx context.Context, opts Options, out io.Writer) (cliUpdated, desktopUpdated bool, version string, err error) {
 	goos := opts.GOOS
 	if goos == "" {
@@ -689,11 +1015,59 @@ func ApplyOptions(ctx context.Context, opts Options, out io.Writer) (cliUpdated,
 		return false, false, version, nil
 	}
 
+	// Pre-check installed SHA-256 hashes so we only launch the Arcade installer when an install is actually needed.
+	var needCLI, needDesktop bool
+	var cliMatchedPath, deskMatchedPath string
 	if opts.IncludeCLI {
 		meta, ok := m.Assets[cliAsset]
 		if !ok {
 			return false, false, version, fmt.Errorf("release missing %s", cliAsset)
 		}
+		if matched, ok := matchesInstalledSHA(opts.CLIExe, meta.SHA256); ok {
+			cliMatchedPath = matched
+		} else {
+			needCLI = true
+		}
+	}
+	if wantDesktop {
+		meta, ok := m.Assets[desktopAsset]
+		if !ok {
+			if opts.IncludeDesktop {
+				return false, false, version, fmt.Errorf("release missing %s", desktopAsset)
+			}
+		} else if matched, ok := matchesInstalledSHA(desktopPath, meta.SHA256); ok {
+			deskMatchedPath = matched
+		} else {
+			needDesktop = true
+		}
+	}
+
+	if !needCLI && !needDesktop {
+		if out != nil {
+			if opts.IncludeCLI {
+				fmt.Fprintf(out, "  ✓ CLI      уже актуален (%s)\n", cliMatchedPath)
+			}
+			if wantDesktop && deskMatchedPath != "" {
+				fmt.Fprintf(out, "  ✓ Desktop  уже актуален (%s)\n", deskMatchedPath)
+			}
+			fmt.Fprintf(out, "◆ SRV %s — всё уже актуально.\n", verTag)
+		}
+		return false, false, version, nil
+	}
+
+	useNative := !opts.Plain && os.Getenv("SRV_PLAIN") != "1" && (opts.ForceNative || isInteractiveTTY(out))
+	if useNative {
+		handled, cu, du, nerr := tryRunNativeInstaller(
+			ctx, client, opts, m, bases, goos, goarch, cliAsset, desktopAsset,
+			needCLI, needDesktop, desktopPath, out,
+		)
+		if handled {
+			return cu, du, version, nerr
+		}
+	}
+
+	if opts.IncludeCLI {
+		meta := m.Assets[cliAsset]
 		upd, path, uerr := downloadAndReplace(ctx, client, m.Base, cliAsset, meta.SHA256, meta.Size, opts.CLIExe, "CLI", out)
 		if uerr != nil {
 			return false, false, version, uerr
@@ -712,12 +1086,7 @@ func ApplyOptions(ctx context.Context, opts Options, out io.Writer) (cliUpdated,
 	}
 
 	if wantDesktop {
-		meta, ok := m.Assets[desktopAsset]
-		if !ok {
-			if opts.IncludeDesktop {
-				return cliUpdated, false, version, fmt.Errorf("release missing %s", desktopAsset)
-			}
-		} else {
+		if meta, ok := m.Assets[desktopAsset]; ok {
 			upd, path, uerr := downloadAndReplace(ctx, client, m.Base, desktopAsset, meta.SHA256, meta.Size, desktopPath, "Desktop", out)
 			if uerr != nil {
 				return cliUpdated, false, version, uerr
@@ -750,7 +1119,7 @@ func ApplyOptions(ctx context.Context, opts Options, out io.Writer) (cliUpdated,
 	return cliUpdated, desktopUpdated, version, nil
 }
 
-// RunCLI executes `srv update [--cli|--desktop|--desktop-only|--check]` across Linux, macOS, and Windows.
+// RunCLI executes `srv update [--cli|--desktop|--desktop-only|--check|--plain]` across Linux, macOS, and Windows.
 func RunCLI(args []string, out io.Writer) error {
 	opts := Options{
 		IncludeCLI:  true,
@@ -772,12 +1141,14 @@ func RunCLI(args []string, out io.Writer) error {
 			opts.AutoDesktop = true
 		case "--check":
 			opts.CheckOnly = true
+		case "--plain":
+			opts.Plain = true
 		case "-h", "--help":
-			fmt.Fprintln(out, "usage: srv update [--all|--desktop|--desktop-only|--cli|--check]")
-			fmt.Fprintln(out, "  Updates srv CLI (and srv-desktop automatically if installed) with SHA-256 verification on Linux, macOS & Windows.")
+			fmt.Fprintln(out, "usage: srv update [--all|--desktop|--desktop-only|--cli|--check|--plain]")
+			fmt.Fprintln(out, "  Updates srv CLI (and srv-desktop automatically if installed) with SHA-256 verification and interactive Arcade UI on Linux TTY.")
 			return nil
 		default:
-			return fmt.Errorf("unknown flag %q (usage: srv update [--all|--desktop|--desktop-only|--cli|--check])", a)
+			return fmt.Errorf("unknown flag %q (usage: srv update [--all|--desktop|--desktop-only|--cli|--check|--plain])", a)
 		}
 	}
 

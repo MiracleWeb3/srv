@@ -27,3 +27,5 @@ func replaceBinary(exePath, tmpPath string) error {
 	}
 	return nil
 }
+
+func relaunchDesktopDetached(string, bool, []int) {}
