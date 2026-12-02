@@ -112,18 +112,61 @@ CURL_BASE = ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https"]
 BLOCKS = " ▏▎▍▌▋▊▉█"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
+GAME_CATEGORIES = [
+    ("all", "Все"),
+    ("arcade", "Аркада"),
+    ("strategy", "Рогалики"),
+    ("cards", "Карты"),
+    ("tables", "Столы"),
+    ("crypto", "Крипто"),
+]
+
+# (slug, category, glyph, color256, title, desc)
 GAME_CHOICES = [
-    ("cyber-runner", "◆", 51, "Cyber Runner", "TrueColor спринт, трамплины ▲, Fever-комбо · [Space]×2 [↓]"),
-    ("geometry-dash", "■", 226, "Geometry Dash", "Неоновый куб, 3D-платформы, орбы ◎, бит · [Space]"),
-    ("katana-zero", "»", 201, "Katana ZERO", "Катаны, отбивание пуль, Chronos-фильтр · [Space/↓]"),
-    ("space-blaster", "▲", 208, "Space Blaster", "Шутер, Нова-луч, апгрейды [W]/[S], Босс · [←/→ Space]"),
-    ("vampire-shell", "@", 141, "Vampire Shell", "Horde Survivor: цепная молния, орбитали, Shockwave · [WASD]"),
-    ("crash-ascent", "↗", 82, "Crash // Ascent", "Braille-ракета, Provably Fair HMAC-SHA256 · [Space] Out"),
-    ("mines-depth", "◈", 49, "Mines // Depth", "5×5 кристаллы/мины, живой множитель и шанс · [Space/c]"),
-    ("tty-buckshot", "✕", 196, "TTY Buckshot", "Русская рулетка vs AI Дилер + Лупа/Пиво/Пила · [←→ Space]"),
-    ("blackjack", "♠", 220, "Blackjack 21", "6-колодный шуз, карты, Hi-Lo Count & Heat · [Space/↓/→]"),
-    ("degen-tick", "▊", 46, "Degen Tick x1000", "Свечи Jump-Diffusion, x1000 LONG/SHORT, LIQ · [↑/↓ Space]"),
-    ("none", "─", 244, "Без игры", "Только быстрая многопоточная загрузка и прогресс"),
+    # --- Аркада & Экшн (7) ---
+    ("cyber-runner", "arcade", "◆", 51, "Cyber Runner", "TrueColor спринт, трамплины ▲, Fever-комбо · [Space]×2 [↓]"),
+    ("geometry-dash", "arcade", "■", 226, "Geometry Dash", "Неоновый куб, 3D-платформы, орбы ◎, бит · [Space]"),
+    ("katana-zero", "arcade", "»", 201, "Katana ZERO", "Катаны, отбивание пуль, Chronos-фильтр · [Space/↓]"),
+    ("space-blaster", "arcade", "▲", 208, "Space Blaster", "Шутер, Нова-луч, апгрейды [W]/[S], Босс · [←/→ Space]"),
+    ("vampire-shell", "arcade", "@", 141, "Vampire Shell", "Horde Survivor: молния, орбитали, Shockwave · [WASD Space]"),
+    ("typerunner-kinetic", "arcade", "✦", 51, "Typerunner // Kinetic", "Ритм-буллетхелл Ikaruga: CYAN/CRIMSON полярность · [Space]"),
+    ("sigkill-rootkit", "arcade", "#", 82, "SIGKILL // ROOTKIT", "Взлом сети: пайпы nice/dd под WATCHDOG и Cron · [←→ Space]"),
+    # --- Рогалики & Стратегии (6) ---
+    ("depth-000", "strategy", "≈", 44, "DEPTH://000", "Физический рогалик: метан, вода, взрывы и сонар · [WASD Space]"),
+    ("cargo-and-rust", "strategy", "◈", 214, "Cargo & Rust", "Отсеки корабля, O2, вакуум-тушение и арбитраж · [←→ Space]"),
+    ("chrono-diff", "strategy", "⌥", 87, "CHRONO-DIFF", "Git-петля времени: клоны-фантомы и CONFLICT · [WASD Space]"),
+    ("bureau-of-ash", "strategy", "?", 220, "The Bureau of Ash", "Нуар-детектив: ломай алиби, пульс NPC 72→135 BPM · [Space]"),
+    ("autowar-cell", "strategy", "◎", 118, "AUTOWAR // CELL", "Рой клеток: Фаланга, Вирус, Митоз на арене · [←→ Space]"),
+    ("ashen-colony", "strategy", "▓", 208, "ASHEN_COLONY", "Теплокарта бункера -45°C, генератор и законы · [↑↓←→ Space]"),
+    # --- Карты & Рогалик-Казино (8) ---
+    ("blackjack", "cards", "♠", 220, "Blackjack 21", "6-колодный шуз, карты, Hi-Lo Count & Heat · [Space/↓/→]"),
+    ("texas-holdem", "cards", "♥", 196, "Texas Hold'em NLH", "Техасский Холдем vs адаптивный AI Shark · [Space/↑/→/↓]"),
+    ("baccarat", "cards", "♦", 214, "Baccarat Punto Banco", "Правила 3-й карты, Card Squeeze и табло Big Road · [Space]"),
+    ("video-poker", "cards", "♣", 51, "Video Poker 9/6 JoB", "5 карт с HOLD, подсказка EV и Double-Up · [←→ ↑ Space]"),
+    ("three-card-poker", "cards", "♠", 207, "Three Card Poker", "Q-High дилер, Straight > Flush, Pair Plus 40:1 · [Space/↓]"),
+    ("seka-ochko", "cards", "♥", 203, "Сека / Очко 21", "36 карт, Золотое Очко (A+A=22) и Свара · [Space/↓/c]"),
+    ("symbolic-debt", "cards", "▣", 226, "Symbolic Debt", "Слот-декбилдер 5×4: Ключ+Сундук, Кот+Молоко · [Space/←→]"),
+    ("devils-ante", "cards", "★", 201, "Devil's Ante", "Рогалик-покер: Chips × Mult и комбо Джокеров · [←→ ↑ Space]"),
+    # --- Столы & Кости (6) ---
+    ("roulette", "tables", "◉", 196, "European Roulette", "Честное EU-колесо, La Partage 50% на 0, Voisins · [←→ Space]"),
+    ("craps", "tables", "▪", 82, "Casino Craps", "Come-Out/Point, Pass Line и 0% HE Free Odds · [←→ ↑ Space]"),
+    ("sic-bo", "tables", "▫", 214, "Sic Bo 3-Dice", "3 кости: Small/Big, Any Triple 30:1, Double · [←→ Space]"),
+    ("crazy-tty", "tables", "✧", 201, "Crazy TTY Wheel", "Колесо 54 сектора + Top Slot 2x..25x и бонусы · [←→ Space]"),
+    ("liars-dice", "tables", "◈", 51, "Liar's Dice (Perudo)", "Блеф на костях vs байесовский AI, Palifico · [↑↓←→ Space/c]"),
+    ("farkle-zonk", "tables", "✦", 226, "Farkle // Zonk", "6 костей: комбо, Hot Dice и риск Zonk до 5000 · [Space/c]"),
+    # --- Крипто & Тотализатор (10) ---
+    ("crash-ascent", "crypto", "↗", 82, "Crash // Ascent", "Braille-ракета, Provably Fair HMAC-SHA256 · [Space] Out"),
+    ("mines-depth", "crypto", "◈", 49, "Mines // Depth", "5×5 кристаллы/мины, живой множитель и шанс · [Space/c]"),
+    ("tty-buckshot", "crypto", "✕", 196, "TTY Buckshot", "Русская рулетка vs AI Дилер + Лупа/Пиво/Пила · [←→ Space]"),
+    ("degen-tick", "crypto", "▊", 46, "Degen Tick x1000", "Свечи Jump-Diffusion, x1000 LONG/SHORT, LIQ · [↑/↓ Space]"),
+    ("plinko", "crypto", "●", 220, "Plinko Pyramid", "Provably Fair пирамида пинов, мульти-шары, 99% RTP · [Space]"),
+    ("dice-limbo", "crypto", "%", 51, "Dice // Limbo Lab", "Roll Under + бэктестер Мартингейла 10K [c] · [←→ Space]"),
+    ("tower-keno", "crypto", "▲", 118, "Tower Climb", "Башня этажей 3×1 ловушка, рост (3/2)^k · [←→ Space/c]"),
+    ("turbo-roach", "crypto", "»", 208, "Turbo Roach Bets", "Pari-Mutuel бега 5 дорожек, лужи, живые кэфы · [↑↓ Space]"),
+    ("tty-arena", "crypto", "✕", 201, "TTY Gladiator Arena", "Ставки на AI-гладиаторов с вигом и HP-барами · [←→ Space]"),
+    ("scratch-tty", "crypto", "▓", 250, "Scratch TTY", "Скретч-карты 3×3: стирай фольгу, Match-3 джекпот · [Space/c]"),
+    # --- Без игры ---
+    ("none", "all", "─", 244, "Без игры", "Только быстрая многопоточная загрузка и прогресс"),
 ]
 
 THEME_CHOICES = [
@@ -433,10 +476,19 @@ def probe_range_target(url):
         untrack_proc(p)
 
 
+_GAME_CLASS_CACHE = {}
+
+
 def load_selected_game_module(slug, manifest, alt_manifest, width, height, sfx):
-    """Fetches ONLY the chosen ~6 KB game module on demand and verifies SHA-256 before loading."""
+    """Fetches ONLY the chosen game module on demand, verifies SHA-256, and caches its class."""
     if slug == "none" or not manifest:
         return None
+    cached_cls = _GAME_CLASS_CACHE.get(slug)
+    if cached_cls is not None:
+        try:
+            return cached_cls(width, height, sfx)
+        except Exception:
+            pass
     asset_name = f"game-{slug}.py"
     expected = (manifest.get("assets") or {}).get(asset_name, {}).get("sha256", "")
     bases = [manifest["base"]] + ([alt_manifest["base"]] if alt_manifest and alt_manifest["base"] != manifest["base"] else [])
@@ -461,6 +513,7 @@ def load_selected_game_module(slug, manifest, alt_manifest, width, height, sfx):
             exec(compile(code, asset_name, "exec"), ns)
             cls = ns.get("Game")
             if cls is not None:
+                _GAME_CLASS_CACHE[slug] = cls
                 return cls(width, height, sfx)
         except Exception:
             return None
@@ -747,9 +800,10 @@ def main():
             pass
 
     try:
-        cols = os.get_terminal_size(tty_fd).columns if use_tui else 80
+        ts = os.get_terminal_size(tty_fd) if use_tui else os.terminal_size((80, 24))
+        cols, rows_term = ts.columns, ts.lines
     except OSError:
-        cols = 80
+        cols, rows_term = 80, 24
     if cols < 52:
         use_tui = False
         if tty_fd is not None:
@@ -757,9 +811,10 @@ def main():
             tty_fd = None
 
     use_color = use_tui and not NO_COLOR
-    box_w = min(max(56, cols - 2), 92)
+    box_w = min(max(60, cols - 2), 116)
     inner_w = box_w - 4
-    game_h = 7
+    # Dynamic big arcade viewport: up to 20 rows tall on spacious terminals, gracefully scales to 7 on tiny ones!
+    game_h = min(max(7, rows_term - 12), 20)
 
     try:
         username = getpass.getuser() or os.environ.get("USER") or "user"
@@ -803,18 +858,37 @@ def main():
                 break
 
     drawn_lines = [0]
+    in_alt_screen = [False]
+
+    def enter_alt_screen():
+        if use_tui and not in_alt_screen[0]:
+            in_alt_screen[0] = True
+            write_tty("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
+            drawn_lines[0] = 0
+
+    def leave_alt_screen():
+        if use_tui and in_alt_screen[0]:
+            in_alt_screen[0] = False
+            write_tty("\x1b[?1049l")
+            drawn_lines[0] = 0
 
     def flush_lines(lines):
         buf = ["\x1b[?2026h"]
-        if drawn_lines[0] > 0:
-            buf.append(f"\x1b[{drawn_lines[0]}A\r")
-        for ln in lines:
-            buf.append(ln + "\x1b[K\n")
-        if len(lines) < drawn_lines[0]:
-            extra = drawn_lines[0] - len(lines)
-            for _ in range(extra):
-                buf.append("\x1b[K\n")
-            buf.append(f"\x1b[{extra}A")
+        if in_alt_screen[0]:
+            buf.append("\x1b[H")
+            for ln in lines:
+                buf.append(ln + "\x1b[K\n")
+            buf.append("\x1b[J")
+        else:
+            if drawn_lines[0] > 0:
+                buf.append(f"\x1b[{drawn_lines[0]}A\r")
+            for ln in lines:
+                buf.append(ln + "\x1b[K\n")
+            if len(lines) < drawn_lines[0]:
+                extra = drawn_lines[0] - len(lines)
+                for _ in range(extra):
+                    buf.append("\x1b[K\n")
+                buf.append(f"\x1b[{extra}A")
         buf.append("\x1b[?2026l")
         write_tty("".join(buf))
         drawn_lines[0] = len(lines)
@@ -870,6 +944,8 @@ def main():
                 buf = buf[1:]
                 if b0 in (b"\r", b"\n"):
                     events.append("enter")
+                elif b0 == b"\t":
+                    events.append("tab")
                 elif b0 == b" ":
                     events.append("space")
                 elif b0 in (b"w", b"W", b"k", b"K"):
@@ -884,6 +960,8 @@ def main():
                     events.append("action")
                 elif b0 in (b"x", b"X", b"c", b"C"):
                     events.append("slow")
+                elif b0 in (b"g", b"G"):
+                    events.append("games")
                 elif b0 in (b"m", b"M"):
                     events.append("mute")
                 elif b0 in (b"q", b"Q"):
@@ -968,6 +1046,7 @@ def main():
         "streams": 0,
         "game_obj": None,
         "game_loaded": False,
+        "loading_slug": "",
     }
     dl_lock = threading.Lock()
 
@@ -975,7 +1054,7 @@ def main():
         if use_tui:
             orig_termios = termios.tcgetattr(tty_fd)
             tty.setcbreak(tty_fd)
-            write_tty("\x1b[?25l")
+            enter_alt_screen()
 
             # --- WIZARD STEP 1: Greeting + Target Selection ---
             if INSTALL_MODE_ARG == "ask" and DESKTOP_ASSET:
@@ -1008,21 +1087,113 @@ def main():
                 else:
                     want_cli, want_desktop = True, False
 
-            # --- WIZARD STEP 2: On-Demand Mini-Game Selection ---
-            game_menu_items = [(g, col, n, d) for _s, g, col, n, d in GAME_CHOICES]
-            gpick = run_menu(
-                lambda: " SRV Installer · Во что поиграем пока идёт загрузка? ",
-                [
-                    ("  Подгрузится только выбранная игра (~18 KB) — лишнее не качается!", 250, False),
-                    ("  Выбери игру на время установки:", 246, False),
-                ],
-                game_menu_items,
-                lambda: f"  [↑/↓] выбор · [Enter] старт · [m] звук: {'ВКЛ' if sfx.enabled else 'ВЫКЛ'}",
-                default_idx=0,
-            )
-            if interrupted[0] or gpick is None:
+            # --- WIZARD STEP 2: Categorized Scrollable On-Demand Arcade Picker (37 games!) ---
+            def run_game_picker():
+                cat_idx = 0
+                sel = 0
+                scroll = 0
+                win_h = 10
+                while not interrupted[0]:
+                    cat_key = GAME_CATEGORIES[cat_idx][0]
+                    filtered = [
+                        g for g in GAME_CHOICES
+                        if cat_key == "all" or g[1] == cat_key or g[0] == "none"
+                    ]
+                    if sel >= len(filtered):
+                        sel = 0
+                    if sel < scroll:
+                        scroll = sel
+                    elif sel >= scroll + win_h:
+                        scroll = sel - win_h + 1
+                    scroll = max(0, min(scroll, max(0, len(filtered) - win_h)))
+
+                    rows = []
+                    # Category tab bar
+                    tab_styled = "  "
+                    tab_plain = 2
+                    for ci, (ck, cname) in enumerate(GAME_CATEGORIES):
+                        cnt = (len(GAME_CHOICES) - 1) if ck == "all" else sum(1 for g in GAME_CHOICES if g[1] == ck)
+                        tok = f"[{cname} {cnt}]" if ci == cat_idx else f" {cname} "
+                        if tab_plain + len(tok) + 1 > inner_w:
+                            break
+                        tab_styled += colorize(tok, 51 if ci == cat_idx else 244, use_color, bold=(ci == cat_idx)) + " "
+                        tab_plain += len(tok) + 1
+                    rows.append(pad_box_line(tab_styled, tab_plain, inner_w, use_color))
+                    sub = f"  Подгрузится только 1 выбранная игра (~15 KB) · всего {len(GAME_CHOICES) - 1} игр"[:inner_w]
+                    rows.append(pad_box_line(colorize(sub, 246, use_color), len(sub), inner_w, use_color))
+                    rows.append(pad_box_line(colorize("─" * inner_w, 238, use_color), inner_w, inner_w, use_color))
+
+                    vis_slice = filtered[scroll : scroll + win_h]
+                    total_n = len(filtered)
+                    for vi, (slug, _cat, glyph, g_col, name, desc) in enumerate(vis_slice):
+                        real_i = scroll + vi
+                        active = real_i == sel
+                        ptr = "▸ " if active else "  "
+                        name_pad = f"{name:<22s}"
+                        # Right-edge scrollbar glyph when list exceeds viewport
+                        sb_ch = ""
+                        if total_n > win_h:
+                            thumb_pos = int(round((scroll / max(1, total_n - win_h)) * (win_h - 1)))
+                            sb_ch = " ┃" if vi == thumb_pos else " │"
+                        max_desc = max(0, inner_w - (2 + len(glyph) + 1 + len(name_pad) + 1 + len(sb_ch)))
+                        d_txt = desc[:max_desc]
+                        pad_mid = " " * max(0, max_desc - len(d_txt))
+                        plain_len = 2 + len(glyph) + 1 + len(name_pad) + 1 + len(d_txt) + len(pad_mid) + len(sb_ch)
+                        if active:
+                            styled = (
+                                colorize(ptr, 51, use_color, bold=True)
+                                + colorize(glyph, g_col, use_color, bold=True) + " "
+                                + colorize(name_pad, 231, use_color, bold=True) + " "
+                                + colorize(d_txt, 250, use_color)
+                                + pad_mid
+                                + colorize(sb_ch, 51 if "┃" in sb_ch else 238, use_color)
+                            )
+                        else:
+                            styled = (
+                                colorize(ptr, 240, use_color)
+                                + colorize(glyph, g_col, use_color) + " "
+                                + colorize(name_pad, 248, use_color) + " "
+                                + colorize(d_txt, 242, use_color)
+                                + pad_mid
+                                + colorize(sb_ch, 51 if "┃" in sb_ch else 238, use_color)
+                            )
+                        rows.append(pad_box_line(styled, plain_len, inner_w, use_color))
+
+                    for _ in range(max(0, win_h - len(vis_slice))):
+                        rows.append(pad_box_line("", 0, inner_w, use_color))
+
+                    rows.append(pad_box_line(colorize("─" * inner_w, 238, use_color), inner_w, inner_w, use_color))
+                    foot = f"  [↑/↓] игра ({sel + 1}/{total_n}) · [←/→] категория · [Enter] старт · [m] звук: {'ВКЛ' if sfx.enabled else 'ВЫКЛ'}"[:inner_w]
+                    rows.append(pad_box_line(colorize(foot, 244, use_color), len(foot), inner_w, use_color))
+                    flush_lines(build_box_frame(" SRV Arcade · Во что поиграем пока идёт загрузка? ", rows, box_w, use_color, b_col=240, title_col=51))
+
+                    for ev in poll_events(0.08):
+                        if ev == "up":
+                            sel = (sel - 1) % total_n
+                            sfx.play("select")
+                        elif ev == "down":
+                            sel = (sel + 1) % total_n
+                            sfx.play("select")
+                        elif ev == "left":
+                            cat_idx = (cat_idx - 1) % len(GAME_CATEGORIES)
+                            sel, scroll = 0, 0
+                            sfx.play("select")
+                        elif ev == "right":
+                            cat_idx = (cat_idx + 1) % len(GAME_CATEGORIES)
+                            sel, scroll = 0, 0
+                            sfx.play("select")
+                        elif ev == "mute":
+                            sfx.enabled = not sfx.enabled
+                        elif ev in ("enter", "space"):
+                            sfx.play("coin")
+                            return filtered[sel][0]
+                        elif ev == "esc":
+                            return "none"
+                return None
+
+            chosen_game = run_game_picker()
+            if interrupted[0] or chosen_game is None:
                 sys.exit(130)
-            chosen_game = GAME_CHOICES[gpick][0]
 
         # --- STEP 3: Start Turbo Download + On-Demand Single Game Fetch ---
         def download_orchestrator():
@@ -1062,14 +1233,20 @@ def main():
                     dl_state["streams"] = sum(it.streams for it in items)
 
                 def load_game_worker():
-                    if not use_tui or chosen_game == "none":
+                    target_slug = chosen_game
+                    if not use_tui or target_slug == "none":
                         with dl_lock:
                             dl_state["game_loaded"] = True
                         return
-                    g_obj = load_selected_game_module(chosen_game, primary, alt, inner_w, game_h, sfx)
                     with dl_lock:
-                        dl_state["game_obj"] = g_obj
-                        dl_state["game_loaded"] = True
+                        if dl_state["loading_slug"] and dl_state["loading_slug"] != target_slug:
+                            return
+                        dl_state["loading_slug"] = target_slug
+                    g_obj = load_selected_game_module(target_slug, primary, alt, inner_w, game_h, sfx)
+                    with dl_lock:
+                        if dl_state["loading_slug"] == target_slug:
+                            dl_state["game_obj"] = g_obj
+                            dl_state["game_loaded"] = True
 
                 def fetch_icons():
                     if OS_NAME != "linux" or not any(it.key == "desktop" for it in items):
@@ -1147,11 +1324,131 @@ def main():
             show_game = chosen_game != "none"
             finish_requested = False
             played_win = False
+            picker_open = False
+            p_cat_idx = 0
+            p_sel = 0
+            p_scroll = 0
             t_start = time.monotonic()
             last_t = t_start
             speed_ewma = 0.0
             last_bytes = 0
             last_speed_t = t_start
+
+            def request_game_switch(new_slug):
+                nonlocal chosen_game, show_game, picker_open
+                chosen_game = new_slug
+                picker_open = False
+                if new_slug == "none":
+                    show_game = False
+                    with dl_lock:
+                        dl_state["loading_slug"] = ""
+                        dl_state["game_obj"] = None
+                        dl_state["game_loaded"] = True
+                    return
+                show_game = True
+                cached_cls = _GAME_CLASS_CACHE.get(new_slug)
+                if cached_cls is not None:
+                    try:
+                        g_new = cached_cls(inner_w, game_h, sfx)
+                        with dl_lock:
+                            dl_state["loading_slug"] = new_slug
+                            dl_state["game_obj"] = g_new
+                            dl_state["game_loaded"] = True
+                        return
+                    except Exception:
+                        pass
+                with dl_lock:
+                    dl_state["loading_slug"] = new_slug
+                    dl_state["game_obj"] = None
+                    dl_state["game_loaded"] = False
+
+                def _swap_worker(target_slug):
+                    probe_ev.wait(timeout=6.0)
+                    g_new = load_selected_game_module(
+                        target_slug,
+                        probe_state["primary"],
+                        probe_state["alt"],
+                        inner_w,
+                        game_h,
+                        sfx,
+                    )
+                    with dl_lock:
+                        if dl_state["loading_slug"] == target_slug:
+                            dl_state["game_obj"] = g_new
+                            dl_state["game_loaded"] = True
+
+                threading.Thread(target=_swap_worker, args=(new_slug,), daemon=True).start()
+
+            def build_live_picker_window(b_col):
+                nonlocal p_sel, p_scroll
+                cat_key = GAME_CATEGORIES[p_cat_idx][0]
+                filtered = [
+                    g for g in GAME_CHOICES
+                    if cat_key == "all" or g[1] == cat_key or g[0] == "none"
+                ]
+                win_h = max(6, min(game_h - 3, 14))
+                if p_sel >= len(filtered):
+                    p_sel = 0
+                if p_sel < p_scroll:
+                    p_scroll = p_sel
+                elif p_sel >= p_scroll + win_h:
+                    p_scroll = p_sel - win_h + 1
+                p_scroll = max(0, min(p_scroll, max(0, len(filtered) - win_h)))
+
+                g_rows = []
+                tab_s, tab_p = "  ", 2
+                for ci, (ck, cname) in enumerate(GAME_CATEGORIES):
+                    cnt = (len(GAME_CHOICES) - 1) if ck == "all" else sum(1 for g in GAME_CHOICES if g[1] == ck)
+                    tok = f"[{cname} {cnt}]" if ci == p_cat_idx else f" {cname} "
+                    if tab_p + len(tok) + 1 > inner_w:
+                        break
+                    tab_s += colorize(tok, 51 if ci == p_cat_idx else 244, use_color, bold=(ci == p_cat_idx)) + " "
+                    tab_p += len(tok) + 1
+                g_rows.append(pad_box_line(tab_s, tab_p, inner_w, use_color, b_col))
+                g_rows.append(pad_box_line(colorize("─" * inner_w, 238, use_color), inner_w, inner_w, use_color, b_col))
+
+                vis = filtered[p_scroll : p_scroll + win_h]
+                total_n = len(filtered)
+                for vi, (slug, _cat, glyph, g_col, name, desc) in enumerate(vis):
+                    real_i = p_scroll + vi
+                    active = real_i == p_sel
+                    cur_mark = "★ " if slug == chosen_game else ("▸ " if active else "  ")
+                    name_pad = f"{name:<22s}"
+                    sb_ch = ""
+                    if total_n > win_h:
+                        tpos = int(round((p_scroll / max(1, total_n - win_h)) * (win_h - 1)))
+                        sb_ch = " ┃" if vi == tpos else " │"
+                    max_d = max(0, inner_w - (2 + len(glyph) + 1 + len(name_pad) + 1 + len(sb_ch)))
+                    d_txt = desc[:max_d]
+                    pad_m = " " * max(0, max_d - len(d_txt))
+                    plen = 2 + len(glyph) + 1 + len(name_pad) + 1 + len(d_txt) + len(pad_m) + len(sb_ch)
+                    if active:
+                        st = (
+                            colorize(cur_mark, 51, use_color, bold=True)
+                            + colorize(glyph, g_col, use_color, bold=True) + " "
+                            + colorize(name_pad, 231, use_color, bold=True) + " "
+                            + colorize(d_txt, 250, use_color)
+                            + pad_m + colorize(sb_ch, 51 if "┃" in sb_ch else 238, use_color)
+                        )
+                    else:
+                        st = (
+                            colorize(cur_mark, 220 if slug == chosen_game else 240, use_color)
+                            + colorize(glyph, g_col, use_color) + " "
+                            + colorize(name_pad, 248, use_color) + " "
+                            + colorize(d_txt, 242, use_color)
+                            + pad_m + colorize(sb_ch, 51 if "┃" in sb_ch else 238, use_color)
+                        )
+                    g_rows.append(pad_box_line(st, plen, inner_w, use_color, b_col))
+
+                for _ in range(max(0, win_h - len(vis))):
+                    g_rows.append(pad_box_line("", 0, inner_w, use_color, b_col))
+
+                foot = f"  [↑/↓] игра ({p_sel + 1}/{total_n}) · [←/→] категория · [Enter] переключить · [Tab/Esc] назад"[:inner_w]
+                g_rows.append(pad_box_line(colorize(foot, 245, use_color), len(foot), inner_w, use_color, b_col))
+                return build_box_frame(
+                    f" SRV ARCADE · Смена игры на лету ({len(GAME_CHOICES) - 1} игр · загрузка идёт в фоне!) ",
+                    g_rows, box_w, use_color, b_col=51, title_col=51
+                ), filtered
 
             def render_download_frame(final=False):
                 nonlocal speed_ewma, last_bytes, last_speed_t
@@ -1179,36 +1476,58 @@ def main():
                 spin = SPINNER[int((now - t_start) * 14) % len(SPINNER)]
                 pulse_ph = int((now - t_start) * 20)
                 ver_tag = f"v{version}" if version else "latest"
-                g_tag = f" · {game.TITLE}" if (show_game and game is not None) else ""
                 stream_txt = f" · {streams} streams" if streams else ""
-                title_plain = f" SRV {ver_tag}{g_tag} · {host_label}{stream_txt} "
 
                 if final or (is_done and not dl_state["fatal"]):
-                    b_col, t_col = 42, 42
-                elif game is not None and game.border_flash > 0:
-                    b_col, t_col = game.border_flash_col, 51
+                    dl_b_col, dl_t_col = 42, 42
                 else:
-                    b_col, t_col = 240, 51
+                    dl_b_col, dl_t_col = 240, 51
 
-                sep_line = (
-                    f"\x1b[38;5;{b_col}m├{'─' * (box_w - 2)}┤\x1b[0m"
-                    if use_color else f"├{'─' * (box_w - 2)}┤"
-                )
-                body = []
-                if show_game:
+                g_b_col = game.border_flash_col if (game is not None and game.border_flash > 0 and not picker_open) else (51 if picker_open else 240)
+                all_lines = []
+
+                # === WINDOW 1: LARGE DEDICATED ARCADE GAME WINDOW (or live switcher) ===
+                if not final and picker_open:
+                    p_frame, _ = build_live_picker_window(51)
+                    all_lines.extend(p_frame)
+                elif show_game:
+                    g_body = []
                     if game is not None:
                         for gr in game.render(use_color):
-                            body.append(pad_box_line(gr, inner_w, inner_w, use_color, b_col))
-                        body.append(sep_line)
+                            g_body.append(pad_box_line(gr, inner_w, inner_w, use_color, g_b_col))
+                        # Controls & quick hot-swap footer inside the dedicated Game Window
+                        c_left = f"{game.CONTROLS}"
+                        c_right = f"HI {game.best:04d} · [Tab] Игры ({len(GAME_CHOICES) - 1}) · [m] {'SFX' if sfx.enabled else 'MUTE'}"
+                        if len(c_left) + len(c_right) + 2 > inner_w:
+                            c_left = c_left[: max(0, inner_w - len(c_right) - 2)]
+                        c_gap = max(1, inner_w - len(c_left) - len(c_right))
+                        c_line = (
+                            colorize(c_left, 246 if game.auto_mode else 250, use_color)
+                            + (" " * c_gap)
+                            + colorize(c_right, 220 if not game.auto_mode else 45, use_color)
+                        )
+                        g_body.append(pad_box_line(c_line, len(c_left) + c_gap + len(c_right), inner_w, use_color, g_b_col))
+                        g_title = f" SRV ARCADE · {game.TITLE} ({inner_w}×{game_h}) · [Tab] Сменить игру "
                     elif not game_loaded:
-                        msg = f"{spin} Подгружаю {chosen_game} (~6 KB)..."
-                        body.append(pad_box_line(colorize(msg[:inner_w], 51, use_color), min(len(msg), inner_w), inner_w, use_color, b_col))
-                        body.append(sep_line)
+                        pad_top = max(1, (game_h - 1) // 2)
+                        for _ in range(pad_top):
+                            g_body.append(pad_box_line("", 0, inner_w, use_color, g_b_col))
+                        msg = f"  {spin} Подгружаю {chosen_game} (~18 KB, SHA-256)..."
+                        g_body.append(pad_box_line(colorize(msg[:inner_w], 51, use_color), min(len(msg), inner_w), inner_w, use_color, g_b_col))
+                        for _ in range(max(0, game_h - pad_top)):
+                            g_body.append(pad_box_line("", 0, inner_w, use_color, g_b_col))
+                        g_title = f" SRV ARCADE · {chosen_game} "
+                    else:
+                        msg = f"  Не удалось загрузить {chosen_game} — нажми [Tab] чтобы выбрать другую игру"
+                        g_body.append(pad_box_line(colorize(msg[:inner_w], 220, use_color), min(len(msg), inner_w), inner_w, use_color, g_b_col))
+                        g_title = " SRV ARCADE · [Tab] Выбрать игру "
+                    all_lines.extend(build_box_frame(g_title, g_body, box_w, use_color, b_col=g_b_col, title_col=51))
 
-                # Numerical + Visual progress bars
+                # === WINDOW 2: SEPARATE COMPACT DOWNLOAD ENGINE WINDOW ===
+                dl_body = []
                 if not items:
                     msg = f"{spin} Поиск самого быстрого сервера (GitHub vs Fast Mirror)..."
-                    body.append(pad_box_line(colorize(msg[:inner_w], 250, use_color), min(len(msg), inner_w), inner_w, use_color, b_col))
+                    dl_body.append(pad_box_line(colorize(msg[:inner_w], 250, use_color), min(len(msg), inner_w), inner_w, use_color, dl_b_col))
                 else:
                     if len(items) > 1:
                         all_done = all(it.verified for it in items)
@@ -1223,7 +1542,7 @@ def main():
                             f"{colorize(lp, 82 if all_done else 87, use_color, bold=True)} "
                             f"{bar_s}{colorize(rp, 82 if all_done else 252, use_color)}"
                         )
-                        body.append(pad_box_line(rs, 2 + len(lp) + 1 + bw + len(rp), inner_w, use_color, b_col))
+                        dl_body.append(pad_box_line(rs, 2 + len(lp) + 1 + bw + len(rp), inner_w, use_color, dl_b_col))
 
                     for it in items:
                         got, tot = it.current_bytes(), it.total
@@ -1239,15 +1558,15 @@ def main():
                             f"{colorize(lp, 250, use_color)} "
                             f"{bar_s}{colorize(rp, 82 if it.verified else 246, use_color)}"
                         )
-                        body.append(pad_box_line(rs, 2 + len(lp) + 1 + bw + len(rp), inner_w, use_color, b_col))
+                        dl_body.append(pad_box_line(rs, 2 + len(lp) + 1 + bw + len(rp), inner_w, use_color, dl_b_col))
 
-                # Footer HUD
+                # Download footer HUD
                 dl_el = (done_at - t_start) if (is_done and done_at > t_start) else (now - t_start)
                 if (final or is_done) and not dl_state["fatal"]:
                     avg_mb = (tot_bytes / max(0.05, dl_el)) / (1024 * 1024)
-                    if not final and game is not None and not game.auto_mode:
-                        left_p = f"✓ {ver_tag} ГОТОВ ({dl_el:.1f}s) · [Enter] далее"
-                        right_p = f"HI {game.best:04d} · [m] {'SFX' if sfx.enabled else 'MUTE'}"
+                    if not final and (picker_open or (game is not None and not game.auto_mode)):
+                        left_p = f"✓ {ver_tag} ГОТОВ ({dl_el:.1f}s) · [Enter] далее · [Tab] сменить игру"
+                        right_p = f"HI {game.best:04d}" if game else "SHA-256 OK"
                     else:
                         left_p = f"✓ Установлен {ver_tag} за {dl_el:.1f}s ({avg_mb:.1f} MB/s)"
                         right_p = f"BEST {game.best:04d}" if (game is not None and game.ever_played) else "SHA-256 OK"
@@ -1255,24 +1574,23 @@ def main():
                         left_p = left_p[: max(0, inner_w - len(right_p) - 1)]
                     gap = max(1, inner_w - len(left_p) - len(right_p))
                     hs = colorize(left_p, 82, use_color, bold=True) + (" " * gap) + colorize(right_p, 220 if (game and game.ever_played) else 82, use_color)
-                    body.append(pad_box_line(hs, len(left_p) + gap + len(right_p), inner_w, use_color, b_col))
+                    dl_body.append(pad_box_line(hs, len(left_p) + gap + len(right_p), inner_w, use_color, dl_b_col))
                 else:
                     spd_mb = speed_ewma / (1024 * 1024)
                     rem_b = max(0, tot_bytes - cur_bytes)
                     eta_s = (rem_b / speed_ewma) if speed_ewma > 1024 and tot_bytes > 0 else 0.0
                     eta_txt = f"ETA {eta_s:.0f}s" if eta_s >= 1.0 else ("ETA <1s" if spd_mb > 0.1 else "...")
                     left_p = f"» {spd_mb:4.1f} MB/s · {eta_txt}" if spd_mb > 0.05 else f"» {phase}..."
-                    if show_game and game is not None:
-                        right_p = game.CONTROLS if game.auto_mode else f"HI {game.best:04d} · {game.CONTROLS}"
-                    else:
-                        right_p = "SHA-256 · Turbo Mode"
+                    right_p = "[Tab/g] Сменить игру · [q] Скрыть/показать игру" if show_game else "[Tab/g] Открыть SRV Arcade (37 игр)"
                     if len(left_p) + len(right_p) + 2 > inner_w:
                         right_p = right_p[: max(0, inner_w - len(left_p) - 2)]
                     gap = max(1, inner_w - len(left_p) - len(right_p))
-                    hs = colorize(left_p, 45, use_color) + (" " * gap) + colorize(right_p, 220 if (game and not game.auto_mode) else 245, use_color)
-                    body.append(pad_box_line(hs, len(left_p) + gap + len(right_p), inner_w, use_color, b_col))
+                    hs = colorize(left_p, 45, use_color) + (" " * gap) + colorize(right_p, 245, use_color)
+                    dl_body.append(pad_box_line(hs, len(left_p) + gap + len(right_p), inner_w, use_color, dl_b_col))
 
-                flush_lines(build_box_frame(title_plain, body, box_w, use_color, b_col=b_col, title_col=t_col))
+                dl_title = f" Загрузка SRV {ver_tag} · {host_label}{stream_txt} "
+                all_lines.extend(build_box_frame(dl_title, dl_body, box_w, use_color, b_col=dl_b_col, title_col=dl_t_col))
+                flush_lines(all_lines)
 
             frame_dt = 1.0 / 30.0
             while not interrupted[0]:
@@ -1284,9 +1602,9 @@ def main():
                 if is_done and not dl_state["fatal"] and not played_win:
                     played_win = True
                     sfx.play("win")
-                if show_game and game is not None:
+                if show_game and not picker_open and game is not None:
                     game.step(dt, download_done=is_done)
-                if is_done:
+                if is_done and not picker_open:
                     if (
                         dl_state["fatal"]
                         or game is None
@@ -1294,7 +1612,7 @@ def main():
                         or game.auto_mode
                         or finish_requested
                         or (game.crashed_after_done and game.crash_timer <= 0.02)
-                        or (t0 - max(dl_state["done_at"], game.last_input_t) >= 3.5)
+                        or (t0 - max(dl_state["done_at"], game.last_input_t) >= 4.0)
                     ):
                         break
                 render_download_frame(final=False)
@@ -1302,6 +1620,35 @@ def main():
                 for ev in poll_events(max(0.005, rem)):
                     if ev == "mute":
                         sfx.enabled = not sfx.enabled
+                    elif picker_open:
+                        cat_key = GAME_CATEGORIES[p_cat_idx][0]
+                        filtered = [
+                            g for g in GAME_CHOICES
+                            if cat_key == "all" or g[1] == cat_key or g[0] == "none"
+                        ]
+                        if ev == "up":
+                            p_sel = (p_sel - 1) % len(filtered)
+                            sfx.play("select")
+                        elif ev == "down":
+                            p_sel = (p_sel + 1) % len(filtered)
+                            sfx.play("select")
+                        elif ev == "left":
+                            p_cat_idx = (p_cat_idx - 1) % len(GAME_CATEGORIES)
+                            p_sel, p_scroll = 0, 0
+                            sfx.play("select")
+                        elif ev == "right":
+                            p_cat_idx = (p_cat_idx + 1) % len(GAME_CATEGORIES)
+                            p_sel, p_scroll = 0, 0
+                            sfx.play("select")
+                        elif ev in ("enter", "space"):
+                            sfx.play("coin")
+                            request_game_switch(filtered[p_sel][0])
+                        elif ev in ("esc", "tab", "games"):
+                            picker_open = False
+                            sfx.play("select")
+                    elif ev in ("tab", "games"):
+                        picker_open = True
+                        sfx.play("select")
                     elif ev in ("enter", "esc"):
                         if is_done:
                             finish_requested = True
@@ -1384,7 +1731,8 @@ def main():
                         if running_desktop_pids:
                             restart_old_desktop = True
 
-            # --- FINAL CULTURED UNICODE RECEIPT CARD ---
+            # --- FINAL CULTURED UNICODE RECEIPT CARD (printed on normal screen so it stays in scrollback!) ---
+            leave_alt_screen()
             if not interrupted[0] and not dl_state["fatal"]:
                 ver_tag = f"v{dl_state['version']}" if dl_state["version"] else "latest"
                 dl_el = max(0.1, dl_state["done_at"] - t_start)
@@ -1439,6 +1787,7 @@ def main():
                 flush_lines(build_box_frame(f" ✓ SRV {ver_tag} установлен · {ts_now} ", receipt, box_w, use_color, b_col=42, title_col=42))
     finally:
         if use_tui:
+            leave_alt_screen()
             write_tty("\x1b[?25h")
             if orig_termios is not None:
                 try:
