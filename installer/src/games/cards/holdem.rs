@@ -8,10 +8,11 @@ use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_help_card, draw_start_card, draw_top_stats, fmt_num, ActionBtn,
 };
-use crate::engine::{lerp_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
+use crate::engine::{lerp_rgb, rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::cards::{
-    card_row_layout, draw_anim_card, draw_card_slot, draw_felt_backdrop, draw_result_banner,
-    draw_shoe, eval_best_of, felt_colors, play_bottom_row, AnimCard, FeltStyle, PokerCat,
+    card_row_layout, card_row_span, draw_anim_card, draw_card_slot, draw_felt_backdrop,
+    draw_hand_glow, draw_result_banner, draw_shoe, draw_table_arc_hd, eval_best_of, felt_colors,
+    play_bottom_row, AnimCard, EvalHand, FeltStyle, PokerCat,
 };
 use crate::term::Key;
 
@@ -211,14 +212,14 @@ impl HoldemGame {
         if self.hero_stack == 0 || self.ai_stack == 0 {
             self.phase = Phase::Runout;
             self.timer = 0.45;
-            self.ai_status = "Ва-банк с блайндов!".into();
+            self.ai_status = "ВА-БАНК!".into();
         } else if self.hero_is_dealer {
             self.phase = Phase::PlayerTurn;
-            self.ai_status = "Поставил Большой Блайнд (50 ₽)".into();
+            self.ai_status = "ББ 50 ₽".into();
         } else {
             self.phase = Phase::AiTurn;
             self.timer = 0.42;
-            self.ai_status = "Думает на префлопе...".into();
+            self.ai_status = "ДУМАЕТ...".into();
         }
     }
 
@@ -316,7 +317,7 @@ impl HoldemGame {
                 self.hero_stack += self.pot;
                 self.best_stack = self.best_stack.max(self.hero_stack);
                 self.hands_won += 1;
-                self.ai_status = "Соперник: ФОЛД!".into();
+                self.ai_status = "ПАС".into();
                 self.banner_title = format!("✓ СОПЕРНИК СБРОСИЛ! +{} ₽", fmt_num(self.pot));
                 self.banner_sub = "Ты забрал банк уверенным давлением!".into();
                 self.banner_col = self.theme.good;
@@ -343,18 +344,18 @@ impl HoldemGame {
             self.raises_this_street += 1;
             self.ai_acted = true;
             self.hero_acted = false;
-            self.ai_status = format!("Соперник: РЕЙЗ +{} ₽!", fmt_num(add));
+            self.ai_status = format!("РЕЙЗ +{} ₽", fmt_num(add));
             sfx.play(SfxKind::Chip);
         } else if to_call > 0 {
             self.ai_stack -= to_call;
             self.ai_street_bet += to_call;
             self.pot += to_call;
             self.ai_acted = true;
-            self.ai_status = format!("Соперник: КОЛЛ {} ₽", fmt_num(to_call));
+            self.ai_status = format!("КОЛЛ {} ₽", fmt_num(to_call));
             sfx.play(SfxKind::Chip);
         } else {
             self.ai_acted = true;
-            self.ai_status = "Соперник: ЧЕК".into();
+            self.ai_status = "ЧЕК".into();
             sfx.play(SfxKind::Select);
         }
 
@@ -493,10 +494,24 @@ impl HoldemGame {
         self.phase = Phase::RoundEnd;
     }
 
-    fn current_hero_hand_ru(&self) -> String {
+    fn current_hero_eval(&self) -> EvalHand {
         let mut all: Vec<Card> = self.hero.iter().map(|c| c.card).collect();
         all.extend(self.board.iter().map(|c| c.card));
-        eval_best_of(&all).label_ru
+        eval_best_of(&all)
+    }
+
+    fn ai_speech_accent(&self) -> Rgb {
+        if self.ai_status.starts_with("РЕЙЗ") || self.ai_status.starts_with("ВА-БАНК") {
+            rgb(238, 92, 106)
+        } else if self.ai_status.starts_with("КОЛЛ") || self.ai_status.starts_with("ББ") {
+            rgb(104, 198, 246)
+        } else if self.ai_status.starts_with("ПАС") {
+            self.theme.muted
+        } else if self.ai_status.starts_with("Вскрыл") {
+            self.theme.gold
+        } else {
+            rgb(112, 218, 162)
+        }
     }
 }
 
@@ -617,10 +632,53 @@ impl Game for HoldemGame {
         draw_top_stats(canvas, th, &title, &stats, None);
         draw_shoe(canvas, th, self.deck.len());
 
-        let top_y = 2usize;
+        // --- CLEAR PHASE STEPPER STRIP (ПРЕФЛОП → ФЛОП → ТЁРН → РИВЕР) ---
+        let has_phase_strip = canvas.h >= 24 && canvas.w >= 64;
+        if has_phase_strip {
+            let stages = [
+                (Street::PreFlop, "ПРЕФЛОП"),
+                (Street::Flop, "ФЛОП"),
+                (Street::Turn, "ТЁРН"),
+                (Street::River, "РИВЕР"),
+            ];
+            let cur_ord = match self.street {
+                Street::PreFlop => 0usize,
+                Street::Flop => 1,
+                Street::Turn => 2,
+                Street::River => 3,
+                Street::Showdown => 4,
+            };
+            let mut total_w = 0usize;
+            for (i, &(_, lbl)) in stages.iter().enumerate() {
+                total_w += lbl.chars().count() + 2;
+                if i + 1 < stages.len() {
+                    total_w += 3; // " ▸ "
+                }
+            }
+            let mut sx = canvas.w.saturating_sub(total_w) / 2;
+            let sr = 1usize;
+            for (i, &(_, lbl)) in stages.iter().enumerate() {
+                let is_cur = i == cur_ord || (cur_ord == 4 && i == 3);
+                let is_done = i < cur_ord;
+                let used = if is_cur {
+                    canvas.put_pill(sx, sr, lbl, th.bg, th.gold, true)
+                } else if is_done {
+                    canvas.put_pill(sx, sr, lbl, th.good, lerp_rgb(th.panel, th.good, 0.16), false)
+                } else {
+                    canvas.put_pill(sx, sr, lbl, th.muted, lerp_rgb(th.bg, th.panel, 0.65), false)
+                };
+                sx += used;
+                if i + 1 < stages.len() {
+                    canvas.put_text(sx, sr, " ▸ ", if is_done { th.good } else { th.muted }, None, false);
+                    sx += 3;
+                }
+            }
+        }
+
+        let top_y = if has_phase_strip { 3usize } else { 2usize };
         let bot_y = play_bottom_row(canvas.h);
         let avail_h = bot_y.saturating_sub(top_y);
-        let avail_w = canvas.w.saturating_sub(8);
+        let avail_w = canvas.w.saturating_sub(10);
         let shoe_col = canvas.w.saturating_sub(14);
         let shoe_row = 3usize;
         let pill_bg = lerp_rgb(th.panel, th.bg, 0.28);
@@ -638,22 +696,26 @@ impl Game for HoldemGame {
             avail_h.saturating_sub(opp_ch + 6)
         };
         let (cw, ch) = pick_card_size(avail_w, (remain_h / 2).max(5), 5);
-        let gap = if cw >= 15 { 3 } else if cw >= 11 { 2 } else { 1 };
+        let gap = if cw >= 15 { 4 } else if cw >= 11 { 2 } else { 1 };
 
-        // --- OPPONENT ZONE ---
-        let d_tag = if !self.hero_is_dealer { " [D]" } else { "" };
-        let opp_lbl = format!(
-            " АКУЛА ВИКТОР{} · {} ₽ · {} ",
-            d_tag,
-            fmt_num(self.ai_stack),
-            self.ai_status
-        );
-        let ox = canvas.w.saturating_sub(opp_lbl.chars().count() + 2) / 2;
-        canvas.put_pill(ox, top_y, &opp_lbl, th.text, pill_bg, true);
+        // --- OPPONENT ZONE + SPEECH ACTION PILL ---
+        let d_tag = if !self.hero_is_dealer { " ◉D" } else { "" };
+        let opp_name = format!(" АКУЛА ВИКТОР{} · {} ₽ ", d_tag, fmt_num(self.ai_stack));
+        let speech_txt = format!("💬 {}", self.ai_status);
+        let speech_col = self.ai_speech_accent();
+        let combined_opp_w = opp_name.chars().count() + 2 + 2 + speech_txt.chars().count() + 2;
+        if combined_opp_w + 4 <= canvas.w {
+            let ox = canvas.w.saturating_sub(combined_opp_w) / 2;
+            let u = canvas.put_pill(ox, top_y, &opp_name, th.text, pill_bg, true);
+            canvas.put_pill(ox + u + 2, top_y, &speech_txt, th.bg, speech_col, true);
+        } else {
+            let full = format!(" АКУЛА ВИКТОР{} · {} ₽ · {} ", d_tag, fmt_num(self.ai_stack), self.ai_status);
+            let ox = canvas.w.saturating_sub(full.chars().count() + 2) / 2;
+            canvas.put_pill(ox, top_y, &full, th.text, pill_bg, true);
+        }
 
         let board_lbl_r;
         if compact_opp {
-            // Compact clean inline opponent card chips on tiny 24-row terminals
             let opp_r = top_y + 1;
             let mut txt = String::new();
             for ac in &self.ai {
@@ -667,22 +729,28 @@ impl Game for HoldemGame {
             board_lbl_r = opp_r + 2;
         } else {
             let opp_card_r = top_y + 1;
-            let (os, ostep) = card_row_layout(4, avail_w, opp_cw, 2, self.ai.len());
+            let (os, ostep) = card_row_layout(5, avail_w, opp_cw, 2, self.ai.len());
+            if self.phase == Phase::AiTurn {
+                draw_hand_glow(canvas, os, opp_card_r, card_row_span(self.ai.len(), opp_cw, ostep), opp_ch, speech_col, 0.18);
+            }
             for (i, &ac) in self.ai.iter().enumerate() {
                 draw_anim_card(canvas, os + i * ostep, opp_card_r, shoe_col, shoe_row, opp_cw, opp_ch, ac, None);
             }
             board_lbl_r = opp_card_r + opp_ch + 1;
         }
 
-        // --- CENTER COMMUNITY CARDS (5 HUGE SLOTS) ---
-        let pot_lbl = format!(" СТОЛ · {}  ·  БАНК: {} ₽ ", self.street.label_ru(), fmt_num(self.pot));
-        let pot_x = canvas.w.saturating_sub(pot_lbl.chars().count() + 2) / 2;
-        canvas.put_pill(pot_x, board_lbl_r, &pot_lbl, th.gold, pill_bg, true);
-
+        // --- CENTER COMMUNITY CARDS + CENTRAL POT CHIP PILE ---
         let board_r = board_lbl_r + 1;
-        let (bs, bstep) = card_row_layout(4, avail_w, cw, gap, 5);
+        draw_table_arc_hd(canvas, board_r + ch / 2, th.gold, felt_c);
+
+        let pot_lbl = format!(" БАНК: {} ₽  ·  {} ", fmt_num(self.pot), self.street.label_ru());
+        let pot_x = canvas.w.saturating_sub(pot_lbl.chars().count() + 2) / 2;
+        canvas.radial_glow_hd((canvas.hdw / 2) as i32, (board_lbl_r * 2 + 1) as i32, 34, 4, th.gold, 0.16);
+        canvas.put_pill(pot_x, board_lbl_r, &pot_lbl, th.gold, lerp_rgb(th.panel, th.gold, 0.16), true);
+
+        let (bs, bstep) = card_row_layout(5, avail_w, cw, gap, 5);
         let slot_fill = lerp_rgb(felt_e, felt_c, 0.35);
-        let slot_bdr = lerp_rgb(felt_c, th.border, 0.45);
+        let slot_bdr = lerp_rgb(felt_c, th.gold, 0.32);
         for i in 0..5 {
             let cx = bs + i * bstep;
             if let Some(&ac) = self.board.get(i) {
@@ -697,28 +765,49 @@ impl Game for HoldemGame {
             }
         }
 
-        // Optional 3D chip stack neatly beside pot on wide screens
-        if canvas.w >= 130 && avail_h >= 30 {
-            draw_chip_stack_px(
-                canvas,
-                14,
-                ((board_r + ch / 2) * 2) as i32,
-                self.pot,
-                &format!("{} ₽", fmt_num(self.pot)),
-            );
-        }
-
-        // --- HERO HOLE CARDS + LIVE RUSSIAN HAND RANK BADGE ---
+        // Prominent 3D HD pot chip pile neatly in center felt (either right below board or flanking pot!)
         let hero_card_r = bot_y.saturating_sub(ch).max(board_r + ch + 2);
         let hero_lbl_r = hero_card_r.saturating_sub(1);
-        let rank_ru = self.current_hero_hand_ru();
-        let hd_tag = if self.hero_is_dealer { " [D]" } else { "" };
-        let hero_lbl = format!(" ТВОЯ РУКА{} · {} ", hd_tag, rank_ru);
-        let hx = canvas.w.saturating_sub(hero_lbl.chars().count() + 2) / 2;
-        canvas.put_pill(hx, hero_lbl_r, &hero_lbl, th.gold, lerp_rgb(th.panel, th.gold, 0.14), true);
+        let center_gap = hero_lbl_r.saturating_sub(board_r + ch);
+        if self.phase != Phase::RoundEnd {
+            if center_gap >= 4 {
+                let chip_r = board_r + ch + center_gap / 2;
+                canvas.radial_glow_hd((canvas.hdw / 2) as i32, (chip_r * 2) as i32, 28, 6, th.gold, 0.18);
+                draw_chip_stack_px(
+                    canvas,
+                    (canvas.w / 2) as i32 - 4,
+                    (chip_r * 2) as i32,
+                    self.pot,
+                    &format!("БАНК: {} ₽", fmt_num(self.pot)),
+                );
+            } else if bs >= 20 && avail_h >= 28 {
+                let chip_cx = (bs / 2).max(9) as i32;
+                let chip_py = ((board_r + ch / 2) * 2) as i32;
+                canvas.radial_glow_hd(chip_cx * 2 + 10, chip_py, 24, 8, th.gold, 0.16);
+                draw_chip_stack_px(canvas, chip_cx, chip_py, self.pot, &format!("{} ₽", fmt_num(self.pot)));
+            }
+        }
 
-        let (hs, hstep) = card_row_layout(4, avail_w, cw, gap + 1, self.hero.len());
-        let hi = if self.phase == Phase::PlayerTurn { Some(th.accent) } else { None };
+        // --- HERO HOLE CARDS + LIVE RUSSIAN BEST-HAND EVALUATOR BADGE ---
+        let hero_ev = self.current_hero_eval();
+        let hd_tag = if self.hero_is_dealer { " ◉D" } else { "" };
+        let hero_lbl = format!(" У ВАС{}: {} ", hd_tag, hero_ev.label_ru);
+        let rank_col = match hero_ev.cat {
+            PokerCat::HighCard => th.accent2,
+            PokerCat::OnePair => th.good,
+            _ => th.gold,
+        };
+        let rank_bg = lerp_rgb(th.panel, rank_col, 0.20);
+        let hx = canvas.w.saturating_sub(hero_lbl.chars().count() + 2) / 2;
+        canvas.put_pill(hx, hero_lbl_r, &hero_lbl, rank_col, rank_bg, true);
+
+        let (hs, hstep) = card_row_layout(5, avail_w, cw, gap + 2, self.hero.len());
+        let h_span = card_row_span(self.hero.len(), cw, hstep);
+        if self.phase == Phase::PlayerTurn {
+            let pulse = 0.18 + 0.06 * (self.t * 3.5).sin().abs();
+            draw_hand_glow(canvas, hs, hero_card_r, h_span, ch, th.gold, pulse);
+        }
+        let hi = if self.phase == Phase::PlayerTurn { Some(th.gold) } else { None };
         for (i, &ac) in self.hero.iter().enumerate() {
             draw_anim_card(canvas, hs + i * hstep, hero_card_r, shoe_col, shoe_row, cw, ch, ac, hi);
         }

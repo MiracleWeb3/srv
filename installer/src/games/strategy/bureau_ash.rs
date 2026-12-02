@@ -1,25 +1,26 @@
-//! The Bureau of Ash — Noir detective interrogation!
-//! MASSIVE scaled 48x36px animated suspect portrait (blinking eyes, sweat drops, nervous eyebrow
-//! twitch, rising cigarette smoke), live scrolling pixel ECG heartbeat monitor (72->138 BPM on lies),
-//! 3 clear Russian clue dossier cards & interrogation tactics [↑/↓] + [←/→/1-3] + [Space]!
+//! The Bureau of Ash — 32/64-bit HD Noir Detective Interrogation!
+//! True chiaroscuro HD suspect portrait (`draw_hd_noir_portrait` with blinking eyes, sweat drops,
+//! fedora, curling cigarette smoke), razor-sharp glowing `aa_line_hd` phosphor ECG polygraph
+//! oscilloscope, structured case dossier & timeline, stress meter, alibi contradiction highlights,
+//! stamped verdict feedback, and 6 rich multi-stage Russian noir cases!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
+use crate::engine::hd::{draw_hd_noir_portrait, HD_OUTLINE};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
-    draw_action_buttons, draw_bar_px, draw_gameover_card, draw_help_card, draw_here_marker,
-    draw_start_card, draw_top_stats, draw_turn_banner, fmt_num, ActionBtn,
+    draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
+    draw_top_stats, draw_turn_banner, fmt_num, ActionBtn,
 };
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
-use crate::games::strategy::{wrap_text, Stage};
+use crate::games::strategy::{draw_bar_hd, wrap_text, Stage};
 use crate::term::Key;
 
-const PORT_W: usize = 48;
-const PORT_H: usize = 36;
-const ECG_LEN: usize = 128;
+const ECG_LEN: usize = 160;
 
 #[derive(Clone, Copy)]
 struct ClueSpec {
+    tag: &'static str,
     title: &'static str,
     detail: &'static str,
     probe_reply: &'static str,
@@ -35,34 +36,51 @@ struct AlibiStage {
 
 #[derive(Clone, Copy)]
 struct CaseSpec {
+    code: &'static str,
     suspect: &'static str,
+    role: &'static str,
     case_title: &'static str,
-    style: u8, // 0..4 distinct 48x36 portrait wardrobe/features
+    location: &'static str,
+    crime_time: &'static str,
+    timeline: [&'static str; 3],
+    style: usize,
     stages: [AlibiStage; 2],
 }
 
 const CASES: &[CaseSpec] = &[
     CaseSpec {
+        code: "ДЕЛО №01-ДК",
         suspect: "Виктор Кроу",
-        case_title: "Дело №1 · Кража в доке №4",
+        role: "Контрабандист, завсегдатай портовых доков",
+        case_title: "Кража в доке №4",
+        location: "Северный порт, склад №4",
+        crime_time: "02:15 ночи",
+        timeline: [
+            "01:10 — замечен в баре «Якорь»",
+            "02:14 — проход через ворота дока",
+            "02:25 — взлом сейфа на складе №4",
+        ],
         style: 0,
         stages: [
             AlibiStage {
                 statement: "«Я всю ночь играл в карты в баре «Якорь» и к порту даже не подходил!»",
                 clues: [
                     ClueSpec {
+                        tag: "ДОКУМЕНТ",
                         title: "Чек из порта 02:14",
                         detail: "Пропуск на ворота дока №4, оплачен картой Кроу в 02:14.",
                         probe_reply: "«Э-э... это старый чек! Мало ли кто взял мою карту!»",
                         is_lie_key: true,
                     },
                     ClueSpec {
+                        tag: "ПРЕДМЕТ",
                         title: "Колода карт",
                         detail: "Обычная колода из бара без единого отпечатка Кроу.",
                         probe_reply: "«Ну да, обычные карты. Я в ту ночь крупно выиграл.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "ВЕЩДОК",
                         title: "Сухой зонт",
                         detail: "Чёрный зонт из прихожей, купленный неделю назад.",
                         probe_reply: "«Я редко ношу зонт. К делу это вообще не относится.»",
@@ -75,18 +93,21 @@ const CASES: &[CaseSpec] = &[
                 statement: "«У меня даже нет ключей от склада №4 — я стоял снаружи у ворот!»",
                 clues: [
                     ClueSpec {
+                        tag: "КВИТАНЦИЯ",
                         title: "Квитанция стоянки",
                         detail: "Счёт за парковку грузовика в прошлом месяце.",
                         probe_reply: "«Я честно плачу за стоянку. Проверьте бухгалтерию.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "УЛИКА",
                         title: "Пепел кубинской сигары",
                         detail: "Редкий пепел найден прямо у взломанного сейфа внутри склада.",
                         probe_reply: "«Кхм... мало ли кто в городе курит гаванские сигары!..»",
                         is_lie_key: true,
                     },
                     ClueSpec {
+                        tag: "АРХИВ",
                         title: "Расписание парома",
                         detail: "Утренний рейс в 06:30 отошёл без единой задержки.",
                         probe_reply: "«Паромы ходят по часам, детектив. И что с того?»",
@@ -98,26 +119,38 @@ const CASES: &[CaseSpec] = &[
         ],
     },
     CaseSpec {
+        code: "ДЕЛО №02-ЯД",
         suspect: "Елена Варга",
-        case_title: "Дело №2 · Яд в бокале на приёме",
+        role: "Графиня, бывшая партнёрша дома барона",
+        case_title: "Яд в бокале на приёме",
+        location: "Зеркальный зал особняка",
+        crime_time: "22:08 вечера",
+        timeline: [
+            "21:40 — барон поднимает тост на балу",
+            "22:00 — финальный вальс в зале",
+            "22:08 — барон теряет сознание у стола",
+        ],
         style: 1,
         stages: [
             AlibiStage {
                 statement: "«Я не подходила к бокалу барона — весь вечер стояла у сцены с оркестром!»",
                 clues: [
                     ClueSpec {
+                        tag: "БУМАГА",
                         title: "Афиша концерта",
                         detail: "Программа бала: финальный вальс завершился в 22:00.",
                         probe_reply: "«Именно! Скрипач подтвердит, я слушала вальс.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "ХИМИЯ",
                         title: "Алая помада на фужере",
                         detail: "Редкий оттенок «Кармин №9» на краю отравленного бокала.",
                         probe_reply: "«Вздор!.. Это... это совпадение! Половина дам носит алый!»",
                         is_lie_key: true,
                     },
                     ClueSpec {
+                        tag: "ВЕЩДОК",
                         title: "Перчатки дворецкого",
                         detail: "Чистые белые хлопковые перчатки без следов яда.",
                         probe_reply: "«Слуги здесь ни при чём, ищите настоящего убийцу.»",
@@ -130,18 +163,21 @@ const CASES: &[CaseSpec] = &[
                 statement: "«Я просто пригубила вино! Откуда у меня вообще мог взяться цианид?!»",
                 clues: [
                     ClueSpec {
+                        tag: "ОБЫСК",
                         title: "Флакон в ридикюле",
                         detail: "Спрятанный пузырёк с запахом горького миндаля в её сумочке.",
                         probe_reply: "«Не трогайте мою сумку!.. Это... это мои духи из Вены!»",
                         is_lie_key: true,
                     },
                     ClueSpec {
+                        tag: "ДОКУМЕНТ",
                         title: "Приглашение на бал",
                         detail: "Именной золотой билет на имя графини Варги.",
                         probe_reply: "«Барон сам пригласил меня на этот приём.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "ПРЕДМЕТ",
                         title: "Сломанная брошь",
                         detail: "Застёжка погнулась ещё на прошлой неделе.",
                         probe_reply: "«Я отдала её в починку только сегодня утром.»",
@@ -153,26 +189,38 @@ const CASES: &[CaseSpec] = &[
         ],
     },
     CaseSpec {
+        code: "ДЕЛО №03-ПЖ",
         suspect: "Артур Блейк",
-        case_title: "Дело №3 · Поджог архива Бюро",
+        role: "Старший архивариус Бюро Пепла",
+        case_title: "Поджог архива Бюро",
+        location: "Подвал Бюро, сектор «С»",
+        crime_time: "01:30 ночи",
+        timeline: [
+            "01:15 — охрана уходит на обход крыши",
+            "01:22 — турникет фиксирует вход в подвал",
+            "01:30 — срабатывает пожарная тревога",
+        ],
         style: 2,
         stages: [
             AlibiStage {
                 statement: "«В 01:30, когда вспыхнул архив, я крепко спал дома за три квартала!»",
                 clues: [
                     ClueSpec {
+                        tag: "ЖУРНАЛ",
                         title: "Пропуск в подвал 01:22",
                         detail: "Журнал турникета записал вход Блейка за 8 минут до пожара.",
                         probe_reply: "«Сбой электроники!.. Я не заходил в подвал ночью!»",
                         is_lie_key: true,
                     },
                     ClueSpec {
+                        tag: "ПРЕССА",
                         title: "Газета за вторник",
                         detail: "Свежий выпуск с прогнозом сильного дождя.",
                         probe_reply: "«Да, ливень шёл всю ночь. Самое время спать дома.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "ПРЕДМЕТ",
                         title: "Карманные часы",
                         detail: "Старые часы остановились ещё в 18:00.",
                         probe_reply: "«Пора сменить пружину, они давно не ходят.»",
@@ -185,18 +233,21 @@ const CASES: &[CaseSpec] = &[
                 statement: "«Огонь вспыхнул сам от гнилой проводки — я еле успел выбежать!»",
                 clues: [
                     ClueSpec {
+                        tag: "ЧЕРТЁЖ",
                         title: "Схема вентиляции",
                         detail: "Обычный инженерный чертёж подвала без правок.",
                         probe_reply: "«Вентиляция там старая, вот дым и пошёл быстро.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "АРХИВ",
                         title: "Обгоревшая опись",
                         detail: "Несколько страниц инвентаризации обуглены по краям.",
                         probe_reply: "«Жаль бумаги, конечно. Хорошо, что никто не погиб.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "ОЧАГ",
                         title: "Зажигалка «А.Б.»",
                         detail: "Серебряная зажигалка найдена у канистры керосина в очаге огня.",
                         probe_reply: "«Я... я потерял её месяц назад! Кто-то подбросил!»",
@@ -208,26 +259,38 @@ const CASES: &[CaseSpec] = &[
         ],
     },
     CaseSpec {
+        code: "ДЕЛО №04-КР",
         suspect: "Марко Сильва",
-        case_title: "Дело №4 · Исчезнувший курьер",
+        role: "Владелец импортной конторы «Сильва-Трейд»",
+        case_title: "Исчезнувший курьер",
+        location: "Офис Сильвы, 7-й этаж",
+        crime_time: "21:10 вечера",
+        timeline: [
+            "20:55 — курьер входит в холл с портфелем",
+            "21:04 — чёрное такси отъезжает пустым",
+            "21:12 — личный лифт поднимается на 7-й этаж",
+        ],
         style: 3,
         stages: [
             AlibiStage {
                 statement: "«Курьер отдал мне конверт в холле и сразу уехал на чёрном такси!»",
                 clues: [
                     ClueSpec {
+                        tag: "БИЛЕТ",
                         title: "Билет в театр",
                         detail: "Два неиспользованных билета на вечернюю оперу.",
                         probe_reply: "«Дела задержали, пришлось пропустить спектакль.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "ПЛЁНКА",
                         title: "Камера внутреннего двора",
                         detail: "Такси уехало пустым, а курьера увели в личный лифт Сильвы.",
                         probe_reply: "«Плёнка мутная!.. Вы не докажете, что это был он!»",
                         is_lie_key: true,
                     },
                     ClueSpec {
+                        tag: "БЫТ",
                         title: "Кофейная чашка",
                         detail: "Две чашки крепкого эспрессо в приёмной.",
                         probe_reply: "«Я пью кофе литрами, детектив. Это преступление?»",
@@ -240,18 +303,21 @@ const CASES: &[CaseSpec] = &[
                 statement: "«Курьер забрал свой портфель и спокойно вышел через чёрный ход!»",
                 clues: [
                     ClueSpec {
+                        tag: "СЕЙФ",
                         title: "Портфель за картиной",
                         detail: "Шифрованная сумка курьера с порванным ремнём в сейфе Сильвы.",
                         probe_reply: "«Вы... вы обыскали мой кабинет без ордера?!»",
                         is_lie_key: true,
                     },
                     ClueSpec {
+                        tag: "КОНТАКТ",
                         title: "Визитка адвоката",
                         detail: "Номер престижной конторы на центральном бульваре.",
                         probe_reply: "«Мой юрист скоро приедет, и этот фарс закончится.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "ЧЕК",
                         title: "Счёт за ужин",
                         detail: "Оплачен наличными в ресторане в 20:45.",
                         probe_reply: "«Отличное ризотто, рекомендую заглянуть туда.»",
@@ -263,26 +329,38 @@ const CASES: &[CaseSpec] = &[
         ],
     },
     CaseSpec {
+        code: "ДЕЛО №05-КР",
         suspect: "Инспектор Грей",
-        case_title: "Дело №5 · Крот внутри Бюро Пепла",
+        role: "Ветеран-инспектор, начальник смены Бюро",
+        case_title: "Крот внутри Бюро Пепла",
+        location: "Радиоузел штаба Бюро",
+        crime_time: "00:02 ночи",
+        timeline: [
+            "23:50 — Грей проверяет караул на этаже",
+            "00:02 — радиоперехват на волне синдиката",
+            "00:15 — срыв операции в южном квартале",
+        ],
         style: 4,
         stages: [
             AlibiStage {
                 statement: "«Двадцать лет службы! Я никогда не передавал шифры за стены Бюро!»",
                 clues: [
                     ClueSpec {
+                        tag: "СМЕНА",
                         title: "Табель дежурств",
                         detail: "Стандартное расписание смен инспекторов за май.",
                         probe_reply: "«Я всегда проверяю смены лично. Порядок прежде всего.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "ПЕРЕХВАТ",
                         title: "Шифрограмма радиоузла",
                         detail: "В полночь с личного ключа Грея ушёл сигнал на частоту синдиката.",
                         probe_reply: "«Чушь!.. Систему взломали, я не подходил к рации!»",
                         is_lie_key: true,
                     },
                     ClueSpec {
+                        tag: "НАГРАДА",
                         title: "Значок ветерана",
                         detail: "Наградной знак за безупречную выслугу лет.",
                         probe_reply: "«Заслужен кровью и бессонными ночами, коллега.»",
@@ -295,18 +373,21 @@ const CASES: &[CaseSpec] = &[
                 statement: "«У меня нет ни единого мотива работать на синдикат — я чист!»",
                 clues: [
                     ClueSpec {
+                        tag: "КВИТАНЦИЯ",
                         title: "Квитанция химчистки",
                         detail: "Серый плащ сдан в чистку в понедельник утром.",
                         probe_reply: "«Дождь и пепел портят ткань, вот и сдал.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "ФОТО",
                         title: "Фото академии 1998",
                         detail: "Выпускной снимок первого набора Бюро Пепла.",
                         probe_reply: "«Хорошие были времена... пока всё не прогнило.»",
                         is_lie_key: false,
                     },
                     ClueSpec {
+                        tag: "БАНК",
                         title: "Счёт «ПЕПЕЛ-09»",
                         detail: "Офшорный перевод 500 000$ от синдиката с личной подписью Грея.",
                         probe_reply: "«Откуда... откуда у тебя доступ к банковскому архиву?!»",
@@ -314,6 +395,76 @@ const CASES: &[CaseSpec] = &[
                     },
                 ],
                 break_reply: "«Блестяще, детектив... Бюро Пепла твоё. Надевай наручники.»",
+            },
+        ],
+    },
+    CaseSpec {
+        code: "ДЕЛО №06-ЭК",
+        suspect: "Доктор Ланц",
+        role: "Частный коллекционер антиквариата",
+        case_title: "Последний экспресс на север",
+        location: "Спальный вагон №2, купе люкс",
+        crime_time: "03:40 ночи",
+        timeline: [
+            "03:15 — поезд проходит туннель у перевала",
+            "03:40 — пропадает сапфир из купе министра",
+            "03:55 — стоп-кран сорван в тамбуре №2",
+        ],
+        style: 0,
+        stages: [
+            AlibiStage {
+                statement: "«Я не выходил из своего купе до самого рассвета — проводник подтвердит!»",
+                clues: [
+                    ClueSpec {
+                        tag: "СЛЕД",
+                        title: "Сажа на манжете плаща",
+                        detail: "Свежая угольная пыль с крыши вагона на рукаве Ланца.",
+                        probe_reply: "«Э-э... окно в коридоре было приоткрыто, вот и намело!»",
+                        is_lie_key: true,
+                    },
+                    ClueSpec {
+                        tag: "БИЛЕТ",
+                        title: "Компостер 1-го класса",
+                        detail: "Билет до северной станции, пробит при посадке.",
+                        probe_reply: "«Я всегда путешествую только первым классом.»",
+                        is_lie_key: false,
+                    },
+                    ClueSpec {
+                        tag: "ВЕЩДОК",
+                        title: "Том стихов",
+                        detail: "Закладка лежит на сотой странице, следов спешки нет.",
+                        probe_reply: "«Поэзия прекрасно усыпляет под стук колёс.»",
+                        is_lie_key: false,
+                    },
+                ],
+                break_reply: "«Хорошо, я выходил в тамбур подышать! Но купе министра было заперто!»",
+            },
+            AlibiStage {
+                statement: "«Замок в люксе швейцарский — открыть его без мастер-ключа невозможно!»",
+                clues: [
+                    ClueSpec {
+                        tag: "МЕНЮ",
+                        title: "Счёт вагона-ресторана",
+                        detail: "Чай и лимонный пирог заказаны ещё в 23:00.",
+                        probe_reply: "«Отвратительный чай, кстати, больше туда не пойду.»",
+                        is_lie_key: false,
+                    },
+                    ClueSpec {
+                        tag: "ИНСТРУМЕНТ",
+                        title: "Отмычка в трости",
+                        detail: "Полая ручка трости Ланца хранит стальной слепок мастер-ключа.",
+                        probe_reply: "«Стойте!.. Это... это антикварная часовая отвёртка!»",
+                        is_lie_key: true,
+                    },
+                    ClueSpec {
+                        tag: "СВИДЕТЕЛЬ",
+                        title: "Показания кондуктора",
+                        detail: "Кондуктор дремал в служебном купе до остановки поезда.",
+                        probe_reply: "«Вот видите — никто меня в коридоре не видел.»",
+                        is_lie_key: false,
+                    },
+                ],
+                break_reply: "«Снимаю шляпу, детектив... Сапфир в подкладке саквояжа.»",
             },
         ],
     },
@@ -329,8 +480,8 @@ enum Phase {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tactic {
-    Soft,  // Probe reaction & ECG safely (no patience loss)
-    Press, // Accuse firmly (breaks alibi if right, costs 1 patience if wrong!)
+    Soft,
+    Press,
 }
 
 struct BureauAshGame {
@@ -353,14 +504,14 @@ struct BureauAshGame {
     probed_this_stage: [bool; 3],
     used_soft_probe: bool,
 
-    // Live physiological & portrait animation state
+    // Live physiological & stamped verdict animation state
     bpm: f32,
     target_bpm: f32,
     stress_timer: f32,
-    talk_timer: f32,
     recoil_timer: f32,
-    blink_timer: f32,
-    blink_closed: f32,
+    verdict_text: String,
+    verdict_col: Rgb,
+    verdict_timer: f32,
 
     // Scrolling ECG ring buffer
     ecg: Vec<f32>,
@@ -399,24 +550,23 @@ impl BureauAshGame {
             bpm: 74.0,
             target_bpm: 74.0,
             stress_timer: 0.0,
-            talk_timer: 0.8,
             recoil_timer: 0.0,
-            blink_timer: 2.2,
-            blink_closed: 0.0,
+            verdict_text: String::new(),
+            verdict_col: THEMES[0].gold,
+            verdict_timer: 0.0,
             ecg: vec![0.0; ECG_LEN],
             ecg_head: 0,
             ecg_phase: 0.0,
             ecg_sample_acc: 0.0,
             reply_ru: String::new(),
-            status_ru: "Выбери улику [1-3 / ←→], тактику [↑/↓] и жми [Space] — следи за пульсом ЭКГ!".into(),
+            status_ru: "Выбери улику [1-3 / ←→], тактику [↑/↓] и жми [Space] — следи за осциллографом ЭКГ!".into(),
             cause_ru: String::new(),
             tip_ru: String::new(),
             particles: ParticlePool::new(),
             popups: PopupManager::new(),
         };
-        // Pre-fill ECG with calm baseline waveform so Start screen already has a crisp heartbeat!
         for _ in 0..ECG_LEN {
-            g.advance_ecg_sample(1.0 / 32.0);
+            g.advance_ecg_sample(1.0 / 40.0);
         }
         g.reply_ru = CASES[0].stages[0].statement.into();
         g
@@ -436,12 +586,13 @@ impl BureauAshGame {
         self.bpm = 74.0;
         self.target_bpm = 74.0;
         self.stress_timer = 0.0;
-        self.talk_timer = 1.2;
         self.recoil_timer = 0.0;
+        self.verdict_text.clear();
+        self.verdict_timer = 0.0;
         self.particles.clear();
         self.popups.clear();
         self.reply_ru = CASES[0].stages[0].statement.into();
-        self.status_ru = "Допрос начат! Проверь улики [МЯГКО] ради ЭКГ или сразу сломай ложь [ДАВИТЬ]!".into();
+        self.status_ru = "Допрос начат! Проверь улики [МЯГКО] по ЭКГ или сразу сломай ложь [ДАВИТЬ]!".into();
     }
 
     fn current_case(&self) -> &'static CaseSpec {
@@ -452,26 +603,30 @@ impl BureauAshGame {
         &self.current_case().stages[self.stage_idx.min(1)]
     }
 
+    fn stress_frac(&self) -> f32 {
+        ((self.bpm - 70.0) / 72.0).clamp(0.0, 1.0)
+    }
+
+    fn set_verdict(&mut self, text: impl Into<String>, col: Rgb, dur: f32) {
+        self.verdict_text = text.into();
+        self.verdict_col = col;
+        self.verdict_timer = dur;
+    }
+
     fn advance_ecg_sample(&mut self, dt_step: f32) {
         let beats_per_sec = (self.bpm / 60.0).clamp(0.8, 3.0);
         self.ecg_phase = (self.ecg_phase + beats_per_sec * dt_step) % 1.0;
         let p = self.ecg_phase;
-        // Authentic P-QRS-T cardiac complex!
         let v = if (0.10..0.18).contains(&p) {
-            // P wave
             ((p - 0.10) / 0.08 * std::f32::consts::PI).sin() * 0.18
         } else if (0.22..0.25).contains(&p) {
-            // Q dip
-            -((p - 0.22) / 0.03) * 0.22
+            -((p - 0.22) / 0.03) * 0.24
         } else if (0.25..0.30).contains(&p) {
-            // Sharp tall R peak (taller when pulse spikes!)
-            let amp = 0.82 + ((self.bpm - 72.0) / 90.0).clamp(0.0, 0.35);
+            let amp = 0.84 + ((self.bpm - 72.0) / 85.0).clamp(0.0, 0.38);
             ((p - 0.25) / 0.05 * std::f32::consts::PI).sin() * amp
         } else if (0.30..0.34).contains(&p) {
-            // S trough
-            -((p - 0.30) / 0.04 * std::f32::consts::PI).sin() * 0.36
+            -((p - 0.30) / 0.04 * std::f32::consts::PI).sin() * 0.38
         } else if (0.44..0.58).contains(&p) {
-            // T wave
             ((p - 0.44) / 0.14 * std::f32::consts::PI).sin() * 0.28
         } else {
             0.0
@@ -483,7 +638,6 @@ impl BureauAshGame {
     fn execute_interrogation(&mut self, sfx: &mut Sfx) {
         let stage = self.current_stage();
         let clue = &stage.clues[self.selected_clue];
-        self.talk_timer = 1.6;
 
         match self.tactic {
             Tactic::Soft => {
@@ -491,9 +645,9 @@ impl BureauAshGame {
                 self.used_soft_probe = true;
                 self.reply_ru = clue.probe_reply.into();
                 if clue.is_lie_key {
-                    // Dramatic lie spike 72 -> 136..140 BPM!
-                    self.target_bpm = self.rng.range_f32(134.0, 141.0);
+                    self.target_bpm = self.rng.range_f32(134.0, 142.0);
                     self.stress_timer = 5.5;
+                    self.set_verdict("СКАЧОК ЭКГ · ПРОТИВОРЕЧИЕ!", self.th.bad, 4.0);
                     sfx.play(SfxKind::Laser);
                     self.popups.push(
                         (self.w as f32) * 0.72,
@@ -509,6 +663,7 @@ impl BureauAshGame {
                 } else {
                     self.target_bpm = self.rng.range_f32(71.0, 77.0);
                     self.stress_timer = 1.2;
+                    self.set_verdict("ПУЛЬС РОВНЫЙ · АЛИБИ ЧИСТО", self.th.good, 2.5);
                     sfx.play(SfxKind::Card);
                     self.popups.push(
                         (self.w as f32) * 0.72,
@@ -525,7 +680,6 @@ impl BureauAshGame {
             }
             Tactic::Press => {
                 if clue.is_lie_key {
-                    // Alibi shattered!
                     let bonus = if self.used_soft_probe { 300 } else { 480 };
                     self.score += bonus;
                     self.best = self.best.max(self.score);
@@ -537,7 +691,7 @@ impl BureauAshGame {
                         &mut self.rng,
                         (self.w as f32) * 0.24,
                         (self.h as f32) * 0.7,
-                        18,
+                        20,
                         28.0,
                         self.th.gold,
                         self.th.bad,
@@ -557,6 +711,7 @@ impl BureauAshGame {
                         self.probed_this_stage = [false; 3];
                         self.used_soft_probe = false;
                         self.tactic = Tactic::Soft;
+                        self.set_verdict("АЛИБИ 1 СЛОМАНО!", self.th.gold, 3.2);
                         let next_st = self.current_stage();
                         self.reply_ru = format!("{}  {}", stage.break_reply, next_st.statement);
                         self.status_ru = "Алиби треснуло (1/2)! Добей второе противоречие и выбей признание!".into();
@@ -570,6 +725,7 @@ impl BureauAshGame {
                         self.patience = (self.patience + 1).min(3);
                         self.target_bpm = 74.0;
                         self.stress_timer = 0.0;
+                        self.set_verdict("ДЕЛО ЗАКРЫТО · ПРИЗНАНИЕ!", self.th.good, 3.5);
                         let nc = self.current_case();
                         self.reply_ru = nc.stages[0].statement.into();
                         self.status_ru = format!(
@@ -577,17 +733,18 @@ impl BureauAshGame {
                             nc.suspect, nc.case_title
                         );
                     } else {
-                        self.score += 600;
+                        self.score += 700;
                         self.best = self.best.max(self.score);
+                        self.set_verdict("ВСЕ ДЕЛА РАСКРЫТЫ!", self.th.gold, 5.0);
                         self.phase = Phase::Victory;
-                        self.cause_ru = "Все 5 дел Бюро Пепла раскрыты, крот обезврежен!".into();
-                        self.tip_ru = "Высший класс сыска! Нажми [Space], чтобы пройти допросы без единой подсказки ЭКГ.".into();
+                        self.cause_ru = "Все 6 дел Бюро Пепла раскрыты, преступники обезврежены!".into();
+                        self.tip_ru = "Высший класс сыска! Нажми [Space], чтобы пройти допросы без подсказок ЭКГ.".into();
                     }
                 } else {
-                    // Wrong accusation costs 1 patience!
                     self.patience -= 1;
                     self.target_bpm = 70.0;
                     self.stress_timer = 0.0;
+                    self.set_verdict("ЛОЖНОЕ ОБВИНЕНИЕ · -1 ДОВЕРИЕ", self.th.bad, 3.2);
                     sfx.play(SfxKind::Crash);
                     self.popups.push(
                         (self.w as f32) * 0.50,
@@ -618,326 +775,88 @@ impl BureauAshGame {
         }
     }
 
-    /// Renders a rich 48x36 noir chiaroscuro pixel portrait into an offscreen buffer,
-    /// then blits it smoothly scaled into the target screen pixel rectangle!
-    fn render_suspect_portrait(&self, canvas: &mut PixelCanvas, dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32) {
-        let mut buf = [rgb(14, 14, 18); PORT_W * PORT_H];
-        let set = |b: &mut [Rgb; PORT_W * PORT_H], x: i32, y: i32, c: Rgb| {
-            if x >= 0 && y >= 0 && (x as usize) < PORT_W && (y as usize) < PORT_H {
-                b[y as usize * PORT_W + x as usize] = c;
-            }
-        };
-        let fill = |b: &mut [Rgb; PORT_W * PORT_H], x0: i32, y0: i32, w: i32, h: i32, c: Rgb| {
-            for yy in y0..(y0 + h) {
-                for xx in x0..(x0 + w) {
-                    set(b, xx, yy, c);
-                }
-            }
-        };
-
-        let style = self.current_case().style;
-        let stressed = self.bpm > 102.0;
-        let panic = self.bpm > 124.0;
-        let recoil_dx = if self.recoil_timer > 0.0 {
-            ((self.recoil_timer * 28.0).sin() * 2.0).round() as i32
-        } else {
-            0
-        };
-
-        // 1. Noir interrogation wall with warm overhead lamp cone & venetian blind light slats
-        for y in 0..PORT_H as i32 {
-            for x in 0..PORT_W as i32 {
-                let dx = (x - 16) as f32 / 30.0;
-                let dy = (y - 4) as f32 / 36.0;
-                let lamp = (1.0 - (dx * dx * 1.4 + dy * dy * 0.8).sqrt()).clamp(0.0, 1.0);
-                let blind = if (y % 5) < 2 && x < 20 { 0.14 } else { 0.0 };
-                let base = lerp_rgb(rgb(14, 15, 20), rgb(44, 38, 32), (lamp * 0.72 + blind).clamp(0.0, 1.0));
-                set(&mut buf, x, y, base);
-            }
-        }
-
-        let cx = 24 + recoil_dx;
-
-        // 2. Trenchcoat shoulders & wardrobe per suspect
-        let coat_dark = match style {
-            0 => rgb(36, 32, 30),
-            1 => rgb(52, 24, 34),
-            2 => rgb(34, 38, 44),
-            3 => rgb(28, 30, 42),
-            _ => rgb(32, 34, 38),
-        };
-        let coat_lit = lerp_rgb(coat_dark, rgb(124, 108, 86), 0.38);
-        for y in 26..36 {
-            let half = 12 + (y - 26) * 2;
-            for x in (cx - half)..=(cx + half) {
-                let side_col = if x < cx - 2 { coat_lit } else { coat_dark };
-                set(&mut buf, x, y, side_col);
-            }
-        }
-        // Shirt V-neck & tie / bowtie / scarf
-        for y in 26..36 {
-            let v_w = (34 - y).max(1) / 3 + 1;
-            fill(&mut buf, cx - v_w, y, v_w * 2 + 1, 1, rgb(214, 206, 192));
-        }
-        if style == 3 {
-            // Bowtie
-            fill(&mut buf, cx - 3, 28, 7, 2, rgb(186, 62, 74));
-            set(&mut buf, cx, 28, rgb(236, 190, 96));
-        } else if style == 1 {
-            // Pearl necklace & fur collar
-            fill(&mut buf, cx - 10, 26, 21, 2, rgb(164, 144, 126));
-            for px in (-4..=4).step_by(2) {
-                set(&mut buf, cx + px, 28, rgb(242, 236, 224));
-            }
-        } else {
-            // Classic noir tie
-            let tie = if style == 4 { rgb(176, 56, 68) } else { rgb(72, 60, 56) };
-            fill(&mut buf, cx - 1, 28, 3, 8, tie);
-        }
-
-        // 3. Neck & sculpted 3-tone noir face
-        let skin_lit = rgb(214, 182, 152);
-        let skin_mid = rgb(176, 144, 118);
-        let skin_sh = rgb(118, 92, 76);
-        fill(&mut buf, cx - 3, 23, 7, 5, skin_sh);
-        fill(&mut buf, cx - 3, 23, 3, 5, skin_mid);
-
-        // Head oval (y = 8..24, width ~16..18)
-        for y in 8..25 {
-            let ny = (y as f32 - 16.0) / 8.8;
-            let hw = ((1.0 - ny * ny).max(0.0).sqrt() * 8.6).round() as i32;
-            for x in (cx - hw)..=(cx + hw) {
-                // Chiaroscuro left-lit, right-shadowed face
-                let c = if x < cx - 2 {
-                    skin_lit
-                } else if x < cx + 3 {
-                    skin_mid
-                } else {
-                    skin_sh
-                };
-                set(&mut buf, x, y, c);
-            }
-        }
-        // Subtle nose bridge & cheek shadow
-        fill(&mut buf, cx, 14, 2, 5, skin_sh);
-        set(&mut buf, cx - 1, 18, skin_lit);
-        // Ears
-        fill(&mut buf, cx - 9, 15, 2, 4, skin_mid);
-        fill(&mut buf, cx + 8, 15, 2, 4, skin_sh);
-
-        // Optional scar on Suspect 2 (Arthur Blake)
-        if style == 2 {
-            set(&mut buf, cx + 3, 17, rgb(168, 76, 78));
-            set(&mut buf, cx + 4, 18, rgb(168, 76, 78));
-            set(&mut buf, cx + 5, 19, rgb(168, 76, 78));
-        }
-
-        // 4. Hat / Hair silhouette
-        match style {
-            0 => {
-                // Classic Noir Fedora!
-                fill(&mut buf, cx - 14, 10, 29, 2, rgb(42, 38, 36));
-                fill(&mut buf, cx - 14, 10, 14, 1, rgb(84, 76, 68));
-                fill(&mut buf, cx - 9, 4, 19, 6, rgb(48, 44, 42));
-                fill(&mut buf, cx - 9, 8, 19, 2, rgb(172, 134, 68)); // Hat band
-                fill(&mut buf, cx - 9, 4, 8, 4, rgb(76, 68, 62));
-            }
-            1 => {
-                // Noir Beret + wavy dark hair
-                fill(&mut buf, cx - 10, 10, 3, 14, rgb(32, 24, 28));
-                fill(&mut buf, cx + 8, 10, 3, 14, rgb(24, 18, 22));
-                fill(&mut buf, cx - 11, 5, 20, 5, rgb(124, 44, 58));
-                fill(&mut buf, cx - 10, 6, 9, 2, rgb(168, 68, 82));
-            }
-            2 => {
-                // Swept silver-grey hair
-                fill(&mut buf, cx - 9, 6, 19, 5, rgb(104, 108, 118));
-                fill(&mut buf, cx - 8, 7, 10, 2, rgb(146, 152, 162));
-            }
-            3 => {
-                // Slick dark hair + neat mustache
-                fill(&mut buf, cx - 9, 6, 19, 5, rgb(24, 26, 36));
-                fill(&mut buf, cx - 5, 7, 8, 1, rgb(66, 74, 96));
-                fill(&mut buf, cx - 4, 20, 9, 1, rgb(30, 28, 34));
-            }
-            _ => {
-                // Inspector Grey: high collar + iron grey hair
-                fill(&mut buf, cx - 9, 6, 19, 5, rgb(84, 88, 98));
-                fill(&mut buf, cx - 12, 23, 5, 6, rgb(52, 56, 64));
-                fill(&mut buf, cx + 8, 23, 5, 6, rgb(34, 38, 44));
-            }
-        }
-
-        // 5. Animated Eyebrows (nervous twitch when lying/stressed!)
-        let brow_col = rgb(36, 30, 28);
-        let twitch = if stressed && ((self.t * 9.0).sin() > 0.45) { -1 } else { 0 };
-        fill(&mut buf, cx - 6, 13 + twitch, 5, 1, brow_col);
-        fill(&mut buf, cx + 2, 13, 5, 1, brow_col);
-
-        // 6. Animated Blinking & Darting Eyes!
-        let blink = self.blink_closed > 0.0;
-        let pupil_shift = if panic {
-            ((self.t * 4.2).sin().round()) as i32
-        } else if stressed {
-            if (self.t * 1.8).sin() > 0.3 { 1 } else { 0 }
-        } else {
-            0
-        };
-        if blink {
-            fill(&mut buf, cx - 6, 15, 4, 1, rgb(42, 34, 30));
-            fill(&mut buf, cx + 2, 15, 4, 1, rgb(42, 34, 30));
-        } else {
-            // Sclera
-            fill(&mut buf, cx - 6, 15, 4, 2, rgb(236, 234, 226));
-            fill(&mut buf, cx + 2, 15, 4, 2, rgb(216, 212, 204));
-            // Pupils
-            let lp = (cx - 5 + pupil_shift).clamp(cx - 6, cx - 3);
-            let rp = (cx + 3 + pupil_shift).clamp(cx + 2, cx + 5);
-            fill(&mut buf, lp, 15, 2, 2, rgb(24, 28, 36));
-            fill(&mut buf, rp, 15, 2, 2, rgb(24, 28, 36));
-        }
-
-        // Round noir spectacles on Suspects 1 & 4
-        if style == 1 || style == 4 {
-            let rim = rgb(198, 174, 114);
-            for dx in -7..=-2 {
-                set(&mut buf, cx + dx, 14, rim);
-                set(&mut buf, cx + dx, 17, rim);
-            }
-            for dx in 2..=7 {
-                set(&mut buf, cx + dx, 14, rim);
-                set(&mut buf, cx + dx, 17, rim);
-            }
-            set(&mut buf, cx - 1, 15, rim);
-            set(&mut buf, cx, 15, rim);
-            set(&mut buf, cx + 1, 15, rim);
-        }
-
-        // 7. Animated Mouth (talking / tense grimace)
-        let mouth_open = self.talk_timer > 0.0 && ((self.t * 11.0).sin() > 0.0);
-        let mouth_col = if style == 1 { rgb(176, 52, 66) } else { rgb(98, 62, 58) };
-        if mouth_open {
-            fill(&mut buf, cx - 3, 21, 7, 2, rgb(44, 28, 28));
-            fill(&mut buf, cx - 2, 21, 5, 1, mouth_col);
-        } else if panic {
-            fill(&mut buf, cx - 3, 21, 7, 1, mouth_col);
-            set(&mut buf, cx - 4, 22, mouth_col);
-            set(&mut buf, cx + 4, 22, mouth_col);
-        } else {
-            fill(&mut buf, cx - 3, 21, 7, 1, mouth_col);
-        }
-
-        // 8. Animated Sweat Drops on temple when nervous / lying!
-        if stressed {
-            let drop_y = 12 + ((self.t * 4.5) as i32 % 8);
-            set(&mut buf, cx - 7, drop_y, rgb(146, 222, 246));
-            set(&mut buf, cx - 7, drop_y + 1, rgb(216, 244, 255));
-            if panic {
-                let drop2_y = 11 + (((self.t * 5.2) + 4.0) as i32 % 9);
-                set(&mut buf, cx + 6, drop2_y, rgb(146, 222, 246));
-                set(&mut buf, cx + 6, drop2_y + 1, rgb(216, 244, 255));
-            }
-        }
-
-        // 9. Cigarette ember & curling rising smoke wisps on left edge!
-        let cig_x = 8;
-        let cig_y = 32;
-        fill(&mut buf, cig_x - 4, cig_y, 5, 1, rgb(228, 224, 214));
-        let ember = if (self.t * 3.0).sin() > 0.0 { rgb(246, 124, 58) } else { rgb(198, 76, 48) };
-        set(&mut buf, cig_x + 1, cig_y, ember);
-        for s in 0..24 {
-            let sy = cig_y - 1 - s;
-            if sy < 1 {
-                break;
-            }
-            let wave = ((self.t * 2.2 - s as f32 * 0.32).sin() * (1.2 + s as f32 * 0.14)).round() as i32;
-            let sx = cig_x + 1 + wave;
-            let fade = (1.0 - s as f32 / 26.0) * 0.65;
-            if sx >= 0 && (sx as usize) < PORT_W {
-                let idx = sy as usize * PORT_W + sx as usize;
-                buf[idx] = lerp_rgb(buf[idx], rgb(188, 194, 204), fade);
-                if s > 5 && sx + 1 < PORT_W as i32 {
-                    let idx2 = sy as usize * PORT_W + (sx + 1) as usize;
-                    buf[idx2] = lerp_rgb(buf[idx2], rgb(164, 170, 182), fade * 0.55);
-                }
-            }
-        }
-
-        // Blit 48x36 portrait cleanly scaled to `(dst_x, dst_y, dst_w, dst_h)`!
-        let dw = dst_w.max(8);
-        let dh = dst_h.max(8);
-        for dy in 0..dh {
-            let sy = ((dy * PORT_H as i32) / dh).clamp(0, PORT_H as i32 - 1) as usize;
-            let row_off = sy * PORT_W;
-            for dx in 0..dw {
-                let sx = ((dx * PORT_W as i32) / dw).clamp(0, PORT_W as i32 - 1) as usize;
-                canvas.set_px(dst_x + dx, dst_y + dy, buf[row_off + sx]);
-            }
-        }
-
-        // Crisp dark-gold portrait frame
-        let frame_c = if panic { self.th.bad } else { self.th.accent };
-        canvas.stroke_rect_px(dst_x - 1, dst_y - 1, dw + 2, dh + 2, frame_c);
-    }
-
-    fn render_ecg_monitor(&self, canvas: &mut PixelCanvas, x0: i32, y0: i32, w: i32, h: i32) {
-        if w < 12 || h < 8 {
+    /// Razor-sharp glowing `aa_line_hd` phosphor CRT oscilloscope + calibrated grid + live stress gauge!
+    fn render_ecg_oscilloscope(&self, canvas: &mut PixelCanvas, x0: i32, y0: i32, w: i32, h: i32) {
+        if w < 24 || h < 10 {
             return;
         }
-        let bg = rgb(10, 18, 17);
-        let grid = rgb(20, 36, 32);
-        canvas.fill_rect_px(x0, y0, w, h, bg);
+        // Deep phosphor CRT screen backdrop
+        canvas.fill_rect_grad_v_hd(x0, y0, w, h, rgb(7, 16, 15), rgb(11, 24, 21));
 
-        // Oscilloscope grid
-        let step_x = (w / 10).max(6);
+        // Subtle CRT graticule grid (vertical + horizontal divisions + center axis)
+        let grid_col = rgb(18, 42, 36);
+        let grid_sub = rgb(14, 32, 28);
+        let step_x = (w / 12).max(10);
         let step_y = (h / 4).max(3);
         let mut gx = x0 + step_x;
-        while gx < x0 + w - 1 {
-            canvas.fill_rect_px(gx, y0 + 1, 1, h - 2, grid);
+        while gx < x0 + w - 2 {
+            canvas.fill_rect_hd(gx, y0 + 2, 1, h - 4, grid_col);
             gx += step_x;
         }
         let mut gy = y0 + step_y;
-        while gy < y0 + h - 1 {
-            canvas.fill_rect_px(x0 + 1, gy, w - 2, 1, grid);
+        while gy < y0 + h - 2 {
+            canvas.fill_rect_hd(x0 + 2, gy, w - 4, 1, grid_sub);
             gy += step_y;
         }
 
-        let trace_col = if self.bpm > 120.0 {
-            self.th.bad
-        } else if self.bpm > 96.0 {
-            self.th.warn
-        } else {
-            self.th.good
-        };
+        // Stress threshold dashed danger reference line near top
+        let thresh_y = y0 + (h * 26 / 100);
+        let mut tx = x0 + 4;
+        while tx < x0 + w - 6 {
+            canvas.fill_rect_hd(tx, thresh_y, 3, 1, rgb(92, 36, 42));
+            tx += 7;
+        }
 
-        // Plot scrolling ECG waveform smoothly across monitor width!
-        let mid_y = y0 + (h * 60 / 100);
-        let amp_y = (h as f32 * 0.42).max(3.0);
-        let plot_w = (w - 4).max(4);
-        let mut prev: Option<(i32, i32)> = None;
-        for px in 0..plot_w {
-            let sample_i = (px as usize * ECG_LEN) / plot_w as usize;
+        let trace_col = if self.bpm > 120.0 {
+            rgb(252, 86, 102)
+        } else if self.bpm > 96.0 {
+            rgb(248, 192, 78)
+        } else {
+            rgb(96, 246, 164)
+        };
+        let core_hi = lerp_rgb(trace_col, rgb(252, 255, 248), 0.55);
+
+        // Plot smooth anti-aliased phosphor ECG trace across full HD width!
+        let mid_y = y0 + (h * 62 / 100);
+        let amp_y = (h as f32 * 0.44).max(4.0);
+        let plot_w = (w - 8).max(8);
+        let samples = (plot_w / 2).clamp(28, ECG_LEN as i32);
+        let mut prev: Option<(f32, f32)> = None;
+        for i in 0..samples {
+            let frac = i as f32 / (samples - 1).max(1) as f32;
+            let sample_i = ((frac * (ECG_LEN - 1) as f32).round() as usize).min(ECG_LEN - 1);
             let ring_i = (self.ecg_head + sample_i) % ECG_LEN;
             let val = self.ecg[ring_i];
-            let sx = x0 + 2 + px;
-            let sy = (mid_y as f32 - val * amp_y).round() as i32;
-            let sy = sy.clamp(y0 + 2, y0 + h - 3);
-            let age = px as f32 / plot_w as f32;
-            let col = scale_rgb(trace_col, 0.35 + 0.65 * age);
+            let fx = (x0 + 4) as f32 + frac * (plot_w - 1) as f32;
+            let fy = (mid_y as f32 - val * amp_y).clamp((y0 + 3) as f32, (y0 + h - 5).max(y0 + 3) as f32);
+
             if let Some((lx, ly)) = prev {
-                canvas.line_px(lx, ly, sx, sy, col);
-            } else {
-                canvas.set_px(sx, sy, col);
+                let fade = 0.25 + 0.75 * frac * frac;
+                // Pass 1: Soft phosphor bloom halo slightly offset vertically
+                canvas.aa_line_hd(lx, ly - 0.8, fx, fy - 0.8, trace_col, fade * 0.40);
+                canvas.aa_line_hd(lx, ly + 0.8, fx, fy + 0.8, trace_col, fade * 0.40);
+                // Pass 2: Razor-sharp glowing core beam
+                canvas.aa_line_hd(lx, ly, fx, fy, if frac > 0.82 { core_hi } else { trace_col }, fade);
             }
-            prev = Some((sx, sy));
+            prev = Some((fx, fy));
         }
+
+        // Bright glowing CRT beam spot at leading edge!
         if let Some((lx, ly)) = prev {
-            canvas.fill_circle_px(lx, ly, 1, rgb(246, 250, 246));
+            canvas.radial_glow_hd(lx as i32, ly as i32, 14, 7, trace_col, 0.55);
+            canvas.fill_sphere_hd(lx as i32, ly as i32, 1.8, core_hi, rgb(255, 255, 255), trace_col, None);
         }
 
-        canvas.stroke_rect_px(x0, y0, w, h, if self.bpm > 120.0 { self.th.bad } else { self.th.border });
+        // Metallic CRT bezel frame
+        let bdr = if self.bpm > 120.0 {
+            self.th.bad
+        } else {
+            rgb(64, 96, 92)
+        };
+        canvas.stroke_rect_hd(x0, y0, w, h, bdr);
+        canvas.stroke_rect_hd(x0 + 1, y0 + 1, w - 2, h - 2, HD_OUTLINE);
 
-        // Crisp BPM header badge inside top of ECG frame
+        // Crisp BPM header pill inside top-left of oscilloscope + Stress Meter bar top-right!
         let hdr_row = (y0 / 2) as usize;
         let state_ru = if self.bpm > 122.0 {
             "СКАЧОК ЛЖИ!"
@@ -947,7 +866,24 @@ impl BureauAshGame {
             "СПОКОЕН"
         };
         let label = format!(" ЭКГ: ♥ {:>3.0} УД/М · {} ", self.bpm, state_ru);
-        canvas.put_pill((x0 + 2).max(0) as usize, hdr_row, &label, self.th.bg, trace_col, true);
+        canvas.put_pill((x0 / 2 + 1).max(0) as usize, hdr_row, &label, self.th.bg, trace_col, true);
+
+        // Live Stress Meter Bar tucked neatly at bottom edge of oscilloscope
+        let sbar_w = (w * 36 / 100).clamp(24, 96);
+        let sbar_x = x0 + w - sbar_w - 4;
+        let sbar_y = y0 + h - 4;
+        draw_bar_hd(
+            canvas,
+            sbar_x,
+            sbar_y,
+            sbar_w,
+            2,
+            self.stress_frac(),
+            self.th.good,
+            self.th.bad,
+            rgb(16, 28, 26),
+            None,
+        );
     }
 }
 
@@ -1031,22 +967,9 @@ impl Game for BureauAshGame {
         self.particles.step(dt);
         self.popups.step(dt);
 
-        self.talk_timer = (self.talk_timer - dt).max(0.0);
         self.recoil_timer = (self.recoil_timer - dt).max(0.0);
+        self.verdict_timer = (self.verdict_timer - dt).max(0.0);
 
-        // Natural blinking cadence (faster when stressed!)
-        self.blink_closed = (self.blink_closed - dt).max(0.0);
-        self.blink_timer -= dt;
-        if self.blink_timer <= 0.0 {
-            self.blink_closed = 0.14;
-            self.blink_timer = if self.bpm > 105.0 {
-                self.rng.range_f32(1.4, 2.5)
-            } else {
-                self.rng.range_f32(2.6, 4.4)
-            };
-        }
-
-        // Calm pulse relaxation back toward baseline after stress window
         if self.stress_timer > 0.0 {
             self.stress_timer = (self.stress_timer - dt).max(0.0);
         } else {
@@ -1054,7 +977,6 @@ impl Game for BureauAshGame {
         }
         self.bpm += (self.target_bpm - self.bpm) * (dt * 3.8).min(1.0);
 
-        // Advance scrolling ECG samples at steady 40 Hz sample rate
         self.ecg_sample_acc += dt;
         while self.ecg_sample_acc >= 0.025 {
             self.ecg_sample_acc -= 0.025;
@@ -1063,40 +985,73 @@ impl Game for BureauAshGame {
     }
 
     fn render(&self, canvas: &mut PixelCanvas) {
-        let noir_top = lerp_rgb(self.th.bg, rgb(16, 14, 18), 0.72);
-        let noir_bot = lerp_rgb(self.th.bg, rgb(10, 10, 14), 0.80);
+        let noir_top = lerp_rgb(self.th.bg, rgb(15, 13, 18), 0.78);
+        let noir_bot = lerp_rgb(self.th.bg, rgb(9, 9, 14), 0.84);
         canvas.clear_grad_v(noir_top, noir_bot);
 
         let stage = Stage::compute(canvas.w, canvas.h);
         let margin_x = (canvas.w / 32).clamp(2, 6);
         let usable_w = canvas.w.saturating_sub(margin_x * 2);
 
-        // Split vertical layout: Top (Massive Portrait + ECG + Testimony) & Bottom (3 Clue Cards)
-        let card_rows = (stage.cell_h * 27 / 100).clamp(4, 10);
+        // Vertical layout: Top (32/64-bit HD Portrait + Phosphor ECG + Structured Dossier) & Bottom (3 Evidence Cards)
+        let card_rows = (stage.cell_h * 27 / 100).clamp(5, 10);
         let cards_row0 = stage.bot_row.saturating_sub(card_rows);
-        let top_rows = cards_row0.saturating_sub(stage.top_row + 1).max(4);
+        let top_rows = cards_row0.saturating_sub(stage.top_row + 1).max(6);
 
-        // Left: MASSIVE 48x36 scaled suspect portrait!
-        let left_cols = (usable_w * 42 / 100).clamp(28, 114);
+        // Left column: 32/64-bit Chiaroscuro HD Suspect Portrait (`draw_hd_noir_portrait`)!
+        let left_cols = (usable_w * 34 / 100).clamp(24, 92);
         let right_col0 = margin_x + left_cols + 2;
-        let right_cols = usable_w.saturating_sub(left_cols + 2).max(24);
+        let right_cols = usable_w.saturating_sub(left_cols + 2).max(28);
 
-        let avail_port_w = left_cols as i32;
-        let avail_port_h = (top_rows * 2).saturating_sub(2) as i32;
-        // Preserve clean 4:3 portrait proportion while filling the left pane!
-        let scale = (avail_port_w as f32 / PORT_W as f32)
-            .min(avail_port_h as f32 / PORT_H as f32)
-            .clamp(0.55, 2.45);
-        let pw_draw = ((PORT_W as f32 * scale).round() as i32).min(avail_port_w);
-        let ph_draw = ((PORT_H as f32 * scale).round() as i32).min(avail_port_h);
-        let px_draw = margin_x as i32 + (avail_port_w - pw_draw) / 2;
-        let py_draw = stage.px_y0 + 1 + (avail_port_h - ph_draw) / 2;
-
-        self.render_suspect_portrait(canvas, px_draw, py_draw, pw_draw, ph_draw);
-
-        // Suspect nameplate directly under portrait
         let case = self.current_case();
-        let name_r = ((py_draw + ph_draw + 1) / 2).min(cards_row0 as i32 - 1).max(0) as usize;
+        let stress = self.stress_frac();
+        let recoil_hd = if self.recoil_timer > 0.0 {
+            ((self.recoil_timer * 28.0).sin() * 4.0).round() as i32
+        } else {
+            0
+        };
+
+        let port_x_hd = (margin_x * 2) as i32 + 2 + recoil_hd;
+        let port_y_hd = stage.hd_y0 + 1;
+        let port_w_hd = ((left_cols * 2) as i32 - 4).max(20);
+        let port_h_hd = ((top_rows * 2) as i32 - 4).max(18);
+
+        draw_hd_noir_portrait(
+            canvas,
+            port_x_hd,
+            port_y_hd,
+            port_w_hd,
+            port_h_hd,
+            case.style,
+            stress,
+            self.t,
+        );
+
+        // Double beveled noir brass/crimson portrait frame + overhead lamp specular rim
+        let frame_c = if self.bpm > 120.0 { self.th.bad } else { self.th.accent };
+        canvas.stroke_rect_hd(port_x_hd - 1, port_y_hd - 1, port_w_hd + 2, port_h_hd + 2, frame_c);
+        canvas.stroke_rect_hd(port_x_hd - 2, port_y_hd - 2, port_w_hd + 4, port_h_hd + 4, HD_OUTLINE);
+
+        // Case file tag pinned at top-left of portrait
+        canvas.put_pill(
+            margin_x + 2,
+            stage.top_row,
+            case.code,
+            self.th.bg,
+            rgb(198, 162, 84),
+            true,
+        );
+
+        // Dramatic stamped verdict overlay across bottom of portrait when triggered!
+        if self.verdict_timer > 0.05 && !self.verdict_text.is_empty() {
+            let stamp_r = ((port_y_hd + port_h_hd - 4) / 2).max(stage.top_row as i32 + 2) as usize;
+            let slen = self.verdict_text.chars().count() + 4;
+            let sx = margin_x + left_cols.saturating_sub(slen) / 2;
+            canvas.put_pill(sx, stamp_r, &format!(" {} ", self.verdict_text), self.th.bg, self.verdict_col, true);
+        }
+
+        // Suspect nameplate cleanly beneath portrait
+        let name_r = ((port_y_hd + port_h_hd + 1) / 2).min(cards_row0.saturating_sub(1) as i32).max(0) as usize;
         canvas.put_text_centered(
             margin_x,
             left_cols,
@@ -1107,36 +1062,47 @@ impl Game for BureauAshGame {
             true,
         );
 
-        // Right-Top: Live Scrolling Pixel ECG Heartbeat Monitor!
-        let ecg_rows = (top_rows * 44 / 100).clamp(4, 16);
-        let ecg_x = right_col0 as i32;
-        let ecg_y = stage.px_y0 + 1;
-        let ecg_w = right_cols as i32;
-        let ecg_h = (ecg_rows * 2).saturating_sub(1) as i32;
-        self.render_ecg_monitor(canvas, ecg_x, ecg_y, ecg_w, ecg_h);
+        // Right-Top: Razor-sharp `aa_line_hd` Phosphor ECG Oscilloscope!
+        let ecg_rows = (top_rows * 36 / 100).clamp(5, 13);
+        let ecg_x_hd = (right_col0 * 2) as i32;
+        let ecg_y_hd = stage.hd_y0 + 1;
+        let ecg_w_hd = (right_cols * 2) as i32;
+        let ecg_h_hd = (ecg_rows * 2).saturating_sub(1) as i32;
+        self.render_ecg_oscilloscope(canvas, ecg_x_hd, ecg_y_hd, ecg_w_hd, ecg_h_hd);
 
-        // Right-Bottom: Suspect Testimony Box + Interrogation Tactic Switcher (`[↑/↓]`)
-        let stmt_r0 = stage.top_row + ecg_rows;
-        let stmt_h = top_rows.saturating_sub(ecg_rows).max(4);
-        let panel_bg = lerp_rgb(self.th.bg2, self.th.panel, 0.75);
+        // Right-Middle: Rich Structured Dossier + Testimony (ZERO empty space!)
+        let mid_r0 = stage.top_row + ecg_rows;
+        let mid_h = top_rows.saturating_sub(ecg_rows).max(6);
+        let panel_bg = lerp_rgb(self.th.bg2, self.th.panel, 0.78);
+
+        let split_right = right_cols >= 64;
+        let (stmt_col0, stmt_w, doss_col0, doss_w) = if split_right {
+            let sw = (right_cols * 54 / 100).max(32);
+            let dw = right_cols.saturating_sub(sw + 1);
+            (right_col0, sw, right_col0 + sw + 1, dw)
+        } else {
+            (right_col0, right_cols, 0, 0)
+        };
+
+        // Panel A: Suspect Testimony + Alibi Contradiction Highlight + Interrogation Tactic Switcher
         canvas.draw_panel(
-            right_col0,
-            stmt_r0,
-            right_cols,
-            stmt_h,
+            stmt_col0,
+            mid_r0,
+            stmt_w,
+            mid_h,
             panel_bg,
-            self.th.border,
-            Some(("ПОКАЗАНИЯ ПОДОЗРЕВАЕМОГО", self.th.accent)),
+            if self.bpm > 120.0 { self.th.bad } else { self.th.border },
+            Some(("ПОКАЗАНИЯ И ТАКТИКА", self.th.accent)),
             false,
         );
 
-        let wrapped = wrap_text(&self.reply_ru, right_cols.saturating_sub(4));
-        let max_text_lines = stmt_h.saturating_sub(4).max(1);
-        for (i, line) in wrapped.iter().take(max_text_lines).enumerate() {
+        let wrapped = wrap_text(&self.reply_ru, stmt_w.saturating_sub(4));
+        let max_stmt_lines = mid_h.saturating_sub(5).max(1);
+        for (i, line) in wrapped.iter().take(max_stmt_lines).enumerate() {
             canvas.put_text_clipped(
-                right_col0 + 2,
-                stmt_r0 + 1 + i,
-                right_cols.saturating_sub(4),
+                stmt_col0 + 2,
+                mid_r0 + 1 + i,
+                stmt_w.saturating_sub(4),
                 line,
                 self.th.text,
                 Some(panel_bg),
@@ -1144,12 +1110,35 @@ impl Game for BureauAshGame {
             );
         }
 
-        // Composure progress bar + Tactic Selector inside bottom of transcript box
-        if stmt_h >= 5 {
-            let tac_r = stmt_r0 + stmt_h - 2;
+        // Highlight discovered alibi contradiction right inside testimony panel!
+        let stg = self.current_stage();
+        let found_lie = stg
+            .clues
+            .iter()
+            .enumerate()
+            .find(|&(i, c)| self.probed_this_stage[i] && c.is_lie_key);
+        if mid_h >= 7 {
+            let hint_r = mid_r0 + mid_h - 4;
+            if let Some((li, lclue)) = found_lie {
+                let alert = format!("⚡ ПРОТИВОРЕЧИЕ [{}]: {} — жми [ДАВИТЬ]!", li + 1, lclue.title);
+                canvas.put_text_clipped(stmt_col0 + 2, hint_r, stmt_w.saturating_sub(4), &alert, self.th.bad, Some(panel_bg), true);
+            } else {
+                let stress_lbl = format!(
+                    "Стресс: {:>3.0}% · Алиби: {}/2 · Доверие: {}/3",
+                    stress * 100.0,
+                    self.stage_idx + 1,
+                    self.patience
+                );
+                canvas.put_text_clipped(stmt_col0 + 2, hint_r, stmt_w.saturating_sub(4), &stress_lbl, self.th.muted, Some(panel_bg), false);
+            }
+        }
+
+        // Tactic switcher pills cleanly on bottom row of Testimony panel
+        if mid_h >= 5 {
+            let tac_r = mid_r0 + mid_h - 2;
             let soft_on = self.tactic == Tactic::Soft;
             let press_on = self.tactic == Tactic::Press;
-            let mut cx = right_col0 + 2;
+            let mut cx = stmt_col0 + 2;
             let w1 = canvas.put_pill(
                 cx,
                 tac_r,
@@ -1159,7 +1148,7 @@ impl Game for BureauAshGame {
                 soft_on,
             );
             cx += w1 + 2;
-            if cx + 16 < right_col0 + right_cols {
+            if cx + 16 < stmt_col0 + stmt_w {
                 canvas.put_pill(
                     cx,
                     tac_r,
@@ -1169,36 +1158,86 @@ impl Game for BureauAshGame {
                     press_on,
                 );
             }
-            // Tiny composure bar at top-right of panel
-            let comp_frac = if self.stage_idx == 0 { 1.0 } else { 0.5 };
-            let bw = (right_cols as i32 / 4).clamp(8, 22);
-            draw_bar_px(
-                canvas,
-                (right_col0 + right_cols) as i32 - bw - 2,
-                (stmt_r0 * 2) as i32,
-                bw,
-                1,
-                comp_frac,
-                self.th.warn,
-                self.th.bad,
-                rgb(24, 24, 30),
-            );
         }
 
-        // Bottom: 3 Clear Russian Clue Dossier Cards (`[1]`, `[2]`, `[3]`)
+        // Panel B: Structured Suspect Dossier & Case Timeline (fills the right-hand space with noir depth!)
+        if split_right && doss_w >= 24 {
+            canvas.draw_panel(
+                doss_col0,
+                mid_r0,
+                doss_w,
+                mid_h,
+                panel_bg,
+                self.th.border,
+                Some(("ДОСЬЕ И ХРОНОЛОГИЯ", self.th.gold)),
+                false,
+            );
+            let inner_dw = doss_w.saturating_sub(4);
+            let mut r = mid_r0 + 1;
+            let lim_r = mid_r0 + mid_h - 1;
+
+            if r < lim_r {
+                canvas.put_text_clipped(doss_col0 + 2, r, inner_dw, &format!("Фигурант: {}", case.suspect), self.th.gold, Some(panel_bg), true);
+                r += 1;
+            }
+            if r < lim_r {
+                canvas.put_text_clipped(doss_col0 + 2, r, inner_dw, case.role, self.th.muted, Some(panel_bg), false);
+                r += 1;
+            }
+            if r < lim_r {
+                canvas.put_text_clipped(
+                    doss_col0 + 2,
+                    r,
+                    inner_dw,
+                    &format!("Место: {} ({})", case.location, case.crime_time),
+                    self.th.accent2,
+                    Some(panel_bg),
+                    false,
+                );
+                r += 1;
+            }
+            if r + 1 < lim_r {
+                r += 1;
+                canvas.put_text_clipped(doss_col0 + 2, r, inner_dw, "ХРОНОЛОГИЯ СОБЫТИЙ:", self.th.accent, Some(panel_bg), true);
+                r += 1;
+                for (ti, ev) in case.timeline.iter().enumerate() {
+                    if r >= lim_r {
+                        break;
+                    }
+                    let col = if ti == 1 { self.th.warn } else { self.th.text };
+                    canvas.put_text_clipped(doss_col0 + 2, r, inner_dw, &format!("• {}", ev), col, Some(panel_bg), ti == 1);
+                    r += 1;
+                }
+            }
+            // Alibi progress checklist at bottom of dossier
+            if r + 1 < lim_r {
+                let al1 = if self.stage_idx >= 1 { "✓ Алиби 1 сломано" } else { "► Алиби 1 активно" };
+                let al2 = if self.stage_idx >= 1 { "► Алиби 2 активно" } else { "○ Алиби 2 закрыто" };
+                let c1 = if self.stage_idx >= 1 { self.th.good } else { self.th.warn };
+                let c2 = if self.stage_idx >= 1 { self.th.warn } else { self.th.muted };
+                canvas.put_text_clipped(doss_col0 + 2, lim_r - 2, inner_dw, al1, c1, Some(panel_bg), true);
+                canvas.put_text_clipped(doss_col0 + 2, lim_r - 1, inner_dw, al2, c2, Some(panel_bg), self.stage_idx >= 1);
+            }
+        }
+
+        // Bottom: 3 Rich Russian Clue Evidence Dossier Cards (`[1]`, `[2]`, `[3]`)
         let gap = 2usize;
         let cw = (usable_w.saturating_sub(gap * 2)) / 3;
-        let stg = self.current_stage();
         for (i, clue) in stg.clues.iter().enumerate() {
             let cx = margin_x + i * (cw + gap);
             let sel = i == self.selected_clue;
             let probed = self.probed_this_stage[i];
-            let card_bg = if sel {
+            let is_lie_exposed = probed && clue.is_lie_key;
+            let card_bg = if is_lie_exposed {
+                lerp_rgb(self.th.panel, self.th.bad, 0.16)
+            } else if sel {
                 lerp_rgb(self.th.panel, self.th.accent, 0.14)
             } else {
                 self.th.bg2
             };
-            let bdr = if sel {
+            let bdr = if is_lie_exposed {
+                self.th.bad
+            } else if sel {
                 if self.tactic == Tactic::Press { self.th.bad } else { self.th.gold }
             } else if probed {
                 self.th.accent2
@@ -1206,56 +1245,65 @@ impl Game for BureauAshGame {
                 self.th.border
             };
 
-            if sel {
+            if sel || is_lie_exposed {
                 canvas.draw_focus_panel(cx, cards_row0, cw, card_rows, card_bg, bdr);
             } else {
                 canvas.draw_panel(cx, cards_row0, cw, card_rows, card_bg, bdr, None, false);
             }
 
-            let badge = format!("{}", i + 1);
-            let used = canvas.put_pill(cx + 2, cards_row0 + 1, &badge, self.th.bg, bdr, true);
+            let used = canvas.put_pill(cx + 2, cards_row0 + 1, &format!("{}", i + 1), self.th.bg, bdr, true);
+            let tag_str = format!("[{}] {}", clue.tag, clue.title);
             canvas.put_text_clipped(
                 cx + 2 + used + 1,
                 cards_row0 + 1,
                 cw.saturating_sub(used + 5),
-                clue.title,
+                &tag_str,
                 if sel { self.th.gold } else { self.th.text },
                 Some(card_bg),
                 true,
             );
 
             let det_lines = wrap_text(clue.detail, cw.saturating_sub(4));
-            for (li, dl) in det_lines.iter().take(card_rows.saturating_sub(3)).enumerate() {
+            for (li, dl) in det_lines.iter().take(card_rows.saturating_sub(4).max(1)).enumerate() {
                 canvas.put_text_clipped(
                     cx + 2,
                     cards_row0 + 2 + li,
                     cw.saturating_sub(4),
                     dl,
-                    self.th.muted,
+                    if sel { self.th.text } else { self.th.muted },
                     Some(card_bg),
                     false,
                 );
             }
 
-            if probed && card_rows >= 5 {
-                let tag = if clue.is_lie_key { "♥ СКАЧОК ЭКГ!" } else { "♥ Спокоен" };
-                let tcol = if clue.is_lie_key { self.th.bad } else { self.th.good };
-                canvas.put_text_clipped(
-                    cx + 2,
-                    cards_row0 + card_rows - 2,
-                    cw.saturating_sub(4),
-                    tag,
-                    tcol,
-                    Some(card_bg),
-                    clue.is_lie_key,
-                );
+            if card_rows >= 5 {
+                let footer_r = cards_row0 + card_rows - 2;
+                if probed {
+                    let tag = if clue.is_lie_key {
+                        "♥ СКАЧОК ЭКГ · ПРОТИВОРЕЧИЕ!"
+                    } else {
+                        "♥ Пульс ровный · Алиби чисто"
+                    };
+                    let tcol = if clue.is_lie_key { self.th.bad } else { self.th.good };
+                    canvas.put_text_clipped(cx + 2, footer_r, cw.saturating_sub(4), tag, tcol, Some(card_bg), clue.is_lie_key);
+                } else {
+                    canvas.put_text_clipped(
+                        cx + 2,
+                        footer_r,
+                        cw.saturating_sub(4),
+                        "○ Не проверено на полиграфе",
+                        scale_rgb(self.th.muted, 0.72),
+                        Some(card_bg),
+                        false,
+                    );
+                }
             }
         }
 
         self.particles.render(canvas);
         self.popups.render(canvas);
 
-        // Top stats + live banner + action buttons
+        // Top stats + live banner + bottom action buttons
         let stats = [
             ("ДЕЛО", format!("{}/{}", self.case_idx + 1, CASES.len()), self.th.accent2),
             ("АЛИБИ", format!("{}/2", self.stage_idx + 1), self.th.warn),
@@ -1294,23 +1342,23 @@ impl Game for BureauAshGame {
                 &self.th,
                 (right_col0 + right_cols / 2).min(canvas.w.saturating_sub(4)),
                 stage.top_row,
-                "ЭКГ ПУЛЬС",
+                "ПОЛИГРАФ ЭКГ",
                 pulse,
             );
             draw_start_card(
                 canvas,
                 &self.th,
                 "BUREAU OF ASH",
-                "Раскрой 5 дел: следи за живым пульсом ЭКГ и поймай ложь на уликах!",
+                "Раскрой 6 нуарных дел: следи за полиграфом ЭКГ и ломай ложные алиби!",
                 &[
-                    ("♥", self.th.bad, "На лжи пульс скачет 72 → 138 УД/М и выступает пот"),
+                    ("♥", self.th.bad, "На лжи ЭКГ взлетает 74 → 138 УД/М и выступает пот"),
                     ("↑↓", self.th.accent2, "МЯГКО — безопасный тест ЭКГ; ДАВИТЬ — обвинение!"),
-                    ("1-3", self.th.gold, "3 карточки улик — найди противоречие в алиби"),
+                    ("1-3", self.th.gold, "Сверяй досье и хронологию с 3 уликами внизу"),
                 ],
                 &[
-                    ("←→ / 1-3", "Выбрать карточку улики из досье"),
+                    ("←→ / 1-3", "Выбрать улику из досье"),
                     ("↑ / ↓", "Переключить тактику: МЯГКО (тест) / ДАВИТЬ (удар)"),
-                    ("Space / Enter", "Задать вопрос / Предъявить улику"),
+                    ("Space / Enter", "Задать вопрос / Предъявить обвинение"),
                 ],
                 self.t,
             );
@@ -1319,7 +1367,7 @@ impl Game for BureauAshGame {
             draw_gameover_card(
                 canvas,
                 &self.th,
-                if won { "ВСЕ ДЕЛА РАСКРЫТЫ!" } else { "ДОПРОС СОРВАН" },
+                if won { "ВСЕ 6 ДЕЛ РАСКРЫТЫ!" } else { "ДОПРОС СОРВАН" },
                 &self.cause_ru,
                 &self.tip_ru,
                 &format!(
@@ -1330,7 +1378,7 @@ impl Game for BureauAshGame {
                     fmt_num(self.best)
                 ),
                 won,
-                Some((px_draw + pw_draw / 2, py_draw + ph_draw / 2)),
+                Some(((port_x_hd + port_w_hd / 2) / 2, port_y_hd + port_h_hd / 2)),
                 self.t,
             );
         }
@@ -1341,12 +1389,12 @@ impl Game for BureauAshGame {
                 &self.th,
                 "ПРАВИЛА: THE BUREAU OF ASH",
                 &[
-                    "• Прочитай показания подозреваемого и 3 карточки улик внизу.",
+                    "• Изучи показания, досье с хронологией справа и 3 карточки улик внизу.",
                     "• Выбери улику [1-3 / ←→] и переключи тактику [↑ / ↓]:",
-                    "  — [МЯГКО]: безопасная проверка. Если улика касается лжи, ЭКГ взлетит до 138!",
-                    "  — [ДАВИТЬ]: прямое обвинение! Ломает алиби, но ошибка тратит 1 сердечко.",
-                    "• За угадывание лжи сразу в режиме [ДАВИТЬ] без теста даётся +480 очков!",
-                    "• У каждого из 5 подозреваемых 2 этапа алиби. Доведи дело до признания!",
+                    "  — [МЯГКО]: безопасная проверка. На лжи осциллограф ЭКГ взлетит до 138!",
+                    "  — [ДАВИТЬ]: прямое обвинение! Ломает алиби, но промах тратит 1 сердечко.",
+                    "• Прямое обвинение без теста ЭКГ даёт бонус +480 очков!",
+                    "• Раскрой все 6 дел (по 2 этапа алиби в каждом), чтобы победить!",
                 ],
             );
         }

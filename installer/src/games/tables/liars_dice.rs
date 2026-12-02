@@ -1,59 +1,22 @@
-//! Liar's Dice / Перудо — Warm pirate tavern table vs 2 distinct AI opponents with pixel-art portraits,
-//! remaining dice cups, your 5 giant pixel dice, crystal-clear Russian bid controls & dramatic table reveal!
+//! Liar's Dice / Перудо — Atmospheric 64-bit HD dark wood pirate tavern table with warm candlelight,
+//! sculpted HD pirate portraits, stitched HD leather dice cups (`fill_poly_grad_hd`),
+//! player's 5 gleaming 3D HD dice, Wild 1s (⚀ = джокер!), crystal-clear Russian bid builder,
+//! and dramatic cup-lift reveal animation highlighting matching dice & wild 1s!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::font::draw_big_centered;
+use crate::engine::hd::HD_OUTLINE;
 use crate::engine::kits::draw_die_px;
-use crate::engine::sprite::{blit_sprite_centered, ParticlePool, PopupManager, OUTLINE_DARK};
+use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_start_card, draw_top_stats,
     draw_turn_banner, fmt_num, ActionBtn,
 };
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
-use crate::games::tables::{die_glyph, draw_signature_table, GOLD_TRIM, WOOD_RAIL};
+use crate::games::tables::{die_glyph, draw_signature_table, stage_bounds, GOLD_TRIM, WOOD_RAIL};
 use crate::term::Key;
 use std::f32::consts::PI;
-
-const PORTRAIT_PAL: &[(char, Rgb)] = &[
-    ('H', rgb(48, 34, 28)),   // dark hat / hair
-    ('G', rgb(236, 196, 94)), // gold trim / earring
-    ('S', rgb(228, 184, 146)),// warm skin
-    ('E', rgb(24, 26, 34)),   // eye / eyepatch
-    ('W', rgb(244, 240, 232)),// white highlight
-    ('B', rgb(104, 66, 44)),  // beard
-    ('R', rgb(188, 56, 68)),  // crimson bandana / coat
-    ('C', rgb(72, 124, 168)), // sea coat
-    ('M', rgb(144, 62, 118)), // plum hat
-];
-
-// Captain Vorn (bearded pirate captain with eyepatch & tricorn hat)
-const VORN_SPRITE: &[&str] = &[
-    "..HHHHHH..",
-    ".HHGGGGHH.",
-    "HHHHHHHHHH",
-    "..SSSSSS..",
-    ".SSEESWSS.",
-    "..SSSSSS..",
-    ".BBBBBBBB.",
-    "..BBBBBB..",
-    ".CCGGCCCC.",
-    ".CCCCCCCC.",
-];
-
-// Lady Mara (sharp-eyed adventurer with crimson-plum hat & gold trim)
-const MARA_SPRITE: &[&str] = &[
-    "...MMMM...",
-    ".MMGGGGMM.",
-    "RRRRRRRRRR",
-    "..HSSSSH..",
-    ".HSWSSWSH.",
-    ".HSSSSSSH.",
-    "..HSRSSH..",
-    ".G.RRRR.G.",
-    ".RRGGGGRR.",
-    ".RRRRRRRR.",
-];
 
 #[derive(Clone, Copy)]
 struct Bid {
@@ -70,8 +33,10 @@ enum Phase {
     Reveal {
         bid: Bid,
         challenger: usize,
-        actual: usize,
+        exact_cnt: usize,
+        wild_cnt: usize,
         loser: usize,
+        reveal_t: f32,
     },
     MatchOver { won: bool },
 }
@@ -82,6 +47,30 @@ struct Seat {
     dice: Vec<u8>,
     speech: String,
     boldness: f32,
+}
+
+/// Counts `(exact_matches, wild_ones)` for a given bid face under Perudo Wild 1s rules.
+fn count_matches_slice(dice: &[u8], face: u8) -> (usize, usize) {
+    let mut exact = 0usize;
+    let mut wilds = 0usize;
+    for &d in dice {
+        if d == face {
+            exact += 1;
+        } else if face != 1 && d == 1 {
+            wilds += 1;
+        }
+    }
+    (exact, wilds)
+}
+
+#[inline]
+fn die_is_wild_match(val: u8, face: u8) -> bool {
+    face != 1 && val == 1
+}
+
+#[inline]
+fn die_matches(val: u8, face: u8) -> bool {
+    val == face || die_is_wild_match(val, face)
 }
 
 pub fn create_liars_dice(w: usize, h: usize) -> Box<dyn Game> {
@@ -158,7 +147,7 @@ impl LiarsDiceGame {
             phase: Phase::PlayerTurn,
             score: 0,
             best: 0,
-            banner: "Сделай первую ставку или поймай соперников на блефе!".into(),
+            banner: "Сделай первую ставку или поймай соперников на блефе! (⚀ = ДЖОКЕР)".into(),
             banner_col: th.gold,
             particles: ParticlePool::new(),
             popups: PopupManager::new(),
@@ -200,16 +189,16 @@ impl LiarsDiceGame {
                 self.draft_face = b.face + 1;
             } else {
                 self.draft_qty = (b.qty + 1).min(tot);
-                self.draft_face = 1;
+                self.draft_face = 2;
             }
         } else {
-            // Suggest player's strongest face!
-            let mut best_f = 4u8;
+            // Suggest player's strongest face (including Wild 1s!)
+            let mut best_f = 5u8;
             let mut best_c = 0usize;
-            for f in 1..=6u8 {
-                let c = self.seats[0].dice.iter().filter(|&&d| d == f).count();
-                if c >= best_c {
-                    best_c = c;
+            for f in 2..=6u8 {
+                let (ex, wi) = count_matches_slice(&self.seats[0].dice, f);
+                if ex + wi >= best_c {
+                    best_c = ex + wi;
                     best_f = f;
                 }
             }
@@ -240,7 +229,7 @@ impl LiarsDiceGame {
         if animate {
             self.phase = Phase::Rolling { t: 0.0 };
             self.banner = format!(
-                "Раунд {} · Встряхиваем стаканы (всего {} костей на столе)...",
+                "Раунд {} · Встряхиваем кожаные стаканы (всего {} костей на столе)...",
                 self.round,
                 self.total_dice()
             );
@@ -256,18 +245,18 @@ impl LiarsDiceGame {
             self.phase = Phase::PlayerTurn;
             if let Some(b) = self.current_bid {
                 self.banner = format!(
-                    "Твой ход! Текущая ставка: {} × [{}] — подними [Space] или кричи НЕ ВЕРЮ [X]!",
+                    "ТЕКУЩАЯ СТАВКА: {}× {}  ·  [↑/↓] Поднять  ·  [Space] Сказать  ·  [X] НЕ ВЕРЮ!",
                     b.qty,
                     die_glyph(b.face)
                 );
             } else {
-                self.banner = format!(
-                    "Твой ход! Назови первую ставку ([←/→] номинал · [↑/↓] кол-во · [Space] поставить)"
-                );
+                self.banner =
+                    "ТВОЙ ХОД! Назови первую ставку: [↑/↓] Кол-во · [←/→] Грань · [Space] Сказать (⚀ = джокер)"
+                        .into();
             }
             self.banner_col = self.theme.gold;
         } else {
-            self.seats[self.turn].speech = "Обдумывает ход...".into();
+            self.seats[self.turn].speech = "Вглядывается в стакан...".into();
             self.phase = Phase::AiThink {
                 who: self.turn,
                 t: 0.0,
@@ -279,7 +268,7 @@ impl LiarsDiceGame {
 
     fn commit_bid(&mut self, who: usize, qty: usize, face: u8, sfx: &mut Sfx) {
         self.current_bid = Some(Bid { qty, face, by: who });
-        self.seats[who].speech = format!("Ставлю {} × [{}]", qty, die_glyph(face));
+        self.seats[who].speech = format!("Ставлю {}× {}", qty, die_glyph(face));
         sfx.play(SfxKind::Chip);
         self.turn = self.next_alive(who);
         self.enter_turn();
@@ -289,43 +278,48 @@ impl LiarsDiceGame {
         let Some(bid) = self.current_bid else {
             return;
         };
-        self.seats[challenger].speech = "НЕ ВЕРЮ!! Вскрываем!".into();
-        let actual: usize = self
-            .seats
-            .iter()
-            .flat_map(|s| s.dice.iter())
-            .filter(|&&d| d == bid.face)
-            .count();
-
+        self.seats[challenger].speech = "НЕ ВЕРЮ!! Вскрываем стаканы!".into();
+        let mut exact_cnt = 0usize;
+        let mut wild_cnt = 0usize;
+        for s in &self.seats {
+            let (e, w) = count_matches_slice(&s.dice, bid.face);
+            exact_cnt += e;
+            wild_cnt += w;
+        }
+        let actual = exact_cnt + wild_cnt;
         let loser = if actual >= bid.qty { challenger } else { bid.by };
         self.phase = Phase::Reveal {
             bid,
             challenger,
-            actual,
+            exact_cnt,
+            wild_cnt,
             loser,
+            reveal_t: 0.0,
         };
 
         let cx = (self.w / 2) as f32;
         let cy = (self.h / 2) as f32;
+        let tally = if wild_cnt > 0 {
+            format!("{}× {} + {}× ⚀(джокер) = {}", exact_cnt, die_glyph(bid.face), wild_cnt, actual)
+        } else {
+            format!("{}× {}", actual, die_glyph(bid.face))
+        };
         if loser != 0 {
             self.score += 150;
             if self.score > self.best {
                 self.best = self.score;
             }
             self.banner = format!(
-                "ВСКРЫТИЕ: На столе {} × [{}] (ставка {}) — {} теряет кость! [Space] далее",
-                actual,
-                die_glyph(bid.face),
-                bid.qty,
-                self.seats[loser].name
+                "ВСКРЫТИЕ: {} (ставка {}) — {} теряет кость! [Space] далее",
+                tally, bid.qty, self.seats[loser].name
             );
             self.banner_col = self.theme.good;
             self.particles.burst(
                 &mut self.rng,
                 cx,
                 cy * 2.0,
-                34,
-                40.0,
+                38,
+                42.0,
                 self.theme.gold,
                 self.theme.good,
                 22.0,
@@ -334,10 +328,8 @@ impl LiarsDiceGame {
             sfx.play(SfxKind::Win);
         } else {
             self.banner = format!(
-                "ВСКРЫТИЕ: На столе {} × [{}] (ставка {}) — Вы теряете 1 кость! [Space] далее",
-                actual,
-                die_glyph(bid.face),
-                bid.qty
+                "ВСКРЫТИЕ: {} (ставка {}) — Вы теряете 1 кость! [Space] далее",
+                tally, bid.qty
             );
             self.banner_col = self.theme.bad;
             sfx.play(SfxKind::Crash);
@@ -353,7 +345,7 @@ impl LiarsDiceGame {
 
         if player_dead {
             self.phase = Phase::MatchOver { won: false };
-            self.banner = "У тебя не осталось костей — таверна победила!".into();
+            self.banner = "У тебя не осталось костей — пиратская таверна победила!".into();
             self.banner_col = self.theme.bad;
             sfx.play(SfxKind::Crash);
         } else if enemies_dead {
@@ -384,55 +376,48 @@ impl LiarsDiceGame {
         let boldness = self.seats[who].boldness;
 
         if let Some(cur) = self.current_bid {
-            let own_match = self.seats[who]
-                .dice
-                .iter()
-                .filter(|&&d| d == cur.face)
-                .count() as f32;
-            let expected = own_match + unknown / 6.0;
+            let (ex, wi) = count_matches_slice(&self.seats[who].dice, cur.face);
+            let prob = if cur.face == 1 { 1.0 / 6.0 } else { 2.0 / 6.0 };
+            let expected = (ex + wi) as f32 + unknown * prob;
             let must_call = cur.qty >= tot && cur.face == 6;
             let suspicion = cur.qty as f32 - expected;
-            if must_call || suspicion > boldness + self.rng.range_f32(-0.25, 0.35) {
+            if must_call || suspicion > boldness + self.rng.range_f32(-0.25, 0.40) {
                 self.call_liar(who, sfx);
                 return;
             }
 
-            // Pick best legal raise (prefer a face AI actually holds!)
             let mut best_choice: Option<(usize, u8, f32)> = None;
             for f in 1..=6u8 {
                 let min_q = if f > cur.face { cur.qty } else { cur.qty + 1 };
                 if min_q > tot {
                     continue;
                 }
-                let own_f = self.seats[who].dice.iter().filter(|&&d| d == f).count() as f32;
-                let exp_f = own_f + unknown / 6.0;
+                let (e_f, w_f) = count_matches_slice(&self.seats[who].dice, f);
+                let p_f = if f == 1 { 1.0 / 6.0 } else { 2.0 / 6.0 };
+                let exp_f = (e_f + w_f) as f32 + unknown * p_f;
                 let score = exp_f - min_q as f32 + self.rng.range_f32(-0.35, 0.35);
                 if best_choice.map_or(true, |b| score > b.2) {
                     best_choice = Some((min_q, f, score));
                 }
             }
             if let Some((q, f, sc)) = best_choice {
-                if sc > -boldness - 0.6 {
+                if sc > -boldness - 0.55 {
                     self.commit_bid(who, q, f, sfx);
                     return;
                 }
             }
             self.call_liar(who, sfx);
         } else {
-            // Opening bid
-            let mut counts = [0usize; 7];
-            for &d in &self.seats[who].dice {
-                counts[d as usize] += 1;
-            }
             let mut best_f = self.rng.range_i32(2, 6) as u8;
             let mut best_c = 0usize;
-            for f in 1..=6u8 {
-                if counts[f as usize] >= best_c {
-                    best_c = counts[f as usize];
+            for f in 2..=6u8 {
+                let (e, w) = count_matches_slice(&self.seats[who].dice, f);
+                if e + w >= best_c {
+                    best_c = e + w;
                     best_f = f;
                 }
             }
-            let qty = (best_c + (unknown / 6.0).round() as usize).clamp(1, tot.max(1));
+            let qty = (best_c + (unknown / 3.0).round() as usize).clamp(1, tot.max(1));
             self.commit_bid(who, qty, best_f, sfx);
         }
     }
@@ -445,6 +430,182 @@ impl LiarsDiceGame {
         self.score = 0;
         self.roll_new_round(0, true);
         sfx.play(SfxKind::Confirm);
+    }
+
+    /// 32-bit/64-bit HD stitched leather dice cup rendered with `fill_poly_grad_hd` + brass trim!
+    fn draw_hd_leather_cup(
+        canvas: &mut PixelCanvas,
+        hcx: f32,
+        base_hy: f32,
+        size: f32,
+        shake_x: f32,
+        lift_y: f32,
+    ) {
+        let s = size.clamp(5.0, 14.0);
+        let sx = s * 2.0;
+        let cx = hcx + shake_x;
+        let cy = base_hy - lift_y;
+
+        // Ground shadow on tavern wood
+        let sh_scale = (1.0 - lift_y / 14.0).clamp(0.45, 1.0);
+        canvas.fill_ellipse_hd(
+            hcx as i32 + 2,
+            base_hy as i32 + 1,
+            (sx * 0.54 * sh_scale) as i32,
+            2,
+            rgb(10, 7, 5),
+        );
+
+        // Inverted conical leather cup body (`fill_poly_grad_hd`)
+        let cup_poly = [
+            (cx - sx * 0.34, cy - s * 1.12),
+            (cx + sx * 0.34, cy - s * 1.12),
+            (cx + sx * 0.50, cy),
+            (cx - sx * 0.50, cy),
+        ];
+        canvas.fill_poly_grad_hd(&cup_poly, rgb(148, 86, 48), rgb(76, 42, 24), Some(HD_OUTLINE));
+
+        // Left warm specular highlight & vertical leather stitching line
+        canvas.aa_line_hd(
+            cx - sx * 0.24,
+            cy - s * 1.02,
+            cx - sx * 0.36,
+            cy - s * 0.12,
+            rgb(206, 138, 86),
+            0.65,
+        );
+        // Brass top & lower reinforcement bands
+        let band_w = (sx * 0.86) as i32;
+        canvas.fill_rect_grad_h_hd(
+            (cx - sx * 0.43) as i32,
+            (cy - s * 0.26) as i32,
+            band_w,
+            2,
+            rgb(172, 126, 48),
+            rgb(246, 212, 118),
+        );
+        // Cup top cap & bottom rim lip
+        canvas.fill_ellipse_hd(cx as i32, (cy - s * 1.12) as i32, (sx * 0.34) as i32, 2, rgb(124, 70, 38));
+        canvas.stroke_ellipse_hd(cx as i32, cy as i32, (sx * 0.50) as i32, 2, rgb(42, 22, 14));
+    }
+
+    /// 32-bit/64-bit HD Pirate Portrait (seat 1 = Captain Vorn, seat 2 = Lady Mara) — zero legacy blocks!
+    fn draw_hd_pirate_portrait(
+        canvas: &mut PixelCanvas,
+        hcx: f32,
+        hcy: f32,
+        size: f32,
+        is_mara: bool,
+        alive: bool,
+        active: bool,
+    ) {
+        let s = size.clamp(6.0, 14.0);
+        let sx = s * 2.0;
+
+        if active && alive {
+            canvas.radial_glow_hd(hcx as i32, hcy as i32, (sx * 0.95) as i32, (s * 0.95) as i32, rgb(246, 186, 86), 0.25);
+        }
+
+        let dim = if alive { 1.0 } else { 0.42 };
+        let skin = scale_rgb(rgb(232, 192, 160), dim);
+        let coat_hi = scale_rgb(if is_mara { rgb(188, 52, 74) } else { rgb(56, 108, 156) }, dim);
+        let coat_lo = scale_rgb(if is_mara { rgb(104, 24, 38) } else { rgb(26, 52, 82) }, dim);
+        let gold = scale_rgb(GOLD_TRIM, dim);
+
+        // Coat shoulders
+        let coat = [
+            (hcx - sx * 0.56, hcy + s * 0.78),
+            (hcx - sx * 0.42, hcy + s * 0.30),
+            (hcx + sx * 0.42, hcy + s * 0.30),
+            (hcx + sx * 0.56, hcy + s * 0.78),
+        ];
+        canvas.fill_poly_grad_hd(&coat, coat_hi, coat_lo, Some(HD_OUTLINE));
+        // Gold lapel clasp
+        canvas.fill_rect_hd((hcx - 2.0) as i32, (hcy + s * 0.38) as i32, 4, 2, gold);
+
+        // Sculpted 3D head
+        let head_y = hcy - s * 0.04;
+        canvas.fill_sphere_hd(
+            hcx as i32,
+            head_y as i32,
+            s * 0.38,
+            skin,
+            rgb(255, 236, 214),
+            scale_rgb(rgb(132, 92, 72), dim),
+            Some(HD_OUTLINE),
+        );
+
+        if is_mara {
+            // Sweeping dark hair + plum/crimson feathered hat + sharp emerald eyes
+            let hair = [
+                (hcx - sx * 0.46, head_y - s * 0.16),
+                (hcx - sx * 0.52, head_y + s * 0.44),
+                (hcx - sx * 0.28, head_y + s * 0.36),
+            ];
+            let hair_r = [
+                (hcx + sx * 0.46, head_y - s * 0.16),
+                (hcx + sx * 0.52, head_y + s * 0.44),
+                (hcx + sx * 0.28, head_y + s * 0.36),
+            ];
+            canvas.fill_poly_grad_hd(&hair, scale_rgb(rgb(48, 30, 38), dim), HD_OUTLINE, None);
+            canvas.fill_poly_grad_hd(&hair_r, scale_rgb(rgb(48, 30, 38), dim), HD_OUTLINE, None);
+
+            // Wide crimson-plum adventurer hat + gold feather
+            let brim = [
+                (hcx - sx * 0.68, head_y - s * 0.28),
+                (hcx + sx * 0.68, head_y - s * 0.28),
+                (hcx + sx * 0.46, head_y - s * 0.42),
+                (hcx - sx * 0.46, head_y - s * 0.42),
+            ];
+            let crown = [
+                (hcx - sx * 0.34, head_y - s * 0.72),
+                (hcx + sx * 0.34, head_y - s * 0.72),
+                (hcx + sx * 0.40, head_y - s * 0.34),
+                (hcx - sx * 0.40, head_y - s * 0.34),
+            ];
+            canvas.fill_poly_grad_hd(&crown, scale_rgb(rgb(148, 52, 108), dim), scale_rgb(rgb(74, 24, 58), dim), Some(HD_OUTLINE));
+            canvas.fill_poly_grad_hd(&brim, scale_rgb(rgb(184, 54, 82), dim), scale_rgb(rgb(96, 26, 44), dim), Some(HD_OUTLINE));
+            // Gold hat feather plume
+            canvas.aa_line_hd(hcx + sx * 0.22, head_y - s * 0.42, hcx + sx * 0.64, head_y - s * 0.80, gold, 0.95);
+            // Expressive emerald eyes
+            for side in [-1.0f32, 1.0] {
+                let ex = (hcx + side * sx * 0.14) as i32;
+                let ey = (head_y - s * 0.04) as i32;
+                canvas.fill_rect_hd(ex - 1, ey, 3, 2, scale_rgb(rgb(88, 206, 152), dim));
+                canvas.set_hd(ex, ey, rgb(20, 26, 30));
+            }
+        } else {
+            // Captain Vorn: thick sea beard + eyepatch + tricorn captain's hat + gold earring!
+            let beard = [
+                (hcx - sx * 0.38, head_y + s * 0.06),
+                (hcx + sx * 0.38, head_y + s * 0.06),
+                (hcx + sx * 0.28, head_y + s * 0.46),
+                (hcx, head_y + s * 0.56),
+                (hcx - sx * 0.28, head_y + s * 0.46),
+            ];
+            canvas.fill_poly_grad_hd(&beard, scale_rgb(rgb(112, 72, 46), dim), scale_rgb(rgb(54, 34, 22), dim), Some(HD_OUTLINE));
+
+            // Tricorn Captain Hat with gold piping
+            let hat = [
+                (hcx - sx * 0.66, head_y - s * 0.26),
+                (hcx - sx * 0.34, head_y - s * 0.72),
+                (hcx, head_y - s * 0.56),
+                (hcx + sx * 0.34, head_y - s * 0.72),
+                (hcx + sx * 0.66, head_y - s * 0.26),
+            ];
+            canvas.fill_poly_grad_hd(&hat, scale_rgb(rgb(58, 44, 38), dim), scale_rgb(rgb(26, 20, 18), dim), Some(HD_OUTLINE));
+            canvas.line_hd((hcx - sx * 0.54) as i32, (head_y - s * 0.28) as i32, (hcx + sx * 0.54) as i32, (head_y - s * 0.28) as i32, gold);
+
+            // Black pirate eye patch on left eye + strap + sharp right eye
+            let ey = (head_y - s * 0.05) as i32;
+            canvas.line_hd((hcx - sx * 0.32) as i32, (head_y - s * 0.22) as i32, (hcx + sx * 0.26) as i32, ey + 1, HD_OUTLINE);
+            canvas.fill_rect_hd((hcx - sx * 0.22) as i32, ey - 1, 5, 3, HD_OUTLINE);
+            let rex = (hcx + sx * 0.14) as i32;
+            canvas.fill_rect_hd(rex - 1, ey, 3, 2, rgb(244, 240, 232));
+            canvas.set_hd(rex, ey, rgb(20, 24, 32));
+            // Gold earring
+            canvas.fill_circle_hd((hcx - sx * 0.40) as i32, (head_y + s * 0.08) as i32, 1, gold);
+        }
     }
 }
 
@@ -527,10 +688,9 @@ impl Game for LiarsDiceGame {
                     if self.is_valid_raise(self.draft_qty, self.draft_face) {
                         self.commit_bid(0, self.draft_qty, self.draft_face, sfx);
                     } else if self.current_bid.is_some() {
-                        // Snap automatically to minimum legal raise if user tapped Space on a too-low draft
                         self.prepare_player_draft();
                         self.banner = format!(
-                            "Ставка должна быть выше текущей! Предлагаю: {} × [{}]",
+                            "Ставка должна быть выше текущей! Предлагаю: {}× {}",
                             self.draft_qty,
                             die_glyph(self.draft_face)
                         );
@@ -559,7 +719,7 @@ impl Game for LiarsDiceGame {
         match &mut self.phase {
             Phase::Rolling { t } => {
                 *t += dt;
-                if *t >= 0.52 {
+                if *t >= 0.56 {
                     next_enter = true;
                 }
             }
@@ -568,6 +728,9 @@ impl Game for LiarsDiceGame {
                 if *t >= 0.85 {
                     next_ai = Some(*who);
                 }
+            }
+            Phase::Reveal { reveal_t, .. } => {
+                *reveal_t = (*reveal_t + dt).min(10.0);
             }
             _ => {}
         }
@@ -582,15 +745,21 @@ impl Game for LiarsDiceGame {
         let w = canvas.w;
         let h = canvas.h;
         let th = &self.theme;
+        let pulse = 0.5 + 0.5 * (self.t * 5.2).sin();
 
-        // Warm candle-lit tavern table
+        // Atmospheric dark oak pirate tavern table
         draw_signature_table(
             canvas,
             th,
-            rgb(48, 32, 22),
-            rgb(22, 14, 10),
+            rgb(52, 34, 22),
+            rgb(20, 12, 8),
             WOOD_RAIL,
         );
+
+        // Warm flickering corner candlelight glow on tavern oak
+        let flicker = 0.88 + 0.12 * (self.t * 9.0).sin();
+        canvas.radial_glow_hd(24, 14, 48, 22, rgb(252, 166, 72), 0.14 * flicker);
+        canvas.radial_glow_hd(canvas.hdw as i32 - 24, 14, 48, 22, rgb(252, 166, 72), 0.14 * flicker);
 
         let stats = [
             ("РАУНД:", format!("{}", self.round), th.accent2),
@@ -602,22 +771,26 @@ impl Game for LiarsDiceGame {
 
         draw_turn_banner(canvas, th, 2, &self.banner, self.banner_col);
 
-        let stage_top = 4usize;
-        let stage_bot = h.saturating_sub(4).max(stage_top + 12);
+        let (stage_top, stage_bot) = stage_bounds(h);
         let stage_h = stage_bot - stage_top;
 
         let table_w = w.saturating_sub(8).clamp(58, 236);
         let tx0 = (w.saturating_sub(table_w)) / 2;
 
-        let revealed_face = match self.phase {
-            Phase::Reveal { bid, .. } => Some(bid.face),
-            _ => None,
+        let (revealed_face, reveal_prog) = match self.phase {
+            Phase::Reveal { bid, reveal_t, .. } => (Some(bid.face), (reveal_t / 0.55).clamp(0.0, 1.0)),
+            _ => (None, 0.0),
         };
         let is_reveal = matches!(self.phase, Phase::Reveal { .. });
+        let rolling_shake = if let Phase::Rolling { t } = self.phase {
+            (t * 42.0).sin() * 4.5
+        } else {
+            0.0
+        };
 
-        // --- 1. TOP OPPONENT CARDS (Капитан Ворн & Леди Мара) ---
+        // --- 1. TOP OPPONENT CARDS (HD Portraits + Leather Dice Cups + Dramatic Reveal!) ---
         let opp_h = if stage_h >= 40 {
-            16
+            15
         } else if stage_h >= 28 {
             10
         } else if stage_h >= 20 {
@@ -649,18 +822,18 @@ impl Game for LiarsDiceGame {
             let bg = if !alive {
                 scale_rgb(th.panel, 0.65)
             } else if is_loser {
-                lerp_rgb(th.panel, th.bad, 0.24)
+                lerp_rgb(th.panel, th.bad, 0.24 + 0.08 * pulse)
             } else if active_ai {
                 lerp_rgb(th.panel, th.gold, 0.16)
             } else {
-                lerp_rgb(rgb(36, 25, 19), th.panel, 0.55)
+                lerp_rgb(rgb(36, 24, 18), th.panel, 0.50)
             };
             let bdr = if is_loser {
                 th.bad
             } else if active_ai {
                 th.gold
             } else if alive {
-                th.border
+                scale_rgb(GOLD_TRIM, 0.72)
             } else {
                 scale_rgb(th.border, 0.45)
             };
@@ -668,59 +841,118 @@ impl Game for LiarsDiceGame {
             let title = format!("{} · {}", seat.name, seat.style);
             if active_ai || is_loser {
                 canvas.draw_focus_panel(ox, stage_top, opp_w, opp_h, bg, bdr);
-                canvas.put_text_clipped(ox + 2, stage_top, opp_w.saturating_sub(4), &format!(" {} ", title), if is_loser { th.bad } else { th.gold }, Some(bg), true);
+                canvas.put_text_clipped(
+                    ox + 2,
+                    stage_top,
+                    opp_w.saturating_sub(4),
+                    &format!(" {} ", title),
+                    if is_loser { th.bad } else { th.gold },
+                    Some(bg),
+                    true,
+                );
             } else {
-                canvas.draw_panel(ox, stage_top, opp_w, opp_h, bg, bdr, Some((&title, if alive { th.gold } else { th.muted })), false);
+                canvas.draw_panel(
+                    ox,
+                    stage_top,
+                    opp_w,
+                    opp_h,
+                    bg,
+                    bdr,
+                    Some((&title, if alive { th.gold } else { th.muted })),
+                    false,
+                );
             }
 
-            // Pixel-art pirate portrait on left of opponent card when tall enough
+            // 32-bit/64-bit HD Pirate Portrait on left of opponent card!
             let mut info_x = ox + 2;
-            if opp_h >= 7 && opp_w >= 28 {
-                let spr = if seat_idx == 1 { VORN_SPRITE } else { MARA_SPRITE };
-                let sc: f32 = if opp_h >= 13 && opp_w >= 54 { 1.6 } else if opp_h >= 9 { 1.1 } else { 0.85 };
-                let p_w = (10.0_f32 * sc).round() as usize + 4;
-                let pcx = (ox + 2 + p_w / 2) as i32;
-                let pcy = ((stage_top + opp_h / 2) * 2) as i32;
-                blit_sprite_centered(
+            if opp_h >= 7 && opp_w >= 30 {
+                let p_size = ((opp_h as f32) * 0.85).clamp(6.0, 12.0);
+                let p_cells = (p_size * 1.4).round() as usize + 3;
+                let pcx = ((ox + 2 + p_cells / 2) * 2) as f32;
+                let pcy = ((stage_top + opp_h / 2) * 2 + 1) as f32;
+                Self::draw_hd_pirate_portrait(
                     canvas,
-                    spr,
-                    PORTRAIT_PAL,
                     pcx,
                     pcy,
-                    sc,
-                    sc,
-                    slot == 1,
-                    Some(OUTLINE_DARK),
-                    None,
+                    p_size,
+                    seat_idx == 2,
+                    alive,
+                    active_ai,
                 );
-                info_x = ox + p_w + 3;
+                info_x = ox + p_cells + 3;
             }
 
             let rem_w = (ox + opp_w - 2).saturating_sub(info_x);
 
             if is_reveal && alive {
-                // Show ALL opponent dice openly with matching face highlighted!
+                // Dramatic cup-lift reveal: opponent's HD dice emerge with glowing matching & wild 1s halos!
                 if opp_h >= 6 {
                     let n = seat.dice.len();
                     let die_sz = (((opp_h as i32 - 3) * 2).min((rem_w as i32 - 4) / n.max(1) as i32)).clamp(7, 13);
                     let step = (die_sz + 2).min((rem_w as i32) / n.max(1) as i32);
                     let start_x = info_x as i32 + die_sz / 2 + 1;
-                    let dy = ((stage_top + opp_h / 2) * 2) as i32;
+                    let dy = ((stage_top + opp_h / 2) * 2 + 1) as i32;
+                    let show_dice = reveal_prog >= 0.25;
                     for (di, &val) in seat.dice.iter().enumerate() {
-                        let hit = revealed_face == Some(val);
-                        draw_die_px(canvas, start_x + di as i32 * step, dy, die_sz, val, hit, false);
+                        let dcx = start_x + di as i32 * step;
+                        if show_dice {
+                            let is_exact = revealed_face == Some(val);
+                            let is_wild = revealed_face.is_some_and(|f| die_is_wild_match(val, f));
+                            if is_exact {
+                                canvas.radial_glow_hd(
+                                    dcx * 2 + 1,
+                                    dy,
+                                    die_sz + 6,
+                                    die_sz / 2 + 4,
+                                    rgb(252, 214, 92),
+                                    0.38 + 0.16 * pulse,
+                                );
+                            } else if is_wild {
+                                canvas.radial_glow_hd(
+                                    dcx * 2 + 1,
+                                    dy,
+                                    die_sz + 6,
+                                    die_sz / 2 + 4,
+                                    rgb(96, 226, 248),
+                                    0.42 + 0.16 * pulse,
+                                );
+                            }
+                            draw_die_px(canvas, dcx, dy, die_sz, val, is_exact || is_wild, false);
+                            if is_wild && opp_h >= 9 {
+                                canvas.put_pill(
+                                    (dcx as usize).saturating_sub(2),
+                                    (stage_top + opp_h - 2).min(h - 1),
+                                    "★1",
+                                    th.bg,
+                                    rgb(96, 226, 248),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    // Lifting leather cup rising out of frame during reveal animation
+                    if reveal_prog < 0.95 {
+                        let lift = reveal_prog * 14.0;
+                        let cup_x = ((info_x + rem_w / 2) * 2) as f32;
+                        let cup_y = ((stage_top + opp_h - 2) * 2) as f32;
+                        Self::draw_hd_leather_cup(canvas, cup_x, cup_y, 7.5, 0.0, lift);
                     }
                 } else {
                     let mut dx = info_x;
                     for &val in &seat.dice {
-                        let hit = revealed_face == Some(val);
-                        let lbl = format!("{}({})", die_glyph(val), val);
+                        let hit = revealed_face.is_some_and(|f| die_matches(val, f));
+                        let wild = revealed_face.is_some_and(|f| die_is_wild_match(val, f));
+                        let lbl = if wild {
+                            "⚀★".into()
+                        } else {
+                            format!("{}({})", die_glyph(val), val)
+                        };
                         let used = canvas.put_pill(
                             dx,
                             stage_top + 1,
                             &lbl,
                             if hit { th.bg } else { th.text },
-                            if hit { th.gold } else { th.panel },
+                            if wild { rgb(96, 226, 248) } else if hit { th.gold } else { th.panel },
                             hit,
                         );
                         dx += used + 1;
@@ -730,21 +962,39 @@ impl Game for LiarsDiceGame {
                     }
                 }
             } else {
-                // Leather cup indicator + remaining dice count + speech bubble
+                // Stitched HD leather dice cup icon + remaining die count + speech bubble!
+                let mut text_x = info_x;
+                if alive && opp_h >= 7 && rem_w >= 18 {
+                    let cup_hcx = ((info_x + 5) * 2) as f32;
+                    let cup_base_y = ((stage_top + opp_h - 2) * 2) as f32;
+                    let cup_sz = ((opp_h as f32) * 0.72).clamp(5.5, 9.5);
+                    Self::draw_hd_leather_cup(canvas, cup_hcx, cup_base_y, cup_sz, rolling_shake, 0.0);
+                    text_x = info_x + 12;
+                }
+                let text_w = (ox + opp_w - 2).saturating_sub(text_x);
+
                 let cups_r = if opp_h <= 5 { stage_top + 1 } else { stage_top + 2 };
                 let cups = if alive {
-                    format!("Стакан: {} ({} шт.)", "● ".repeat(seat.dice.len()).trim(), seat.dice.len())
+                    format!("Кости: {} ({} шт.)", "● ".repeat(seat.dice.len()).trim(), seat.dice.len())
                 } else {
                     "ВЫБЫЛ ИЗ ИГРЫ".into()
                 };
-                canvas.put_text_clipped(info_x, cups_r, rem_w, &cups, if alive { th.gold } else { th.muted }, Some(bg), true);
+                canvas.put_text_clipped(
+                    text_x,
+                    cups_r,
+                    text_w,
+                    &cups,
+                    if alive { th.gold } else { th.muted },
+                    Some(bg),
+                    true,
+                );
 
                 let sp_row = (stage_top + opp_h.saturating_sub(2)).min(stage_top + opp_h - 1);
                 if sp_row > cups_r {
                     canvas.put_text_clipped(
-                        info_x,
+                        text_x,
                         sp_row,
-                        rem_w,
+                        text_w,
                         &format!("«{}»", seat.speech),
                         if active_ai { th.text } else { th.muted },
                         Some(bg),
@@ -754,9 +1004,9 @@ impl Game for LiarsDiceGame {
             }
         }
 
-        // --- 2. MIDDLE LIVE CURRENT BID & DRAFT PANEL ---
+        // --- 2. MIDDLE LIVE CURRENT BID & RUSSIAN BID BUILDER ---
         let mid_top = stage_top + opp_h + gap_v;
-        let mid_bg = lerp_rgb(rgb(34, 24, 18), th.panel, 0.5);
+        let mid_bg = lerp_rgb(rgb(34, 23, 17), th.panel, 0.48);
         let mid_bdr = if is_reveal { th.good } else { GOLD_TRIM };
         canvas.draw_panel(tx0, mid_top, table_w, mid_h, mid_bg, mid_bdr, None, is_reveal);
 
@@ -764,28 +1014,42 @@ impl Game for LiarsDiceGame {
             Phase::Reveal {
                 bid,
                 challenger,
-                actual,
+                exact_cnt,
+                wild_cnt,
                 loser,
+                ..
             } => {
+                let actual = exact_cnt + wild_cnt;
                 let line1 = format!(
-                    "{} сказал «НЕ ВЕРЮ!» ставке {} ({} × [{}])",
+                    "{} крикнул «НЕ ВЕРЮ!» ставке {} ({}× {})",
                     self.seats[challenger].name,
                     self.seats[bid.by].name,
                     bid.qty,
                     die_glyph(bid.face)
                 );
-                let line2 = format!(
-                    "НА СТОЛЕ ОКАЗАЛОСЬ: {} × [{}]  ·  {} теряет 1 кость!",
-                    actual,
-                    die_glyph(bid.face),
-                    self.seats[loser].name
-                );
+                let breakdown = if wild_cnt > 0 {
+                    format!(
+                        "НА СТОЛЕ: {}× {} + {}× ⚀(джокер) = {}  ·  {} теряет 1 кость!",
+                        exact_cnt,
+                        die_glyph(bid.face),
+                        wild_cnt,
+                        actual,
+                        self.seats[loser].name
+                    )
+                } else {
+                    format!(
+                        "НА СТОЛЕ: {}× {}  ·  {} теряет 1 кость!",
+                        actual,
+                        die_glyph(bid.face),
+                        self.seats[loser].name
+                    )
+                };
                 canvas.put_text_centered(tx0 + 2, table_w - 4, mid_top + 1, &line1, th.text, Some(mid_bg), true);
                 canvas.put_text_centered(
                     tx0 + 2,
                     table_w - 4,
                     (mid_top + mid_h / 2 + 1).min(mid_top + mid_h - 2),
-                    &line2,
+                    &breakdown,
                     if loser == 0 { th.bad } else { th.good },
                     Some(mid_bg),
                     true,
@@ -794,13 +1058,13 @@ impl Game for LiarsDiceGame {
             _ => {
                 let cur_line = match self.current_bid {
                     Some(b) => format!(
-                        "ТЕКУЩАЯ СТАВКА:  {} × [{}]  (поставил: {})",
+                        "ТЕКУЩАЯ СТАВКА: {}× {}  (от: {})  ·  [↑/↓] Поднять  ·  [Space] Сказать  ·  [X] НЕ ВЕРЮ!",
                         b.qty,
                         die_glyph(b.face),
                         self.seats[b.by].name
                     ),
                     None => format!(
-                        "СТОЛ ОТКРЫТ — Сделай первую ставку! (На столе {} костей)",
+                        "СТОЛ ОТКРЫТ ({} костей) · ⚀ = ДЖОКЕР для ⚁–⚅! Сделай первую ставку!",
                         self.total_dice()
                     ),
                 };
@@ -830,17 +1094,25 @@ impl Game for LiarsDiceGame {
                         true,
                     );
                 } else {
-                    canvas.put_text_centered(tx0 + 2, table_w - 4, mid_top + 1, &cur_line, th.gold, Some(mid_bg), true);
+                    canvas.put_text_centered(
+                        tx0 + 2,
+                        table_w - 4,
+                        mid_top + 1,
+                        &cur_line,
+                        th.gold,
+                        Some(mid_bg),
+                        true,
+                    );
                 }
 
                 if matches!(self.phase, Phase::PlayerTurn) && mid_h >= 4 {
                     let valid = self.is_valid_raise(self.draft_qty, self.draft_face);
                     let draft_s = format!(
-                        "ТВОЯ СТАВКА:  [↑/↓] {}  ×  [←/→] [{}] ({})   {}",
+                        "ТВОЙ ВЫБОР:  [↑/↓] {}  ×  [←/→] {} ({})   {}   (⚀ = джокер)",
                         self.draft_qty,
                         die_glyph(self.draft_face),
                         self.draft_face,
-                        if valid { "✓ МОЖНО ПОДНЯТЬ [Space]" } else { "✗ НУЖНО ВЫШЕ" }
+                        if valid { "✓ СКАЗАТЬ [Space]" } else { "✗ НУЖНО ВЫШЕ" }
                     );
                     canvas.put_text_centered(
                         tx0 + 2,
@@ -855,7 +1127,7 @@ impl Game for LiarsDiceGame {
             }
         }
 
-        // --- 3. BOTTOM STAGE: YOUR 5 GIANT PIXEL DICE ---
+        // --- 3. BOTTOM STAGE: PLAYER'S 5 GLEAMING HD 3D DICE + LEATHER CUP ---
         let bot_top = mid_top + mid_h + gap_v;
         let bot_h = stage_bot.saturating_sub(bot_top).max(4);
         let my_dice = &self.seats[0].dice;
@@ -864,14 +1136,25 @@ impl Game for LiarsDiceGame {
             Phase::PlayerTurn => self.draft_face,
             _ => self.current_bid.map(|b| b.face).unwrap_or(self.draft_face),
         };
-        let my_match_cnt = my_dice.iter().filter(|&&d| d == focus_face).count();
-        let tray_title = format!(
-            "ТВОИ КОСТИ ({} шт.) · Совпадает с [{}]: {}",
-            my_dice.len(),
-            die_glyph(focus_face),
-            my_match_cnt
-        );
-        let tray_bg = lerp_rgb(rgb(52, 36, 24), th.bg2, 0.25);
+        let (my_ex, my_wi) = count_matches_slice(my_dice, focus_face);
+        let tray_title = if my_wi > 0 {
+            format!(
+                "ТВОИ КОСТИ ({} шт.) · Подходят к {}: {} ({} + {} джокер ⚀)",
+                my_dice.len(),
+                die_glyph(focus_face),
+                my_ex + my_wi,
+                my_ex,
+                my_wi
+            )
+        } else {
+            format!(
+                "ТВОИ КОСТИ ({} шт.) · Подходят к {}: {}",
+                my_dice.len(),
+                die_glyph(focus_face),
+                my_ex
+            )
+        };
+        let tray_bg = lerp_rgb(rgb(54, 36, 24), th.bg2, 0.24);
         canvas.draw_panel(
             tx0,
             bot_top,
@@ -883,12 +1166,26 @@ impl Game for LiarsDiceGame {
             false,
         );
 
+        // Decorative player leather cup parked on far-left of wooden tray when roomy
+        if table_w >= 88 && bot_h >= 7 {
+            let cup_sz = ((bot_h as f32) * 0.75).clamp(6.0, 10.5);
+            Self::draw_hd_leather_cup(
+                canvas,
+                ((tx0 + 9) * 2) as f32,
+                ((bot_top + bot_h - 2) * 2) as f32,
+                cup_sz,
+                rolling_shake,
+                0.0,
+            );
+        }
+
         let n = my_dice.len().max(1);
         let bot_ph = (bot_h.saturating_sub(2) * 2) as i32;
-        let die_size = ((bot_ph as f32 * 0.68).round() as i32)
-            .min(((table_w as i32 - 12) / n as i32 - 3).max(8))
-            .clamp(9, 20);
-        let spacing = (die_size + (table_w as i32 / 18).clamp(4, 12)).min((table_w as i32 - 8) / n as i32);
+        let die_size = ((bot_ph as f32 * 0.64).round() as i32)
+            .min(((table_w as i32 - 22) / n as i32 - 3).max(8))
+            .clamp(9, 19);
+        let spacing = (die_size + (table_w as i32 / 18).clamp(4, 12))
+            .min((table_w as i32 - 14) / n as i32);
         let total_span = spacing * (n as i32 - 1);
         let start_cx = (tx0 + table_w / 2) as i32 - total_span / 2;
         let die_cy = ((bot_top + 1) * 2) as i32 + bot_ph / 2;
@@ -897,20 +1194,51 @@ impl Game for LiarsDiceGame {
         for (i, &val) in my_dice.iter().enumerate() {
             let cx = start_cx + i as i32 * spacing;
             let (dy, disp_v) = if let Phase::Rolling { t } = self.phase {
-                let p = (t / 0.52).clamp(0.0, 1.0);
+                let p = (t / 0.56).clamp(0.0, 1.0);
                 let hop = ((p * PI * 3.0 + i as f32).sin().abs() * 5.0 * (1.0 - p)).round() as i32;
                 (die_cy - hop, (((self.t * 25.0) as u8 + i as u8) % 6) + 1)
             } else {
                 (die_cy, val)
             };
-            let hi = !rolling_now && val == focus_face;
-            draw_die_px(canvas, cx, dy, die_size, disp_v, hi, rolling_now);
+            let is_exact = !rolling_now && val == focus_face;
+            let is_wild = !rolling_now && die_is_wild_match(val, focus_face);
+            if is_exact {
+                canvas.radial_glow_hd(
+                    cx * 2 + 1,
+                    dy,
+                    die_size + 6,
+                    die_size / 2 + 4,
+                    rgb(252, 214, 92),
+                    0.26 + 0.14 * pulse,
+                );
+            } else if is_wild {
+                canvas.radial_glow_hd(
+                    cx * 2 + 1,
+                    dy,
+                    die_size + 6,
+                    die_size / 2 + 4,
+                    rgb(96, 226, 248),
+                    0.32 + 0.14 * pulse,
+                );
+            }
+            draw_die_px(canvas, cx, dy, die_size, disp_v, is_exact || is_wild, rolling_now);
+            if is_wild && bot_h >= 7 {
+                let tag_r = (((dy + die_size / 2 + 2) / 2) as usize).min(bot_top + bot_h - 2);
+                canvas.put_pill(
+                    (cx as usize).saturating_sub(4),
+                    tag_r,
+                    "★ДЖОКЕР",
+                    th.bg,
+                    rgb(96, 226, 248),
+                    true,
+                );
+            }
         }
 
         self.particles.render(canvas);
         self.popups.render(canvas);
 
-        // Action Buttons (ONLY valid actions!)
+        // Action Buttons (honest keys matching term.rs!)
         let compact = w < 100;
         match self.phase {
             Phase::PlayerTurn => {
@@ -919,7 +1247,7 @@ impl Game for LiarsDiceGame {
                 btns.push(ActionBtn::normal("↑/↓", "Кол-во", th.accent));
                 btns.push(ActionBtn::primary(
                     "Space",
-                    if self.current_bid.is_some() { "Поднять" } else { "Поставить" },
+                    if self.current_bid.is_some() { "Сказать" } else { "Поставить" },
                     th.good,
                 ));
                 if self.current_bid.is_some() {
@@ -955,7 +1283,7 @@ impl Game for LiarsDiceGame {
                 } else {
                     "Соперники поймали тебя на блефе — последняя кость потеряна."
                 },
-                "Подсказка: в среднем каждого номинала на столе ~ 1/6 от всех костей.",
+                "Подсказка: единицы (⚀) — ДЖОКЕРЫ, поэтому каждого номинала ⚁–⚅ на столе ~ 1/3 от всех костей!",
                 &format!("Счёт: {}  ·  Рекорд: {}", fmt_num(self.score), fmt_num(self.best)),
                 won,
                 None,
@@ -968,17 +1296,17 @@ impl Game for LiarsDiceGame {
                 canvas,
                 th,
                 "LIAR'S DICE // ПЕРУДО",
-                "Пиратский блеф на костях против Капитана Ворна и Леди Мары!",
+                "Пиратский блеф на костях в таверне против Капитана Ворна и Леди Мары!",
                 &[
                     ("СТАВКА", th.gold, "Назови, сколько костей нужного номинала на ВСЁМ столе"),
-                    ("ПОВЫШАЙ", th.good, "Либо больше количество, либо выше номинал [←→↑↓]"),
-                    ("НЕ ВЕРЮ", th.bad, "Жми [X] если соперник блефует — вскрываем все стаканы!"),
+                    ("⚀ ДЖОКЕР", rgb(96, 226, 248), "Единицы считаются за любую грань ⚁–⚅ при вскрытии!"),
+                    ("НЕ ВЕРЮ!", th.bad, "Жми [X] если соперник блефует — поднимаем кожаные стаканы!"),
                 ],
                 &[
                     ("← / → / 1-6", "Выбор номинала кости (⚀–⚅)"),
                     ("↑ / ↓", "Количество костей на всём столе"),
-                    ("Space / Enter", "Поднять ставку"),
-                    ("X / C", "Крикнуть «НЕ ВЕРЮ!» и вскрыть стол"),
+                    ("Space / Enter", "Сказать / поднять ставку"),
+                    ("X / C", "Крикнуть «НЕ ВЕРЮ!» и вскрыть стаканы"),
                 ],
                 self.t,
             );
@@ -988,11 +1316,11 @@ impl Game for LiarsDiceGame {
                 th,
                 "ПРАВИЛА: LIAR'S DICE (ПЕРУДО)",
                 &[
-                    "У каждого игрока по 5 костей под стаканом (ты видишь только свои).",
-                    "По очереди называйте ставку: сколько костей данного номинала на ВСЁМ столе.",
-                    "Новая ставка должна быть выше по количеству ИЛИ выше по номиналу при том же кол-ве.",
-                    "Если думаешь, что ставка преувеличена — нажми [X] «НЕ ВЕРЮ!».",
-                    "Все кости открываются: если их хватило — кость теряет проверяющий; иначе — блефующий!",
+                    "У каждого игрока по 5 костей под кожаным стаканом (ты видишь только свои).",
+                    "Единицы (⚀) — ДЖОКЕРЫ: при ставке на ⚁–⚅ они прибавляются к совпадениям!",
+                    "Новая ставка должна быть выше по количеству ИЛИ выше по номиналу.",
+                    "Если думаешь, что ставка завышена — нажми [X] «НЕ ВЕРЮ!».",
+                    "Все стаканы поднимаются: совпало ≥ ставки — кость теряет проверяющий; иначе блефующий!",
                     "Останься последним игроком с костями чтобы выиграть партию!",
                 ],
             );

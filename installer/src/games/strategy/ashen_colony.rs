@@ -1,39 +1,22 @@
-//! ASHEN COLONY — Massive cutaway underground frost bunker survival strategy!
-//! Roaring central coal generator radiating smooth pixel thermal glow across 4 worker decks,
-//! exterior falling blizzard snow at -45°C..-90°C, animated worker sprites, generator throttle [↑/↓],
-//! coal/food/hope gauges, and daily Russian decrees [1-3] + [Space] to survive 12 days!
+//! ASHEN COLONY — Zoomed-out 32/64-bit HD arctic frost bunker cutaway survival strategy!
+//! Northern aurora borealis, jagged snow-capped mountains, watchtower searchlight, smoking steel chimney,
+//! roaring central Steam Generator with radial thermal glow & Steam Overdrive [X], 4 richly illustrated HD decks
+//! (Living Quarters, Hydroponic Greenhouse, Coal Mine, Medbay & HQ) with parka-clad HD workers & Russian decrees!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::sprite::{blit_sprite_centered, ParticlePool, PopupManager, OUTLINE_DARK};
+use crate::engine::hd::{draw_hd_worker, HD_OUTLINE};
+use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
-    draw_action_buttons, draw_bar_px, draw_gameover_card, draw_help_card, draw_here_marker,
-    draw_start_card, draw_top_stats, draw_turn_banner, fmt_num, ActionBtn,
+    draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
+    draw_top_stats, draw_turn_banner, fmt_num, ActionBtn,
 };
 use crate::engine::{lerp_rgb, rgb, Game, Rgb, Rng, Theme, THEMES};
-use crate::games::strategy::{wrap_text, Stage};
+use crate::games::strategy::{draw_bar_hd, wrap_text, Stage};
 use crate::term::Key;
 
 const TOTAL_DAYS: usize = 12;
 const EXT_TEMPS: [i32; TOTAL_DAYS] = [-45, -48, -52, -55, -60, -65, -70, -72, -78, -82, -86, -90];
-
-const WORKER_A: &[&str] = &[
-    ".YY.",
-    "YYYY",
-    ".OO.",
-    "OOOO",
-    ".BB.",
-    "B..B",
-];
-
-const WORKER_B: &[&str] = &[
-    ".YY.",
-    "YYYY",
-    ".OO.",
-    "OOOO",
-    ".BB.",
-    ".BB.",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -147,9 +130,9 @@ const DECREE_POOL: &[Decree] = &[
     },
     Decree {
         id: 8,
-        title: "Продувка турбин печи",
-        effect: "Сброс перегрева, +14 Угля, +6% Надежды",
-        d_coal: 14,
+        title: "Продувка турбин котла",
+        effect: "Сброс стресса котла до 0%, +16 Угля, +6% Надежды",
+        d_coal: 16,
         d_food: 0,
         d_hope: 6,
         d_insul: 0,
@@ -163,14 +146,16 @@ struct SnowFlake {
     y: f32,
     spd: f32,
     bright: f32,
+    streak: f32,
 }
 
 struct Worker {
     deck: usize, // 0=UL(Жилой), 1=UR(Теплица), 2=LL(Шахта), 3=LR(Медблок)
-    pos: f32,    // 0.12..0.88 within deck width
+    pos: f32,    // 0.14..0.86 within deck width
     dir: f32,
     spd: f32,
     phase: f32,
+    carrying: bool,
 }
 
 struct AshenColonyGame {
@@ -185,11 +170,12 @@ struct AshenColonyGame {
     best: i64,
     t: f32,
 
-    day: usize, // 1..=12
+    day: usize,    // 1..=12
     throttle: i32, // 1..=4
+    overdrive: bool,
     coal: i32,
     food: i32,
-    hope: i32,     // 0..=100
+    hope: i32, // 0..=100
     colonists: i32,
     insulation_c: i32,
     gen_stress: i32, // 0..=100
@@ -211,13 +197,14 @@ struct AshenColonyGame {
 impl AshenColonyGame {
     fn new(w: usize, h: usize) -> Self {
         let mut rng = Rng::from_time();
-        let mut snow = Vec::with_capacity(110);
-        for _ in 0..110 {
+        let mut snow = Vec::with_capacity(140);
+        for _ in 0..140 {
             snow.push(SnowFlake {
                 x: rng.f32(),
                 y: rng.f32(),
-                spd: rng.range_f32(0.18, 0.55),
+                spd: rng.range_f32(0.18, 0.62),
                 bright: rng.range_f32(0.45, 1.0),
+                streak: rng.range_f32(2.0, 5.5),
             });
         }
         let mut workers = Vec::with_capacity(8);
@@ -227,8 +214,9 @@ impl AshenColonyGame {
                     deck,
                     pos: if k == 0 { 0.28 } else { 0.72 },
                     dir: if k == 0 { 1.0 } else { -1.0 },
-                    spd: rng.range_f32(0.12, 0.22),
+                    spd: rng.range_f32(0.11, 0.21),
                     phase: rng.range_f32(0.0, 6.28),
+                    carrying: deck == 2 || (deck == 1 && k == 0),
                 });
             }
         }
@@ -245,6 +233,7 @@ impl AshenColonyGame {
             t: 0.0,
             day: 1,
             throttle: 2,
+            overdrive: false,
             coal: 58,
             food: 46,
             hope: 78,
@@ -258,7 +247,7 @@ impl AshenColonyGame {
             workers,
             particles: ParticlePool::new(),
             popups: PopupManager::new(),
-            status_ru: "Настрой мощность печи [↑/↓], выбери указ [1-3 / ←→] и жми [Space]!".into(),
+            status_ru: "Настрой печь [↑/↓], Форсаж пара [X], выбери указ [1-3 / ←→] и жми [Space]!".into(),
             cause_ru: String::new(),
             tip_ru: String::new(),
         };
@@ -272,6 +261,7 @@ impl AshenColonyGame {
         self.score = 0;
         self.day = 1;
         self.throttle = 2;
+        self.overdrive = false;
         self.coal = 58;
         self.food = 46;
         self.hope = 78;
@@ -282,7 +272,7 @@ impl AshenColonyGame {
         self.particles.clear();
         self.popups.clear();
         self.roll_decrees();
-        self.status_ru = "День 1/12: снаружи -45°C. Следи за теплом в бункере, углём и едой!".into();
+        self.status_ru = "День 1/12: снаружи -45°C. Следи за теплом, стрессом котла и указами!".into();
     }
 
     fn ext_temp(&self) -> i32 {
@@ -311,14 +301,14 @@ impl AshenColonyGame {
         match throttle {
             1 => "ЭКОНОМ",
             2 => "НОРМА",
-            3 => "ФОРСАЖ",
-            _ => "ПЕРЕГРУЗКА",
+            3 => "МАКС",
+            _ => "АВАРИЙН.",
         }
     }
 
     fn inner_temp(&self) -> i32 {
         let gen_heat = if self.coal > 0 {
-            Self::throttle_heat_c(self.throttle)
+            Self::throttle_heat_c(self.throttle) + if self.overdrive { 22 } else { 0 }
         } else {
             8
         };
@@ -340,7 +330,6 @@ impl AshenColonyGame {
     fn roll_decrees(&mut self) {
         let mut pool: Vec<Decree> = DECREE_POOL.to_vec();
         self.rng.shuffle(&mut pool);
-        // Ensure at least one coal-positive and one food/hope option so player is never soft-locked!
         let mut chosen = Vec::with_capacity(3);
         if let Some(p) = pool.iter().position(|d| d.d_coal >= 20) {
             chosen.push(pool.remove(p));
@@ -355,21 +344,52 @@ impl AshenColonyGame {
         self.selected_decree = 0;
     }
 
+    fn toggle_overdrive(&mut self, sfx: &mut Sfx) {
+        self.overdrive = !self.overdrive;
+        if self.overdrive {
+            sfx.play(SfxKind::Boost);
+            self.popups.push(
+                (self.w as f32) * 0.50,
+                7.0,
+                "ФОРСАЖ ПАРА ВКЛ! +22°C",
+                self.th.bg,
+                rgb(252, 148, 66),
+            );
+            self.status_ru = format!(
+                "ФОРСАЖ ПАРА ВКЛЮЧЁН (+22°C без угля, но +36% стресса котла/д)! В бункере: {}°C",
+                self.inner_temp()
+            );
+        } else {
+            sfx.play(SfxKind::Select);
+            self.popups.push(
+                (self.w as f32) * 0.50,
+                7.0,
+                "ФОРСАЖ ПАРА ВЫКЛ",
+                self.th.bg,
+                self.th.accent2,
+            );
+            self.status_ru = format!(
+                "Форсаж пара отключён — давление спадает. В бункере: {}°C",
+                self.inner_temp()
+            );
+        }
+    }
+
     fn advance_day(&mut self, sfx: &mut Sfx) {
         let dec = self.daily_decrees[self.selected_decree.min(2)];
-        self.day_anim_t = 0.60;
+        self.day_anim_t = 0.65;
 
         // Apply selected decree
         self.coal += dec.d_coal;
         self.food += dec.d_food;
         self.hope = (self.hope + dec.d_hope).clamp(0, 100);
-        self.insulation_c = (self.insulation_c + dec.d_insul).min(36);
+        self.insulation_c = (self.insulation_c + dec.d_insul).min(38);
         self.colonists = (self.colonists + dec.d_pop).clamp(0, 48);
         if dec.id == 8 {
             self.gen_stress = 0;
         }
 
-        // Daily production and consumption
+        // Daily production & consumption
         let coal_in = self.base_coal_prod();
         let coal_out = Self::throttle_coal_cost(self.throttle);
         let food_in = self.base_food_prod();
@@ -378,25 +398,38 @@ impl AshenColonyGame {
         self.coal += coal_in - coal_out;
         self.food += food_in - food_out;
 
-        // Generator stress when running Overdrive (throttle 4)
+        // Boiler stress from Steam Overdrive and Level 4 throttle
+        let mut stress_delta = 0i32;
+        if self.overdrive {
+            stress_delta += 36;
+        }
         if self.throttle == 4 {
-            self.gen_stress = (self.gen_stress + 34).min(100);
+            stress_delta += 28;
+        }
+        if stress_delta > 0 {
+            self.gen_stress = (self.gen_stress + stress_delta).min(100);
         } else {
-            self.gen_stress = (self.gen_stress - 22).max(0);
+            self.gen_stress = (self.gen_stress - 25).max(0);
         }
 
         let mut crisis_msg = String::new();
         if self.gen_stress >= 100 {
             self.gen_stress = 45;
-            self.throttle = 2;
-            self.coal = (self.coal - 10).max(0);
-            self.hope = (self.hope - 8).max(0);
-            crisis_msg = "⚠ Перегрузка генератора! Аварийный сброс клапанов (-10 угля).".into();
+            self.overdrive = false;
+            if self.throttle == 4 {
+                self.throttle = 2;
+            }
+            self.coal = (self.coal - 12).max(0);
+            self.hope = (self.hope - 10).max(0);
+            self.colonists = (self.colonists - 2).max(0);
+            crisis_msg = "⚠ ПРОРЫВ ПАРОВОГО КОТЛА! Аварийный сброс (-12 угля, -2 жит., форсаж откл.)!".into();
+            sfx.play(SfxKind::Crash);
         }
 
         let out_of_coal = self.coal <= 0;
         if out_of_coal {
             self.coal = 0;
+            self.overdrive = false;
         }
 
         // Thermal check
@@ -424,7 +457,7 @@ impl AshenColonyGame {
         }
 
         // Daily survival score + tactile sparks
-        let day_pts = 150 + self.colonists as i64 * 4 + self.hope as i64 * 2;
+        let day_pts = 150 + self.colonists as i64 * 4 + self.hope as i64 * 2 + if self.overdrive { 40 } else { 0 };
         self.score += day_pts;
         self.best = self.best.max(self.score);
 
@@ -432,7 +465,7 @@ impl AshenColonyGame {
             &mut self.rng,
             (self.w as f32) * 0.50,
             (self.h as f32) * 0.62,
-            16,
+            18,
             26.0,
             rgb(252, 206, 98),
             rgb(228, 108, 56),
@@ -450,7 +483,7 @@ impl AshenColonyGame {
         if self.colonists <= 0 {
             self.phase = Phase::GameOver;
             self.cause_ru = format!("Колония вымерла на дне {}/{} при {}°C!", self.day, TOTAL_DAYS, self.ext_temp());
-            self.tip_ru = "Совет: держи температуру в бункере выше -18°C и утепляй переборки до пика бури!".into();
+            self.tip_ru = "Совет: включай Форсаж пара [X] в пик бури (-80°C..-90°C) и утепляй переборки!".into();
             sfx.play(SfxKind::Crash);
             return;
         }
@@ -464,7 +497,7 @@ impl AshenColonyGame {
 
         // Victory check!
         if self.day >= TOTAL_DAYS {
-            let win_bonus = 800 + self.colonists as i64 * 25 + self.hope as i64 * 8;
+            let win_bonus = 850 + self.colonists as i64 * 25 + self.hope as i64 * 8;
             self.score += win_bonus;
             self.best = self.best.max(self.score);
             self.phase = Phase::Victory;
@@ -477,7 +510,6 @@ impl AshenColonyGame {
             return;
         }
 
-        // Move to next day
         self.day += 1;
         self.roll_decrees();
         sfx.play(SfxKind::Confirm);
@@ -492,6 +524,367 @@ impl AshenColonyGame {
                 self.inner_temp(),
                 dec.title
             );
+        }
+    }
+
+    fn draw_surface_world(&self, canvas: &mut PixelCanvas, y0: i32, ground_y: i32, bk_cx: i32, bk_w: i32) {
+        let hdw = canvas.hdw as i32;
+        let surf_h = (ground_y - y0).max(8);
+
+        // 1. Arctic sky gradient (warm golden aurora dawn on Victory!)
+        let (sky_top, sky_mid, sky_bot) = if self.phase == Phase::Victory {
+            (rgb(28, 38, 66), rgb(96, 68, 86), rgb(214, 146, 86))
+        } else {
+            let storm_t = ((-self.ext_temp() - 45) as f32 / 45.0).clamp(0.0, 1.0);
+            (
+                lerp_rgb(rgb(8, 14, 28), rgb(5, 9, 18), storm_t),
+                lerp_rgb(rgb(14, 26, 44), rgb(11, 18, 32), storm_t),
+                lerp_rgb(rgb(30, 50, 74), rgb(22, 34, 54), storm_t),
+            )
+        };
+        let mid_y = y0 + surf_h / 2;
+        canvas.fill_rect_grad_v_hd(0, y0, hdw, mid_y - y0, sky_top, sky_mid);
+        canvas.fill_rect_grad_v_hd(0, mid_y, hdw, ground_y - mid_y, sky_mid, sky_bot);
+
+        // Crisp arctic stars in upper sky
+        let stars = (hdw / 14).clamp(16, 46);
+        for i in 0..stars {
+            let sx = (i * 97 + 23) % hdw.max(1);
+            let sy = y0 + 1 + ((i * 37 + 7) % (surf_h / 2).max(2));
+            let tw = 0.45 + 0.55 * (self.t * 2.1 + i as f32 * 1.4).sin().abs();
+            canvas.set_hd(sx, sy, lerp_rgb(sky_top, rgb(224, 238, 252), tw * 0.72));
+        }
+
+        // 2. Northern Aurora Borealis curtains (shimmering emerald-cyan-violet ribbons!)
+        if surf_h >= 12 && self.phase != Phase::Victory {
+            let aur_h = (surf_h * 52 / 100).max(4);
+            let step = (hdw / 90).max(2);
+            let mut ax = 0;
+            while ax < hdw {
+                let fx = ax as f32 / hdw.max(1) as f32;
+                let wave = (fx * 7.5 + self.t * 0.65).sin() * 0.5 + (fx * 13.0 - self.t * 0.42).cos() * 0.35;
+                let ribbon_y = y0 + 2 + ((wave * 0.5 + 0.5) * (aur_h as f32 * 0.55)) as i32;
+                let intensity = (0.35 + 0.45 * (fx * 5.0 - self.t * 0.5).sin().abs()) * (1.0 - (fx - 0.5).abs() * 0.6);
+                let col_top = lerp_rgb(rgb(48, 232, 168), rgb(138, 108, 236), (fx * 2.0 + self.t * 0.12).sin().abs());
+                let col_bot = rgb(72, 224, 212);
+                let cur_h = (aur_h / 2).clamp(3, 9);
+                for dy in 0..cur_h {
+                    let f = dy as f32 / cur_h.max(1) as f32;
+                    let c = lerp_rgb(col_bot, col_top, f);
+                    let a = intensity * (1.0 - f) * 0.42;
+                    for dx in 0..step {
+                        canvas.add_hd(ax + dx, ribbon_y + dy, c, a);
+                    }
+                }
+                ax += step;
+            }
+        }
+
+        // 3. Distant jagged snow-capped mountain range (2 parallax layers!)
+        let far_peaks: &[(f32, f32)] = &[
+            (0.0, 0.25), (0.08, 0.68), (0.16, 0.34), (0.25, 0.84), (0.34, 0.42),
+            (0.44, 0.72), (0.56, 0.36), (0.68, 0.88), (0.78, 0.46), (0.89, 0.76), (1.0, 0.30),
+        ];
+        for win in far_peaks.windows(2) {
+            let x0 = win[0].0 * hdw as f32;
+            let x1 = win[1].0 * hdw as f32;
+            let xm = (x0 + x1) * 0.5;
+            let h_peak = (win[0].1.max(win[1].1) * surf_h as f32 * 0.72).max(4.0);
+            let py = (ground_y as f32 - h_peak).max(y0 as f32 + 1.0);
+            let mtn = [(x0, ground_y as f32), (xm, py), (x1, ground_y as f32)];
+            canvas.fill_poly_grad_hd(&mtn, rgb(66, 92, 122), rgb(24, 38, 58), None);
+            // Bright moonlit snow cap on left windward ridge!
+            let cap_y = py + (ground_y as f32 - py) * 0.38;
+            let cap_xl = xm - (xm - x0) * 0.38;
+            let cap_xr = xm + (x1 - xm) * 0.26;
+            let cap = [(xm, py), (cap_xr, cap_y), (xm - 2.0, cap_y - 1.5), (cap_xl, cap_y)];
+            canvas.fill_poly_grad_hd(&cap, rgb(228, 240, 252), rgb(146, 178, 206), None);
+        }
+
+        // 4. Arctic Watchtower on the left snow ridge with sweeping searchlight cone!
+        let wt_x = (bk_cx - bk_w / 3).clamp(24, (hdw - 30).max(24));
+        let wt_h = (surf_h * 66 / 100).clamp(8, 22);
+        let wt_top = ground_y - wt_h;
+        // Sweeping volumetric searchlight beam
+        let sweep = (self.t * 0.85).sin();
+        let beam_x = wt_x as f32 - 18.0 + sweep * 38.0;
+        let beam_y = (wt_top + 2) as f32 - 2.0;
+        for step_i in 1..=6 {
+            let f = step_i as f32 / 6.0;
+            let gx = wt_x as f32 + (beam_x - wt_x as f32) * f * 1.4;
+            let gy = (wt_top + 2) as f32 + (beam_y - wt_top as f32) * f;
+            canvas.radial_glow_hd(gx as i32, gy as i32, (6.0 + f * 16.0) as i32, (3.0 + f * 6.0) as i32, rgb(198, 228, 248), (1.0 - f * 0.7) * 0.18);
+        }
+        // Steel lattice legs & cross braces
+        let leg_col = rgb(72, 86, 104);
+        canvas.line_hd(wt_x - 6, ground_y, wt_x - 3, wt_top + 4, leg_col);
+        canvas.line_hd(wt_x + 6, ground_y, wt_x + 3, wt_top + 4, leg_col);
+        canvas.line_hd(wt_x - 5, ground_y - wt_h / 3, wt_x + 4, wt_top + 5, rgb(52, 64, 80));
+        canvas.line_hd(wt_x + 5, ground_y - wt_h / 3, wt_x - 4, wt_top + 5, rgb(52, 64, 80));
+        // Watchtower cabin + sloped snow roof + warm lantern window
+        canvas.fill_rect_grad_h_hd(wt_x - 5, wt_top + 1, 10, 4, rgb(84, 96, 114), rgb(44, 52, 66));
+        canvas.stroke_rect_hd(wt_x - 5, wt_top + 1, 10, 4, HD_OUTLINE);
+        let roof = [(wt_x as f32 - 8.0, (wt_top + 1) as f32), (wt_x as f32, (wt_top - 2) as f32), (wt_x as f32 + 8.0, (wt_top + 1) as f32)];
+        canvas.fill_poly_grad_hd(&roof, rgb(228, 240, 250), rgb(138, 168, 194), Some(HD_OUTLINE));
+        canvas.fill_rect_hd(wt_x - 2, wt_top + 2, 4, 2, rgb(252, 214, 108));
+        canvas.radial_glow_hd(wt_x, wt_top + 3, 10, 5, rgb(250, 196, 92), 0.25);
+
+        // Right-side cold weather radar/beacon antenna on snow ridge
+        let ant_x = (bk_cx + bk_w / 3).clamp(30, (hdw - 24).max(30));
+        let ant_h = (surf_h * 52 / 100).clamp(6, 16);
+        canvas.line_hd(ant_x, ground_y, ant_x, ground_y - ant_h, rgb(92, 108, 128));
+        canvas.line_hd(ant_x - 4, ground_y - ant_h + 3, ant_x + 4, ground_y - ant_h + 3, rgb(124, 146, 168));
+        if (self.t * 3.0).sin() > 0.1 {
+            canvas.set_hd(ant_x, ground_y - ant_h, rgb(246, 96, 108));
+            canvas.radial_glow_hd(ant_x, ground_y - ant_h, 6, 3, rgb(246, 96, 108), 0.32);
+        }
+
+        // 5. Smoking 32-bit shaded steel chimney rising above central generator!
+        let stack_w = (bk_w / 18).clamp(8, 22);
+        let stack_h = (surf_h * 76 / 100).clamp(8, 24);
+        let st_x0 = bk_cx - stack_w / 2;
+        let st_y0 = ground_y - stack_h;
+        canvas.fill_rect_grad_h_hd(st_x0, st_y0, stack_w, stack_h + 3, rgb(114, 126, 142), rgb(44, 52, 64));
+        canvas.stroke_rect_hd(st_x0, st_y0, stack_w, stack_h + 3, HD_OUTLINE);
+        // Iron flange collars & glowing furnace vent
+        canvas.fill_rect_hd(st_x0 - 2, st_y0, stack_w + 4, 2, rgb(134, 148, 166));
+        canvas.fill_rect_hd(st_x0 - 1, st_y0 + stack_h / 2, stack_w + 2, 1, rgb(94, 106, 122));
+        if self.overdrive || self.throttle >= 3 {
+            let glow_c = if self.overdrive { rgb(252, 134, 62) } else { rgb(236, 158, 72) };
+            canvas.fill_rect_hd(st_x0 + 2, st_y0 + 2, (stack_w - 4).max(2), 2, glow_c);
+            canvas.radial_glow_hd(bk_cx, st_y0, stack_w + 8, 6, glow_c, if self.overdrive { 0.45 } else { 0.22 });
+        }
+
+        // Volumetric drifting coal smoke & steam plumes!
+        let puffs = 4 + self.throttle as usize * 2 + if self.overdrive { 4 } else { 0 };
+        for p in 0..puffs {
+            let phase = (self.t * (0.75 + self.throttle as f32 * 0.22) + p as f32 / puffs as f32) % 1.0;
+            let px = bk_cx - (phase * 48.0) as i32 - (phase * phase * 18.0) as i32;
+            let py = (st_y0 - 2 - (phase * (surf_h as f32 * 0.42)) as i32).max(y0 + 1);
+            let rx = (4.0 + phase * 11.0) as i32;
+            let ry = (2.0 + phase * 4.2) as i32;
+            let base_c = if self.overdrive {
+                lerp_rgb(rgb(242, 186, 132), rgb(96, 114, 136), phase)
+            } else {
+                lerp_rgb(rgb(184, 198, 214), rgb(64, 78, 98), phase)
+            };
+            canvas.fill_ellipse_hd(px, py, rx, ry, base_c);
+            if self.overdrive && phase < 0.45 {
+                canvas.set_hd(px + ((p as i32 * 3) % 5) - 2, py, rgb(255, 212, 118));
+            }
+        }
+
+        // 6. Sculpted Snowdrifts along ground line
+        let drift_l = [
+            (0.0, ground_y as f32 + 2.0),
+            (0.0, (ground_y - 3) as f32),
+            (hdw as f32 * 0.18, (ground_y - 5) as f32),
+            (hdw as f32 * 0.36, (ground_y - 2) as f32),
+            (hdw as f32 * 0.50, (ground_y - 1) as f32),
+            (hdw as f32 * 0.68, (ground_y - 4) as f32),
+            (hdw as f32 * 0.86, (ground_y - 5) as f32),
+            (hdw as f32, (ground_y - 2) as f32),
+            (hdw as f32, ground_y as f32 + 2.0),
+        ];
+        canvas.fill_poly_grad_hd(&drift_l, rgb(228, 240, 250), rgb(146, 178, 206), None);
+        canvas.fill_rect_hd(0, ground_y, hdw, 2, rgb(176, 204, 224));
+    }
+
+    fn draw_room_interior(
+        &self,
+        canvas: &mut PixelCanvas,
+        di: usize,
+        x0: i32,
+        y0: i32,
+        w: i32,
+        h: i32,
+        warmth: f32,
+    ) {
+        if w < 12 || h < 8 {
+            return;
+        }
+        // Base wall gradient tinted by room archetype + ambient warmth
+        let (wall_top, wall_bot, floor_col) = match di {
+            0 => (
+                lerp_rgb(rgb(26, 36, 54), rgb(64, 48, 38), warmth),
+                lerp_rgb(rgb(18, 26, 40), rgb(44, 34, 28), warmth),
+                rgb(66, 52, 42),
+            ),
+            1 => (
+                lerp_rgb(rgb(22, 34, 52), rgb(34, 56, 62), warmth),
+                lerp_rgb(rgb(16, 24, 38), rgb(24, 42, 46), warmth),
+                rgb(46, 58, 66),
+            ),
+            2 => (
+                lerp_rgb(rgb(22, 26, 36), rgb(46, 38, 34), warmth),
+                lerp_rgb(rgb(14, 16, 24), rgb(30, 26, 24), warmth),
+                rgb(44, 44, 52),
+            ),
+            _ => (
+                lerp_rgb(rgb(24, 38, 52), rgb(46, 58, 70), warmth),
+                lerp_rgb(rgb(18, 28, 42), rgb(32, 44, 54), warmth),
+                rgb(54, 66, 78),
+            ),
+        };
+        canvas.fill_rect_grad_v_hd(x0, y0, w, h, wall_top, wall_bot);
+
+        // Floor deck steel plating
+        let floor_y = y0 + h - 3;
+        canvas.fill_rect_hd(x0, floor_y, w, 3, floor_col);
+        canvas.fill_rect_hd(x0, floor_y, w, 1, lerp_rgb(floor_col, rgb(164, 182, 198), 0.35));
+
+        // Thermal steam radiator pipe along upper back wall of every room!
+        let pipe_col = if self.overdrive {
+            rgb(252, 152, 74)
+        } else if self.coal > 0 {
+            lerp_rgb(rgb(104, 120, 138), rgb(232, 146, 68), warmth)
+        } else {
+            rgb(84, 114, 142)
+        };
+        canvas.fill_rect_hd(x0 + 2, y0 + 4, w - 4, 2, pipe_col);
+
+        match di {
+            0 => {
+                // LIVING QUARTERS: wooden bunk beds + warm hanging brass lamps!
+                let bunks = (w / 34).clamp(2, 4);
+                let step = w / (bunks + 1).max(1);
+                for k in 0..bunks {
+                    let bx = x0 + step * (k + 1) - 10;
+                    if bx + 20 < x0 + w - 2 {
+                        let bh = (h / 2).clamp(6, 12);
+                        let by = floor_y - bh;
+                        // Wooden posts
+                        canvas.fill_rect_hd(bx, by, 2, bh, rgb(124, 82, 48));
+                        canvas.fill_rect_hd(bx + 18, by, 2, bh, rgb(124, 82, 48));
+                        // Upper & lower mattresses + cozy quilts + pillows
+                        canvas.fill_rect_grad_h_hd(bx + 2, by + 2, 16, 2, rgb(198, 124, 78), rgb(156, 86, 52));
+                        canvas.fill_rect_hd(bx + 2, by + 1, 4, 2, rgb(236, 232, 220));
+                        canvas.fill_rect_grad_h_hd(bx + 2, floor_y - 3, 16, 2, rgb(116, 164, 184), rgb(78, 118, 142));
+                        canvas.fill_rect_hd(bx + 14, floor_y - 4, 4, 2, rgb(236, 232, 220));
+                        // Hanging warm brass lamp casting golden glow!
+                        let lx = bx + 10;
+                        let ly = y0 + 5;
+                        canvas.line_hd(lx, y0 + 1, lx, ly, rgb(134, 120, 92));
+                        canvas.fill_rect_hd(lx - 2, ly, 4, 2, rgb(252, 214, 114));
+                        canvas.radial_glow_hd(lx, ly + 2, 16, 9, rgb(250, 198, 96), 0.24 * warmth.max(0.35));
+                    }
+                }
+            }
+            1 => {
+                // HYDROPONIC GREENHOUSE: violet-cyan UV grow lights + leafy green plant beds!
+                let beds = (w / 36).clamp(2, 4);
+                let step = w / (beds + 1).max(1);
+                for k in 0..beds {
+                    let gx = x0 + step * (k + 1) - 11;
+                    if gx + 22 < x0 + w - 2 {
+                        // UV grow light fixture & violet-cyan volumetric beam
+                        let ly = y0 + 6;
+                        canvas.fill_rect_hd(gx + 2, ly, 18, 2, rgb(196, 142, 252));
+                        canvas.fill_rect_hd(gx + 5, ly + 1, 12, 1, rgb(138, 236, 252));
+                        canvas.radial_glow_hd(gx + 11, ly + 5, 18, 10, rgb(164, 112, 246), 0.24);
+                        canvas.radial_glow_hd(gx + 11, ly + 7, 14, 8, rgb(86, 224, 236), 0.16);
+                        // Raised metallic hydroponic planter trough
+                        let py = floor_y - 4;
+                        canvas.fill_rect_grad_h_hd(gx, py, 22, 4, rgb(92, 110, 124), rgb(52, 64, 76));
+                        canvas.stroke_rect_hd(gx, py, 22, 4, HD_OUTLINE);
+                        // Lush leafy green plants & glowing berries
+                        for p in 0..4 {
+                            let px = gx + 3 + p * 5;
+                            let sway = ((self.t * 2.2 + (k * 4 + p) as f32).sin() * 1.0) as i32;
+                            canvas.fill_ellipse_hd(px + sway, py - 2, 4, 3, rgb(64, 178, 108));
+                            canvas.fill_ellipse_hd(px + sway - 1, py - 3, 2, 2, rgb(124, 236, 152));
+                        }
+                    }
+                }
+            }
+            2 => {
+                // COAL MINE: dark rock seam, timber supports, steel rails & glowing coal ore cart!
+                // Left coal vein wall
+                let seam_w = (w / 5).clamp(8, 28);
+                let seam = [
+                    (x0 as f32, (y0 + 6) as f32),
+                    ((x0 + seam_w) as f32, (y0 + 10) as f32),
+                    ((x0 + seam_w - 4) as f32, (floor_y - 5) as f32),
+                    ((x0 + seam_w + 2) as f32, floor_y as f32),
+                    (x0 as f32, floor_y as f32),
+                ];
+                canvas.fill_poly_grad_hd(&seam, rgb(42, 44, 54), rgb(18, 20, 28), Some(HD_OUTLINE));
+                // Gleaming coal crystals / amber ore veins
+                for k in 0..4 {
+                    let cx = x0 + 3 + (k * 5) % (seam_w - 4).max(2);
+                    let cy = y0 + 9 + (k * 3) % (h - 14).max(2);
+                    canvas.fill_rect_hd(cx, cy, 3, 2, rgb(238, 168, 72));
+                }
+                // Heavy timber mine arch supports
+                let sup_cnt = (w / 32).clamp(2, 4);
+                for s in 1..=sup_cnt {
+                    let sx = x0 + (w * s) / (sup_cnt + 1);
+                    canvas.fill_rect_grad_h_hd(sx - 1, y0 + 6, 3, floor_y - y0 - 6, rgb(128, 86, 48), rgb(74, 48, 26));
+                    canvas.line_hd(sx - 5, y0 + 7, sx + 5, y0 + 7, rgb(116, 78, 44));
+                }
+                // Steel mine rails along floor!
+                canvas.aa_line_hd((x0 + 4) as f32, (floor_y - 1) as f32, (x0 + w - 4) as f32, (floor_y - 1) as f32, rgb(174, 194, 212), 0.9);
+                // 3D shaded coal ore cart rolling gently on rails
+                let cart_x = x0 + w / 2 + ((self.t * 0.9).sin() * (w as f32 * 0.14)) as i32;
+                let cart_y = floor_y - 7;
+                // Glowing coal heap inside cart
+                canvas.fill_ellipse_hd(cart_x, cart_y, 8, 3, rgb(34, 32, 38));
+                canvas.fill_ellipse_hd(cart_x - 2, cart_y - 1, 4, 2, rgb(246, 152, 58));
+                canvas.radial_glow_hd(cart_x, cart_y, 14, 7, rgb(246, 148, 56), 0.22);
+                let cart_body = [
+                    ((cart_x - 10) as f32, cart_y as f32),
+                    ((cart_x + 10) as f32, cart_y as f32),
+                    ((cart_x + 8) as f32, (floor_y - 2) as f32),
+                    ((cart_x - 8) as f32, (floor_y - 2) as f32),
+                ];
+                canvas.fill_poly_grad_hd(&cart_body, rgb(118, 126, 140), rgb(54, 60, 72), Some(HD_OUTLINE));
+                canvas.fill_circle_hd(cart_x - 5, floor_y - 1, 1, rgb(196, 206, 218));
+                canvas.fill_circle_hd(cart_x + 5, floor_y - 1, 1, rgb(196, 206, 218));
+            }
+            _ => {
+                // MEDBAY & HQ: glowing green ECG monitors, medical beds & red cross cabinet!
+                // Red cross medical supply cabinet
+                let cab_x = x0 + 6;
+                let cab_y = y0 + 7;
+                canvas.fill_rect_grad_h_hd(cab_x, cab_y, 14, 8, rgb(228, 236, 244), rgb(172, 186, 202));
+                canvas.stroke_rect_hd(cab_x, cab_y, 14, 8, HD_OUTLINE);
+                canvas.fill_rect_hd(cab_x + 6, cab_y + 1, 2, 6, rgb(228, 72, 86));
+                canvas.fill_rect_hd(cab_x + 3, cab_y + 3, 8, 2, rgb(228, 72, 86));
+
+                // Live Glowing Green ECG Vital Monitor Screen!
+                let mon_x = x0 + w / 2 - 12;
+                let mon_y = y0 + 7;
+                let mon_w = 24.min(w - 16).max(12);
+                let mon_h = (h / 3).clamp(5, 8);
+                canvas.fill_rect_hd(mon_x, mon_y, mon_w, mon_h, rgb(10, 26, 22));
+                canvas.stroke_rect_hd(mon_x, mon_y, mon_w, mon_h, rgb(92, 134, 146));
+                canvas.radial_glow_hd(mon_x + mon_w / 2, mon_y + mon_h / 2, mon_w, mon_h + 2, rgb(86, 236, 152), 0.22);
+                // Live animated tiny ECG waveform on the monitor!
+                let mid = mon_y + mon_h / 2;
+                let mut prev = (mon_x + 1, mid);
+                for k in 1..(mon_w - 1) {
+                    let ph = ((k as f32 / mon_w as f32) + self.t * 0.9) % 1.0;
+                    let dy = if (0.42..0.48).contains(&ph) {
+                        -(mon_h / 2 - 1).max(1)
+                    } else if (0.48..0.54).contains(&ph) {
+                        (mon_h / 3).max(1)
+                    } else {
+                        0
+                    };
+                    let cur = (mon_x + k, (mid + dy).clamp(mon_y + 1, mon_y + mon_h - 2));
+                    canvas.aa_line_hd(prev.0 as f32, prev.1 as f32, cur.0 as f32, cur.1 as f32, rgb(118, 248, 174), 0.95);
+                    prev = cur;
+                }
+
+                // Clean medical beds & HQ console
+                let bed_x = x0 + w - 26;
+                if bed_x > x0 + 18 {
+                    canvas.fill_rect_grad_h_hd(bed_x, floor_y - 4, 20, 3, rgb(228, 236, 244), rgb(168, 184, 200));
+                    canvas.fill_rect_hd(bed_x + 2, floor_y - 5, 5, 2, rgb(118, 214, 236));
+                    canvas.fill_rect_hd(bed_x, floor_y - 2, 2, 2, rgb(94, 108, 124));
+                    canvas.fill_rect_hd(bed_x + 18, floor_y - 2, 2, 2, rgb(94, 108, 124));
+                }
+            }
         }
     }
 }
@@ -582,6 +975,9 @@ impl Game for AshenColonyGame {
                     self.selected_decree = (d - 1) as usize;
                     sfx.play(SfxKind::Select);
                 }
+                Key::Alt => {
+                    self.toggle_overdrive(sfx);
+                }
                 Key::Space | Key::Enter | Key::Action => {
                     self.advance_day(sfx);
                 }
@@ -596,12 +992,11 @@ impl Game for AshenColonyGame {
         self.popups.step(dt);
         self.day_anim_t = (self.day_anim_t - dt).max(0.0);
 
-        // Exterior falling blizzard snow (faster & windier at -80°C..-90°C!)
-        let storm_k = 1.0 + ((-self.ext_temp() - 45) as f32 / 45.0).clamp(0.0, 1.3);
+        let storm_k = 1.0 + ((-self.ext_temp() - 45) as f32 / 45.0).clamp(0.0, 1.4);
         let boost = if self.day_anim_t > 0.0 { 2.4 } else { 1.0 };
         for sf in &mut self.snow {
-            sf.x -= sf.spd * 0.42 * storm_k * boost * dt;
-            sf.y += sf.spd * 0.65 * storm_k * boost * dt;
+            sf.x -= sf.spd * 0.45 * storm_k * boost * dt;
+            sf.y += sf.spd * 0.62 * storm_k * boost * dt;
             if sf.x < 0.0 {
                 sf.x += 1.0;
             }
@@ -611,7 +1006,6 @@ impl Game for AshenColonyGame {
             }
         }
 
-        // Animated workers pacing across all 4 bunker decks
         let work_spd = if self.day_anim_t > 0.0 { 2.6 } else { 1.0 };
         for wk in &mut self.workers {
             wk.pos += wk.dir * wk.spd * work_spd * dt;
@@ -628,275 +1022,273 @@ impl Game for AshenColonyGame {
     fn render(&self, canvas: &mut PixelCanvas) {
         canvas.clear(self.th.bg);
         let stage = Stage::compute(canvas.w, canvas.h);
-        let decree_rows = (stage.cell_h * 23 / 100).clamp(4, 7);
+        let decree_rows = (stage.cell_h * 22 / 100).clamp(4, 7);
         let scene_bot_row = stage.bot_row.saturating_sub(decree_rows);
-        let scene_y0 = stage.px_y0;
+        let scene_y0 = stage.hd_y0;
         let scene_y1 = (scene_bot_row * 2) as i32;
-        let scene_h = (scene_y1 - scene_y0).max(16);
+        let scene_h = (scene_y1 - scene_y0).max(20);
 
-        // Divide cutaway vertically: Top 24% Frozen Blizzard Surface, Bottom 76% Underground Bunker!
-        let surface_h = ((scene_h as f32) * 0.24).round().clamp(6.0, 26.0) as i32;
+        // Zoomed-out cutaway split: Top 28% Frozen Surface + Aurora + Mountains, Bottom 72% Underground Bunker!
+        let surface_h = ((scene_h as f32) * 0.28).round().clamp(10.0, 32.0) as i32;
         let ground_y = scene_y0 + surface_h;
 
-        // 1. Exterior arctic blizzard sky (or warm golden sunrise on Victory!)
-        let (sky_top, sky_bot) = if self.phase == Phase::Victory {
-            (rgb(36, 48, 76), rgb(168, 114, 72))
-        } else {
-            let storm_t = ((-self.ext_temp() - 45) as f32 / 45.0).clamp(0.0, 1.0);
-            (
-                lerp_rgb(rgb(14, 24, 38), rgb(10, 16, 28), storm_t),
-                lerp_rgb(rgb(28, 46, 68), rgb(22, 34, 52), storm_t),
-            )
-        };
-        canvas.fill_rect_grad_v(0, scene_y0, canvas.pw as i32, surface_h, sky_top, sky_bot);
-
-        // Distant snowy jagged mountain silhouette
-        for x in 0..canvas.pw as i32 {
-            let ridge = ((x as f32 * 0.08).sin() * 2.5 + (x as f32 * 0.21).cos() * 1.4).round() as i32;
-            let ry = (ground_y - 3 - ridge.abs()).max(scene_y0);
-            canvas.fill_rect_px(x, ry, 1, ground_y - ry, rgb(42, 62, 84));
-        }
-        // Snowpack crust on ground surface
-        canvas.fill_rect_px(0, ground_y - 2, canvas.pw as i32, 3, rgb(184, 206, 224));
-        canvas.fill_rect_px(0, ground_y - 2, canvas.pw as i32, 1, rgb(224, 238, 248));
-
-        // 2. Frozen subterranean earth bedrock below ground_y
-        canvas.fill_rect_grad_v(
-            0,
-            ground_y + 1,
-            canvas.pw as i32,
-            (canvas.ph as i32 - ground_y).max(1),
-            rgb(20, 28, 38),
-            rgb(12, 16, 24),
-        );
-
-        // 3. MASSIVE UNDERGROUND CUTAWAY FROST BUNKER!
-        let bk_w = ((stage.px_w as f32) * 0.84).round().clamp(58.0, 230.0) as i32;
-        let bk_h = ((scene_y1 - ground_y - 3) as f32).clamp(14.0, 74.0) as i32;
-        let bk_x0 = (stage.px_w - bk_w) / 2;
+        // Bunker dimensions in native 2×2 HD space (`540×130` at `270×65`)
+        let bk_w = ((stage.hd_w as f32) * 0.88).round().clamp(112.0, 480.0) as i32;
+        let bk_h = ((scene_y1 - ground_y - 3) as f32).clamp(18.0, 74.0) as i32;
+        let bk_x0 = (stage.hd_w - bk_w) / 2;
         let bk_y0 = ground_y + 2;
         let bk_cx = bk_x0 + bk_w / 2;
 
-        // Exhaust smokestack rising through the snow into the blizzard!
-        let stack_w = (bk_w / 18).clamp(4, 12);
-        let stack_h = (surface_h - 2).clamp(4, 18);
-        canvas.fill_rect_px(bk_cx - stack_w / 2, ground_y - stack_h, stack_w, stack_h + 3, rgb(58, 66, 76));
-        canvas.stroke_rect_px(bk_cx - stack_w / 2, ground_y - stack_h, stack_w, stack_h + 3, rgb(98, 112, 128));
-        // Curling exhaust coal smoke puffs proportional to throttle!
-        let puffs = 2 + self.throttle as usize * 2;
-        for p in 0..puffs {
-            let phase = (self.t * (0.9 + self.throttle as f32 * 0.25) + p as f32 * 0.42) % 1.0;
-            let px = bk_cx - (phase * 18.0) as i32;
-            let py = (ground_y - stack_h - 1 - (phase * 9.0) as i32).max(scene_y0);
-            let col = lerp_rgb(rgb(186, 152, 118), rgb(72, 86, 102), phase);
-            canvas.fill_circle_px(px, py, if phase > 0.5 { 2 } else { 1 }, col);
+        // 1. Frozen Surface World (Aurora, Mountains, Watchtower, Chimney, Snowdrifts)
+        self.draw_surface_world(canvas, scene_y0, ground_y, bk_cx, bk_w);
+
+        // 2. Permafrost subterranean earth strata around bunker
+        canvas.fill_rect_grad_v_hd(
+            0,
+            ground_y + 1,
+            stage.hd_w,
+            (canvas.hdh as i32 - ground_y).max(1),
+            rgb(20, 30, 44),
+            rgb(10, 14, 22),
+        );
+        // Subtle permafrost rock strata lines
+        let mut sy = ground_y + 8;
+        while sy < scene_y1 {
+            canvas.fill_rect_alpha_hd(0, sy, stage.hd_w, 1, rgb(56, 76, 98), 0.16);
+            sy += 9;
         }
 
-        // Central Generator dimensions & 4 flanking worker decks
-        let gen_w = (bk_w * 20 / 100).clamp(12, 42);
+        // 3. Central Steam Generator & 4 Flanking Worker Decks geometry (HD coords)
+        let gen_w = (bk_w * 18 / 100).clamp(24, 82);
         let gen_x0 = bk_cx - gen_w / 2;
-        let wing_w = (bk_w - gen_w - 6) / 2;
-        let left_x0 = bk_x0 + 2;
-        let right_x0 = gen_x0 + gen_w + 1;
+        let wing_w = (bk_w - gen_w - 8) / 2;
+        let left_x0 = bk_x0 + 3;
+        let right_x0 = gen_x0 + gen_w + 2;
         let mid_y = bk_y0 + bk_h / 2;
 
-        // SMOOTH PIXEL THERMAL GLOW radiating outward from the central coal generator!
-        let heat_power = if self.coal > 0 {
-            0.32 + (self.throttle as f32) * 0.21 + (self.insulation_c as f32 * 0.012)
-        } else {
-            0.12
-        };
-        let pulse = 0.94 + 0.06 * (self.t * 5.2).sin();
-        let max_rx = (bk_w as f32 * 0.52).max(1.0);
-        let max_ry = (bk_h as f32 * 0.65).max(1.0);
-        let inv_rx2 = 1.0 / (max_rx * max_rx);
-        let inv_ry2 = 1.0 / (max_ry * max_ry);
-        let fire_cy = bk_y0 + bk_h * 64 / 100;
-
-        let warm_core = rgb(164, 86, 36);
-        let warm_mid = rgb(88, 56, 38);
-        let chill_cold = rgb(24, 42, 64);
-
-        let py_lo = (bk_y0 + 1).max(0);
-        let py_hi = (bk_y0 + bk_h - 1).min(canvas.ph as i32);
-        let px_lo = (bk_x0 + 1).max(0);
-        let px_hi = (bk_x0 + bk_w - 1).min(canvas.pw as i32);
-        for py in py_lo..py_hi {
-            let dy = (py - fire_cy) as f32;
-            let dy2 = dy * dy * inv_ry2;
-            let off = py as usize * canvas.pw;
-            for px in px_lo..px_hi {
-                let dx = (px - bk_cx) as f32;
-                let d2 = dx * dx * inv_rx2 + dy2;
-                let warmth = ((1.0 - d2 / (heat_power * 1.15).max(0.15)) * pulse).clamp(0.0, 1.0);
-                let col = if warmth > 0.52 {
-                    lerp_rgb(warm_mid, warm_core, (warmth - 0.52) / 0.48)
-                } else {
-                    lerp_rgb(chill_cold, warm_mid, warmth / 0.52)
-                };
-                canvas.pixels[off + px as usize] = col;
-            }
-        }
-
-        // Bunker concrete outer retaining shell & frost trim
-        canvas.stroke_rect_px(bk_x0, bk_y0, bk_w, bk_h, rgb(124, 146, 168));
-        canvas.stroke_rect_px(bk_x0 + 1, bk_y0 + 1, bk_w - 2, bk_h - 2, rgb(48, 58, 70));
-
-        // Deck floor girders separating upper & lower levels
-        canvas.fill_rect_px(left_x0, mid_y, wing_w, 2, rgb(64, 72, 82));
-        canvas.fill_rect_px(right_x0, mid_y, wing_w, 2, rgb(64, 72, 82));
-        // Shaft walls separating decks from Central Generator
-        canvas.fill_rect_px(gen_x0 - 1, bk_y0 + 1, 2, bk_h - 2, rgb(76, 84, 94));
-        canvas.fill_rect_px(gen_x0 + gen_w, bk_y0 + 1, 2, bk_h - 2, rgb(76, 84, 94));
-
-        // 4 Worker Decks — props & clear Russian deck labels!
-        let decks = [
-            (left_x0, bk_y0 + 2, wing_w, (mid_y - bk_y0 - 2).max(4), "Жилой отсек"),
-            (right_x0, bk_y0 + 2, wing_w, (mid_y - bk_y0 - 2).max(4), "Теплица (Еда)"),
-            (left_x0, mid_y + 2, wing_w, (bk_y0 + bk_h - mid_y - 3).max(4), "Угольная шахта"),
-            (right_x0, mid_y + 2, wing_w, (bk_y0 + bk_h - mid_y - 3).max(4), "Медблок и Штаб"),
-        ];
-        for (di, &(dx, dy, dw, dh, dname)) in decks.iter().enumerate() {
-            // Subtle room props scaled to deck dimensions
-            let prop_y = dy + dh - 4;
-            match di {
-                0 => {
-                    // Bunks & warm wall lamps
-                    for k in 0..3 {
-                        let bx = dx + 3 + k * (dw / 3).max(5);
-                        if bx + 4 < dx + dw {
-                            canvas.fill_rect_px(bx, prop_y, 5, 3, rgb(92, 74, 56));
-                            canvas.fill_rect_px(bx, prop_y, 5, 1, rgb(164, 134, 96));
-                        }
-                    }
-                }
-                1 => {
-                    // Hydroponic green plant beds + grow lights
-                    for k in 0..3 {
-                        let gx = dx + 3 + k * (dw / 3).max(5);
-                        if gx + 5 < dx + dw {
-                            canvas.fill_rect_px(gx, prop_y + 1, 6, 2, rgb(74, 148, 96));
-                            canvas.fill_rect_px(gx + 1, dy + 2, 4, 1, rgb(246, 224, 136));
-                        }
-                    }
-                }
-                2 => {
-                    // Coal seam & ore cart
-                    canvas.fill_rect_px(dx + 2, prop_y - 1, (dw / 4).max(4), 4, rgb(32, 34, 42));
-                    canvas.fill_rect_px(dx + dw / 2, prop_y, 6, 3, rgb(84, 72, 62));
-                    canvas.fill_rect_px(dx + dw / 2 + 1, prop_y - 1, 4, 1, rgb(28, 30, 36));
-                }
-                _ => {
-                    // Infirmary cots + glowing medical cross
-                    canvas.fill_rect_px(dx + dw / 2 - 1, dy + 3, 2, 4, rgb(228, 96, 108));
-                    canvas.fill_rect_px(dx + dw / 2 - 2, dy + 4, 4, 2, rgb(228, 96, 108));
-                    canvas.fill_rect_px(dx + 3, prop_y + 1, 6, 2, rgb(186, 198, 212));
-                }
-            }
-            let lbl_row = (dy / 2) as usize;
-            canvas.put_text_centered(dx.max(0) as usize, dw.max(1) as usize, lbl_row, dname, self.th.text, None, false);
-        }
-
-        // Animated Worker Sprites walking along the 4 bunker decks!
         let in_temp = self.inner_temp();
-        let cold_workers = in_temp < -18;
-        let wk_scale = (bk_h as f32 / 38.0).clamp(0.65, 1.45);
-        let wk_pal: &[(char, Rgb)] = if cold_workers {
-            &[
-                ('Y', rgb(168, 222, 246)),
-                ('O', rgb(88, 142, 186)),
-                ('B', rgb(48, 66, 92)),
-            ]
+        let warmth = ((in_temp + 50) as f32 / 65.0).clamp(0.08, 1.0);
+
+        let decks = [
+            (left_x0, bk_y0 + 3, wing_w, (mid_y - bk_y0 - 3).max(6), "Жилой отсек"),
+            (right_x0, bk_y0 + 3, wing_w, (mid_y - bk_y0 - 3).max(6), "Теплица"),
+            (left_x0, mid_y + 2, wing_w, (bk_y0 + bk_h - mid_y - 4).max(6), "Угольная шахта"),
+            (right_x0, mid_y + 2, wing_w, (bk_y0 + bk_h - mid_y - 4).max(6), "Медблок и Штаб"),
+        ];
+
+        // Render all 4 richly illustrated HD rooms
+        for (di, &(dx, dy, dw, dh, _)) in decks.iter().enumerate() {
+            self.draw_room_interior(canvas, di, dx, dy, dw, dh, warmth);
+        }
+
+        // 4. ROARING 32-BIT SHADED CENTRAL STEAM GENERATOR CORE + RADIATING THERMAL BLOOM!
+        let fire_cy = bk_y0 + bk_h * 60 / 100;
+        let pulse = 0.92 + 0.08 * (self.t * 5.8).sin();
+        let heat_rad_scale = if self.coal > 0 {
+            (0.45 + self.throttle as f32 * 0.18 + if self.overdrive { 0.34 } else { 0.0 }) * pulse
         } else {
-            &[
-                ('Y', rgb(246, 206, 112)),
-                ('O', rgb(214, 128, 62)),
-                ('B', rgb(56, 68, 84)),
-            ]
+            0.18
         };
+        let glow_col = if self.overdrive {
+            rgb(252, 128, 56)
+        } else if self.coal > 0 {
+            rgb(238, 152, 68)
+        } else {
+            rgb(76, 134, 178)
+        };
+        // Smooth radial thermal glow washing organically across the central core and inner wings!
+        canvas.radial_glow_hd(
+            bk_cx,
+            fire_cy,
+            ((bk_w as f32) * 0.44 * heat_rad_scale.min(1.18)) as i32,
+            ((bk_h as f32) * 0.54 * heat_rad_scale.min(1.18)) as i32,
+            glow_col,
+            if self.overdrive { 0.38 } else { 0.28 },
+        );
+
+        // Reinforced concrete outer bunker shell & steel girders
+        canvas.stroke_rect_hd(bk_x0, bk_y0, bk_w, bk_h, rgb(138, 164, 188));
+        canvas.stroke_rect_hd(bk_x0 + 1, bk_y0 + 1, bk_w - 2, bk_h - 2, rgb(52, 64, 78));
+        canvas.stroke_rect_hd(bk_x0 + 2, bk_y0 + 2, bk_w - 4, bk_h - 4, HD_OUTLINE);
+
+        // Floor separator I-beams & generator shaft steel bulkheads
+        canvas.fill_rect_grad_v_hd(left_x0, mid_y, wing_w, 2, rgb(104, 118, 136), rgb(44, 52, 64));
+        canvas.fill_rect_grad_v_hd(right_x0, mid_y, wing_w, 2, rgb(104, 118, 136), rgb(44, 52, 64));
+        canvas.fill_rect_grad_h_hd(gen_x0 - 2, bk_y0 + 2, 3, bk_h - 4, rgb(108, 122, 140), rgb(42, 48, 60));
+        canvas.fill_rect_grad_h_hd(gen_x0 + gen_w - 1, bk_y0 + 2, 3, bk_h - 4, rgb(108, 122, 140), rgb(42, 48, 60));
+
+        // Central Boiler Shaft interior & cylindrical brass/iron furnace vessel
+        canvas.fill_rect_grad_v_hd(gen_x0 + 1, bk_y0 + 2, gen_w - 2, bk_h - 4, rgb(32, 36, 46), rgb(18, 20, 28));
+        let core_w = (gen_w * 64 / 100).clamp(12, 46);
+        let core_x = bk_cx - core_w / 2;
+        let core_y = bk_y0 + 6;
+        let core_h = (bk_h - 13).max(8);
+
+        // Horizontal pressurized steam distribution capsules into all 4 rooms!
+        let pipe_hi = if self.overdrive { rgb(255, 186, 98) } else { rgb(212, 162, 92) };
+        let pipe_lo = if self.overdrive { rgb(196, 78, 42) } else { rgb(98, 72, 48) };
+        for &py in &[bk_y0 + 7, mid_y + 5] {
+            canvas.fill_capsule_hd((gen_x0 - 12) as f32, py as f32, (gen_x0 + gen_w + 12) as f32, py as f32, 1.4, pipe_hi, pipe_lo, Some(HD_OUTLINE));
+        }
+
+        // Cylindrical 3D shaded boiler casing + pressure dome
+        canvas.fill_rect_grad_h_hd(core_x, core_y, core_w, core_h, rgb(118, 124, 138), rgb(48, 52, 64));
+        canvas.stroke_rect_hd(core_x, core_y, core_w, core_h, HD_OUTLINE);
+        canvas.fill_sphere_hd(bk_cx, core_y + 2, (core_w as f32 * 0.24).clamp(2.5, 6.0), rgb(172, 138, 86), rgb(252, 232, 178), rgb(72, 54, 34), Some(HD_OUTLINE));
+
+        // Glowing recessed firebox hearth with multi-layered roaring flames!
+        let hear_w = (core_w - 6).max(6);
+        let hear_x = bk_cx - hear_w / 2;
+        let hear_h = (core_h * 66 / 100).max(5);
+        let hear_y = core_y + core_h - hear_h - 2;
+        canvas.fill_rect_hd(hear_x, hear_y, hear_w, hear_h, rgb(22, 16, 18));
+        if self.coal > 0 {
+            let flame_frac = (0.32 + self.throttle as f32 * 0.16 + if self.overdrive { 0.20 } else { 0.0 }).min(1.0);
+            let fh = (hear_h as f32 * flame_frac).max(3.0);
+            let sway = (self.t * 11.0).sin() * 2.5;
+            let base_y = (hear_y + hear_h) as f32;
+            let outer_flame = [
+                (hear_x as f32 + 1.0, base_y),
+                (bk_cx as f32 + sway, base_y - fh),
+                ((hear_x + hear_w - 1) as f32, base_y),
+            ];
+            let inner_flame = [
+                ((bk_cx - hear_w / 4) as f32, base_y),
+                (bk_cx as f32 - sway * 0.6, base_y - fh * 0.68),
+                ((bk_cx + hear_w / 4) as f32, base_y),
+            ];
+            let f_top = if self.overdrive { rgb(255, 118, 58) } else { rgb(246, 152, 56) };
+            canvas.fill_poly_grad_hd(&outer_flame, f_top, rgb(212, 64, 48), None);
+            canvas.fill_poly_grad_hd(&inner_flame, rgb(255, 250, 198), rgb(252, 198, 88), None);
+            canvas.radial_glow_hd(bk_cx, (base_y - fh * 0.45) as i32, hear_w + 10, (fh as i32) + 5, f_top, 0.36);
+        }
+        // Horizontal iron boiler grate bars
+        let mut gy = hear_y + 2;
+        while gy < hear_y + hear_h {
+            canvas.fill_rect_hd(hear_x - 1, gy, hear_w + 2, 1, rgb(64, 68, 78));
+            gy += 3;
+        }
+        // Boiler stress HD bar tucked neatly below hearth
+        let stress_col = if self.gen_stress >= 70 { self.th.bad } else if self.gen_stress >= 35 { self.th.warn } else { self.th.accent2 };
+        draw_bar_hd(
+            canvas,
+            gen_x0 + 4,
+            bk_y0 + bk_h - 6,
+            (gen_w - 8).max(8),
+            3,
+            self.gen_stress as f32 / 100.0,
+            self.th.warn,
+            stress_col,
+            rgb(20, 22, 30),
+            Some(rgb(76, 84, 96)),
+        );
+
+        // 5. Parka-Clad 32-bit HD Workers striding across all 4 decks!
+        let wk_size = ((bk_h as f32) * 0.25).clamp(7.0, 14.0);
+        let cold_workers = in_temp < -18;
         for wk in &self.workers {
             let (dx, dy, dw, dh, _) = decks[wk.deck];
-            let wx = dx + (wk.pos * dw as f32) as i32;
-            let wy = dy + dh - 3;
-            let spr = if ((self.t * 6.0 + wk.phase) as i32) % 2 == 0 {
-                WORKER_A
+            let wx = dx as f32 + wk.pos * dw as f32;
+            let feet_y = (dy + dh - 3) as f32;
+            let coat_col = if cold_workers {
+                rgb(122, 178, 218)
             } else {
-                WORKER_B
+                match wk.deck {
+                    0 => rgb(198, 122, 72), // Living quarters russet parka
+                    1 => rgb(78, 178, 118), // Botanist emerald parka
+                    2 => rgb(232, 168, 66), // Coal miner amber parka
+                    _ => rgb(118, 186, 224), // Medic ice-blue parka
+                }
             };
-            blit_sprite_centered(
+            draw_hd_worker(
                 canvas,
-                spr,
-                wk_pal,
                 wx,
-                wy,
-                wk_scale,
-                wk_scale,
-                wk.dir < 0.0,
-                Some(OUTLINE_DARK),
-                None,
+                feet_y,
+                wk_size,
+                self.t * 6.5 + wk.phase,
+                wk.carrying,
+                coat_col,
             );
         }
 
-        // Roaring Central Coal Generator Furnace & Glowing Core!
-        let core_w = (gen_w * 56 / 100).clamp(6, 22);
-        let core_x = bk_cx - core_w / 2;
-        canvas.fill_rect_px(gen_x0 + 1, bk_y0 + 2, gen_w - 2, bk_h - 4, rgb(42, 46, 56));
-        // Vertical glowing boiler conduit
-        let pipe_col = match self.throttle {
-            1 => rgb(164, 104, 52),
-            2 => rgb(224, 142, 58),
-            3 => rgb(246, 174, 72),
-            _ => rgb(248, 108, 72),
+        // 6. Clear Russian Room Titles & Live Operational Status Badges!
+        let thermal_tag = if in_temp < -18 {
+            ("МОРОЗ!", self.th.bad)
+        } else if in_temp < -6 {
+            ("ПРОХЛАДНО", self.th.warn)
+        } else {
+            ("ТЕПЛО", self.th.good)
         };
-        canvas.fill_rect_px(core_x, bk_y0 + 3, core_w, bk_h - 8, rgb(28, 26, 30));
-        let flame_h = (((bk_h - 10) as f32) * (0.28 + self.throttle as f32 * 0.18)).round().max(4.0) as i32;
-        let fire_base = bk_y0 + bk_h - 5;
-        for dy in 0..flame_h {
-            let f = dy as f32 / flame_h.max(1) as f32;
-            let sway = ((self.t * 10.0 + dy as f32 * 0.5).sin() * 1.4).round() as i32;
-            let w_sl = ((core_w as f32) * (1.0 - f * 0.55)).round().max(2.0) as i32;
-            let c = if f < 0.35 {
-                rgb(252, 232, 138)
-            } else if f < 0.72 {
-                pipe_col
-            } else {
-                rgb(212, 74, 52)
-            };
-            canvas.fill_rect_px(bk_cx + sway - w_sl / 2, fire_base - dy, w_sl, 1, c);
-        }
-        // Horizontal iron boiler ribs
-        let mut ry = bk_y0 + 5;
-        while ry < fire_base - 1 {
-            canvas.fill_rect_px(core_x - 1, ry, core_w + 2, 1, rgb(76, 82, 92));
-            ry += 5;
-        }
-        // Throttle & inner temp badge right on the generator crown!
-        let gen_row = ((bk_y0 + 2) / 2) as usize;
-        let t_lbl = format!("ПЕЧЬ УР.{}", self.throttle);
-        canvas.put_text_centered(gen_x0.max(0) as usize, gen_w.max(1) as usize, gen_row, &t_lbl, self.th.gold, Some(rgb(36, 38, 46)), true);
-        let tmp_row = ((bk_y0 + bk_h - 3) / 2) as usize;
-        let tmp_col = if in_temp < -18 { self.th.bad } else if in_temp < -6 { self.th.warn } else { self.th.good };
-        canvas.put_text_centered(
-            gen_x0.max(0) as usize,
-            gen_w.max(1) as usize,
-            tmp_row,
-            &format!("{}°C", in_temp),
-            tmp_col,
-            Some(rgb(28, 28, 34)),
-            true,
-        );
-
-        // 4. Exterior falling blizzard snow particles (layered crisply over sky & mountain edges!)
-        for sf in &self.snow {
-            let sx = (sf.x * canvas.pw as f32) as i32;
-            let sy = scene_y0 + (sf.y * (surface_h + 2) as f32) as i32;
-            if sy >= scene_y0 && sy <= ground_y + 1 {
-                let c = lerp_rgb(rgb(138, 178, 212), rgb(242, 248, 255), sf.bright);
-                canvas.set_px(sx, sy, c);
+        let room_details = [
+            format!("{} жит · {}", self.colonists, thermal_tag.0),
+            format!("+{} ед/д · UV", self.base_food_prod()),
+            format!("+{} уг/д · {}", self.base_coal_prod(), thermal_tag.0),
+            format!("Над {}% · {}", self.hope, thermal_tag.0),
+        ];
+        for (di, &(dx, dy, dw, _, dname)) in decks.iter().enumerate() {
+            let cell_x = (dx / 2).max(0) as usize;
+            let cell_w = (dw / 2).max(1) as usize;
+            let lbl_row = (dy / 2) as usize;
+            canvas.put_text_clipped(cell_x + 1, lbl_row, cell_w.saturating_sub(2), dname, self.th.text, None, true);
+            let badge = &room_details[di];
+            let blen = badge.chars().count();
+            if cell_w > dname.chars().count() + blen + 4 {
+                let bx = cell_x + cell_w - blen - 2;
+                let bcol = if di == 1 {
+                    rgb(142, 232, 182)
+                } else {
+                    thermal_tag.1
+                };
+                canvas.put_text_clipped(bx, lbl_row, blen + 1, badge, bcol, None, true);
             }
         }
 
-        // Exterior blizzard weather badge & compact thermal/coal forecast in top-left/right sky
+        // Generator crown labels (Throttle + Overdrive + Inner Temp + Boiler Stress)
+        let gen_col0 = (gen_x0 / 2).max(0) as usize;
+        let gen_cw = (gen_w / 2).max(1) as usize;
+        let gen_row = ((bk_y0 + 2) / 2) as usize;
+        let t_lbl = if self.overdrive {
+            format!("УР.{} + ПАР!", self.throttle)
+        } else {
+            format!("ПЕЧЬ УР.{}", self.throttle)
+        };
+        canvas.put_text_centered(
+            gen_col0,
+            gen_cw,
+            gen_row,
+            &t_lbl,
+            if self.overdrive { rgb(255, 198, 96) } else { self.th.gold },
+            Some(rgb(30, 32, 42)),
+            true,
+        );
+        let tmp_row = ((bk_y0 + bk_h - 4) / 2) as usize;
+        let tmp_col = if in_temp < -18 { self.th.bad } else if in_temp < -6 { self.th.warn } else { self.th.good };
+        canvas.put_text_centered(
+            gen_col0,
+            gen_cw,
+            tmp_row,
+            &format!("{}°C · СТР {}%", in_temp, self.gen_stress),
+            tmp_col,
+            Some(rgb(22, 24, 32)),
+            true,
+        );
+
+        // 7. Blowing Blizzard Snow Streaks over surface sky & mountain ridges!
+        let wind_dx = 2.0 + ((-self.ext_temp() - 45) as f32 / 15.0).max(0.0);
+        for sf in &self.snow {
+            let sx = sf.x * stage.hd_w as f32;
+            let sy = scene_y0 as f32 + sf.y * (surface_h + 2) as f32;
+            if sy >= scene_y0 as f32 && sy <= (ground_y + 1) as f32 {
+                let c = lerp_rgb(rgb(142, 184, 218), rgb(244, 250, 255), sf.bright);
+                if sf.bright > 0.72 {
+                    canvas.aa_line_hd(sx, sy, sx - sf.streak * wind_dx * 0.45, sy + sf.streak * 0.45, c, 0.72);
+                } else {
+                    canvas.set_hd(sx as i32, sy as i32, c);
+                }
+            }
+        }
+
+        // Compact sky telemetry pills
         let ext_lbl = format!(
             " БУРЯ: {}°C  ·  ДЕНЬ {}/{}  ·  УТЕПЛЕНИЕ +{}°C ",
             self.ext_temp(),
@@ -908,24 +1300,45 @@ impl Game for AshenColonyGame {
 
         let coal_net = self.base_coal_prod() - Self::throttle_coal_cost(self.throttle);
         let pred_lbl = format!(
-            " БАЛАНС: УГОЛЬ {:+}/д · ЕДА {:+}/д · ЖИТЕЛИ {} ",
+            " БАЛАНС: УГОЛЬ {:+}/д · ЕДА {:+}/д · СТРЕСС {}% ",
             coal_net,
             self.base_food_prod() - self.daily_food_need(),
-            self.colonists
+            self.gen_stress
         );
         let px_r = canvas.w.saturating_sub(pred_lbl.chars().count() + 4);
         if px_r > ext_lbl.chars().count() + 6 {
-            canvas.put_pill(
-                px_r,
-                stage.top_row,
-                &pred_lbl,
-                self.th.text,
-                rgb(26, 36, 50),
-                false,
-            );
+            canvas.put_pill(px_r, stage.top_row, &pred_lbl, self.th.text, rgb(22, 32, 48), false);
         }
 
-        // 5. Daily Russian Decrees Strip (3 crisp selectable cards above action buttons!)
+        // HD Coal / Hope gauge bars embedded along bunker roof!
+        let g_w = (bk_w / 4).clamp(24, 84);
+        let g_y = bk_y0 - 1;
+        draw_bar_hd(
+            canvas,
+            bk_x0 + 4,
+            g_y,
+            g_w,
+            2,
+            (self.coal as f32 / 100.0).clamp(0.0, 1.0),
+            self.th.warn,
+            self.th.gold,
+            rgb(20, 24, 34),
+            None,
+        );
+        draw_bar_hd(
+            canvas,
+            bk_x0 + bk_w - g_w - 4,
+            g_y,
+            g_w,
+            2,
+            (self.hope as f32 / 100.0).clamp(0.0, 1.0),
+            self.th.bad,
+            self.th.good,
+            rgb(20, 24, 34),
+            None,
+        );
+
+        // 8. Daily Russian Decrees Strip (3 crisp selectable cards above action buttons)
         let margin_x = (canvas.w / 32).clamp(2, 6);
         let usable_w = canvas.w.saturating_sub(margin_x * 2);
         let gap = 2usize;
@@ -968,12 +1381,6 @@ impl Game for AshenColonyGame {
             }
         }
 
-        // Compact Coal / Food / Hope pixel gauge bars tucked inside bunker roof border
-        let g_w = (bk_w / 4).clamp(12, 34);
-        let g_y = bk_y0 - 1;
-        draw_bar_px(canvas, bk_x0 + 2, g_y, g_w, 1, (self.coal as f32 / 100.0).clamp(0.0, 1.0), self.th.warn, self.th.gold, rgb(22, 26, 34));
-        draw_bar_px(canvas, bk_x0 + bk_w - g_w - 2, g_y, g_w, 1, (self.hope as f32 / 100.0).clamp(0.0, 1.0), self.th.bad, self.th.good, rgb(22, 26, 34));
-
         self.particles.render(canvas);
         self.popups.render(canvas);
 
@@ -990,15 +1397,22 @@ impl Game for AshenColonyGame {
             &self.th,
             1,
             &self.status_ru,
-            if in_temp < -18 || self.coal < 15 { self.th.bad } else { self.th.accent },
+            if in_temp < -18 || self.coal < 15 || self.gen_stress >= 70 {
+                self.th.bad
+            } else if self.overdrive {
+                rgb(252, 152, 66)
+            } else {
+                self.th.accent
+            },
         );
 
         let throttle_lbl = format!("Печь ур.{} ({})", self.throttle, Self::throttle_name(self.throttle));
+        let od_lbl = if self.overdrive { "Форсаж пара: ВКЛ" } else { "Форсаж пара (+22°C)" };
         let btns = [
             ActionBtn::normal("↑ / ↓", &throttle_lbl, self.th.warn),
-            ActionBtn::normal("1-3 / ←→", "Выбрать указ", self.th.accent2),
+            ActionBtn::normal("X", od_lbl, if self.overdrive { self.th.bad } else { rgb(246, 158, 72) }),
+            ActionBtn::normal("1-3 / ←→", "Указ", self.th.accent2),
             ActionBtn::primary("Space", "Принять указ (след. день)", self.th.good),
-            ActionBtn::normal("R", "Заново", self.th.muted),
         ];
         draw_action_buttons(canvas, &self.th, &btns);
 
@@ -1007,25 +1421,25 @@ impl Game for AshenColonyGame {
             draw_here_marker(
                 canvas,
                 &self.th,
-                bk_cx.clamp(6, canvas.w as i32 - 6) as usize,
+                (bk_cx / 2).clamp(6, (canvas.w as i32 - 6).max(6)) as usize,
                 ((bk_y0 - 3).max(4) / 2) as usize,
-                "ГЕНЕРАТОР",
+                "ПАРОВОЙ КОТЁЛ",
                 pulse,
             );
             draw_start_card(
                 canvas,
                 &self.th,
                 "ASHEN COLONY",
-                "Управляй угольным генератором и указами, чтобы пережить 12 дней Стужи!",
+                "Управляй паровым котлом, форсажем и указами, чтобы пережить 12 дней Стужи!",
                 &[
-                    ("▲", self.th.warn, "Генератор [↑/↓]: греет 4 палубы, но сжигает уголь"),
-                    ("❄", self.th.accent2, "Мороз падает с -45°C до -90°C — утепляй бункер!"),
-                    ("1-3", self.th.good, "Ежедневные указы: уголь, еда, надежда и утепление"),
+                    ("▲", self.th.warn, "Котёл [↑/↓]: греет 4 палубы, но сжигает уголь"),
+                    ("⚡", rgb(252, 148, 66), "Форсаж пара [X]: +22°C без угля, но копит стресс!"),
+                    ("1-3", self.th.good, "Ежедневные указы: шахта, теплица, медблок, утепление"),
                 ],
                 &[
-                    ("↑ / ↓", "Мощность печи (1: Эконом .. 4: Перегрузка)"),
-                    ("1-3 / ←→", "Выбрать указ дня на нижней панели"),
-                    ("Space / Enter", "Принять указ и пережить сутки"),
+                    ("↑ / ↓", "Мощность печи (ур.1 Эконом .. ур.4 Аварийная)"),
+                    ("X / C", "Включить/выключить Форсаж пара (+22°C, риск стресса)"),
+                    ("1-3 / Space", "Выбрать указ дня и пережить сутки"),
                 ],
                 self.t,
             );
@@ -1046,7 +1460,7 @@ impl Game for AshenColonyGame {
                     fmt_num(self.best)
                 ),
                 won,
-                Some((bk_cx, fire_cy)),
+                Some((bk_cx / 2, fire_cy)),
                 self.t,
             );
         }
@@ -1057,12 +1471,12 @@ impl Game for AshenColonyGame {
                 &self.th,
                 "ПРАВИЛА: ASHEN COLONY",
                 &[
-                    "• Продержись все 12 дней Великой Стужи (мороз усиливается с -45°C до -90°C).",
-                    "• Регулируй мощность центрального угольного генератора клавишами [↑ / ↓].",
-                    "• Держи температуру внутри бункера выше -18°C, иначе жители начнут замерзать!",
-                    "• Каждый день выбирай 1 из 3 указов [1-3 / ←→] и жми [Space], чтобы прожить день.",
-                    "• Уровень 4 (Перегрузка) даёт максимум тепла, но накапливает перегрев печи.",
-                    "• Утепление переборок навсегда повышает тепло бункера — бери его до бури!",
+                    "• Продержись 12 дней Великой Стужи (снаружи от -45°C до -90°C).",
+                    "• Регулируй мощность центрального котла клавишами [↑ / ↓].",
+                    "• [X] Форсаж пара даёт +22°C без траты угля, но повышает стресс котла (+36%/д)!",
+                    "• При 100% стресса происходит прорыв труб (-12 угля, -2 жителя).",
+                    "• Держи температуру выше -18°C, иначе начнётся обморожение колонистов.",
+                    "• Каждый день выбирай 1 из 3 указов [1-3 / ←→] и жми [Space] для нового дня.",
                 ],
             );
         }

@@ -1,92 +1,22 @@
-//! Game 4: Space Blaster — Classic vertical space shooter with large scaled starfighter,
-//! 2 switchable-formation Wingmen (1-3), Nova Beam (Space), Homing Missiles (X),
-//! powerups, and huge multi-section destructible Dreadnought Bosses!
+//! Game 4: Space Blaster — 32/64-Bit HD zoomed-out deep space shooter with
+//! volumetric nebula & Phong ringed planet backdrop, HD Starfighter + 2 mini wingmen drones,
+//! 3 distinct HD enemy classes (Dart Interceptor, Twin-Hull Bomber, Shielded Cruiser),
+//! selectable & droppable weapons (Spread / Plasma Laser / Homing), Nova Beam,
+//! and a massive multi-turret HD Dreadnought Boss with destructible armor plates!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::sprite::{blit_sprite_centered, PopupManager, OUTLINE_DARK};
-use crate::engine::ui::{
-    draw_action_buttons, draw_bar_px, draw_gameover_card, draw_help_card, draw_here_marker,
-    draw_start_card, draw_telegraph, draw_top_stats, fmt_num, ActionBtn,
+use crate::engine::hd::{
+    draw_hd_dreadnought, draw_hd_space_backdrop, draw_hd_starfighter, HD_OUTLINE,
 };
-use crate::engine::{rgb, Game, Rgb, Rng, Theme, THEMES};
-use crate::games::arcade::{shake_offset, DeathInfo, Phase, Stage, WorldParticles};
+use crate::engine::sprite::PopupManager;
+use crate::engine::ui::{
+    draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
+    draw_telegraph, draw_top_stats, fmt_num, ActionBtn,
+};
+use crate::engine::{rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
+use crate::games::arcade::{draw_bar_hd, shake_offset_hd, DeathInfo, Phase, Stage, WorldParticles};
 use crate::term::Key;
-
-const PAL_SPACE: &[(char, Rgb)] = &[
-    ('W', rgb(244, 248, 252)), // crisp hull white
-    ('C', rgb(104, 218, 246)), // arctic cyan canopy & wing trim
-    ('B', rgb(54, 108, 164)),  // wing armor steel-blue
-    ('G', rgb(248, 208, 96)),  // thruster gold & core
-    ('O', rgb(236, 138, 62)),  // afterburner amber
-    ('R', rgb(234, 86, 104)),  // enemy coral crimson
-    ('D', rgb(42, 48, 66)),    // dark dreadnought plating
-    ('S', rgb(104, 118, 142)), // steel ribs
-    ('E', rgb(104, 216, 152)), // shield mint
-];
-
-// Large 13×12 Starfighter (~35×32 px on 270×65!)
-const FIGHTER_SPR: &[&str] = &[
-    "......W......",
-    ".....WWW.....",
-    "....WWCWW....",
-    "....WCCCW....",
-    "...WWCCCWW...",
-    "..BWWWWWWWB..",
-    ".BBWWWWWWWBB.",
-    "BBBWWWBWWWBBB",
-    "BB.WWW.WWW.BB",
-    "...BB...BB...",
-    "....O...O....",
-    "....G...G....",
-];
-
-const WINGMAN_SPR: &[&str] = &[
-    "...W...",
-    "..WCW..",
-    ".WCCCW.",
-    "BWWWWWB",
-    ".BB.BB.",
-    "..O.O..",
-    ".......",
-];
-
-const SCOUT_SPR: &[&str] = &[
-    "..RR..RR..",
-    ".RRRRRRRR.",
-    "RRDGGGGDRR",
-    ".RRRRRRRR.",
-    "..DRWWWRD.",
-    "...DRRRD..",
-    "....RRR...",
-    ".....R....",
-];
-
-const CORVETTE_SPR: &[&str] = &[
-    "....SSSSS....",
-    "..SSDDDDDSS..",
-    ".SRRRRRRRRRS.",
-    "SRRGGWWWGGGRS",
-    "SRRRRRRRRRRRS",
-    ".SSDRRRRRDSS.",
-    "..R..RRR..R..",
-    "......R......",
-];
-
-// Huge 26×12 Multi-Section Dreadnought Boss (~70×32 px on 270×65!)
-const DREADNOUGHT_SPR: &[&str] = &[
-    "......SSSSSSSSSSSSSS......",
-    "....SSDDDDDDDDDDDDDDSS....",
-    "..SSDDDRRRRRRRRRRRRDDDDS..",
-    ".SDDRRRRRDDDDDDDDRRRRRDDS.",
-    "SDDRRGGDRRGGGGGGDRRGGRRDDS",
-    "SDDRRGWDRRGWWWWGRDRWGRRDDS",
-    "SDDRRGGDRRGGGGGGDRRGGRRDDS",
-    ".SSDDDDDRRRRRRRRRRDDDDDSS.",
-    "..SS.RR..SSDDDDSS..RR.SS..",
-    ".....RR....RRRR....RR.....",
-    "............GG............",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Formation {
@@ -106,9 +36,41 @@ impl Formation {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum WeaponKind {
+    Spread,
+    PlasmaLaser,
+    Homing,
+}
+
+impl WeaponKind {
+    fn next(self) -> Self {
+        match self {
+            WeaponKind::Spread => WeaponKind::PlasmaLaser,
+            WeaponKind::PlasmaLaser => WeaponKind::Homing,
+            WeaponKind::Homing => WeaponKind::Spread,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            WeaponKind::Spread => "ВЕЕР",
+            WeaponKind::PlasmaLaser => "ПЛАЗМА",
+            WeaponKind::Homing => "РАКЕТЫ",
+        }
+    }
+    fn color(self) -> Rgb {
+        match self {
+            WeaponKind::Spread => rgb(104, 224, 252),
+            WeaponKind::PlasmaLaser => rgb(104, 232, 168),
+            WeaponKind::Homing => rgb(248, 204, 86),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EnemyKind {
-    Scout,
-    Corvette,
+    DartInterceptor,
+    TwinBomber,
+    ShieldedCruiser,
 }
 
 struct Enemy {
@@ -119,6 +81,7 @@ struct Enemy {
     vy: f32,
     phase: f32,
     hp: i32,
+    shield_hp: i32,
     fire_cd: f32,
     telegraph: f32,
     flash: f32,
@@ -131,7 +94,8 @@ struct PShot {
     vx: f32,
     vy: f32,
     dmg: i32,
-    missile: bool,
+    kind: WeaponKind,
+    pierce: bool,
     alive: bool,
 }
 
@@ -145,8 +109,9 @@ struct EShot {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PowerKind {
-    Triple,
-    Missiles,
+    Spread,
+    Laser,
+    Homing,
     Shield,
 }
 
@@ -188,14 +153,15 @@ pub struct SpaceBlaster {
     vx: f32,
     vy: f32,
     formation: Formation,
+    weapon: WeaponKind,
+    weapon_lvl: i32,
     hp: i32,
     shield: bool,
     invuln_t: f32,
     hit_flash: f32,
-    triple_t: f32,
     fire_cd: f32,
     nova_charge: f32, // 0..100
-    nova_t: f32,      // active beam duration
+    nova_t: f32,
     missile_cd: f32,
 
     // Wave & score
@@ -231,17 +197,18 @@ impl SpaceBlaster {
             phase: Phase::Start,
             show_help: false,
             px: world_w * 0.5,
-            py: 80.0,
+            py: 81.0,
             vx: 0.0,
             vy: 0.0,
             formation: Formation::Wide,
+            weapon: WeaponKind::Spread,
+            weapon_lvl: 1,
             hp: 3,
             shield: false,
             invuln_t: 0.0,
             hit_flash: 0.0,
-            triple_t: 0.0,
             fire_cd: 0.0,
-            nova_charge: 40.0,
+            nova_charge: 45.0,
             nova_t: 0.0,
             missile_cd: 0.0,
             t: 0.0,
@@ -261,7 +228,7 @@ impl SpaceBlaster {
                 active: false,
                 x: world_w * 0.5,
                 y: -20.0,
-                vx: 22.0,
+                vx: 28.0,
                 left_hp: 10,
                 right_hp: 10,
                 core_hp: 16,
@@ -290,22 +257,31 @@ impl SpaceBlaster {
 
         let w = self.world_w;
         self.px = w * 0.5;
-        self.py = 80.0;
-        for i in 0..4 {
-            let ex = w * (0.20 + i as f32 * 0.20);
+        self.py = 81.0;
+        let fleet = [
+            (0.16, 16.0, EnemyKind::DartInterceptor),
+            (0.36, 22.0, EnemyKind::TwinBomber),
+            (0.56, 15.0, EnemyKind::ShieldedCruiser),
+            (0.76, 22.0, EnemyKind::TwinBomber),
+            (0.88, 16.0, EnemyKind::DartInterceptor),
+        ];
+        for (i, &(fx, ey, kind)) in fleet.iter().enumerate() {
+            let ex = w * fx;
+            let (hp, sh, vy) = match kind {
+                EnemyKind::DartInterceptor => (2, 0, 13.0),
+                EnemyKind::TwinBomber => (4, 0, 9.5),
+                EnemyKind::ShieldedCruiser => (5, 3, 7.5),
+            };
             self.enemies.push(Enemy {
-                kind: if i % 2 == 0 {
-                    EnemyKind::Scout
-                } else {
-                    EnemyKind::Corvette
-                },
+                kind,
                 x: ex,
-                y: 16.0 + (i % 2) as f32 * 10.0,
+                y: ey,
                 base_x: ex,
-                vy: 10.0,
-                phase: i as f32 * 1.4,
-                hp: if i % 2 == 0 { 2 } else { 4 },
-                fire_cd: 1.4 + i as f32 * 0.35,
+                vy,
+                phase: i as f32 * 1.3,
+                hp,
+                shield_hp: sh,
+                fire_cd: 1.3 + i as f32 * 0.3,
                 telegraph: 0.0,
                 flash: 0.0,
                 alive: true,
@@ -320,18 +296,19 @@ impl SpaceBlaster {
         self.vx = 0.0;
         self.vy = 0.0;
         self.formation = Formation::Wide;
+        self.weapon = WeaponKind::Spread;
+        self.weapon_lvl = 1;
         self.hp = 3;
         self.shield = false;
         self.invuln_t = 0.0;
         self.hit_flash = 0.0;
-        self.triple_t = 0.0;
         self.fire_cd = 0.0;
         self.nova_charge = 45.0;
         self.nova_t = 0.0;
         self.missile_cd = 0.0;
         self.wave = 1;
         self.wave_kills = 0;
-        self.spawn_cd = 0.9;
+        self.spawn_cd = 0.85;
         self.score = 0;
         self.hitstop = 0.0;
         self.shake = 0.0;
@@ -352,11 +329,11 @@ impl SpaceBlaster {
 
     fn wingmen_positions(&self) -> [(f32, f32); 2] {
         match self.formation {
-            Formation::Wide => [(self.px - 19.0, self.py + 2.0), (self.px + 19.0, self.py + 2.0)],
-            Formation::Wedge => [(self.px - 9.0, self.py - 8.0), (self.px + 9.0, self.py - 8.0)],
+            Formation::Wide => [(self.px - 24.0, self.py + 2.0), (self.px + 24.0, self.py + 2.0)],
+            Formation::Wedge => [(self.px - 11.0, self.py - 8.0), (self.px + 11.0, self.py - 8.0)],
             Formation::Shield => {
                 let a = self.t * 4.5;
-                let rx = 14.0;
+                let rx = 18.0;
                 let ry = 10.0;
                 [
                     (self.px + a.cos() * rx, self.py + a.sin() * ry),
@@ -370,16 +347,17 @@ impl SpaceBlaster {
         if self.missile_cd > 0.0 {
             return;
         }
-        self.missile_cd = 3.2;
+        self.missile_cd = 3.0;
         sfx.play(SfxKind::Boost);
-        for &(ox, vx) in &[(-10.0, -34.0), (-4.0, -14.0), (4.0, 14.0), (10.0, 34.0)] {
+        for &(ox, vx) in &[(-14.0, -42.0), (-5.0, -16.0), (5.0, 16.0), (14.0, 42.0)] {
             self.pshots.push(PShot {
                 x: self.px + ox,
                 y: self.py - 4.0,
                 vx,
-                vy: -62.0,
+                vy: -68.0,
                 dmg: 3,
-                missile: true,
+                kind: WeaponKind::Homing,
+                pierce: false,
                 alive: true,
             });
         }
@@ -387,17 +365,17 @@ impl SpaceBlaster {
     }
 
     fn spawn_boss(&mut self) {
-        let scale_hp = 10 + (self.wave - 1) * 4;
+        let scale_hp = 12 + (self.wave - 1) * 5;
         self.boss = Dreadnought {
             active: true,
             x: self.world_w * 0.5,
             y: -14.0,
-            vx: 24.0 + self.wave as f32 * 3.0,
+            vx: 30.0 + self.wave as f32 * 4.0,
             left_hp: scale_hp,
             right_hp: scale_hp,
-            core_hp: scale_hp + 6,
-            max_total_hp: scale_hp * 3 + 6,
-            fire_cd: 1.5,
+            core_hp: scale_hp + 8,
+            max_total_hp: scale_hp * 3 + 8,
+            fire_cd: 1.45,
             telegraph: 0.0,
             flash_l: 0.0,
             flash_r: 0.0,
@@ -426,7 +404,7 @@ impl SpaceBlaster {
                 self.px,
                 self.py,
                 20,
-                55.0,
+                60.0,
                 rgb(104, 216, 152),
                 rgb(104, 218, 246),
                 0.0,
@@ -444,7 +422,7 @@ impl SpaceBlaster {
             self.px,
             self.py,
             22,
-            60.0,
+            66.0,
             rgb(234, 86, 104),
             rgb(248, 208, 96),
             0.0,
@@ -471,10 +449,11 @@ impl SpaceBlaster {
     }
 
     fn maybe_drop_powerup(&mut self, x: f32, y: f32) {
-        if self.rng.f32() < 0.24 {
-            let kind = match self.rng.range_usize(0, 3) {
-                0 => PowerKind::Triple,
-                1 => PowerKind::Missiles,
+        if self.rng.f32() < 0.28 {
+            let kind = match self.rng.range_usize(0, 4) {
+                0 => PowerKind::Spread,
+                1 => PowerKind::Laser,
+                2 => PowerKind::Homing,
                 _ => PowerKind::Shield,
             };
             self.powerups.push(Powerup {
@@ -483,6 +462,122 @@ impl SpaceBlaster {
                 y,
                 alive: true,
             });
+        }
+    }
+
+    /// Renders distinct 32-bit HD Enemy ships: Dart Interceptor, Twin-Hull Bomber, Shielded Cruiser!
+    fn draw_hd_enemy(&self, canvas: &mut PixelCanvas, e: &Enemy, hcx: f32, hcy: f32, s: f32) {
+        let sx = s * 2.0;
+        let flash = if e.flash > 0.0 {
+            Some(rgb(255, 250, 240))
+        } else {
+            None
+        };
+        match e.kind {
+            EnemyKind::DartInterceptor => {
+                let hi = flash.unwrap_or(rgb(242, 92, 112));
+                let lo = flash.unwrap_or(rgb(128, 32, 48));
+                canvas.radial_glow_hd(hcx as i32, (hcy - s * 0.42) as i32, (sx * 0.25) as i32, (s * 0.25) as i32, rgb(252, 168, 72), 0.35);
+                let dart = [
+                    (hcx, hcy + s * 0.56),
+                    (hcx + sx * 0.52, hcy - s * 0.36),
+                    (hcx + sx * 0.18, hcy - s * 0.16),
+                    (hcx, hcy - s * 0.44),
+                    (hcx - sx * 0.18, hcy - s * 0.16),
+                    (hcx - sx * 0.52, hcy - s * 0.36),
+                ];
+                canvas.fill_poly_grad_hd(&dart, hi, lo, Some(HD_OUTLINE));
+                canvas.fill_sphere_hd(hcx as i32, (hcy + s * 0.04) as i32, (s * 0.15).max(1.5), rgb(252, 212, 86), rgb(255, 255, 232), lo, None);
+            }
+            EnemyKind::TwinBomber => {
+                let hi = flash.unwrap_or(rgb(236, 152, 74));
+                let lo = flash.unwrap_or(rgb(114, 58, 28));
+                let steel = flash.unwrap_or(rgb(122, 136, 160));
+                // Bridge wing connecting twin hulls
+                canvas.fill_rect_grad_v_hd((hcx - sx * 0.56) as i32, (hcy - s * 0.22) as i32, (sx * 1.12) as i32, (s * 0.36).max(3.0) as i32, steel, rgb(42, 48, 66));
+                // Twin armored catamaran pods
+                for side in [-0.38f32, 0.38] {
+                    let px = hcx + side * sx;
+                    let pod = [
+                        (px, hcy + s * 0.56),
+                        (px + sx * 0.16, hcy + s * 0.10),
+                        (px + sx * 0.14, hcy - s * 0.48),
+                        (px - sx * 0.14, hcy - s * 0.48),
+                        (px - sx * 0.16, hcy + s * 0.10),
+                    ];
+                    canvas.fill_poly_grad_hd(&pod, hi, lo, Some(HD_OUTLINE));
+                }
+                // Central amber bomb bay core
+                canvas.fill_sphere_hd(hcx as i32, hcy as i32, (s * 0.18).max(1.8), rgb(252, 216, 94), rgb(255, 255, 238), rgb(232, 84, 96), Some(HD_OUTLINE));
+            }
+            EnemyKind::ShieldedCruiser => {
+                let hi = flash.unwrap_or(rgb(174, 134, 238));
+                let lo = flash.unwrap_or(rgb(68, 46, 118));
+                let hull = [
+                    (hcx, hcy + s * 0.54),
+                    (hcx + sx * 0.62, hcy + s * 0.04),
+                    (hcx + sx * 0.44, hcy - s * 0.46),
+                    (hcx - sx * 0.44, hcy - s * 0.46),
+                    (hcx - sx * 0.62, hcy + s * 0.04),
+                ];
+                canvas.fill_poly_grad_hd(&hull, hi, lo, Some(HD_OUTLINE));
+                canvas.fill_sphere_hd(hcx as i32, hcy as i32, (s * 0.20).max(1.8), rgb(104, 224, 252), rgb(255, 255, 255), hi, Some(HD_OUTLINE));
+                // Translucent curved frontal cyan energy shield while shield_hp > 0!
+                if e.shield_hp > 0 {
+                    canvas.radial_glow_hd(hcx as i32, (hcy + s * 0.48) as i32, (sx * 0.72) as i32, (s * 0.28) as i32, rgb(104, 224, 252), 0.30);
+                    let steps = 14;
+                    let mut prev: Option<(f32, f32)> = None;
+                    for i in 0..=steps {
+                        let a = 0.20 + (i as f32 / steps as f32) * (std::f32::consts::PI - 0.40);
+                        let px = hcx + a.cos() * sx * 0.72;
+                        let py = hcy + a.sin() * s * 0.66;
+                        if let Some((lx, ly)) = prev {
+                            canvas.aa_line_hd(lx, ly, px, py, rgb(118, 236, 255), 0.92);
+                        }
+                        prev = Some((px, py));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders the massive 64-bit AI Pixel-Art Dreadnought Boss with live destructible wing plates & core!
+    fn draw_boss_flagship(&self, canvas: &mut PixelCanvas, hcx: f32, hcy: f32, s: f32) {
+        let sx = s * 2.0;
+        let flash = if self.boss.flash_c > 0.0 || self.boss.flash_l > 0.0 || self.boss.flash_r > 0.0 {
+            Some(rgb(255, 250, 240))
+        } else {
+            None
+        };
+        draw_hd_dreadnought(canvas, hcx, hcy, s * 1.18, self.t, flash);
+
+        // Live left & right destructible armor plate overlays (or smoking blast craters once broken!)
+        let lx = hcx - sx * 0.62;
+        let rx = hcx + sx * 0.62;
+        if self.boss.left_hp > 0 {
+            let col = if self.boss.flash_l > 0.0 { rgb(255, 250, 240) } else { rgb(248, 178, 82) };
+            canvas.stroke_ellipse_hd(lx as i32, (hcy + s * 0.14) as i32, (sx * 0.22) as i32, (s * 0.24) as i32, col);
+        } else {
+            canvas.fill_ellipse_hd(lx as i32, (hcy + s * 0.14) as i32, (sx * 0.22) as i32, (s * 0.22) as i32, rgb(14, 16, 24));
+            if ((self.t * 10.0) as i32) % 2 == 0 {
+                canvas.radial_glow_hd(lx as i32, (hcy + s * 0.12) as i32, (sx * 0.24) as i32, (s * 0.22) as i32, rgb(246, 146, 62), 0.38);
+            }
+        }
+        if self.boss.right_hp > 0 {
+            let col = if self.boss.flash_r > 0.0 { rgb(255, 250, 240) } else { rgb(248, 178, 82) };
+            canvas.stroke_ellipse_hd(rx as i32, (hcy + s * 0.14) as i32, (sx * 0.22) as i32, (s * 0.24) as i32, col);
+        } else {
+            canvas.fill_ellipse_hd(rx as i32, (hcy + s * 0.14) as i32, (sx * 0.22) as i32, (s * 0.22) as i32, rgb(14, 16, 24));
+            if ((self.t * 10.0) as i32) % 2 == 1 {
+                canvas.radial_glow_hd(rx as i32, (hcy + s * 0.12) as i32, (sx * 0.24) as i32, (s * 0.22) as i32, rgb(246, 146, 62), 0.38);
+            }
+        }
+
+        // Exposed Pulsing Reactor Core highlight (flares ice-cyan for ×2 damage once both wing plates fall!)
+        if self.boss.left_hp <= 0 && self.boss.right_hp <= 0 {
+            let pulse = 0.72 + 0.28 * (self.t * 11.0).sin();
+            canvas.radial_glow_hd(hcx as i32, (hcy + s * 0.12) as i32, (sx * 0.48) as i32, (s * 0.42) as i32, rgb(104, 232, 255), 0.50 * pulse);
+            canvas.stroke_ellipse_hd(hcx as i32, (hcy + s * 0.12) as i32, (sx * 0.32) as i32, (s * 0.28) as i32, rgb(134, 242, 255));
         }
     }
 }
@@ -496,7 +591,7 @@ impl Game for SpaceBlaster {
         self.w = w.max(40);
         self.h = h.max(16);
         self.world_w = Stage::world_w_for(w, h);
-        self.px = self.px.clamp(14.0, self.world_w - 14.0);
+        self.px = self.px.clamp(16.0, self.world_w - 16.0);
     }
 
     fn set_theme(&mut self, theme: Theme) {
@@ -532,14 +627,14 @@ impl Game for SpaceBlaster {
                 _ => {}
             },
             Phase::Playing => match key {
-                Key::Left => self.vx = (self.vx - 52.0).clamp(-105.0, 105.0),
-                Key::Right => self.vx = (self.vx + 52.0).clamp(-105.0, 105.0),
-                Key::Up => self.vy = (self.vy - 46.0).clamp(-86.0, 86.0),
-                Key::Down => self.vy = (self.vy + 46.0).clamp(-86.0, 86.0),
-                Key::Space | Key::Action => {
+                Key::Left => self.vx = (self.vx - 74.0).clamp(-155.0, 155.0),
+                Key::Right => self.vx = (self.vx + 74.0).clamp(-155.0, 155.0),
+                Key::Up => self.vy = (self.vy - 52.0).clamp(-96.0, 96.0),
+                Key::Down => self.vy = (self.vy + 52.0).clamp(-96.0, 96.0),
+                Key::Space => {
                     if self.nova_charge >= 100.0 && self.nova_t <= 0.0 {
                         self.nova_charge = 0.0;
-                        self.nova_t = 1.45;
+                        self.nova_t = 1.50;
                         self.shake = 0.9;
                         sfx.play(SfxKind::Boost);
                         self.push_popup_world(
@@ -550,20 +645,31 @@ impl Game for SpaceBlaster {
                             rgb(104, 218, 246),
                         );
                     } else {
-                        // Crisp manual overdrive burst
-                        for &ang in &[-18.0f32, 0.0, 18.0] {
+                        for &ang in &[-24.0f32, 0.0, 24.0] {
                             self.pshots.push(PShot {
                                 x: self.px,
                                 y: self.py - 8.0,
                                 vx: ang,
-                                vy: -135.0,
+                                vy: -145.0,
                                 dmg: 1,
-                                missile: false,
+                                kind: self.weapon,
+                                pierce: self.weapon == WeaponKind::PlasmaLaser,
                                 alive: true,
                             });
                         }
                         sfx.play(SfxKind::Laser);
                     }
+                }
+                Key::Action => {
+                    self.weapon = self.weapon.next();
+                    sfx.play(SfxKind::Select);
+                    self.push_popup_world(
+                        self.px,
+                        self.py - 14.0,
+                        format!("ОРУЖИЕ: {}", self.weapon.label()),
+                        self.theme.bg,
+                        self.weapon.color(),
+                    );
                 }
                 Key::Alt => self.fire_missiles(sfx),
                 Key::Digit(1) => {
@@ -602,7 +708,7 @@ impl Game for SpaceBlaster {
         if self.phase == Phase::Start {
             for e in &mut self.enemies {
                 e.phase += dt * 2.2;
-                e.x = e.base_x + e.phase.sin() * 9.0;
+                e.x = e.base_x + e.phase.sin() * 12.0;
             }
             return;
         }
@@ -617,12 +723,11 @@ impl Game for SpaceBlaster {
         // Timers
         self.invuln_t = (self.invuln_t - dt).max(0.0);
         self.hit_flash = (self.hit_flash - dt).max(0.0);
-        self.triple_t = (self.triple_t - dt).max(0.0);
         self.missile_cd = (self.missile_cd - dt).max(0.0);
         self.nova_t = (self.nova_t - dt).max(0.0);
 
-        // Smooth velocity damping
-        self.px = (self.px + self.vx * dt).clamp(14.0, self.world_w - 14.0);
+        // Agile velocity damping across zoomed-out arena
+        self.px = (self.px + self.vx * dt).clamp(16.0, self.world_w - 16.0);
         self.py = (self.py + self.vy * dt).clamp(36.0, 90.0);
         let damp = (1.0 - dt * 5.8).clamp(0.0, 1.0);
         self.vx *= damp;
@@ -630,56 +735,74 @@ impl Game for SpaceBlaster {
 
         let wings = self.wingmen_positions();
 
-        // Auto-cannons (Fighter + 2 Wingmen!)
+        // Auto-cannons according to active WeaponKind (Spread / PlasmaLaser / Homing!)
         self.fire_cd -= dt;
         if self.fire_cd <= 0.0 && self.nova_t <= 0.0 {
-            self.fire_cd = 0.19;
-            self.pshots.push(PShot {
-                x: self.px - 3.5,
-                y: self.py - 8.0,
-                vx: 0.0,
-                vy: -135.0,
-                dmg: 1,
-                missile: false,
-                alive: true,
-            });
-            self.pshots.push(PShot {
-                x: self.px + 3.5,
-                y: self.py - 8.0,
-                vx: 0.0,
-                vy: -135.0,
-                dmg: 1,
-                missile: false,
-                alive: true,
-            });
-            if self.triple_t > 0.0 {
-                self.pshots.push(PShot {
-                    x: self.px,
-                    y: self.py - 9.0,
-                    vx: -24.0,
-                    vy: -130.0,
-                    dmg: 1,
-                    missile: false,
-                    alive: true,
-                });
-                self.pshots.push(PShot {
-                    x: self.px,
-                    y: self.py - 9.0,
-                    vx: 24.0,
-                    vy: -130.0,
-                    dmg: 1,
-                    missile: false,
-                    alive: true,
-                });
+            let lvl = self.weapon_lvl.clamp(1, 3);
+            match self.weapon {
+                WeaponKind::Spread => {
+                    self.fire_cd = 0.18;
+                    let fans: &[f32] = match lvl {
+                        1 => &[-14.0, 0.0, 14.0],
+                        2 => &[-26.0, -9.0, 9.0, 26.0],
+                        _ => &[-34.0, -17.0, 0.0, 17.0, 34.0],
+                    };
+                    for &vx in fans {
+                        self.pshots.push(PShot {
+                            x: self.px + vx * 0.15,
+                            y: self.py - 8.0,
+                            vx,
+                            vy: -140.0,
+                            dmg: 1,
+                            kind: WeaponKind::Spread,
+                            pierce: false,
+                            alive: true,
+                        });
+                    }
+                }
+                WeaponKind::PlasmaLaser => {
+                    self.fire_cd = 0.22;
+                    let dmg = 1 + lvl;
+                    for &ox in &[-5.0f32, 5.0] {
+                        self.pshots.push(PShot {
+                            x: self.px + ox,
+                            y: self.py - 9.0,
+                            vx: 0.0,
+                            vy: -175.0,
+                            dmg,
+                            kind: WeaponKind::PlasmaLaser,
+                            pierce: true,
+                            alive: true,
+                        });
+                    }
+                }
+                WeaponKind::Homing => {
+                    self.fire_cd = 0.28;
+                    let count = 1 + lvl;
+                    for k in 0..count {
+                        let off = (k as f32 - (count - 1) as f32 * 0.5) * 16.0;
+                        self.pshots.push(PShot {
+                            x: self.px + off * 0.4,
+                            y: self.py - 7.0,
+                            vx: off * 2.2,
+                            vy: -88.0,
+                            dmg: 2,
+                            kind: WeaponKind::Homing,
+                            pierce: false,
+                            alive: true,
+                        });
+                    }
+                }
             }
             for &(wx, wy) in &wings {
                 self.pshots.push(PShot {
                     x: wx,
                     y: wy - 4.0,
                     vx: 0.0,
-                    vy: -128.0,
+                    vy: -134.0,
                     dmg: 1,
-                    missile: false,
+                    kind: WeaponKind::Spread,
+                    pierce: false,
                     alive: true,
                 });
             }
@@ -687,7 +810,7 @@ impl Game for SpaceBlaster {
 
         // Nova Beam continuous erase & damage
         if self.nova_t > 0.0 {
-            let beam_half = 11.0;
+            let beam_half = 14.0;
             for b in &mut self.eshots {
                 if b.alive && (b.x - self.px).abs() <= beam_half && b.y < self.py {
                     b.alive = false;
@@ -695,13 +818,13 @@ impl Game for SpaceBlaster {
             }
             for i in 0..self.enemies.len() {
                 if self.enemies[i].alive
-                    && (self.enemies[i].x - self.px).abs() <= beam_half + 7.0
+                    && (self.enemies[i].x - self.px).abs() <= beam_half + 8.0
                     && self.enemies[i].y < self.py
                 {
                     self.enemies[i].alive = false;
                     let ex = self.enemies[i].x;
                     let ey = self.enemies[i].y;
-                    self.score += 120;
+                    self.score += 130;
                     self.wave_kills += 1;
                     self.best = self.best.max(self.score);
                     self.particles.burst(
@@ -709,20 +832,19 @@ impl Game for SpaceBlaster {
                         ex,
                         ey,
                         14,
-                        55.0,
+                        60.0,
                         rgb(104, 218, 246),
                         rgb(248, 208, 96),
                         0.0,
                     );
                 }
             }
-            if self.boss.active && self.boss.y > 4.0 && (self.boss.x - self.px).abs() < 26.0 {
-                // Melt boss sections smoothly
+            if self.boss.active && self.boss.y > 4.0 && (self.boss.x - self.px).abs() < 34.0 {
                 if ((self.t * 20.0) as i32) % 2 == 0 {
-                    if self.boss.left_hp > 0 && self.px < self.boss.x - 4.0 {
+                    if self.boss.left_hp > 0 && self.px < self.boss.x - 6.0 {
                         self.boss.left_hp -= 1;
                         self.boss.flash_l = 0.08;
-                    } else if self.boss.right_hp > 0 && self.px > self.boss.x + 4.0 {
+                    } else if self.boss.right_hp > 0 && self.px > self.boss.x + 6.0 {
                         self.boss.right_hp -= 1;
                         self.boss.flash_r = 0.08;
                     } else if self.boss.core_hp > 0 {
@@ -735,51 +857,51 @@ impl Game for SpaceBlaster {
             }
         }
 
-        // Spawn regular wave enemies or Boss Dreadnought!
-        if !self.boss.active && self.wave_kills >= 9 + self.wave * 3 {
+        // Spawn wave enemies or Boss Dreadnought!
+        if !self.boss.active && self.wave_kills >= 10 + self.wave * 3 {
             self.spawn_boss();
         }
         if !self.boss.active {
             self.spawn_cd -= dt;
-            if self.spawn_cd <= 0.0 && self.enemies.len() < 8 {
-                let kind = if self.rng.f32() < 0.62 {
-                    EnemyKind::Scout
+            if self.spawn_cd <= 0.0 && self.enemies.len() < 10 {
+                let roll = self.rng.range_usize(0, 100);
+                let kind = if roll < 48 {
+                    EnemyKind::DartInterceptor
+                } else if roll < 78 {
+                    EnemyKind::TwinBomber
                 } else {
-                    EnemyKind::Corvette
+                    EnemyKind::ShieldedCruiser
                 };
-                let ex = self.rng.range_f32(18.0, self.world_w - 18.0);
+                let ex = self.rng.range_f32(22.0, self.world_w - 22.0);
+                let (hp, sh, vy) = match kind {
+                    EnemyKind::DartInterceptor => (2 + self.wave / 3, 0, 16.5 + self.wave as f32 * 1.4),
+                    EnemyKind::TwinBomber => (5 + self.wave / 2, 0, 11.0 + self.wave as f32 * 1.0),
+                    EnemyKind::ShieldedCruiser => (5 + self.wave / 2, 3 + self.wave / 2, 8.5 + self.wave as f32 * 0.8),
+                };
                 self.enemies.push(Enemy {
                     kind,
                     x: ex,
                     y: -8.0,
                     base_x: ex,
-                    vy: if kind == EnemyKind::Scout {
-                        16.0 + self.wave as f32 * 1.6
-                    } else {
-                        10.5 + self.wave as f32 * 1.1
-                    },
+                    vy,
                     phase: self.rng.range_f32(0.0, 6.2),
-                    hp: if kind == EnemyKind::Scout {
-                        2 + self.wave / 3
-                    } else {
-                        5 + self.wave / 2
-                    },
+                    hp,
+                    shield_hp: sh,
                     fire_cd: self.rng.range_f32(0.9, 1.8),
                     telegraph: 0.0,
                     flash: 0.0,
                     alive: true,
                 });
-                self.spawn_cd = (1.15 - self.wave as f32 * 0.07).clamp(0.48, 1.15);
+                self.spawn_cd = (1.05 - self.wave as f32 * 0.06).clamp(0.42, 1.05);
             }
         }
 
-        // Update player shots (including homing missiles!)
+        // Update player shots (including Homing missiles!)
         for s in &mut self.pshots {
             if !s.alive {
                 continue;
             }
-            if s.missile {
-                // Seek nearest alive enemy or boss core!
+            if s.kind == WeaponKind::Homing {
                 let mut tgt: Option<(f32, f32)> = None;
                 let mut best_d = 9999.0f32;
                 for e in &self.enemies {
@@ -794,9 +916,9 @@ impl Game for SpaceBlaster {
                 }
                 if self.boss.active {
                     let bx = if self.boss.left_hp > 0 {
-                        self.boss.x - 16.0
+                        self.boss.x - 22.0
                     } else if self.boss.right_hp > 0 {
-                        self.boss.x + 16.0
+                        self.boss.x + 22.0
                     } else {
                         self.boss.x
                     };
@@ -809,18 +931,18 @@ impl Game for SpaceBlaster {
                     let dx = tx - s.x;
                     let dy = ty - s.y;
                     let len = dx.hypot(dy).max(1.0);
-                    s.vx += (dx / len * 135.0 - s.vx) * (dt * 6.5).min(1.0);
-                    s.vy += (dy / len * 135.0 - s.vy) * (dt * 6.5).min(1.0);
+                    s.vx += (dx / len * 165.0 - s.vx) * (dt * 7.0).min(1.0);
+                    s.vy += (dy / len * 165.0 - s.vy) * (dt * 7.0).min(1.0);
                 }
             }
             s.x += s.vx * dt;
             s.y += s.vy * dt;
-            if s.y < -12.0 || s.x < -12.0 || s.x > self.world_w + 12.0 {
+            if s.y < -12.0 || s.x < -14.0 || s.x > self.world_w + 14.0 {
                 s.alive = false;
             }
         }
 
-        // Player shots vs Enemies
+        // Player shots vs Enemies (respecting ShieldedCruiser energy shields!)
         let mut drops: Vec<(f32, f32)> = Vec::new();
         for s in &mut self.pshots {
             if !s.alive {
@@ -830,40 +952,59 @@ impl Game for SpaceBlaster {
                 if !e.alive {
                     continue;
                 }
-                let hit_r = if e.kind == EnemyKind::Corvette {
-                    10.0
-                } else {
-                    8.0
+                let hit_r = match e.kind {
+                    EnemyKind::DartInterceptor => 9.0,
+                    EnemyKind::TwinBomber => 11.5,
+                    EnemyKind::ShieldedCruiser => 12.0,
                 };
                 if (s.x - e.x).abs() < hit_r && (s.y - e.y).abs() < hit_r {
-                    s.alive = false;
-                    e.hp -= s.dmg;
-                    e.flash = 0.08;
-                    if e.hp <= 0 {
-                        e.alive = false;
-                        self.wave_kills += 1;
-                        let pts = if e.kind == EnemyKind::Corvette {
-                            160
-                        } else {
-                            90
-                        };
-                        self.score += pts;
-                        self.best = self.best.max(self.score);
-                        self.nova_charge = (self.nova_charge + 11.0).min(100.0);
-                        drops.push((e.x, e.y));
-                        sfx.play(SfxKind::Hit);
+                    if !s.pierce {
+                        s.alive = false;
+                    }
+                    if e.shield_hp > 0 {
+                        e.shield_hp -= s.dmg;
+                        e.flash = 0.08;
                         self.particles.burst(
                             &mut self.rng,
-                            e.x,
-                            e.y,
-                            16,
-                            55.0,
-                            rgb(248, 208, 96),
-                            rgb(234, 86, 104),
+                            s.x,
+                            s.y,
+                            5,
+                            36.0,
+                            rgb(104, 224, 252),
+                            rgb(244, 250, 255),
                             0.0,
                         );
+                    } else {
+                        e.hp -= s.dmg;
+                        e.flash = 0.08;
+                        if e.hp <= 0 {
+                            e.alive = false;
+                            self.wave_kills += 1;
+                            let pts = match e.kind {
+                                EnemyKind::DartInterceptor => 100,
+                                EnemyKind::TwinBomber => 160,
+                                EnemyKind::ShieldedCruiser => 220,
+                            };
+                            self.score += pts;
+                            self.best = self.best.max(self.score);
+                            self.nova_charge = (self.nova_charge + 11.0).min(100.0);
+                            drops.push((e.x, e.y));
+                            sfx.play(SfxKind::Hit);
+                            self.particles.burst(
+                                &mut self.rng,
+                                e.x,
+                                e.y,
+                                16,
+                                62.0,
+                                rgb(248, 208, 96),
+                                rgb(234, 86, 104),
+                                0.0,
+                            );
+                        }
                     }
-                    break;
+                    if !s.pierce {
+                        break;
+                    }
                 }
             }
         }
@@ -871,19 +1012,19 @@ impl Game for SpaceBlaster {
             self.maybe_drop_powerup(dx, dy);
         }
 
-        // Player shots vs Dreadnought Boss sections
+        // Player shots vs Dreadnought Boss destructible plates & reactor core
         let mut turret_popups: Vec<(f32, f32, &'static str)> = Vec::new();
         if self.boss.active {
             self.boss.flash_l = (self.boss.flash_l - dt).max(0.0);
             self.boss.flash_r = (self.boss.flash_r - dt).max(0.0);
             self.boss.flash_c = (self.boss.flash_c - dt).max(0.0);
-            self.boss.y += (20.0 - self.boss.y) * (dt * 2.5).min(1.0);
+            self.boss.y += (21.0 - self.boss.y) * (dt * 2.5).min(1.0);
             self.boss.x += self.boss.vx * dt;
-            if self.boss.x < 34.0 {
-                self.boss.x = 34.0;
+            if self.boss.x < 44.0 {
+                self.boss.x = 44.0;
                 self.boss.vx = self.boss.vx.abs();
-            } else if self.boss.x > self.world_w - 34.0 {
-                self.boss.x = self.world_w - 34.0;
+            } else if self.boss.x > self.world_w - 44.0 {
+                self.boss.x = self.world_w - 44.0;
                 self.boss.vx = -self.boss.vx.abs();
             }
 
@@ -893,25 +1034,25 @@ impl Game for SpaceBlaster {
                 if !s.alive || (s.y - by).abs() > 14.0 {
                     continue;
                 }
-                if self.boss.left_hp > 0 && (s.x - (bx - 16.0)).abs() < 9.5 {
+                if self.boss.left_hp > 0 && (s.x - (bx - 22.0)).abs() < 12.0 {
                     s.alive = false;
                     self.boss.left_hp -= s.dmg;
                     self.boss.flash_l = 0.08;
                     if self.boss.left_hp <= 0 {
-                        self.score += 260;
-                        turret_popups.push((bx - 16.0, by + 6.0, "ЛЕВАЯ ТУРЕЛЬ УНИЧТОЖЕНА! +260"));
+                        self.score += 280;
+                        turret_popups.push((bx - 22.0, by + 6.0, "ЛЕВАЯ ПЛИТА СНЕСЕНА! +280"));
                         sfx.play(SfxKind::Crash);
                     }
-                } else if self.boss.right_hp > 0 && (s.x - (bx + 16.0)).abs() < 9.5 {
+                } else if self.boss.right_hp > 0 && (s.x - (bx + 22.0)).abs() < 12.0 {
                     s.alive = false;
                     self.boss.right_hp -= s.dmg;
                     self.boss.flash_r = 0.08;
                     if self.boss.right_hp <= 0 {
-                        self.score += 260;
-                        turret_popups.push((bx + 16.0, by + 6.0, "ПРАВАЯ ТУРЕЛЬ УНИЧТОЖЕНА! +260"));
+                        self.score += 280;
+                        turret_popups.push((bx + 22.0, by + 6.0, "ПРАВАЯ ПЛИТА СНЕСЕНА! +280"));
                         sfx.play(SfxKind::Crash);
                     }
-                } else if self.boss.core_hp > 0 && (s.x - bx).abs() < 11.0 {
+                } else if self.boss.core_hp > 0 && (s.x - bx).abs() < 13.0 {
                     s.alive = false;
                     let dmg_eff = if self.boss.left_hp <= 0 && self.boss.right_hp <= 0 {
                         s.dmg * 2
@@ -924,42 +1065,27 @@ impl Game for SpaceBlaster {
                 }
             }
 
-            // Boss attack cycle
             if self.boss.telegraph > 0.0 {
                 self.boss.telegraph -= dt;
                 if self.boss.telegraph <= 0.0 {
-                    // Fire from active turrets & core
                     if self.boss.left_hp > 0 {
-                        for &vx in &[-18.0f32, 0.0, 18.0] {
-                            self.eshots.push(EShot {
-                                x: bx - 16.0,
-                                y: by + 10.0,
-                                vx,
-                                vy: 56.0,
-                                alive: true,
-                            });
+                        for &vx in &[-24.0f32, 0.0, 24.0] {
+                            self.eshots.push(EShot { x: bx - 22.0, y: by + 10.0, vx, vy: 58.0, alive: true });
                         }
                     }
                     if self.boss.right_hp > 0 {
-                        for &vx in &[-18.0f32, 0.0, 18.0] {
-                            self.eshots.push(EShot {
-                                x: bx + 16.0,
-                                y: by + 10.0,
-                                vx,
-                                vy: 56.0,
-                                alive: true,
-                            });
+                        for &vx in &[-24.0f32, 0.0, 24.0] {
+                            self.eshots.push(EShot { x: bx + 22.0, y: by + 10.0, vx, vy: 58.0, alive: true });
                         }
                     }
-                    // Aimed core volley
                     let dx = self.px - bx;
                     let dy = self.py - (by + 10.0);
                     let len = dx.hypot(dy).max(1.0);
                     self.eshots.push(EShot {
                         x: bx,
                         y: by + 10.0,
-                        vx: dx / len * 66.0,
-                        vy: dy / len * 66.0,
+                        vx: dx / len * 68.0,
+                        vy: dy / len * 68.0,
                         alive: true,
                     });
                     sfx.play(SfxKind::Laser);
@@ -976,21 +1102,12 @@ impl Game for SpaceBlaster {
                 self.boss.active = false;
                 self.wave += 1;
                 self.wave_kills = 0;
-                self.score += 800;
+                self.score += 850;
                 self.best = self.best.max(self.score);
                 self.hp = (self.hp + 1).min(3);
                 self.nova_charge = 100.0;
                 sfx.play(SfxKind::Win);
-                self.particles.burst(
-                    &mut self.rng,
-                    bx,
-                    by,
-                    48,
-                    88.0,
-                    rgb(248, 208, 96),
-                    rgb(234, 86, 104),
-                    0.0,
-                );
+                self.particles.burst(&mut self.rng, bx, by, 48, 92.0, rgb(248, 208, 96), rgb(234, 86, 104), 0.0);
                 let nw = self.wave;
                 self.push_popup_world(
                     bx,
@@ -1002,16 +1119,7 @@ impl Game for SpaceBlaster {
             }
         }
         for (tx, ty, msg) in turret_popups {
-            self.particles.burst(
-                &mut self.rng,
-                tx,
-                ty,
-                22,
-                64.0,
-                rgb(248, 208, 96),
-                rgb(234, 86, 104),
-                0.0,
-            );
+            self.particles.burst(&mut self.rng, tx, ty, 22, 68.0, rgb(248, 208, 96), rgb(234, 86, 104), 0.0);
             self.push_popup_world(tx, ty, msg, self.theme.bg, self.theme.gold);
         }
 
@@ -1026,33 +1134,39 @@ impl Game for SpaceBlaster {
             e.flash = (e.flash - dt).max(0.0);
             e.phase += dt * 2.8;
             e.y += e.vy * dt;
-            e.x = (e.base_x + e.phase.sin() * if e.kind == EnemyKind::Scout { 14.0 } else { 7.0 })
-                .clamp(12.0, self.world_w - 12.0);
+            let amp = match e.kind {
+                EnemyKind::DartInterceptor => 20.0,
+                EnemyKind::TwinBomber => 10.0,
+                EnemyKind::ShieldedCruiser => 7.0,
+            };
+            e.x = (e.base_x + e.phase.sin() * amp).clamp(16.0, self.world_w - 16.0);
 
             if e.telegraph > 0.0 {
                 e.telegraph -= dt;
                 if e.telegraph <= 0.0 {
-                    if e.kind == EnemyKind::Corvette {
-                        for &vx in &[-18.0f32, 0.0, 18.0] {
+                    match e.kind {
+                        EnemyKind::TwinBomber => {
+                            for &vx in &[-22.0f32, 0.0, 22.0] {
+                                self.eshots.push(EShot { x: e.x, y: e.y + 6.0, vx, vy: 58.0, alive: true });
+                            }
+                        }
+                        EnemyKind::ShieldedCruiser => {
+                            for &vx in &[-14.0f32, 14.0] {
+                                self.eshots.push(EShot { x: e.x + vx * 0.3, y: e.y + 6.0, vx, vy: 64.0, alive: true });
+                            }
+                        }
+                        EnemyKind::DartInterceptor => {
+                            let dx = px - e.x;
+                            let dy = py - e.y;
+                            let len = dx.hypot(dy).max(1.0);
                             self.eshots.push(EShot {
                                 x: e.x,
-                                y: e.y + 6.0,
-                                vx,
-                                vy: 58.0,
+                                y: e.y + 5.0,
+                                vx: dx / len * 62.0,
+                                vy: dy / len * 62.0,
                                 alive: true,
                             });
                         }
-                    } else {
-                        let dx = px - e.x;
-                        let dy = py - e.y;
-                        let len = dx.hypot(dy).max(1.0);
-                        self.eshots.push(EShot {
-                            x: e.x,
-                            y: e.y + 5.0,
-                            vx: dx / len * 58.0,
-                            vy: dy / len * 58.0,
-                            alive: true,
-                        });
                     }
                     e.fire_cd = self.rng.range_f32(1.4, 2.2);
                 }
@@ -1063,11 +1177,11 @@ impl Game for SpaceBlaster {
                 }
             }
 
-            if (e.x - px).abs() < 10.0 && (e.y - py).abs() < 10.0 {
+            if (e.x - px).abs() < 11.0 && (e.y - py).abs() < 10.0 {
                 e.alive = false;
                 hit_ev = Some((
-                    "Таран вражеского истребителя",
-                    "Уходи в стороны [WASD / стрелки] и держи врагов под авто-огнём!",
+                    "Таран вражеского корабля",
+                    "Уходи в стороны [WASD / стрелки] и меняй оружие [E] под волну!",
                     (e.x, e.y),
                 ));
             }
@@ -1087,11 +1201,10 @@ impl Game for SpaceBlaster {
                 b.alive = false;
                 continue;
             }
-            // Formation::Shield wingmen physically intercept enemy bolts!
             if self.formation == Formation::Shield {
                 let mut blocked = false;
                 for &(wx, wy) in &wings {
-                    if (b.x - wx).abs() < 6.5 && (b.y - wy).abs() < 6.5 {
+                    if (b.x - wx).abs() < 8.0 && (b.y - wy).abs() < 7.0 {
                         blocked = true;
                         break;
                     }
@@ -1099,20 +1212,11 @@ impl Game for SpaceBlaster {
                 if blocked {
                     b.alive = false;
                     self.nova_charge = (self.nova_charge + 4.0).min(100.0);
-                    self.particles.burst(
-                        &mut self.rng,
-                        b.x,
-                        b.y,
-                        6,
-                        28.0,
-                        rgb(104, 218, 246),
-                        rgb(244, 248, 252),
-                        0.0,
-                    );
+                    self.particles.burst(&mut self.rng, b.x, b.y, 6, 32.0, rgb(104, 218, 246), rgb(244, 248, 252), 0.0);
                     continue;
                 }
             }
-            if (b.x - px).abs() < 7.2 && (b.y - py).abs() < 7.2 {
+            if (b.x - px).abs() < 8.0 && (b.y - py).abs() < 7.2 {
                 b.alive = false;
                 hit_ev = Some((
                     "Прямое попадание вражеской плазмой",
@@ -1131,23 +1235,30 @@ impl Game for SpaceBlaster {
             p.y += 22.0 * dt;
             if p.y > 102.0 {
                 p.alive = false;
-            } else if (p.x - px).abs() < 11.0 && (p.y - py).abs() < 11.0 {
+            } else if (p.x - px).abs() < 12.0 && (p.y - py).abs() < 11.0 {
                 p.alive = false;
                 picked.push((p.kind, p.x, p.y));
             }
         }
         for (pk, x, y) in picked {
             sfx.play(SfxKind::Coin);
-            self.score += 100;
+            self.score += 120;
             self.best = self.best.max(self.score);
             match pk {
-                PowerKind::Triple => {
-                    self.triple_t = 11.0;
-                    self.push_popup_world(x, y - 6.0, "ТРИПЛ-ЗАЛП!", self.theme.bg, self.theme.accent2);
+                PowerKind::Spread => {
+                    self.weapon = WeaponKind::Spread;
+                    self.weapon_lvl = (self.weapon_lvl + 1).min(3);
+                    self.push_popup_world(x, y - 6.0, format!("ВЕЕР УР.{}!", self.weapon_lvl), self.theme.bg, WeaponKind::Spread.color());
                 }
-                PowerKind::Missiles => {
-                    self.missile_cd = 0.0;
-                    self.fire_missiles(sfx);
+                PowerKind::Laser => {
+                    self.weapon = WeaponKind::PlasmaLaser;
+                    self.weapon_lvl = (self.weapon_lvl + 1).min(3);
+                    self.push_popup_world(x, y - 6.0, format!("ПЛАЗМА-ЛАЗЕР УР.{}!", self.weapon_lvl), self.theme.bg, WeaponKind::PlasmaLaser.color());
+                }
+                PowerKind::Homing => {
+                    self.weapon = WeaponKind::Homing;
+                    self.weapon_lvl = (self.weapon_lvl + 1).min(3);
+                    self.push_popup_world(x, y - 6.0, format!("САМОНАВЕДЕНИЕ УР.{}!", self.weapon_lvl), self.theme.bg, WeaponKind::Homing.color());
                 }
                 PowerKind::Shield => {
                     if self.hp < 3 {
@@ -1174,82 +1285,42 @@ impl Game for SpaceBlaster {
     fn render(&self, canvas: &mut PixelCanvas) {
         let th = &self.theme;
         let st = Stage::from_canvas(canvas, self.world_w);
-        let (sx_off, sy_off) = shake_offset(self.shake, self.t, st.scale);
+        let (sx_hd, sy_hd) = shake_offset_hd(self.shake, self.t, st.scale);
 
-        // 1. Calm deep-space arctic gradient & 3-layer starfield
-        canvas.clear_grad_v(rgb(8, 13, 22), rgb(15, 22, 36));
-        for layer in 0..3 {
-            let spd = match layer {
-                0 => 10.0,
-                1 => 22.0,
-                _ => 42.0,
-            };
-            let col = match layer {
-                0 => rgb(46, 62, 86),
-                1 => rgb(86, 112, 148),
-                _ => rgb(164, 198, 228),
-            };
-            let count = 22;
-            for i in 0..count {
-                let sx = ((i * 79 + layer * 43) % canvas.pw.max(1)) as i32;
-                let span = (st.bot_px - st.top_px).max(1) as usize;
-                let sy = st.top_px + (((i * 47 + (self.t * spd) as usize) % span) as i32);
-                canvas.set_px(sx, sy, col);
-            }
-        }
+        // 1. 64-Bit Deep Space Backdrop (Volumetric Nebula + Phong Ringed Planet + 3-Depth Stars!)
+        draw_hd_space_backdrop(canvas, st.top_px, st.bot_px, self.t * 36.0, self.t);
 
-        // 2. Nova Beam vertical mega-laser!
-        let hx = st.px_x(self.px) + sx_off;
-        let hy = st.px_y(self.py) + sy_off;
+        // 2. Volumetric Nova Beam Mega-Laser!
+        let hx = st.hpx_x(self.px) + sx_hd;
+        let hy = st.hpx_y(self.py) + sy_hd;
         if self.nova_t > 0.0 {
-            let bw = (12.0 * st.scale).round().clamp(6.0, 32.0) as i32;
-            let core = (bw / 2).max(2);
-            canvas.fill_rect_px(hx - bw / 2, st.top_px, bw, (hy - st.top_px).max(1), rgb(72, 186, 232));
-            canvas.fill_rect_px(hx - core / 2, st.top_px, core, (hy - st.top_px).max(1), rgb(246, 250, 255));
+            let bw = (st.hlen_x(26.0)).clamp(12.0, 52.0) as i32;
+            let core = (bw / 2).max(4);
+            let h_beam = (hy as i32 - st.top_px).max(1);
+            canvas.fill_rect_alpha_hd(hx as i32 - bw, st.top_px, bw * 2, h_beam, rgb(64, 186, 246), 0.25);
+            canvas.fill_rect_grad_h_hd(hx as i32 - bw / 2, st.top_px, bw, h_beam, rgb(76, 206, 250), rgb(134, 236, 255));
+            canvas.fill_rect_hd(hx as i32 - core / 2, st.top_px, core, h_beam, rgb(248, 254, 255));
         }
 
-        // 3. Dreadnought Boss (huge 26×12 scaled multi-section flagship!)
+        // 3. Multi-Turret HD Dreadnought Boss
         if self.boss.active {
-            let bx = st.px_x(self.boss.x) + sx_off;
-            let by = st.px_y(self.boss.y) + sy_off;
-            let flash = if self.boss.flash_c > 0.0 || self.boss.flash_l > 0.0 || self.boss.flash_r > 0.0 {
-                Some(rgb(252, 248, 240))
-            } else {
-                None
-            };
-            blit_sprite_centered(
-                canvas,
-                DREADNOUGHT_SPR,
-                PAL_SPACE,
-                bx,
-                by,
-                st.scale * 1.05,
-                st.scale * 1.05,
-                false,
-                Some(OUTLINE_DARK),
-                flash,
-            );
+            let bx = st.hpx_x(self.boss.x) + sx_hd;
+            let by = st.hpx_y(self.boss.y) + sy_hd;
+            let bs = st.entity_size(0.24);
+            self.draw_boss_flagship(canvas, bx, by, bs);
             if self.boss.telegraph > 0.0 {
                 draw_telegraph(
                     canvas,
                     th,
                     st.cell_x(self.boss.x),
-                    st.cell_y(self.boss.y + 11.0),
+                    st.cell_y(self.boss.y + 12.0),
                     1.0 - self.boss.telegraph / 0.55,
                 );
             }
-            // Destroyed turret smoke markers
-            if self.boss.left_hp <= 0 {
-                canvas.fill_circle_px(st.px_x(self.boss.x - 16.0), by, (2.5 * st.scale) as i32, rgb(24, 28, 38));
-            }
-            if self.boss.right_hp <= 0 {
-                canvas.fill_circle_px(st.px_x(self.boss.x + 16.0), by, (2.5 * st.scale) as i32, rgb(24, 28, 38));
-            }
-            // Boss unified HP bar along top center
             let tot = (self.boss.left_hp.max(0) + self.boss.right_hp.max(0) + self.boss.core_hp.max(0)) as f32;
-            let bar_w = (canvas.pw as i32 / 3).clamp(28, 96);
-            let bar_x = (canvas.pw as i32 - bar_w) / 2;
-            draw_bar_px(
+            let bar_w = (canvas.hdw as i32 / 3).clamp(56, 196);
+            let bar_x = (canvas.hdw as i32 - bar_w) / 2;
+            draw_bar_hd(
                 canvas,
                 bar_x,
                 st.top_px + 2,
@@ -1263,34 +1334,20 @@ impl Game for SpaceBlaster {
             canvas.put_text_centered(0, canvas.w, ((st.top_px + 6) / 2) as usize, "БОСС · ДРЕДНОУТ", th.warn, None, true);
         }
 
-        // 4. Regular Enemies
+        // 4. Distinct 32-Bit HD Enemy Ships
+        let e_base_s = st.entity_size(0.13);
         for e in &self.enemies {
             if !e.alive {
                 continue;
             }
-            let ex = st.px_x(e.x) + sx_off;
-            let ey = st.px_y(e.y) + sy_off;
-            let spr = match e.kind {
-                EnemyKind::Scout => SCOUT_SPR,
-                EnemyKind::Corvette => CORVETTE_SPR,
+            let ex = st.hpx_x(e.x) + sx_hd;
+            let ey = st.hpx_y(e.y) + sy_hd;
+            let es = match e.kind {
+                EnemyKind::DartInterceptor => e_base_s * 0.90,
+                EnemyKind::TwinBomber => e_base_s * 1.10,
+                EnemyKind::ShieldedCruiser => e_base_s * 1.15,
             };
-            let flash = if e.flash > 0.0 {
-                Some(rgb(252, 248, 240))
-            } else {
-                None
-            };
-            blit_sprite_centered(
-                canvas,
-                spr,
-                PAL_SPACE,
-                ex,
-                ey,
-                st.scale * 1.0,
-                st.scale * 1.0,
-                false,
-                Some(OUTLINE_DARK),
-                flash,
-            );
+            self.draw_hd_enemy(canvas, e, ex, ey, es);
             if e.telegraph > 0.0 {
                 draw_telegraph(
                     canvas,
@@ -1302,70 +1359,83 @@ impl Game for SpaceBlaster {
             }
         }
 
-        // 5. Powerups
+        // 5. Glowing Phong Weapon / Shield Powerup Capsules
+        let pr = (st.h_px * 0.038).clamp(2.8, 4.8);
         for p in &self.powerups {
             if !p.alive {
                 continue;
             }
-            let px = st.px_x(p.x) + sx_off;
-            let py = st.px_y(p.y) + sy_off;
+            let px = st.hpx_x(p.x) + sx_hd;
+            let py = st.hpx_y(p.y) + sy_hd;
             let (col, tag) = match p.kind {
-                PowerKind::Triple => (rgb(104, 218, 246), "Т"),
-                PowerKind::Missiles => (rgb(248, 208, 96), "Р"),
+                PowerKind::Spread => (WeaponKind::Spread.color(), "В"),
+                PowerKind::Laser => (WeaponKind::PlasmaLaser.color(), "Л"),
+                PowerKind::Homing => (WeaponKind::Homing.color(), "Р"),
                 PowerKind::Shield => (rgb(104, 216, 152), "Щ"),
             };
-            let r = (3.5 * st.scale).round().clamp(3.0, 8.0) as i32;
-            canvas.fill_circle_px(px, py, r + 1, OUTLINE_DARK);
-            canvas.fill_circle_px(px, py, r, col);
-            canvas.put_text(
-                st.cell_x(p.x),
-                st.cell_y(p.y),
-                tag,
-                th.bg,
-                Some(col),
-                true,
-            );
+            canvas.radial_glow_hd(px as i32, py as i32, (pr * 3.0) as i32, (pr * 1.8) as i32, col, 0.32);
+            canvas.fill_sphere_hd(px as i32, py as i32, pr, col, rgb(255, 255, 248), scale_rgb(col, 0.5), Some(HD_OUTLINE));
+            canvas.put_text(st.cell_x(p.x), st.cell_y(p.y), tag, th.bg, Some(col), true);
         }
 
-        // 6. Player & Enemy Shots
+        // 6. Crisp HD Player & Enemy Shots
         for s in &self.pshots {
             if !s.alive {
                 continue;
             }
-            let x = st.px_x(s.x) + sx_off;
-            let y = st.px_y(s.y) + sy_off;
-            if s.missile {
-                canvas.fill_circle_px(x, y, (1.8 * st.scale).clamp(2.0, 4.0) as i32, rgb(248, 208, 96));
-                canvas.set_px(x, y + 2, rgb(236, 138, 62));
-            } else {
-                let bh = (3.2 * st.scale).round().clamp(2.0, 7.0) as i32;
-                canvas.fill_rect_px(x, y - bh / 2, (st.scale * 0.7).clamp(1.0, 2.0) as i32, bh, rgb(124, 232, 252));
+            let x = st.hpx_x(s.x) + sx_hd;
+            let y = st.hpx_y(s.y) + sy_hd;
+            match s.kind {
+                WeaponKind::Homing => {
+                    let tx = st.hpx_x(s.x - s.vx * 0.04) + sx_hd;
+                    let ty = st.hpx_y(s.y - s.vy * 0.04) + sy_hd;
+                    canvas.aa_line_hd(tx, ty, x, y, rgb(248, 178, 68), 0.95);
+                    canvas.fill_sphere_hd(x as i32, y as i32, 2.0, rgb(252, 218, 96), rgb(255, 255, 240), rgb(236, 118, 56), Some(HD_OUTLINE));
+                }
+                WeaponKind::PlasmaLaser => {
+                    let bh = (st.h_px * 0.085).clamp(4.0, 10.0) as i32;
+                    canvas.radial_glow_hd(x as i32, y as i32, 5, bh / 2 + 2, rgb(104, 236, 174), 0.32);
+                    canvas.fill_rect_hd(x as i32 - 1, y as i32 - bh / 2, 3, bh, rgb(104, 236, 174));
+                    canvas.fill_rect_hd(x as i32, y as i32 - bh / 2, 1, bh, rgb(248, 255, 250));
+                }
+                WeaponKind::Spread => {
+                    let bh = (st.h_px * 0.05).clamp(3.0, 6.0) as i32;
+                    canvas.fill_rect_hd(x as i32 - 1, y as i32 - bh / 2, 2, bh, rgb(124, 232, 252));
+                    canvas.set_hd(x as i32, y as i32 - bh / 2, rgb(248, 254, 255));
+                }
             }
         }
+        let er = (st.h_px * 0.025).clamp(1.8, 3.2);
         for b in &self.eshots {
             if !b.alive {
                 continue;
             }
-            let x = st.px_x(b.x) + sx_off;
-            let y = st.px_y(b.y) + sy_off;
-            let r = (1.9 * st.scale).round().clamp(2.0, 4.0) as i32;
-            canvas.fill_circle_px(x, y, r + 1, OUTLINE_DARK);
-            canvas.fill_circle_px(x, y, r, rgb(234, 86, 104));
-            canvas.set_px(x, y, rgb(252, 240, 224));
+            let x = st.hpx_x(b.x) + sx_hd;
+            let y = st.hpx_y(b.y) + sy_hd;
+            canvas.radial_glow_hd(x as i32, y as i32, (er * 3.0) as i32, (er * 1.8) as i32, rgb(238, 86, 104), 0.32);
+            canvas.fill_sphere_hd(x as i32, y as i32, er, rgb(238, 86, 104), rgb(255, 242, 232), rgb(146, 34, 52), Some(HD_OUTLINE));
         }
 
-        // 7. Wingmen Drones & Large Starfighter Hero
+        // 7. Mini HD Wingman Drones & Sleek 64-Bit HD Starfighter Hero (`14.5%` stage height!)
+        let wing_s = st.entity_size(0.085);
+        let hero_s = st.entity_size(0.145);
         for &(wx, wy) in &self.wingmen_positions() {
-            blit_sprite_centered(
+            let wxh = st.hpx_x(wx) + sx_hd;
+            let wyh = st.hpx_y(wy) + sy_hd;
+            if self.formation == Formation::Shield {
+                canvas.aa_line_hd(hx, hy, wxh, wyh, rgb(104, 224, 252), 0.35);
+            }
+            draw_hd_starfighter(
                 canvas,
-                WINGMAN_SPR,
-                PAL_SPACE,
-                st.px_x(wx) + sx_off,
-                st.px_y(wy) + sy_off,
-                st.scale * 0.9,
-                st.scale * 0.9,
+                wxh,
+                wyh,
+                wing_s,
+                rgb(218, 238, 252),
+                rgb(64, 118, 174),
+                rgb(104, 232, 252),
+                0.75,
+                self.t,
                 false,
-                Some(OUTLINE_DARK),
                 None,
             );
         }
@@ -1373,34 +1443,37 @@ impl Game for SpaceBlaster {
         let blink_hide = self.invuln_t > 0.0 && ((self.t * 18.0) as i32 % 2 == 0);
         if !blink_hide {
             if self.shield {
-                let sr = (8.5 * st.scale).round() as i32;
-                canvas.stroke_circle_px(hx, hy, sr, rgb(104, 216, 152));
+                let sr = hero_s * 0.85;
+                canvas.radial_glow_hd(hx as i32, hy as i32, (sr * 2.2) as i32, (sr * 1.2) as i32, rgb(104, 224, 168), 0.22);
+                canvas.stroke_ellipse_hd(hx as i32, hy as i32, (sr * 2.0) as i32, sr as i32, rgb(104, 232, 174));
             }
             let flash = if self.hit_flash > 0.0 {
                 Some(rgb(252, 248, 240))
             } else {
                 None
             };
-            blit_sprite_centered(
+            let thrust = if self.vy < -10.0 { 1.35 } else { 0.85 };
+            draw_hd_starfighter(
                 canvas,
-                FIGHTER_SPR,
-                PAL_SPACE,
                 hx,
                 hy,
-                st.scale * 1.04,
-                st.scale * 1.04,
+                hero_s,
+                rgb(242, 248, 255),
+                rgb(68, 122, 184),
+                self.weapon.color(),
+                thrust,
+                self.t,
                 false,
-                Some(OUTLINE_DARK),
                 flash,
             );
         }
 
-        // Nova charge gauge neatly under fighter
-        let gw = (14.0 * st.scale).round() as i32;
-        draw_bar_px(
+        // Nova charge gauge neatly under starfighter
+        let gw = (hero_s * 2.6).round() as i32;
+        draw_bar_hd(
             canvas,
-            hx - gw / 2,
-            (hy + (8.0 * st.scale) as i32).min(st.bot_px - 3),
+            hx as i32 - gw / 2,
+            ((hy + hero_s * 0.85) as i32).min(st.bot_px - 3),
             gw,
             2,
             self.nova_charge / 100.0,
@@ -1413,8 +1486,8 @@ impl Game for SpaceBlaster {
             rgb(20, 28, 42),
         );
 
-        // 8. Particles & Popups
-        self.particles.render(canvas, &st, sx_off, sy_off);
+        // 8. HD Particles & Popups
+        self.particles.render(canvas, &st, sx_hd, sy_hd);
         self.popups.render(canvas);
 
         // 9. Top Stats & Context Buttons
@@ -1426,7 +1499,7 @@ impl Game for SpaceBlaster {
         let stats = [
             ("ОЧКИ", fmt_num(self.score), th.gold),
             ("ВОЛНА", format!("{}", self.wave), th.accent2),
-            ("СТРОЙ", self.formation.label().to_string(), th.good),
+            ("ПУШКА", format!("{} Ур.{}", self.weapon.label(), self.weapon_lvl), self.weapon.color()),
             ("НОВА", nova_s, if self.nova_charge >= 100.0 { th.gold } else { th.accent2 }),
         ];
         draw_top_stats(canvas, th, "SPACE BLASTER", &stats, Some((self.hp, 3)));
@@ -1442,13 +1515,9 @@ impl Game for SpaceBlaster {
                     if self.nova_charge >= 100.0 { "НОВА-ЛУЧ!" } else { "Залп" },
                     if self.nova_charge >= 100.0 { th.gold } else { th.accent },
                 ),
-                ActionBtn::normal(
-                    "X",
-                    if self.missile_cd <= 0.05 { "Ракеты" } else { "Зарядка..." },
-                    th.warn,
-                ),
-                ActionBtn::normal("1-3", "Строй дронов", th.good),
-                ActionBtn::normal("WASD", "Полёт", th.accent2),
+                ActionBtn::normal("E", self.weapon.label(), self.weapon.color()),
+                ActionBtn::normal("X", if self.missile_cd <= 0.05 { "Ракеты" } else { "Зарядка..." }, th.warn),
+                ActionBtn::normal("1-3", self.formation.label(), th.good),
             ],
             Phase::GameOver => vec![
                 ActionBtn::primary("Space", "Ещё раз", th.good),
@@ -1459,7 +1528,7 @@ impl Game for SpaceBlaster {
 
         // 10. Overlays
         if self.phase == Phase::Start {
-            let hero_top_row = ((hy - (8.0 * st.scale) as i32).max(6) / 2) as usize;
+            let hero_top_row = ((hy - hero_s * 0.9).max(6.0) as usize) / 2;
             let pulse = 0.5 + 0.5 * (self.t * 4.5).sin();
             draw_here_marker(
                 canvas,
@@ -1473,16 +1542,16 @@ impl Game for SpaceBlaster {
                 canvas,
                 th,
                 "SPACE BLASTER",
-                "Управляй истребителем и двумя дронами, сжигай волны Нова-лучом!",
+                "Управляй звёздным истребителем, меняй оружие [E] и круши Дредноутов!",
                 &[
-                    ("⚡ НОВА", rgb(104, 218, 246), "Заряжается от фрагов — [Space] на 100% жжёт всё!"),
-                    ("✦ КАПСУЛЫ", rgb(248, 208, 96), "Т = Трипл-залп · Р = Ракеты · Щ = Энергощит"),
-                    ("◈ ДРЕДНОУТ", rgb(234, 86, 104), "Босс каждой волны: разбей турели, затем ядро!"),
+                    ("✦ ПУШКИ [E]", rgb(104, 224, 252), "Веер (В) · Пробивной Лазер (Л) · Самонаведение (Р)"),
+                    ("⚡ НОВА-ЛУЧ", rgb(248, 208, 96), "Заряжается от фрагов — [Space] на 100% жжёт всё!"),
+                    ("◈ ДРЕДНОУТ", rgb(234, 86, 104), "Снеси левую и правую бронеплиты, затем бей ядро!"),
                 ],
                 &[
                     ("WASD / ←→↑↓", "Полёт и уклонение"),
-                    ("Space", "Нова-луч (на 100%) / Форсаж-залп"),
-                    ("X / C", "Залп самонаводящихся ракет"),
+                    ("E / F", "Переключить оружие (Веер / Плазма / Ракеты)"),
+                    ("Space / X", "Нова-луч (на 100%) / Залп ракет [X]"),
                     ("1 / 2 / 3", "Строй дронов: Широкий / Клин / Щит"),
                 ],
                 self.t,
@@ -1514,11 +1583,11 @@ impl Game for SpaceBlaster {
                 th,
                 "ПРАВИЛА · SPACE BLASTER",
                 &[
-                    "• Пушки истребителя и двух ведомых дронов стреляют автоматически.",
-                    "• [1] Широкий строй · [2] Клин (фокус по боссу) · [3] Щит (дроны сбивают пули!).",
-                    "• [Space] при 100% заряда включает Нова-луч, сжигающий пули и врагов.",
-                    "• [X / C] выпускает 4 самонаводящиеся ракеты по ближайшим целям.",
-                    "• У босса-Дредноута 3 секции: сломай левую и правую турели для двойного урона по ядру!",
+                    "• [E / F] переключает оружие: Веер, Пробивной Плазма-лазер, Самонаводящиеся ракеты.",
+                    "• Капсулы [В / Л / Р] прокачивают оружие до 3 уровня, [Щ] даёт энергощит или ремонт +1 ♥.",
+                    "• [1] Широкий строй · [2] Клин (фокус) · [3] Щит (ведомые дроны сбивают вражеские пули!).",
+                    "• [Space] на 100% активирует Нова-луч; [X / C] запускает 4 самонаводящиеся ракеты.",
+                    "• Крейсеры носят лобовой энергощит; у Босса-Дредноута ломай боковые плиты для ×2 урона по ядру!",
                 ],
             );
         }

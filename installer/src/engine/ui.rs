@@ -337,18 +337,19 @@ pub fn draw_telegraph(canvas: &mut PixelCanvas, th: &Theme, cell_x: usize, cell_
     canvas.put_pill(cell_x.saturating_sub(1), cell_y, "!", th.bg, col, true);
 }
 
-/// Draws a soft dark vignette frame around a table / arena without any harsh neon flicker.
+/// Draws a soft dark vignette frame around a table / arena at full 2×2 HD resolution.
+#[allow(dead_code)]
 pub fn draw_calm_table_bg(canvas: &mut PixelCanvas, felt_center: Rgb, felt_edge: Rgb) {
-    let cx = canvas.pw as f32 * 0.5;
-    let cy = canvas.ph as f32 * 0.5;
-    let max_d = (cx * cx + cy * cy).sqrt().max(1.0);
-    for y in 0..canvas.ph {
+    let cx = canvas.hdw as f32 * 0.5;
+    let cy = canvas.hdh as f32 * 0.5;
+    let max_d = ((cx * 0.5) * (cx * 0.5) + cy * cy).sqrt().max(1.0);
+    for y in 0..canvas.hdh {
         let dy = y as f32 - cy;
-        let off = y * canvas.pw;
-        for x in 0..canvas.pw {
-            let dx = (x as f32 - cx) * 0.72;
+        let off = y * canvas.hdw;
+        for x in 0..canvas.hdw {
+            let dx = (x as f32 - cx) * 0.36;
             let d = ((dx * dx + dy * dy).sqrt() / max_d).clamp(0.0, 1.0);
-            canvas.pixels[off + x] = lerp_rgb(felt_center, felt_edge, d * d);
+            canvas.hd_pixels[off + x] = lerp_rgb(felt_center, felt_edge, d * d);
         }
     }
 }

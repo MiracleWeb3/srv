@@ -1,4 +1,6 @@
-//! European Roulette — Giant 37-pocket anti-aliased wheel + crisp Russian betting table + La Partage.
+//! European Roulette — 64-bit HD mahogany & brass 37-pocket wheel with studio spotlight,
+//! crisp Russian European betting layout, 3D chip markers, pulsing golden winning glow,
+//! Hot/Cold tracker, rich chip piles & La Partage!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
@@ -11,8 +13,8 @@ use crate::engine::ui::{
 };
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::tables::{
-    draw_signature_table, fmt_rub, CASINO_BLACK, CASINO_GREEN, CASINO_RED, CHIP_STEPS, GOLD_TRIM,
-    WOOD_RAIL,
+    draw_mini_chip_hd, draw_signature_table, fmt_rub, stage_bounds, CASINO_BLACK, CASINO_GREEN,
+    CASINO_RED, CHIP_STEPS, GOLD_TRIM, WOOD_RAIL,
 };
 use crate::term::Key;
 use std::f32::consts::TAU;
@@ -101,9 +103,12 @@ struct RouletteGame {
     last_tick_sec: usize,
 
     last_win_num: Option<u8>,
+    win_flash_t: f32,
     banner: String,
     banner_col: Rgb,
     history: Vec<u8>,
+    spin_counts: [u16; 37],
+    since_hit: [u16; 37],
 
     particles: ParticlePool,
     popups: PopupManager,
@@ -115,6 +120,23 @@ impl RouletteGame {
         for (i, &num) in EU_WHEEL.iter().enumerate() {
             sector_colors[i] = num_color(num);
         }
+        let seed_hist: &[u8] = &[17, 32, 0, 17, 23, 14, 32, 8, 23, 17, 5, 29];
+        let mut spin_counts = [0u16; 37];
+        let mut since_hit = [14u16; 37];
+        for (age, &num) in seed_hist.iter().enumerate() {
+            let n = (num as usize).min(36);
+            spin_counts[n] += 1;
+            if (age as u16) < since_hit[n] {
+                since_hit[n] = age as u16;
+            }
+        }
+        // Subtle deterministic variance for untouched cold numbers
+        for n in 0..37 {
+            if spin_counts[n] == 0 {
+                since_hit[n] = 18 + ((n * 7 + 3) % 19) as u16;
+            }
+        }
+
         let th = THEMES[1]; // Monte Carlo default
         Self {
             w,
@@ -145,9 +167,12 @@ impl RouletteGame {
             ball_settled: true,
             last_tick_sec: 0,
             last_win_num: None,
+            win_flash_t: 0.0,
             banner: "Выбери сектор стрелками, поставь фишку [Enter] или крути сразу [Space]".into(),
             banner_col: th.gold,
-            history: vec![17, 32, 0, 8, 23, 14],
+            history: seed_hist.iter().copied().take(8).collect(),
+            spin_counts,
+            since_hit,
             particles: ParticlePool::new(),
             popups: PopupManager::new(),
         }
@@ -179,6 +204,24 @@ impl RouletteGame {
 
     fn chip_val(&self) -> i64 {
         CHIP_STEPS[self.chip_idx]
+    }
+
+    fn hot_cold_numbers(&self) -> ([u8; 3], [u8; 3]) {
+        let mut nums: [u8; 37] = core::array::from_fn(|i| i as u8);
+        nums.sort_by(|&a, &b| {
+            self.spin_counts[b as usize]
+                .cmp(&self.spin_counts[a as usize])
+                .then_with(|| self.since_hit[a as usize].cmp(&self.since_hit[b as usize]))
+        });
+        let hot = [nums[0], nums[1], nums[2]];
+
+        nums.sort_by(|&a, &b| {
+            self.spin_counts[a as usize]
+                .cmp(&self.spin_counts[b as usize])
+                .then_with(|| self.since_hit[b as usize].cmp(&self.since_hit[a as usize]))
+        });
+        let cold = [nums[0], nums[1], nums[2]];
+        (hot, cold)
     }
 
     fn place_chip_on_cursor(&mut self, sfx: &mut Sfx) -> bool {
@@ -232,7 +275,6 @@ impl RouletteGame {
             self.banner_col = self.theme.gold;
             sfx.play(SfxKind::Chip);
         } else if self.bankroll > 0 {
-            // Put whatever remains on the biggest previous spot
             if let Some((idx, _)) = self
                 .last_bets
                 .iter()
@@ -251,7 +293,6 @@ impl RouletteGame {
 
     fn start_spin(&mut self, sfx: &mut Sfx) {
         if self.spinning {
-            // Fast-forward remaining spin gently
             if self.spin_t < self.spin_dur * 0.85 {
                 self.spin_t = self.spin_dur * 0.85;
             }
@@ -277,6 +318,7 @@ impl RouletteGame {
         self.spin_t = 0.0;
         self.spin_dur = 2.45;
         self.wheel_vel = 3.1;
+        self.win_flash_t = 0.0;
         self.banner = format!(
             "Шарик запущен! На кону {} · Ставки сделаны!",
             fmt_rub(self.total_bet())
@@ -289,20 +331,26 @@ impl RouletteGame {
         self.spinning = false;
         let win_num = EU_WHEEL[self.target_idx];
         self.last_win_num = Some(win_num);
+        self.win_flash_t = 3.2;
+
         self.history.insert(0, win_num);
         if self.history.len() > 16 {
             self.history.pop();
         }
+        for v in &mut self.since_hit {
+            *v = v.saturating_add(1);
+        }
+        let wn = (win_num as usize).min(36);
+        self.spin_counts[wn] = self.spin_counts[wn].saturating_add(1);
+        self.since_hit[wn] = 0;
 
         let staked = self.total_bet();
         let mut payout: i64 = 0;
         let mut la_partage_refund: i64 = 0;
 
-        // Straight up 0..=36 (35:1 => 36x total return)
         payout += self.bets[win_num as usize] * 36;
 
         if win_num == 0 {
-            // La Partage: 50% returned on even-money outside bets!
             for &sp in &[SPOT_RED, SPOT_BLACK, SPOT_EVEN, SPOT_ODD] {
                 if self.bets[sp] > 0 {
                     la_partage_refund += (self.bets[sp] + 1) / 2;
@@ -343,7 +391,7 @@ impl RouletteGame {
             "ЧЁРНОЕ"
         };
 
-        let left_cx = ((self.w * 43 / 100).clamp(28, 118) / 2) as f32;
+        let left_cx = ((self.w * 42 / 100).clamp(28, 114) / 2) as f32;
         let mid_py = self.h as f32;
         if payout > staked {
             let profit = payout - staked;
@@ -359,8 +407,8 @@ impl RouletteGame {
                 &mut self.rng,
                 left_cx,
                 mid_py,
-                34,
-                38.0,
+                38,
+                40.0,
                 self.theme.gold,
                 self.theme.good,
                 22.0,
@@ -533,7 +581,7 @@ impl Game for RouletteGame {
                     sfx.play(SfxKind::Select);
                 }
             }
-            Key::Digit(d) if (1..=5).contains(&d) => {
+            Key::Digit(d) if (1..=6).contains(&d) => {
                 self.chip_idx = (d - 1) as usize;
                 sfx.play(SfxKind::Select);
             }
@@ -555,6 +603,9 @@ impl Game for RouletteGame {
 
     fn step(&mut self, dt: f32, sfx: &mut Sfx) {
         self.t += dt;
+        if self.win_flash_t > 0.0 {
+            self.win_flash_t = (self.win_flash_t - dt).max(0.0);
+        }
         self.particles.step(dt);
         self.popups.step(dt);
 
@@ -569,7 +620,7 @@ impl Game for RouletteGame {
             self.ball_rel_angle =
                 self.ball_rel_start + (target_local - self.ball_rel_start) * ease;
 
-            // Realistic ball spiral drop + subtle fret bounce
+            // Realistic ball spiral drop + fret bounce
             self.ball_radius = if p < 0.62 {
                 0.89
             } else if p < 0.90 {
@@ -580,8 +631,7 @@ impl Game for RouletteGame {
                 0.68
             };
 
-            let cur_sec =
-                ((self.ball_rel_angle.rem_euclid(TAU) / TAU) * 37.0) as usize % 37;
+            let cur_sec = ((self.ball_rel_angle.rem_euclid(TAU) / TAU) * 37.0) as usize % 37;
             if cur_sec != self.last_tick_sec {
                 self.last_tick_sec = cur_sec;
                 if p > 0.35 && p < 0.94 {
@@ -604,12 +654,13 @@ impl Game for RouletteGame {
         let w = canvas.w;
         let h = canvas.h;
         let th = &self.theme;
+        let win_pulse = 0.5 + 0.5 * (self.t * 5.2).sin();
 
         draw_signature_table(
             canvas,
             th,
-            rgb(15, 50, 36),
-            rgb(9, 26, 20),
+            rgb(16, 56, 40),
+            rgb(8, 25, 19),
             WOOD_RAIL,
         );
 
@@ -632,20 +683,45 @@ impl Game for RouletteGame {
 
         draw_turn_banner(canvas, th, 2, &self.banner, self.banner_col);
 
-        let stage_top = 4usize;
-        let stage_bot = h.saturating_sub(4).max(stage_top + 6);
+        let (stage_top, stage_bot) = stage_bounds(h);
         let stage_h = stage_bot - stage_top;
 
-        // --- LEFT STAGE: GIANT 37-POCKET WHEEL + HISTORY DOTS ---
-        let left_w = ((w * 43) / 100).clamp(28, 120);
+        // --- LEFT STAGE: 64-BIT HD WHEEL WITH OVERHEAD STUDIO SPOTLIGHT + HOT/COLD + HISTORY ---
+        let left_w = ((w * 42) / 100).clamp(28, 114);
+        let show_hot_cold = stage_h >= 18 && left_w >= 34;
         let hist_row = stage_bot.saturating_sub(2);
-        let wheel_rows = hist_row.saturating_sub(stage_top).max(8);
+        let hot_row = hist_row.saturating_sub(usize::from(show_hot_cold) * 2);
+        let wheel_bot_row = if show_hot_cold { hot_row } else { hist_row };
+        let wheel_rows = wheel_bot_row.saturating_sub(stage_top).max(8);
         let wheel_ph = (wheel_rows * 2) as i32;
-        let ry_by_h = ((wheel_ph as f32) * 0.42).round() as i32;
-        let ry_by_w = (((left_w as i32 - 6).max(16) as f32) / 2.2).floor() as i32;
-        let ry = ry_by_h.min(ry_by_w).clamp(9, 48);
+
+        // Zoomed-out balanced wheel radius with breathing room for overhead spotlight & pointer
+        let ry_by_h = ((wheel_ph as f32) * 0.40).round() as i32;
+        let ry_by_w = (((left_w as i32 - 8).max(16) as f32) / 2.25).floor() as i32;
+        let ry = ry_by_h.min(ry_by_w).clamp(9, 44);
         let wheel_cx = (left_w / 2) as i32;
-        let wheel_cy = (stage_top * 2) as i32 + wheel_ph / 2;
+        let wheel_cy = (stage_top * 2) as i32 + wheel_ph / 2 + 1;
+        let wheel_hcx = wheel_cx * 2 + 1;
+
+        // Overhead studio spotlight beam illuminating the mahogany & brass wheel
+        let spot_col = if !self.spinning && self.win_flash_t > 0.0 {
+            rgb(252, 214, 104)
+        } else {
+            rgb(248, 220, 142)
+        };
+        let spot_str = if !self.spinning && self.win_flash_t > 0.0 {
+            0.24 + 0.14 * win_pulse
+        } else {
+            0.20
+        };
+        canvas.radial_glow_hd(
+            wheel_hcx,
+            (wheel_cy - ry / 2).max((stage_top * 2) as i32 + 2),
+            (ry * 22) / 10,
+            (ry * 11) / 10,
+            spot_col,
+            spot_str,
+        );
 
         let ball_opt = if self.ball_settled {
             Some((self.wheel_angle + self.ball_rel_angle, self.ball_radius))
@@ -653,8 +729,7 @@ impl Game for RouletteGame {
             None
         };
         let (hub_lbl, hub_bg) = if self.spinning {
-            let live_sec =
-                ((self.ball_rel_angle.rem_euclid(TAU) / TAU) * 37.0) as usize % 37;
+            let live_sec = ((self.ball_rel_angle.rem_euclid(TAU) / TAU) * 37.0) as usize % 37;
             let num = EU_WHEEL[live_sec];
             (format!("{:2}", num), num_color(num))
         } else if let Some(n) = self.last_win_num {
@@ -675,20 +750,62 @@ impl Game for RouletteGame {
             hub_bg,
         );
 
-        // Big sculpted winning number readout below/beside hub when tall
+        // Big sculpted winning number badge above wheel when tall
         if !self.spinning && stage_h >= 34 {
             if let Some(n) = self.last_win_num {
                 let top_c = if n == 0 {
                     th.good
                 } else if is_red_num(n) {
-                    rgb(244, 112, 122)
+                    rgb(248, 122, 132)
                 } else {
                     th.text
                 };
                 let label = format!("{}", n);
                 let by = (stage_top * 2 + 1) as i32;
                 if wheel_cy - ry - 4 > by + 8 {
-                    draw_big_centered(canvas, wheel_cx, by, &label, 1, 1, top_c, scale_rgb(top_c, 0.72), true);
+                    draw_big_centered(
+                        canvas,
+                        wheel_cx,
+                        by,
+                        &label,
+                        1,
+                        1,
+                        top_c,
+                        scale_rgb(top_c, 0.72),
+                        true,
+                    );
+                }
+            }
+        }
+
+        // Hot / Cold number tracker right below wheel
+        if show_hot_cold && hot_row < hist_row {
+            let (hot, cold) = self.hot_cold_numbers();
+            let mut tx = 3usize;
+            canvas.put_text(tx, hot_row, "HOT:", rgb(248, 146, 92), None, true);
+            tx += 5;
+            for &num in &hot {
+                let s = format!("{}", num);
+                let pw = s.chars().count() + 2;
+                if tx + pw + 1 >= left_w {
+                    break;
+                }
+                canvas.put_pill(tx, hot_row, &s, rgb(250, 246, 238), num_color(num), true);
+                tx += pw + 1;
+            }
+            if tx + 14 < left_w {
+                tx += 2;
+                canvas.put_text(tx, hot_row, "COLD:", rgb(124, 206, 246), None, true);
+                tx += 6;
+                for &num in &cold {
+                    let s = format!("{}", num);
+                    let pw = s.chars().count() + 2;
+                    if tx + pw + 1 >= left_w {
+                        break;
+                    }
+                    let bg = lerp_rgb(num_color(num), rgb(46, 78, 114), 0.35);
+                    canvas.put_pill(tx, hot_row, &s, rgb(232, 244, 252), bg, false);
+                    tx += pw + 1;
                 }
             }
         }
@@ -713,14 +830,14 @@ impl Game for RouletteGame {
             }
         }
 
-        // --- RIGHT STAGE: CLEAN RUSSIAN BETTING TABLE ---
+        // --- RIGHT STAGE: INTERACTIVE EUROPEAN BETTING LAYOUT + 3D CHIP MARKERS + WIN GLOW ---
         let rx = left_w + 1;
         let rw = w.saturating_sub(rx + 2);
         if rw >= 26 {
             let gap = 1usize;
             let out_w = (rw.saturating_sub(gap * 3)) / 4;
             let out_h = if stage_h >= 46 {
-                7
+                6
             } else if stage_h >= 34 {
                 5
             } else if stage_h >= 22 {
@@ -737,9 +854,9 @@ impl Game for RouletteGame {
                     (SPOT_ODD, "НЕЧЁТ", "1:1", rgb(68, 56, 94)),
                 ],
                 [
-                    (SPOT_D1, "1-12", "2:1", rgb(48, 86, 68)),
-                    (SPOT_D2, "13-24", "2:1", rgb(48, 86, 68)),
-                    (SPOT_D3, "25-36", "2:1", rgb(48, 86, 68)),
+                    (SPOT_D1, "1-12", "2:1", rgb(44, 88, 66)),
+                    (SPOT_D2, "13-24", "2:1", rgb(44, 88, 66)),
+                    (SPOT_D3, "25-36", "2:1", rgb(44, 88, 66)),
                     (0, "ЗЕРО 0", "35:1", CASINO_GREEN),
                 ],
             ];
@@ -752,57 +869,104 @@ impl Game for RouletteGame {
                     let winner = self.is_spot_winner(spot);
                     let staked = self.bets[spot];
                     let bg = if winner {
-                        lerp_rgb(base_col, th.gold, 0.32)
+                        lerp_rgb(base_col, th.gold, 0.28 + 0.16 * win_pulse)
                     } else if focused {
                         lerp_rgb(base_col, th.accent, 0.24)
                     } else {
-                        lerp_rgb(base_col, th.panel, 0.25)
+                        lerp_rgb(base_col, th.panel, 0.22)
                     };
                     let bdr = if focused {
                         th.gold
                     } else if winner {
-                        th.good
+                        lerp_rgb(th.gold, rgb(255, 250, 214), win_pulse)
                     } else if staked > 0 {
                         th.accent
                     } else {
                         th.border
                     };
-                    if focused {
+                    if focused || winner {
                         canvas.draw_focus_panel(cx, cy, out_w, out_h, bg, bdr);
                     } else {
                         canvas.draw_panel(cx, cy, out_w, out_h, bg, bdr, None, false);
                     }
 
+                    // Pulsing golden glow on winning outside bet cell
+                    if winner {
+                        canvas.radial_glow_hd(
+                            ((cx + out_w / 2) * 2) as i32,
+                            ((cy + out_h / 2) * 2) as i32,
+                            (out_w as i32).max(8),
+                            (out_h as i32).max(4),
+                            rgb(252, 214, 102),
+                            0.18 + 0.14 * win_pulse,
+                        );
+                    }
+
                     if out_h >= 4 {
                         let mid = cy + out_h / 2;
-                        canvas.put_text_centered(cx + 1, out_w.saturating_sub(2), mid.saturating_sub(1), name, th.text, Some(bg), true);
+                        canvas.put_text_centered(
+                            cx + 1,
+                            out_w.saturating_sub(2),
+                            mid.saturating_sub(1),
+                            name,
+                            th.text,
+                            Some(bg),
+                            true,
+                        );
                         let sub = if staked > 0 {
                             format!("{} · {}", odds, fmt_rub(staked))
                         } else {
                             format!("({})", odds)
                         };
                         let sub_col = if staked > 0 { th.gold } else { th.muted };
-                        canvas.put_text_centered(cx + 1, out_w.saturating_sub(2), mid, &sub, sub_col, Some(bg), staked > 0);
+                        canvas.put_text_centered(
+                            cx + 1,
+                            out_w.saturating_sub(2),
+                            mid,
+                            &sub,
+                            sub_col,
+                            Some(bg),
+                            staked > 0,
+                        );
                     } else {
                         let line = if staked > 0 {
                             format!("{} {}", name, fmt_num(staked))
                         } else {
                             format!("{} {}", name, odds)
                         };
-                        canvas.put_text_centered(cx + 1, out_w.saturating_sub(2), cy + 1, &line, if staked > 0 { th.gold } else { th.text }, Some(bg), true);
+                        canvas.put_text_centered(
+                            cx + 1,
+                            out_w.saturating_sub(2),
+                            cy + 1,
+                            &line,
+                            if staked > 0 { th.gold } else { th.text },
+                            Some(bg),
+                            true,
+                        );
+                    }
+
+                    // 3D HD chip marker placed right onto bet cell!
+                    if staked > 0 && out_w >= 11 && out_h >= 4 {
+                        draw_mini_chip_hd(
+                            canvas,
+                            ((cx + out_w - 4) * 2) as i32,
+                            ((cy + 1) * 2 + 1) as i32,
+                            staked,
+                        );
                     }
                 }
             }
 
             // 3 × 12 Numbered Straight-Up Grid (1..36, 35:1)
             let grid_top = stage_top + 2 * (out_h + 1) + usize::from(stage_h >= 28);
-            let rem_h = stage_bot.saturating_sub(grid_top + 3);
+            let bottom_reserve = if stage_h >= 28 { 5 } else { 3 };
+            let rem_h = stage_bot.saturating_sub(grid_top + bottom_reserve);
             let cell_w = (rw / 12).clamp(3, 12);
             let grid_w = cell_w * 12;
             let gx0 = rx + rw.saturating_sub(grid_w) / 2;
-            let cell_h = if rem_h >= 24 {
+            let cell_h = if rem_h >= 21 {
                 6
-            } else if rem_h >= 18 {
+            } else if rem_h >= 16 {
                 5
             } else if rem_h >= 12 {
                 4
@@ -818,7 +982,7 @@ impl Game for RouletteGame {
                 canvas.put_text(
                     gx0,
                     grid_top - 1,
-                    "ЧИСЛА 1-36 (35:1) — наведи стрелками и жми [Enter]",
+                    "ЧИСЛА 1-36 (35:1) — наведи стрелками и поставь фишку [Enter]",
                     th.muted,
                     None,
                     false,
@@ -839,7 +1003,7 @@ impl Game for RouletteGame {
                     let staked = self.bets[spot];
                     let base = num_color(num);
                     let bg = if winner {
-                        lerp_rgb(base, th.gold, 0.45)
+                        lerp_rgb(base, th.gold, 0.36 + 0.22 * win_pulse)
                     } else if focused {
                         lerp_rgb(base, th.accent, 0.35)
                     } else {
@@ -851,27 +1015,68 @@ impl Game for RouletteGame {
                         let bdr = if focused {
                             th.gold
                         } else if winner {
-                            th.good
+                            lerp_rgb(th.gold, rgb(255, 252, 224), win_pulse)
                         } else if staked > 0 {
                             th.accent
                         } else {
-                            scale_rgb(th.border, 0.7)
+                            scale_rgb(th.border, 0.72)
                         };
-                        if focused {
+                        if focused || winner {
                             canvas.draw_focus_panel(cx, row_y, cell_w, cell_h, bg, bdr);
                         } else {
                             canvas.draw_panel(cx, row_y, cell_w, cell_h, bg, bdr, None, false);
                         }
+
+                        // Pulsing golden beacon glow on exact winning number cell!
+                        if winner {
+                            canvas.radial_glow_hd(
+                                ((cx + cell_w / 2) * 2) as i32,
+                                ((row_y + cell_h / 2) * 2) as i32,
+                                (cell_w as i32 * 2).max(10),
+                                (cell_h as i32 * 2).max(6),
+                                rgb(255, 218, 104),
+                                0.30 + 0.22 * win_pulse,
+                            );
+                        }
+
                         let lbl = if staked > 0 && cell_h == 3 {
                             format!("{}●", num)
                         } else {
                             format!("{}", num)
                         };
-                        let num_r = if cell_h >= 5 { row_y + cell_h / 2 - 1 } else { row_y + 1 };
-                        canvas.put_text_centered(cx + 1, cell_w.saturating_sub(2), num_r, &lbl, fg, Some(bg), true);
+                        let num_r = if cell_h >= 5 {
+                            row_y + cell_h / 2 - 1
+                        } else {
+                            row_y + 1
+                        };
+                        canvas.put_text_centered(
+                            cx + 1,
+                            cell_w.saturating_sub(2),
+                            num_r,
+                            &lbl,
+                            fg,
+                            Some(bg),
+                            true,
+                        );
                         if cell_h >= 4 && staked > 0 {
-                            let s = format!("{}", fmt_num(staked));
-                            canvas.put_text_centered(cx + 1, cell_w.saturating_sub(2), num_r + 1, &s, th.gold, Some(bg), true);
+                            let s = fmt_num(staked);
+                            canvas.put_text_centered(
+                                cx + 1,
+                                cell_w.saturating_sub(2),
+                                num_r + 1,
+                                &s,
+                                th.gold,
+                                Some(bg),
+                                true,
+                            );
+                        }
+                        if staked > 0 && cell_w >= 7 && cell_h >= 5 {
+                            draw_mini_chip_hd(
+                                canvas,
+                                ((cx + cell_w - 3) * 2) as i32,
+                                ((row_y + 1) * 2 + 1) as i32,
+                                staked,
+                            );
                         }
                     } else {
                         canvas.fill_cell_rect(cx, row_y, cell_w, cell_h, bg);
@@ -895,13 +1100,13 @@ impl Game for RouletteGame {
                 }
             }
 
-            // Bottom Right: Chip nominal selector + 3D chip stack + La Partage note
+            // Bottom Right: Chip nominal selector [1-6] + rich 3D chip stack pile + La Partage note
             let chip_row = stage_bot.saturating_sub(2);
             if chip_row >= grid_top + 3 * cell_h {
                 let mut cx = gx0;
                 canvas.put_text(cx, chip_row, "Фишки:", th.muted, None, false);
                 cx += 7;
-                for (i, &val) in CHIP_STEPS.iter().take(5).enumerate() {
+                for (i, &val) in CHIP_STEPS.iter().enumerate() {
                     let s = format!("[{}]{}", i + 1, val);
                     if cx + s.chars().count() + 3 > rx + rw {
                         break;
@@ -918,13 +1123,24 @@ impl Game for RouletteGame {
                     cx += used + 1;
                 }
 
-                // 3D stacked chips showing total stake right above the bottom rail when tall
-                if stage_h >= 28 && self.total_bet() > 0 {
-                    let stack_cx = (rx + rw).saturating_sub(22) as i32;
-                    let stack_y = (chip_row * 2).saturating_sub(2) as i32;
-                    if stack_cx > gx0 as i32 {
-                        let lbl = fmt_rub(self.total_bet());
-                        draw_chip_stack_px(canvas, stack_cx, stack_y, self.total_bet(), &lbl);
+                // Rich 3D stacked casino chip pile showing active stake or bankroll tray
+                if stage_h >= 24 && rw >= 48 {
+                    let pile_amt = if self.total_bet() > 0 {
+                        self.total_bet()
+                    } else {
+                        self.bankroll
+                    };
+                    if pile_amt > 0 {
+                        let stack_cx = (rx + rw).saturating_sub(24) as i32;
+                        let stack_y = (chip_row * 2).saturating_sub(2) as i32;
+                        if stack_cx > (gx0 + 30) as i32 {
+                            let lbl = if self.total_bet() > 0 {
+                                format!("КОН {}", fmt_rub(self.total_bet()))
+                            } else {
+                                format!("БАНК {}", fmt_rub(self.bankroll))
+                            };
+                            draw_chip_stack_px(canvas, stack_cx, stack_y, pile_amt, &lbl);
+                        }
                     }
                 }
 
@@ -932,8 +1148,8 @@ impl Game for RouletteGame {
                     canvas.put_text_clipped(
                         gx0,
                         chip_row - 1,
-                        rw.saturating_sub(26),
-                        "La Partage: при выпадении 0 возвращается 50% ставок на равные шансы",
+                        rw.saturating_sub(30),
+                        "La Partage: при выпадении 0 возвращается 50% равных ставок",
                         GOLD_TRIM,
                         None,
                         false,
@@ -945,9 +1161,12 @@ impl Game for RouletteGame {
         self.particles.render(canvas);
         self.popups.render(canvas);
 
-        // Action buttons (strictly valid actions for current state!)
+        // Action buttons
         let compact = w < 100;
-        let can_repeat = !self.spinning && self.total_bet() == 0 && self.last_bets.iter().sum::<i64>() > 0 && self.bankroll > 0;
+        let can_repeat = !self.spinning
+            && self.total_bet() == 0
+            && self.last_bets.iter().sum::<i64>() > 0
+            && self.bankroll > 0;
         if self.bankroll == 0 && self.total_bet() == 0 && !self.spinning {
             let btns = [ActionBtn::primary("R", "Новые 1 000 ₽", th.good)];
             draw_action_buttons(canvas, th, &btns);
@@ -974,7 +1193,7 @@ impl Game for RouletteGame {
                 btns.push(ActionBtn::normal("Z", "Повтор", th.accent2));
             }
             if !compact {
-                btns.push(ActionBtn::normal("1-5", "Номинал", th.accent));
+                btns.push(ActionBtn::normal("1-6", "Номинал", th.accent));
             }
             draw_action_buttons(canvas, th, &btns);
         }
@@ -992,7 +1211,7 @@ impl Game for RouletteGame {
                 ],
                 &[
                     ("←→↑↓", "Выбор ячейки на столе"),
-                    ("Enter / 1-5", "Поставить фишку / выбрать номинал"),
+                    ("Enter / 1-6", "Поставить фишку / выбрать номинал (10–500 ₽)"),
                     ("Space", "Запустить шарик (ставит и крутит сразу)"),
                     ("X / Z", "Очистить ставки / повторить прошлые"),
                 ],
@@ -1007,9 +1226,9 @@ impl Game for RouletteGame {
                     "Европейское колесо: 37 секторов (0 зелёный, 18 красных, 18 чёрных).",
                     "Выплаты: Красное/Чёрное/Чёт/Нечёт = 1:1, Дюжины = 2:1, Число/Зеро = 35:1.",
                     "Правило La Partage: если выпал 0, половина равных ставок возвращается!",
-                    "Управление: ←→↑↓ курсор · Enter добавить фишку · 1-5 размер фишки.",
-                    "Space — запустить колесо · X — убрать фишки · Z — повторить ставку.",
-                    "Если банк обнулился — нажми [R] для мгновенного пополнения 1 000 ₽.",
+                    "Под колесом — статистика HOT (частые) и COLD (давно не выпадали).",
+                    "Управление: ←→↑↓ курсор · Enter фишка · 1-6 номинал · Space крутить.",
+                    "X — убрать фишки · Z — повторить ставку · R — пополнить банк 1 000 ₽.",
                 ],
             );
         }

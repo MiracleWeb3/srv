@@ -71,6 +71,80 @@ impl StageRect {
     pub fn cy_px(&self) -> i32 {
         self.py0 + self.ph / 2
     }
+
+    /// Native 2×2 Quadrant HD stage origin X (`= px0 * 2`).
+    pub fn hx0(&self) -> i32 {
+        self.px0 * 2
+    }
+
+    /// Native 2×2 Quadrant HD stage origin Y (`= py0`).
+    pub fn hy0(&self) -> i32 {
+        self.py0
+    }
+
+    /// Native 2×2 Quadrant HD stage width (`= pw * 2`).
+    pub fn hdw(&self) -> i32 {
+        self.pw * 2
+    }
+
+    /// Native 2×2 Quadrant HD stage height (`= ph`).
+    pub fn hdh(&self) -> i32 {
+        self.ph
+    }
+
+    /// Native 2×2 Quadrant HD horizontal center.
+    pub fn hcx(&self) -> i32 {
+        self.hx0() + self.hdw() / 2
+    }
+
+    /// Native 2×2 Quadrant HD vertical center.
+    pub fn hcy(&self) -> i32 {
+        self.hy0() + self.hdh() / 2
+    }
+}
+
+/// Crisp 32-bit 3D beveled HD tile/panel with vertical gradient, top/left highlight bevel,
+/// bottom/right shadow bevel, and optional outer border.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bevel_tile_hd(
+    canvas: &mut PixelCanvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    top_col: Rgb,
+    bot_col: Rgb,
+    hi_edge: Rgb,
+    lo_edge: Rgb,
+    border: Option<Rgb>,
+) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    canvas.fill_rect_grad_v_hd(x, y, w, h, top_col, bot_col);
+    // Top & left bright specular bevel
+    canvas.fill_rect_hd(x + 1, y + 1, (w - 2).max(1), 1, hi_edge);
+    canvas.fill_rect_hd(x + 1, y + 1, 1, (h - 2).max(1), hi_edge);
+    // Bottom & right deep shadow bevel
+    canvas.fill_rect_hd(x + 1, y + h - 2, (w - 2).max(1), 1, lo_edge);
+    canvas.fill_rect_hd(x + w - 2, y + 1, 1, (h - 2).max(1), lo_edge);
+    if let Some(bdr) = border {
+        canvas.stroke_rect_hd(x, y, w, h, bdr);
+    }
+}
+
+/// Crisp 4-point HD specular star glint for gems, foil sparkles, and jackpot wins.
+pub fn draw_star_glint_hd(canvas: &mut PixelCanvas, hcx: i32, hcy: i32, r_y: i32, col: Rgb, alpha: f32) {
+    if r_y <= 0 || alpha <= 0.02 {
+        return;
+    }
+    let rx = (r_y * 2) as f32;
+    let ry = r_y as f32;
+    let cx = hcx as f32;
+    let cy = hcy as f32;
+    canvas.aa_line_hd(cx - rx, cy, cx + rx, cy, col, alpha);
+    canvas.aa_line_hd(cx, cy - ry, cx, cy + ry, col, alpha);
+    canvas.blend_hd(hcx, hcy, rgb(255, 255, 255), alpha.min(1.0));
 }
 
 pub fn fmt_rub(n: i64) -> String {
@@ -146,6 +220,7 @@ pub fn pick_big_scale(avail_w_px: i32, avail_h_px: i32, text: &str, max_sx: i32,
 }
 
 /// Deterministic decorative ambient starfield for space/crypto stages.
+#[allow(dead_code)]
 pub fn draw_starfield(canvas: &mut PixelCanvas, st: &StageRect, t: f32, speed: f32, th: &Theme) {
     let dim1 = lerp_rgb(th.bg2, th.muted, 0.35);
     let dim2 = lerp_rgb(th.bg2, th.accent2, 0.50);
@@ -183,4 +258,5 @@ pub const COL_RUBY_MID: Rgb = rgb(206, 66, 82);
 pub const COL_RUBY_LO: Rgb = rgb(134, 34, 48);
 pub const COL_CYAN_HI: Rgb = rgb(172, 242, 252);
 pub const COL_CYAN_MID: Rgb = rgb(92, 198, 232);
+#[allow(dead_code)]
 pub const COL_CYAN_LO: Rgb = rgb(44, 122, 158);

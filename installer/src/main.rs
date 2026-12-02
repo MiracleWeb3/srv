@@ -806,10 +806,11 @@ fn run_full_installer(install_mode: &str) {
                         if key != "skip" {
                             chosen_theme = key.to_string();
                             save_desktop_theme(key);
-                            launch_desktop = true;
-                            if !running_pids.is_empty() {
-                                restart_old = true;
-                            }
+                        }
+                        // Always launch (or restart existing) SRV Desktop on Enter; only Esc skips launch!
+                        launch_desktop = true;
+                        if !running_pids.is_empty() {
+                            restart_old = true;
                         }
                         done_pick = true;
                         break;

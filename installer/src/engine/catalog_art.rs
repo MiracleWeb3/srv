@@ -4,6 +4,11 @@
 //! - Live 60 FPS animated hero key-art preview renderer for the Game Browser
 
 use crate::engine::canvas::PixelCanvas;
+use crate::engine::hd::{
+    draw_hd_cyber_roach, draw_hd_drone, draw_hd_gladiator, draw_hd_icon, draw_hd_noir_portrait,
+    draw_hd_rocket, draw_hd_runner, draw_hd_samurai, draw_hd_soldier, draw_hd_starfighter,
+    draw_hd_submarine, draw_hd_worker, RunnerPose, SamuraiPose,
+};
 use crate::engine::kits::{draw_card, draw_die_px, draw_wheel_px, Card, Suit};
 use crate::engine::sprite::{blit_sprite_centered, OUTLINE_DARK};
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Category, GameMeta, Rgb, Theme};
@@ -988,6 +993,20 @@ pub fn render_hero_preview(
 
     match meta.category {
         Category::Cards => {
+            if slug == "symbolic-debt" {
+                let hcx = cx * 2 + 1;
+                let r = (ph as f32 * 0.28).clamp(4.0, 9.0);
+                draw_hd_icon(canvas, hcx - (r * 3.4) as i32, cy, r, "cat", t);
+                draw_hd_icon(canvas, hcx, cy, r, "diamond", t);
+                draw_hd_icon(canvas, hcx + (r * 3.4) as i32, cy, r, "bee", t);
+                return;
+            }
+            if slug == "devils-ante" {
+                let hcx = cx * 2 + 1;
+                let r = (ph as f32 * 0.34).clamp(5.0, 11.0);
+                draw_hd_icon(canvas, hcx, cy, r, "joker", t);
+                return;
+            }
             // Animated fanned warm-ivory playing cards!
             let cell_x0 = (x0 + 3).max(0) as usize;
             let cell_y0 = (y0 / 2 + 1).max(0) as usize;
@@ -1033,46 +1052,119 @@ pub fn render_hero_preview(
             }
         }
         Category::Crypto => {
-            if slug == "crash-ascent" || slug == "degen-tick" {
-                // Smooth rising curve + moving rocket/candles!
-                let n = (pw - 10).max(8);
-                let mut prev_x = x0 + 5;
-                let mut prev_y = y0 + ph - 4;
-                for i in 1..=n {
-                    let frac = i as f32 / n as f32;
-                    let phase = (t * 0.55).fract();
-                    if frac > phase {
-                        break;
+            let hcx = cx * 2 + 1;
+            let hcy = cy;
+            match slug {
+                "crash-ascent" => {
+                    let n = (pw * 2 - 16).max(10);
+                    let mut px0 = (x0 * 2 + 8) as f32;
+                    let mut py0 = (y0 + ph - 4) as f32;
+                    let phase = (t * 0.45).fract().max(0.15);
+                    for i in 1..=n {
+                        let frac = i as f32 / n as f32;
+                        if frac > phase { break; }
+                        let nx = (x0 * 2 + 8 + i) as f32;
+                        let ny = (y0 + ph - 4) as f32 - (frac * frac) * (ph - 8) as f32;
+                        canvas.aa_line_hd(px0, py0, nx, ny, th.good, 0.95);
+                        px0 = nx;
+                        py0 = ny;
                     }
-                    let nx = x0 + 5 + i;
-                    let ny = y0 + ph - 4 - ((frac * frac) * (ph - 8) as f32) as i32;
-                    canvas.thick_line_px(prev_x, prev_y, nx, ny, 2, th.good);
-                    prev_x = nx;
-                    prev_y = ny;
+                    draw_hd_rocket(canvas, px0, py0, (ph as f32 * 0.34).clamp(6.0, 12.0), -0.65, 1.0, t);
                 }
-                canvas.fill_circle_px(prev_x, prev_y, 2, th.gold);
-            } else {
-                // Large crisp centered scaled icon with gentle floating bob
-                let bob = ((t * 2.6).sin() * 2.0).round() as i32;
-                let sc = ((ph as f32 / 11.0).min(pw as f32 / 16.0)).clamp(1.5, 3.0);
-                blit_sprite_centered(canvas, meta.icon_pixels, meta.icon_palette, cx, cy + bob, sc, sc, false, Some(OUTLINE_DARK), None);
+                "turbo-roach" => {
+                    let hx = (x0 * 2 + 14) as f32 + ((t * 28.0).rem_euclid((pw * 2 - 28).max(10) as f32));
+                    draw_hd_cyber_roach(canvas, hx, hcy as f32, (ph as f32 * 0.32).clamp(6.0, 11.0), t * 14.0, true, rgb(236, 126, 72), rgb(252, 206, 114));
+                }
+                "mines-depth" => {
+                    let r = (ph as f32 * 0.30).clamp(5.0, 10.0);
+                    draw_hd_icon(canvas, hcx - (r * 3.0) as i32, hcy, r, "emerald", t);
+                    draw_hd_icon(canvas, hcx + (r * 3.0) as i32, hcy, r, "bomb", t);
+                }
+                "tty-arena" => {
+                    let sz = (ph as f32 * 0.62).clamp(10.0, 18.0);
+                    let fy = (y0 + ph - 3) as f32;
+                    draw_hd_gladiator(canvas, hcx as f32 - sz * 2.2, fy, sz, 0, t * 5.0, true, (t * 2.0).sin() > 0.2, rgb(104, 214, 242), rgb(246, 204, 96), None);
+                    draw_hd_gladiator(canvas, hcx as f32 + sz * 2.2, fy, sz, 3, t * 5.0 + 1.4, false, (t * 2.0).sin() < -0.2, rgb(232, 92, 112), rgb(252, 206, 98), None);
+                }
+                "tower-keno" | "scratch-tty" => {
+                    let r = (ph as f32 * 0.32).clamp(5.0, 10.0);
+                    draw_hd_icon(canvas, hcx - (r * 2.6) as i32, hcy, r, "chest", t);
+                    draw_hd_icon(canvas, hcx + (r * 2.6) as i32, hcy, r, "diamond", t);
+                }
+                "degen-tick" => {
+                    let n = (pw * 2 - 16).max(10);
+                    let mut px0 = (x0 * 2 + 8) as f32;
+                    let mut py0 = cy as f32;
+                    for i in 1..=(n / 6).max(4) {
+                        let nx = (x0 * 2 + 8 + i * 6) as f32;
+                        let ny = cy as f32 - ((i as f32 * 0.8 + t * 2.5).sin() * (ph as f32 * 0.30));
+                        let col = if ny < py0 { th.good } else { th.bad };
+                        canvas.aa_line_hd(px0, py0, nx, ny, col, 0.95);
+                        canvas.fill_rect_hd(nx as i32 - 1, ny.min(py0) as i32, 3, ((ny - py0).abs().max(2.0)) as i32, col);
+                        px0 = nx;
+                        py0 = ny;
+                    }
+                }
+                _ => {
+                    let bob = ((t * 2.6).sin() * 2.0).round() as i32;
+                    let sc = ((ph as f32 / 11.0).min(pw as f32 / 16.0)).clamp(1.2, 2.2);
+                    blit_sprite_centered(canvas, meta.icon_pixels, meta.icon_palette, cx, cy + bob, sc, sc, false, Some(OUTLINE_DARK), None);
+                }
             }
         }
         _ => {
-            // Arcade & Strategy: calm horizon + large crisp scaled animated icon
+            // Arcade & Strategy: 32/64-bit HD animated hero showcase!
+            let hcx = (cx * 2 + 1) as f32;
+            let hcy = cy as f32;
             let horizon = y0 + ph - 5;
             canvas.fill_rect_px(x0 + 1, horizon, pw - 2, 4, scale_rgb(th.panel, 0.85));
             canvas.fill_rect_px(x0 + 1, horizon, pw - 2, 1, th.border);
-            // Soft subtle scrolling ground dashes
-            let shift = (t * 16.0) as i32;
-            for c in (x0 + 2)..(x0 + pw - 2) {
-                if (c + shift) % 10 < 4 {
-                    canvas.set_px(c, horizon + 2, scale_rgb(th.accent, 0.5));
+            let fy = horizon as f32;
+            let sz = (ph as f32 * 0.62).clamp(10.0, 20.0);
+            match slug {
+                "cyber-runner" => {
+                    draw_hd_runner(canvas, hcx - sz * 1.6, fy, sz, RunnerPose::Run, t * 11.0, t, None);
+                    draw_hd_drone(canvas, hcx + sz * 2.2, fy - sz * 0.55 + (t * 3.0).sin() * 2.0, sz * 0.48, t, rgb(236, 78, 98), None);
+                }
+                "katana-zero" => {
+                    let slashing = (t * 2.2).sin() > 0.45;
+                    draw_hd_samurai(canvas, hcx - sz * 1.5, fy, sz, if slashing { SamuraiPose::Slash } else { SamuraiPose::Run }, t * 9.0, true, t, None);
+                    draw_hd_soldier(canvas, hcx + sz * 2.1, fy, sz * 0.95, 1, t * 5.0, true, None);
+                }
+                "space-blaster" | "typerunner-kinetic" => {
+                    draw_hd_starfighter(canvas, hcx, hcy + (t * 3.0).sin() * 2.0, (ph as f32 * 0.42).clamp(7.0, 14.0), rgb(228, 240, 252), rgb(54, 108, 174), rgb(104, 232, 252), 1.0, t, slug == "typerunner-kinetic", None);
+                }
+                "vampire-shell" | "autowar-cell" => {
+                    draw_hd_gladiator(canvas, hcx - sz * 1.6, fy, sz, 2, t * 6.0, true, true, rgb(108, 208, 244), rgb(238, 186, 86), None);
+                    draw_hd_gladiator(canvas, hcx + sz * 1.8, fy, sz * 0.9, 4, t * 4.5, false, false, rgb(224, 92, 114), rgb(246, 204, 96), None);
+                }
+                "bureau-of-ash" => {
+                    draw_hd_noir_portrait(canvas, x0 * 2 + 4, y0 + 2, pw * 2 - 8, ph - 4, 0, 0.35, t);
+                }
+                "ashen-colony" => {
+                    canvas.radial_glow_hd(hcx as i32, (fy - sz * 0.4) as i32, (pw * 2) / 3, ph / 2, rgb(246, 152, 62), 0.35);
+                    draw_hd_worker(canvas, hcx - sz * 1.4, fy, sz * 0.78, t * 6.0, true, rgb(224, 142, 68));
+                    draw_hd_worker(canvas, hcx + sz * 1.4, fy, sz * 0.78, t * 6.0 + 2.0, false, rgb(92, 168, 212));
+                }
+                "depth-000" => {
+                    draw_hd_submarine(canvas, hcx - sz * 0.8, hcy + (t * 2.0).sin() * 2.0, (ph as f32 * 0.38).clamp(7.0, 14.0), true, t, (pw as f32) * 0.65);
+                }
+                "symbolic-debt" => {
+                    let r = (ph as f32 * 0.28).clamp(4.0, 9.0);
+                    draw_hd_icon(canvas, hcx as i32 - (r * 3.2) as i32, hcy as i32, r, "cat", t);
+                    draw_hd_icon(canvas, hcx as i32, hcy as i32, r, "diamond", t);
+                    draw_hd_icon(canvas, hcx as i32 + (r * 3.2) as i32, hcy as i32, r, "bee", t);
+                }
+                "devils-ante" => {
+                    let r = (ph as f32 * 0.34).clamp(5.0, 11.0);
+                    draw_hd_icon(canvas, hcx as i32, hcy as i32, r, "joker", t);
+                }
+                _ => {
+                    let bob = ((t * 3.0).sin() * 2.0).round() as i32;
+                    let sc = ((ph as f32 / 11.0).min(pw as f32 / 16.0)).clamp(1.2, 2.2);
+                    blit_sprite_centered(canvas, meta.icon_pixels, meta.icon_palette, cx, cy - 1 + bob, sc, sc, false, Some(OUTLINE_DARK), None);
                 }
             }
-            let bob = ((t * 3.0).sin() * 2.0).round() as i32;
-            let sc = ((ph as f32 / 11.0).min(pw as f32 / 16.0)).clamp(1.6, 3.2);
-            blit_sprite_centered(canvas, meta.icon_pixels, meta.icon_palette, cx, cy - 1 + bob, sc, sc, false, Some(OUTLINE_DARK), None);
         }
     }
 }

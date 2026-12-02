@@ -1,21 +1,23 @@
-//! Devil's Ante — Balatro-Style Poker Roguelike:
-//! 7 GIANT hand cards that smoothly LIFT upward when selected ([↑] / [1-7]),
-//! animated pixel-art Joker shelf at top, huge BigFont live formula preview (ФИШКИ × МУЛЬТ = ИТОГ),
-//! Boss Blind progress bar, and clean 3-Joker Russian shop screen between blinds.
+//! Devil's Ante — Balatro-Style 32/64-Bit HD Poker Roguelike:
+//! 7 GIANT hand cards with smooth upward lift ([↑] / [1-7]), 32-bit beveled gilded Joker shelf
+//! powered by native `draw_hd_icon`, velvet table spotlight with animated glowing Chip × Mult
+//! plasma aura (flares hotter as score climbs!), Boss Blind modifier badges, live hand & exact
+//! score preview, and an interactive Joker + Tarot/Planet Shop between Blinds.
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::font::draw_big_centered;
+use crate::engine::hd::{draw_hd_icon, HD_OUTLINE};
 use crate::engine::kits::{pick_card_size, standard_deck, Card, Suit};
-use crate::engine::sprite::{blit_sprite_centered, ParticlePool, PopupManager, OUTLINE_DARK};
+use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
-    draw_action_buttons, draw_bar_px, draw_gameover_card, draw_help_card, draw_start_card,
-    draw_top_stats, fmt_num, ActionBtn,
+    draw_action_buttons, draw_gameover_card, draw_help_card, draw_start_card, draw_top_stats,
+    fmt_num, ActionBtn,
 };
-use crate::engine::{lerp_rgb, rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
+use crate::engine::{lerp_rgb, rgb, scale_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::cards::{
-    card_row_layout, draw_anim_card, draw_felt_backdrop, eval_best_of, play_bottom_row, AnimCard,
-    FeltStyle, PokerCat,
+    card_row_layout, card_row_span, draw_anim_card, draw_beveled_box_hd, draw_felt_backdrop,
+    draw_hand_glow, eval_best_of, play_bottom_row, AnimCard, FeltStyle, PokerCat,
 };
 use crate::term::Key;
 
@@ -31,10 +33,12 @@ enum JokerKind {
     CrimsonMini,
     MultDevil,
     ArcaneMage,
+    EmeraldBaron,
+    GoldenMidas,
 }
 
 impl JokerKind {
-    const ALL: [JokerKind; 10] = [
+    const ALL: [JokerKind; 12] = [
         JokerKind::Fool,
         JokerKind::HeartAce,
         JokerKind::SpadeJack,
@@ -45,20 +49,36 @@ impl JokerKind {
         JokerKind::CrimsonMini,
         JokerKind::MultDevil,
         JokerKind::ArcaneMage,
+        JokerKind::EmeraldBaron,
+        JokerKind::GoldenMidas,
     ];
+
+    fn icon_key(self) -> &'static str {
+        match self {
+            JokerKind::Fool | JokerKind::PairImp => "joker",
+            JokerKind::HeartAce => "star",
+            JokerKind::SpadeJack | JokerKind::MultDevil => "skull",
+            JokerKind::FlushKing | JokerKind::GoldCrown => "crown",
+            JokerKind::StraightDemon | JokerKind::EmeraldBaron => "emerald",
+            JokerKind::CrimsonMini | JokerKind::ArcaneMage => "diamond",
+            JokerKind::GoldenMidas => "coin",
+        }
+    }
 
     fn name_ru(self) -> &'static str {
         match self {
             JokerKind::Fool => "Шут Удачи",
-            JokerKind::HeartAce => "Алый Туз",
-            JokerKind::SpadeJack => "Пиковый Бес",
-            JokerKind::PairImp => "Парный Чёрт",
+            JokerKind::HeartAce => "Алая Звезда",
+            JokerKind::SpadeJack => "Пиковый Череп",
+            JokerKind::PairImp => "Парный Шут",
             JokerKind::FlushKing => "Король Флеша",
-            JokerKind::StraightDemon => "Стрит-Демон",
+            JokerKind::StraightDemon => "Изумруд Стрита",
             JokerKind::GoldCrown => "Золотая Корона",
-            JokerKind::CrimsonMini => "Алый Карлик",
+            JokerKind::CrimsonMini => "Алый Кристалл",
             JokerKind::MultDevil => "Дьявол ×2",
-            JokerKind::ArcaneMage => "Маг Фишек",
+            JokerKind::ArcaneMage => "Маг Кристаллов",
+            JokerKind::EmeraldBaron => "Барон Сетов",
+            JokerKind::GoldenMidas => "Золотой Мидас",
         }
     }
 
@@ -73,7 +93,9 @@ impl JokerKind {
             JokerKind::GoldCrown => "+50 за J-A",
             JokerKind::CrimsonMini => "+10 Мульт (≤3)",
             JokerKind::MultDevil => "×2 Мульт!",
-            JokerKind::ArcaneMage => "+70Ф +4М",
+            JokerKind::ArcaneMage => "+75Ф +4М",
+            JokerKind::EmeraldBaron => "×2 Сет/Фулл/Каре",
+            JokerKind::GoldenMidas => "+12Ф за $1",
         }
     }
 
@@ -85,10 +107,12 @@ impl JokerKind {
             JokerKind::PairImp => "Удваивает Множитель (×2) за Пару / 2 Пары",
             JokerKind::FlushKing => "Умножает Множитель на ×2.5 за Флеш!",
             JokerKind::StraightDemon => "Умножает Множитель на ×2.5 за Стрит!",
-            JokerKind::GoldCrown => "+50 Фишек за каждого Валета, Даму, Короля, Туза",
+            JokerKind::GoldCrown => "+50 Фишек за каждого J, Q, K, A в руке",
             JokerKind::CrimsonMini => "+10 к Множителю, если сыграно ≤3 карт",
             JokerKind::MultDevil => "Удваивает итоговый Множитель (×2) всегда!",
-            JokerKind::ArcaneMage => "Всегда даёт +70 Фишек и +4 Множителя",
+            JokerKind::ArcaneMage => "Всегда даёт +75 Фишек и +4 Множителя",
+            JokerKind::EmeraldBaron => "Удваивает Множитель (×2) за Сет, Фулл-Хаус, Каре!",
+            JokerKind::GoldenMidas => "+12 Фишек за каждый $1 в твоём кошельке",
         }
     }
 
@@ -96,123 +120,96 @@ impl JokerKind {
         match self {
             JokerKind::Fool => 4,
             JokerKind::HeartAce | JokerKind::SpadeJack | JokerKind::CrimsonMini => 5,
-            JokerKind::PairImp | JokerKind::GoldCrown | JokerKind::ArcaneMage => 6,
-            JokerKind::FlushKing | JokerKind::StraightDemon => 7,
+            JokerKind::PairImp | JokerKind::GoldCrown | JokerKind::ArcaneMage | JokerKind::GoldenMidas => 6,
+            JokerKind::FlushKing | JokerKind::StraightDemon | JokerKind::EmeraldBaron => 7,
             JokerKind::MultDevil => 8,
         }
     }
 
     fn accent(self) -> Rgb {
         match self {
-            JokerKind::Fool => rgb(236, 194, 92),
-            JokerKind::HeartAce => rgb(234, 92, 118),
-            JokerKind::SpadeJack => rgb(118, 198, 242),
-            JokerKind::PairImp => rgb(236, 138, 86),
-            JokerKind::FlushKing => rgb(196, 132, 242),
-            JokerKind::StraightDemon => rgb(104, 218, 168),
-            JokerKind::GoldCrown => rgb(248, 214, 102),
-            JokerKind::CrimsonMini => rgb(238, 102, 102),
-            JokerKind::MultDevil => rgb(244, 82, 128),
-            JokerKind::ArcaneMage => rgb(112, 216, 244),
-        }
-    }
-
-    fn sprite(self) -> &'static [&'static str] {
-        match self {
-            JokerKind::Fool => &[
-                "R..GG..B",
-                ".RRGGBB.",
-                "..WWWW..",
-                ".WKWWKW.",
-                "..WRRW..",
-                "...GG...",
-            ],
-            JokerKind::HeartAce => &[
-                ".RR..RR.",
-                "RRRRRRRR",
-                "RRWWRRRR",
-                ".RRRRRR.",
-                "..RRRR..",
-                "...RR...",
-            ],
-            JokerKind::SpadeJack => &[
-                "...CC...",
-                "..CCCC..",
-                ".CCWWCC.",
-                "CCCCCCCC",
-                "...CC...",
-                "..CCCC..",
-            ],
-            JokerKind::PairImp => &[
-                "R......R",
-                ".RR..RR.",
-                ".RRRRRR.",
-                ".RGRRGR.",
-                "..RRRR..",
-                "...RR...",
-            ],
-            JokerKind::FlushKing => &[
-                "G..GG..G",
-                "GGGGGGGG",
-                ".MMMMMM.",
-                ".MWMMWM.",
-                "..MMMM..",
-                "...GG...",
-            ],
-            JokerKind::StraightDemon => &[
-                "..EEEE..",
-                ".EEWWEE.",
-                "EEE..EEE",
-                ".EEGGEE.",
-                "..EEEE..",
-                ".E....E.",
-            ],
-            JokerKind::GoldCrown => &[
-                "G..GG..G",
-                "G.GGGG.G",
-                "GGGGGGGG",
-                "GGRGGRGG",
-                "GGGGGGGG",
-                "........",
-            ],
-            JokerKind::CrimsonMini => &[
-                "..RRRR..",
-                ".RRRRRR.",
-                ".RWRRWR.",
-                ".RRRRRR.",
-                "..RKKR..",
-                "..RRRR..",
-            ],
-            JokerKind::MultDevil => &[
-                "M......M",
-                ".MM..MM.",
-                ".MGGGGM.",
-                ".MGMMGM.",
-                "..MMMM..",
-                "...MM...",
-            ],
-            JokerKind::ArcaneMage => &[
-                "...CC...",
-                "..CCCC..",
-                ".CCGGCC.",
-                "CCCCCCCC",
-                ".CWCCWC.",
-                "..CCCC..",
-            ],
+            JokerKind::Fool => rgb(246, 204, 96),
+            JokerKind::HeartAce => rgb(242, 92, 122),
+            JokerKind::SpadeJack => rgb(118, 204, 246),
+            JokerKind::PairImp => rgb(244, 144, 86),
+            JokerKind::FlushKing => rgb(206, 132, 246),
+            JokerKind::StraightDemon => rgb(96, 228, 156),
+            JokerKind::GoldCrown => rgb(252, 218, 102),
+            JokerKind::CrimsonMini => rgb(244, 104, 118),
+            JokerKind::MultDevil => rgb(246, 78, 134),
+            JokerKind::ArcaneMage => rgb(104, 224, 250),
+            JokerKind::EmeraldBaron => rgb(88, 226, 168),
+            JokerKind::GoldenMidas => rgb(252, 208, 86),
         }
     }
 }
 
-const JOKER_PAL: &[(char, Rgb)] = &[
-    ('R', rgb(232, 86, 108)),
-    ('G', rgb(246, 208, 102)),
-    ('B', rgb(88, 152, 232)),
-    ('W', rgb(246, 244, 238)),
-    ('K', rgb(24, 28, 40)),
-    ('C', rgb(104, 214, 244)),
-    ('M', rgb(206, 118, 236)),
-    ('E', rgb(102, 218, 152)),
-];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TarotKind {
+    Sun,
+    Empress,
+    Planet,
+    Hermit,
+    Wheel,
+}
+
+impl TarotKind {
+    const ALL: [TarotKind; 5] = [
+        TarotKind::Sun,
+        TarotKind::Empress,
+        TarotKind::Planet,
+        TarotKind::Hermit,
+        TarotKind::Wheel,
+    ];
+
+    fn icon_key(self) -> &'static str {
+        match self {
+            TarotKind::Sun => "star",
+            TarotKind::Empress => "crown",
+            TarotKind::Planet => "emerald",
+            TarotKind::Hermit => "coin",
+            TarotKind::Wheel => "diamond",
+        }
+    }
+
+    fn name_ru(self) -> &'static str {
+        match self {
+            TarotKind::Sun => "ТАРО: СОЛНЦЕ",
+            TarotKind::Empress => "ТАРО: ИМПЕРАТРИЦА",
+            TarotKind::Planet => "ПЛАНЕТА: ЮПИТЕР",
+            TarotKind::Hermit => "ТАРО: ОТШЕЛЬНИК",
+            TarotKind::Wheel => "ТАРО: КОЛЕСО УДАЧИ",
+        }
+    }
+
+    fn desc_ru(self) -> &'static str {
+        match self {
+            TarotKind::Sun => "Навсегда +30 Фишек ко всем сыгранным рукам!",
+            TarotKind::Empress => "Навсегда +2 к Множителю всех сыгранных рук!",
+            TarotKind::Planet => "Повышает Уровень комбинаций (+20 Фишек и +2 Мульт навсегда)!",
+            TarotKind::Hermit => "+1 дополнительная Рука и +1 Сброс в следующем Блайнде!",
+            TarotKind::Wheel => "Навсегда +25 Фишек и +$4 бонус за следующий Блайнд!",
+        }
+    }
+
+    fn price(self) -> i64 {
+        match self {
+            TarotKind::Hermit => 2,
+            TarotKind::Sun | TarotKind::Planet | TarotKind::Wheel => 3,
+            TarotKind::Empress => 4,
+        }
+    }
+
+    fn accent(self) -> Rgb {
+        match self {
+            TarotKind::Sun => rgb(252, 206, 94),
+            TarotKind::Empress => rgb(236, 118, 224),
+            TarotKind::Planet => rgb(98, 232, 168),
+            TarotKind::Hermit => rgb(246, 198, 88),
+            TarotKind::Wheel => rgb(104, 224, 252),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -272,11 +269,18 @@ pub struct DevilsAnteGame {
     hands_left: i32,
     discards_left: i32,
     money: i64,
+    perm_chips: i64,
+    perm_mult: i64,
+    hand_level: i32,
+    next_bonus_hands: i32,
+    next_bonus_discards: i32,
+    next_bonus_money: i64,
     total_score: i64,
     best_score: i64,
     last_play_msg: String,
     shop_items: Vec<Option<JokerKind>>,
-    shop_cursor: usize,
+    shop_tarot: Option<TarotKind>,
+    shop_cursor: usize, // 0..2 = jokers, 3 = tarot
     phase: Phase,
     ever_played: bool,
     show_help: bool,
@@ -307,10 +311,17 @@ impl DevilsAnteGame {
             hands_left: 4,
             discards_left: 3,
             money: 4,
+            perm_chips: 0,
+            perm_mult: 0,
+            hand_level: 1,
+            next_bonus_hands: 0,
+            next_bonus_discards: 0,
+            next_bonus_money: 0,
             total_score: 0,
             best_score: 0,
             last_play_msg: String::new(),
             shop_items: Vec::new(),
+            shop_tarot: None,
             shop_cursor: 0,
             phase: Phase::Start,
             ever_played: false,
@@ -320,7 +331,6 @@ impl DevilsAnteGame {
             popups: PopupManager::new(),
         };
         g.setup_blind(false);
-        // Settle demo hand for calm start preview
         for c in &mut g.hand {
             c.anim = 1.0;
         }
@@ -333,11 +343,26 @@ impl DevilsAnteGame {
             0 => "МАЛЫЙ БЛАЙНД",
             1 => "БОЛЬШОЙ БЛАЙНД",
             _ => match self.ante % 3 {
-                1 => "БОСС: КОСТИ СУДЬБЫ (♣=0 фишек)",
-                2 => "БОСС: ЖАДНАЯ ТЕНЬ (-1 сброс)",
-                _ => "БОСС: ТЁМНЫЙ КОРОЛЬ (цель ×1.2)",
+                1 => "БОСС: КОСТИ СУДЬБЫ",
+                2 => "БОСС: ЖАДНАЯ ТЕНЬ",
+                _ => "БОСС: ТЁМНЫЙ КОРОЛЬ",
             },
         }
+    }
+
+    fn boss_modifier_ru(&self) -> Option<&'static str> {
+        if self.blind_idx != 2 {
+            return None;
+        }
+        Some(match self.ante % 3 {
+            1 => "ДЕБАФФ: Карты Треф ♣ дают 0 фишек!",
+            2 => "ДЕБАФФ: На 1 сброс меньше (всего 2)!",
+            _ => "ДЕБАФФ: Цель усилена ×1.2!",
+        })
+    }
+
+    fn clubs_debuffed(&self) -> bool {
+        self.blind_idx == 2 && self.ante % 3 == 1
     }
 
     fn compute_target(ante: i32, blind_idx: usize) -> i64 {
@@ -365,6 +390,12 @@ impl DevilsAnteGame {
         self.ante = 1;
         self.blind_idx = 0;
         self.money = 4;
+        self.perm_chips = 0;
+        self.perm_mult = 0;
+        self.hand_level = 1;
+        self.next_bonus_hands = 0;
+        self.next_bonus_discards = 0;
+        self.next_bonus_money = 0;
         self.total_score = 0;
         self.last_play_msg.clear();
         self.particles.clear();
@@ -375,8 +406,12 @@ impl DevilsAnteGame {
     fn setup_blind(&mut self, play_anim: bool) {
         self.blind_score = 0;
         self.blind_target = Self::compute_target(self.ante, self.blind_idx);
-        self.hands_left = 4;
-        self.discards_left = if self.blind_idx == 2 && self.ante % 3 == 2 { 2 } else { 3 };
+        self.hands_left = 4 + self.next_bonus_hands;
+        let base_disc = if self.blind_idx == 2 && self.ante % 3 == 2 { 2 } else { 3 };
+        self.discards_left = base_disc + self.next_bonus_discards;
+        self.next_bonus_hands = 0;
+        self.next_bonus_discards = 0;
+
         self.deck = standard_deck(1, &mut self.rng);
         self.hand.clear();
         self.selected.clear();
@@ -398,7 +433,6 @@ impl DevilsAnteGame {
             self.selected.push(false);
             self.lift.push(0.0);
         }
-        // Sort hand cleanly by rank descending (and suit) so poker combos pop out immediately!
         let mut combined: Vec<(AnimCard, bool, f32)> = self
             .hand
             .iter()
@@ -436,8 +470,10 @@ impl DevilsAnteGame {
             };
         }
         let ev = eval_best_of(cards);
-        let (mut chips, mut mult) = base_hand_chips_mult(ev.cat);
-        let clubs_debuffed = self.blind_idx == 2 && self.ante % 3 == 1;
+        let (base_c, base_m) = base_hand_chips_mult(ev.cat);
+        let mut chips = base_c + self.perm_chips;
+        let mut mult = base_m + self.perm_mult;
+        let clubs_debuffed = self.clubs_debuffed();
 
         for &c in cards {
             if !(clubs_debuffed && c.suit == Suit::Clubs) {
@@ -504,9 +540,21 @@ impl DevilsAnteGame {
                     hit = true;
                 }
                 JokerKind::ArcaneMage => {
-                    chips += 70;
+                    chips += 75;
                     mult += 4;
                     hit = true;
+                }
+                JokerKind::EmeraldBaron => {
+                    if matches!(ev.cat, PokerCat::ThreeOfKind | PokerCat::FullHouse | PokerCat::FourOfKind) {
+                        mult *= 2;
+                        hit = true;
+                    }
+                }
+                JokerKind::GoldenMidas => {
+                    if self.money > 0 {
+                        chips += self.money * 12;
+                        hit = true;
+                    }
                 }
             }
             if hit {
@@ -579,7 +627,7 @@ impl DevilsAnteGame {
 
         for ji in res.triggered_jokers {
             if let Some(f) = self.joker_flash.get_mut(ji) {
-                *f = 0.75;
+                *f = 0.85;
             }
         }
         self.popups.push(
@@ -593,15 +641,14 @@ impl DevilsAnteGame {
             &mut self.rng,
             self.w as f32 * 0.5,
             self.h as f32 * 0.85,
-            if res.total >= 300 { 36 } else { 20 },
-            28.0,
+            if res.total >= 350 { 40 } else { 22 },
+            30.0,
             self.theme.gold,
             self.theme.accent,
             18.0,
         );
-        sfx.play(if res.total >= 300 { SfxKind::Win } else { SfxKind::Coin });
+        sfx.play(if res.total >= 350 { SfxKind::Win } else { SfxKind::Coin });
 
-        // Remove played cards and refill
         let mut keep_h = Vec::new();
         let mut keep_s = Vec::new();
         let mut keep_l = Vec::new();
@@ -618,8 +665,11 @@ impl DevilsAnteGame {
         self.refill_hand(true);
 
         if self.blind_score >= self.blind_target {
-            // Beat blind -> reward money + open 3-Joker Russian Shop!
-            let reward = 5 + self.hands_left.max(0) as i64 + if self.blind_idx == 2 { 3 } else { 0 };
+            let reward = 5
+                + self.hands_left.max(0) as i64
+                + if self.blind_idx == 2 { 4 } else { 0 }
+                + self.next_bonus_money;
+            self.next_bonus_money = 0;
             self.money += reward;
             self.open_shop();
             self.popups.push(
@@ -685,10 +735,58 @@ impl DevilsAnteGame {
         }
         self.rng.shuffle(&mut pool);
         self.shop_items = pool.into_iter().take(3).map(Some).collect();
+        let ti = self.rng.range_usize(0, TarotKind::ALL.len());
+        self.shop_tarot = Some(TarotKind::ALL[ti]);
     }
 
-    fn buy_shop_joker(&mut self, idx: usize, sfx: &mut Sfx) {
-        if self.phase != Phase::Shop || idx >= self.shop_items.len() {
+    fn buy_shop_slot(&mut self, idx: usize, sfx: &mut Sfx) {
+        if self.phase != Phase::Shop {
+            return;
+        }
+        if idx == 3 {
+            let Some(tarot) = self.shop_tarot else { return };
+            if self.money < tarot.price() {
+                self.popups.push(
+                    self.w as f32 * 0.5,
+                    6.0,
+                    format!("Не хватает денег (нужно ${})", tarot.price()),
+                    self.theme.bg,
+                    self.theme.bad,
+                );
+                sfx.play(SfxKind::Hit);
+                return;
+            }
+            self.money -= tarot.price();
+            self.shop_tarot = None;
+            match tarot {
+                TarotKind::Sun => self.perm_chips += 30,
+                TarotKind::Empress => self.perm_mult += 2,
+                TarotKind::Planet => {
+                    self.hand_level += 1;
+                    self.perm_chips += 20;
+                    self.perm_mult += 2;
+                }
+                TarotKind::Hermit => {
+                    self.next_bonus_hands += 1;
+                    self.next_bonus_discards += 1;
+                }
+                TarotKind::Wheel => {
+                    self.perm_chips += 25;
+                    self.next_bonus_money += 4;
+                }
+            }
+            self.popups.push(
+                self.w as f32 * 0.5,
+                6.0,
+                format!("АКТИВИРОВАНО: {}!", tarot.name_ru()),
+                self.theme.bg,
+                tarot.accent(),
+            );
+            sfx.play(SfxKind::Win);
+            return;
+        }
+
+        if idx >= self.shop_items.len() {
             return;
         }
         let Some(jk) = self.shop_items[idx] else { return };
@@ -696,7 +794,7 @@ impl DevilsAnteGame {
             self.popups.push(
                 self.w as f32 * 0.5,
                 6.0,
-                "Все 5 слотов Джокеров заняты!",
+                "5/5 слотов занято! Жми [E], чтобы продать крайний Джокер",
                 self.theme.bg,
                 self.theme.warn,
             );
@@ -716,7 +814,7 @@ impl DevilsAnteGame {
         }
         self.money -= jk.price();
         self.jokers.push(jk);
-        self.joker_flash.push(0.9);
+        self.joker_flash.push(0.95);
         self.shop_items[idx] = None;
         self.popups.push(
             self.w as f32 * 0.5,
@@ -726,6 +824,25 @@ impl DevilsAnteGame {
             self.theme.gold,
         );
         sfx.play(SfxKind::Confirm);
+    }
+
+    fn sell_last_joker(&mut self, sfx: &mut Sfx) {
+        if self.phase != Phase::Shop || self.jokers.len() <= 1 {
+            return;
+        }
+        if let Some(jk) = self.jokers.pop() {
+            self.joker_flash.pop();
+            let refund = (jk.price() / 2).max(2);
+            self.money += refund;
+            self.popups.push(
+                self.w as f32 * 0.5,
+                6.0,
+                format!("ПРОДАН {} (+${})", jk.name_ru(), refund),
+                self.theme.bg,
+                self.theme.accent2,
+            );
+            sfx.play(SfxKind::Coin);
+        }
     }
 
     fn next_blind(&mut self, sfx: &mut Sfx) {
@@ -809,18 +926,18 @@ impl Game for DevilsAnteGame {
             },
             Phase::Shop => match key {
                 Key::Left => {
-                    self.shop_cursor = (self.shop_cursor + 2) % 3;
+                    self.shop_cursor = (self.shop_cursor + 3) % 4;
                     sfx.play(SfxKind::Select);
                 }
                 Key::Right => {
-                    self.shop_cursor = (self.shop_cursor + 1) % 3;
+                    self.shop_cursor = (self.shop_cursor + 1) % 4;
                     sfx.play(SfxKind::Select);
                 }
-                Key::Digit(d) if (1..=3).contains(&d) => {
+                Key::Digit(d) if (1..=4).contains(&d) => {
                     self.shop_cursor = (d - 1) as usize;
-                    self.buy_shop_joker(self.shop_cursor, sfx);
+                    self.buy_shop_slot(self.shop_cursor, sfx);
                 }
-                Key::Space | Key::Up => self.buy_shop_joker(self.shop_cursor, sfx),
+                Key::Space | Key::Up => self.buy_shop_slot(self.shop_cursor, sfx),
                 Key::Alt => {
                     if self.money >= 2 {
                         self.money -= 2;
@@ -828,6 +945,7 @@ impl Game for DevilsAnteGame {
                         sfx.play(SfxKind::Chip);
                     }
                 }
+                Key::Action => self.sell_last_joker(sfx),
                 Key::Down | Key::Enter => self.next_blind(sfx),
                 _ => {}
             },
@@ -866,49 +984,94 @@ impl Game for DevilsAnteGame {
             ("СБРОС", format!("{}", self.discards_left), th.warn),
             ("ДЕНЬГИ", format!("${}", self.money), th.gold),
         ];
-        draw_top_stats(canvas, th, "♦ DEVIL'S ANTE", &stats, None);
+        let title_s = if self.hand_level > 1 || self.perm_chips > 0 || self.perm_mult > 0 {
+            format!("♦ DEVIL'S ANTE · УР.{}", self.hand_level)
+        } else {
+            "♦ DEVIL'S ANTE".into()
+        };
+        draw_top_stats(canvas, th, &title_s, &stats, None);
 
         let bot_y = play_bottom_row(canvas.h);
 
-        // --- BOSS BLIND PROGRESS BAR (rows 2..3) ---
+        // --- LIVE FORMULA EVALUATION FIRST (drives Joker preview glow & Plasma heat!) ---
+        let sel_cards = self.selected_cards();
+        let preview_cards = if sel_cards.is_empty() {
+            self.hand.get(self.cursor).map(|c| vec![c.card]).unwrap_or_default()
+        } else {
+            sel_cards.clone()
+        };
+        let formula = self.evaluate_cards(&preview_cards);
+        let lethal_preview = !sel_cards.is_empty() && (self.blind_score + formula.total >= self.blind_target);
+
+        // --- HD BOSS BLIND PROGRESS BAR + BOSS MODIFIER BADGE (rows 2..3) ---
         let bar_r = 2usize;
-        let bar_w = canvas.w.saturating_sub(12).min(140);
+        let bar_w = canvas.w.saturating_sub(14).min(144);
         let bar_x = canvas.w.saturating_sub(bar_w) / 2;
         let frac = (self.blind_score as f32 / self.blind_target.max(1) as f32).clamp(0.0, 1.0);
-        let boss_col = if self.blind_idx == 2 { th.bad } else { th.accent };
-        draw_bar_px(
-            canvas,
-            bar_x as i32,
-            (bar_r * 2) as i32,
-            bar_w as i32,
-            2,
-            frac,
-            boss_col,
-            th.gold,
-            th.panel,
-        );
-        let blind_txt = format!(
-            " {}  ·  СЧЁТ: {} / {} ",
-            self.blind_name(),
-            fmt_num(self.blind_score),
-            fmt_num(self.blind_target)
-        );
-        let bx = canvas.w.saturating_sub(blind_txt.chars().count() + 2) / 2;
-        canvas.put_pill(bx, bar_r + 1, &blind_txt, th.gold, lerp_rgb(th.panel, boss_col, 0.22), true);
+        let preview_frac = if !sel_cards.is_empty() {
+            ((self.blind_score + formula.total) as f32 / self.blind_target.max(1) as f32).clamp(0.0, 1.0)
+        } else {
+            frac
+        };
+        let is_boss = self.blind_idx == 2;
+        let boss_col = if is_boss { rgb(238, 76, 98) } else { th.accent };
 
-        // --- ANIMATED PIXEL-ART JOKER SHELF (top) ---
-        let joker_r = bar_r + 2;
+        let bhx = (bar_x * 2) as i32;
+        let bhy = (bar_r * 2) as i32;
+        let bhw = (bar_w * 2) as i32;
+        canvas.fill_rect_grad_v_hd(bhx, bhy, bhw, 2, rgb(22, 14, 22), rgb(14, 9, 16));
+        canvas.stroke_rect_hd(bhx - 1, bhy - 1, bhw + 2, 4, if is_boss { boss_col } else { rgb(98, 78, 56) });
+        // Ghost preview bar showing projected score from currently selected hand!
+        let pfw = ((bhw as f32) * preview_frac).round() as i32;
+        if pfw > 0 {
+            canvas.fill_rect_alpha_hd(bhx, bhy, pfw, 2, rgb(248, 212, 98), 0.36);
+        }
+        let fw_px = ((bhw as f32) * frac).round() as i32;
+        if fw_px > 0 {
+            canvas.fill_rect_grad_h_hd(bhx, bhy, fw_px, 2, boss_col, rgb(252, 214, 102));
+            canvas.radial_glow_hd(bhx + fw_px, bhy + 1, 10, 3, th.gold, 0.40);
+        }
+
+        let blind_txt = if let Some(mod_ru) = self.boss_modifier_ru() {
+            format!(
+                " ☠ {} · {} / {} · {} ",
+                self.blind_name(),
+                fmt_num(self.blind_score),
+                fmt_num(self.blind_target),
+                mod_ru
+            )
+        } else {
+            format!(
+                " {} · СЧЁТ: {} / {} ",
+                self.blind_name(),
+                fmt_num(self.blind_score),
+                fmt_num(self.blind_target)
+            )
+        };
+        let bx = canvas.w.saturating_sub(blind_txt.chars().count() + 2) / 2;
+        canvas.put_pill(
+            bx,
+            bar_r + 1,
+            &blind_txt,
+            if is_boss { rgb(255, 220, 214) } else { th.gold },
+            lerp_rgb(th.panel, boss_col, if is_boss { 0.38 } else { 0.22 }),
+            true,
+        );
+
+        // --- 32-BIT BEVELED GILDED JOKER SHELF (with `draw_hd_icon`!) ---
+        let joker_r = bar_r + 3;
         let tall_jokers = canvas.h >= 34;
         let joker_h = if tall_jokers { 6 } else if canvas.h >= 26 { 3 } else { 1 };
-        let jw = ((canvas.w.saturating_sub(14)) / 5).clamp(10, 30);
+        let jw = ((canvas.w.saturating_sub(14)) / 5).clamp(10, 32);
         let total_jw = 5 * jw + 4 * 2;
         let jx0 = canvas.w.saturating_sub(total_jw) / 2;
 
         if joker_h == 1 {
-            // Compact single-line joker ribbon on tiny 24-row screens
             let mut line = String::from("Джокеры: ");
             for (i, jk) in self.jokers.iter().enumerate() {
-                if i > 0 { line.push_str(" · "); }
+                if i > 0 {
+                    line.push_str(" · ");
+                }
                 line.push_str(&format!("{} ({})", jk.name_ru(), jk.short_effect()));
             }
             canvas.put_text_centered(2, canvas.w.saturating_sub(4), joker_r, &line, th.gold, None, true);
@@ -917,95 +1080,212 @@ impl Game for DevilsAnteGame {
                 let sx = jx0 + slot * (jw + 2);
                 if let Some(&jk) = self.jokers.get(slot) {
                     let flash = self.joker_flash.get(slot).copied().unwrap_or(0.0);
+                    let active_now = !sel_cards.is_empty() && formula.triggered_jokers.contains(&slot);
                     let bob = if flash > 0.0 { 1 } else { 0 };
                     let sr = joker_r.saturating_sub(bob);
-                    let jbg = if flash > 0.0 {
-                        lerp_rgb(th.panel, th.gold, 0.35)
+                    let shx = (sx * 2) as i32;
+                    let shy = (sr * 2) as i32;
+                    let shw = (jw * 2) as i32;
+                    let shh = (joker_h * 2) as i32;
+
+                    let top_c = if flash > 0.0 {
+                        lerp_rgb(rgb(64, 48, 28), th.gold, 0.36)
+                    } else if active_now {
+                        lerp_rgb(rgb(42, 26, 40), jk.accent(), 0.22)
                     } else {
-                        lerp_rgb(th.bg2, jk.accent(), 0.14)
+                        lerp_rgb(rgb(30, 22, 34), jk.accent(), 0.14)
                     };
-                    let jbdr = if flash > 0.0 { th.gold } else { jk.accent() };
-                    canvas.draw_panel(sx, sr, jw, joker_h, jbg, jbdr, None, false);
+                    let bot_c = rgb(16, 12, 20);
+                    let gold_rim = if flash > 0.0 || active_now {
+                        rgb(252, 222, 112)
+                    } else {
+                        lerp_rgb(rgb(198, 158, 76), jk.accent(), 0.35)
+                    };
+
+                    if flash > 0.0 || active_now {
+                        let gl_str = if flash > 0.0 { 0.38 } else { 0.22 };
+                        canvas.radial_glow_hd(shx + shw / 2, shy + shh / 2, shw / 2 + 8, shh / 2 + 4, jk.accent(), gl_str);
+                    }
+                    draw_beveled_box_hd(
+                        canvas,
+                        shx,
+                        shy,
+                        shw,
+                        shh,
+                        top_c,
+                        bot_c,
+                        gold_rim,
+                        scale_rgb(gold_rim, 0.42),
+                        if flash > 0.0 || active_now { Some(th.gold) } else { Some(HD_OUTLINE) },
+                    );
 
                     if tall_jokers {
-                        let px = (sx + 5) as i32;
-                        let py = ((sr + 3) * 2) as i32;
-                        blit_sprite_centered(
-                            canvas,
-                            jk.sprite(),
-                            JOKER_PAL,
-                            px,
-                            py,
-                            1.0,
-                            1.0,
-                            false,
-                            Some(OUTLINE_DARK),
-                            if flash > 0.4 { Some(th.gold) } else { None },
-                        );
-                        canvas.put_text_clipped(sx + 10, sr + 1, jw.saturating_sub(11), jk.name_ru(), th.text, Some(jbg), true);
-                        canvas.put_text_clipped(sx + 10, sr + 3, jw.saturating_sub(11), jk.short_effect(), th.gold, Some(jbg), true);
+                        // Left gilded medallion holding crisp native `draw_hd_icon`!
+                        let icon_cx = shx + 12;
+                        let icon_cy = shy + shh / 2;
+                        canvas.radial_glow_hd(icon_cx, icon_cy, 11, 6, jk.accent(), 0.28);
+                        draw_hd_icon(canvas, icon_cx, icon_cy, 4.4, jk.icon_key(), self.t);
+
+                        let text_x = sx + 12;
+                        let text_w = jw.saturating_sub(13);
+                        canvas.put_text_clipped(text_x, sr + 1, text_w, jk.name_ru(), rgb(250, 244, 232), None, true);
+                        canvas.put_text_clipped(text_x, sr + 3, text_w, jk.short_effect(), th.gold, None, true);
+                        if active_now && jw >= 18 {
+                            canvas.put_text_clipped(text_x, sr + 4, text_w, "★ АКТИВЕН", th.good, None, true);
+                        }
                     } else {
                         let lbl = format!("{} {}", jk.name_ru(), jk.short_effect());
-                        canvas.put_text_centered(sx + 1, jw - 2, sr + 1, &lbl, th.gold, Some(jbg), true);
+                        canvas.put_text_centered(sx + 1, jw - 2, sr + 1, &lbl, th.gold, None, true);
                     }
                 } else {
-                    let ebg = lerp_rgb(th.bg, th.bg2, 0.55);
-                    canvas.draw_panel(sx, joker_r, jw, joker_h, ebg, lerp_rgb(th.bg2, th.border, 0.45), None, false);
-                    canvas.put_text_centered(sx + 1, jw - 2, joker_r + joker_h / 2, "Слот Джокера", th.muted, Some(ebg), false);
+                    let shx = (sx * 2) as i32;
+                    let shy = (joker_r * 2) as i32;
+                    let shw = (jw * 2) as i32;
+                    let shh = (joker_h * 2) as i32;
+                    canvas.fill_rect_grad_v_hd(shx, shy, shw, shh, rgb(22, 13, 20), rgb(14, 9, 14));
+                    canvas.stroke_rect_hd(shx, shy, shw, shh, rgb(76, 48, 56));
+                    canvas.put_text_centered(sx + 1, jw - 2, joker_r + joker_h / 2, "Слот Джокера", th.muted, None, false);
                 }
             }
         }
 
-        // --- LIVE FORMULA PREVIEW (BIGFONT: ФИШКИ × МУЛЬТ = ИТОГ!) ---
-        let sel_cards = self.selected_cards();
-        let preview_cards = if sel_cards.is_empty() {
-            self.hand.get(self.cursor).map(|c| vec![c.card]).unwrap_or_default()
-        } else {
-            sel_cards.clone()
-        };
-        let formula = self.evaluate_cards(&preview_cards);
-
+        // --- CENTER VELVET SPOTLIGHT + ANIMATED CHIP × MULT PLASMA AURA ---
         let formula_r = joker_r + joker_h + 1;
         let big_formula = canvas.h >= 38 && canvas.w >= 100;
         let eq_str = format!("{} × {} = {}", formula.chips, formula.mult, formula.total);
-        let sy_big = if big_formula && canvas.h >= 56 { 2 } else { 1 };
-        let formula_h = if !big_formula { 4 } else if sy_big == 2 { 11 } else { 7 };
-        let fw = canvas.w.saturating_sub(14).min(118).max(42).min(canvas.w.saturating_sub(4));
+        let sy_big = if big_formula && canvas.h >= 54 { 2 } else { 1 };
+        let formula_h = if !big_formula { 4 } else if sy_big == 2 { 11 } else { 8 };
+        let fw = canvas.w.saturating_sub(14).min(126).max(46).min(canvas.w.saturating_sub(4));
         let fx = canvas.w.saturating_sub(fw) / 2;
-        let fbg = lerp_rgb(th.bg, th.panel, 0.90);
-        let fbdr = if !sel_cards.is_empty() { th.gold } else { th.border };
-        canvas.draw_panel(fx, formula_r, fw, formula_h, fbg, fbdr, None, false);
 
-        let tag_str = if sel_cards.is_empty() {
-            format!("ПРЕДПРОСМОТР ({}) · Выбери до 5 карт [↑ / 1-7]", formula.hand_ru)
+        // Heat climbs smoothly with selected hand power + blind progress!
+        let hand_heat = (formula.total as f32 / self.blind_target.max(1) as f32).clamp(0.0, 1.5);
+        let heat = (hand_heat * 0.85 + frac * 0.35).clamp(0.0, 1.5);
+        let pulse = 0.72 + 0.28 * (self.t * (3.2 + heat * 4.5)).sin();
+
+        let fh_x = (fx * 2) as i32;
+        let fh_y = (formula_r * 2) as i32;
+        let fh_w = (fw * 2) as i32;
+        let fh_h = (formula_h * 2) as i32;
+        let fcx = fh_x + fh_w / 2;
+        let fcy = fh_y + fh_h / 2;
+
+        // Rich velvet spotlight + dual sapphire (Chips) / crimson (Mult) / molten gold (Score) plasma aura!
+        let aura_rx = (fh_w * 58 / 100).max(24);
+        let aura_ry = (fh_h + 10).max(12);
+        let core_col = if lethal_preview {
+            rgb(255, 208, 86)
+        } else if heat > 0.65 {
+            rgb(246, 114, 88)
         } else {
-            format!("КОМБИНАЦИЯ: {} ({} карт)", formula.hand_ru, sel_cards.len())
+            rgb(156, 72, 168)
         };
-        canvas.put_text_centered(fx + 2, fw - 4, formula_r + 1, &tag_str, if sel_cards.is_empty() { th.muted } else { th.gold }, Some(fbg), true);
+        canvas.radial_glow_hd(fcx - fh_w / 4, fcy, aura_rx / 2, aura_ry, rgb(58, 152, 242), 0.20 + 0.14 * heat * pulse);
+        canvas.radial_glow_hd(fcx + fh_w / 4, fcy, aura_rx / 2, aura_ry, rgb(236, 68, 108), 0.20 + 0.14 * heat * pulse);
+        canvas.radial_glow_hd(fcx, fcy, aura_rx / 2, aura_ry, core_col, (0.16 + 0.24 * heat) * pulse);
+
+        // Animated crackling plasma arcs when heat climbs!
+        if big_formula && (heat > 0.30 || lethal_preview) {
+            let arc_col = if lethal_preview { rgb(255, 228, 118) } else { core_col };
+            let n_arcs = if lethal_preview { 6 } else { 3 };
+            for i in 0..n_arcs {
+                let a0 = self.t * (1.8 + i as f32 * 0.4) + i as f32 * 1.1;
+                let x0 = fcx as f32 + a0.cos() * (fh_w as f32 * 0.42);
+                let y0 = fcy as f32 + a0.sin() * (fh_h as f32 * 0.56);
+                let x1 = fcx as f32 + (a0 + 0.45).cos() * (fh_w as f32 * 0.48);
+                let y1 = fcy as f32 + (a0 + 0.45).sin() * (fh_h as f32 * 0.62);
+                canvas.aa_line_hd(x0, y0, x1, y1, arc_col, 0.55 * pulse);
+            }
+        }
+
+        // Main beveled obsidian-velvet arena plaque
+        let fbdr = if lethal_preview {
+            rgb(255, 224, 108)
+        } else if !sel_cards.is_empty() {
+            th.gold
+        } else {
+            rgb(112, 78, 86)
+        };
+        draw_beveled_box_hd(
+            canvas,
+            fh_x,
+            fh_y,
+            fh_w,
+            fh_h,
+            rgb(34, 18, 28),
+            rgb(16, 10, 18),
+            fbdr,
+            scale_rgb(fbdr, 0.45),
+            if lethal_preview { Some(rgb(255, 224, 108)) } else { Some(HD_OUTLINE) },
+        );
+
+        // Live hand name + level + permanent Tarot aura summary
+        let lvl_tag = if self.hand_level > 1 {
+            format!(" (Ур.{})", self.hand_level)
+        } else {
+            String::new()
+        };
+        let tag_str = if sel_cards.is_empty() {
+            format!("ПРЕДПРОСМОТР: {}{} · Выбери до 5 карт [↑ / 1-7]", formula.hand_ru, lvl_tag)
+        } else if lethal_preview {
+            format!("★ {}{} ({} шт.) · ПРОБИВАЕТ БЛАЙНД! ★", formula.hand_ru, lvl_tag, sel_cards.len())
+        } else {
+            format!("КОМБИНАЦИЯ: {}{} ({} карт)", formula.hand_ru, lvl_tag, sel_cards.len())
+        };
+        let tag_col = if lethal_preview {
+            rgb(122, 248, 162)
+        } else if sel_cards.is_empty() {
+            th.muted
+        } else {
+            th.gold
+        };
+        canvas.put_text_centered(fx + 2, fw - 4, formula_r + 1, &tag_str, tag_col, None, true);
 
         if big_formula {
+            // Two glowing Balatro Chips (Sapphire) & Mult (Crimson) badges cleanly below the BigFont formula!
+            if fw >= 78 {
+                let badge_r = (formula_r + formula_h).min(canvas.h.saturating_sub(2));
+                let chip_pill = format!("ФИШКИ: {}", fmt_num(formula.chips));
+                let mult_pill = format!("МУЛЬТ: ×{}", fmt_num(formula.mult));
+                canvas.put_pill(fx + 3, badge_r, &chip_pill, rgb(244, 250, 255), rgb(34, 104, 188), true);
+                let mx = (fx + fw).saturating_sub(mult_pill.chars().count() + 5);
+                canvas.put_pill(mx, badge_r, &mult_pill, rgb(255, 242, 244), rgb(186, 44, 74), true);
+                if self.perm_chips > 0 || self.perm_mult > 0 {
+                    let aura = format!("Таро-бонус: +{}Ф / +{}М", self.perm_chips, self.perm_mult);
+                    canvas.put_text_centered(fx + 2, fw - 4, badge_r, &aura, rgb(228, 188, 252), None, false);
+                }
+            }
             let sx = if canvas.w >= 190 && eq_str.chars().count() <= 16 { 2 } else { 1 };
             let eq_py = ((formula_r + 2) * 2 + 1) as i32;
-            draw_big_centered(
-                canvas,
-                (canvas.w / 2) as i32,
-                eq_py,
-                &eq_str,
-                sx,
-                sy_big,
-                if sel_cards.is_empty() { th.accent2 } else { th.gold },
-                if sel_cards.is_empty() { th.muted } else { th.accent },
-                true,
-            );
+            let top_grad = if lethal_preview {
+                rgb(255, 246, 178)
+            } else if sel_cards.is_empty() {
+                th.accent2
+            } else {
+                th.gold
+            };
+            let bot_grad = if lethal_preview {
+                rgb(246, 148, 66)
+            } else if sel_cards.is_empty() {
+                th.muted
+            } else {
+                rgb(236, 98, 122)
+            };
+            draw_big_centered(canvas, (canvas.w / 2) as i32, eq_py, &eq_str, sx, sy_big, top_grad, bot_grad, true);
         } else {
-            let line = format!("ФИШКИ {}  ×  МУЛЬТ {}  =  {} ОЧКОВ", formula.chips, formula.mult, formula.total);
+            let line = format!(
+                "ФИШКИ {}  ×  МУЛЬТ {}  =  {} ОЧКОВ",
+                fmt_num(formula.chips),
+                fmt_num(formula.mult),
+                fmt_num(formula.total)
+            );
             canvas.put_text_centered(
                 fx + 2,
                 fw - 4,
                 formula_r + 2,
                 &line,
                 if sel_cards.is_empty() { th.accent2 } else { th.gold },
-                Some(fbg),
+                None,
                 true,
             );
         }
@@ -1013,15 +1293,28 @@ impl Game for DevilsAnteGame {
         // --- 7 GIANT HAND CARDS WITH SMOOTH UPWARD LIFT ---
         let hand_top = formula_r + formula_h + if big_formula { 2 } else { 1 };
         let hand_avail_h = bot_y.saturating_sub(hand_top + 2).max(5);
-        let avail_w = canvas.w.saturating_sub(8);
+        let avail_w = canvas.w.saturating_sub(10);
         let (cw, ch) = pick_card_size(avail_w, hand_avail_h, self.hand.len().max(7));
         let gap = if cw >= 15 { 3 } else if cw >= 11 { 2 } else { 1 };
-        let (start_x, step_x) = card_row_layout(4, avail_w, cw, gap, self.hand.len());
+        let (start_x, step_x) = card_row_layout(5, avail_w, cw, gap, self.hand.len());
         let base_r = bot_y.saturating_sub(ch + 1).max(hand_top);
         let max_lift = if ch >= 11 { 3.0 } else if ch >= 7 { 2.0 } else { 1.0 };
         let shoe_col = canvas.w.saturating_sub(cw + 4);
         let shoe_row = formula_r;
 
+        // Subtle warm glow under player's hand
+        let span = card_row_span(self.hand.len(), cw, step_x);
+        draw_hand_glow(
+            canvas,
+            start_x,
+            base_r,
+            span,
+            ch,
+            if lethal_preview { th.gold } else { rgb(212, 92, 124) },
+            if lethal_preview { 0.22 } else { 0.12 },
+        );
+
+        let clubs_debuff = self.clubs_debuffed();
         for (i, &ac) in self.hand.iter().enumerate() {
             let cx = start_x + i * step_x;
             let lift_rows = (self.lift[i] * max_lift).round() as usize;
@@ -1035,6 +1328,9 @@ impl Game for DevilsAnteGame {
             } else {
                 None
             };
+            if is_sel {
+                canvas.radial_glow_hd(((cx * 2) + cw) as i32, ((cr * 2) + ch) as i32, cw as i32 + 4, ch as i32 + 2, th.gold, 0.22);
+            }
             draw_anim_card(canvas, cx, cr, shoe_col, shoe_row, cw, ch, ac, hi);
 
             if is_sel && cr >= 2 {
@@ -1047,32 +1343,52 @@ impl Game for DevilsAnteGame {
 
             let num_r = base_r + ch;
             if num_r < bot_y {
-                let tag = format!("[{}]", i + 1);
-                let col = if is_sel { th.gold } else if is_cur { th.accent2 } else { th.muted };
-                canvas.put_text_centered(cx, cw, num_r, &tag, col, None, is_sel || is_cur);
+                let debuffed = clubs_debuff && ac.card.suit == Suit::Clubs;
+                let tag = if debuffed && cw >= 9 {
+                    format!("[{}] ♣0", i + 1)
+                } else {
+                    format!("[{}]", i + 1)
+                };
+                let col = if debuffed {
+                    th.bad
+                } else if is_sel {
+                    th.gold
+                } else if is_cur {
+                    th.accent2
+                } else {
+                    th.muted
+                };
+                canvas.put_text_centered(cx, cw, num_r, &tag, col, None, is_sel || is_cur || debuffed);
             }
         }
 
-        // Last played summary subtle strip if space permits
         if !self.last_play_msg.is_empty() && base_r > formula_r + formula_h + 3 {
             canvas.put_text_centered(4, avail_w, formula_r + formula_h + 1, &self.last_play_msg, th.good, None, false);
         }
 
-        // --- CLEAN 3-JOKER RUSSIAN SHOP OVERLAY ---
+        // --- INTERACTIVE 3-JOKER + TAROT/PLANET RUSSIAN SHOP OVERLAY ---
         if self.phase == Phase::Shop {
-            let mw = canvas.w.saturating_sub(8).min(138).max(46).min(canvas.w.saturating_sub(2));
-            let mh = canvas.h.saturating_sub(10).min(24).max(12).min(canvas.h.saturating_sub(4));
+            let mw = canvas.w.saturating_sub(8).min(146).max(48).min(canvas.w.saturating_sub(2));
+            let mh = canvas.h.saturating_sub(8).min(30).max(15).min(canvas.h.saturating_sub(4));
             let mx = canvas.w.saturating_sub(mw) / 2;
-            let my = (canvas.h.saturating_sub(mh + 4) / 2).max(3);
+            let my = (canvas.h.saturating_sub(mh + 4) / 2).max(2);
             let sbg = lerp_rgb(th.bg, th.panel, 0.96);
-            let title = format!("МАГАЗИН ДЖОКЕРОВ · БАЛАНС: ${} · СЛОТЫ: {}/5", self.money, self.jokers.len());
+            let title = format!(
+                "МАГАЗИН ДЖОКЕРОВ И ТАРО · БАЛАНС: ${} · СЛОТЫ: {}/5",
+                self.money,
+                self.jokers.len()
+            );
+
+            canvas.fill_rect_alpha_hd((mx * 2 + 4) as i32, (my * 2 + 3) as i32, (mw * 2) as i32, (mh * 2) as i32, rgb(4, 5, 9), 0.76);
             canvas.draw_panel(mx, my, mw, mh, sbg, th.gold, Some((title.as_str(), th.gold)), true);
 
+            let tarot_h = if mh >= 20 { 6usize } else { 4 };
             let card_gap = 2usize;
             let card_w = (mw.saturating_sub(8 + card_gap * 2)) / 3;
-            let card_h = mh.saturating_sub(5);
+            let card_h = mh.saturating_sub(tarot_h + 4).max(7);
             let cy0 = my + 2;
 
+            // Top row: 3 Gilded Joker cards with native `draw_hd_icon`!
             for i in 0..3 {
                 let cx0 = mx + 4 + i * (card_w + card_gap);
                 let sel = self.shop_cursor == i;
@@ -1088,29 +1404,73 @@ impl Game for DevilsAnteGame {
                     canvas.put_text_centered(cx0 + 1, card_w - 2, cy0 + 1, &head, if sel { th.gold } else { jk.accent() }, Some(cbg), true);
 
                     if card_h >= 9 {
-                        let sp_y = ((cy0 + card_h / 2) * 2) as i32 - 2;
-                        let sc = if card_w >= 28 && card_h >= 14 { 1.8 } else { 1.1 };
-                        blit_sprite_centered(
-                            canvas,
-                            jk.sprite(),
-                            JOKER_PAL,
-                            (cx0 + card_w / 2) as i32,
-                            sp_y,
-                            sc,
-                            sc,
-                            false,
-                            Some(OUTLINE_DARK),
-                            None,
-                        );
+                        let hcx = ((cx0 * 2) + card_w) as i32;
+                        let hcy = ((cy0 + card_h / 2) * 2) as i32 - 1;
+                        let r_y = ((card_h as f32 * 0.44).min(card_w as f32 * 0.22)).clamp(3.4, 7.6);
+                        canvas.radial_glow_hd(hcx, hcy, (r_y * 2.8) as i32, (r_y * 1.5) as i32, jk.accent(), if sel { 0.36 } else { 0.20 });
+                        draw_hd_icon(canvas, hcx, hcy, r_y, jk.icon_key(), self.t);
                     }
                     let price_col = if self.money >= jk.price() { th.good } else { th.bad };
                     let info_r = (cy0 + card_h).saturating_sub(3);
-                    canvas.put_text_centered(cx0 + 1, card_w - 2, info_r, &format!("ЦЕНА: ${} · {}", jk.price(), jk.short_effect()), price_col, Some(cbg), true);
+                    canvas.put_text_centered(
+                        cx0 + 1,
+                        card_w - 2,
+                        info_r,
+                        &format!("ЦЕНА: ${} · {}", jk.price(), jk.short_effect()),
+                        price_col,
+                        Some(cbg),
+                        true,
+                    );
                     canvas.put_text_centered(cx0 + 1, card_w - 2, info_r + 1, jk.desc_ru(), th.text, Some(cbg), false);
                 } else {
                     canvas.draw_panel(cx0, cy0, card_w, card_h, th.bg, th.border, None, false);
                     canvas.put_text_centered(cx0 + 1, card_w - 2, cy0 + card_h / 2, "КУПЛЕНО ✓", th.good, Some(th.bg), true);
                 }
+            }
+
+            // Bottom row: Interactive Tarot / Planet Arcana slot `[4]`!
+            let ty0 = cy0 + card_h + 1;
+            let tw = mw.saturating_sub(8);
+            let tx0 = mx + 4;
+            let t_sel = self.shop_cursor == 3;
+            if let Some(tarot) = self.shop_tarot {
+                let tbg = if t_sel { lerp_rgb(th.panel, tarot.accent(), 0.24) } else { lerp_rgb(th.bg2, tarot.accent(), 0.08) };
+                let tbdr = if t_sel { th.gold } else { tarot.accent() };
+                if t_sel {
+                    canvas.draw_focus_panel(tx0, ty0, tw, tarot_h, tbg, tbdr);
+                } else {
+                    canvas.draw_panel(tx0, ty0, tw, tarot_h, tbg, tbdr, None, false);
+                }
+                let icon_cx = (tx0 * 2 + 12) as i32;
+                let icon_cy = ((ty0 + tarot_h / 2) * 2) as i32;
+                let r_y = if tarot_h >= 6 { 4.2 } else { 3.0 };
+                canvas.radial_glow_hd(icon_cx, icon_cy, 12, 6, tarot.accent(), if t_sel { 0.40 } else { 0.24 });
+                draw_hd_icon(canvas, icon_cx, icon_cy, r_y, tarot.icon_key(), self.t);
+
+                let text_x = tx0 + 12;
+                let text_w = tw.saturating_sub(14);
+                let head = format!("[4] {}  ·  ЦЕНА: ${}", tarot.name_ru(), tarot.price());
+                let p_col = if self.money >= tarot.price() {
+                    if t_sel { th.gold } else { tarot.accent() }
+                } else {
+                    th.bad
+                };
+                canvas.put_text_clipped(text_x, ty0 + 1, text_w, &head, p_col, Some(tbg), true);
+                canvas.put_text_clipped(text_x, ty0 + 2, text_w, tarot.desc_ru(), th.text, Some(tbg), false);
+                if tarot_h >= 6 {
+                    canvas.put_text_clipped(
+                        text_x,
+                        ty0 + 4,
+                        text_w,
+                        "Мгновенный перманентный бафф — не занимает слот Джокера!",
+                        th.muted,
+                        Some(tbg),
+                        false,
+                    );
+                }
+            } else {
+                canvas.draw_panel(tx0, ty0, tw, tarot_h, th.bg, th.border, None, false);
+                canvas.put_text_centered(tx0 + 1, tw - 2, ty0 + tarot_h / 2, "АРКАН ТАРО АКТИВИРОВАН ✓", th.good, Some(th.bg), true);
             }
         }
 
@@ -1133,11 +1493,14 @@ impl Game for DevilsAnteGame {
             }
             Phase::Shop => {
                 let mut btns = vec![
-                    ActionBtn::primary("Space / 1-3", "КУПИТЬ ДЖОКЕРА", th.gold),
-                    ActionBtn::normal("↓ / Enter", "ДАЛЬШЕ К БЛАЙНДУ", th.good),
+                    ActionBtn::primary("Space / 1-4", "КУПИТЬ", th.gold),
+                    ActionBtn::normal("↓ / Enter", "К БЛАЙНДУ", th.good),
                 ];
                 if self.money >= 2 {
                     btns.push(ActionBtn::normal("X", "ОБНОВИТЬ ($2)", th.accent2));
+                }
+                if self.jokers.len() > 1 {
+                    btns.push(ActionBtn::normal("E", "ПРОДАТЬ ПОСЛ.", th.warn));
                 }
                 draw_action_buttons(canvas, th, &btns);
             }
@@ -1155,7 +1518,7 @@ impl Game for DevilsAnteGame {
                     th,
                     "БЛАЙНД НЕ ПРОБИТ!",
                     &cause,
-                    "Совет: покупай Джокеров на ×Мульт и собирай Флеш / Фулл-Хаус!",
+                    "Совет: покупай Джокеров на ×Мульт и Таро-арканы между Блайндами!",
                     &score_l,
                     false,
                     None,
@@ -1167,16 +1530,16 @@ impl Game for DevilsAnteGame {
                     canvas,
                     th,
                     "DEVIL'S ANTE",
-                    "Собирай покерные комбинации и разгоняй формулу Фишки × Мульт Джокерами!",
+                    "Собирай покерные комбинации и разгоняй плазму Фишки × Мульт Джокерами и Таро!",
                     &[
-                        ("ФИШКИ × МУЛЬТ", th.gold, "Формула счёта видна вживую до нажатия «Сыграть»"),
-                        ("ДЖОКЕРЫ", th.accent, "После каждого Блайнда покупай Джокеров в Магазине"),
+                        ("ФИШКИ × МУЛЬТ", th.gold, "Точный живой расчёт и плазма-индикатор пробития Блайнда"),
+                        ("МАГАЗИН ТАРО", th.accent, "После каждого Блайнда покупай Джокеров и перманентные Таро!"),
                     ],
                     &[
-                        ("← / →", "Перемещать курсор по 7 картам"),
+                        ("← / →", "Курсор по 7 картам / слотам Магазина"),
                         ("↑ / 1-7", "Поднять / выбрать карту (до 5 шт.)"),
-                        ("Space", "Сыграть выбранную комбинацию"),
-                        ("↓ / X", "Сбросить ненужные карты и добрать новые"),
+                        ("Space", "Сыграть комбинацию / Купить в Магазине"),
+                        ("↓ / X", "Сбросить карты / Обновить Магазин ($2)"),
                     ],
                     self.t,
                 );
@@ -1190,9 +1553,10 @@ impl Game for DevilsAnteGame {
                 "ПРАВИЛА: DEVIL'S ANTE",
                 &[
                     "Цель каждого Блайнда — набрать нужный счёт за 4 сыгранные руки.",
-                    "Отмечай до 5 карт ([↑] или [1-7]) — они поднимутся вверх, а сверху покажется точный счёт.",
-                    "Не нравится рука? Выбери лишние карты и нажми [↓ / X], чтобы сбросить их (3 сброса).",
-                    "После победы над Блайндом открывается Магазин Джокеров (максимум 5 слотов).",
+                    "Отмечай до 5 карт ([↑] или [1-7]) — они поднимутся вверх, а в центре загорится точный счёт.",
+                    "Не нравится рука? Выбери лишние карты и нажми [↓ / X] (3 сброса).",
+                    "После победы над Блайндом открывается Магазин: 3 Джокера [1-3] и Таро-Аркан [4]!",
+                    "В Магазине: [X] обновить ($2), [E] продать последний Джокер, [Enter] к следующему Блайнду.",
                     "Каждый 3-й Блайнд — Босс с особым условием! Нажми [R] для нового забега.",
                 ],
             );

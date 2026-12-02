@@ -191,11 +191,10 @@ impl Tty {
         self.write_all(out.as_bytes());
     }
 
-    /// Sends a native WezTerm / Kitty / iTerm2 OSC 9 notification + background OS desktop alert.
+    /// Sends a lightweight, auto-expiring (3s transient) OS desktop notification without sticky OSC 9 popups.
     pub fn notify_desktop(&mut self, title: &str, body: &str) {
-        let osc = format!("\x1b]9;{} — {}\x07", title, body);
-        self.write_all(osc.as_bytes());
-
+        // NOTE: Do NOT emit OSC 9 (`\x1b]9;...`) because terminals like Warp turn it into a giant sticky overlay!
+        // The installer already renders its own crisp in-terminal floating toast + audio chime.
         #[cfg(target_os = "macos")]
         {
             let script = format!(
@@ -213,7 +212,14 @@ impl Tty {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = Command::new("notify-send")
-                .args(["-a", "SRV Installer", "-i", "software-update-available", title, body])
+                .args([
+                    "-a", "SRV Installer",
+                    "-u", "low",
+                    "-t", "3000",
+                    "-h", "int:transient:1",
+                    title,
+                    body,
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

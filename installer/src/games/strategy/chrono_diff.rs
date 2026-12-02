@@ -1,10 +1,12 @@
-//! CHRONO-DIFF — Scaled pixel-art time-loop stealth puzzle lab.
-//! Pressure plates, laser gates, patrolling security drones with crisp raycasted filled vision cones,
-//! animated operative sprite + glowing cyan/violet ghost clones replaying your exact recorded steps!
+//! CHRONO-DIFF — Zoomed-out 32/64-bit HD Sci-Fi Lab Time-Loop Stealth Puzzle!
+//! Shaded HD architectural walls & floor panels, glowing sub-floor circuit conduits, anti-aliased
+//! laser blast doors (`aa_line_hd`), glowing pressure pads, security drones (`draw_hd_drone`) with
+//! wall-occluded sweeping vision cones, HD operative & holographic time-loop ghost clones + live Loop Timeline!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::sprite::{blit_sprite_centered, ParticlePool, PopupManager, OUTLINE_DARK};
+use crate::engine::hd::{draw_hd_drone, HD_OUTLINE};
+use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
     draw_top_stats, draw_turn_banner, fmt_num, ActionBtn,
@@ -15,24 +17,6 @@ use crate::term::Key;
 
 const GRID_W: usize = 18;
 const GRID_H: usize = 10;
-
-const OP_SPRITE: &[&str] = &[
-    "..CCCC..",
-    ".CWWWWC.",
-    "..BBBB..",
-    ".BBBBBB.",
-    "B.BBBB.B",
-    "..B..B..",
-    ".DD..DD.",
-];
-
-const DRONE_SPRITE: &[&str] = &[
-    "..RRRR..",
-    ".RGGGGGR",
-    "RGWWWWGR",
-    ".RGGGGGR",
-    "..R..R..",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cell {
@@ -68,7 +52,7 @@ struct LevelSpec {
 const LEVELS: &[LevelSpec] = &[
     LevelSpec {
         name: "Сектор 01 · Первый откат",
-        hint: "Встань на синюю кнопку [A], нажми [Space] — клон удержит лазер открытым!",
+        hint: "Встань на синюю плиту [A], нажми [Space] — голограмма-клон удержит лазер открытым!",
         rows: [
             "##################",
             "#S.....#....#....#",
@@ -85,7 +69,7 @@ const LEVELS: &[LevelSpec] = &[
     },
     LevelSpec {
         name: "Сектор 02 · Часовой дрон",
-        hint: "Запиши клона на кнопке [A], затем проскочи за спиной охранного дрона!",
+        hint: "Запиши клона на плите [A], затем проскочи за спиной охранного дрона!",
         rows: [
             "##################",
             "#S...............#",
@@ -105,7 +89,7 @@ const LEVELS: &[LevelSpec] = &[
     },
     LevelSpec {
         name: "Сектор 03 · Двойной замок",
-        hint: "Клон 1 держит синюю кнопку [A], клон 2 проходит внутрь на янтарную [B]!",
+        hint: "Клон 1 держит синюю плиту [A], клон 2 проходит внутрь на янтарную [B]!",
         rows: [
             "##################",
             "#S..#.......#....#",
@@ -125,7 +109,7 @@ const LEVELS: &[LevelSpec] = &[
     },
     LevelSpec {
         name: "Сектор 04 · Перекрёсток сканеров",
-        hint: "Используй укрытия и ожидание [E], чтобы обойти оба луча сканеров.",
+        hint: "Используй укрытия и ожидание [E], чтобы обойти оба луча охранных сканеров.",
         rows: [
             "##################",
             "#S.......#.......#",
@@ -219,7 +203,6 @@ impl DroneState {
         let mut pts = Vec::new();
         let wps = spec.waypoints;
         if wps.len() >= 2 {
-            // Walk forward then back for smooth deterministic ping-pong patrol
             let mut legs = Vec::new();
             for i in 0..wps.len() - 1 {
                 legs.push((wps[i], wps[i + 1]));
@@ -404,17 +387,21 @@ impl ChronoDiffGame {
         self.status_ru = spec.hint.into();
     }
 
-    fn grid_layout(stage: &Stage) -> (i32, i32, i32, i32) {
-        let tw = ((stage.px_w - 4) / GRID_W as i32).clamp(3, 13);
-        let th = ((stage.px_h - 4) / GRID_H as i32).clamp(3, 11);
-        // Keep tiles clean and nearly square-ish without distortion
-        let tile_w = tw.min(th + 2).max(3);
-        let tile_h = th.min(tw).max(3);
-        let tot_w = tile_w * GRID_W as i32;
-        let tot_h = tile_h * GRID_H as i32;
-        let gx0 = stage.px_x0 + (stage.px_w - tot_w) / 2;
-        let gy0 = stage.px_y0 + (stage.px_h - tot_h) / 2;
-        (gx0, gy0, tile_w, tile_h)
+    /// Zoomed-out multi-room sci-fi floorplan layout in native `2×2` HD space (reserving bottom strip for Loop Timeline!).
+    fn grid_layout_hd(stage: &Stage) -> (i32, i32, i32, i32, usize) {
+        let timeline_rows = if stage.cell_h >= 18 { 4usize } else { 2usize };
+        let avail_h = (stage.hd_h - (timeline_rows as i32 * 2) - 4).max(20);
+        let avail_w = (stage.hd_w - 8).max(36);
+        // Visually square tiles in HD space have tw_hd = 2 * th_hd!
+        let max_th_from_h = (avail_h / GRID_H as i32).clamp(3, 11);
+        let max_th_from_w = (avail_w / (GRID_W as i32 * 2)).clamp(3, 11);
+        let th = max_th_from_h.min(max_th_from_w);
+        let tw = (th * 2).min(avail_w / GRID_W as i32).max(4);
+        let tot_w = tw * GRID_W as i32;
+        let tot_h = th * GRID_H as i32;
+        let gx0 = stage.hd_x0 + (stage.hd_w - tot_w) / 2;
+        let gy0 = stage.hd_y0 + ((avail_h - tot_h) / 2).max(1);
+        (gx0, gy0, tw, th, timeline_rows)
     }
 
     fn update_plates(&mut self) {
@@ -444,14 +431,12 @@ impl ChronoDiffGame {
         if forward < 0 || forward > d.range {
             return false;
         }
-        // Narrow cone expanding smoothly from drone
         if forward == 0 && side == 0 {
             return true;
         }
         if side > (forward + 1) / 2 {
             return false;
         }
-        // Raycast grid occlusion against walls
         let steps = rx.abs().max(ry.abs()).max(1);
         for s in 1..=steps {
             let sx = dx0 + (rx * s + steps / 2 * rx.signum()) / steps;
@@ -481,7 +466,6 @@ impl ChronoDiffGame {
             return;
         }
 
-        // Check gate state at next step (taking clones' next positions into account!)
         let next_step = self.step_idx + 1;
         let mut next_plates = [false; 2];
         if let Cell::Plate(id) = target_cell {
@@ -500,12 +484,11 @@ impl ChronoDiffGame {
 
         if let Cell::Gate(id) = target_cell {
             if !next_plates[id as usize] {
-                self.trigger_caught("Оперативник задел активный лазерный барьер!", sfx);
+                self.trigger_caught("Оперативник задел активную лазерную решётку!", sfx);
                 return;
             }
         }
 
-        // Commit turn
         self.px = nx;
         self.py = ny;
         self.step_idx = next_step;
@@ -513,7 +496,6 @@ impl ChronoDiffGame {
         self.update_plates();
         sfx.play(SfxKind::Select);
 
-        // Check if standing on Exit!
         if self.cell(self.px, self.py) == Cell::Exit {
             let loop_bonus = (3i64 - self.clones.len() as i64).max(0) * 120;
             let pts = 350 + (self.level_idx as i64) * 120 + loop_bonus;
@@ -522,8 +504,8 @@ impl ChronoDiffGame {
             sfx.play(SfxKind::Win);
 
             let stage = Stage::compute(self.w, self.h);
-            let (gx0, gy0, tw, th) = Self::grid_layout(&stage);
-            let ex = gx0 + self.px * tw + tw / 2;
+            let (gx0, gy0, tw, th, _) = Self::grid_layout_hd(&stage);
+            let ex = (gx0 + self.px * tw + tw / 2) / 2;
             let ey = gy0 + self.py * th + th / 2;
             self.particles.burst(&mut self.rng, ex as f32, ey as f32, 18, 30.0, self.th.gold, self.th.good, 0.0);
 
@@ -545,7 +527,6 @@ impl ChronoDiffGame {
             return;
         }
 
-        // Check drone vision cones!
         let caught_by_drone = self.drones.iter().any(|d| self.is_tile_seen_by_drone(d, self.px, self.py));
         if caught_by_drone {
             self.trigger_caught("Охранный дрон засёк тебя в конусе сканера!", sfx);
@@ -558,8 +539,8 @@ impl ChronoDiffGame {
         sfx.play(SfxKind::Crash);
 
         let stage = Stage::compute(self.w, self.h);
-        let (gx0, gy0, tw, th) = Self::grid_layout(&stage);
-        let sx = gx0 + self.px * tw + tw / 2;
+        let (gx0, gy0, tw, th, _) = Self::grid_layout_hd(&stage);
+        let sx = (gx0 + self.px * tw + tw / 2) / 2;
         let sy = gy0 + self.py * th + th / 2;
         self.particles.burst(&mut self.rng, sx as f32, sy as f32, 16, 28.0, self.th.bad, self.th.warn, 0.0);
 
@@ -568,7 +549,6 @@ impl ChronoDiffGame {
             self.cause_ru = reason.into();
             self.tip_ru = "Совет: нажимай [E], чтобы переждать ход в укрытии, и [Space] для создания клона!".into();
         } else {
-            // Emergency chronoloop rewind of current attempt (keeps existing clones!)
             self.px = self.start_pos.0;
             self.py = self.start_pos.1;
             self.step_idx = 0;
@@ -581,14 +561,14 @@ impl ChronoDiffGame {
 
     fn trigger_rewind_clone(&mut self, sfx: &mut Sfx) {
         if self.recording.len() <= 1 {
-            self.status_ru = "Сначала сделай несколько шагов (например, встань на кнопку), потом жми [Space]!".into();
+            self.status_ru = "Сначала сделай несколько шагов (например, встань на плиту), потом жми [Space]!".into();
             sfx.play(SfxKind::Hit);
             return;
         }
         let palette = [
-            rgb(104, 218, 242), // Cyan ghost
-            rgb(196, 140, 242), // Violet ghost
-            rgb(122, 224, 178), // Mint ghost
+            rgb(96, 226, 250),  // Translucent Cyan ghost
+            rgb(198, 136, 248), // Violet ghost
+            rgb(118, 236, 184), // Mint ghost
         ];
         if self.clones.len() >= 3 {
             self.clones.remove(0);
@@ -622,13 +602,13 @@ impl ChronoDiffGame {
         sfx.play(SfxKind::Slowmo);
 
         let stage = Stage::compute(self.w, self.h);
-        let (gx0, gy0, tw, th) = Self::grid_layout(&stage);
-        let sx = gx0 + self.start_pos.0 * tw + tw / 2;
+        let (gx0, gy0, tw, th, _) = Self::grid_layout_hd(&stage);
+        let sx = (gx0 + self.start_pos.0 * tw + tw / 2) / 2;
         let sy = gy0 + self.start_pos.1 * th + th / 2;
         self.particles.burst(&mut self.rng, sx as f32, sy as f32, 18, 32.0, col, self.th.text, 0.0);
         self.popups.push(sx as f32, (sy / 2).saturating_sub(1) as f32, "КЛОН СОЗДАН!", self.th.bg, col);
         self.status_ru = format!(
-            "Откат времени! Клон #{} повторяет твой маршрут — иди к лазерной двери!",
+            "Откат времени! Голограмма #{} повторяет твой маршрут — иди к лазерному шлюзу!",
             self.clones.len()
         );
     }
@@ -637,6 +617,76 @@ impl ChronoDiffGame {
         self.load_level(self.level_idx);
         sfx.play(SfxKind::Select);
         self.status_ru = "Все временные петли сектора сброшены — чистая запись!".into();
+    }
+
+    /// 32-bit HD Stealth Operative & Translucent Holographic Time-Loop Ghost Clone renderer!
+    fn draw_hd_operative(
+        canvas: &mut PixelCanvas,
+        hcx: f32,
+        hcy: f32,
+        tile_h: f32,
+        facing_left: bool,
+        ghost_col: Option<Rgb>,
+        flash: Option<Rgb>,
+        t: f32,
+    ) {
+        let s = (tile_h * 0.88).clamp(4.2, 10.5);
+        let sx = s * 2.0;
+        let dir = if facing_left { -1.0 } else { 1.0 };
+        let feet_y = hcy + s * 0.44;
+        let bob = (t * 5.0).sin() * 0.35;
+
+        if let Some(gc) = ghost_col {
+            // Glowing translucent holographic ghost aura & shimmer ring!
+            let pulse = 0.65 + 0.35 * (t * 7.0).sin();
+            canvas.radial_glow_hd(hcx as i32, hcy as i32, (sx * 0.72) as i32, (s * 0.68) as i32, gc, 0.36 * pulse);
+            canvas.stroke_ellipse_hd(hcx as i32, feet_y as i32, (sx * 0.38) as i32, (s * 0.14).max(1.0) as i32, gc);
+            let coat = [
+                (hcx - sx * 0.22, hcy - s * 0.14 + bob),
+                (hcx + sx * 0.22, hcy - s * 0.14 + bob),
+                (hcx + sx * 0.28, feet_y - 0.5),
+                (hcx - sx * 0.28, feet_y - 0.5),
+            ];
+            canvas.fill_poly_grad_hd(&coat, lerp_rgb(gc, rgb(245, 252, 255), 0.32), scale_rgb(gc, 0.45), None);
+            canvas.fill_sphere_hd(hcx as i32, (hcy - s * 0.26 + bob) as i32, (s * 0.22).max(1.6), lerp_rgb(gc, rgb(252, 255, 255), 0.45), rgb(255, 255, 255), gc, None);
+            // Hologram scanline accent
+            canvas.fill_rect_alpha_hd((hcx - sx * 0.24) as i32, hcy as i32, (sx * 0.48) as i32, 1, rgb(246, 254, 255), 0.55);
+            return;
+        }
+
+        // Solid 32-bit HD Player Stealth Operative!
+        let suit_hi = flash.unwrap_or(rgb(96, 214, 168));
+        let suit_lo = flash.unwrap_or(rgb(36, 74, 88));
+        let helm_col = flash.unwrap_or(rgb(242, 206, 112));
+        let visor = flash.unwrap_or(rgb(138, 244, 255));
+
+        canvas.fill_ellipse_hd(hcx as i32, feet_y as i32, (sx * 0.36) as i32, (s * 0.12).max(1.0) as i32, rgb(8, 10, 16));
+        // Articulated stealth legs
+        canvas.fill_capsule_hd(hcx - sx * 0.10, hcy + s * 0.14, hcx - sx * 0.12, feet_y - 0.5, (s * 0.08).max(0.8), suit_lo, rgb(18, 24, 34), Some(HD_OUTLINE));
+        canvas.fill_capsule_hd(hcx + sx * 0.10, hcy + s * 0.14, hcx + sx * 0.12, feet_y - 0.5, (s * 0.08).max(0.8), suit_lo, rgb(18, 24, 34), Some(HD_OUTLINE));
+        // Armored stealth vest
+        let torso = [
+            (hcx - sx * 0.22, hcy - s * 0.12 + bob),
+            (hcx + sx * 0.22, hcy - s * 0.12 + bob),
+            (hcx + sx * 0.18, hcy + s * 0.22),
+            (hcx - sx * 0.18, hcy + s * 0.22),
+        ];
+        canvas.fill_poly_grad_hd(&torso, suit_hi, suit_lo, Some(HD_OUTLINE));
+        // Golden stealth helmet + glowing tactical visor
+        let hy = hcy - s * 0.28 + bob;
+        canvas.fill_sphere_hd(hcx as i32, hy as i32, (s * 0.22).max(1.8), helm_col, rgb(255, 252, 224), visor, Some(HD_OUTLINE));
+        canvas.fill_rect_hd((hcx + sx * dir * 0.03 - 1.5) as i32, (hy - 0.5) as i32, (sx * 0.16).max(2.0) as i32, 2, visor);
+    }
+
+    fn find_cell(&self, target: Cell) -> Option<(i32, i32)> {
+        for y in 0..GRID_H as i32 {
+            for x in 0..GRID_W as i32 {
+                if self.cell(x, y) == target {
+                    return Some((x, y));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -692,7 +742,7 @@ impl Game for ChronoDiffGame {
                 Key::Down => self.advance_turn(0, 1, sfx),
                 Key::Left => self.advance_turn(-1, 0, sfx),
                 Key::Right => self.advance_turn(1, 0, sfx),
-                Key::Action => self.advance_turn(0, 0, sfx), // Wait 1 tick in place!
+                Key::Action => self.advance_turn(0, 0, sfx),
                 Key::Space | Key::Enter => self.trigger_rewind_clone(sfx),
                 Key::Alt => self.reset_loops(sfx),
                 _ => {}
@@ -723,14 +773,13 @@ impl Game for ChronoDiffGame {
     }
 
     fn render(&self, canvas: &mut PixelCanvas) {
-        let bg_top = lerp_rgb(self.th.bg, rgb(12, 16, 26), 0.7);
-        let bg_bot = lerp_rgb(self.th.bg, rgb(17, 21, 34), 0.7);
+        let bg_top = lerp_rgb(self.th.bg, rgb(10, 14, 24), 0.78);
+        let bg_bot = lerp_rgb(self.th.bg, rgb(14, 18, 32), 0.78);
         canvas.clear_grad_v(bg_top, bg_bot);
 
         let stage = Stage::compute(canvas.w, canvas.h);
-        let (gx0, gy0, tw, th) = Self::grid_layout(&stage);
+        let (gx0, gy0, tw, th, timeline_rows) = Self::grid_layout_hd(&stage);
 
-        // Lab outer frame
         let tot_w = tw * GRID_W as i32;
         let tot_h = th * GRID_H as i32;
         let frame_col = if self.rewind_flash > 0.05 {
@@ -738,16 +787,17 @@ impl Game for ChronoDiffGame {
         } else if self.caught_flash > 0.05 {
             self.th.bad
         } else {
-            self.th.border
+            rgb(76, 108, 146)
         };
-        canvas.stroke_rect_px(gx0 - 1, gy0 - 1, tot_w + 2, tot_h + 2, frame_col);
+        canvas.stroke_rect_hd(gx0 - 2, gy0 - 2, tot_w + 4, tot_h + 4, frame_col);
+        canvas.stroke_rect_hd(gx0 - 1, gy0 - 1, tot_w + 2, tot_h + 2, HD_OUTLINE);
 
-        // Pass 1: Render lab tiles
-        let floor_a = rgb(24, 30, 44);
-        let floor_b = rgb(28, 35, 50);
-        let wall_body = rgb(52, 62, 82);
-        let wall_hi = rgb(78, 92, 118);
-        let wall_sh = rgb(30, 36, 48);
+        // Pass 1: Shaded 32-bit HD Architectural Lab Floor Tiles & Walls!
+        let floor_a = rgb(22, 28, 42);
+        let floor_b = rgb(26, 33, 48);
+        let wall_top = rgb(78, 92, 118);
+        let wall_mid = rgb(48, 58, 78);
+        let wall_bot = rgb(28, 34, 48);
 
         for y in 0..GRID_H as i32 {
             for x in 0..GRID_W as i32 {
@@ -757,167 +807,253 @@ impl Game for ChronoDiffGame {
                 let chk = ((x + y) & 1) == 0;
                 match tile {
                     Cell::Wall => {
-                        canvas.fill_rect_px(sx, sy, tw, th, wall_body);
-                        canvas.fill_rect_px(sx, sy, tw, 1, wall_hi);
-                        canvas.fill_rect_px(sx, sy + th - 1, tw, 1, wall_sh);
-                    }
-                    Cell::Floor => {
-                        canvas.fill_rect_px(sx, sy, tw, th, if chk { floor_a } else { floor_b });
-                    }
-                    Cell::Start => {
-                        canvas.fill_rect_px(sx, sy, tw, th, rgb(22, 38, 56));
-                        canvas.stroke_rect_px(sx + 1, sy + 1, (tw - 2).max(1), (th - 2).max(1), rgb(96, 198, 232));
-                    }
-                    Cell::Exit => {
-                        let pulse = 0.78 + 0.22 * (self.t * 3.8).sin();
-                        canvas.fill_rect_px(sx, sy, tw, th, rgb(32, 54, 46));
-                        canvas.stroke_rect_px(sx + 1, sy + 1, (tw - 2).max(1), (th - 2).max(1), scale_rgb(self.th.gold, pulse));
-                        if tw >= 5 && th >= 4 {
-                            canvas.fill_rect_px(sx + tw / 2 - 1, sy + th / 2 - 1, 2, 2, self.th.gold);
+                        canvas.fill_rect_grad_v_hd(sx, sy, tw, th, wall_mid, wall_bot);
+                        canvas.fill_rect_hd(sx, sy, tw, 1, wall_top);
+                        canvas.fill_rect_hd(sx, sy, 1, th, lerp_rgb(wall_mid, wall_top, 0.45));
+                        canvas.fill_rect_hd(sx, sy + th - 1, tw, 1, HD_OUTLINE);
+                        // Subtle architectural lab bulkhead LED panel on interior walls
+                        if tw >= 10 && th >= 5 && ((x * 5 + y * 3) % 7 == 0) {
+                            canvas.fill_rect_hd(sx + 3, sy + th / 2, (tw - 6).max(2), 1, rgb(92, 134, 174));
                         }
                     }
-                    Cell::Plate(id) => {
-                        let base_col = if id == 0 { rgb(92, 206, 238) } else { rgb(238, 184, 82) };
-                        let on = self.plate_active[id as usize];
-                        canvas.fill_rect_px(sx, sy, tw, th, floor_a);
-                        let fill = if on { base_col } else { scale_rgb(base_col, 0.42) };
-                        canvas.fill_rect_px(sx + 1, sy + 1, (tw - 2).max(1), (th - 2).max(1), fill);
-                        canvas.stroke_rect_px(sx + 1, sy + 1, (tw - 2).max(1), (th - 2).max(1), base_col);
-                    }
-                    Cell::Gate(id) => {
-                        let base_col = if id == 0 { rgb(92, 206, 238) } else { rgb(238, 184, 82) };
-                        let open = self.plate_active[id as usize];
-                        canvas.fill_rect_px(sx, sy, tw, th, floor_a);
-                        if open {
-                            // Open gate emitter pads on edges only
-                            canvas.fill_rect_px(sx, sy, 2, 2, scale_rgb(base_col, 0.55));
-                            canvas.fill_rect_px(sx + tw - 2, sy + th - 2, 2, 2, scale_rgb(base_col, 0.55));
-                        } else {
-                            // Active solid laser beams
-                            let beam = lerp_rgb(base_col, rgb(246, 246, 250), 0.25 + 0.15 * (self.t * 6.0).sin());
-                            canvas.fill_rect_px(sx + tw / 2 - 1, sy, 2.min(tw), th, beam);
-                            canvas.fill_rect_px(sx, sy + th / 2, tw, 1, beam);
+                    _ => {
+                        canvas.fill_rect_hd(sx, sy, tw, th, if chk { floor_a } else { floor_b });
+                        // Subtle floor tile grout seam
+                        canvas.fill_rect_alpha_hd(sx, sy, tw, 1, rgb(48, 62, 86), 0.25);
+                        canvas.fill_rect_alpha_hd(sx, sy, 1, th, rgb(48, 62, 86), 0.25);
+                        // Cast architectural drop shadow under north walls
+                        if y > 0 && self.cell(x, y - 1) == Cell::Wall {
+                            canvas.fill_rect_alpha_hd(sx, sy, tw, (th / 3).max(1), rgb(6, 8, 14), 0.48);
                         }
                     }
                 }
             }
         }
 
-        // Pass 2: Crisp filled drone vision cones (tile-accurate & wall-occluded!)
-        let cone_col = rgb(224, 92, 98);
+        // Pass 1b: Subtle glowing sub-floor circuit conduits connecting Plates [A/B] -> Blast Doors [A/B]!
+        for id in 0u8..2 {
+            if let (Some((px, py)), Some((dx, dy))) = (self.find_cell(Cell::Plate(id)), self.find_cell(Cell::Gate(id))) {
+                let p_col = if id == 0 { rgb(92, 214, 246) } else { rgb(246, 188, 78) };
+                let on = self.plate_active[id as usize];
+                let x0 = (gx0 + px * tw + tw / 2) as f32;
+                let y0 = (gy0 + py * th + th / 2) as f32;
+                let x1 = (gx0 + dx * tw + tw / 2) as f32;
+                let y1 = (gy0 + dy * th + th / 2) as f32;
+                let a = if on { 0.55 } else { 0.16 };
+                canvas.aa_line_hd(x0, y0, x1, y0, p_col, a);
+                canvas.aa_line_hd(x1, y0, x1, y1, p_col, a);
+            }
+        }
+
+        // Pass 1c: Interactive HD Lab Props (Start Chrono-Pad, Pressure Pads, Laser Blast Doors, Extraction Vault!)
+        for y in 0..GRID_H as i32 {
+            for x in 0..GRID_W as i32 {
+                let sx = gx0 + x * tw;
+                let sy = gy0 + y * th;
+                let cx = sx + tw / 2;
+                let cy = sy + th / 2;
+                match self.cell(x, y) {
+                    Cell::Start => {
+                        canvas.radial_glow_hd(cx, cy, tw / 2, th / 2, rgb(92, 206, 242), 0.24);
+                        canvas.stroke_ellipse_hd(cx, cy, (tw * 38 / 100).max(2), (th * 38 / 100).max(1), rgb(104, 212, 246));
+                    }
+                    Cell::Exit => {
+                        let pulse = 0.72 + 0.28 * (self.t * 4.2).sin();
+                        canvas.radial_glow_hd(cx, cy, (tw * 65 / 100).max(4), (th * 65 / 100).max(3), self.th.gold, 0.34 * pulse);
+                        canvas.fill_ellipse_hd(cx, cy, (tw * 38 / 100).max(2), (th * 38 / 100).max(1), rgb(38, 66, 54));
+                        canvas.stroke_ellipse_hd(cx, cy, (tw * 42 / 100).max(2), (th * 42 / 100).max(1), scale_rgb(self.th.gold, pulse));
+                        canvas.fill_sphere_hd(cx, cy, (th as f32 * 0.24).max(1.4), self.th.gold, rgb(255, 254, 224), self.th.good, None);
+                    }
+                    Cell::Plate(id) => {
+                        let base_col = if id == 0 { rgb(92, 214, 246) } else { rgb(246, 188, 78) };
+                        let on = self.plate_active[id as usize];
+                        if on {
+                            canvas.radial_glow_hd(cx, cy, (tw * 60 / 100).max(4), (th * 60 / 100).max(3), base_col, 0.42);
+                        }
+                        let fill = if on { base_col } else { scale_rgb(base_col, 0.36) };
+                        canvas.fill_ellipse_hd(cx, cy, (tw * 38 / 100).max(2), (th * 38 / 100).max(1), fill);
+                        canvas.stroke_ellipse_hd(cx, cy, (tw * 42 / 100).max(2), (th * 42 / 100).max(1), base_col);
+                    }
+                    Cell::Gate(id) => {
+                        let base_col = if id == 0 { rgb(92, 214, 246) } else { rgb(246, 188, 78) };
+                        let open = self.plate_active[id as usize];
+                        let horizontal = self.cell(x - 1, y) == Cell::Wall || self.cell(x + 1, y) == Cell::Wall;
+                        // Heavy armored emitter pylons on edges of doorway
+                        let py_col = rgb(104, 118, 138);
+                        if horizontal {
+                            canvas.fill_rect_hd(sx, sy + th / 2 - 2, 3, 4, py_col);
+                            canvas.fill_rect_hd(sx + tw - 3, sy + th / 2 - 2, 3, 4, py_col);
+                        } else {
+                            canvas.fill_rect_hd(sx + tw / 2 - 2, sy, 4, 2, py_col);
+                            canvas.fill_rect_hd(sx + tw / 2 - 2, sy + th - 2, 4, 2, py_col);
+                        }
+                        if open {
+                            // Green unlocked status diodes on pylons
+                            canvas.set_hd(sx + 1, sy + th / 2, self.th.good);
+                            canvas.set_hd(sx + tw - 2, sy + th / 2, self.th.good);
+                        } else {
+                            // 3 parallel shimmering anti-aliased laser beams (`aa_line_hd`)!
+                            let core = lerp_rgb(base_col, rgb(252, 254, 255), 0.40 + 0.20 * (self.t * 9.0).sin());
+                            canvas.radial_glow_hd(cx, cy, tw / 2, th / 2, base_col, 0.34);
+                            if horizontal {
+                                for o in [-1.5f32, 0.0, 1.5] {
+                                    canvas.aa_line_hd((sx + 2) as f32, cy as f32 + o, (sx + tw - 2) as f32, cy as f32 + o, if o == 0.0 { core } else { base_col }, 0.92);
+                                }
+                            } else {
+                                for o in [-2.0f32, 0.0, 2.0] {
+                                    canvas.aa_line_hd(cx as f32 + o, (sy + 1) as f32, cx as f32 + o, (sy + th - 1) as f32, if o == 0.0 { core } else { base_col }, 0.92);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Pass 2: Volumetric Wall-Occluded Security Vision Cones + Sweeping Laser Scanline!
+        let cone_col = rgb(232, 82, 96);
         for d in &self.drones {
-            let (dx0, dy0, _, _) = d.at_step(self.step_idx);
+            let (dx0, dy0, fx, fy) = d.at_step(self.step_idx);
             let r = d.range;
             for ty in (dy0 - r).max(0)..=(dy0 + r).min(GRID_H as i32 - 1) {
                 for tx in (dx0 - r).max(0)..=(dx0 + r).min(GRID_W as i32 - 1) {
                     if self.cell(tx, ty) != Cell::Wall && self.is_tile_seen_by_drone(d, tx, ty) {
                         let sx = gx0 + tx * tw;
                         let sy = gy0 + ty * th;
-                        for py in sy..(sy + th) {
-                            for px in sx..(sx + tw) {
-                                canvas.blend_px(px, py, cone_col, 0.28);
-                            }
-                        }
-                        canvas.stroke_rect_px(sx, sy, tw, th, scale_rgb(cone_col, 0.6));
+                        let dist = ((tx - dx0).abs() + (ty - dy0).abs()) as f32;
+                        let alpha = (0.34 - dist * 0.04).clamp(0.14, 0.34);
+                        canvas.fill_rect_alpha_hd(sx, sy, tw, th, cone_col, alpha);
+                        canvas.stroke_rect_hd(sx, sy, tw, th, scale_rgb(cone_col, 0.55));
                     }
                 }
             }
+            // Sweeping anti-aliased optic laser line radiating from drone
+            let dc_x = gx0 as f32 + (d.vis_x + 0.5) * tw as f32;
+            let dc_y = gy0 as f32 + (d.vis_y + 0.5) * th as f32;
+            let sweep = (self.t * 4.5).sin() * 0.38;
+            let end_x = dc_x + (fx as f32 * (d.range as f32 * 0.65) - fy as f32 * sweep * 1.4) * tw as f32;
+            let end_y = dc_y + (fy as f32 * (d.range as f32 * 0.65) + fx as f32 * sweep * 1.4) * th as f32;
+            canvas.aa_line_hd(dc_x, dc_y, end_x, end_y, rgb(252, 134, 142), 0.72);
         }
 
-        // Subtle label letters on plates & exit so they're unmistakable
+        // Crisp Plate & Exit labels
         for y in 0..GRID_H as i32 {
             for x in 0..GRID_W as i32 {
-                let cx = (gx0 + x * tw + tw / 2).max(0) as usize;
+                let cx = ((gx0 + x * tw + tw / 2) / 2).max(0) as usize;
                 let cr = ((gy0 + y * th + th / 2) / 2).max(0) as usize;
                 match self.cell(x, y) {
-                    Cell::Plate(0) => canvas.put_char(cx, cr, 'A', rgb(10, 18, 28), None, true),
-                    Cell::Plate(1) => canvas.put_char(cx, cr, 'B', rgb(18, 14, 10), None, true),
+                    Cell::Plate(0) => canvas.put_char(cx, cr, 'A', rgb(10, 20, 30), None, true),
+                    Cell::Plate(1) => canvas.put_char(cx, cr, 'B', rgb(20, 14, 8), None, true),
                     Cell::Exit => canvas.put_char(cx, cr, '◈', self.th.gold, None, true),
                     _ => {}
                 }
             }
         }
 
-        let sp_scale_x = (tw as f32 / 8.0).clamp(0.55, 1.5);
-        let sp_scale_y = (th as f32 / 7.5).clamp(0.55, 1.45);
-
-        // Pass 3: Render Ghost Clones with glowing trail dots!
+        // Pass 3: Glowing Translucent Time-Loop Ghost Clones + Anti-Aliased Path Trails!
         for c in &self.clones {
-            // Subtle breadcrumb trail of recorded path
+            let mut prev: Option<(f32, f32)> = None;
             for (i, &(rx, ry)) in c.path.iter().enumerate() {
+                let bx = gx0 as f32 + (rx as f32 + 0.5) * tw as f32;
+                let by = gy0 as f32 + (ry as f32 + 0.5) * th as f32;
+                if let Some((lx, ly)) = prev {
+                    let alpha = if i <= self.step_idx { 0.65 } else { 0.22 };
+                    canvas.aa_line_hd(lx, ly, bx, by, c.color, alpha);
+                }
                 if i <= self.step_idx {
-                    let bx = gx0 + rx * tw + tw / 2;
-                    let by = gy0 + ry * th + th / 2;
-                    canvas.set_px(bx, by, scale_rgb(c.color, 0.65));
+                    canvas.set_hd(bx as i32, by as i32, c.color);
+                }
+                prev = Some((bx, by));
+            }
+            let cx = gx0 as f32 + (c.vis_x + 0.5) * tw as f32;
+            let cy = gy0 as f32 + (c.vis_y + 0.5) * th as f32;
+            Self::draw_hd_operative(canvas, cx, cy, th as f32, false, Some(c.color), None, self.t);
+        }
+
+        // Pass 4: 32-bit HD Security Drones (`draw_hd_drone`)!
+        let drone_size = (th as f32 * 0.85).clamp(6.0, 11.0);
+        for d in &self.drones {
+            let dx = gx0 as f32 + (d.vis_x + 0.5) * tw as f32;
+            let dy = gy0 as f32 + (d.vis_y + 0.5) * th as f32;
+            draw_hd_drone(canvas, dx, dy, drone_size, self.t, rgb(248, 86, 102), None);
+        }
+
+        // Pass 5: 32-bit HD Player Stealth Operative!
+        let px_hd = gx0 as f32 + (self.vis_x + 0.5) * tw as f32;
+        let py_hd = gy0 as f32 + (self.vis_y + 0.5) * th as f32;
+        Self::draw_hd_operative(
+            canvas,
+            px_hd,
+            py_hd,
+            th as f32,
+            self.facing_left,
+            None,
+            if self.caught_flash > 0.15 { Some(self.th.bad) } else { None },
+            self.t,
+        );
+
+        // Pass 6: CRYSTAL-CLEAR LOOP TIMELINE SCRUBBER BAR beneath the lab floorplan!
+        let tl_row0 = stage.bot_row.saturating_sub(timeline_rows);
+        let tl_x_cell = (gx0 / 2).max(2) as usize;
+        let tl_w_cell = ((tot_w / 2).max(24) as usize).min(canvas.w.saturating_sub(tl_x_cell + 2));
+        if timeline_rows >= 3 && tl_w_cell >= 28 {
+            let tl_bg = lerp_rgb(self.th.bg2, self.th.panel, 0.72);
+            canvas.draw_panel(
+                tl_x_cell,
+                tl_row0,
+                tl_w_cell,
+                timeline_rows,
+                tl_bg,
+                self.th.border,
+                Some(("ХРОНОЛОГИЯ ПЕТЛИ", self.th.accent2)),
+                false,
+            );
+            let max_ticks = self
+                .clones
+                .iter()
+                .map(|c| c.path.len())
+                .max()
+                .unwrap_or(1)
+                .max(self.step_idx + 1)
+                .max(16);
+            let track_x_hd = ((tl_x_cell + 14) * 2) as i32;
+            let track_w_hd = ((tl_w_cell.saturating_sub(17)) * 2).max(16) as i32;
+            let playhead_x = track_x_hd + ((self.step_idx as f32 / max_ticks as f32).clamp(0.0, 1.0) * (track_w_hd - 1) as f32) as i32;
+
+            // Row 1 inside timeline: Current operative recording track
+            let r_you = tl_row0 + 1;
+            canvas.put_text(tl_x_cell + 2, r_you, &format!("ВЫ ({:>2}т)", self.step_idx), self.th.gold, Some(tl_bg), true);
+            let y_you = (r_you * 2) as i32;
+            canvas.fill_rect_hd(track_x_hd, y_you, track_w_hd, 2, rgb(18, 24, 36));
+            let rec_w = ((self.recording.len().saturating_sub(1) as f32 / max_ticks as f32).clamp(0.0, 1.0) * track_w_hd as f32) as i32;
+            if rec_w > 0 {
+                canvas.fill_rect_grad_h_hd(track_x_hd, y_you, rec_w, 2, rgb(96, 214, 168), self.th.gold);
+            }
+
+            // Row 2 inside timeline: Ghost clones duration tracks + plate-hold highlights!
+            let r_cl = tl_row0 + 2;
+            if r_cl < tl_row0 + timeline_rows - 1 {
+                let cl_lbl = format!("КЛОНЫ ({}/3)", self.clones.len());
+                canvas.put_text(tl_x_cell + 2, r_cl, &cl_lbl, rgb(148, 218, 246), Some(tl_bg), false);
+                let y_cl = (r_cl * 2) as i32;
+                canvas.fill_rect_hd(track_x_hd, y_cl, track_w_hd, 2, rgb(16, 20, 32));
+                for (ci, cl) in self.clones.iter().enumerate() {
+                    let cw_hd = ((cl.path.len() as f32 / max_ticks as f32).clamp(0.0, 1.0) * track_w_hd as f32) as i32;
+                    let sub_y = y_cl + (ci as i32 % 2);
+                    canvas.fill_rect_alpha_hd(track_x_hd, sub_y, cw_hd.max(2), 1, cl.color, 0.78);
+                    // Bright highlight ticks whenever this clone stands on Plate A or B!
+                    for (ti, &(cx_t, cy_t)) in cl.path.iter().enumerate() {
+                        if matches!(self.cell(cx_t, cy_t), Cell::Plate(_)) {
+                            let tx_hd = track_x_hd + ((ti as f32 / max_ticks as f32) * (track_w_hd - 1) as f32) as i32;
+                            canvas.set_hd(tx_hd, sub_y, rgb(252, 244, 168));
+                        }
+                    }
                 }
             }
-            let cx = gx0 + ((c.vis_x + 0.5) * tw as f32).round() as i32;
-            let cy = gy0 + ((c.vis_y + 0.5) * th as f32).round() as i32;
-            let g_pal: &[(char, Rgb)] = &[
-                ('C', c.color),
-                ('W', rgb(238, 246, 255)),
-                ('B', scale_rgb(c.color, 0.65)),
-                ('D', scale_rgb(c.color, 0.42)),
-            ];
-            blit_sprite_centered(
-                canvas,
-                OP_SPRITE,
-                g_pal,
-                cx,
-                cy,
-                sp_scale_x,
-                sp_scale_y,
-                false,
-                Some(OUTLINE_DARK),
-                None,
-            );
+            // Bright vertical playhead cursor across timeline tracks
+            canvas.fill_rect_hd(playhead_x, (r_you * 2) as i32, 2, ((timeline_rows.saturating_sub(2)) * 2).max(2) as i32, rgb(252, 250, 224));
         }
-
-        // Pass 4: Render Security Drones
-        let drone_pal: &[(char, Rgb)] = &[
-            ('R', rgb(224, 86, 98)),
-            ('G', rgb(92, 104, 124)),
-            ('W', rgb(252, 232, 168)),
-        ];
-        for d in &self.drones {
-            let (_, _, fx, _) = d.at_step(self.step_idx);
-            let dx = gx0 + ((d.vis_x + 0.5) * tw as f32).round() as i32;
-            let dy = gy0 + ((d.vis_y + 0.5) * th as f32).round() as i32;
-            blit_sprite_centered(
-                canvas,
-                DRONE_SPRITE,
-                drone_pal,
-                dx,
-                dy,
-                sp_scale_x,
-                sp_scale_y,
-                fx < 0,
-                Some(OUTLINE_DARK),
-                None,
-            );
-        }
-
-        // Pass 5: Render Player Operative Sprite
-        let px_s = gx0 + ((self.vis_x + 0.5) * tw as f32).round() as i32;
-        let py_s = gy0 + ((self.vis_y + 0.5) * th as f32).round() as i32;
-        let op_pal: &[(char, Rgb)] = &[
-            ('C', self.th.gold),
-            ('W', rgb(246, 248, 252)),
-            ('B', rgb(98, 212, 164)),
-            ('D', rgb(56, 76, 96)),
-        ];
-        blit_sprite_centered(
-            canvas,
-            OP_SPRITE,
-            op_pal,
-            px_s,
-            py_s,
-            sp_scale_x,
-            sp_scale_y,
-            self.facing_left,
-            Some(OUTLINE_DARK),
-            if self.caught_flash > 0.15 { Some(self.th.bad) } else { None },
-        );
 
         self.particles.render(canvas);
         self.popups.render(canvas);
@@ -957,25 +1093,25 @@ impl Game for ChronoDiffGame {
             draw_here_marker(
                 canvas,
                 &self.th,
-                px_s.clamp(4, canvas.w as i32 - 4) as usize,
-                ((py_s - th).max(6) / 2) as usize,
-                "ТЫ ЗДЕСЬ",
+                (px_hd as i32 / 2).clamp(4, (canvas.w as i32 - 4).max(4)) as usize,
+                ((py_hd as i32 - th).max(6) / 2) as usize,
+                "ОПЕРАТИВНИК",
                 pulse,
             );
             draw_start_card(
                 canvas,
                 &self.th,
                 "CHRONO-DIFF",
-                "Создавай временных клонов из прошлых шагов и взломай 6 секторов!",
+                "Создавай голограммы-клоны из прошлых шагов и взломай 6 секторов!",
                 &[
-                    ("A/B", rgb(104, 212, 242), "Кнопки открывают лазерные двери того же цвета"),
-                    ("◈", self.th.gold, "Золотой терминал — выход из сектора"),
-                    ("●", self.th.bad, "Конусы сканеров дронов — обходи или жди [E]"),
+                    ("A/B", rgb(104, 212, 242), "Плиты и кабели открывают лазерные шлюзы того же цвета"),
+                    ("◈", self.th.gold, "Золотой терминал — выход из лаборатории"),
+                    ("●", self.th.bad, "Конусы сканеров дронов — обходи или жди такт [E]"),
                 ],
                 &[
-                    ("←→↑↓ / WASD", "Сделать шаг (каждый шаг записывается)"),
+                    ("←→↑↓ / WASD", "Сделать шаг (каждый такт пишется в хронологию)"),
                     ("Space / Enter", "Откат времени + Клон повторяет твой маршрут!"),
-                    ("E / Z", "Пропустить 1 такт на месте · [X] Сброс петель"),
+                    ("E / Z · X", "[E] Ждать 1 такт · [X] Сброс всех петель"),
                 ],
                 self.t,
             );
@@ -995,7 +1131,7 @@ impl Game for ChronoDiffGame {
                     fmt_num(self.best)
                 ),
                 won,
-                Some((px_s, py_s)),
+                Some((px_hd as i32 / 2, py_hd as i32)),
                 self.t,
             );
         }
@@ -1006,12 +1142,12 @@ impl Game for ChronoDiffGame {
                 &self.th,
                 "ПРАВИЛА: CHRONO-DIFF",
                 &[
-                    "• Каждый твой шаг записывается в хронологию текущей петли.",
-                    "• Встань на кнопку [A] или [B] и нажми [Space] — время откатится,",
-                    "  а призрачный клон точно повторит твой путь и останется стоять на кнопке!",
-                    "• Пока клон держит кнопку, соответствующая лазерная дверь открыта.",
+                    "• Каждый твой шаг записывается в хронологию текущей временной петли.",
+                    "• Встань на плиту [A] или [B] и нажми [Space] — время откатится,",
+                    "  а голограмма-клон точно повторит твой маршрут и удержит лазер открытым!",
+                    "• На шкале внизу видно длительность каждого клона и моменты нажатия плит.",
                     "• Нажми [E], чтобы переждать 1 такт в укрытии, пока дрон отвернётся.",
-                    "• Нажми [X], чтобы бесплатно очистить всех клонов и начать сектор заново.",
+                    "• Нажми [X], чтобы бесплатно очистить клонов и начать сектор с чистого листа.",
                 ],
             );
         }

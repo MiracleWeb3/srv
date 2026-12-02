@@ -46,7 +46,7 @@ func run(args []string) (int, error) {
 	case "panel":
 		return 0, panel.RunCLI(args)
 	case "update":
-		return 0, updater.RunManual(os.Stdout)
+		return 0, updater.RunCLI(args, os.Stdout)
 	case "join":
 		return 0, nodeclient.Join(args, config.DefaultPath(), os.Stdout)
 	case "access":
@@ -197,7 +197,7 @@ func run(args []string) (int, error) {
 		}
 		return ui.Run(c, path, false)
 	case "--help", "-h":
-		fmt.Println("srv [start] [-- command ...] · panel [--listen 127.0.0.1:0] · add-server [user@]host[:port] · init · join <link> [--alias name] · access [ui|--web|list|add|set|pause|resume|kick|rotate|rm] · session list|create|rename|attach|kill · web [setup|pair|ls|new|rename|attach|close] · deploy-web HOST · deploy-node HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
+		fmt.Println("srv [start] [-- command ...] · update [--all|--desktop|--cli|--check] · panel [--listen 127.0.0.1:0] · add-server [user@]host[:port] · init · join <link> [--alias name] · access [ui|--web|list|add|set|pause|resume|kick|rotate|rm] · session list|create|rename|attach|kill · web [setup|pair|ls|new|rename|attach|close] · deploy-web HOST · deploy-node HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
 		return 0, nil
 	}
 	return 1, errors.New("usage: srv [start]")

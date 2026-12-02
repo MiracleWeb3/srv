@@ -1,82 +1,53 @@
-//! Tower Climb — Tall 8-floor illuminated treasure tower filling 80% of screen height,
-//! 3 wide doors per floor with pixel-art treasure chests vs iron trap spikes,
-//! animated climber indicator, and floor multipliers ×1.45 .. ×22.0.
+//! Tower Climb — 32-bit shaded medieval/cyber stone tower with beveled brick tiers,
+//! glowing wall torch sconces, `draw_hd_icon` ("chest" | "diamond" | "skull") inside arched doors,
+//! HD knight climber, and 3 difficulty levels (Лёгкий / Средний / Хардкор).
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::sprite::{blit_sprite_centered, ParticlePool, PopupManager, OUTLINE_DARK};
+use crate::engine::hd::{draw_hd_gladiator, draw_hd_icon, HD_OUTLINE};
+use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_start_card, draw_top_stats,
     draw_turn_banner, ActionBtn,
 };
-use crate::engine::{lerp_rgb, rgb, scale_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
+use crate::engine::{lerp_rgb, rgb, scale_rgb, theme_index_by_key, Game, Rng, Theme, THEMES};
 use crate::games::crypto::{
-    clamp_bet, clear_calm_stage, fmt_rub, fmt_signed_rub, step_bet, StageRect, BET_STEPS,
-    COL_CYAN_HI, COL_EMERALD_HI, COL_GOLD_HI, COL_GOLD_LO, COL_GOLD_MID, COL_RUBY_HI,
-    COL_RUBY_MID, COL_SILVER_HI, COL_SILVER_LO, COL_SILVER_MID, START_BANK,
+    clamp_bet, clear_calm_stage, draw_bevel_tile_hd, fmt_rub, fmt_signed_rub, step_bet, StageRect,
+    BET_STEPS, COL_CYAN_HI, COL_EMERALD_HI, COL_GOLD_HI, COL_GOLD_LO, COL_GOLD_MID, COL_RUBY_HI,
+    COL_RUBY_MID, COL_SILVER_HI, COL_SILVER_MID, START_BANK,
 };
 use crate::term::Key;
 
 const FLOORS: usize = 8;
-const DOORS: usize = 3;
-const FLOOR_MULTS: [f64; FLOORS] = [1.45, 2.15, 3.20, 4.75, 7.05, 10.5, 15.5, 22.0];
+const MAX_DOORS: usize = 4;
 
-// 10×8 Golden Treasure Chest
-const CHEST_SPRITE: &[&str] = &[
-    "..GGGGGG..",
-    ".GYYYYYYG.",
-    "GGGGGGGGGG",
-    "GOOGWWGOOG",
-    "GOOGGGGOOG",
-    "GDDDDDDDDG",
-    ".GDDDDDDG.",
-    "..GGGGGG..",
-];
+#[derive(Clone, Copy)]
+struct Difficulty {
+    name: &'static str,
+    doors: usize,
+    traps: usize,
+    mults: [f64; FLOORS],
+}
 
-const CHEST_PAL: &[(char, Rgb)] = &[
-    ('Y', COL_GOLD_HI),
-    ('G', COL_GOLD_MID),
-    ('W', rgb(252, 250, 238)),
-    ('O', rgb(156, 94, 42)),
-    ('D', rgb(104, 58, 28)),
-];
-
-// 10×8 Crimson Iron Spike Trap
-const TRAP_SPRITE: &[&str] = &[
-    ".R..RR..R.",
-    ".R..RR..R.",
-    "SRS.RR.SRS",
-    "SRSSRRSSRS",
-    "SSSSSSSSSS",
-    "DDDDDDDDDD",
-    "DDDDDDDDDD",
-    ".DDDDDDDD.",
-];
-
-const TRAP_PAL: &[(char, Rgb)] = &[
-    ('R', COL_RUBY_HI),
-    ('S', COL_SILVER_HI),
-    ('D', COL_SILVER_LO),
-];
-
-// 7×9 Illuminated Adventurer Climber
-const CLIMBER_SPRITE: &[&str] = &[
-    "..GGG..",
-    ".GWWWG.",
-    "..WWW..",
-    ".CCCCC.",
-    "CCCGCCC",
-    ".CCCCC.",
-    "..C.C..",
-    ".CC.CC.",
-    ".OO.OO.",
-];
-
-const CLIMBER_PAL: &[(char, Rgb)] = &[
-    ('G', COL_GOLD_HI),
-    ('W', rgb(246, 222, 194)),
-    ('C', COL_CYAN_HI),
-    ('O', rgb(156, 96, 48)),
+const DIFFS: [Difficulty; 3] = [
+    Difficulty {
+        name: "Лёгкий",
+        doors: 4,
+        traps: 1,
+        mults: [1.28, 1.68, 2.22, 2.95, 3.90, 5.20, 7.00, 9.60],
+    },
+    Difficulty {
+        name: "Средний",
+        doors: 3,
+        traps: 1,
+        mults: [1.45, 2.15, 3.20, 4.75, 7.05, 10.5, 15.5, 22.0],
+    },
+    Difficulty {
+        name: "Хардкор",
+        doors: 3,
+        traps: 2,
+        mults: [2.85, 8.20, 23.5, 65.0, 145.0, 240.0, 325.0, 420.0],
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,13 +71,14 @@ pub struct TowerClimb {
     best: i64,
     bet: i64,
     bet_locked: bool,
+    diff_idx: usize,
 
-    // For each floor 0..8: which door (0..3) is the trap
-    trap_door: [usize; FLOORS],
+    // For each floor 0..8 and door 0..4: true = trap (skull)
+    traps: [[bool; MAX_DOORS]; FLOORS],
     opened_door: [Option<usize>; FLOORS],
-    cur_floor: usize, // 0..8
-    sel_door: usize,  // 0..3
-    climber_y_f: f32, // smoothly animates toward cur_floor
+    cur_floor: usize,
+    sel_door: usize,
+    climber_y_f: f32,
     state: ClimbState,
     last_payout: i64,
 
@@ -130,7 +102,8 @@ impl TowerClimb {
             best: START_BANK,
             bet: 100,
             bet_locked: false,
-            trap_door: [0; FLOORS],
+            diff_idx: 1, // Средний default
+            traps: [[false; MAX_DOORS]; FLOORS],
             opened_door: [None; FLOORS],
             cur_floor: 0,
             sel_door: 1,
@@ -146,13 +119,23 @@ impl TowerClimb {
         g
     }
 
+    fn diff(&self) -> Difficulty {
+        DIFFS[self.diff_idx]
+    }
+
     fn reset_tower(&mut self) {
+        let d_cfg = self.diff();
         for f in 0..FLOORS {
-            self.trap_door[f] = self.rng.range_usize(0, DOORS);
+            self.traps[f] = [false; MAX_DOORS];
+            let mut order = [0usize, 1, 2, 3];
+            self.rng.shuffle(&mut order[..d_cfg.doors]);
+            for &idx in order.iter().take(d_cfg.traps) {
+                self.traps[f][idx] = true;
+            }
             self.opened_door[f] = None;
         }
         self.cur_floor = 0;
-        self.sel_door = 1;
+        self.sel_door = (d_cfg.doors / 2).min(d_cfg.doors - 1);
         self.climber_y_f = 0.0;
         self.state = ClimbState::Climbing;
         self.bet_locked = false;
@@ -164,7 +147,7 @@ impl TowerClimb {
         if self.cur_floor == 0 {
             1.0
         } else {
-            FLOOR_MULTS[(self.cur_floor - 1).min(FLOORS - 1)]
+            self.diff().mults[(self.cur_floor - 1).min(FLOORS - 1)]
         }
     }
 
@@ -187,24 +170,24 @@ impl TowerClimb {
         }
 
         let f = self.cur_floor;
-        let d = self.sel_door;
+        let d = self.sel_door.min(self.diff().doors - 1);
         self.opened_door[f] = Some(d);
 
         let st = StageRect::compute(self.w, self.h, 2);
         let floor_frac = 1.0 - (f as f32 + 0.5) / FLOORS as f32;
-        let fx = st.cx_px() as f32 + (d as f32 - 1.0) * (st.pw as f32 * 0.16);
+        let fx = st.cx_px() as f32 + (d as f32 - (self.diff().doors as f32 - 1.0) * 0.5) * (st.pw as f32 * 0.14);
         let fy = st.py0 as f32 + 4.0 + floor_frac * (st.ph as f32 - 8.0);
 
-        if d == self.trap_door[f] {
+        if self.traps[f][d] {
             self.state = ClimbState::Trapped;
             self.shake_t = 0.36;
             self.bet = clamp_bet(self.bet, self.bank);
             sfx.play(SfxKind::Crash);
-            self.particles.burst(&mut self.rng, fx, fy, 42, 54.0, COL_RUBY_HI, COL_GOLD_HI, 22.0);
+            self.particles.burst(&mut self.rng, fx, fy, 44, 56.0, COL_RUBY_HI, COL_GOLD_HI, 22.0);
             self.popups.push(
                 (st.x0 + st.w / 2) as f32,
                 (fy / 2.0).max(3.0),
-                format!("ЛОВУШКА! -{}", fmt_rub(self.bet)),
+                format!("ЧЕРЕП! ЛОВУШКА -{}", fmt_rub(self.bet)),
                 self.th.bg,
                 self.th.bad,
             );
@@ -213,17 +196,17 @@ impl TowerClimb {
             let m = self.current_mult();
             let pot = (self.bet as f64 * m).round() as i64;
             sfx.play(SfxKind::Coin);
-            self.particles.burst(&mut self.rng, fx, fy, 24, 38.0, COL_GOLD_HI, COL_EMERALD_HI, 16.0);
+            let burst_col = if f >= 5 { COL_CYAN_HI } else { COL_GOLD_HI };
+            self.particles.burst(&mut self.rng, fx, fy, 26, 40.0, burst_col, COL_EMERALD_HI, 16.0);
             self.popups.push(
                 (st.x0 + st.w / 2) as f32,
                 (fy / 2.0).max(3.0),
                 format!("ЭТАЖ {} · ×{:.2} ({})", self.cur_floor, m, fmt_rub(pot)),
                 self.th.bg,
-                self.th.gold,
+                if f >= 5 { COL_CYAN_HI } else { self.th.gold },
             );
 
             if self.cur_floor >= FLOORS {
-                // Summit victory!
                 self.bank += pot;
                 if self.bank > self.best {
                     self.best = self.bank;
@@ -231,7 +214,7 @@ impl TowerClimb {
                 self.last_payout = pot;
                 self.state = ClimbState::SummitWin;
                 sfx.play(SfxKind::Win);
-                self.particles.burst(&mut self.rng, st.cx_px() as f32, st.py0 as f32 + 10.0, 52, 64.0, COL_GOLD_HI, COL_EMERALD_HI, 20.0);
+                self.particles.burst(&mut self.rng, st.cx_px() as f32, st.py0 as f32 + 10.0, 54, 66.0, COL_GOLD_HI, COL_EMERALD_HI, 20.0);
             }
         }
     }
@@ -250,7 +233,7 @@ impl TowerClimb {
         self.state = ClimbState::CashedOut;
         sfx.play(SfxKind::Win);
         let st = StageRect::compute(self.w, self.h, 2);
-        self.particles.burst(&mut self.rng, st.cx_px() as f32, st.cy_px() as f32, 34, 48.0, COL_GOLD_HI, COL_EMERALD_HI, 18.0);
+        self.particles.burst(&mut self.rng, st.cx_px() as f32, st.cy_px() as f32, 36, 48.0, COL_GOLD_HI, COL_EMERALD_HI, 18.0);
         self.popups.push(
             (st.x0 + st.w / 2) as f32,
             (st.y0 + 5) as f32,
@@ -265,6 +248,24 @@ impl TowerClimb {
         self.bet = 100;
         self.reset_tower();
         sfx.play(SfxKind::Coin);
+    }
+
+    /// Wall-mounted glowing torch sconce with iron bracket + flickering volumetric firelight!
+    fn draw_torch_hd(&self, canvas: &mut PixelCanvas, hx: i32, hy: i32, dir: f32, seed: f32) {
+        let fl = 0.72 + 0.28 * (self.t * 11.5 + seed).sin();
+        let fx = hx as f32 + dir * 5.0;
+        let fy = hy as f32 - 1.5;
+        canvas.radial_glow_hd(fx as i32, fy as i32, (22.0 * fl) as i32, (10.0 * fl) as i32, rgb(252, 146, 52), 0.36 * fl);
+        // Wrought-iron sconce bracket
+        canvas.fill_capsule_hd(hx as f32, hy as f32 + 1.5, fx, hy as f32 + 0.5, 0.85, rgb(124, 132, 152), rgb(44, 48, 62), Some(HD_OUTLINE));
+        // Multi-layer flame polygon
+        let outer = [
+            (fx - 2.6, fy + 1.5),
+            (fx + (self.t * 14.0 + seed).sin() * 1.1, fy - 3.6 * fl),
+            (fx + 2.6, fy + 1.5),
+        ];
+        canvas.fill_poly_grad_hd(&outer, COL_GOLD_HI, rgb(236, 86, 42), None);
+        canvas.set_hd(fx as i32, fy as i32, rgb(255, 254, 236));
     }
 }
 
@@ -323,29 +324,39 @@ impl Game for TowerClimb {
             return;
         }
 
+        let doors = self.diff().doors;
+        let can_cfg = !self.bet_locked || self.state != ClimbState::Climbing;
+
         match key {
             Key::Left => {
-                self.sel_door = (self.sel_door + DOORS - 1) % DOORS;
+                self.sel_door = (self.sel_door + doors - 1) % doors;
                 sfx.play(SfxKind::Select);
             }
             Key::Right => {
-                self.sel_door = (self.sel_door + 1) % DOORS;
+                self.sel_door = (self.sel_door + 1) % doors;
                 sfx.play(SfxKind::Select);
             }
-            Key::Digit(d) if (1..=3).contains(&d) => {
+            Key::Digit(d) if (1..=(doors as u8)).contains(&d) => {
                 self.sel_door = (d - 1) as usize;
                 sfx.play(SfxKind::Select);
             }
             Key::Up => {
-                if !self.bet_locked || self.state != ClimbState::Climbing {
+                if can_cfg {
                     self.bet = step_bet(self.bet, 1, self.bank);
                     sfx.play(SfxKind::Chip);
                 }
             }
             Key::Down => {
-                if !self.bet_locked || self.state != ClimbState::Climbing {
+                if can_cfg {
                     self.bet = step_bet(self.bet, -1, self.bank);
                     sfx.play(SfxKind::Chip);
+                }
+            }
+            Key::Action | Key::Tab => {
+                if can_cfg {
+                    self.diff_idx = (self.diff_idx + 1) % DIFFS.len();
+                    self.reset_tower();
+                    sfx.play(SfxKind::Select);
                 }
             }
             Key::Space | Key::Enter => self.open_door(sfx),
@@ -368,6 +379,7 @@ impl Game for TowerClimb {
     fn render(&self, canvas: &mut PixelCanvas) {
         clear_calm_stage(canvas, &self.th);
 
+        let d_cfg = self.diff();
         let broke = !self.bet_locked && self.bank < BET_STEPS[0];
         let cur_m = self.current_mult();
         let cur_pot = (self.bet as f64 * cur_m).round() as i64;
@@ -375,28 +387,29 @@ impl Game for TowerClimb {
         draw_top_stats(
             canvas,
             &self.th,
-            "TOWER CLIMB · 8 ЭТАЖЕЙ",
+            "TOWER CLIMB · БАШНЯ HD",
             &[
                 ("Банк:", fmt_rub(self.bank), self.th.gold),
                 ("Ставка:", fmt_rub(self.bet), self.th.accent2),
-                ("Этаж:", format!("{}/8", self.cur_floor), self.th.accent),
+                ("Сложность:", d_cfg.name.to_string(), self.th.accent),
+                ("Этаж:", format!("{}/8", self.cur_floor), self.th.gold),
                 ("Рекорд:", fmt_rub(self.best), self.th.good),
             ],
             None,
         );
 
         let (b_txt, b_col) = if !self.started {
-            ("ПОДНИМАЙСЯ ПО 8 ЭТАЖАМ БАШНИ — 2 СУНДУКА И 1 ЛОВУШКА НА ЭТАЖЕ!", self.th.gold)
+            ("КАМЕННАЯ КИБЕР-БАШНЯ: ОТКРЫВАЙ СУНДУКИ И АЛМАЗЫ, ОБХОДИ ЧЕРЕПА!", self.th.gold)
         } else if broke {
             ("БАНК ПУСТ — НАЖМИ [R] ДЛЯ НОВЫХ 1 000 ₽!", self.th.warn)
         } else {
             match self.state {
                 ClimbState::Climbing if self.cur_floor == 0 => (
-                    "ВЫБЕРИ ДВЕРЬ [←/→/1-3] И ОТКРОЙ [SPACE] · [↑/↓] СТАВКА",
+                    "ВЫБЕРИ ДВЕРЬ [←/→ / 1-4] · [SPACE] ОТКРЫТЬ · [Z / TAB] СЛОЖНОСТЬ · [↑/↓] СТАВКА",
                     self.th.accent,
                 ),
                 ClimbState::Climbing => (
-                    "СУНДУК ОТКРЫТ! ИДИ ВЫШЕ [SPACE] ИЛИ ЗАБИРАЙ КУШ [X]!",
+                    "КЛАД НАЙДЕН! ПОДНИМАЙСЯ ВЫШЕ [SPACE] ИЛИ ЗАБИРАЙ КУШ [X]!",
                     self.th.good,
                 ),
                 ClimbState::CashedOut => (
@@ -404,11 +417,11 @@ impl Game for TowerClimb {
                     self.th.good,
                 ),
                 ClimbState::SummitWin => (
-                    "ВЕРШИНА ПОКОРЕНА! ×22.0 ГРАНД-ДЖЕКПОТ БАШНИ!",
+                    "ВЕРШИНА БАШНИ ПОКОРЕНА! ГРАНД-ДЖЕКПОТ В КАЗНЕ!",
                     self.th.gold,
                 ),
                 ClimbState::Trapped => (
-                    "ШИПЫ! ТЫ ПОПАЛ В ЛОВУШКУ — ЖМИ [SPACE] ДЛЯ НОВОЙ ПОПЫТКИ",
+                    "ЧЕРЕП! ЛОВУШКА СРАБОТАЛА — ЖМИ [SPACE] ДЛЯ НОВОЙ ПОПЫТКИ",
                     self.th.bad,
                 ),
             }
@@ -416,171 +429,246 @@ impl Game for TowerClimb {
         draw_turn_banner(canvas, &self.th, 1, b_txt, b_col);
 
         let st = StageRect::compute(canvas.w, canvas.h, 2);
-        let shake_x = if self.shake_t > 0.0 {
-            ((self.t * 76.0).sin() * 2.5 * (self.shake_t / 0.36)).round() as i32
+        let shake_hx = if self.shake_t > 0.0 {
+            ((self.t * 76.0).sin() * 5.0 * (self.shake_t / 0.36)).round() as i32
         } else {
             0
         };
 
-        // Compute tower dimensions filling ~82% of stage height!
-        let crown_h_px = if st.ph >= 64 { 6 } else { 2 };
-        let avail_ph = (st.ph - crown_h_px - 2).max(16);
-        let floor_ph = (avail_ph / FLOORS as i32).max(4);
-        let tower_ph = floor_ph * FLOORS as i32;
-        let tower_y0 = st.py0 + crown_h_px + (avail_ph - tower_ph) / 2;
+        // 1. MOODY NIGHT CASTLE SKY BACKDROP + FAINT STARS
+        canvas.fill_rect_grad_v_hd(st.hx0(), st.hy0(), st.hdw(), st.hdh(), rgb(10, 12, 24), rgb(20, 22, 36));
+        for i in 0..32 {
+            let sx = st.hx0() + ((i * 79 + 19) % st.hdw().max(1));
+            let sy = st.hy0() + ((i * 37 + 7) % (st.hdh() * 65 / 100).max(4));
+            let tw = 0.4 + 0.6 * (self.t * 2.1 + i as f32).sin().abs();
+            canvas.set_hd(sx, sy, scale_rgb(rgb(186, 206, 242), tw));
+        }
 
-        let door_gap = if st.pw >= 120 { 4 } else { 2 };
-        let door_w = (((st.pw - 34) / 3).min(floor_ph * 3 + 12)).clamp(10, 32);
-        let tower_pw = door_w * 3 + door_gap * 4;
-        let tower_x0 = st.cx_px() - tower_pw / 2 + shake_x;
+        // 2. COMPUTE TOWER GEOMETRY IN HD SPACE!
+        let crown_h = if st.hdh() >= 64 { 6 } else { 3 };
+        let avail_h = (st.hdh() - crown_h - 3).max(24);
+        let floor_h = (avail_h / FLOORS as i32).max(5);
+        let tower_h = floor_h * FLOORS as i32;
+        let tower_hy0 = st.hy0() + crown_h + (avail_h - tower_h) / 2;
 
-        // Stone tower architectural body + battlements crown!
-        let stone_dark = rgb(24, 26, 35);
-        let stone_mid = rgb(36, 39, 52);
-        canvas.fill_rect_grad_v(tower_x0 - 2, tower_y0, tower_pw + 4, tower_ph + 2, stone_mid, stone_dark);
-        canvas.stroke_rect_px(tower_x0 - 2, tower_y0, tower_pw + 4, tower_ph + 2, COL_GOLD_LO);
+        let doors = d_cfg.doors;
+        let door_gap = if st.hdw() >= 220 { 8 } else { 4 };
+        let wall_pad = if st.hdw() >= 220 { 16 } else { 8 };
+        let max_door_w = ((st.hdw() - 108 - wall_pad * 2 - door_gap * (doors as i32 + 1)) / doors as i32).max(16);
+        let door_w = max_door_w.min(floor_h * 5 + 22).clamp(16, 62);
+        let tower_hdw = door_w * doors as i32 + door_gap * (doors as i32 + 1) + wall_pad * 2;
+        let tower_hx0 = st.hcx() - tower_hdw / 2 + shake_hx;
 
-        // Battlements crown above Floor 8
-        if crown_h_px >= 4 {
-            let merlon_w = (tower_pw / 9).max(3);
-            let mut mx = tower_x0 - 2;
-            while mx + merlon_w <= tower_x0 + tower_pw + 2 {
-                canvas.fill_rect_px(mx, tower_y0 - 4, merlon_w, 4, stone_mid);
-                canvas.stroke_rect_px(mx, tower_y0 - 4, merlon_w, 4, COL_GOLD_MID);
+        // 3. 32-BIT SHADED MEDIEVAL / CYBER STONE TOWER WITH BEVELED BRICK TIERS!
+        canvas.fill_rect_grad_v_hd(tower_hx0, tower_hy0, tower_hdw, tower_h + 2, rgb(42, 46, 62), rgb(22, 24, 34));
+
+        // Castle battlements crown (beveled stone merlons with golden cyber inlays!)
+        if crown_h >= 4 {
+            let merlon_w = (tower_hdw / 9).max(8);
+            let mut mx = tower_hx0;
+            while mx + merlon_w <= tower_hx0 + tower_hdw + 2 {
+                draw_bevel_tile_hd(
+                    canvas,
+                    mx,
+                    tower_hy0 - 5,
+                    merlon_w,
+                    5,
+                    rgb(64, 70, 92),
+                    rgb(34, 38, 52),
+                    rgb(108, 118, 146),
+                    rgb(14, 16, 24),
+                    Some(HD_OUTLINE),
+                );
+                canvas.fill_rect_hd(mx + 2, tower_hy0 - 3, (merlon_w - 4).max(2), 1, COL_GOLD_MID);
                 mx += merlon_w * 2;
             }
         }
 
-        let reveal_all = self.state != ClimbState::Climbing;
-        let icon_sc = (((floor_ph - 2) as f32 / 8.5).min((door_w - 4) as f32 / 10.5)).clamp(0.45, 1.4);
-
-        // Draw all 8 floors from bottom (0) to top (7)
+        // Beveled stone masonry bricks along left & right tower walls!
         for f in 0..FLOORS {
-            let fy = tower_y0 + ((FLOORS - 1 - f) as i32) * floor_ph;
+            let fy = tower_hy0 + ((FLOORS - 1 - f) as i32) * floor_h;
+            let brick_h = (floor_h / 2).max(3);
+            for row_b in 0..2 {
+                let by = fy + row_b * brick_h;
+                let bh = brick_h.min(fy + floor_h - by).max(2);
+                let stagger = if (f + row_b as usize) % 2 == 0 { 0 } else { 2 };
+                // Left wall stone block
+                draw_bevel_tile_hd(
+                    canvas,
+                    tower_hx0 + 1,
+                    by,
+                    (wall_pad - 2 - stagger).max(4),
+                    bh,
+                    rgb(58, 64, 84),
+                    rgb(32, 36, 48),
+                    rgb(94, 104, 132),
+                    rgb(14, 16, 24),
+                    Some(HD_OUTLINE),
+                );
+                // Right wall stone block
+                draw_bevel_tile_hd(
+                    canvas,
+                    tower_hx0 + tower_hdw - wall_pad + 1 + stagger,
+                    by,
+                    (wall_pad - 2 - stagger).max(4),
+                    bh,
+                    rgb(58, 64, 84),
+                    rgb(32, 36, 48),
+                    rgb(94, 104, 132),
+                    rgb(14, 16, 24),
+                    Some(HD_OUTLINE),
+                );
+            }
+        }
+
+        // Outer metallic gold-bronze tower frame
+        canvas.stroke_rect_hd(tower_hx0, tower_hy0, tower_hdw, tower_h + 2, COL_GOLD_LO);
+
+        // 4. GLOWING TORCH SCONCES ALONG BOTH TOWER WALLS!
+        for f in (1..FLOORS).step_by(2) {
+            let fy = tower_hy0 + ((FLOORS - 1 - f) as i32) * floor_h + floor_h / 2;
+            self.draw_torch_hd(canvas, tower_hx0, fy, -1.0, f as f32 * 1.7);
+            self.draw_torch_hd(canvas, tower_hx0 + tower_hdw, fy, 1.0, f as f32 * 2.3 + 1.0);
+        }
+
+        let reveal_all = self.state != ClimbState::Climbing;
+        let icon_r = ((floor_h as f32 * 0.42).min(door_w as f32 * 0.22)).clamp(3.0, 8.0);
+        let doors_hx0 = tower_hx0 + wall_pad;
+
+        // 5. DRAW ALL 8 FLOORS, MULTIPLIER RAILS & ARCHED HD DOORS!
+        for f in 0..FLOORS {
+            let fy = tower_hy0 + ((FLOORS - 1 - f) as i32) * floor_h;
             let is_active = self.state == ClimbState::Climbing && f == self.cur_floor;
             let is_cleared = f < self.cur_floor;
 
-            // Subtle floor ledge divider
-            canvas.fill_rect_px(tower_x0, fy + floor_ph - 1, tower_pw, 1, if is_active { COL_GOLD_MID } else { self.th.border });
+            // Floor stone ledge trim (glows cyber-gold on active floor!)
+            let ledge_c = if is_active {
+                COL_GOLD_HI
+            } else if is_cleared {
+                COL_EMERALD_HI
+            } else {
+                rgb(66, 74, 96)
+            };
+            canvas.fill_rect_hd(tower_hx0 + wall_pad, fy + floor_h - 1, tower_hdw - wall_pad * 2, 1, ledge_c);
 
-            // Left Multiplier Rail + Right Payout Rail!
-            let mid_r = ((fy + floor_ph / 2) / 2).clamp(st.y0 as i32, (st.y0 + st.h - 1) as i32) as usize;
-            let m_val = FLOOR_MULTS[f];
-            let m_txt = format!("Э{} ×{:.2}", f + 1, m_val);
+            // Left Multiplier Rail & Right Payout Rail
+            let mid_r = ((fy + floor_h / 2) / 2).clamp(st.y0 as i32, (st.y0 + st.h - 1) as i32) as usize;
+            let m_val = d_cfg.mults[f];
+            let m_txt = if m_val >= 100.0 {
+                format!("Э{} ×{:.0}", f + 1, m_val)
+            } else {
+                format!("Э{} ×{:.2}", f + 1, m_val)
+            };
             let m_col = if is_active {
-                self.th.gold
+                COL_GOLD_HI
             } else if is_cleared {
                 self.th.good
             } else {
                 self.th.muted
             };
-            let left_rail_x = (tower_x0 - 3 - m_txt.chars().count() as i32).max(st.x0 as i32) as usize;
-            if left_rail_x + m_txt.chars().count() < (tower_x0 - 2).max(0) as usize {
-                canvas.put_text(left_rail_x, mid_r, &m_txt, m_col, None, is_active || is_cleared);
+            let left_cell_edge = (tower_hx0 / 2).max(st.x0 as i32 + 2) as usize;
+            let l_x = left_cell_edge.saturating_sub(m_txt.chars().count() + 4).max(st.x0);
+            if l_x + m_txt.chars().count() + 2 <= left_cell_edge {
+                canvas.put_text(l_x, mid_r, &m_txt, m_col, None, is_active || is_cleared);
             }
 
             let pot_f = (self.bet as f64 * m_val).round() as i64;
             let p_txt = fmt_rub(pot_f);
-            let right_rail_x = (tower_x0 + tower_pw + 4) as usize;
+            let right_rail_x = ((tower_hx0 + tower_hdw) / 2 + 5) as usize;
             if right_rail_x + p_txt.chars().count() < st.x0 + st.w {
                 canvas.put_text(right_rail_x, mid_r, &p_txt, m_col, None, is_active);
             }
 
-            // 3 wide doors on this floor
-            for d in 0..DOORS {
-                let dx = tower_x0 + door_gap + (d as i32) * (door_w + door_gap);
+            for d in 0..doors {
+                let dx = doors_hx0 + door_gap + (d as i32) * (door_w + door_gap);
                 let dy = fy + 1;
-                let dh = (floor_ph - 2).max(3);
+                let dh = (floor_h - 2).max(4);
+                let dcx = dx + door_w / 2;
+                let dcy = dy + dh / 2;
                 let is_sel = is_active && d == self.sel_door;
                 let was_picked = self.opened_door[f] == Some(d);
-                let is_trap = self.trap_door[f] == d;
+                let is_trap = self.traps[f][d];
                 let show_contents = was_picked || (reveal_all && f >= self.cur_floor) || is_cleared;
 
                 if show_contents {
                     let dim = !was_picked;
-                    let bg = if is_trap {
+                    let (top_c, bot_c, bdr) = if is_trap {
                         if was_picked {
-                            lerp_rgb(self.th.panel, self.th.bad, 0.45)
+                            (rgb(112, 28, 38), rgb(48, 14, 22), COL_RUBY_HI)
                         } else {
-                            lerp_rgb(stone_dark, self.th.bad, 0.14)
+                            (rgb(36, 18, 26), rgb(20, 12, 18), scale_rgb(self.th.bad, 0.48))
                         }
                     } else if was_picked {
-                        lerp_rgb(self.th.panel, COL_GOLD_MID, 0.28)
+                        if f >= 5 {
+                            (rgb(28, 66, 86), rgb(16, 36, 52), COL_CYAN_HI)
+                        } else {
+                            (rgb(74, 56, 26), rgb(38, 28, 14), COL_GOLD_HI)
+                        }
                     } else {
-                        lerp_rgb(stone_dark, self.th.good, 0.10)
+                        (rgb(22, 34, 30), rgb(14, 22, 22), scale_rgb(self.th.good, 0.42))
                     };
-                    let bdr = if is_trap {
-                        if was_picked { self.th.bad } else { scale_rgb(self.th.bad, 0.48) }
-                    } else if was_picked {
-                        COL_GOLD_HI
-                    } else {
-                        scale_rgb(self.th.good, 0.45)
-                    };
-                    canvas.fill_rect_px(dx, dy, door_w, dh, bg);
-                    canvas.stroke_rect_px(dx, dy, door_w, dh, bdr);
+                    draw_bevel_tile_hd(canvas, dx, dy, door_w, dh, top_c, bot_c, rgb(10, 12, 18), lerp_rgb(top_c, COL_SILVER_HI, 0.16), Some(bdr));
 
-                    let cx = dx + door_w / 2;
-                    let cy = dy + dh / 2;
-                    let flash = if dim {
-                        Some(if is_trap { scale_rgb(COL_RUBY_MID, 0.52) } else { scale_rgb(COL_GOLD_LO, 0.65) })
-                    } else {
-                        None
-                    };
                     if dh >= 5 {
+                        let ir = if dim { (icon_r * 0.80).max(3.0) } else { icon_r };
                         if is_trap {
-                            blit_sprite_centered(canvas, TRAP_SPRITE, TRAP_PAL, cx, cy, icon_sc, icon_sc, false, Some(OUTLINE_DARK), flash);
+                            canvas.radial_glow_hd(dcx, dcy, door_w / 2, dh / 2, COL_RUBY_MID, if dim { 0.16 } else { 0.50 });
+                            draw_hd_icon(canvas, dcx, dcy, ir, "skull", self.t);
+                        } else if f >= 5 {
+                            canvas.radial_glow_hd(dcx, dcy, door_w / 2, dh / 2, COL_CYAN_HI, if dim { 0.14 } else { 0.42 });
+                            draw_hd_icon(canvas, dcx, dcy, ir, "diamond", self.t);
                         } else {
-                            blit_sprite_centered(canvas, CHEST_SPRITE, CHEST_PAL, cx, cy, icon_sc, icon_sc, false, Some(OUTLINE_DARK), flash);
+                            canvas.radial_glow_hd(dcx, dcy, door_w / 2, dh / 2, COL_GOLD_HI, if dim { 0.14 } else { 0.38 });
+                            draw_hd_icon(canvas, dcx, dcy, ir, "chest", self.t);
                         }
                     } else {
-                        let ch = if is_trap { "✕ ШИПЫ" } else { "◆ КЛАД" };
+                        let ch = if is_trap { "✕ ЧЕРЕП" } else if f >= 5 { "◆ АЛМАЗ" } else { "★ КЛАД" };
                         canvas.put_text_centered(
-                            dx.max(0) as usize,
-                            door_w as usize,
+                            (dx / 2).max(0) as usize,
+                            (door_w / 2).max(4) as usize,
                             mid_r,
                             ch,
-                            if is_trap { self.th.bad } else { self.th.gold },
-                            Some(bg),
+                            if is_trap { self.th.bad } else { COL_GOLD_HI },
+                            Some(top_c),
                             !dim,
                         );
                     }
                 } else {
-                    // Closed illuminated or locked archway door
-                    let d_top = if is_sel {
-                        lerp_rgb(self.th.panel, COL_GOLD_MID, 0.30)
+                    // Closed 32-bit beveled medieval/cyber stone-iron archway door!
+                    let (d_top, d_bot, hi_c) = if is_sel {
+                        (
+                            lerp_rgb(rgb(64, 58, 42), COL_GOLD_MID, 0.36),
+                            lerp_rgb(rgb(32, 28, 22), COL_GOLD_LO, 0.32),
+                            COL_GOLD_HI,
+                        )
                     } else if is_active {
-                        lerp_rgb(stone_mid, self.th.accent, 0.16)
+                        (rgb(54, 62, 86), rgb(26, 32, 48), rgb(112, 134, 174))
                     } else {
-                        stone_mid
+                        (rgb(42, 46, 60), rgb(22, 25, 34), rgb(74, 82, 104))
                     };
-                    let d_bot = if is_sel {
-                        lerp_rgb(stone_dark, COL_GOLD_LO, 0.28)
-                    } else {
-                        stone_dark
-                    };
-                    canvas.fill_rect_grad_v(dx, dy, door_w, dh, d_top, d_bot);
-
-                    // Archway trim & bronze door handle
                     let bdr = if is_sel {
                         let pulse = 0.5 + 0.5 * (self.t * 6.5).sin();
                         lerp_rgb(self.th.accent, COL_GOLD_HI, pulse)
                     } else if is_active {
                         self.th.accent
                     } else {
-                        scale_rgb(self.th.border, 0.65)
+                        HD_OUTLINE
                     };
-                    canvas.stroke_rect_px(dx, dy, door_w, dh, bdr);
-                    if is_sel {
-                        canvas.stroke_rect_px(dx - 1, dy - 1, door_w + 2, dh + 2, bdr);
-                    }
-                    // Door handle pixel
-                    canvas.fill_rect_px(dx + door_w - 4, dy + dh / 2, 2, 1, if is_active { COL_GOLD_HI } else { COL_SILVER_MID });
+                    draw_bevel_tile_hd(canvas, dx, dy, door_w, dh, d_top, d_bot, hi_c, rgb(10, 12, 18), Some(bdr));
 
+                    // Cyber-medieval vertical door panel seams & brass handle
+                    canvas.fill_rect_hd(dcx, dy + 2, 1, (dh - 4).max(1), rgb(18, 20, 28));
+                    canvas.fill_rect_hd(dx + door_w - 6, dcy, 3, 1, if is_active { COL_GOLD_HI } else { COL_SILVER_MID });
+
+                    if is_sel {
+                        canvas.radial_glow_hd(dcx, dcy, door_w / 2, dh / 2, COL_GOLD_HI, 0.24);
+                        canvas.stroke_rect_hd(dx - 1, dy - 1, door_w + 2, dh + 2, bdr);
+                    }
                     if is_active {
                         let badge = format!("[{}]", d + 1);
                         canvas.put_text_centered(
-                            dx.max(0) as usize,
-                            door_w as usize,
+                            (dx / 2).max(0) as usize,
+                            (door_w / 2).max(3) as usize,
                             mid_r,
                             &badge,
                             if is_sel { COL_GOLD_HI } else { self.th.text },
@@ -592,22 +680,24 @@ impl Game for TowerClimb {
             }
         }
 
-        // Animated Climber Indicator standing right beside the active floor!
-        let climber_fy = tower_y0 as f32 + ((FLOORS - 1) as f32 - self.climber_y_f) * floor_ph as f32 + floor_ph as f32 * 0.5;
-        let climber_x = (tower_x0 - 15).max(st.px0 + 4);
-        let cl_bob = ((self.t * 5.0).sin() * 1.2).round() as i32;
-        if climber_x > st.px0 + 2 && tower_x0 - st.px0 > 18 {
-            let cl_sc = (floor_ph as f32 / 8.5).clamp(0.7, 1.6);
-            blit_sprite_centered(
+        // 6. HD KNIGHT CLIMBER HERO STANDING BESIDE THE ACTIVE FLOOR!
+        let climber_feet_y = tower_hy0 as f32 + ((FLOORS - 1) as f32 - self.climber_y_f + 1.0) * floor_h as f32 - 1.0;
+        let climber_hx = tower_hx0 as f32 - 22.0;
+        if climber_hx > (st.hx0() + 14) as f32 {
+            // Carved stone ledge beneath hero
+            canvas.fill_rect_grad_v_hd(climber_hx as i32 - 10, climber_feet_y as i32, 20, 2, rgb(86, 94, 118), rgb(34, 38, 52));
+            let c_size = (floor_h as f32 * 0.92).clamp(9.0, 15.0);
+            draw_hd_gladiator(
                 canvas,
-                CLIMBER_SPRITE,
-                CLIMBER_PAL,
-                climber_x,
-                climber_fy.round() as i32 + cl_bob,
-                cl_sc,
-                cl_sc,
+                climber_hx,
+                climber_feet_y,
+                c_size,
+                0, // CyberKnight
+                self.t * 4.5,
+                true,
                 false,
-                Some(OUTLINE_DARK),
+                COL_SILVER_HI,
+                COL_CYAN_HI,
                 None,
             );
         }
@@ -622,11 +712,13 @@ impl Game for TowerClimb {
         self.popups.render(canvas);
 
         let cash_lbl = format!("ЗАБРАТЬ {}", fmt_rub(cur_pot));
+        let door_keys = if doors == 4 { "←/→ / 1-4" } else { "←/→ / 1-3" };
         let btns: Vec<ActionBtn> = if broke {
             vec![ActionBtn::primary("R / Space", "Новые 1 000 ₽", self.th.gold)]
         } else if self.state != ClimbState::Climbing {
             vec![
                 ActionBtn::primary("Space", "НОВОЕ ВОСХОЖДЕНИЕ", self.th.gold),
+                ActionBtn::normal("Z / Tab", "Сложность", self.th.accent),
                 ActionBtn::normal("↑/↓", "Ставка", self.th.accent2),
                 ActionBtn::normal("?", "Правила", self.th.muted),
             ]
@@ -634,14 +726,14 @@ impl Game for TowerClimb {
             vec![
                 ActionBtn::primary("Space", "ОТКРЫТЬ ДВЕРЬ", self.th.accent),
                 ActionBtn::primary("X", &cash_lbl, self.th.good),
-                ActionBtn::normal("←/→/1-3", "Выбор двери", self.th.accent2),
+                ActionBtn::normal(door_keys, "Выбор двери", self.th.accent2),
             ]
         } else {
             vec![
                 ActionBtn::primary("Space", "ОТКРЫТЬ ДВЕРЬ", self.th.gold),
-                ActionBtn::normal("←/→/1-3", "Выбор двери", self.th.accent2),
+                ActionBtn::normal(door_keys, "Выбор двери", self.th.accent2),
+                ActionBtn::normal("Z / Tab", "Сложность", self.th.bad),
                 ActionBtn::normal("↑/↓", "Ставка", self.th.accent),
-                ActionBtn::normal("?", "Правила", self.th.muted),
             ]
         };
         draw_action_buttons(canvas, &self.th, &btns);
@@ -651,17 +743,17 @@ impl Game for TowerClimb {
                 canvas,
                 &self.th,
                 "TOWER CLIMB",
-                "Поднимайся по 8-этажной башне сокровищ от ×1.45 до ×22.0!",
+                "32-битная каменная кибер-башня: сундуки, алмазы, факелы и 3 уровня риска!",
                 &[
-                    ("КЛАД", COL_GOLD_MID, "2 из 3 дверей на этаже — золотой сундук"),
-                    ("ШИПЫ", COL_RUBY_MID, "1 из 3 дверей — ловушка (ставка сгорает)"),
-                    ("×22", self.th.good, "Забирай выигрыш [X] на любом этаже!"),
+                    ("КЛАД", COL_GOLD_MID, "Сундуки (1–5 эт.) и Алмазы (6–8 эт.) ведут выше"),
+                    ("ЧЕРЕП", COL_RUBY_MID, "Ловушка сжигает ставку текущего восхождения"),
+                    ("РИСК", self.th.accent, "Лёгкий (×9.6) · Средний (×22) · Хардкор (×420!)"),
                 ],
                 &[
-                    ("← / → / 1-3", "Выбрать дверь на текущем этаже"),
+                    ("← / → / 1-4", "Выбрать дверь на текущем этаже"),
                     ("Space", "Открыть дверь"),
                     ("X", "ЗАБРАТЬ накопленный приз"),
-                    ("↑ / ↓", "Размер ставки (на 1-м этаже)"),
+                    ("Z / Tab · ↑↓", "Сложность и размер ставки (на 1-м этаже)"),
                 ],
                 self.t,
             );
@@ -683,11 +775,11 @@ impl Game for TowerClimb {
                 &self.th,
                 "ПРАВИЛА: TOWER CLIMB",
                 &[
-                    "• Башня состоит из 8 этажей. На каждом этаже ровно 3 двери: 2 клада и 1 ловушка.",
-                    "• Выбирай дверь клавишами [←/→] или [1/2/3] и жми [Space] чтобы открыть.",
-                    "• Каждый пройденный этаж умножает ставку: ×1.45 → ×2.15 → … → ×22.0!",
-                    "• В любой момент после 1-го этажа нажми [X], чтобы безопасно ЗАБРАТЬ приз.",
-                    "• На 1-м этаже [↑/↓] меняет размер ставки. [R] пополняет пустой банк на 1 000 ₽.",
+                    "• Башня из 8 этажей с факелами. Выбирай дверь [←/→ / 1-4] и открывай [Space].",
+                    "• 3 уровня сложности [Z / Tab] на 1-м этаже: Лёгкий (3/4 клада), Средний (2/3), Хардкор (1/3 — до ×420!).",
+                    "• Сундуки и Алмазы умножают твою ставку; Череп обрывает восхождение.",
+                    "• В любой момент после 1-го этажа жми [X], чтобы безопасно ЗАБРАТЬ выигрыш!",
+                    "• [↑/↓] меняет размер ставки; [R] пополняет пустой банк на 1 000 ₽.",
                 ],
             );
         }

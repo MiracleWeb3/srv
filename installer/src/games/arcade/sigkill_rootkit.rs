@@ -1,143 +1,26 @@
-//! Game 7: SIGKILL // Rootkit (`create_sigkill`) — Tactical arcade cyber-infiltration
-//! across a full-viewport glowing server network: jump between connected nodes,
-//! hack targets & ROOT core with Exploit Pulse [Space], evade sweeping WATCHDOG laser
-//! and ICE Hunter Daemons, and vanish with Stealth Cloak [X]!
+//! Game 7: SIGKILL // Rootkit (`create_sigkill`) — 32/64-Bit HD zoomed-out top-down
+//! cyber-sector infiltration across lit server racks and glowing PCB circuit traces:
+//! glide an articulated HD Hacker Avatar along fiber links, hack terminals & Exploit Modules,
+//! stun patrolling HD Tracer Drones (with visible translucent vision cones!), evade the sweeping
+//! WATCHDOG volumetric scanner cone, and capture the ROOT mainframe!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::sprite::{blit_sprite_centered, PopupManager, OUTLINE_DARK};
+use crate::engine::hd::{draw_hd_drone, HD_OUTLINE};
+use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
-    draw_action_buttons, draw_bar_px, draw_gameover_card, draw_help_card, draw_here_marker,
-    draw_start_card, draw_telegraph, draw_top_stats, fmt_num, ActionBtn,
+    draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
+    draw_telegraph, draw_top_stats, fmt_num, ActionBtn,
 };
 use crate::engine::{rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::arcade::{
-    draw_dashed_line_px, shake_offset, DeathInfo, Phase, Stage, WorldParticles,
+    draw_bar_hd, draw_dashed_line_hd, shake_offset_hd, DeathInfo, Phase, Stage, WorldParticles,
 };
 use crate::term::Key;
 
-const PAL_CYBER: &[(char, Rgb)] = &[
-    ('C', rgb(104, 222, 248)), // bright rootkit cyan
-    ('W', rgb(244, 248, 252)), // crisp core white
-    ('E', rgb(98, 214, 152)),  // hacked node mint emerald
-    ('G', rgb(246, 204, 96)),  // target node gold
-    ('O', rgb(232, 138, 62)),  // firewall amber
-    ('R', rgb(234, 82, 102)),  // ICE / WATCHDOG crimson coral
-    ('M', rgb(186, 136, 238)), // ROOT royal violet
-    ('D', rgb(30, 38, 52)),    // dark server chassis
-    ('S', rgb(72, 90, 114)),   // neutral node steel
-];
-
-// Crisp 11×11 Server Node templates (scaled dynamically to ~28×28 px on 270×65!)
-const NODE_TARGET_SPR: &[&str] = &[
-    "..GGGGGGG..",
-    ".GDDDDDDDG.",
-    "GDGGGGGGGDG",
-    "GDGDDDDDGDG",
-    "GDGDWWWDGDG",
-    "GDGDWGWDGDG",
-    "GDGDWWWDGDG",
-    "GDGDDDDDGDG",
-    "GDGGGGGGGDG",
-    ".GDDDDDDDG.",
-    "..GGGGGGG..",
-];
-
-const NODE_HACKED_SPR: &[&str] = &[
-    "..EEEEEEE..",
-    ".EDDDDDDDE.",
-    "EDEEEEEEEDE",
-    "EDEDDDDDEDE",
-    "EDEDWWWDECE",
-    "EDEDWEWDECE",
-    "EDEDWWWDECE",
-    "EDEDDDDDEDE",
-    "EDEEEEEEEDE",
-    ".EDDDDDDDE.",
-    "..EEEEEEE..",
-];
-
-const NODE_NEUTRAL_SPR: &[&str] = &[
-    "..SSSSSSS..",
-    ".SDDDDDDDS.",
-    "SDSSSSSSSDS",
-    "SDSDDDDDSDS",
-    "SDSDSSSCSDS",
-    "SDSDSDSCSDS",
-    "SDSDSSSCSDS",
-    "SDSDDDDDSDS",
-    "SDSSSSSSSDS",
-    ".SDDDDDDDS.",
-    "..SSSSSSS..",
-];
-
-const NODE_FIREWALL_SPR: &[&str] = &[
-    "..OOOOOOO..",
-    ".ODDDDDDDO.",
-    "ODORRRRRODO",
-    "ODORGGGORDO",
-    "ODORGWGORDO",
-    "ODORGGGORDO",
-    "ODORRRRRODO",
-    "ODODDDDDODO",
-    "ODORRRRRODO",
-    ".ODDDDDDDO.",
-    "..OOOOOOO..",
-];
-
-const NODE_ROOT_SPR: &[&str] = &[
-    "...MMMMM...",
-    ".MMGGGGGGM.",
-    "MGDDDDDDDGM",
-    "MGDMMMMMDGM",
-    "MGDMWWWMDGM",
-    "MGDMWRWMDGM",
-    "MGDMWWWMDGM",
-    "MGDMMMMMDGM",
-    "MGDDDDDDDGM",
-    ".MMGGGGGGM.",
-    "...MMMMM...",
-];
-
-// Rootkit cyber-spider/cursor avatar (11×11 -> ~30×30 px on 270×65!)
-const ROOTKIT_SPR: &[&str] = &[
-    "C....W....C",
-    ".C..WWW..C.",
-    "..CCWWWCC..",
-    ".CCWCCCWCC.",
-    "CCCWCWCWCCC",
-    ".CCWCCCWCC.",
-    "..CCWWWCC..",
-    ".C..CCC..C.",
-    "C...C.C...C",
-];
-
-// ICE Hunter Security Daemon (10×10 -> ~27×27 px on 270×65!)
-const ICE_SPR: &[&str] = &[
-    "R...RR...R",
-    ".R.RRRR.R.",
-    "..RRDDRR..",
-    ".RRDGGDRR.",
-    "RRDGWWGDRR",
-    "RRDGWWGDRR",
-    ".RRDGGDRR.",
-    "..RRDDRR..",
-    ".R.RRRR.R.",
-    "R...RR...R",
-];
-
-const WATCHDOG_TOWER: &[&str] = &[
-    "....RRRR....",
-    "..RRDDDDDR..",
-    ".RDDGGGGDDR.",
-    "RDDGWWWWGDDR",
-    ".RDDGGGGDDR.",
-    "..SSDDDDSS..",
-    "....SSSS....",
-];
-
 const NODE_NAMES: &[&str] = &[
-    "ENTRY", "AUTH", "DNS-1", "API", "DB-0", "SSH", "LOG", "FW-1", "PROXY", "VPN", "KRN", "ROOT",
+    "GATE", "AUTH", "DNS-1", "API-2", "DB-0", "ENTRY", "SSH", "FW-1", "MOD", "ROOT", "LOG", "PRX",
+    "VPN", "FW-2", "KRN",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,7 +29,25 @@ enum NodeKind {
     Neutral,
     Target,
     Firewall,
+    Upgrade,
     Root,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExploitMod {
+    Overclock, // faster glide & wider EMP stun
+    BreachV2,  // 1-shot Firewalls & +50% hack points
+    GhostNet,  // longer cloak & faster recharge
+}
+
+impl ExploitMod {
+    fn label(self) -> &'static str {
+        match self {
+            ExploitMod::Overclock => "РАЗГОН-EMP",
+            ExploitMod::BreachV2 => "ВЗЛОМ v2",
+            ExploitMod::GhostNet => "ПРИЗРАК+",
+        }
+    }
 }
 
 struct NetNode {
@@ -155,11 +56,12 @@ struct NetNode {
     kind: NodeKind,
     label: &'static str,
     hp: i32,
+    max_hp: i32,
     hacked: bool,
     neighbors: Vec<usize>,
 }
 
-struct IceHunter {
+struct TracerDrone {
     from: usize,
     to: usize,
     prog: f32,
@@ -173,6 +75,7 @@ struct PulseRing {
     col: Rgb,
     ttl: f32,
     max_ttl: f32,
+    max_rad: f32,
 }
 
 pub struct SigkillRootkit {
@@ -188,21 +91,23 @@ pub struct SigkillRootkit {
     sector: i32,
     nodes: Vec<NetNode>,
     edges: Vec<(usize, usize)>,
-    hunters: Vec<IceHunter>,
+    drones: Vec<TracerDrone>,
 
-    // Player rootkit state
+    // Player hacker avatar & exploit upgrades
     cur_node: usize,
     prev_node: usize,
-    move_t: f32, // 0..1 smooth glide along cable
+    move_t: f32,
     hp: i32,
     invuln_t: f32,
     hit_flash: f32,
     cloak_t: f32,
     cloak_cd: f32,
     pulse_cd: f32,
+    exploit_mod: Option<ExploitMod>,
+    exploit_lvl: i32,
 
-    // Sweeping WATCHDOG scanner beam
-    wd_angle: f32, // sweeps back & forth across bottom hemisphere (0.35..PI-0.35)
+    // Sweeping WATCHDOG volumetric scanner cone
+    wd_angle: f32,
     wd_dir: f32,
     wd_speed: f32,
 
@@ -235,9 +140,9 @@ impl SigkillRootkit {
             sector: 1,
             nodes: Vec::new(),
             edges: Vec::new(),
-            hunters: Vec::new(),
-            cur_node: 0,
-            prev_node: 0,
+            drones: Vec::new(),
+            cur_node: 5,
+            prev_node: 5,
             move_t: 1.0,
             hp: 3,
             invuln_t: 0.0,
@@ -245,9 +150,11 @@ impl SigkillRootkit {
             cloak_t: 0.0,
             cloak_cd: 0.0,
             pulse_cd: 0.0,
+            exploit_mod: None,
+            exploit_lvl: 1,
             wd_angle: 0.95,
             wd_dir: 1.0,
-            wd_speed: 0.52,
+            wd_speed: 0.50,
             t: 0.0,
             hacked_total: 0,
             score: 0,
@@ -267,15 +174,15 @@ impl SigkillRootkit {
     fn build_sector(&mut self, sec: i32) {
         self.nodes.clear();
         self.edges.clear();
-        self.hunters.clear();
+        self.drones.clear();
         self.pulses.clear();
 
-        // 4 columns × 3 rows = 12 spacious scaled server nodes spanning 78% of viewport!
-        let cols = 4usize;
+        // 5 columns × 3 rows = 15 zoomed-out cyber-sector server terminals!
+        let cols = 5usize;
         let rows = 3usize;
-        let x_left = self.world_w * 0.14;
-        let x_right = self.world_w * 0.86;
-        let y_top = 27.0;
+        let x_left = self.world_w * 0.13;
+        let x_right = self.world_w * 0.87;
+        let y_top = 26.0;
         let y_bot = 83.0;
 
         for r in 0..rows {
@@ -286,21 +193,21 @@ impl SigkillRootkit {
                 let jx = if c == 0 || c == cols - 1 {
                     0.0
                 } else {
-                    ((idx as f32 * 1.9 + sec as f32).sin()) * 4.5
+                    ((idx as f32 * 1.9 + sec as f32).sin()) * 5.5
                 };
-                let jy = ((idx as f32 * 2.3 + sec as f32).cos()) * 3.8;
+                let jy = ((idx as f32 * 2.3 + sec as f32).cos()) * 3.6;
                 let x = x_left + fx * (x_right - x_left) + jx;
                 let y = y_top + fy * (y_bot - y_top) + jy;
 
-                let (kind, hp, hacked) = if idx == 4 {
-                    // Left-middle ENTRY node (safe player spawn!)
-                    (NodeKind::Entry, 0, true)
-                } else if idx == 7 {
-                    // Right-middle ROOT core node!
-                    (NodeKind::Root, 2, false)
-                } else if idx == 1 || idx == 5 || idx == 9 || idx == 2 || idx == 10 {
+                let (kind, hp, hacked) = if idx == 5 {
+                    (NodeKind::Entry, 0, true) // Left-middle safe spawn
+                } else if idx == 9 {
+                    (NodeKind::Root, 2, false) // Right-middle ROOT mainframe
+                } else if idx == 8 {
+                    (NodeKind::Upgrade, 1, false) // Hackable Exploit Module!
+                } else if idx == 1 || idx == 3 || idx == 6 || idx == 11 || idx == 12 {
                     (NodeKind::Target, 1, false)
-                } else if (idx == 6 || (sec >= 2 && idx == 3)) && idx != 4 {
+                } else if idx == 7 || (sec >= 2 && idx == 13) {
                     (NodeKind::Firewall, 2, false)
                 } else {
                     (NodeKind::Neutral, 0, false)
@@ -312,13 +219,13 @@ impl SigkillRootkit {
                     kind,
                     label: NODE_NAMES[idx % NODE_NAMES.len()],
                     hp,
+                    max_hp: hp,
                     hacked,
                     neighbors: Vec::new(),
                 });
             }
         }
 
-        // Connect horizontal, vertical, and select cross links
         let mut add_edge = |a: usize, b: usize| {
             if a < self.nodes.len() && b < self.nodes.len() && !self.nodes[a].neighbors.contains(&b) {
                 self.nodes[a].neighbors.push(b);
@@ -341,28 +248,24 @@ impl SigkillRootkit {
             }
         }
 
-        self.cur_node = 4;
-        self.prev_node = 4;
+        self.cur_node = 5;
+        self.prev_node = 5;
         self.move_t = 1.0;
         self.wd_angle = 0.85;
         self.wd_dir = 1.0;
-        self.wd_speed = (0.48 + (sec - 1) as f32 * 0.10).min(0.95);
+        self.wd_speed = (0.46 + (sec - 1) as f32 * 0.09).min(0.92);
 
-        // Spawn patrolling ICE Hunter Daemons far from ENTRY (node 4)
-        let n_hunters = (1 + (sec - 1).min(2)) as usize;
-        let spawns = [7usize, 3, 11];
-        for k in 0..n_hunters {
+        // Spawn patrolling Tracer Drones far from ENTRY (node 5)
+        let n_drones = (2 + (sec - 1).min(2)) as usize;
+        let spawns = [9usize, 4, 14, 3];
+        for k in 0..n_drones {
             let start = spawns[k % spawns.len()];
-            let next = self.nodes[start]
-                .neighbors
-                .first()
-                .copied()
-                .unwrap_or(start);
-            self.hunters.push(IceHunter {
+            let next = self.nodes[start].neighbors.first().copied().unwrap_or(start);
+            self.drones.push(TracerDrone {
                 from: start,
                 to: next,
-                prog: 0.25 * k as f32,
-                speed: 0.56 + (sec - 1) as f32 * 0.08,
+                prog: 0.20 * k as f32,
+                speed: 0.52 + (sec - 1) as f32 * 0.08,
                 stun_t: 0.0,
             });
         }
@@ -379,6 +282,8 @@ impl SigkillRootkit {
         self.cloak_t = 0.0;
         self.cloak_cd = 0.0;
         self.pulse_cd = 0.0;
+        self.exploit_mod = None;
+        self.exploit_lvl = 1;
         self.hacked_total = 0;
         self.score = 0;
         self.hitstop = 0.0;
@@ -403,7 +308,6 @@ impl SigkillRootkit {
         let a = &self.nodes[self.prev_node];
         let b = &self.nodes[self.cur_node];
         let t = self.move_t.clamp(0.0, 1.0);
-        // Smoothstep glide
         let s = t * t * (3.0 - 2.0 * t);
         (a.x + (b.x - a.x) * s, a.y + (b.y - a.y) * s)
     }
@@ -429,7 +333,7 @@ impl SigkillRootkit {
             let len = vx.hypot(vy).max(0.1);
             let dot = (vx / len) * dx + (vy / len) * dy;
             if dot > 0.35 {
-                let score = dot - len * 0.002;
+                let score = dot - len * 0.0015;
                 if best.map(|(_, bs)| score > bs).unwrap_or(true) {
                     best = Some((nb, score));
                 }
@@ -449,133 +353,117 @@ impl SigkillRootkit {
         }
         self.pulse_cd = 0.28;
         let (px, py) = self.player_pos();
+        let emp_rad = if self.exploit_mod == Some(ExploitMod::Overclock) {
+            46.0
+        } else {
+            34.0
+        };
         self.pulses.push(PulseRing {
             x: px,
             y: py,
-            col: rgb(104, 222, 248),
-            ttl: 0.34,
-            max_ttl: 0.34,
+            col: rgb(104, 224, 252),
+            ttl: 0.36,
+            max_ttl: 0.36,
+            max_rad: emp_rad,
         });
         sfx.play(SfxKind::Laser);
 
-        // 1. Stun any nearby ICE Hunters!
+        // 1. EMP-stun nearby Tracer Drones!
         let mut stunned = 0;
-        for h in &mut self.hunters {
+        let stun_dur = if self.exploit_mod == Some(ExploitMod::Overclock) { 3.6 } else { 2.7 };
+        for h in &mut self.drones {
             let a = &self.nodes[h.from];
             let b = &self.nodes[h.to];
             let hx = a.x + (b.x - a.x) * h.prog;
             let hy = a.y + (b.y - a.y) * h.prog;
-            if (hx - px).hypot(hy - py) < 28.0 && h.stun_t <= 0.0 {
-                h.stun_t = 2.6;
+            if (hx - px).hypot(hy - py) < emp_rad && h.stun_t <= 0.0 {
+                h.stun_t = stun_dur;
                 stunned += 1;
             }
         }
         if stunned > 0 {
-            self.score += 120 * stunned as i64;
+            self.score += 130 * stunned as i64;
             self.best = self.best.max(self.score);
             sfx.play(SfxKind::Deflect);
-            self.push_popup_world(px, py - 12.0, "ICE ОГЛУШЁН! +120", self.theme.bg, rgb(104, 222, 248));
+            self.push_popup_world(px, py - 12.0, "ДРОН ОГЛУШЁН! +130", self.theme.bg, rgb(104, 222, 248));
         }
 
-        // 2. Hack current node!
+        // 2. Hack current terminal node!
         let unlocked = self.root_unlocked();
         let idx = self.cur_node;
         let kind = self.nodes[idx].kind;
         let already = self.nodes[idx].hacked;
         let nx = self.nodes[idx].x;
         let ny = self.nodes[idx].y;
-
         if already {
             return;
         }
+        let breach_dmg = if self.exploit_mod == Some(ExploitMod::BreachV2) { 2 } else { 1 };
+        let pts_mult = if self.exploit_mod == Some(ExploitMod::BreachV2) { 3 } else { 2 };
 
         match kind {
             NodeKind::Target | NodeKind::Firewall => {
-                self.nodes[idx].hp -= 1;
+                self.nodes[idx].hp -= breach_dmg;
                 if self.nodes[idx].hp <= 0 {
                     self.nodes[idx].hacked = true;
                     self.hacked_total += 1;
-                    let pts = if kind == NodeKind::Firewall { 240 } else { 160 };
+                    let base = if kind == NodeKind::Firewall { 240 } else { 160 };
+                    let pts = (base * pts_mult) / 2;
                     self.score += pts;
                     self.best = self.best.max(self.score);
                     sfx.play(SfxKind::Coin);
-                    self.particles.burst(
-                        &mut self.rng,
-                        nx,
-                        ny,
-                        18,
-                        56.0,
-                        rgb(98, 214, 152),
-                        rgb(246, 204, 96),
-                        0.0,
-                    );
+                    self.particles.burst(&mut self.rng, nx, ny, 18, 60.0, rgb(98, 214, 152), rgb(246, 204, 96), 0.0);
                     if self.root_unlocked() {
-                        self.push_popup_world(
-                            nx,
-                            ny - 12.0,
-                            "ВСЕ УЗЛЫ ВЗЛОМАНЫ — ИДИ К ROOT!",
-                            self.theme.bg,
-                            rgb(186, 136, 238),
-                        );
+                        self.push_popup_world(nx, ny - 12.0, "ВСЕ ЦЕЛИ ВЗЛОМАНЫ — ИДИ К ROOT!", self.theme.bg, rgb(186, 136, 238));
                     } else {
-                        self.push_popup_world(
-                            nx,
-                            ny - 12.0,
-                            format!("УЗЕЛ ВЗЛОМАН! +{}", pts),
-                            self.theme.bg,
-                            self.theme.good,
-                        );
+                        self.push_popup_world(nx, ny - 12.0, format!("ТЕРМИНАЛ ВЗЛОМАН! +{}", pts), self.theme.bg, self.theme.good);
                     }
                 } else {
-                    self.particles.burst(
-                        &mut self.rng,
-                        nx,
-                        ny,
-                        10,
-                        42.0,
-                        rgb(232, 138, 62),
-                        rgb(246, 204, 96),
-                        0.0,
-                    );
+                    self.particles.burst(&mut self.rng, nx, ny, 10, 44.0, rgb(232, 138, 62), rgb(246, 204, 96), 0.0);
                     self.push_popup_world(nx, ny - 12.0, "ФАЙРВОЛ 50% — ЕЩЁ [Space]!", self.theme.bg, self.theme.warn);
                 }
+            }
+            NodeKind::Upgrade => {
+                self.nodes[idx].hacked = true;
+                self.exploit_lvl += 1;
+                let next_mod = match self.rng.range_usize(0, 3) {
+                    0 => ExploitMod::Overclock,
+                    1 => ExploitMod::BreachV2,
+                    _ => ExploitMod::GhostNet,
+                };
+                self.exploit_mod = Some(next_mod);
+                self.score += 220;
+                self.best = self.best.max(self.score);
+                sfx.play(SfxKind::Boost);
+                self.particles.burst(&mut self.rng, nx, ny, 22, 66.0, rgb(104, 224, 252), rgb(212, 134, 252), 0.0);
+                self.push_popup_world(
+                    nx,
+                    ny - 12.0,
+                    format!("МОДУЛЬ: {}! +220", next_mod.label()),
+                    self.theme.bg,
+                    rgb(212, 134, 252),
+                );
             }
             NodeKind::Root => {
                 if !unlocked {
                     let rem = self.targets_remaining();
-                    self.push_popup_world(
-                        nx,
-                        ny - 12.0,
-                        format!("ROOT ЗАКРЫТ! ОСТАЛОСЬ ЦЕЛЕЙ: {}", rem),
-                        self.theme.bg,
-                        self.theme.warn,
-                    );
+                    self.push_popup_world(nx, ny - 12.0, format!("ROOT ЗАКРЫТ! ЦЕЛЕЙ: {}", rem), self.theme.bg, self.theme.warn);
                 } else {
-                    self.nodes[idx].hp -= 1;
+                    self.nodes[idx].hp -= breach_dmg;
                     if self.nodes[idx].hp <= 0 {
-                        // Sector cleared!
                         self.sector += 1;
                         self.hacked_total += 1;
-                        self.score += 600;
+                        self.score += 650;
                         self.best = self.best.max(self.score);
                         self.hp = (self.hp + 1).min(3);
                         sfx.play(SfxKind::Win);
-                        self.particles.burst(
-                            &mut self.rng,
-                            nx,
-                            ny,
-                            38,
-                            82.0,
-                            rgb(186, 136, 238),
-                            rgb(246, 204, 96),
-                            0.0,
-                        );
+                        self.particles.burst(&mut self.rng, nx, ny, 38, 86.0, rgb(186, 136, 238), rgb(246, 204, 96), 0.0);
                         let ns = self.sector;
                         self.build_sector(ns);
                         self.push_popup_world(
                             self.world_w * 0.5,
                             24.0,
-                            format!("ROOT ЗАХВАЧЕН! СЕКТОР {} · +600 · +1 ♥", ns),
+                            format!("ROOT ЗАХВАЧЕН! СЕКТОР {} · +650 · +1 ♥", ns),
                             self.theme.bg,
                             self.theme.gold,
                         );
@@ -586,9 +474,9 @@ impl SigkillRootkit {
             }
             NodeKind::Neutral => {
                 self.nodes[idx].hacked = true;
-                self.score += 40;
+                self.score += 50;
                 self.best = self.best.max(self.score);
-                self.push_popup_world(nx, ny - 10.0, "ПРОКСИ +40", self.theme.bg, self.theme.accent2);
+                self.push_popup_world(nx, ny - 10.0, "ПРОКСИ +50", self.theme.bg, self.theme.accent2);
             }
             NodeKind::Entry => {}
         }
@@ -604,16 +492,7 @@ impl SigkillRootkit {
         self.hit_flash = 0.16;
         self.hitstop = 0.055;
         self.shake = 1.0;
-        self.particles.burst(
-            &mut self.rng,
-            px,
-            py,
-            22,
-            58.0,
-            rgb(234, 82, 102),
-            rgb(246, 204, 96),
-            0.0,
-        );
+        self.particles.burst(&mut self.rng, px, py, 22, 64.0, rgb(234, 82, 102), rgb(246, 204, 96), 0.0);
         if self.hp <= 0 {
             self.phase = Phase::GameOver;
             self.best = self.best.max(self.score);
@@ -627,6 +506,132 @@ impl SigkillRootkit {
             sfx.play(SfxKind::Hit);
             self.push_popup_world(px, py - 14.0, "-1 ♥ ТРЕВОГА!", self.theme.bg, self.theme.bad);
         }
+    }
+
+    /// Draws a translucent volumetric vision/scanner cone (`origin` + `angle` + `half_spread` + `len_y`) in HD space.
+    fn draw_vision_cone_hd(
+        &self,
+        canvas: &mut PixelCanvas,
+        ox: f32,
+        oy: f32,
+        ang: f32,
+        half_spread: f32,
+        len_hd_y: f32,
+        col: Rgb,
+        alpha: f32,
+    ) {
+        let rays = 9;
+        for i in 0..rays {
+            let f = (i as f32 / (rays - 1) as f32) * 2.0 - 1.0;
+            let a = ang + f * half_spread;
+            let ex = ox + a.cos() * len_hd_y * 2.0;
+            let ey = oy + a.sin() * len_hd_y;
+            let fall = alpha * (1.0 - f.abs() * 0.45);
+            canvas.aa_line_hd(ox, oy, ex, ey, col, fall);
+        }
+        // Crisp cone rim edges
+        let a_l = ang - half_spread;
+        let a_r = ang + half_spread;
+        let lx = ox + a_l.cos() * len_hd_y * 2.0;
+        let ly = oy + a_l.sin() * len_hd_y;
+        let rx = ox + a_r.cos() * len_hd_y * 2.0;
+        let ry = oy + a_r.sin() * len_hd_y;
+        canvas.aa_line_hd(ox, oy, lx, ly, col, (alpha * 1.4).min(0.85));
+        canvas.aa_line_hd(ox, oy, rx, ry, col, (alpha * 1.4).min(0.85));
+        canvas.aa_line_hd(lx, ly, rx, ry, col, (alpha * 0.9).min(0.55));
+    }
+
+    /// Renders a 32-bit HD top-down server terminal pad with status core & firewall arcs.
+    fn draw_hd_terminal(&self, canvas: &mut PixelCanvas, n: &NetNode, hcx: f32, hcy: f32, s: f32, root_open: bool) {
+        let sx = s * 2.0;
+        let (hi, lo, core) = if n.hacked {
+            (rgb(84, 214, 154), rgb(26, 78, 56), rgb(164, 250, 206))
+        } else {
+            match n.kind {
+                NodeKind::Entry => (rgb(84, 214, 154), rgb(26, 78, 56), rgb(164, 250, 206)),
+                NodeKind::Target => (rgb(248, 204, 86), rgb(134, 88, 26), rgb(255, 246, 186)),
+                NodeKind::Firewall => (rgb(242, 134, 62), rgb(124, 48, 22), rgb(252, 92, 92)),
+                NodeKind::Upgrade => (rgb(212, 134, 252), rgb(92, 42, 136), rgb(124, 236, 255)),
+                NodeKind::Root => {
+                    if root_open {
+                        (rgb(252, 212, 92), rgb(124, 68, 178), rgb(255, 250, 224))
+                    } else {
+                        (rgb(176, 124, 236), rgb(64, 38, 102), rgb(224, 184, 255))
+                    }
+                }
+                NodeKind::Neutral => (rgb(88, 108, 136), rgb(32, 40, 56), rgb(124, 156, 186)),
+            }
+        };
+
+        canvas.radial_glow_hd(hcx as i32, hcy as i32, (sx * 0.85) as i32, (s * 0.85) as i32, hi, if n.kind == NodeKind::Root { 0.34 } else { 0.22 });
+
+        // Octagonal beveled server chassis
+        let oct = [
+            (hcx - sx * 0.34, hcy - s * 0.56),
+            (hcx + sx * 0.34, hcy - s * 0.56),
+            (hcx + sx * 0.58, hcy - s * 0.28),
+            (hcx + sx * 0.58, hcy + s * 0.28),
+            (hcx + sx * 0.34, hcy + s * 0.56),
+            (hcx - sx * 0.34, hcy + s * 0.56),
+            (hcx - sx * 0.58, hcy + s * 0.28),
+            (hcx - sx * 0.58, hcy - s * 0.28),
+        ];
+        canvas.fill_poly_grad_hd(&oct, rgb(42, 52, 70), rgb(18, 24, 36), Some(hi));
+
+        // Inner Phong glowing terminal core
+        canvas.fill_sphere_hd(hcx as i32, hcy as i32, (s * 0.30).max(2.0), hi, core, lo, Some(HD_OUTLINE));
+
+        // Rotating firewall sentinel ring or unlocked ROOT halo + crisp HP pips
+        if !n.hacked && n.kind == NodeKind::Firewall {
+            let r = s * 0.72;
+            canvas.stroke_ellipse_hd(hcx as i32, hcy as i32, (r * 2.0) as i32, r as i32, rgb(246, 128, 62));
+        } else if n.kind == NodeKind::Root && root_open {
+            let r = s * (0.78 + 0.14 * (self.t * 6.0).sin());
+            canvas.stroke_ellipse_hd(hcx as i32, hcy as i32, (r * 2.0) as i32, r as i32, rgb(252, 214, 92));
+        }
+        if !n.hacked && n.max_hp > 1 {
+            for p in 0..n.max_hp {
+                let px = (hcx + (p as f32 - (n.max_hp - 1) as f32 * 0.5) * 6.0) as i32;
+                let py = (hcy - s * 0.76) as i32;
+                let col = if p < n.hp { hi } else { rgb(36, 44, 58) };
+                canvas.fill_rect_hd(px - 2, py, 4, 2, col);
+            }
+        }
+    }
+
+    /// Renders the articulated 32-bit HD Hacker Rootkit Avatar (diamond cyber-spider + glowing core!).
+    fn draw_hd_hacker(&self, canvas: &mut PixelCanvas, hcx: f32, hcy: f32, s: f32, flash: Option<Rgb>) {
+        let sx = s * 2.0;
+        let cloaked = self.cloak_t > 0.0;
+        let hi = flash.unwrap_or(if cloaked { rgb(84, 178, 224) } else { rgb(118, 236, 255) });
+        let lo = flash.unwrap_or(rgb(36, 98, 152));
+
+        if cloaked {
+            let cr = s * 0.85;
+            canvas.radial_glow_hd(hcx as i32, hcy as i32, (cr * 2.2) as i32, (cr * 1.2) as i32, rgb(92, 214, 248), 0.26);
+            canvas.stroke_ellipse_hd(hcx as i32, hcy as i32, (cr * 2.0) as i32, cr as i32, rgb(124, 232, 255));
+        } else {
+            canvas.radial_glow_hd(hcx as i32, hcy as i32, (sx * 0.72) as i32, (s * 0.65) as i32, hi, 0.34);
+        }
+
+        // 6 animated articulated cyber-legs
+        for i in 0..3 {
+            let a = (i as f32 - 1.0) * 0.62;
+            let wig = (self.t * 11.0 + i as f32 * 2.0).sin() * 0.12;
+            let ly = hcy + (a + wig) * s * 0.72;
+            canvas.aa_line_hd(hcx - sx * 0.22, hcy, hcx - sx * 0.68, ly, hi, if cloaked { 0.55 } else { 0.95 });
+            canvas.aa_line_hd(hcx + sx * 0.22, hcy, hcx + sx * 0.68, ly, hi, if cloaked { 0.55 } else { 0.95 });
+        }
+
+        // Faceted diamond hacker chassis + Phong optic core
+        let body = [
+            (hcx, hcy - s * 0.58),
+            (hcx + sx * 0.42, hcy),
+            (hcx, hcy + s * 0.58),
+            (hcx - sx * 0.42, hcy),
+        ];
+        canvas.fill_poly_grad_hd(&body, hi, lo, Some(HD_OUTLINE));
+        canvas.fill_sphere_hd(hcx as i32, hcy as i32, (s * 0.24).max(2.0), rgb(244, 252, 255), rgb(255, 255, 255), hi, Some(HD_OUTLINE));
     }
 }
 
@@ -686,11 +691,12 @@ impl Game for SigkillRootkit {
                 Key::Space | Key::Enter | Key::Action => self.exploit_pulse(sfx),
                 Key::Alt => {
                     if self.cloak_cd <= 0.0 && self.cloak_t <= 0.0 {
-                        self.cloak_t = 2.8;
-                        self.cloak_cd = 5.4;
+                        let ghost = self.exploit_mod == Some(ExploitMod::GhostNet);
+                        self.cloak_t = if ghost { 3.8 } else { 2.8 };
+                        self.cloak_cd = if ghost { 4.2 } else { 5.4 };
                         sfx.play(SfxKind::Slowmo);
                         let (px, py) = self.player_pos();
-                        self.push_popup_world(px, py - 14.0, "МАСКИРОВКА 2.8с!", self.theme.bg, rgb(104, 222, 248));
+                        self.push_popup_world(px, py - 14.0, format!("МАСКИРОВКА {:.1}с!", self.cloak_t), self.theme.bg, rgb(104, 222, 248));
                     }
                 }
                 Key::Restart => {
@@ -711,7 +717,7 @@ impl Game for SigkillRootkit {
         self.popups.step(dt);
         self.shake = (self.shake - dt * 3.8).max(0.0);
 
-        // Animate Watchdog sweep gently even on Start preview!
+        // Animate WATCHDOG scanner cone even on Start preview!
         self.wd_angle += self.wd_dir * self.wd_speed * dt * if self.phase == Phase::Start { 0.55 } else { 1.0 };
         if self.wd_angle > std::f32::consts::PI - 0.34 {
             self.wd_angle = std::f32::consts::PI - 0.34;
@@ -734,7 +740,8 @@ impl Game for SigkillRootkit {
         self.cloak_t = (self.cloak_t - dt).max(0.0);
         self.cloak_cd = (self.cloak_cd - dt).max(0.0);
         self.pulse_cd = (self.pulse_cd - dt).max(0.0);
-        self.move_t = (self.move_t + dt * 6.5).min(1.0);
+        let glide_spd = if self.exploit_mod == Some(ExploitMod::Overclock) { 9.5 } else { 7.0 };
+        self.move_t = (self.move_t + dt * glide_spd).min(1.0);
 
         for p in &mut self.pulses {
             p.ttl -= dt;
@@ -743,9 +750,9 @@ impl Game for SigkillRootkit {
 
         let (px, py) = self.player_pos();
 
-        // 1. Update patrolling ICE Hunters along cables
+        // 1. Patrolling Tracer Drones along fiber links (with forward vision cone detection!)
         let mut hit_ev: Option<(&'static str, &'static str, (f32, f32))> = None;
-        for h in &mut self.hunters {
+        for h in &mut self.drones {
             if h.stun_t > 0.0 {
                 h.stun_t -= dt;
                 continue;
@@ -756,7 +763,6 @@ impl Game for SigkillRootkit {
                 h.from = h.to;
                 let nbs = &self.nodes[h.from].neighbors;
                 if !nbs.is_empty() {
-                    // Pick neighbor tending loosely toward player (or random for fair evasion)
                     if self.rng.f32() < 0.55 {
                         let mut best_nb = nbs[0];
                         let mut best_d = 9999.0f32;
@@ -777,25 +783,35 @@ impl Game for SigkillRootkit {
             let b = &self.nodes[h.to];
             let hx = a.x + (b.x - a.x) * h.prog;
             let hy = a.y + (b.y - a.y) * h.prog;
-            if (hx - px).hypot(hy - py) < 8.5 {
+            let dx = px - hx;
+            let dy = py - hy;
+            let d = dx.hypot(dy);
+            let dir_ang = (b.y - a.y).atan2(b.x - a.x);
+            let p_ang = dy.atan2(dx);
+            let mut adiff = (p_ang - dir_ang).rem_euclid(std::f32::consts::TAU);
+            if adiff > std::f32::consts::PI {
+                adiff = std::f32::consts::TAU - adiff;
+            }
+            let in_cone = self.cur_node != 5 && d < 24.0 && adiff < 0.34;
+            if d < 9.5 || in_cone {
                 hit_ev = Some((
-                    "Перехват защитным демоном ICE",
-                    "Оглушай ICE импульсом [Space] или включи Маскировку [X]!",
+                    "Замечен патрульным ICE-дроном",
+                    "Оглушай дрона EMP-импульсом [Space] или обходи его конус под Маскировкой [X]!",
                     (hx, hy),
                 ));
             }
         }
 
-        // 2. Sweeping WATCHDOG beam detection (from top-center tower `(world_w * 0.5, 9.0)`)
-        if hit_ev.is_none() && self.cur_node != 4 {
+        // 2. Sweeping WATCHDOG volumetric scanner cone detection (node 5 ENTRY is safe!)
+        if hit_ev.is_none() && self.cur_node != 5 {
             let wx = self.world_w * 0.5;
             let wy = 9.0;
             let ang_to_p = (py - wy).atan2(px - wx);
             let diff = (ang_to_p - self.wd_angle).abs();
-            if diff < 0.075 {
+            if diff < 0.08 {
                 hit_ev = Some((
-                    "Засвечен красным лучом WATCHDOG",
-                    "Уходи на соседний узел [WASD] или включи Маскировку [X], чтобы стать невидимым для луча!",
+                    "Засвечен конусом сканера WATCHDOG",
+                    "Уходи на соседний узел [WASD] или включи Маскировку [X], чтобы стать невидимым!",
                     (px, py),
                 ));
             }
@@ -809,143 +825,146 @@ impl Game for SigkillRootkit {
     fn render(&self, canvas: &mut PixelCanvas) {
         let th = &self.theme;
         let st = Stage::from_canvas(canvas, self.world_w);
-        let (sx_off, sy_off) = shake_offset(self.shake, self.t, st.scale);
+        let (sx_hd, sy_hd) = shake_offset_hd(self.shake, self.t, st.scale);
+        let hdw = canvas.hdw as i32;
+        let stage_h = (st.bot_px - st.top_px).max(8);
 
-        // 1. Calm deep obsidian-emerald server matrix backdrop
-        canvas.clear_grad_v(rgb(11, 14, 19), rgb(15, 21, 25));
-        let gstep = (20.0 * st.scale).round().max(12.0) as i32;
-        let gcol = rgb(19, 26, 32);
-        let mut gx = 0;
-        while gx < canvas.pw as i32 {
-            canvas.fill_rect_px(gx, st.top_px, 1, (st.bot_px - st.top_px).max(1), gcol);
-            gx += gstep;
+        // 1. Zoomed-Out Top-Down Cyber-Sector Floor with Glowing PCB Circuit Traces & Lit Server Racks!
+        canvas.fill_rect_grad_v_hd(0, st.top_px, hdw, stage_h, rgb(9, 13, 19), rgb(14, 21, 27));
+
+        // Subtle glowing emerald/cyan PCB circuit traces across floor
+        let gstep_x = (42.0 * st.scale).round().max(26.0) as i32;
+        let gstep_y = (18.0 * st.scale).round().max(12.0) as i32;
+        let trace_c = rgb(19, 32, 38);
+        let mut gx = gstep_x;
+        while gx < hdw - 14 {
+            canvas.fill_rect_hd(gx, st.top_px, 1, stage_h, trace_c);
+            gx += gstep_x;
         }
-        let mut gy = st.top_px;
+        let mut gy = st.top_px + gstep_y;
         while gy < st.bot_px {
-            canvas.fill_rect_px(0, gy, canvas.pw as i32, 1, gcol);
-            gy += gstep;
+            canvas.fill_rect_hd(14, gy, (hdw - 28).max(1), 1, trace_c);
+            gy += gstep_y;
         }
 
-        // 2. Sweeping WATCHDOG Scanner Cone (dashed amber warning lead + sharp coral core ray!)
+        // Lit Server Racks lined neatly along left & right walls of the cyber-sector!
+        let rack_w = (hdw as f32 * 0.042).clamp(10.0, 22.0) as i32;
+        let rack_h = (st.h_px * 0.14).clamp(7.0, 16.0) as i32;
+        let mut ry = st.top_px + 8;
+        let mut r_idx = 0usize;
+        while ry + rack_h < st.bot_px - 4 {
+            for &rx in &[4i32, hdw - rack_w - 4] {
+                canvas.fill_rect_grad_h_hd(rx, ry, rack_w, rack_h, rgb(32, 40, 54), rgb(16, 20, 28));
+                canvas.stroke_rect_hd(rx, ry, rack_w, rack_h, rgb(48, 62, 82));
+                // Blinking server rack status LEDs!
+                for row in 0usize..3 {
+                    let ly = ry + 2 + row as i32 * ((rack_h - 4) / 3).max(2);
+                    let blink = (self.t * 3.5 + (r_idx * 7 + row * 5) as f32).sin() > -0.2;
+                    let led_c = match (r_idx + row) % 3 {
+                        0 => rgb(88, 224, 156),
+                        1 => rgb(96, 214, 248),
+                        _ => rgb(248, 198, 78),
+                    };
+                    if blink {
+                        canvas.fill_rect_hd(rx + 2, ly, 2, 1, led_c);
+                        canvas.fill_rect_hd(rx + rack_w - 5, ly, 2, 1, scale_rgb(led_c, 0.7));
+                    }
+                }
+            }
+            ry += rack_h + 4;
+            r_idx += 1;
+        }
+
+        // 2. Sweeping WATCHDOG Tower & Volumetric Translucent Scanner Cone!
         let tower_wx = self.world_w * 0.5;
-        let tower_wy = 9.5;
-        let tx = st.px_x(tower_wx) + sx_off;
-        let ty = st.px_y(tower_wy) + sy_off;
-        let ray_len = 135.0;
-        // Lead telegraph amber dashed warning ray ahead of sweep direction
+        let tower_wy = 9.0;
+        let tx = st.hpx_x(tower_wx) + sx_hd;
+        let ty = st.hpx_y(tower_wy) + sy_hd;
+        let cone_len_y = st.h_px * 0.92;
+        // Translucent red volumetric scanner cone!
+        self.draw_vision_cone_hd(canvas, tx, ty, self.wd_angle, 0.085, cone_len_y, rgb(238, 72, 92), 0.34);
+        // Dashed amber lead warning ray ahead of sweep direction
         let lead_ang = self.wd_angle + self.wd_dir * 0.14;
-        draw_dashed_line_px(
+        draw_dashed_line_hd(
             canvas,
             tx,
             ty,
-            st.px_x(tower_wx + lead_ang.cos() * ray_len) + sx_off,
-            st.px_y(tower_wy + lead_ang.sin() * ray_len) + sy_off,
-            3,
-            4,
-            (self.t * 20.0) as i32,
-            rgb(236, 178, 72),
+            tx + lead_ang.cos() * cone_len_y * 2.0,
+            ty + lead_ang.sin() * cone_len_y,
+            6.0,
+            6.0,
+            self.t * 36.0,
+            rgb(248, 188, 72),
+            0.78,
         );
-        // Active WATCHDOG crimson scanner rays
-        for &off in &[-0.045f32, 0.0, 0.045] {
-            let a = self.wd_angle + off;
-            let ex = st.px_x(tower_wx + a.cos() * ray_len) + sx_off;
-            let ey = st.px_y(tower_wy + a.sin() * ray_len) + sy_off;
-            let col = if off == 0.0 {
-                rgb(238, 78, 98)
-            } else {
-                rgb(124, 38, 52)
-            };
-            canvas.thick_line_px(tx, ty, ex, ey, if off == 0.0 { 2 } else { 1 }, col);
-        }
-        // Watchdog tower sprite
-        blit_sprite_centered(
-            canvas,
-            WATCHDOG_TOWER,
-            PAL_CYBER,
+        // Sharp crimson core laser ray
+        canvas.aa_line_hd(
             tx,
             ty,
-            st.scale * 0.95,
-            st.scale * 0.95,
-            false,
-            Some(OUTLINE_DARK),
-            None,
+            tx + self.wd_angle.cos() * cone_len_y * 2.0,
+            ty + self.wd_angle.sin() * cone_len_y,
+            rgb(255, 118, 132),
+            0.95,
         );
+        // Watchdog armored sentry tower
+        let ws = st.entity_size(0.11);
+        let sentry = [
+            (tx - ws * 1.4, ty - ws * 0.35),
+            (tx + ws * 1.4, ty - ws * 0.35),
+            (tx + ws * 1.0, ty + ws * 0.45),
+            (tx - ws * 1.0, ty + ws * 0.45),
+        ];
+        canvas.fill_poly_grad_hd(&sentry, rgb(124, 138, 164), rgb(38, 46, 62), Some(HD_OUTLINE));
+        canvas.fill_sphere_hd(tx as i32, ty as i32, (ws * 0.32).max(2.2), rgb(242, 72, 92), rgb(255, 232, 232), rgb(138, 28, 42), Some(HD_OUTLINE));
 
-        // 3. Fiber Cable Links between Network Nodes + animated data packets
+        // 3. Glowing Fiber Links between Network Nodes + Animated Data Packets
         for &(a, b) in &self.edges {
             let na = &self.nodes[a];
             let nb = &self.nodes[b];
-            let x0 = st.px_x(na.x) + sx_off;
-            let y0 = st.px_y(na.y) + sy_off;
-            let x1 = st.px_x(nb.x) + sx_off;
-            let y1 = st.px_y(nb.y) + sy_off;
+            let x0 = st.hpx_x(na.x) + sx_hd;
+            let y0 = st.hpx_y(na.y) + sy_hd;
+            let x1 = st.hpx_x(nb.x) + sx_hd;
+            let y1 = st.hpx_y(nb.y) + sy_hd;
             let active_link = na.hacked && nb.hacked;
-            let col = if active_link {
-                rgb(54, 124, 92)
-            } else {
-                rgb(36, 48, 64)
-            };
-            canvas.thick_line_px(x0, y0, x1, y1, if st.scale >= 2.0 { 2 } else { 1 }, col);
-
-            // Calm animated packet dot cruising along cable
-            let pf = (self.t * 0.45 + (a * 7 + b * 3) as f32 * 0.17).fract();
-            let px = (x0 as f32 + (x1 - x0) as f32 * pf).round() as i32;
-            let py = (y0 as f32 + (y1 - y0) as f32 * pf).round() as i32;
-            canvas.set_px(px, py, if active_link { rgb(98, 214, 152) } else { rgb(82, 118, 146) });
+            let col = if active_link { rgb(72, 198, 138) } else { rgb(44, 62, 86) };
+            canvas.aa_line_hd(x0, y0, x1, y1, col, if active_link { 0.85 } else { 0.65 });
+            if active_link {
+                canvas.aa_line_hd(x0, y0 + 1.0, x1, y1 + 1.0, rgb(146, 246, 198), 0.38);
+            }
+            // Animated data packet cruising along fiber
+            let pf = (self.t * 0.48 + (a * 7 + b * 3) as f32 * 0.17).fract();
+            let px_d = (x0 + (x1 - x0) * pf) as i32;
+            let py_d = (y0 + (y1 - y0) * pf) as i32;
+            let pcol = if active_link { rgb(142, 250, 196) } else { rgb(104, 178, 224) };
+            canvas.fill_rect_hd(px_d - 1, py_d, 3, 2, pcol);
         }
 
-        // 4. Exploit Pulse Shockwave Rings
+        // 4. EMP Exploit Pulse Shockwave Rings
         for p in &self.pulses {
             let frac = 1.0 - (p.ttl / p.max_ttl).clamp(0.0, 1.0);
-            let rad = ((6.0 + frac * 22.0) * st.scale).round() as i32;
-            canvas.stroke_circle_px(st.px_x(p.x) + sx_off, st.px_y(p.y) + sy_off, rad, p.col);
+            let rx = st.hlen_x(4.0 + frac * p.max_rad) as i32;
+            let ry = st.hlen_y(4.0 + frac * p.max_rad * 0.75) as i32;
+            canvas.stroke_ellipse_hd((st.hpx_x(p.x) + sx_hd) as i32, (st.hpx_y(p.y) + sy_hd) as i32, rx, ry, p.col);
         }
 
-        // 5. Large Scaled Server Nodes with clear state badges & labels!
+        // 5. 32-Bit HD Server Terminals & Labels
         let root_open = self.root_unlocked();
+        let node_s = st.entity_size(0.115);
         for (idx, n) in self.nodes.iter().enumerate() {
-            let nx = st.px_x(n.x) + sx_off;
-            let ny = st.px_y(n.y) + sy_off;
-            let spr = if n.hacked {
-                NODE_HACKED_SPR
-            } else {
-                match n.kind {
-                    NodeKind::Entry => NODE_HACKED_SPR,
-                    NodeKind::Target => NODE_TARGET_SPR,
-                    NodeKind::Firewall => NODE_FIREWALL_SPR,
-                    NodeKind::Root => NODE_ROOT_SPR,
-                    NodeKind::Neutral => NODE_NEUTRAL_SPR,
-                }
-            };
-            let sc = if n.kind == NodeKind::Root {
-                st.scale * 1.15
-            } else {
-                st.scale * 0.96
-            };
-            if n.kind == NodeKind::Root && root_open {
-                let hr = ((8.5 + (self.t * 5.0).sin() * 1.4) * st.scale).round() as i32;
-                canvas.stroke_circle_px(nx, ny, hr, rgb(246, 204, 96));
-            }
-            blit_sprite_centered(
-                canvas,
-                spr,
-                PAL_CYBER,
-                nx,
-                ny,
-                sc,
-                sc,
-                false,
-                Some(OUTLINE_DARK),
-                None,
-            );
-            // Node crisp code label right beneath node
-            let lbl_r = ((ny + (6.5 * sc) as i32) / 2).clamp(2, canvas.h.saturating_sub(5) as i32) as usize;
-            let lbl = if n.hacked && idx != 4 { "OK" } else { n.label };
+            let nx = st.hpx_x(n.x) + sx_hd;
+            let ny = st.hpx_y(n.y) + sy_hd;
+            let s = if n.kind == NodeKind::Root { node_s * 1.25 } else { node_s };
+            self.draw_hd_terminal(canvas, n, nx, ny, s, root_open);
+
+            let lbl_r = (((ny + s * 0.72) as i32) / 2).clamp(2, canvas.h.saturating_sub(5) as i32) as usize;
+            let lbl = if n.hacked && idx != 5 { "OK" } else { n.label };
             let lbl_c = st.cell_x(n.x).saturating_sub(lbl.chars().count() / 2);
             let lbl_col = if n.hacked {
                 rgb(98, 214, 152)
             } else if n.kind == NodeKind::Root {
                 if root_open { rgb(246, 204, 96) } else { rgb(186, 136, 238) }
+            } else if n.kind == NodeKind::Upgrade {
+                rgb(212, 134, 252)
             } else if n.kind == NodeKind::Target {
                 rgb(246, 204, 96)
             } else if n.kind == NodeKind::Firewall {
@@ -956,91 +975,58 @@ impl Game for SigkillRootkit {
             canvas.put_text(lbl_c, lbl_r, lbl, lbl_col, None, !n.hacked);
         }
 
-        // 6. Patrolling ICE Hunter Daemons
-        for h in &self.hunters {
+        // 6. Patrolling HD Tracer Drones with Visible Translucent Directional Vision Cones!
+        let drone_s = st.entity_size(0.115);
+        for h in &self.drones {
             let a = &self.nodes[h.from];
             let b = &self.nodes[h.to];
             let hx = a.x + (b.x - a.x) * h.prog;
             let hy = a.y + (b.y - a.y) * h.prog;
-            let x_px = st.px_x(hx) + sx_off;
-            let y_px = st.px_y(hy) + sy_off;
-            let flash = if h.stun_t > 0.0 {
-                Some(rgb(104, 218, 246))
-            } else {
-                None
-            };
-            blit_sprite_centered(
-                canvas,
-                ICE_SPR,
-                PAL_CYBER,
-                x_px,
-                y_px,
-                st.scale * 0.96,
-                st.scale * 0.96,
-                false,
-                Some(OUTLINE_DARK),
-                flash,
-            );
+            let x_hd = st.hpx_x(hx) + sx_hd;
+            let y_hd = st.hpx_y(hy) + sy_hd;
+            let dir_ang = (b.y - a.y).atan2(b.x - a.x);
+
             if h.stun_t <= 0.0 {
-                draw_telegraph(
-                    canvas,
-                    th,
-                    st.cell_x(hx),
-                    st.cell_y(hy).saturating_sub(2),
-                    0.8,
-                );
+                // Visible translucent crimson scanner vision cone ahead of drone!
+                self.draw_vision_cone_hd(canvas, x_hd, y_hd, dir_ang, 0.34, st.hlen_y(20.0), rgb(242, 86, 102), 0.30);
+                draw_hd_drone(canvas, x_hd, y_hd, drone_s, self.t, rgb(246, 78, 96), None);
+                draw_telegraph(canvas, th, st.cell_x(hx), st.cell_y(hy).saturating_sub(2), 0.8);
+            } else {
+                // EMP-stunned icy cyan drone + electric stun ring
+                canvas.stroke_ellipse_hd(x_hd as i32, y_hd as i32, (drone_s * 1.6) as i32, (drone_s * 0.8) as i32, rgb(104, 226, 252));
+                draw_hd_drone(canvas, x_hd, y_hd, drone_s, self.t, rgb(104, 224, 252), Some(rgb(104, 214, 246)));
             }
         }
 
-        // 7. Rootkit Player Avatar
+        // 7. Articulated 32-Bit HD Hacker Avatar
         let (pwx, pwy) = self.player_pos();
-        let px_i = st.px_x(pwx) + sx_off;
-        let py_i = st.px_y(pwy) + sy_off;
+        let px_hd = st.hpx_x(pwx) + sx_hd;
+        let py_hd = st.hpx_y(pwy) + sy_hd;
+        let hero_s = st.entity_size(0.125);
         let blink_hide = self.invuln_t > 0.0 && ((self.t * 18.0) as i32 % 2 == 0);
         if !blink_hide {
-            let cloak_tint = if self.cloak_t > 0.0 {
-                let cr = (8.0 * st.scale).round() as i32;
-                canvas.stroke_circle_px(px_i, py_i, cr, rgb(104, 222, 248));
-                Some(scale_rgb(rgb(104, 222, 248), 0.72))
-            } else if self.hit_flash > 0.0 {
-                Some(rgb(252, 248, 240))
-            } else {
-                None
-            };
-            blit_sprite_centered(
-                canvas,
-                ROOTKIT_SPR,
-                PAL_CYBER,
-                px_i,
-                py_i,
-                st.scale * 1.05,
-                st.scale * 1.05,
-                false,
-                Some(OUTLINE_DARK),
-                cloak_tint,
-            );
+            let flash = if self.hit_flash > 0.0 { Some(rgb(252, 248, 240)) } else { None };
+            self.draw_hd_hacker(canvas, px_hd, py_hd, hero_s, flash);
         }
 
         // Cloak bar cleanly in top-left corner of stage
-        let cw = (20.0 * st.scale).round().clamp(14.0, 52.0) as i32;
+        let cw = (hdw / 6).clamp(32, 104);
+        let cloak_max = if self.exploit_mod == Some(ExploitMod::GhostNet) { 3.8 } else { 2.8 };
+        let cd_max = if self.exploit_mod == Some(ExploitMod::GhostNet) { 4.2 } else { 5.4 };
         let cloak_frac = if self.cloak_t > 0.0 {
-            self.cloak_t / 2.8
+            self.cloak_t / cloak_max
         } else {
-            1.0 - (self.cloak_cd / 5.4).clamp(0.0, 1.0)
+            1.0 - (self.cloak_cd / cd_max).clamp(0.0, 1.0)
         };
-        draw_bar_px(
+        draw_bar_hd(
             canvas,
-            4,
+            10,
             st.top_px + 2,
             cw,
             2,
             cloak_frac,
             rgb(76, 178, 224),
-            if self.cloak_t > 0.0 {
-                rgb(246, 204, 96)
-            } else {
-                rgb(104, 222, 248)
-            },
+            if self.cloak_t > 0.0 { rgb(246, 204, 96) } else { rgb(104, 222, 248) },
             rgb(20, 26, 36),
         );
         let c_lbl = if self.cloak_t > 0.0 {
@@ -1051,7 +1037,7 @@ impl Game for SigkillRootkit {
             format!("ПЕРЕЗАРЯДКА {:.1}с", self.cloak_cd)
         };
         canvas.put_text(
-            4,
+            5,
             ((st.top_px + 5) / 2) as usize,
             &c_lbl,
             if self.cloak_t > 0.0 { th.gold } else { th.accent2 },
@@ -1059,8 +1045,8 @@ impl Game for SigkillRootkit {
             self.cloak_t > 0.0,
         );
 
-        // 8. Particles & Popups
-        self.particles.render(canvas, &st, sx_off, sy_off);
+        // 8. HD Particles & Popups
+        self.particles.render(canvas, &st, sx_hd, sy_hd);
         self.popups.render(canvas);
 
         // 9. Top Stats & Context Buttons
@@ -1070,11 +1056,12 @@ impl Game for SigkillRootkit {
         } else {
             format!("ЦЕЛЕЙ: {}", rem)
         };
+        let mod_s = self.exploit_mod.map(|m| m.label().to_string()).unwrap_or_else(|| format!("v{}", self.exploit_lvl));
         let stats = [
             ("ОЧКИ", fmt_num(self.score), th.gold),
             ("СЕКТОР", format!("{}", self.sector), th.accent2),
+            ("ЭКСПЛОЙТ", mod_s, rgb(212, 134, 252)),
             ("ЗАДАЧА", goal_s, if rem == 0 { rgb(186, 136, 238) } else { th.gold }),
-            ("РЕКОРД", fmt_num(self.best), th.text),
         ];
         draw_top_stats(canvas, th, "SIGKILL // ROOTKIT", &stats, Some((self.hp, 3)));
 
@@ -1085,7 +1072,7 @@ impl Game for SigkillRootkit {
             ],
             Phase::Playing => vec![
                 ActionBtn::primary("WASD / ←→↑↓", "Узел сети", th.accent2),
-                ActionBtn::primary("Space / Enter", "Взлом / Импульс", th.gold),
+                ActionBtn::primary("Space / Enter", "Взлом / EMP", th.gold),
                 ActionBtn::normal(
                     "X",
                     if self.cloak_t > 0.0 {
@@ -1108,7 +1095,7 @@ impl Game for SigkillRootkit {
 
         // 10. Overlays
         if self.phase == Phase::Start {
-            let hero_top_row = ((py_i - (8.0 * st.scale) as i32).max(6) / 2) as usize;
+            let hero_top_row = ((py_hd - hero_s * 0.9).max(6.0) as usize) / 2;
             let pulse = 0.5 + 0.5 * (self.t * 4.5).sin();
             draw_here_marker(
                 canvas,
@@ -1122,16 +1109,16 @@ impl Game for SigkillRootkit {
                 canvas,
                 th,
                 "SIGKILL // ROOTKIT",
-                "Взломай все золотые узлы, открой ROOT и избегай сканера WATCHDOG!",
+                "Взломай терминалы, забери Модуль Эксплойта и захвати ROOT!",
                 &[
-                    ("▣ ЦЕЛИ", rgb(246, 204, 96), "Золотые узлы и Файрволы — взламывай по [Space]"),
-                    ("◈ ROOT", rgb(186, 136, 238), "Открывается после взлома целей — даёт +600 и +1 ♥!"),
-                    ("◉ WATCHDOG", rgb(234, 82, 102), "Красный луч и ICE-дроны — прячься под [X] или уходи!"),
+                    ("▣ ЦЕЛИ / MOD", rgb(246, 204, 96), "Золотые узлы, Файрволы и фиолетовый MOD-апгрейд [Space]"),
+                    ("◈ ROOT", rgb(186, 136, 238), "Открывается после целей — даёт +650 и +1 ♥!"),
+                    ("◉ КОНУСЫ ICE", rgb(234, 82, 102), "Избегай конусов обзора дронов и луча WATCHDOG ([X] Невидимость)"),
                 ],
                 &[
-                    ("WASD / ←→↑↓", "Перейти на соседний узел по кабелю"),
-                    ("Space / Enter", "Импульс взлома (ломает узлы и оглушает ICE!)"),
-                    ("X / C", "Маскировка на 2.8с (невидимость от луча и ICE)"),
+                    ("WASD / ←→↑↓", "Перейти по кабелю на соседний терминал"),
+                    ("Space / Enter", "Взломать узел + EMP-оглушение ближайших дронов"),
+                    ("X / C", "Маскировка (невидимость для конусов и WATCHDOG)"),
                     ("?", "Открыть правила"),
                 ],
                 self.t,
@@ -1164,11 +1151,11 @@ impl Game for SigkillRootkit {
                 th,
                 "ПРАВИЛА · SIGKILL // ROOTKIT",
                 &[
-                    "• Перемещайся по кабелям между узлами сети с помощью [WASD / стрелок].",
-                    "• Нажми [Space / Enter] на золотом узле для взлома (оранжевый Файрвол требует 2 удара).",
-                    "• Когда все целевые узлы взломаны, открывается фиолетовый ROOT справа — захвати его!",
-                    "• [Space] также оглушает ближайших красных ICE-дронов на 2.6 сек (+120 очков).",
-                    "• Если к тебе приближается луч WATCHDOG — перепрыгни на другой узел или жми [X] Маскировка!",
+                    "• Перемещайся по оптоволокну между 15 терминалами сектора с помощью [WASD / стрелок].",
+                    "• [Space / Enter] взламывает узел и бьёт EMP-волной, оглушая патрульных ICE-дронов!",
+                    "• Взломай фиолетовый узел MOD для апгрейда: Разгон-EMP, Взлом v2 (ваншот Файрволов) или Призрак+.",
+                    "• Следи за красными конусами обзора дронов и сканером WATCHDOG — прячься под [X]!",
+                    "• Когда все цели взломаны, захватывай ROOT справа (+650 очков и +1 ♥)!",
                 ],
             );
         }

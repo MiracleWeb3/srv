@@ -1,43 +1,25 @@
-//! Turbo Roach Bets — Giant 5-lane derby stadium filling 80% of screen height & width,
-//! 5 HUGE scaled multi-frame animated pixel-art cyber-roaches with scurrying legs & nitro flames,
-//! animated water puddles with splash droplets, checkered photo-finish arch, and live odds.
+//! Turbo Roach Bets — Zoomed-out 32/64-bit HD 5-lane Cyber-Stadium,
+//! sleek articulated `draw_hd_cyber_roach` racers with huge visible track ahead,
+//! overhead floodlights & neon crowd strips, glossy ripple water puddles,
+//! glowing turbo chevrons, photo-finish checkered arch, [1×/2×/4×] speed & live Russian commentary.
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::sprite::{blit_sprite_centered, ParticlePool, PopupManager, OUTLINE_DARK};
+use crate::engine::hd::{draw_hd_cyber_roach, HD_OUTLINE};
+use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_start_card, draw_top_stats,
     draw_turn_banner, ActionBtn,
 };
 use crate::engine::{lerp_rgb, rgb, scale_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::crypto::{
-    clamp_bet, clear_calm_stage, fmt_rub, fmt_signed_rub, step_bet, StageRect, BET_STEPS,
-    COL_CYAN_HI, COL_CYAN_MID, COL_EMERALD_HI, COL_GOLD_HI, COL_SILVER_HI, START_BANK,
+    clamp_bet, clear_calm_stage, draw_bevel_tile_hd, fmt_rub, fmt_signed_rub, step_bet, StageRect,
+    BET_STEPS, COL_CYAN_HI, COL_CYAN_MID, COL_EMERALD_HI, COL_GOLD_HI, COL_GOLD_MID, COL_SILVER_HI,
+    START_BANK,
 };
 use crate::term::Key;
 
 const LANES: usize = 5;
-
-// 14×7 Multi-frame Cyber-Roach (frame 0 & frame 1 scurrying legs!)
-const ROACH_F0: &[&str] = &[
-    "..L...L...L.A.",
-    "...BBBBBBBBA..",
-    "..BBBBCCBBBCW.",
-    ".BBBBBCCBBCCC.",
-    "..BBBBCCBBBCW.",
-    "...BBBBBBBBA..",
-    ".L...L...L..A.",
-];
-
-const ROACH_F1: &[&str] = &[
-    ".L...L...L..A.",
-    "...BBBBBBBBA..",
-    "..BBBBCCBBBCW.",
-    ".BBBBBCCBBCCC.",
-    "..BBBBCCBBBCW.",
-    "...BBBBBBBBA..",
-    "..L...L...L.A.",
-];
 
 const ROACH_NAMES: [&str; LANES] = [
     "КИБЕР-УС",
@@ -48,11 +30,11 @@ const ROACH_NAMES: [&str; LANES] = [
 ];
 
 const ROACH_COLORS: [(Rgb, Rgb); LANES] = [
-    (rgb(236, 126, 72), rgb(252, 206, 114)), // Copper-Gold
-    (rgb(88, 198, 232), rgb(186, 246, 255)), // Cyber-Cyan
-    (rgb(104, 212, 148), rgb(198, 252, 218)), // Bio-Emerald
-    (rgb(226, 94, 126), rgb(252, 178, 198)), // Crimson-Rose
-    (rgb(186, 134, 238), rgb(236, 210, 255)), // Violet-Plasma
+    (rgb(236, 126, 72), rgb(252, 214, 124)), // Copper-Gold
+    (rgb(78, 194, 236), rgb(192, 248, 255)), // Cyber-Cyan
+    (rgb(94, 214, 146), rgb(206, 254, 222)), // Bio-Emerald
+    (rgb(232, 86, 124), rgb(254, 186, 206)), // Crimson-Rose
+    (rgb(184, 128, 242), rgb(238, 216, 255)), // Violet-Plasma
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,15 +49,30 @@ struct Roach {
     pos: f32, // 0.0..=1.0
     vel: f32,
     base_spd: f32,
-    puddle_skill: f32, // 0.5..1.0
-    turbo_power: f32,  // 0.8..1.35
-    form_bars: usize,  // 1..=5
+    puddle_skill: f32,
+    turbo_power: f32,
+    form_bars: usize,
     odds: f64,
     nitro_t: f32,
     splash_t: f32,
+    leg_phase: f32,
     finish_time: Option<f32>,
-    puddles: [f32; 2], // normalized X positions
+    puddles: [f32; 2],
     boost_pad: f32,
+    hit_boost: bool,
+}
+
+struct StadiumGeom {
+    badge_w_cells: i32,
+    badge_hdw: i32,
+    track_hx0: i32,
+    track_hdw: i32,
+    fin_hdw: i32,
+    grand_hy0: i32,
+    grand_h: i32,
+    track_hy0: i32,
+    lane_h: i32,
+    ticker_row: usize,
 }
 
 pub struct TurboRoach {
@@ -96,9 +93,13 @@ pub struct TurboRoach {
     phase: RacePhase,
     race_t: f32,
     roaches: Vec<Roach>,
+    leader_idx: usize,
     winner_idx: Option<usize>,
     last_margin_s: f32,
     last_delta: i64,
+    photo_flash_t: f32,
+    commentary: String,
+    commentary_cd: f32,
 
     t: f32,
     particles: ParticlePool,
@@ -123,9 +124,13 @@ impl TurboRoach {
             phase: RacePhase::Betting,
             race_t: 0.0,
             roaches: Vec::with_capacity(LANES),
+            leader_idx: 0,
             winner_idx: None,
             last_margin_s: 0.0,
             last_delta: 0,
+            photo_flash_t: 0.0,
+            commentary: "КОММЕНТАТОР: Трибуны Кибер-Стадиона гудят! Выбирай фаворита и жми [Space]!".to_string(),
+            commentary_cd: 0.0,
             t: 0.0,
             particles: ParticlePool::new(),
             popups: PopupManager::new(),
@@ -139,21 +144,26 @@ impl TurboRoach {
         self.phase = RacePhase::Betting;
         self.race_t = 0.0;
         self.speed_mult = 1;
+        self.leader_idx = 0;
         self.winner_idx = None;
         self.last_margin_s = 0.0;
+        self.photo_flash_t = 0.0;
+        self.commentary_cd = 0.0;
         self.bet = clamp_bet(self.bet, self.bank);
 
         let mut strengths = [0.0f64; LANES];
         for i in 0..LANES {
-            let base_spd = self.rng.range_f32(0.088, 0.118);
+            let base_spd = self.rng.range_f32(0.086, 0.116);
             let puddle_skill = self.rng.range_f32(0.48, 0.96);
-            let turbo_power = self.rng.range_f32(0.85, 1.32);
-            let score = (base_spd as f64) * 5.2 + (puddle_skill as f64) * 0.18 + (turbo_power as f64) * 0.16;
+            let turbo_power = self.rng.range_f32(0.86, 1.34);
+            let score = (base_spd as f64) * 5.2
+                + (puddle_skill as f64) * 0.18
+                + (turbo_power as f64) * 0.16;
             strengths[i] = score.exp();
 
-            let p1 = self.rng.range_f32(0.22, 0.44);
-            let p2 = self.rng.range_f32(0.56, 0.78);
-            let bp = self.rng.range_f32(0.32, 0.84);
+            let p1 = self.rng.range_f32(0.18, 0.43);
+            let p2 = self.rng.range_f32(0.55, 0.80);
+            let bp = self.rng.range_f32(0.28, 0.84);
 
             self.roaches.push(Roach {
                 pos: 0.0,
@@ -165,19 +175,33 @@ impl TurboRoach {
                 odds: 4.0,
                 nitro_t: 0.0,
                 splash_t: 0.0,
+                leg_phase: i as f32 * 1.3,
                 finish_time: None,
                 puddles: [p1, p2],
                 boost_pad: bp,
+                hit_boost: false,
             });
         }
 
         let sum_s: f64 = strengths.iter().sum::<f64>().max(0.001);
+        let mut fav = 0usize;
+        let mut best_p = 0.0f64;
         for i in 0..LANES {
             let prob = (strengths[i] / sum_s).clamp(0.08, 0.48);
+            if prob > best_p {
+                best_p = prob;
+                fav = i;
+            }
             let raw_odds = (0.94 / prob).clamp(1.9, 9.8);
             self.roaches[i].odds = (raw_odds * 10.0).round() / 10.0;
             self.roaches[i].form_bars = ((prob * 14.0).round() as usize).clamp(1, 5);
         }
+        self.commentary = format!(
+            "ЭФИР: Фаворит забега — #{} {} (×{:.1})! Лужи пролиты, турбо-пады заряжены!",
+            fav + 1,
+            ROACH_NAMES[fav],
+            self.roaches[fav].odds
+        );
     }
 
     fn start_race(&mut self, sfx: &mut Sfx) {
@@ -189,13 +213,23 @@ impl TurboRoach {
         self.phase = RacePhase::Racing;
         self.race_t = 0.0;
         self.speed_mult = 1;
+        self.photo_flash_t = 0.0;
+        self.commentary_cd = 0.7;
+        self.leader_idx = self.pick;
         for r in &mut self.roaches {
             r.pos = 0.0;
             r.vel = r.base_spd;
-            r.nitro_t = 0.25;
+            r.nitro_t = 0.28;
             r.splash_t = 0.0;
             r.finish_time = None;
+            r.hit_boost = false;
         }
+        self.commentary = format!(
+            "СТАРТ! Ворота открыты! Ставка {} на #{} {} — ПОГНАЛИ!",
+            fmt_rub(self.bet),
+            self.pick + 1,
+            ROACH_NAMES[self.pick]
+        );
         sfx.play(SfxKind::Boost);
     }
 
@@ -206,14 +240,55 @@ impl TurboRoach {
         sfx.play(SfxKind::Coin);
     }
 
-    fn lane_geometry(st: &StageRect) -> (i32, i32, i32, i32, i32) {
-        let badge_w = if st.pw >= 120 { 26 } else if st.pw >= 86 { 20 } else { 15 };
-        let track_x0 = st.px0 + badge_w + 1;
-        let finish_w = if st.pw >= 120 { 6 } else { 4 };
-        let track_w = (st.pw - badge_w - finish_w - 4).max(20);
-        let lane_h = ((st.ph - 4) / LANES as i32).max(4);
-        let track_y0 = st.py0 + (st.ph - lane_h * LANES as i32) / 2;
-        (badge_w, track_x0, track_w, track_y0, lane_h)
+    fn stadium_geometry(st: &StageRect) -> StadiumGeom {
+        let badge_w_cells = if st.w >= 130 {
+            26
+        } else if st.w >= 92 {
+            21
+        } else {
+            16
+        };
+        let badge_hdw = badge_w_cells * 2;
+        let fin_hdw = if st.w >= 120 { 12 } else { 8 };
+        let track_hx0 = st.hx0() + badge_hdw + 2;
+        let track_hdw = (st.hdw() - badge_hdw - fin_hdw - 6).max(36);
+
+        let grand_h = if st.hdh() >= 68 {
+            10
+        } else if st.hdh() >= 44 {
+            6
+        } else {
+            2
+        };
+        let ticker_h = if st.hdh() >= 36 { 4 } else { 2 };
+        let avail_h = (st.hdh() - grand_h - ticker_h - 2).max(LANES as i32 * 5);
+        let lane_h = (avail_h / LANES as i32).max(5);
+        let track_h = lane_h * LANES as i32;
+        let grand_hy0 = st.hy0();
+        let track_hy0 = grand_hy0 + grand_h + ((avail_h - track_h) / 2).max(0);
+        let ticker_row = (st.y0 + st.h).saturating_sub(1).max(st.y0);
+
+        StadiumGeom {
+            badge_w_cells,
+            badge_hdw,
+            track_hx0,
+            track_hdw,
+            fin_hdw,
+            grand_hy0,
+            grand_h,
+            track_hy0,
+            lane_h,
+            ticker_row,
+        }
+    }
+
+    fn cycle_speed(&mut self, sfx: &mut Sfx) {
+        self.speed_mult = match self.speed_mult {
+            1 => 2,
+            2 => 4,
+            _ => 1,
+        };
+        sfx.play(SfxKind::Select);
     }
 }
 
@@ -297,13 +372,8 @@ impl Game for TurboRoach {
                 _ => {}
             },
             RacePhase::Racing => {
-                if matches!(key, Key::Space | Key::Enter) {
-                    self.speed_mult = match self.speed_mult {
-                        1 => 2,
-                        2 => 4,
-                        _ => 1,
-                    };
-                    sfx.play(SfxKind::Select);
+                if matches!(key, Key::Space | Key::Enter | Key::Alt | Key::Tab) {
+                    self.cycle_speed(sfx);
                 }
             }
             RacePhase::Finished => {
@@ -319,8 +389,21 @@ impl Game for TurboRoach {
         self.t += dt;
         self.particles.step(dt);
         self.popups.step(dt);
+        if self.photo_flash_t > 0.0 {
+            self.photo_flash_t = (self.photo_flash_t - dt * 2.4).max(0.0);
+        }
+        if self.commentary_cd > 0.0 {
+            self.commentary_cd = (self.commentary_cd - dt).max(0.0);
+        }
 
-        if !self.started || self.phase != RacePhase::Racing {
+        // Idle subtle leg twitch in starting gates
+        if self.phase != RacePhase::Racing {
+            for r in &mut self.roaches {
+                r.leg_phase += dt * 4.5;
+            }
+            return;
+        }
+        if !self.started {
             return;
         }
 
@@ -328,13 +411,20 @@ impl Game for TurboRoach {
         self.race_t += sim_dt;
 
         let st = StageRect::compute(self.w, self.h, 2);
-        let (_, track_x0, track_w, track_y0, lane_h) = Self::lane_geometry(&st);
+        let geom = Self::stadium_geometry(&st);
 
         let mut finished_count = 0usize;
+        let mut best_pos = -1.0f32;
+        let mut cur_leader = self.leader_idx;
+
         for i in 0..LANES {
             let r = &mut self.roaches[i];
             if r.finish_time.is_some() {
                 finished_count += 1;
+                if r.pos > best_pos {
+                    best_pos = r.pos;
+                    cur_leader = i;
+                }
                 continue;
             }
             if r.nitro_t > 0.0 {
@@ -344,42 +434,91 @@ impl Game for TurboRoach {
                 r.splash_t = (r.splash_t - sim_dt).max(0.0);
             }
 
-            // Check water puddles
             let in_puddle = r.puddles.iter().any(|&px| (r.pos - px).abs() < 0.042);
             if in_puddle {
-                r.splash_t = 0.25;
+                let first_splash = r.splash_t <= 0.01;
+                r.splash_t = 0.28;
                 if self.rng.f32() < 0.45 {
-                    let sx = track_x0 as f32 + r.pos * track_w as f32;
-                    let sy = track_y0 as f32 + (i as f32 + 0.5) * lane_h as f32;
-                    self.particles.burst(&mut self.rng, sx, sy, 2, 20.0, COL_CYAN_HI, COL_CYAN_MID, 28.0);
+                    let hx = geom.track_hx0 as f32 + r.pos * geom.track_hdw as f32;
+                    let hy = geom.track_hy0 as f32 + (i as f32 + 0.5) * geom.lane_h as f32;
+                    self.particles.burst(
+                        &mut self.rng,
+                        hx * 0.5,
+                        hy,
+                        2,
+                        18.0,
+                        COL_CYAN_HI,
+                        COL_CYAN_MID,
+                        28.0,
+                    );
+                }
+                if first_splash && self.commentary_cd <= 0.0 && (i == self.pick || self.rng.f32() < 0.35) {
+                    self.commentary = format!(
+                        "БРЫЗГИ! #{} {} влетает в лужу — потеря скорости!",
+                        i + 1,
+                        ROACH_NAMES[i]
+                    );
+                    self.commentary_cd = 1.0;
                 }
             }
 
-            // Check orange turbo boost pad
-            if (r.pos - r.boost_pad).abs() < 0.025 && r.nitro_t < 0.3 {
-                r.nitro_t = 0.85;
+            // Turbo boost pad trigger
+            if !r.hit_boost && (r.pos - r.boost_pad).abs() < 0.028 {
+                r.hit_boost = true;
+                r.nitro_t = 0.92;
+                if self.commentary_cd <= 0.0 {
+                    self.commentary = format!(
+                        "ТУРБО-РЫВОК! #{} {} врубает форсаж на оранжевых шевронах!",
+                        i + 1,
+                        ROACH_NAMES[i]
+                    );
+                    self.commentary_cd = 1.05;
+                }
             }
-            // Random late-race nitro surge!
-            if r.pos > 0.72 && r.nitro_t <= 0.0 && self.rng.f32() < 0.025 * self.speed_mult as f32 {
-                r.nitro_t = 0.75;
+            // Dramatic late-race overdrive!
+            if r.pos > 0.74 && r.nitro_t <= 0.0 && self.rng.f32() < 0.025 * self.speed_mult as f32 {
+                r.nitro_t = 0.72;
+                if self.commentary_cd <= 0.0 {
+                    self.commentary = format!(
+                        "ФИНИШНЫЙ СПУРТ! #{} {} выжимает максимум перед аркой!",
+                        i + 1,
+                        ROACH_NAMES[i]
+                    );
+                    self.commentary_cd = 1.0;
+                }
             }
 
             let jitter = self.rng.range_f32(0.76, 1.30);
             let mut target_v = r.base_spd * jitter;
             if in_puddle {
-                target_v *= 0.45 + 0.45 * r.puddle_skill;
+                target_v *= 0.46 + 0.44 * r.puddle_skill;
             }
             if r.nitro_t > 0.0 {
-                target_v *= 1.25 * r.turbo_power.min(1.3);
+                target_v *= 1.26 * r.turbo_power.min(1.32);
                 if self.rng.f32() < 0.55 {
-                    let sx = track_x0 as f32 + r.pos * track_w as f32 - 6.0;
-                    let sy = track_y0 as f32 + (i as f32 + 0.5) * lane_h as f32;
-                    self.particles.burst(&mut self.rng, sx, sy, 2, 16.0, COL_GOLD_HI, rgb(246, 118, 48), 4.0);
+                    let hx = geom.track_hx0 as f32 + r.pos * geom.track_hdw as f32 - 12.0;
+                    let hy = geom.track_hy0 as f32 + (i as f32 + 0.5) * geom.lane_h as f32;
+                    self.particles.burst(
+                        &mut self.rng,
+                        hx * 0.5,
+                        hy,
+                        2,
+                        15.0,
+                        COL_GOLD_HI,
+                        rgb(246, 118, 48),
+                        4.0,
+                    );
                 }
             }
 
             r.vel += (target_v - r.vel) * (sim_dt * 5.0).min(1.0);
             r.pos += r.vel * sim_dt;
+            r.leg_phase += sim_dt * (16.0 + r.vel * 110.0);
+
+            if r.pos > best_pos {
+                best_pos = r.pos;
+                cur_leader = i;
+            }
 
             if r.pos >= 1.0 {
                 r.pos = 1.0;
@@ -387,11 +526,24 @@ impl Game for TurboRoach {
                 finished_count += 1;
                 if self.winner_idx.is_none() {
                     self.winner_idx = Some(i);
+                    self.photo_flash_t = 1.0;
                 }
             }
         }
 
-        // End race once top 2 finish or winner + 0.55s
+        if cur_leader != self.leader_idx && self.winner_idx.is_none() {
+            self.leader_idx = cur_leader;
+            if self.commentary_cd <= 0.0 {
+                self.commentary = format!(
+                    "ОБГОН! #{} {} вырывается в лидеры ({:.0}% дистанции)!",
+                    cur_leader + 1,
+                    ROACH_NAMES[cur_leader],
+                    best_pos * 100.0
+                );
+                self.commentary_cd = 0.9;
+            }
+        }
+
         let first_ft = self
             .roaches
             .iter()
@@ -402,7 +554,11 @@ impl Game for TurboRoach {
             let win_i = self.winner_idx.unwrap_or(0);
             let mut times: Vec<f32> = self.roaches.iter().filter_map(|r| r.finish_time).collect();
             times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            self.last_margin_s = if times.len() >= 2 { (times[1] - times[0]).max(0.01) } else { 0.12 };
+            self.last_margin_s = if times.len() >= 2 {
+                (times[1] - times[0]).max(0.01)
+            } else {
+                0.12
+            };
 
             if win_i == self.pick {
                 let payout = (self.bet as f64 * self.roaches[win_i].odds).round() as i64;
@@ -411,12 +567,20 @@ impl Game for TurboRoach {
                     self.best = self.bank;
                 }
                 self.last_delta = payout - self.bet;
+                self.commentary = format!(
+                    "ФОТОФИНИШ! ПОБЕДА #{} {} (+{:.2}с)! Твой куш: {} ({})!",
+                    win_i + 1,
+                    ROACH_NAMES[win_i],
+                    self.last_margin_s,
+                    fmt_rub(payout),
+                    fmt_signed_rub(self.last_delta)
+                );
                 sfx.play(SfxKind::Win);
                 self.particles.burst(
                     &mut self.rng,
-                    (track_x0 + track_w) as f32,
-                    (track_y0 + (win_i as i32) * lane_h + lane_h / 2) as f32,
-                    48,
+                    ((geom.track_hx0 + geom.track_hdw) as f32) * 0.5,
+                    (geom.track_hy0 + (win_i as i32) * geom.lane_h + geom.lane_h / 2) as f32,
+                    50,
                     58.0,
                     COL_GOLD_HI,
                     COL_EMERALD_HI,
@@ -431,6 +595,13 @@ impl Game for TurboRoach {
                 );
             } else {
                 self.last_delta = -self.bet;
+                self.commentary = format!(
+                    "ФОТОФИНИШ! #{} {} берёт кубок с отрывом +{:.2}с · Ставка {} не сыграла",
+                    win_i + 1,
+                    ROACH_NAMES[win_i],
+                    self.last_margin_s,
+                    fmt_rub(self.bet)
+                );
                 sfx.play(SfxKind::Hit);
                 self.popups.push(
                     (st.x0 + st.w / 2) as f32,
@@ -453,18 +624,19 @@ impl Game for TurboRoach {
         draw_top_stats(
             canvas,
             &self.th,
-            "TURBO ROACH BETS · СТАДИОН",
+            "TURBO ROACH BETS · КИБЕР-СТАДИОН HD",
             &[
                 ("Банк:", fmt_rub(self.bank), self.th.gold),
                 ("Ставка:", fmt_rub(self.bet), self.th.accent2),
                 ("Бегун:", format!("#{} ×{:.1}", self.pick + 1, picked.odds), self.th.accent),
+                ("Скорость:", format!("×{}", self.speed_mult), self.th.gold),
                 ("Рекорд:", fmt_rub(self.best), self.th.good),
             ],
             None,
         );
 
         let (b_txt, b_col) = if !self.started {
-            ("5 ГИГАНТСКИХ КИБЕР-ТАРАКАНОВ, ЛУЖИ И ТУРБО — ВЫБЕРИ ПОБЕДИТЕЛЯ!", self.th.gold)
+            ("5 КИБЕР-ТАРАКАНОВ НА ПРОСТОРНОМ СТАДИОНЕ — ВЫБЕРИ ПОБЕДИТЕЛЯ!", self.th.gold)
         } else if broke {
             ("БАНК ПУСТ — НАЖМИ [R] ДЛЯ НОВЫХ 1 000 ₽!", self.th.warn)
         } else {
@@ -475,9 +647,9 @@ impl Game for TurboRoach {
                 ),
                 RacePhase::Racing => (
                     match self.speed_mult {
-                        4 => "ЗАБЕГ ИДЁТ (СКОРОСТЬ ×4)! ЖМИ [SPACE] ДЛЯ ПЕРЕКЛЮЧЕНИЯ КАМЕРЫ",
-                        2 => "ЗАБЕГ ИДЁТ (СКОРОСТЬ ×2)! ЖМИ [SPACE] ДЛЯ ×4 УСКОРЕНИЯ!",
-                        _ => "ЗАБЕГ ИДЁТ (СКОРОСТЬ ×1)! ЖМИ [SPACE] ДЛЯ ×2 / ×4!",
+                        4 => "ЗАБЕГ ИДЁТ [×4 ТУРБО] · ЖМИ [SPACE] ДЛЯ ПЕРЕКЛЮЧЕНИЯ ×1/×2/×4",
+                        2 => "ЗАБЕГ ИДЁТ [×2 УСКОР.] · ЖМИ [SPACE] ДЛЯ ×4 ФОРСАЖА!",
+                        _ => "ЗАБЕГ ИДЁТ [×1 КАМЕРА] · ЖМИ [SPACE] ДЛЯ ×2 ИЛИ ×4!",
                     },
                     self.th.gold,
                 ),
@@ -485,7 +657,7 @@ impl Game for TurboRoach {
                     if self.winner_idx == Some(self.pick) {
                         ("ФОТОФИНИШ! ТВОЙ КИБЕР-ТАРАКАН ПРИШЁЛ ПЕРВЫМ! ЖМИ [SPACE]", self.th.good)
                     } else {
-                        ("ФОТОФИНИШ! В ЭТОТ РАЗ ПОБЕДИЛ ДРУГОЙ БЕГУН — ЖМИ [SPACE]!", self.th.bad)
+                        ("ФОТОФИНИШ! ПОБЕДИЛ ДРУГОЙ БЕГУН — ЖМИ [SPACE] ДЛЯ НОВОГО ЗАБЕГА", self.th.bad)
                     }
                 }
             }
@@ -493,7 +665,65 @@ impl Game for TurboRoach {
         draw_turn_banner(canvas, &self.th, 1, b_txt, b_col);
 
         let st = StageRect::compute(canvas.w, canvas.h, 2);
-        let (badge_w, track_x0, track_w, track_y0, lane_h) = Self::lane_geometry(&st);
+        let geom = Self::stadium_geometry(&st);
+        let track_total_h = geom.lane_h * LANES as i32;
+
+        // 1. OVERHEAD STADIUM GRANDSTAND + NEON CROWD STRIPS + FLOODLIGHTS!
+        if geom.grand_h >= 4 {
+            canvas.fill_rect_grad_v_hd(
+                st.hx0(),
+                geom.grand_hy0,
+                st.hdw(),
+                geom.grand_h,
+                rgb(12, 15, 26),
+                rgb(24, 22, 34),
+            );
+            // Animated stadium neon crowd dots (2 rows of tiny cheering spectators)
+            let crowd_palette = [
+                rgb(242, 186, 84),
+                rgb(92, 212, 246),
+                rgb(236, 96, 134),
+                rgb(112, 226, 156),
+                rgb(198, 146, 246),
+            ];
+            let crowd_y = geom.grand_hy0 + geom.grand_h - 3;
+            let excitement = if self.phase == RacePhase::Racing { 11.0 } else { 3.5 };
+            let mut cx = geom.track_hx0;
+            let mut idx_c = 0usize;
+            while cx < geom.track_hx0 + geom.track_hdw + geom.fin_hdw {
+                let hash = (idx_c.wrapping_mul(2654435761)) >> 20;
+                let bob = if ((self.t * excitement + idx_c as f32 * 0.7).sin()) > 0.35 {
+                    -1
+                } else {
+                    0
+                };
+                let c_col = crowd_palette[hash % crowd_palette.len()];
+                canvas.fill_rect_hd(cx, (crowd_y + bob).max(geom.grand_hy0), 2, 1, scale_rgb(c_col, 0.78));
+                if geom.grand_h >= 8 && hash % 3 != 0 {
+                    canvas.set_hd(cx + 1, (crowd_y - 2 + bob).max(geom.grand_hy0), scale_rgb(c_col, 0.50));
+                }
+                cx += 5;
+                idx_c += 1;
+            }
+            // Neon LED ribbon bar separating crowd from track
+            let led_shift = (self.t * 34.0) as i32;
+            for lx in (geom.track_hx0..geom.track_hx0 + geom.track_hdw + geom.fin_hdw).step_by(6) {
+                let seg = ((lx + led_shift) / 18) & 1;
+                let lc = if seg == 0 { COL_CYAN_MID } else { COL_GOLD_MID };
+                canvas.fill_rect_hd(lx, geom.track_hy0 - 1, 4, 1, scale_rgb(lc, 0.85));
+            }
+            // Overhead stadium floodlight towers casting soft sweeping cones onto the track!
+            let lamps = 4;
+            for l in 0..lamps {
+                let frac = (l as f32 + 0.5) / lamps as f32;
+                let lx = geom.track_hx0 + (geom.track_hdw as f32 * frac) as i32;
+                let ly = geom.grand_hy0 + 1;
+                canvas.fill_rect_hd(lx - 5, ly, 10, 2, rgb(186, 202, 224));
+                canvas.fill_rect_hd(lx - 4, ly + 1, 8, 1, rgb(252, 250, 232));
+                let sway = ((self.t * 1.1 + l as f32 * 1.4).sin() * 14.0) as i32;
+                canvas.radial_glow_hd(lx + sway, geom.track_hy0 + 6, 42, 18, rgb(228, 236, 255), 0.14);
+            }
+        }
 
         // Compute live ranking order
         let mut order: Vec<usize> = (0..LANES).collect();
@@ -508,60 +738,100 @@ impl Game for TurboRoach {
             }
         });
 
-        let roach_sc_y = ((lane_h as f32 - 3.0) / 7.5).clamp(0.75, 2.2);
-        let roach_sc_x = (roach_sc_y * 1.15).clamp(0.85, 2.4);
+        // Sleek zoomed-out HD Cyber-Roach height (~6-10.5 HD rows!) -> huge visible track ahead!
+        let roach_size = (geom.lane_h as f32 * 0.56).clamp(5.0, 10.5);
+        let roach_half_hx = (roach_size * 1.5).round() as i32;
 
-        // Draw 5 full-width stadium lanes!
+        // 2. DRAW 5 FULL-WIDTH ZOOMED-OUT STADIUM LANES IN HD!
         for i in 0..LANES {
             let r = &self.roaches[i];
-            let ly = track_y0 + (i as i32) * lane_h;
+            let ly = geom.track_hy0 + (i as i32) * geom.lane_h;
+            let cy_lane = ly + geom.lane_h / 2;
             let is_pick = i == self.pick;
             let is_win = self.winner_idx == Some(i);
 
-            let lane_bg = if is_win {
-                lerp_rgb(self.th.panel, self.th.good, 0.22)
+            let (lane_top, lane_bot) = if is_win {
+                (
+                    lerp_rgb(rgb(26, 30, 38), self.th.good, 0.28),
+                    lerp_rgb(rgb(18, 22, 28), self.th.good, 0.16),
+                )
+            } else if is_pick {
+                (
+                    lerp_rgb(rgb(28, 26, 30), COL_GOLD_MID, 0.12),
+                    lerp_rgb(rgb(19, 18, 22), COL_GOLD_MID, 0.06),
+                )
             } else if i % 2 == 0 {
-                rgb(28, 24, 22)
+                (rgb(29, 25, 25), rgb(21, 18, 19))
             } else {
-                rgb(22, 19, 18)
+                (rgb(23, 20, 22), rgb(17, 15, 17))
             };
-            canvas.fill_rect_px(track_x0, ly, track_w + 6, lane_h, lane_bg);
-            // Lane separator dashed stripe
+            canvas.fill_rect_grad_v_hd(
+                geom.track_hx0,
+                ly,
+                geom.track_hdw + geom.fin_hdw,
+                geom.lane_h,
+                lane_top,
+                lane_bot,
+            );
+
+            // Crisp dashed lane separator stripe
             if i > 0 {
-                for gx in (track_x0..track_x0 + track_w).step_by(4) {
-                    canvas.fill_rect_px(gx, ly, 2, 1, scale_rgb(self.th.border, 0.65));
+                for gx in (geom.track_hx0..geom.track_hx0 + geom.track_hdw).step_by(8) {
+                    canvas.fill_rect_hd(gx, ly, 4, 1, scale_rgb(self.th.border, 0.65));
                 }
             }
-            // Distance marker lines (25%, 50%, 75%)
+            // Start gate line & distance yardage lines (25%, 50%, 75%)
+            let gate_x = geom.track_hx0 + roach_half_hx * 2 + 4;
+            canvas.fill_rect_hd(gate_x, ly + 1, 1, geom.lane_h - 2, scale_rgb(COL_SILVER_HI, 0.28));
             for pct in [0.25f32, 0.50, 0.75] {
-                let mx = track_x0 + (track_w as f32 * pct).round() as i32;
-                canvas.fill_rect_px(mx, ly + 1, 1, lane_h - 2, scale_rgb(self.th.border, 0.35));
+                let mx = geom.track_hx0 + (geom.track_hdw as f32 * pct).round() as i32;
+                canvas.fill_rect_hd(mx, ly + 1, 1, geom.lane_h - 2, scale_rgb(self.th.border, 0.30));
             }
 
-            // Left Russian Lane Badge panel
-            let bx = st.px0;
-            let badge_bg = if is_pick {
-                lerp_rgb(self.th.panel, self.th.gold, 0.20)
+            // Left 3D Beveled Runner Badge Panel
+            let bx_hd = st.hx0();
+            let badge_top = if is_pick {
+                lerp_rgb(self.th.panel, COL_GOLD_MID, 0.24)
             } else {
-                self.th.panel
+                lerp_rgb(self.th.panel, rgb(36, 40, 54), 0.35)
+            };
+            let badge_bot = if is_pick {
+                lerp_rgb(self.th.bg2, COL_GOLD_MID, 0.14)
+            } else {
+                self.th.bg2
             };
             let badge_bdr = if is_win {
                 self.th.good
             } else if is_pick {
-                self.th.gold
+                COL_GOLD_HI
             } else {
                 self.th.border
             };
-            canvas.fill_rect_px(bx, ly, badge_w, lane_h, badge_bg);
-            canvas.stroke_rect_px(bx, ly, badge_w, lane_h, badge_bdr);
-            if is_pick {
-                canvas.fill_rect_px(bx + 1, ly + 1, 2, lane_h - 2, ROACH_COLORS[i].0);
+            draw_bevel_tile_hd(
+                canvas,
+                bx_hd,
+                ly,
+                geom.badge_hdw,
+                geom.lane_h,
+                badge_top,
+                badge_bot,
+                lerp_rgb(badge_top, COL_SILVER_HI, 0.22),
+                rgb(10, 11, 16),
+                Some(badge_bdr),
+            );
+            // Color-coded racing strip on left edge of badge
+            canvas.fill_rect_hd(bx_hd + 2, ly + 2, 4, (geom.lane_h - 4).max(1), ROACH_COLORS[i].0);
+
+            // Mini live progress bar along bottom of badge
+            let prog_w = ((geom.badge_hdw - 10) as f32 * r.pos).round() as i32;
+            if geom.lane_h >= 8 && prog_w > 0 {
+                canvas.fill_rect_hd(bx_hd + 7, ly + geom.lane_h - 2, prog_w, 1, ROACH_COLORS[i].1);
             }
 
             let row_top = ((ly + 1) / 2).clamp(st.y0 as i32, (st.y0 + st.h - 1) as i32) as usize;
-            let row_mid = ((ly + lane_h / 2) / 2).clamp(st.y0 as i32, (st.y0 + st.h - 1) as i32) as usize;
-            let b_text_x = (bx + 4).max(0) as usize;
-            let b_text_w = (badge_w - 5).max(6) as usize;
+            let row_mid = ((ly + geom.lane_h / 2) / 2).clamp(st.y0 as i32, (st.y0 + st.h - 1) as i32) as usize;
+            let b_text_x = (st.x0 + 4).min(canvas.w.saturating_sub(2));
+            let b_text_w = (geom.badge_w_cells - 5).max(6) as usize;
 
             let name_line = format!("{} {} ×{:.1}", i + 1, ROACH_NAMES[i], r.odds);
             canvas.put_text_clipped(
@@ -570,10 +840,10 @@ impl Game for TurboRoach {
                 b_text_w,
                 &name_line,
                 if is_pick { COL_GOLD_HI } else { self.th.text },
-                Some(badge_bg),
+                Some(badge_top),
                 is_pick,
             );
-            if lane_h >= 6 && row_mid > row_top {
+            if geom.lane_h >= 6 && row_mid > row_top {
                 let mut form = String::new();
                 for k in 0..5 {
                     form.push(if k < r.form_bars { '■' } else { '·' });
@@ -582,119 +852,190 @@ impl Game for TurboRoach {
                 let sub = if self.phase == RacePhase::Betting {
                     format!("{} {}", form, if is_pick { "★ СТАВКА" } else { "" })
                 } else {
-                    format!("{} · {}-е место", form, rank_pos)
+                    format!("{} · {}-й", form, rank_pos)
                 };
                 canvas.put_text_clipped(
                     b_text_x,
                     row_mid,
                     b_text_w,
                     &sub,
-                    if is_win { self.th.good } else if is_pick { self.th.gold } else { self.th.muted },
-                    Some(badge_bg),
+                    if is_win {
+                        self.th.good
+                    } else if is_pick {
+                        COL_GOLD_HI
+                    } else {
+                        self.th.muted
+                    },
+                    Some(badge_bot),
                     is_win || is_pick,
                 );
             }
 
-            // Animated shimmering water puddles on this lane!
-            let cy_lane = ly + lane_h / 2;
-            for &pud in &r.puddles {
-                let px = track_x0 + (pud * track_w as f32).round() as i32;
-                let rx = (track_w / 24).clamp(4, 9);
-                let ry = (lane_h / 3).clamp(2, 4);
-                canvas.fill_ellipse_px(px, cy_lane, rx, ry, rgb(28, 74, 118));
-                canvas.fill_ellipse_px(px, cy_lane, (rx - 2).max(2), (ry - 1).max(1), rgb(52, 134, 192));
-                // Animated shimmer ripple
-                let rip = ((self.t * 5.0 + i as f32 + pud * 10.0).sin() * (rx as f32 * 0.45)).round() as i32;
-                canvas.fill_rect_px(px + rip - 1, cy_lane - 1, 3, 1, COL_CYAN_HI);
+            // 3. GLOSSY SHADED WATER PUDDLES WITH CONCENTRIC RIPPLE RINGS!
+            for (pi, &pud) in r.puddles.iter().enumerate() {
+                let px_hd = geom.track_hx0 + (pud * geom.track_hdw as f32).round() as i32;
+                let rx = (geom.track_hdw / 26).clamp(8, 18);
+                let ry = (geom.lane_h / 3).clamp(2, 5);
+                // Soft water shadow & deep blue body
+                canvas.fill_ellipse_hd(px_hd, cy_lane, rx + 2, ry + 1, rgb(14, 34, 56));
+                canvas.fill_ellipse_hd(px_hd, cy_lane, rx, ry, rgb(28, 84, 138));
+                canvas.fill_ellipse_hd(px_hd - 1, cy_lane - 1, (rx * 7) / 10, (ry * 7) / 10, rgb(56, 152, 214));
+                // Animated expanding concentric ripple ring!
+                let rip_f = (self.t * 1.4 + i as f32 * 0.5 + pi as f32 * 0.7).fract();
+                let rrx = ((rx as f32) * (0.25 + rip_f * 0.72)).max(2.0) as i32;
+                let rry = ((ry as f32) * (0.25 + rip_f * 0.72)).max(1.0) as i32;
+                canvas.stroke_ellipse_hd(px_hd, cy_lane, rrx, rry, lerp_rgb(rgb(56, 152, 214), COL_CYAN_HI, 1.0 - rip_f));
+                // Glossy water specular highlight
+                canvas.fill_rect_hd(px_hd - rx / 3, cy_lane - (ry / 2).max(1), (rx / 2).max(3), 1, rgb(216, 248, 255));
             }
 
-            // Orange turbo boost chevrons pad
-            let bpx = track_x0 + (r.boost_pad * track_w as f32).round() as i32;
-            let bp_col = if ((self.t * 8.0) as u32 + i as u32) % 2 == 0 {
-                COL_GOLD_HI
-            } else {
-                rgb(236, 134, 52)
-            };
-            for off in [-2, 1] {
-                canvas.line_px(bpx + off, cy_lane - 2, bpx + off + 2, cy_lane, bp_col);
-                canvas.line_px(bpx + off, cy_lane + 2, bpx + off + 2, cy_lane, bp_col);
+            // 4. GLOWING TURBO BOOST CHEVRONS PAD!
+            let bpx_hd = geom.track_hx0 + (r.boost_pad * geom.track_hdw as f32).round() as i32;
+            let chev_h = (geom.lane_h as f32 * 0.30).clamp(2.0, 4.5);
+            canvas.radial_glow_hd(bpx_hd, cy_lane, 14, (chev_h * 1.5) as i32, rgb(252, 162, 52), 0.30);
+            for k in 0..3 {
+                let phase_k = ((self.t * 6.0 - k as f32 * 0.65).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                let cx_off = bpx_hd - 7 + k * 6;
+                let c_col = lerp_rgb(rgb(198, 92, 34), COL_GOLD_HI, phase_k);
+                canvas.aa_line_hd(cx_off as f32, cy_lane as f32 - chev_h, (cx_off + 4) as f32, cy_lane as f32, c_col, 0.95);
+                canvas.aa_line_hd(cx_off as f32, cy_lane as f32 + chev_h, (cx_off + 4) as f32, cy_lane as f32, c_col, 0.95);
             }
 
-            // Giant scaled multi-frame Cyber-Roach cleanly inside start gate!
-            let half_r = (8.0 * roach_sc_x).round() as i32;
-            let rx_px = track_x0 + half_r + 2 + (r.pos * (track_w - half_r * 2 - 4).max(4) as f32).round() as i32;
-            let stride_phase = if self.phase == RacePhase::Racing {
-                (self.t * (14.0 + r.vel * 80.0) + i as f32) as u32
-            } else {
-                (self.t * 5.0 + i as f32) as u32
-            };
-            let frame = if stride_phase % 2 == 0 { ROACH_F0 } else { ROACH_F1 };
+            // 5. SLEEK 32/64-BIT HD CYBER-ROACH RACER!
+            let travel_span = (geom.track_hdw - roach_half_hx * 2 - 8).max(8) as f32;
+            let rx_hd = geom.track_hx0 as f32 + roach_half_hx as f32 + 4.0 + r.pos * travel_span;
             let wobble_y = if r.splash_t > 0.0 {
-                ((self.t * 28.0).sin() * 1.5).round() as i32
+                (self.t * 32.0).sin() * 1.4
             } else {
-                0
+                0.0
             };
 
-            // Nitro flame exhaust behind tail!
+            // Subtle pick glow beneath player's chosen roach
+            if is_pick {
+                canvas.radial_glow_hd(
+                    rx_hd as i32,
+                    cy_lane,
+                    (roach_size * 2.2) as i32,
+                    (roach_size * 0.9) as i32,
+                    COL_GOLD_HI,
+                    0.22,
+                );
+            }
+            // Speed streak lines behind nitro roach
             if r.nitro_t > 0.0 && self.phase == RacePhase::Racing {
-                let fl_len = ((6.0 + (self.t * 32.0).sin() * 3.0) * roach_sc_x * 0.6) as i32;
-                let tail_x = rx_px - (7.0 * roach_sc_x) as i32;
-                canvas.fill_rect_px(tail_x - fl_len, cy_lane - 1, fl_len, 3, rgb(244, 128, 44));
-                canvas.fill_rect_px(tail_x - fl_len / 2, cy_lane, fl_len / 2, 1, COL_GOLD_HI);
+                for s_i in -1..=1 {
+                    let sy = cy_lane as f32 + s_i as f32 * (roach_size * 0.28);
+                    canvas.aa_line_hd(
+                        rx_hd - roach_size * 3.4,
+                        sy,
+                        rx_hd - roach_size * 1.4,
+                        sy,
+                        COL_GOLD_HI,
+                        0.65,
+                    );
+                }
             }
 
-            let (body_c, stripe_c) = ROACH_COLORS[i];
-            let r_pal: [(char, Rgb); 5] = [
-                ('B', body_c),
-                ('C', stripe_c),
-                ('L', scale_rgb(body_c, 0.72)),
-                ('A', COL_GOLD_HI),
-                ('W', COL_SILVER_HI),
-            ];
-            blit_sprite_centered(
+            let (body_c, hi_c) = ROACH_COLORS[i];
+            draw_hd_cyber_roach(
                 canvas,
-                frame,
-                &r_pal,
-                rx_px,
-                cy_lane + wobble_y,
-                roach_sc_x,
-                roach_sc_y,
-                false,
-                Some(OUTLINE_DARK),
-                None,
+                rx_hd,
+                cy_lane as f32 + wobble_y,
+                roach_size,
+                r.leg_phase,
+                r.nitro_t > 0.0 && self.phase == RacePhase::Racing,
+                body_c,
+                hi_c,
             );
         }
 
-        // Tall checkered black-and-white photo-finish arch on right edge!
-        let fin_x = track_x0 + track_w;
-        let fin_w = if st.pw >= 120 { 6 } else { 4 };
-        let sq = 2;
-        for fy in (track_y0..track_y0 + lane_h * LANES as i32).step_by(sq as usize) {
-            for fx in (0..fin_w).step_by(sq as usize) {
-                let even = ((fy / sq) + (fx / sq)) % 2 == 0;
-                let col = if even { rgb(242, 240, 232) } else { rgb(18, 20, 26) };
-                canvas.fill_rect_px(fin_x + fx, fy, sq.min(fin_w - fx), sq, col);
-            }
-        }
-        canvas.stroke_rect_px(track_x0, track_y0, track_w + fin_w, lane_h * LANES as i32, self.th.border);
-
-        // Photo-finish summary pill when finished
-        if self.phase == RacePhase::Finished {
-            if let Some(wi) = self.winner_idx {
-                let res_r = st.y0 + st.h - 1;
-                let msg = format!(
-                    " ★ ФИНИШ: #{} {} (×{:.1}) · Отрыв +{:.2}с · Итог: {} ",
-                    wi + 1,
-                    ROACH_NAMES[wi],
-                    self.roaches[wi].odds,
-                    self.last_margin_s,
-                    fmt_signed_rub(self.last_delta)
+        // 6. PHOTO-FINISH CHECKERED ARCH + LASER LINE!
+        let fin_hx = geom.track_hx0 + geom.track_hdw;
+        let sq_x = 3;
+        let sq_y = 2;
+        let mut fy = geom.track_hy0;
+        let mut ry_i = 0;
+        while fy < geom.track_hy0 + track_total_h {
+            let mut fx = 0;
+            let mut rx_i = 0;
+            while fx < geom.fin_hdw {
+                let even = (ry_i + rx_i) % 2 == 0;
+                let col = if even { rgb(246, 244, 236) } else { rgb(18, 20, 28) };
+                canvas.fill_rect_hd(
+                    fin_hx + fx,
+                    fy,
+                    sq_x.min(geom.fin_hdw - fx),
+                    sq_y.min(geom.track_hy0 + track_total_h - fy),
+                    col,
                 );
-                let pill_col = if wi == self.pick { self.th.good } else { self.th.bad };
-                let mx = st.x0 + st.w.saturating_sub(msg.chars().count() + 2) / 2;
-                canvas.put_pill(mx, res_r, &msg, self.th.bg, pill_col, true);
+                fx += sq_x;
+                rx_i += 1;
             }
+            fy += sq_y;
+            ry_i += 1;
         }
+        // Glowing red photo-finish laser beam across arch
+        canvas.aa_line_hd(
+            fin_hx as f32,
+            geom.track_hy0 as f32,
+            fin_hx as f32,
+            (geom.track_hy0 + track_total_h) as f32,
+            rgb(252, 92, 108),
+            0.85,
+        );
+        // Illuminated top & bottom arch pylons
+        canvas.fill_rect_grad_h_hd(fin_hx - 2, geom.track_hy0 - 2, geom.fin_hdw + 4, 3, COL_GOLD_HI, COL_GOLD_MID);
+        canvas.fill_rect_grad_h_hd(fin_hx - 2, geom.track_hy0 + track_total_h, geom.fin_hdw + 4, 3, COL_GOLD_HI, COL_GOLD_MID);
+        canvas.stroke_rect_hd(geom.track_hx0, geom.track_hy0, geom.track_hdw + geom.fin_hdw, track_total_h, HD_OUTLINE);
+
+        // Camera flash bloom on photo-finish!
+        if self.photo_flash_t > 0.05 {
+            canvas.radial_glow_hd(
+                fin_hx,
+                geom.track_hy0 + track_total_h / 2,
+                36,
+                track_total_h / 2,
+                rgb(255, 252, 236),
+                self.photo_flash_t * 0.55,
+            );
+        }
+
+        // 7. LIVE RUSSIAN COMMENTARY TICKER AT BOTTOM OF STADIUM!
+        let ticker_bg = rgb(16, 18, 28);
+        canvas.fill_rect_hd(
+            st.hx0(),
+            (geom.ticker_row * 2) as i32,
+            st.hdw(),
+            2,
+            ticker_bg,
+        );
+        let speed_badge = format!(" [×{}] ", self.speed_mult);
+        let speed_w = speed_badge.chars().count();
+        let pill_bg = match self.speed_mult {
+            4 => self.th.bad,
+            2 => COL_GOLD_MID,
+            _ => self.th.panel,
+        };
+        let pill_fg = if self.speed_mult > 1 { self.th.bg } else { self.th.accent2 };
+        canvas.put_text(st.x0 + 1, geom.ticker_row, &speed_badge, pill_fg, Some(pill_bg), true);
+        let ticker_col = if self.phase == RacePhase::Finished {
+            if self.winner_idx == Some(self.pick) {
+                self.th.good
+            } else {
+                self.th.bad
+            }
+        } else {
+            COL_GOLD_HI
+        };
+        canvas.put_text_clipped(
+            st.x0 + 2 + speed_w,
+            geom.ticker_row,
+            st.w.saturating_sub(speed_w + 4),
+            &self.commentary,
+            ticker_col,
+            Some(ticker_bg),
+            true,
+        );
 
         self.particles.render(canvas);
         self.popups.render(canvas);
@@ -711,9 +1052,9 @@ impl Game for TurboRoach {
                 ],
                 RacePhase::Racing => vec![
                     ActionBtn::primary(
-                        "Space",
+                        "Space / X",
                         match self.speed_mult {
-                            1 => "УСКОРИТЬ ×2",
+                            1 => "СКОРОСТЬ ×2",
                             2 => "ТУРБО ×4",
                             _ => "ОБЫЧНАЯ ×1",
                         },
@@ -733,16 +1074,16 @@ impl Game for TurboRoach {
                 canvas,
                 &self.th,
                 "TURBO ROACH BETS",
-                "Ставь на кибер-тараканов в забеге с лужами, турбо-падами и фотофинишем!",
+                "Кибер-стадион HD: 5 тараканов, лужи с рябью, турбо-пады и фотофиниш!",
                 &[
                     ("×2–9", self.th.gold, "Честные коэффициенты по форме бегунов"),
                     ("ЛУЖИ", COL_CYAN_MID, "Тормозят бегунов и поднимают брызги"),
-                    ("ТУРБО", self.th.warn, "Оранжевые стрелки дают огненный рывок!"),
+                    ("ТУРБО", self.th.warn, "Оранжевые шевроны включают нитро-форсаж!"),
                 ],
                 &[
                     ("1-5 / ↑↓", "Выбрать кибер-таракана"),
                     ("← / →", "Изменить ставку"),
-                    ("Space", "Старт забега / Ускорение ×2 / ×4"),
+                    ("Space", "Старт забега / Скорость ×1 → ×2 → ×4"),
                 ],
                 self.t,
             );
@@ -765,10 +1106,10 @@ impl Game for TurboRoach {
                 "ПРАВИЛА: TURBO ROACH BETS",
                 &[
                     "• На 5 дорожках соревнуются 5 кибер-тараканов со своей формой и коэффициентом.",
-                    "• Выбери своего фаворита [1-5 / ↑↓], настрой ставку [←/→] и жми [Space]!",
+                    "• Выбери фаворита [1-5 / ↑↓], настрой ставку [←/→] и жми [Space]!",
                     "• Голубые лужи замедляют бегунов; оранжевые шевроны зажигают нитро-ускорение!",
-                    "• Во время забега жми [Space], чтобы переключать скорость камеры: ×1 → ×2 → ×4.",
-                    "• Закончился банк? Нажми [R] для мгновенных новых 1 000 ₽.",
+                    "• Во время забега [Space / X] переключает скорость камеры: ×1 → ×2 → ×4.",
+                    "• Следи за живым комментатором внизу и фотофинишем у клетчатой арки!",
                 ],
             );
         }

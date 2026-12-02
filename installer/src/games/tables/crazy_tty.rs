@@ -1,17 +1,22 @@
-//! Crazy Wheel Show — Giant 54-sector rainbow wheel + animated Top Slot multiplier reel (×2..×25)
-//! + 5 huge sector bet cards (×1, ×2, ×5, ×10, БОНУС) + interactive Coin Flip & Cash Hunt Bonus Finale!
+//! Crazy Wheel Show — Giant 64-bit HD 54-sector studio prize wheel with overhead spotlights,
+//! animated deflecting clapper, Top Slot multiplier reel (×2..×25), AND all 4 vivid HD bonus rounds:
+//! Coin Flip (3D rotating coin), Pachinko (glowing 3D pegs & orb), Cash Hunt (HD icon targets),
+//! and Crazy Time Mega-Flapper Wheel (3 flappers + DOUBLE/TRIPLE respins)!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::font::draw_big_centered;
+use crate::engine::hd::{draw_hd_icon, HD_OUTLINE};
 use crate::engine::kits::{draw_chip_stack_px, draw_wheel_px};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
     draw_action_buttons, draw_help_card, draw_start_card, draw_top_stats, draw_turn_banner,
     ActionBtn,
 };
-use crate::engine::{lerp_rgb, rgb, Game, Rgb, Rng, Theme, THEMES};
-use crate::games::tables::{draw_signature_table, fmt_rub, CHIP_STEPS, GOLD_TRIM};
+use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
+use crate::games::tables::{
+    draw_mini_chip_hd, draw_signature_table, fmt_rub, stage_bounds, CHIP_STEPS, GOLD_TRIM,
+};
 use crate::term::Key;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -79,7 +84,7 @@ impl Sector {
             Sector::X2 => "13 секторов · 2:1",
             Sector::X5 => "7 секторов · 5:1",
             Sector::X10 => "4 сектора · 10:1",
-            Sector::Bonus => "9 секторов · Финал!",
+            Sector::Bonus => "9 секторов · 4 бонус-шоу!",
         }
     }
 }
@@ -99,6 +104,24 @@ fn build_54_wheel() -> [Sector; 54] {
 
 const TOP_SLOT_MULTS: [i64; 7] = [2, 3, 5, 7, 10, 15, 25];
 
+/// 24-segment Crazy Time Mega-Flapper Wheel slice values (`0` = DOUBLE, `-1` = TRIPLE).
+const MEGA_WHEEL_BASE: [i64; 24] = [
+    15, 20, 0, 25, 15, 50, 20, 10, 25, 15, 0, 30,
+    20, 15, 100, 10, 25, 20, -1, 15, 50, 10, 20, 25,
+];
+
+const FLAPPER_ANGLES: [f32; 3] = [-FRAC_PI_2 - 0.50, -FRAC_PI_2, -FRAC_PI_2 + 0.50];
+const FLAPPER_NAMES: [&str; 3] = ["ЗЕЛЁНЫЙ", "СИНИЙ", "ЖЁЛТЫЙ"];
+const FLAPPER_COLS: [Rgb; 3] = [
+    rgb(86, 218, 142),
+    rgb(86, 178, 248),
+    rgb(252, 214, 86),
+];
+
+const CASH_HUNT_ICONS: [&str; 9] = [
+    "diamond", "crown", "chest", "cat", "bee", "flower", "joker", "key", "emerald",
+];
+
 #[derive(Clone, Copy)]
 enum Phase {
     Betting,
@@ -114,12 +137,43 @@ enum Phase {
         landed_red: bool,
         done: bool,
     },
+    BonusPachinko {
+        stake: i64,
+        top_mult: i64,
+        drop_lane: usize, // 0..5
+        dropping: bool,
+        orb_x: f32,       // normalized 0.0..1.0 across board
+        orb_y: f32,       // normalized 0.0..1.0 top..bottom
+        orb_vx: f32,
+        orb_vy: f32,
+        last_row: i32,
+        hit_peg: Option<(usize, usize, f32)>,
+        pockets: [i64; 7], // 0 = DOUBLE!
+        landed_slot: Option<usize>,
+        doubles: usize,
+        done: bool,
+    },
     BonusCashHunt {
         stake: i64,
         top_mult: i64,
         cells: [i64; 9],
         cursor: usize,
         picked: Option<usize>,
+    },
+    BonusCrazyTime {
+        stake: i64,
+        flapper: usize, // 0=Green, 1=Blue, 2=Yellow
+        scale_mult: i64,
+        spinning: bool,
+        wheel_angle: f32,
+        start_angle: f32,
+        target_angle: f32,
+        spin_t: f32,
+        spin_dur: f32,
+        last_sec: usize,
+        clapper_kick: f32,
+        done: bool,
+        won_mult: i64,
     },
 }
 
@@ -142,7 +196,7 @@ struct CrazyWheelGame {
     chip_idx: usize,
     cursor: usize,
     bets: [i64; 5],
-    bonus_toggle: bool,
+    bonus_cycle: usize,
 
     wheel: [Sector; 54],
     wheel_colors: [Rgb; 54],
@@ -153,6 +207,7 @@ struct CrazyWheelGame {
     spin_dur: f32,
     target_idx: usize,
     last_tick_idx: usize,
+    clapper_kick: f32,
 
     // Top Slot reel
     top_sector: Sector,
@@ -161,6 +216,7 @@ struct CrazyWheelGame {
     disp_top_mult: i64,
     top_locked: bool,
     top_flicker: f32,
+    top_lock_flash: f32,
 
     phase: Phase,
     last_sector: Option<Sector>,
@@ -179,12 +235,14 @@ impl CrazyWheelGame {
         for i in 0..54 {
             wheel_colors[i] = wheel[i].color();
         }
-        let th = THEMES[5]; // Noir Rose default
+        let th = THEMES[5]; // Noir Rose studio default
+        let mut rng = Rng::from_time();
+        let bonus_cycle = rng.range_usize(0, 4);
         Self {
             w,
             h,
             theme: th,
-            rng: Rng::from_time(),
+            rng,
             started: false,
             played: false,
             show_help: false,
@@ -194,7 +252,7 @@ impl CrazyWheelGame {
             chip_idx: 2, // 50 ₽
             cursor: 0,
             bets: [0; 5],
-            bonus_toggle: false,
+            bonus_cycle,
             wheel,
             wheel_colors,
             wheel_angle: 0.0,
@@ -204,16 +262,18 @@ impl CrazyWheelGame {
             spin_dur: 2.75,
             target_idx: 0,
             last_tick_idx: 0,
+            clapper_kick: 0.0,
             top_sector: Sector::X5,
             top_mult: 5,
             disp_top_sector: Sector::X5,
             disp_top_mult: 5,
             top_locked: false,
             top_flicker: 0.0,
+            top_lock_flash: 0.0,
             phase: Phase::Betting,
             last_sector: None,
             history: vec![Sector::X2, Sector::Bonus, Sector::X1, Sector::X5, Sector::X1],
-            banner: "Выбери сектор [←/→ / 1-5], размер ставки [↑/↓] и крути колесо [Space]!".into(),
+            banner: "Выбери сектор [←/→ / 1-5], размер фишки [↑/↓] и крути шоу-колесо [Space]!".into(),
             banner_col: th.gold,
             particles: ParticlePool::new(),
             popups: PopupManager::new(),
@@ -231,6 +291,12 @@ impl CrazyWheelGame {
     fn sector_under_pointer(&self) -> usize {
         let a = (-FRAC_PI_2 - self.wheel_angle).rem_euclid(TAU);
         ((a / TAU) * 54.0) as usize % 54
+    }
+
+    fn mega_sector_at(wheel_angle: f32, flapper_idx: usize) -> usize {
+        let ang = FLAPPER_ANGLES[flapper_idx % 3];
+        let a = (ang - wheel_angle).rem_euclid(TAU);
+        ((a / TAU) * 24.0) as usize % 24
     }
 
     fn place_chip(&mut self, sfx: &mut Sfx) -> bool {
@@ -278,7 +344,6 @@ impl CrazyWheelGame {
             }
         }
         self.target_idx = self.rng.range_usize(0, 54);
-        // Exact alignment so target_idx stops dead-center under top pointer (-FRAC_PI_2)!
         let desired_mod = (-FRAC_PI_2 - (self.target_idx as f32 + 0.5) * TAU / 54.0).rem_euclid(TAU);
         let cur_mod = self.wheel_angle.rem_euclid(TAU);
         let delta_mod = (desired_mod - cur_mod).rem_euclid(TAU);
@@ -308,10 +373,103 @@ impl CrazyWheelGame {
         };
         self.top_locked = false;
         self.top_flicker = 0.0;
+        self.top_lock_flash = 0.0;
         self.phase = Phase::Spinning;
         self.banner = "Колесо шоу и Top Slot запущены! Ждём множитель...".into();
         self.banner_col = self.theme.accent;
         sfx.play(SfxKind::Confirm);
+    }
+
+    fn launch_bonus_round(&mut self, bonus_stake: i64, top_boost: i64, sfx: &mut Sfx) {
+        let kind = self.bonus_cycle % 4;
+        self.bonus_cycle = self.bonus_cycle.wrapping_add(1);
+        match kind {
+            0 => {
+                let red_m = self.rng.range_i32(6, 25) as i64 * top_boost;
+                let blue_m = self.rng.range_i32(6, 25) as i64 * top_boost;
+                self.phase = Phase::BonusCoinFlip {
+                    stake: bonus_stake,
+                    top_mult: top_boost,
+                    red_mult: red_m,
+                    blue_mult: blue_m,
+                    pick_red: true,
+                    flipping: false,
+                    flip_t: 0.0,
+                    landed_red: self.rng.f32() < 0.5,
+                    done: false,
+                };
+                self.banner = format!(
+                    "БОНУС: COIN FLIP! Выбери сторону [←/→] и подбрось 3D-монету [Space] (ставка {})",
+                    fmt_rub(bonus_stake)
+                );
+            }
+            1 => {
+                let mut pockets = [5i64, 10, 20, 0, 50, 15, 8];
+                for p in &mut pockets {
+                    if *p > 0 {
+                        *p *= top_boost;
+                    }
+                }
+                self.phase = Phase::BonusPachinko {
+                    stake: bonus_stake,
+                    top_mult: top_boost,
+                    drop_lane: 2,
+                    dropping: false,
+                    orb_x: 0.5,
+                    orb_y: 0.0,
+                    orb_vx: 0.0,
+                    orb_vy: 0.0,
+                    last_row: -1,
+                    hit_peg: None,
+                    pockets,
+                    landed_slot: None,
+                    doubles: 0,
+                    done: false,
+                };
+                self.banner = format!(
+                    "БОНУС: PACHINKO! Выбери канал сброса [←/→] и брось шар [Space]! (центр = DOUBLE!)"
+                );
+            }
+            2 => {
+                let mut cells = [5i64, 7, 10, 12, 15, 20, 25, 35, 50];
+                for c in &mut cells {
+                    *c *= top_boost;
+                }
+                self.rng.shuffle(&mut cells);
+                self.phase = Phase::BonusCashHunt {
+                    stake: bonus_stake,
+                    top_mult: top_boost,
+                    cells,
+                    cursor: 4,
+                    picked: None,
+                };
+                self.banner =
+                    "БОНУС: CASH HUNT! Наведи прицел [←→↑↓ / 1-9] на 1 из 9 иконок и стреляй [Space]!"
+                        .into();
+            }
+            _ => {
+                self.phase = Phase::BonusCrazyTime {
+                    stake: bonus_stake,
+                    flapper: 1,
+                    scale_mult: top_boost,
+                    spinning: false,
+                    wheel_angle: 0.0,
+                    start_angle: 0.0,
+                    target_angle: 0.0,
+                    spin_t: 0.0,
+                    spin_dur: 2.8,
+                    last_sec: 0,
+                    clapper_kick: 0.0,
+                    done: false,
+                    won_mult: 0,
+                };
+                self.banner =
+                    "БОНУС: CRAZY TIME МЕГА-КОЛЕСО! Выбери хлопушку [←/→ / 1-3] и крути [Space]!"
+                        .into();
+            }
+        }
+        self.banner_col = self.theme.gold;
+        sfx.play(SfxKind::Win);
     }
 
     fn resolve_wheel(&mut self, sfx: &mut Sfx) {
@@ -328,49 +486,11 @@ impl CrazyWheelGame {
             1
         };
 
-        // Check interactive Bonus Finale!
         if win_sec == Sector::Bonus {
             let bonus_stake = self.bets[Sector::Bonus.index()];
             self.bets = [0; 5];
             if bonus_stake > 0 {
-                self.bonus_toggle = !self.bonus_toggle;
-                if self.bonus_toggle {
-                    let red_m = self.rng.range_i32(6, 25) as i64 * top_boost;
-                    let blue_m = self.rng.range_i32(6, 25) as i64 * top_boost;
-                    self.phase = Phase::BonusCoinFlip {
-                        stake: bonus_stake,
-                        top_mult: top_boost,
-                        red_mult: red_m,
-                        blue_mult: blue_m,
-                        pick_red: true,
-                        flipping: false,
-                        flip_t: 0.0,
-                        landed_red: self.rng.f32() < 0.5,
-                        done: false,
-                    };
-                    self.banner = format!(
-                        "БОНУС: МОНЕТКА УДАЧИ! Выбери сторону [←/→] и брось [Space] (ставка {})",
-                        fmt_rub(bonus_stake)
-                    );
-                } else {
-                    let mut cells = [5i64, 7, 10, 12, 15, 20, 25, 35, 50];
-                    for c in &mut cells {
-                        *c *= top_boost;
-                    }
-                    self.rng.shuffle(&mut cells);
-                    self.phase = Phase::BonusCashHunt {
-                        stake: bonus_stake,
-                        top_mult: top_boost,
-                        cells,
-                        cursor: 4,
-                        picked: None,
-                    };
-                    self.banner = format!(
-                        "БОНУС: CASH HUNT! Наведи прицел [←→↑↓] на 1 из 9 целей и стреляй [Space]!"
-                    );
-                }
-                self.banner_col = self.theme.gold;
-                sfx.play(SfxKind::Win);
+                self.launch_bonus_round(bonus_stake, top_boost, sfx);
                 return;
             } else {
                 self.phase = Phase::Betting;
@@ -468,6 +588,40 @@ impl CrazyWheelGame {
         sfx.play(SfxKind::Coin);
     }
 
+    /// Dramatic twin studio spotlight cones + stage lighting behind the wheel or bonus stage.
+    fn draw_studio_spotlights(&self, canvas: &mut PixelCanvas, hcx: i32, top_hy: i32, bot_hy: i32, span_x: i32) {
+        let span_y = (bot_hy - top_hy).max(16);
+        let sway = (self.t * 1.4).sin() * (span_x as f32 * 0.07);
+        // Twin crisp volumetric studio beams (cool violet left + warm gold right) converging onto center
+        for step in 0..3 {
+            let f = (step as f32 + 0.45) / 3.0;
+            let ly = top_hy + (span_y as f32 * f * 0.80) as i32;
+            let lx = (hcx as f32 - span_x as f32 * (0.48 * (1.0 - f)) + sway * f) as i32;
+            let rx = (hcx as f32 + span_x as f32 * (0.48 * (1.0 - f)) - sway * f) as i32;
+            let rad_x = (12.0 + f * (span_x as f32 * 0.16)) as i32;
+            let rad_y = (5.0 + f * (span_y as f32 * 0.13)) as i32;
+            canvas.radial_glow_hd(lx, ly, rad_x, rad_y, rgb(156, 122, 248), 0.13 * (1.1 - f * 0.35));
+            canvas.radial_glow_hd(rx, ly, rad_x, rad_y, rgb(252, 208, 102), 0.14 * (1.1 - f * 0.35));
+        }
+    }
+
+    /// Physical 32-bit HD leather & brass clapper mounted on the rim of a wheel (`deflect` = kick radians).
+    fn draw_hd_clapper(canvas: &mut PixelCanvas, hcx: f32, hy: f32, col: Rgb, deflect: f32) {
+        let tip_x = hcx + deflect * 9.0;
+        let tip_y = hy + 6.5;
+        let pts = [
+            (hcx - 4.5, hy - 1.5),
+            (hcx + 4.5, hy - 1.5),
+            (hcx + 2.5, hy + 2.0),
+            (tip_x, tip_y),
+            (hcx - 2.5, hy + 2.0),
+        ];
+        canvas.radial_glow_hd(hcx as i32, (hy + 2.0) as i32, 10, 6, col, 0.34);
+        canvas.fill_poly_grad_hd(&pts, lerp_rgb(col, rgb(255, 250, 224), 0.25), scale_rgb(col, 0.58), Some(HD_OUTLINE));
+        // Brass mounting bolt
+        canvas.fill_sphere_hd(hcx as i32, (hy - 1.0) as i32, 1.5, GOLD_TRIM, rgb(255, 252, 220), rgb(146, 102, 34), Some(HD_OUTLINE));
+    }
+
     fn render_bonus_coin_flip(
         &self,
         canvas: &mut PixelCanvas,
@@ -486,29 +640,45 @@ impl CrazyWheelGame {
         let th = &self.theme;
         let w = canvas.w;
         let stage_h = stage_bot - stage_top;
-        let box_w = w.saturating_sub(10).clamp(54, 180);
+        let box_w = w.saturating_sub(8).clamp(54, 184);
         let x0 = (w.saturating_sub(box_w)) / 2;
         let title = if top_mult > 1 {
-            format!("★ БОНУС: МОНЕТКА УДАЧИ (TOP SLOT ×{}) ★", top_mult)
+            format!("★ БОНУС: COIN FLIP 3D (TOP SLOT ×{}) ★", top_mult)
         } else {
-            "★ БОНУС: МОНЕТКА УДАЧИ ★".into()
+            "★ БОНУС: COIN FLIP — 3D МОНЕТА УДАЧИ ★".into()
         };
         canvas.draw_panel(
             x0,
             stage_top,
             box_w,
             stage_h,
-            lerp_rgb(th.panel, rgb(38, 22, 54), 0.55),
+            lerp_rgb(th.panel, rgb(34, 18, 48), 0.55),
             th.gold,
             Some((&title, th.gold)),
             true,
         );
 
-        let cx = (x0 + box_w / 2) as i32;
-        let cy = ((stage_top + stage_h / 2) * 2) as i32;
-        let coin_r = ((stage_h as i32) * 2 / 5).clamp(7, 20);
-        let phase_a = if flipping { flip_t * 18.0 } else { 0.0 };
-        let cos_a = if flipping { phase_a.cos() } else { 1.0 };
+        let hcx = ((x0 + box_w / 2) * 2) as i32;
+        let base_hcy = ((stage_top + stage_h / 2) * 2) as i32;
+        self.draw_studio_spotlights(
+            canvas,
+            hcx,
+            (stage_top * 2 + 2) as i32,
+            (stage_bot * 2 - 2) as i32,
+            (box_w as i32) * 2 / 3,
+        );
+
+        // 3D arc toss bounce while flipping!
+        let p = (flip_t / 1.35).clamp(0.0, 1.0);
+        let toss_arc = if flipping {
+            (p * std::f32::consts::PI).sin() * ((stage_h as f32) * 0.42).min(16.0)
+        } else {
+            0.0
+        };
+        let hcy = base_hcy - toss_arc.round() as i32;
+        let coin_ry = ((stage_h as i32) * 2 / 5).clamp(8, 22);
+        let phase_a = if flipping { flip_t * 17.0 } else { (self.t * 1.6).sin() * 0.25 };
+        let cos_a = phase_a.cos();
         let show_red = if done {
             landed_red
         } else if flipping {
@@ -516,49 +686,262 @@ impl CrazyWheelGame {
         } else {
             pick_red
         };
-        let rx = ((coin_r as f32) * cos_a.abs().max(0.14)).round() as i32;
-        let face_col = if show_red { rgb(214, 74, 92) } else { rgb(74, 146, 226) };
-        canvas.fill_ellipse_px(cx, cy, rx + 1, coin_r + 1, GOLD_TRIM);
-        canvas.fill_ellipse_px(cx, cy, rx.max(1), coin_r.saturating_sub(1).max(1), face_col);
+        let rx = ((coin_ry as f32 * 2.0) * cos_a.abs().max(0.10)).round() as i32;
+        let edge_thick = ((1.0 - cos_a.abs()) * 7.0 + 3.0).round() as i32;
+
+        // Ground shadow directly below coin
+        canvas.fill_ellipse_hd(
+            hcx,
+            base_hcy + coin_ry + 3,
+            (rx + 6).max(10),
+            3,
+            rgb(10, 7, 16),
+        );
+
+        let face_hi = if show_red { rgb(236, 86, 102) } else { rgb(86, 162, 246) };
+        let face_lo = if show_red { rgb(148, 32, 48) } else { rgb(36, 78, 152) };
+        let rim_glow = if show_red { rgb(246, 98, 114) } else { rgb(98, 182, 252) };
+
+        // Volumetric aura behind coin
+        canvas.radial_glow_hd(hcx, hcy, coin_ry * 3, (coin_ry * 15) / 10, rim_glow, 0.30);
+
+        // 3D milled golden coin edge cylinder
+        let edge_dir = if cos_a >= 0.0 { 1 } else { -1 };
+        for step in (1..=edge_thick).rev() {
+            let ex = hcx + edge_dir * step;
+            let col = lerp_rgb(rgb(252, 224, 126), rgb(142, 98, 32), step as f32 / (edge_thick + 1) as f32);
+            canvas.fill_ellipse_hd(ex, hcy, rx + 2, coin_ry + 1, col);
+        }
+        // Main gold rim + vertically shaded enamel coin face
+        canvas.fill_ellipse_hd(hcx, hcy, rx + 2, coin_ry + 1, GOLD_TRIM);
+        canvas.fill_ellipse_hd(hcx, hcy, rx.max(1), coin_ry.saturating_sub(1).max(1), face_lo);
+        // Shaded inner glossy coin disc (top-left lit)
+        if rx >= 4 && coin_ry >= 5 {
+            let y0 = (hcy - coin_ry + 2).max(0);
+            let y1 = (hcy + coin_ry - 2).min(canvas.hdh as i32 - 1);
+            let rf = (rx - 1).max(1) as f32;
+            let ryf = (coin_ry - 2).max(1) as f32;
+            for y in y0..=y1 {
+                let ny = (y - hcy) as f32 / ryf;
+                let rem = 1.0 - ny * ny;
+                if rem < 0.0 {
+                    continue;
+                }
+                let dx = (rem.sqrt() * rf).round() as i32;
+                let shade = (0.5 - ny * 0.45).clamp(0.0, 1.0);
+                let col = lerp_rgb(face_lo, face_hi, shade);
+                let off = y as usize * canvas.hdw;
+                let lx = (hcx - dx).max(0) as usize;
+                let ux = (hcx + dx + 1).min(canvas.hdw as i32).max(0) as usize;
+                if lx < ux {
+                    canvas.hd_pixels[off + lx..off + ux].fill(col);
+                }
+            }
+            // Diagonal metallic specular gleam across coin
+            canvas.aa_line_hd(
+                (hcx - rx / 2) as f32,
+                (hcy - coin_ry / 2) as f32,
+                (hcx + rx / 3) as f32,
+                (hcy - coin_ry + 3) as f32,
+                rgb(255, 250, 232),
+                0.55,
+            );
+            canvas.stroke_ellipse_hd(hcx, hcy, (rx * 8) / 10, (coin_ry * 8) / 10, rgb(252, 224, 134));
+        }
 
         let mult_now = if show_red { red_mult } else { blue_mult };
-        if !flipping || cos_a.abs() > 0.45 {
+        if !flipping || cos_a.abs() > 0.48 {
             let lbl = format!("×{}", mult_now);
-            let sc = if coin_r >= 14 { 2 } else { 1 };
+            let sc = if coin_ry >= 15 { 2 } else { 1 };
             draw_big_centered(
                 canvas,
-                cx,
-                cy - (7 * sc) / 2,
+                hcx / 2,
+                hcy - (7 * sc) / 2,
                 &lbl,
                 sc,
                 sc,
-                rgb(252, 248, 232),
+                rgb(255, 252, 238),
                 GOLD_TRIM,
                 true,
             );
         }
 
-        // Left (Red) & Right (Blue) side cards
-        let side_w = ((box_w - 10) / 3).clamp(16, 38);
-        let side_h = 5.min(stage_h.saturating_sub(4));
+        // Left (Red) & Right (Blue) studio payout cards
+        let side_w = ((box_w - 10) / 3).clamp(16, 40);
+        let side_h = 6.min(stage_h.saturating_sub(4));
         let side_y = stage_top + stage_h.saturating_sub(side_h) / 2;
         let sides = [
-            (true, x0 + 3, "КРАСНАЯ", red_mult, rgb(206, 68, 86)),
-            (false, x0 + box_w - side_w - 3, "СИНЯЯ", blue_mult, rgb(66, 134, 214)),
+            (true, x0 + 3, "КРАСНАЯ (+25% угад.)", red_mult, rgb(206, 68, 86)),
+            (false, x0 + box_w - side_w - 3, "СИНЯЯ (+25% угад.)", blue_mult, rgb(66, 134, 214)),
         ];
         for &(is_r, sx, name, m, col) in &sides {
             let sel = pick_red == is_r;
             let won = done && landed_red == is_r;
-            let bg = lerp_rgb(col, th.panel, if sel || won { 0.25 } else { 0.65 });
+            let bg = lerp_rgb(col, th.panel, if sel || won { 0.22 } else { 0.65 });
             let bdr = if won { th.good } else if sel { th.gold } else { th.border };
             if sel || won {
                 canvas.draw_focus_panel(sx, side_y, side_w, side_h, bg, bdr);
             } else {
                 canvas.draw_panel(sx, side_y, side_w, side_h, bg, bdr, None, false);
             }
-            canvas.put_text_centered(sx + 1, side_w - 2, side_y + 1, name, th.text, Some(bg), true);
-            let sub = format!("×{} ({})", m, fmt_rub(stake * m));
+            let short = if side_w < 24 {
+                if is_r { "КРАСНАЯ" } else { "СИНЯЯ" }
+            } else {
+                name
+            };
+            canvas.put_text_centered(sx + 1, side_w - 2, side_y + 1, short, th.text, Some(bg), true);
+            let sub = format!("×{} → {}", m, fmt_rub(stake * (m + 1)));
             canvas.put_text_centered(sx + 1, side_w - 2, side_y + side_h - 2, &sub, th.gold, Some(bg), true);
+        }
+    }
+
+    fn render_bonus_pachinko(
+        &self,
+        canvas: &mut PixelCanvas,
+        stage_top: usize,
+        stage_bot: usize,
+        stake: i64,
+        top_mult: i64,
+        drop_lane: usize,
+        dropping: bool,
+        orb_x: f32,
+        orb_y: f32,
+        hit_peg: Option<(usize, usize, f32)>,
+        pockets: &[i64; 7],
+        landed_slot: Option<usize>,
+        doubles: usize,
+        done: bool,
+    ) {
+        let th = &self.theme;
+        let w = canvas.w;
+        let stage_h = stage_bot - stage_top;
+        let box_w = w.saturating_sub(8).clamp(58, 176);
+        let x0 = (w.saturating_sub(box_w)) / 2;
+        let title = if doubles > 0 {
+            format!("★ БОНУС: PACHINKO 3D (DOUBLE ×{}!) ★", 1i64 << doubles)
+        } else if top_mult > 1 {
+            format!("★ БОНУС: PACHINKO 3D (TOP SLOT ×{}) ★", top_mult)
+        } else {
+            "★ БОНУС: PACHINKO — 3D СТЕНА ШТЫРЬКОВ ★".into()
+        };
+        let board_bg = lerp_rgb(th.panel, rgb(32, 16, 48), 0.62);
+        canvas.draw_panel(x0, stage_top, box_w, stage_h, board_bg, th.gold, Some((&title, th.gold)), true);
+
+        let bx0 = ((x0 + 3) * 2) as i32;
+        let bx1 = ((x0 + box_w - 3) * 2) as i32;
+        let bw = (bx1 - bx0).max(20);
+        let top_hy = ((stage_top + 2) * 2) as i32;
+        let pockets_h = if stage_h >= 18 { 4 } else { 3 };
+        let bot_hy = ((stage_bot.saturating_sub(pockets_h + 1)) * 2) as i32;
+        let bh = (bot_hy - top_hy).max(14);
+
+        // Neon purple/gold studio glow behind Pachinko peg wall
+        canvas.radial_glow_hd((bx0 + bx1) / 2, top_hy + bh / 2, bw / 2, bh / 2, rgb(176, 86, 224), 0.20);
+
+        // 5 Drop gates along the top
+        for lane in 0..5usize {
+            let fx = (lane as f32 + 0.5) / 5.0;
+            let gx = bx0 + (fx * bw as f32) as i32;
+            let sel = !dropping && !done && lane == drop_lane;
+            let gcol = if sel { th.gold } else { rgb(124, 134, 166) };
+            if sel {
+                canvas.radial_glow_hd(gx, top_hy, 14, 6, th.gold, 0.42);
+            }
+            let pts = [
+                (gx as f32 - 5.0, (top_hy - 1) as f32),
+                (gx as f32 + 5.0, (top_hy - 1) as f32),
+                (gx as f32, (top_hy + 3) as f32),
+            ];
+            canvas.fill_poly_grad_hd(&pts, gcol, scale_rgb(gcol, 0.5), Some(HD_OUTLINE));
+        }
+
+        // 6 staggered rows of 3D glowing Phong-lit crystal/brass pegs!
+        let peg_rows = 6usize;
+        let peg_r = if bh >= 42 { 1.6 } else { 1.15 };
+        for r in 0..peg_rows {
+            let cols = if r % 2 == 0 { 7 } else { 8 };
+            let py = top_hy + 4 + ((r as f32 + 0.5) / peg_rows as f32 * (bh - 8) as f32) as i32;
+            for c in 0..cols {
+                let fx = (c as f32 + 0.5) / cols as f32;
+                let px = bx0 + (fx * bw as f32) as i32;
+                let is_hit = matches!(hit_peg, Some((hr, hc, ht)) if hr == r && hc == c && ht > 0.0);
+                if is_hit {
+                    canvas.radial_glow_hd(px, py, 12, 6, rgb(255, 224, 112), 0.65);
+                    canvas.fill_sphere_hd(px, py, peg_r + 0.4, rgb(255, 248, 198), rgb(255, 255, 255), GOLD_TRIM, Some(HD_OUTLINE));
+                } else {
+                    let shimmer = 0.78 + 0.22 * (self.t * 3.0 + r as f32 + c as f32 * 0.7).sin();
+                    let col = scale_rgb(rgb(232, 188, 108), shimmer);
+                    canvas.fill_sphere_hd(px, py, peg_r, col, rgb(255, 250, 224), rgb(146, 86, 212), Some(HD_OUTLINE));
+                }
+            }
+        }
+
+        // 3D glowing falling Pachinko orb!
+        let ox = bx0 + (orb_x.clamp(0.03, 0.97) * bw as f32) as i32;
+        let oy = top_hy + 2 + (orb_y.clamp(0.0, 1.0) * (bh - 3) as f32) as i32;
+        let orb_r = if bh >= 36 { 2.6 } else { 1.8 };
+        canvas.radial_glow_hd(ox, oy, (orb_r * 6.0) as i32, (orb_r * 3.2) as i32, rgb(104, 232, 255), 0.55);
+        canvas.fill_sphere_hd(ox, oy, orb_r, rgb(246, 252, 255), rgb(255, 255, 255), rgb(96, 206, 252), Some(HD_OUTLINE));
+
+        // 7 bottom prize pockets
+        let p_row = stage_bot.saturating_sub(pockets_h + 1);
+        let inner_w = box_w.saturating_sub(4);
+        let pw = (inner_w / 7).max(6);
+        let px0 = x0 + (box_w.saturating_sub(pw * 7)) / 2;
+        for i in 0..7usize {
+            let cx = px0 + i * pw;
+            let m = pockets[i];
+            let is_dbl = m == 0;
+            let hit = landed_slot == Some(i);
+            let bg = if hit {
+                lerp_rgb(th.good, th.gold, 0.45)
+            } else if is_dbl {
+                rgb(126, 48, 152)
+            } else if m >= 40 {
+                rgb(146, 98, 28)
+            } else {
+                lerp_rgb(th.bg2, th.panel, 0.7)
+            };
+            let bdr = if hit { th.gold } else if is_dbl { th.accent } else { th.border };
+            if hit {
+                canvas.draw_focus_panel(cx, p_row, pw, pockets_h, bg, bdr);
+                canvas.radial_glow_hd(
+                    ((cx + pw / 2) * 2) as i32,
+                    ((p_row + pockets_h / 2) * 2) as i32,
+                    (pw as i32 * 2).max(10),
+                    (pockets_h as i32 * 2).max(6),
+                    th.gold,
+                    0.35,
+                );
+            } else {
+                canvas.draw_panel(cx, p_row, pw, pockets_h, bg, bdr, None, false);
+            }
+            let lbl = if is_dbl {
+                if pw >= 9 { "DOUBLE!" } else { "2×!" }.into()
+            } else {
+                format!("×{}", m)
+            };
+            canvas.put_text_centered(
+                cx + 1,
+                pw.saturating_sub(2),
+                p_row + 1,
+                &lbl,
+                if hit { th.bg } else if is_dbl { th.gold } else { th.text },
+                Some(bg),
+                true,
+            );
+            if pockets_h >= 4 && !is_dbl && pw >= 11 {
+                let win_s = fmt_rub(stake * (m + 1));
+                canvas.put_text_centered(
+                    cx + 1,
+                    pw.saturating_sub(2),
+                    p_row + 2,
+                    &win_s,
+                    if hit { th.bg } else { th.muted },
+                    Some(bg),
+                    hit,
+                );
+            }
         }
     }
 
@@ -576,31 +959,31 @@ impl CrazyWheelGame {
         let th = &self.theme;
         let w = canvas.w;
         let stage_h = stage_bot - stage_top;
-        let box_w = w.saturating_sub(10).clamp(54, 168);
+        let box_w = w.saturating_sub(8).clamp(54, 174);
         let x0 = (w.saturating_sub(box_w)) / 2;
         let title = if top_mult > 1 {
-            format!("★ БОНУС: CASH HUNT (TOP SLOT ×{}) ★", top_mult)
+            format!("★ БОНУС: CASH HUNT HD (TOP SLOT ×{}) ★", top_mult)
         } else {
-            "★ БОНУС: CASH HUNT — ВЫБЕРИ 1 ИЗ 9 ЦЕЛЕЙ ★".into()
+            "★ БОНУС: CASH HUNT — ПРИЦЕЛЬСЯ В 1 ИЗ 9 HD-СИМВОЛОВ ★".into()
         };
         canvas.draw_panel(
             x0,
             stage_top,
             box_w,
             stage_h,
-            lerp_rgb(th.panel, rgb(34, 24, 52), 0.5),
+            lerp_rgb(th.panel, rgb(28, 20, 46), 0.55),
             th.gold,
             Some((&title, th.gold)),
             true,
         );
 
-        let icons = ["★", "♦", "●", "▲", "◆", "✦", "❖", "✪", "♛"];
-        let cw = ((box_w - 10) / 3).clamp(12, 42);
-        let ch = ((stage_h.saturating_sub(4)) / 3).clamp(3, 12);
+        let cw = ((box_w - 10) / 3).clamp(14, 44);
+        let ch = ((stage_h.saturating_sub(4)) / 3).clamp(4, 13);
         let grid_w = cw * 3 + 4;
         let grid_h = ch * 3 + 2;
         let gx0 = x0 + box_w.saturating_sub(grid_w) / 2;
         let gy0 = stage_top + 1 + stage_h.saturating_sub(grid_h + 2) / 2;
+        let pulse = 0.5 + 0.5 * (self.t * 6.0).sin();
 
         for i in 0..9 {
             let r = i / 3;
@@ -611,11 +994,11 @@ impl CrazyWheelGame {
             let is_pick = picked == Some(i);
             let revealed = picked.is_some();
             let bg = if is_pick {
-                lerp_rgb(th.good, th.gold, 0.4)
+                lerp_rgb(th.good, th.gold, 0.42)
             } else if is_cur {
-                lerp_rgb(th.panel, th.gold, 0.24)
+                lerp_rgb(th.panel, th.gold, 0.20)
             } else {
-                lerp_rgb(th.bg2, th.panel, 0.7)
+                lerp_rgb(th.bg2, th.panel, 0.72)
             };
             let bdr = if is_pick { th.gold } else if is_cur { th.accent } else { th.border };
             if is_cur || is_pick {
@@ -624,25 +1007,199 @@ impl CrazyWheelGame {
                 canvas.draw_panel(cx, cy, cw, ch, bg, bdr, None, false);
             }
 
+            let hcx = ((cx + cw / 2) * 2) as i32;
+            let hcy = ((cy + ch / 2) * 2) as i32;
+
             if revealed {
+                if is_pick {
+                    canvas.radial_glow_hd(hcx, hcy, (cw as i32 * 9) / 10, (ch as i32 * 9) / 10, th.gold, 0.36);
+                }
                 let txt = format!("×{}", cells[i]);
                 let fg = if is_pick { th.bg } else { th.gold };
-                canvas.put_text_centered(cx + 1, cw - 2, cy + ch / 2, &txt, fg, Some(bg), true);
+                if ch >= 7 && cw >= 18 {
+                    draw_big_centered(canvas, cx as i32 + cw as i32 / 2, hcy - 4, &txt, 1, 1, fg, scale_rgb(fg, 0.72), true);
+                } else {
+                    canvas.put_text_centered(cx + 1, cw - 2, cy + ch / 2, &txt, fg, Some(bg), true);
+                }
                 if is_pick && ch >= 5 {
                     let win_s = fmt_rub(stake * (cells[i] + 1));
                     canvas.put_text_centered(cx + 1, cw - 2, cy + ch - 2, &win_s, th.bg, Some(bg), true);
                 }
             } else {
-                let txt = format!("[{}]  {}  ЦЕЛЬ", i + 1, icons[i]);
+                // Vivid 32-bit/64-bit HD target icon rendered via draw_hd_icon!
+                let icon_r = ((ch as f32 * 0.72).min(cw as f32 * 0.30)).clamp(3.2, 8.5);
+                draw_hd_icon(canvas, hcx, hcy - if ch >= 6 { 1 } else { 0 }, icon_r, CASH_HUNT_ICONS[i], self.t);
+                // Slot index tag in top-left corner
+                let tag = format!("[{}]", i + 1);
+                canvas.put_text(cx + 2, cy + 1, &tag, if is_cur { th.gold } else { th.muted }, Some(bg), is_cur);
+
+                // Animated golden sniper crosshair reticle over the active target!
+                if is_cur {
+                    let rr = (icon_r + 1.5 + pulse * 1.2) as i32;
+                    canvas.radial_glow_hd(hcx, hcy, rr * 3, (rr * 16) / 10, th.gold, 0.26);
+                    canvas.stroke_ellipse_hd(hcx, hcy, rr * 2, rr, rgb(255, 224, 108));
+                    canvas.aa_line_hd((hcx - rr * 2 - 4) as f32, hcy as f32, (hcx - rr - 2) as f32, hcy as f32, rgb(255, 102, 112), 0.95);
+                    canvas.aa_line_hd((hcx + rr + 2) as f32, hcy as f32, (hcx + rr * 2 + 4) as f32, hcy as f32, rgb(255, 102, 112), 0.95);
+                    canvas.aa_line_hd(hcx as f32, (hcy - rr - 3) as f32, hcx as f32, (hcy - rr / 2 - 1) as f32, rgb(255, 102, 112), 0.95);
+                    canvas.aa_line_hd(hcx as f32, (hcy + rr / 2 + 1) as f32, hcx as f32, (hcy + rr + 3) as f32, rgb(255, 102, 112), 0.95);
+                }
+            }
+        }
+    }
+
+    fn render_bonus_crazy_time(
+        &self,
+        canvas: &mut PixelCanvas,
+        stage_top: usize,
+        stage_bot: usize,
+        stake: i64,
+        scale_mult: i64,
+        flapper: usize,
+        spinning: bool,
+        wheel_angle: f32,
+        clapper_kick: f32,
+        done: bool,
+        won_mult: i64,
+    ) {
+        let th = &self.theme;
+        let w = canvas.w;
+        let stage_h = stage_bot - stage_top;
+        let box_w = w.saturating_sub(6).clamp(58, 196);
+        let x0 = (w.saturating_sub(box_w)) / 2;
+        let title = if scale_mult > 1 {
+            format!("★ БОНУС: CRAZY TIME МЕГА-КОЛЕСО (УСИЛЕНИЕ ×{}) ★", scale_mult)
+        } else {
+            "★ БОНУС: CRAZY TIME — МЕГА-КОЛЕСО С 3 ХЛОПУШКАМИ ★".into()
+        };
+        canvas.draw_panel(
+            x0,
+            stage_top,
+            box_w,
+            stage_h,
+            lerp_rgb(th.panel, rgb(34, 16, 46), 0.58),
+            th.gold,
+            Some((&title, th.gold)),
+            true,
+        );
+
+        let left_w = ((box_w * 58) / 100).clamp(32, 116);
+        let w_cx = (x0 + left_w / 2) as i32;
+        let w_cy = ((stage_top + stage_h / 2) * 2 + 1) as i32;
+        let ry_h = ((stage_h.saturating_sub(4) * 2) as f32 * 0.42).round() as i32;
+        let ry_w = (((left_w as i32 - 6).max(16) as f32) / 2.25).floor() as i32;
+        let ry = ry_h.min(ry_w).clamp(9, 40);
+        let rx_hd = ((ry as f32) * 2.08).round() as i32;
+
+        self.draw_studio_spotlights(
+            canvas,
+            w_cx * 2 + 1,
+            (stage_top * 2 + 2) as i32,
+            (stage_bot * 2 - 2) as i32,
+            rx_hd * 2,
+        );
+
+        // Build 24 vivid bonus colors
+        let mut mega_cols = [rgb(0, 0, 0); 24];
+        for (i, &val) in MEGA_WHEEL_BASE.iter().enumerate() {
+            mega_cols[i] = match val {
+                -1 => rgb(248, 86, 178), // TRIPLE
+                0 => rgb(252, 206, 72),  // DOUBLE
+                100 => rgb(236, 72, 92), // JACKPOT 100
+                50 => rgb(176, 98, 242),
+                30 | 25 => rgb(72, 168, 242),
+                20 => rgb(76, 202, 138),
+                _ => rgb(232, 148, 72),
+            };
+        }
+
+        let live_idx = Self::mega_sector_at(wheel_angle, flapper);
+        let live_raw = MEGA_WHEEL_BASE[live_idx];
+        let (hub_lbl, hub_bg) = if done {
+            (format!("×{}", won_mult), th.gold)
+        } else if live_raw == 0 {
+            ("DOUBLE".into(), rgb(246, 194, 62))
+        } else if live_raw < 0 {
+            ("TRIPLE".into(), rgb(242, 82, 168))
+        } else {
+            (format!("×{}", live_raw * scale_mult), mega_cols[live_idx])
+        };
+
+        draw_wheel_px(
+            canvas,
+            w_cx,
+            w_cy,
+            ry,
+            &mega_cols,
+            wheel_angle,
+            None,
+            &hub_lbl,
+            hub_bg,
+        );
+
+        // Draw ALL THREE colored HD flappers mounted around the upper rim!
+        for fi in 0..3usize {
+            let ang = FLAPPER_ANGLES[fi];
+            let fx = (w_cx * 2 + 1) as f32 + ang.cos() * (rx_hd as f32 * 1.03);
+            let fy = w_cy as f32 + ang.sin() * (ry as f32 * 1.04) - 2.0;
+            let kick = if spinning { clapper_kick * if fi == flapper { 1.25 } else { 0.85 } } else { 0.0 };
+            let col = if fi == flapper {
+                FLAPPER_COLS[fi]
+            } else {
+                scale_rgb(FLAPPER_COLS[fi], 0.52)
+            };
+            Self::draw_hd_clapper(canvas, fx, fy, col, kick);
+        }
+
+        // Right side: 3 Flapper selector cards showing live sector under each flapper!
+        let rx = x0 + left_w + 1;
+        let rw = (x0 + box_w - 2).saturating_sub(rx);
+        if rw >= 20 {
+            let card_h = ((stage_h.saturating_sub(5)) / 3).clamp(3, 9);
+            let cy0 = stage_top + 2;
+            for fi in 0..3usize {
+                let cy = cy0 + fi * (card_h + 1);
+                if cy + card_h >= stage_bot {
+                    break;
+                }
+                let sel = fi == flapper;
+                let col = FLAPPER_COLS[fi];
+                let bg = lerp_rgb(col, th.panel, if sel { 0.35 } else { 0.78 });
+                let bdr = if sel { th.gold } else { th.border };
+                if sel {
+                    canvas.draw_focus_panel(rx, cy, rw, card_h, bg, bdr);
+                } else {
+                    canvas.draw_panel(rx, cy, rw, card_h, bg, bdr, None, false);
+                }
+                let sidx = Self::mega_sector_at(wheel_angle, fi);
+                let val = MEGA_WHEEL_BASE[sidx];
+                let val_str = if val == 0 {
+                    "DOUBLE (×2 + РЕСПИН!)".into()
+                } else if val < 0 {
+                    "TRIPLE (×3 + РЕСПИН!)".into()
+                } else {
+                    format!("×{} → {}", val * scale_mult, fmt_rub(stake * (val * scale_mult + 1)))
+                };
+                let head = format!("[{}] {} ХЛОПУШКА", fi + 1, FLAPPER_NAMES[fi]);
                 canvas.put_text_centered(
-                    cx + 1,
-                    cw - 2,
-                    cy + ch / 2,
-                    &txt,
-                    if is_cur { th.gold } else { th.text },
+                    rx + 1,
+                    rw.saturating_sub(2),
+                    cy + 1,
+                    &head,
+                    if sel { th.gold } else { th.text },
                     Some(bg),
-                    is_cur,
+                    sel,
                 );
+                if card_h >= 4 {
+                    canvas.put_text_centered(
+                        rx + 1,
+                        rw.saturating_sub(2),
+                        cy + card_h - 2,
+                        &val_str,
+                        if sel { rgb(255, 250, 224) } else { th.muted },
+                        Some(bg),
+                        sel,
+                    );
+                }
             }
         }
     }
@@ -690,7 +1247,6 @@ impl Game for CrazyWheelGame {
             return;
         }
 
-        // Handle interactive bonus phases first!
         let mut exit_bonus: Option<&'static str> = None;
         let mut handled = true;
         match &mut self.phase {
@@ -712,6 +1268,53 @@ impl Game for CrazyWheelGame {
                         }
                         Key::Space | Key::Enter => {
                             *flipping = true;
+                            sfx.play(SfxKind::Confirm);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Phase::BonusPachinko {
+                drop_lane,
+                dropping,
+                orb_x,
+                orb_y,
+                orb_vx,
+                orb_vy,
+                last_row,
+                landed_slot,
+                done,
+                ..
+            } => {
+                if *done {
+                    if matches!(key, Key::Space | Key::Enter) {
+                        exit_bonus = Some("Возвращаемся к колесу шоу! Делай следующую ставку!");
+                    }
+                } else if !*dropping {
+                    match key {
+                        Key::Left => {
+                            *drop_lane = (*drop_lane + 4) % 5;
+                            *orb_x = (*drop_lane as f32 + 0.5) / 5.0;
+                            sfx.play(SfxKind::Select);
+                        }
+                        Key::Right => {
+                            *drop_lane = (*drop_lane + 1) % 5;
+                            *orb_x = (*drop_lane as f32 + 0.5) / 5.0;
+                            sfx.play(SfxKind::Select);
+                        }
+                        Key::Digit(d) if (1..=5).contains(&d) => {
+                            *drop_lane = (d - 1) as usize;
+                            *orb_x = (*drop_lane as f32 + 0.5) / 5.0;
+                            sfx.play(SfxKind::Select);
+                        }
+                        Key::Space | Key::Enter => {
+                            *dropping = true;
+                            *orb_x = (*drop_lane as f32 + 0.5) / 5.0;
+                            *orb_y = 0.02;
+                            *orb_vx = self.rng.range_f32(-0.18, 0.18);
+                            *orb_vy = 0.25;
+                            *last_row = -1;
+                            *landed_slot = None;
                             sfx.play(SfxKind::Confirm);
                         }
                         _ => {}
@@ -782,6 +1385,62 @@ impl Game for CrazyWheelGame {
                     }
                 }
             }
+            Phase::BonusCrazyTime {
+                flapper,
+                spinning,
+                wheel_angle,
+                start_angle,
+                target_angle,
+                spin_t,
+                spin_dur,
+                done,
+                ..
+            } => {
+                if *done {
+                    if matches!(key, Key::Space | Key::Enter) {
+                        exit_bonus = Some("Возвращаемся к главному колесу шоу!");
+                    }
+                } else if *spinning {
+                    if key == Key::Space && *spin_t < *spin_dur * 0.85 {
+                        *spin_t = *spin_dur * 0.85;
+                    }
+                } else {
+                    match key {
+                        Key::Left => {
+                            *flapper = (*flapper + 2) % 3;
+                            sfx.play(SfxKind::Select);
+                        }
+                        Key::Right => {
+                            *flapper = (*flapper + 1) % 3;
+                            sfx.play(SfxKind::Select);
+                        }
+                        Key::Digit(d) if (1..=3).contains(&d) => {
+                            *flapper = (d - 1) as usize;
+                            sfx.play(SfxKind::Select);
+                        }
+                        Key::Space | Key::Enter => {
+                            let target_sec = self.rng.range_usize(0, 24);
+                            let fl_ang = FLAPPER_ANGLES[*flapper];
+                            let desired_mod = (fl_ang - (target_sec as f32 + 0.5) * TAU / 24.0).rem_euclid(TAU);
+                            let cur_mod = wheel_angle.rem_euclid(TAU);
+                            let delta = (desired_mod - cur_mod).rem_euclid(TAU);
+                            let turns = self.rng.range_i32(4, 6) as f32;
+                            *start_angle = *wheel_angle;
+                            *target_angle = *wheel_angle + turns * TAU + delta;
+                            *spin_t = 0.0;
+                            *spin_dur = 2.6;
+                            *spinning = true;
+                            self.banner = format!(
+                                "МЕГА-КОЛЕСО КРУТИТСЯ! Хлопушка: {} · Ловим DOUBLE / TRIPLE / ×100!",
+                                FLAPPER_NAMES[*flapper]
+                            );
+                            self.banner_col = self.theme.gold;
+                            sfx.play(SfxKind::Confirm);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Phase::Spinning => {
                 if key == Key::Space && self.spin_t < self.spin_dur * 0.85 {
                     self.spin_t = self.spin_dur * 0.85;
@@ -834,6 +1493,10 @@ impl Game for CrazyWheelGame {
 
     fn step(&mut self, dt: f32, sfx: &mut Sfx) {
         self.t += dt;
+        self.clapper_kick *= (1.0 - dt * 14.0).clamp(0.0, 1.0);
+        if self.top_lock_flash > 0.0 {
+            self.top_lock_flash = (self.top_lock_flash - dt).max(0.0);
+        }
         self.particles.step(dt);
         self.popups.step(dt);
 
@@ -851,10 +1514,9 @@ impl Game for CrazyWheelGame {
         {
             if *flipping && !*done {
                 *flip_t += dt;
-                if *flip_t >= 1.25 {
+                if *flip_t >= 1.35 {
                     *flipping = false;
                     *done = true;
-                    // In Crazy Time Coin Flip, you ALWAYS win the landed multiplier (picking grants extra hype + small +20% intuition bonus!)
                     let base_m = if *landed_red { *red_mult } else { *blue_mult };
                     let guessed = *pick_red == *landed_red;
                     let final_m = if guessed { base_m + (base_m / 4).max(2) } else { base_m };
@@ -896,6 +1558,203 @@ impl Game for CrazyWheelGame {
             return;
         }
 
+        if let Phase::BonusPachinko {
+            stake,
+            drop_lane,
+            dropping,
+            orb_x,
+            orb_y,
+            orb_vx,
+            orb_vy,
+            last_row,
+            hit_peg,
+            pockets,
+            landed_slot,
+            doubles,
+            done,
+            ..
+        } = &mut self.phase
+        {
+            if let Some((_, _, ref mut ht)) = hit_peg {
+                *ht = (*ht - dt).max(0.0);
+            }
+            if *dropping && !*done {
+                *orb_vy = (*orb_vy + 0.92 * dt).min(0.88);
+                *orb_x += *orb_vx * dt;
+                *orb_y += *orb_vy * dt;
+                if *orb_x < 0.06 {
+                    *orb_x = 0.06;
+                    *orb_vx = orb_vx.abs() * 0.82;
+                } else if *orb_x > 0.94 {
+                    *orb_x = 0.94;
+                    *orb_vx = -orb_vx.abs() * 0.82;
+                }
+                let cur_row = ((*orb_y * 6.0).floor() as i32).clamp(0, 5);
+                if cur_row > *last_row && *orb_y < 0.92 {
+                    *last_row = cur_row;
+                    let cols = if cur_row % 2 == 0 { 7 } else { 8 };
+                    let nearest_c = ((*orb_x * cols as f32).floor() as usize).min(cols - 1);
+                    *hit_peg = Some((cur_row as usize, nearest_c, 0.28));
+                    let kick = if self.rng.f32() < 0.5 { -1.0 } else { 1.0 };
+                    *orb_vx = (*orb_vx * 0.45 + kick * self.rng.range_f32(0.18, 0.34)).clamp(-0.48, 0.48);
+                    *orb_vy *= 0.68;
+                    sfx.play(SfxKind::Select);
+                }
+                if *orb_y >= 1.0 {
+                    *orb_y = 1.0;
+                    *dropping = false;
+                    let slot = ((*orb_x * 7.0).floor() as usize).min(6);
+                    *landed_slot = Some(slot);
+                    let m = pockets[slot];
+                    if m == 0 && *doubles < 3 {
+                        // DOUBLE! Double all prizes and re-drop!
+                        *doubles += 1;
+                        for p in pockets.iter_mut() {
+                            if *p > 0 {
+                                *p *= 2;
+                            }
+                        }
+                        *orb_y = 0.0;
+                        *orb_x = (*drop_lane as f32 + 0.5) / 5.0;
+                        self.banner = format!(
+                            "★ DOUBLE! Все призы PACHINKO удвоены (×{})! Выбери канал и бросай [Space]! ★",
+                            1i64 << *doubles
+                        );
+                        self.banner_col = self.theme.gold;
+                        self.particles.burst(
+                            &mut self.rng,
+                            (self.w / 2) as f32,
+                            self.h as f32,
+                            42,
+                            44.0,
+                            self.theme.gold,
+                            self.theme.accent,
+                            22.0,
+                        );
+                        sfx.play(SfxKind::Win);
+                    } else {
+                        let final_m = if m == 0 { 100 * (1i64 << *doubles) } else { m };
+                        let win = *stake * (final_m + 1);
+                        self.bankroll += win;
+                        if self.bankroll > self.best {
+                            self.best = self.bankroll;
+                        }
+                        *done = true;
+                        self.banner = format!(
+                            "PACHINKO: Шар упал в ×{}!! Куш {} · [Space] к колесу",
+                            final_m,
+                            fmt_rub(win)
+                        );
+                        self.banner_col = self.theme.gold;
+                        self.particles.burst(
+                            &mut self.rng,
+                            (self.w / 2) as f32,
+                            self.h as f32,
+                            55,
+                            48.0,
+                            self.theme.gold,
+                            self.theme.good,
+                            24.0,
+                        );
+                        sfx.play(SfxKind::Win);
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Phase::BonusCrazyTime {
+            stake,
+            flapper,
+            scale_mult,
+            spinning,
+            wheel_angle,
+            start_angle,
+            target_angle,
+            spin_t,
+            spin_dur,
+            last_sec,
+            clapper_kick,
+            done,
+            won_mult,
+            ..
+        } = &mut self.phase
+        {
+            *clapper_kick *= (1.0 - dt * 14.0).clamp(0.0, 1.0);
+            if *spinning && !*done {
+                *spin_t += dt;
+                let p = (*spin_t / *spin_dur).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - p).powi(3);
+                *wheel_angle = *start_angle + (*target_angle - *start_angle) * ease;
+                let sec = Self::mega_sector_at(*wheel_angle, *flapper);
+                if sec != *last_sec {
+                    *last_sec = sec;
+                    *clapper_kick = 1.0;
+                    if p > 0.25 && p < 0.96 {
+                        sfx.play(SfxKind::Select);
+                    }
+                }
+                if p >= 1.0 {
+                    *wheel_angle = target_angle.rem_euclid(TAU);
+                    *spinning = false;
+                    let landed = Self::mega_sector_at(*wheel_angle, *flapper);
+                    let raw = MEGA_WHEEL_BASE[landed];
+                    if raw <= 0 && *scale_mult < 12 {
+                        let factor = if raw < 0 { 3 } else { 2 };
+                        *scale_mult *= factor;
+                        self.banner = format!(
+                            "★ {}!! Все секторы МЕГА-КОЛЕСА умножены до ×{}! Жми [Space] на бесплатный респин! ★",
+                            if raw < 0 { "TRIPLE ×3" } else { "DOUBLE ×2" },
+                            *scale_mult
+                        );
+                        self.banner_col = self.theme.gold;
+                        self.particles.burst(
+                            &mut self.rng,
+                            (self.w / 2) as f32,
+                            self.h as f32,
+                            52,
+                            46.0,
+                            self.theme.gold,
+                            self.theme.accent,
+                            24.0,
+                        );
+                        sfx.play(SfxKind::Win);
+                    } else {
+                        let base = if raw <= 0 { 100 } else { raw };
+                        let final_m = base * *scale_mult;
+                        *won_mult = final_m;
+                        *done = true;
+                        let win = *stake * (final_m + 1);
+                        self.bankroll += win;
+                        if self.bankroll > self.best {
+                            self.best = self.bankroll;
+                        }
+                        self.banner = format!(
+                            "CRAZY TIME: Хлопушка {} поймала ×{}!! МЕГА-КУШ {} · [Space] далее",
+                            FLAPPER_NAMES[*flapper],
+                            final_m,
+                            fmt_rub(win)
+                        );
+                        self.banner_col = self.theme.gold;
+                        self.particles.burst(
+                            &mut self.rng,
+                            (self.w / 2) as f32,
+                            self.h as f32,
+                            68,
+                            52.0,
+                            self.theme.gold,
+                            FLAPPER_COLS[*flapper],
+                            24.0,
+                        );
+                        sfx.play(SfxKind::Win);
+                    }
+                }
+            } else if !*done {
+                *wheel_angle = (*wheel_angle + 0.35 * dt).rem_euclid(TAU);
+            }
+            return;
+        }
+
         if matches!(self.phase, Phase::Spinning) {
             self.spin_t += dt;
             let p = (self.spin_t / self.spin_dur).clamp(0.0, 1.0);
@@ -903,10 +1762,10 @@ impl Game for CrazyWheelGame {
             self.wheel_angle =
                 self.spin_start_angle + (self.spin_target_angle - self.spin_start_angle) * ease;
 
-            // Animate Top Slot locking in around p = 0.42
             if !self.top_locked {
                 if p >= 0.42 {
                     self.top_locked = true;
+                    self.top_lock_flash = 1.2;
                     self.disp_top_sector = self.top_sector;
                     self.disp_top_mult = self.top_mult;
                     self.banner = format!(
@@ -930,6 +1789,7 @@ impl Game for CrazyWheelGame {
             let cur_sec = self.sector_under_pointer();
             if cur_sec != self.last_tick_idx {
                 self.last_tick_idx = cur_sec;
+                self.clapper_kick = 1.0;
                 if p > 0.30 && p < 0.96 {
                     sfx.play(SfxKind::Select);
                 }
@@ -951,8 +1811,8 @@ impl Game for CrazyWheelGame {
         draw_signature_table(
             canvas,
             th,
-            rgb(30, 20, 44),
-            rgb(14, 10, 22),
+            rgb(34, 20, 50),
+            rgb(14, 9, 24),
             GOLD_TRIM,
         );
 
@@ -967,8 +1827,7 @@ impl Game for CrazyWheelGame {
 
         draw_turn_banner(canvas, th, 2, &self.banner, self.banner_col);
 
-        let stage_top = 4usize;
-        let stage_bot = h.saturating_sub(4).max(stage_top + 10);
+        let (stage_top, stage_bot) = stage_bounds(h);
         let stage_h = stage_bot - stage_top;
 
         match &self.phase {
@@ -988,6 +1847,25 @@ impl Game for CrazyWheelGame {
                     *pick_red, *flipping, *flip_t, *landed_red, *done,
                 );
             }
+            Phase::BonusPachinko {
+                stake,
+                top_mult,
+                drop_lane,
+                dropping,
+                orb_x,
+                orb_y,
+                hit_peg,
+                pockets,
+                landed_slot,
+                doubles,
+                done,
+                ..
+            } => {
+                self.render_bonus_pachinko(
+                    canvas, stage_top, stage_bot, *stake, *top_mult, *drop_lane, *dropping,
+                    *orb_x, *orb_y, *hit_peg, pockets, *landed_slot, *doubles, *done,
+                );
+            }
             Phase::BonusCashHunt {
                 stake,
                 top_mult,
@@ -999,17 +1877,43 @@ impl Game for CrazyWheelGame {
                     canvas, stage_top, stage_bot, *stake, *top_mult, cells, *cursor, *picked,
                 );
             }
+            Phase::BonusCrazyTime {
+                stake,
+                scale_mult,
+                flapper,
+                spinning,
+                wheel_angle,
+                clapper_kick,
+                done,
+                won_mult,
+                ..
+            } => {
+                self.render_bonus_crazy_time(
+                    canvas, stage_top, stage_bot, *stake, *scale_mult, *flapper, *spinning,
+                    *wheel_angle, *clapper_kick, *done, *won_mult,
+                );
+            }
             Phase::Betting | Phase::Spinning => {
-                // --- LEFT STAGE: TOP SLOT REEL + GIANT 54-SECTOR WHEEL ---
+                // --- LEFT STAGE: TOP SLOT REEL + SPOTLIGHT STUDIO + GIANT 54-SECTOR WHEEL ---
                 let left_w = ((w * 46) / 100).clamp(30, 126);
-                let top_slot_above = stage_h >= 24;
+                let top_slot_above = stage_h >= 22;
                 let slot_h = if top_slot_above { 5 } else { 0 };
 
                 if top_slot_above {
-                    let sw = (left_w.saturating_sub(6)).clamp(26, 46);
+                    let sw = (left_w.saturating_sub(6)).clamp(28, 48);
                     let sx = (left_w.saturating_sub(sw)) / 2;
-                    let slot_bg = lerp_rgb(th.panel, rgb(48, 30, 68), 0.5);
+                    let slot_bg = lerp_rgb(th.panel, rgb(52, 28, 76), 0.55);
                     let slot_bdr = if self.top_locked { th.gold } else { th.accent2 };
+                    if self.top_lock_flash > 0.0 || self.top_locked {
+                        canvas.radial_glow_hd(
+                            ((sx + sw / 2) * 2) as i32,
+                            ((stage_top + 2) * 2) as i32,
+                            (sw as i32 * 12) / 10,
+                            8,
+                            th.gold,
+                            0.22 + self.top_lock_flash * 0.25,
+                        );
+                    }
                     canvas.draw_panel(
                         sx,
                         stage_top,
@@ -1018,7 +1922,7 @@ impl Game for CrazyWheelGame {
                         slot_bg,
                         slot_bdr,
                         Some(("TOP SLOT МНОЖИТЕЛЬ", th.gold)),
-                        false,
+                        self.top_locked,
                     );
                     let half = (sw - 4) / 2;
                     let s_lbl = format!("  {}  ", self.disp_top_sector.label());
@@ -1031,8 +1935,9 @@ impl Game for CrazyWheelGame {
                         self.disp_top_sector.color(),
                         true,
                     );
+                    canvas.put_char(sx + 2 + half, stage_top + 2, '│', GOLD_TRIM, Some(slot_bg), true);
                     canvas.put_pill(
-                        sx + 2 + half + half.saturating_sub(m_lbl.chars().count() + 2) / 2,
+                        sx + 2 + half + 1 + half.saturating_sub(m_lbl.chars().count() + 2) / 2,
                         stage_top + 2,
                         &m_lbl,
                         th.bg,
@@ -1045,11 +1950,29 @@ impl Game for CrazyWheelGame {
                 let hist_row = stage_bot.saturating_sub(2);
                 let wheel_rows = hist_row.saturating_sub(wheel_top).max(8);
                 let wheel_ph = (wheel_rows * 2) as i32;
-                let ry = ((wheel_ph as f32 * 0.43).round() as i32)
-                    .min(((left_w as i32 - 6).max(16) as f32 / 2.2).floor() as i32)
-                    .clamp(8, 46);
+                let ry = ((wheel_ph as f32 * 0.42).round() as i32)
+                    .min(((left_w as i32 - 8).max(16) as f32 / 2.25).floor() as i32)
+                    .clamp(8, 44);
                 let wheel_cx = (left_w / 2) as i32;
-                let wheel_cy = (wheel_top * 2) as i32 + wheel_ph / 2;
+                let wheel_cy = (wheel_top * 2) as i32 + wheel_ph / 2 + 1;
+                let wheel_hcx = wheel_cx * 2 + 1;
+
+                // Dramatic twin studio spotlights behind the 54-sector show wheel!
+                self.draw_studio_spotlights(
+                    canvas,
+                    wheel_hcx,
+                    (wheel_top * 2) as i32,
+                    (hist_row * 2) as i32,
+                    (left_w as i32 * 2) - 8,
+                );
+                canvas.radial_glow_hd(
+                    wheel_hcx,
+                    wheel_cy,
+                    (ry * 26) / 10,
+                    (ry * 13) / 10,
+                    rgb(246, 186, 86),
+                    0.16,
+                );
 
                 let live_sec = self.wheel[self.sector_under_pointer()];
                 draw_wheel_px(
@@ -1062,6 +1985,16 @@ impl Game for CrazyWheelGame {
                     None,
                     live_sec.label(),
                     live_sec.color(),
+                );
+
+                // Animated physical HD clapper right above top rim!
+                let clapper_y = (wheel_cy - ry - 4).max((wheel_top * 2) as i32) as f32;
+                Self::draw_hd_clapper(
+                    canvas,
+                    wheel_hcx as f32,
+                    clapper_y,
+                    rgb(252, 212, 92),
+                    self.clapper_kick,
                 );
 
                 // History strip under wheel
@@ -1082,13 +2015,12 @@ impl Game for CrazyWheelGame {
                     }
                 }
 
-                // --- RIGHT STAGE: 5 HUGE CLEAR SECTOR BET BUTTONS ---
+                // --- RIGHT STAGE: 5 HUGE CLEAR SECTOR BET CARDS ---
                 let rx = left_w + 1;
                 let rw = w.saturating_sub(rx + 3);
                 if rw >= 24 {
                     let mut cur_y = stage_top;
 
-                    // On compact terminals (< 24 stage_h), show compact Top Slot bar right above cards
                     if !top_slot_above {
                         let txt = format!(
                             "TOP SLOT: {} → ×{}",
@@ -1132,13 +2064,23 @@ impl Game for CrazyWheelGame {
                             th.border
                         };
 
-                        if focused {
+                        if focused || won {
                             canvas.draw_focus_panel(rx, cy, rw, card_h, bg, bdr);
                         } else {
                             canvas.draw_panel(rx, cy, rw, card_h, bg, bdr, None, false);
                         }
 
-                        // Color swatch pill on left
+                        if boosted || won {
+                            canvas.radial_glow_hd(
+                                ((rx + rw / 2) * 2) as i32,
+                                ((cy + card_h / 2) * 2) as i32,
+                                (rw as i32).max(16),
+                                (card_h as i32 + 2).max(4),
+                                if boosted { th.gold } else { base },
+                                0.18,
+                            );
+                        }
+
                         let badge = format!("[{}] {}", i + 1, sec.label());
                         let mid_r = cy + card_h / 2;
                         let used = canvas.put_pill(rx + 2, mid_r, &badge, th.bg, base, true);
@@ -1181,6 +2123,13 @@ impl Game for CrazyWheelGame {
                                     staked,
                                     "",
                                 );
+                            } else if card_h >= 4 && rw >= 34 {
+                                draw_mini_chip_hd(
+                                    canvas,
+                                    ((rx + rw - st_w - 5) * 2) as i32,
+                                    (mid_r * 2 + 1) as i32,
+                                    staked,
+                                );
                             }
                         }
                     }
@@ -1191,7 +2140,7 @@ impl Game for CrazyWheelGame {
         self.particles.render(canvas);
         self.popups.render(canvas);
 
-        // Action Buttons (context-aware for main wheel & bonus mini-games!)
+        // Action Buttons (context-aware for main wheel & all 4 bonus mini-games!)
         let compact = w < 100;
         match self.phase {
             Phase::BonusCoinFlip {
@@ -1208,7 +2157,26 @@ impl Game for CrazyWheelGame {
                 } else {
                     let btns = [
                         ActionBtn::normal("←/→", "Выбрать сторону", th.accent2),
-                        ActionBtn::primary("Space", "Подбросить монету!", th.gold),
+                        ActionBtn::primary("Space", "Подбросить 3D-монету!", th.gold),
+                    ];
+                    draw_action_buttons(canvas, th, &btns);
+                }
+            }
+            Phase::BonusPachinko {
+                dropping,
+                done,
+                ..
+            } => {
+                if done {
+                    let btns = [ActionBtn::primary("Space", "Забрать приз и к колесу", th.good)];
+                    draw_action_buttons(canvas, th, &btns);
+                } else if dropping {
+                    let btns = [ActionBtn::disabled("Space", "Шар прыгает по штырькам...", th.muted)];
+                    draw_action_buttons(canvas, th, &btns);
+                } else {
+                    let btns = [
+                        ActionBtn::normal("←/→", "Канал сброса (1-5)", th.accent2),
+                        ActionBtn::primary("Space", "Сбросить шар!", th.gold),
                     ];
                     draw_action_buttons(canvas, th, &btns);
                 }
@@ -1221,6 +2189,25 @@ impl Game for CrazyWheelGame {
                     let btns = [
                         ActionBtn::normal("←→↑↓", "Навести прицел", th.accent2),
                         ActionBtn::primary("Space", "Выстрелить в цель!", th.gold),
+                    ];
+                    draw_action_buttons(canvas, th, &btns);
+                }
+            }
+            Phase::BonusCrazyTime {
+                spinning,
+                done,
+                ..
+            } => {
+                if done {
+                    let btns = [ActionBtn::primary("Space", "К главному колесу", th.good)];
+                    draw_action_buttons(canvas, th, &btns);
+                } else if spinning {
+                    let btns = [ActionBtn::normal("Space", "Ускорить колесо", th.accent)];
+                    draw_action_buttons(canvas, th, &btns);
+                } else {
+                    let btns = [
+                        ActionBtn::normal("←/→/1-3", "Выбор хлопушки", th.accent2),
+                        ActionBtn::primary("Space", "Крутить Мега-Колесо!", th.gold),
                     ];
                     draw_action_buttons(canvas, th, &btns);
                 }
@@ -1266,11 +2253,11 @@ impl Game for CrazyWheelGame {
                 canvas,
                 th,
                 "CRAZY WHEEL SHOW",
-                "Гигантское 54-секторное колесо + Top Slot до ×25 и Бонус-финал!",
+                "Гигантское 54-секторное шоу-колесо + Top Slot до ×25 и 4 HD Бонус-раунда!",
                 &[
-                    ("×1..×10", th.accent2, "54 ярких сектора с мгновенными выплатами"),
-                    ("TOP ×25", th.gold, "Верхний барабан умножает один сектор каждый спин!"),
-                    ("БОНУС", th.accent, "Монетка Удачи или Cash Hunt — призы до ×50+!"),
+                    ("×1..×10", th.accent2, "54 сектора + софиты студии и Top Slot до ×25"),
+                    ("БОНУСЫ", th.gold, "Coin Flip 3D · Pachinko · Cash Hunt · Crazy Time!"),
+                    ("×100+", th.accent, "DOUBLE / TRIPLE респины в Pachinko и Мега-Колесе!"),
                 ],
                 &[
                     ("← / → / 1-5", "Выбор сектора (×1, ×2, ×5, ×10, БОНУС)"),
@@ -1286,12 +2273,13 @@ impl Game for CrazyWheelGame {
                 th,
                 "ПРАВИЛА: CRAZY WHEEL SHOW",
                 &[
-                    "Колесо состоит из 54 секторов: ×1 (21), ×2 (13), ×5 (7), ×10 (4), БОНУС (9).",
-                    "Во время вращения Top Slot выбирает случайный сектор и множитель ×2..×25.",
-                    "Если Top Slot совпал с выпавшим сектором — выплата умножается!",
-                    "Выпал БОНУС (при твоей ставке на [5] БОНУС) — запускается мини-игра:",
-                    "  • Монетка Удачи (выбор стороны, угадал — ещё +25% к множителю!)",
-                    "  • Cash Hunt (выстрел по 1 из 9 скрытых целей с иксами до ×50+!).",
+                    "54 сектора: ×1 (21), ×2 (13), ×5 (7), ×10 (4), БОНУС (9).",
+                    "Top Slot каждый спин даёт случайному сектору буст от ×2 до ×25!",
+                    "Попадание на [5] БОНУС запускает одно из 4 интерактивных HD-шоу:",
+                    "  • Coin Flip 3D — 3D-монета с бонусом +25% за угаданную сторону!",
+                    "  • Pachinko — 3D-стена штырьков со слотом DOUBLE (удвоение + редроп)!",
+                    "  • Cash Hunt — тир по 9 HD-иконкам с иксами до ×50+!",
+                    "  • Crazy Time — 24-секторное Мега-Колесо с 3 хлопушками и DOUBLE/TRIPLE!",
                 ],
             );
         }

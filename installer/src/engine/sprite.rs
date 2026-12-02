@@ -79,6 +79,76 @@ pub fn blit_sprite(
     }
 }
 
+/// Native 1:1 `2×2` Quadrant HD sprite blitter (`540×130` subpixel space!) for detailed 32×24..64×48
+/// multi-shaded sprites without chunky 3×–4× NES upscaling!
+#[allow(dead_code)]
+pub fn blit_hd_sprite_centered(
+    canvas: &mut PixelCanvas,
+    pixels: &[&str],
+    palette: &[(char, Rgb)],
+    hcx: i32,
+    hcy: i32,
+    scale_x: f32,
+    scale_y: f32,
+    flip_x: bool,
+    outline: Option<Rgb>,
+    flash_rgb: Option<Rgb>,
+) {
+    if pixels.is_empty() {
+        return;
+    }
+    let src_h = pixels.len() as i32;
+    let src_w = pixels.iter().map(|r| r.chars().count()).max().unwrap_or(0) as i32;
+    if src_w == 0 || src_h == 0 {
+        return;
+    }
+    let dst_w = ((src_w as f32) * scale_x.max(0.5)).round().max(1.0) as i32;
+    let dst_h = ((src_h as f32) * scale_y.max(0.5)).round().max(1.0) as i32;
+    let left_x = hcx - dst_w / 2;
+    let top_y = hcy - dst_h / 2;
+
+    let mut grid = vec![u32::MAX; (src_w * src_h) as usize];
+    for (ry, line) in pixels.iter().enumerate() {
+        for (rx, ch) in line.chars().enumerate() {
+            if ch == '.' || ch == ' ' {
+                continue;
+            }
+            if let Some(&(_, col)) = palette.iter().find(|&&(k, _)| k == ch) {
+                let c = flash_rgb.unwrap_or(col);
+                let mx = if flip_x { src_w - 1 - rx as i32 } else { rx as i32 };
+                grid[(ry as i32 * src_w + mx) as usize] = c;
+            }
+        }
+    }
+
+    if let Some(out_col) = outline {
+        for dy in 0..dst_h {
+            let sy_i = ((dy as f32 / dst_h as f32) * src_h as f32).min(src_h as f32 - 1.0) as i32;
+            for dx in 0..dst_w {
+                let sx_i = ((dx as f32 / dst_w as f32) * src_w as f32).min(src_w as f32 - 1.0) as i32;
+                if grid[(sy_i * src_w + sx_i) as usize] != u32::MAX {
+                    let px = left_x + dx;
+                    let py = top_y + dy;
+                    canvas.set_hd(px - 1, py, out_col);
+                    canvas.set_hd(px + 1, py, out_col);
+                    canvas.set_hd(px, py - 1, out_col);
+                    canvas.set_hd(px, py + 1, out_col);
+                }
+            }
+        }
+    }
+    for dy in 0..dst_h {
+        let sy_i = ((dy as f32 / dst_h as f32) * src_h as f32).min(src_h as f32 - 1.0) as i32;
+        for dx in 0..dst_w {
+            let sx_i = ((dx as f32 / dst_w as f32) * src_w as f32).min(src_w as f32 - 1.0) as i32;
+            let col = grid[(sy_i * src_w + sx_i) as usize];
+            if col != u32::MAX {
+                canvas.set_hd(left_x + dx, top_y + dy, col);
+            }
+        }
+    }
+}
+
 /// Center-anchored sprite blit helper.
 pub fn blit_sprite_centered(
     canvas: &mut PixelCanvas,

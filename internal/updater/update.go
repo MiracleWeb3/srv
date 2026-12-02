@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,7 +25,7 @@ const (
 	DefaultMirrorBase = "https://get.95.133.236.222.sslip.io"
 )
 
-// AssetName returns the release binary filename for the given OS and architecture.
+// AssetName returns the release CLI binary filename for the given OS and architecture.
 func AssetName(goos, goarch string) (string, bool) {
 	switch goos {
 	case "linux", "darwin":
@@ -37,12 +40,79 @@ func AssetName(goos, goarch string) (string, bool) {
 	return "", false
 }
 
+// DesktopAssetName returns the release Desktop GUI binary filename for the given OS and architecture.
+func DesktopAssetName(goos, goarch string) (string, bool) {
+	switch {
+	case goos == "linux" && goarch == "amd64":
+		return "srv-desktop-linux-amd64", true
+	case goos == "windows" && goarch == "amd64":
+		return "srv-desktop-windows-amd64.exe", true
+	case goos == "darwin" && goarch == "arm64":
+		return "srv-desktop-darwin-arm64", true
+	default:
+		return "", false
+	}
+}
+
 // ReleaseBases returns the ordered list of release base URLs to check.
 func ReleaseBases() []string {
 	if custom := strings.TrimSpace(os.Getenv("SRV_RELEASE_URL")); custom != "" {
 		return []string{strings.TrimRight(custom, "/")}
 	}
 	return []string{DefaultGitHubBase, DefaultMirrorBase}
+}
+
+type manifestAsset struct {
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+type latestJSON struct {
+	Version string                   `json:"version"`
+	Assets  map[string]manifestAsset `json:"assets"`
+}
+
+type hostManifest struct {
+	Base    string
+	Label   string
+	Version string
+	Assets  map[string]manifestAsset
+	Latency time.Duration
+}
+
+func isValidHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseSemver(v string) [3]int {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	var out [3]int
+	parts := strings.Split(v, ".")
+	for i := 0; i < 3 && i < len(parts); i++ {
+		digits := parts[i]
+		if idx := strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }); idx >= 0 {
+			digits = digits[:idx]
+		}
+		out[i], _ = strconv.Atoi(digits)
+	}
+	return out
+}
+
+func semverGreater(a, b [3]int) bool {
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			return a[i] > b[i]
+		}
+	}
+	return false
 }
 
 func fileSHA256(path string) (string, error) {
@@ -65,97 +135,308 @@ func parseChecksum(manifest, asset string) (string, bool) {
 			continue
 		}
 		name := strings.TrimPrefix(fields[1], "*")
-		if name == asset && len(fields[0]) == 64 {
-			sum := strings.ToLower(fields[0])
-			valid := true
-			for _, r := range sum {
-				if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
-					valid = false
-					break
-				}
-			}
-			if valid {
-				return sum, true
-			}
+		sum := strings.ToLower(fields[0])
+		if name == asset && isValidHex64(sum) {
+			return sum, true
 		}
 	}
 	return "", false
 }
 
-// CheckAndApply checks configured release feeds for a newer binary matching the
-// current OS/arch, verifies SHA-256, and atomically replaces exePath.
-// Returns (true, nil) if the binary was replaced, (false, nil) if already up to date.
-func CheckAndApply(ctx context.Context, client *http.Client, bases []string, exePath, goos, goarch string, out io.Writer) (bool, error) {
-	asset, ok := AssetName(goos, goarch)
-	if !ok {
-		return false, nil
+func hostLabel(base string) string {
+	switch {
+	case strings.Contains(base, "github.com"):
+		return "GitHub"
+	case strings.Contains(base, "95.133.236.222"):
+		return "Fast Mirror"
+	default:
+		return base
 	}
-	currentSum, err := fileSHA256(exePath)
-	if err != nil {
-		return false, err
-	}
-	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
-	}
+}
 
-	var matchedBase, expectedSum string
-	var lastErr error
-	for _, base := range bases {
-		base = strings.TrimRight(base, "/")
-		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, base+"/SHA256SUMS", nil)
-		if err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		res, err := client.Do(req)
-		if err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		body, readErr := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-		res.Body.Close()
-		cancel()
-		if readErr != nil || res.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("%s/SHA256SUMS: HTTP %d", base, res.StatusCode)
-			continue
-		}
-		if sum, found := parseChecksum(string(body), asset); found {
-			matchedBase, expectedSum = base, sum
-			break
-		}
-	}
-	if expectedSum == "" {
-		return false, lastErr
-	}
-	if strings.EqualFold(currentSum, expectedSum) {
-		return false, nil
-	}
-
-	if out != nil {
-		fmt.Fprintf(out, "◆ Updating srv (%s)…\n", asset)
-	}
-	dlCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+func fetchOneManifest(ctx context.Context, client *http.Client, base, cliAsset, desktopAsset string) (*hostManifest, error) {
+	base = strings.TrimRight(base, "/")
+	start := time.Now()
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, matchedBase+"/"+asset, nil)
+
+	// Fast path: latest.json gives version + SHA-256 + sizes for all assets in one request.
+	if req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/latest.json", nil); err == nil {
+		if res, err := client.Do(req); err == nil {
+			body, readErr := io.ReadAll(io.LimitReader(res.Body, 256<<10))
+			res.Body.Close()
+			if readErr == nil && res.StatusCode == http.StatusOK {
+				var lj latestJSON
+				if json.Unmarshal(body, &lj) == nil && len(lj.Assets) > 0 {
+					clean := make(map[string]manifestAsset, len(lj.Assets))
+					for name, meta := range lj.Assets {
+						sum := strings.ToLower(strings.TrimSpace(meta.SHA256))
+						if isValidHex64(sum) {
+							clean[name] = manifestAsset{SHA256: sum, Size: meta.Size}
+						}
+					}
+					if _, hasCLI := clean[cliAsset]; hasCLI || (desktopAsset != "" && clean[desktopAsset].SHA256 != "") {
+						return &hostManifest{
+							Base:    base,
+							Label:   hostLabel(base),
+							Version: strings.TrimPrefix(strings.TrimSpace(lj.Version), "v"),
+							Assets:  clean,
+							Latency: time.Since(start),
+						}, nil
+					}
+				}
+			}
+		}
+	}
+
+	// Fallback: SHA256SUMS (+ optional <desktopAsset>.sha256)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/SHA256SUMS", nil)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("%s/%s: HTTP %d", matchedBase, asset, res.StatusCode)
+	body, readErr := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	res.Body.Close()
+	if readErr != nil || res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s/SHA256SUMS: HTTP %d", base, res.StatusCode)
+	}
+	assets := map[string]manifestAsset{}
+	if sum, ok := parseChecksum(string(body), cliAsset); ok {
+		assets[cliAsset] = manifestAsset{SHA256: sum}
+	}
+	if desktopAsset != "" {
+		if sum, ok := parseChecksum(string(body), desktopAsset); ok {
+			assets[desktopAsset] = manifestAsset{SHA256: sum}
+		} else if dReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/"+desktopAsset+".sha256", nil); err == nil {
+			if dRes, err := client.Do(dReq); err == nil {
+				dBody, dErr := io.ReadAll(io.LimitReader(dRes.Body, 16<<10))
+				dRes.Body.Close()
+				if dErr == nil && dRes.StatusCode == http.StatusOK {
+					if dSum, ok := parseChecksum(string(dBody), desktopAsset); ok {
+						assets[desktopAsset] = manifestAsset{SHA256: dSum}
+					}
+				}
+			}
+		}
+	}
+	if len(assets) == 0 {
+		return nil, fmt.Errorf("%s: release checksums missing %s", base, cliAsset)
+	}
+	return &hostManifest{
+		Base:    base,
+		Label:   hostLabel(base),
+		Assets:  assets,
+		Latency: time.Since(start),
+	}, nil
+}
+
+// raceManifests queries all configured release feeds concurrently and picks the newest / fastest host.
+func raceManifests(ctx context.Context, client *http.Client, bases []string, cliAsset, desktopAsset string) (*hostManifest, error) {
+	if len(bases) == 0 {
+		return nil, errors.New("no release feeds configured")
+	}
+	if len(bases) == 1 {
+		return fetchOneManifest(ctx, client, bases[0], cliAsset, desktopAsset)
 	}
 
-	dir := filepath.Dir(exePath)
+	var (
+		mu      sync.Mutex
+		found   []*hostManifest
+		lastErr error
+		wg      sync.WaitGroup
+	)
+	firstCh := make(chan struct{}, len(bases))
+	for _, b := range bases {
+		wg.Add(1)
+		go func(base string) {
+			defer wg.Done()
+			m, err := fetchOneManifest(ctx, client, base, cliAsset, desktopAsset)
+			mu.Lock()
+			if err == nil && m != nil {
+				found = append(found, m)
+				select {
+				case firstCh <- struct{}{}:
+				default:
+				}
+			} else if err != nil {
+				lastErr = err
+			}
+			mu.Unlock()
+		}(b)
+	}
+
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	select {
+	case <-doneCh:
+	case <-firstCh:
+		// Wait briefly for the sibling host in case it carries a newer semver.
+		select {
+		case <-doneCh:
+		case <-time.After(750 * time.Millisecond):
+		}
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(found) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("failed to reach any release feed")
+	}
+	best := found[0]
+	for _, cand := range found[1:] {
+		bv, cv := parseSemver(best.Version), parseSemver(cand.Version)
+		if semverGreater(cv, bv) || (cv == bv && cand.Latency < best.Latency) {
+			best = cand
+		}
+	}
+	return best, nil
+}
+
+func isTTYWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+}
+
+type progressReader struct {
+	r       io.Reader
+	total   int64
+	got     int64
+	label   string
+	out     io.Writer
+	tty     bool
+	start   time.Time
+	lastLog time.Time
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.got += int64(n)
+		if p.tty && p.out != nil && time.Since(p.lastLog) >= 80*time.Millisecond {
+			p.render(false)
+			p.lastLog = time.Now()
+		}
+	}
+	return n, err
+}
+
+func (p *progressReader) render(final bool) {
+	if !p.tty || p.out == nil {
+		return
+	}
+	el := time.Since(p.start).Seconds()
+	if el < 0.05 {
+		el = 0.05
+	}
+	mbGot := float64(p.got) / (1024 * 1024)
+	spd := mbGot / el
+	const barW = 22
+	if p.total > 0 {
+		frac := float64(p.got) / float64(p.total)
+		if frac > 1 {
+			frac = 1
+		}
+		fill := int(frac*barW + 0.5)
+		if fill > barW {
+			fill = barW
+		}
+		mbTot := float64(p.total) / (1024 * 1024)
+		fmt.Fprintf(p.out, "\r  ↓ %-7s [%s%s] %5.1f%%  %.1f/%.1f MB  %.1f MB/s  ",
+			p.label, strings.Repeat("█", fill), strings.Repeat("░", barW-fill),
+			frac*100, mbGot, mbTot, spd)
+	} else {
+		fmt.Fprintf(p.out, "\r  ↓ %-7s %.1f MB  %.1f MB/s  ", p.label, mbGot, spd)
+	}
+	if final {
+		fmt.Fprintln(p.out)
+	}
+}
+
+func userFallbackPath(destPath string) (string, bool) {
+	if runtime.GOOS == "windows" {
+		if la := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); la != "" {
+			return filepath.Join(la, "SRV", filepath.Base(destPath)), true
+		}
+		return "", false
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", false
+	}
+	return filepath.Join(home, ".local", "bin", filepath.Base(destPath)), true
+}
+
+func isPermissionError(err error) bool {
+	return errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "permission denied")
+}
+
+// downloadAndReplace fetches asset from base, verifies SHA-256, and atomically installs at destPath.
+// On Unix, if destPath's directory is read-only (e.g. /usr/bin from .deb), transparently falls back to ~/.local/bin.
+func downloadAndReplace(
+	ctx context.Context,
+	client *http.Client,
+	base, asset, expectedSum string,
+	expectedSize int64,
+	destPath, label string,
+	out io.Writer,
+) (updated bool, finalPath string, err error) {
+	finalPath = destPath
+	if curSum, rerr := fileSHA256(destPath); rerr == nil && strings.EqualFold(curSum, expectedSum) {
+		return false, destPath, nil
+	}
+	// If destPath is a system path like /usr/bin/srv-desktop, also check user override ~/.local/bin/...
+	if fb, ok := userFallbackPath(destPath); ok && fb != destPath {
+		if curSum, rerr := fileSHA256(fb); rerr == nil && strings.EqualFold(curSum, expectedSum) {
+			return false, fb, nil
+		}
+	}
+
+	// Ensure target directory is writable before downloading a 33MB desktop binary.
+	targetPath := destPath
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		if isPermissionError(err) {
+			if fb, ok := userFallbackPath(destPath); ok && fb != destPath {
+				targetPath = fb
+				dir = filepath.Dir(targetPath)
+				if mkErr := os.MkdirAll(dir, 0755); mkErr != nil {
+					return false, targetPath, mkErr
+				}
+			} else {
+				return false, targetPath, err
+			}
+		} else {
+			return false, targetPath, err
+		}
+	}
 	tmp, err := os.CreateTemp(dir, ".srv-update-*")
+	if err != nil && isPermissionError(err) {
+		if fb, ok := userFallbackPath(destPath); ok && fb != destPath {
+			targetPath = fb
+			dir = filepath.Dir(targetPath)
+			if mkErr := os.MkdirAll(dir, 0755); mkErr == nil {
+				tmp, err = os.CreateTemp(dir, ".srv-update-*")
+			}
+		}
+	}
 	if err != nil {
-		return false, err
+		return false, targetPath, err
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -165,32 +446,341 @@ func CheckAndApply(ctx context.Context, client *http.Client, bases []string, exe
 		}
 	}()
 
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(res.Body, 128<<20)); err != nil {
-		tmp.Close()
-		return false, err
+	tty := isTTYWriter(out)
+	if out != nil && !tty {
+		fmt.Fprintf(out, "◆ Updating %s (%s)…\n", label, asset)
 	}
+
+	dlCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, strings.TrimRight(base, "/")+"/"+asset, nil)
+	if err != nil {
+		tmp.Close()
+		return false, targetPath, err
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		tmp.Close()
+		return false, targetPath, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		tmp.Close()
+		return false, targetPath, fmt.Errorf("%s/%s: HTTP %d", base, asset, res.StatusCode)
+	}
+	totSize := expectedSize
+	if res.ContentLength > 0 {
+		totSize = res.ContentLength
+	}
+
+	pr := &progressReader{
+		r:     io.LimitReader(res.Body, 256<<20),
+		total: totSize,
+		label: label,
+		out:   out,
+		tty:   tty,
+		start: time.Now(),
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), pr); err != nil {
+		tmp.Close()
+		return false, targetPath, err
+	}
+	pr.render(true)
 	if err := tmp.Chmod(0755); err != nil {
 		tmp.Close()
-		return false, err
+		return false, targetPath, err
 	}
 	if err := tmp.Close(); err != nil {
-		return false, err
+		return false, targetPath, err
 	}
+
 	actualSum := hex.EncodeToString(h.Sum(nil))
 	if actualSum != expectedSum {
-		return false, errors.New("update checksum mismatch")
+		return false, targetPath, errors.New("update checksum mismatch")
 	}
 
-	if err := replaceBinary(exePath, tmpPath); err != nil {
-		return false, err
+	if err := replaceBinary(targetPath, tmpPath); err != nil {
+		return false, targetPath, err
 	}
 	cleanup = false
-	return true, nil
+	return true, targetPath, nil
 }
 
-// RunManual executes `srv update`, printing status and returning any error.
-func RunManual(out io.Writer) error {
+// CheckAndApply checks configured release feeds for a newer CLI binary matching the
+// current OS/arch, verifies SHA-256, and atomically replaces exePath.
+// Returns (true, nil) if the binary was replaced, (false, nil) if already up to date.
+func CheckAndApply(ctx context.Context, client *http.Client, bases []string, exePath, goos, goarch string, out io.Writer) (bool, error) {
+	asset, ok := AssetName(goos, goarch)
+	if !ok {
+		return false, nil
+	}
+	if _, err := os.Stat(exePath); err != nil {
+		return false, err
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 0}
+	}
+	m, err := raceManifests(ctx, client, bases, asset, "")
+	if err != nil {
+		return false, err
+	}
+	meta, ok := m.Assets[asset]
+	if !ok || meta.SHA256 == "" {
+		return false, fmt.Errorf("manifest missing checksum for %s", asset)
+	}
+	updated, _, err := downloadAndReplace(ctx, client, m.Base, asset, meta.SHA256, meta.Size, exePath, "srv", out)
+	return updated, err
+}
+
+// FindInstalledDesktop locates an existing srv-desktop binary across standard Linux, macOS, and Windows paths.
+func FindInstalledDesktop(cliExe, goos string) string {
+	binName := "srv-desktop"
+	if goos == "windows" {
+		binName = "srv-desktop.exe"
+	}
+	candidates := []string{}
+	if goos == "windows" {
+		if cliExe != "" {
+			candidates = append(candidates, filepath.Join(filepath.Dir(cliExe), binName))
+		}
+		if la := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); la != "" {
+			candidates = append(candidates,
+				filepath.Join(la, "SRV", binName),
+				filepath.Join(la, "Programs", "SRV", binName),
+			)
+		}
+	} else {
+		// On Unix, prefer user-local ~/.local/bin overlay over read-only /usr/bin (.deb).
+		if cliExe != "" {
+			dir := filepath.Dir(cliExe)
+			if dir != "/usr/bin" && dir != "/usr/local/bin" {
+				candidates = append(candidates, filepath.Join(dir, binName))
+			}
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			candidates = append(candidates, filepath.Join(home, ".local", "bin", binName))
+		}
+		candidates = append(candidates, "/usr/bin/"+binName, "/usr/local/bin/"+binName)
+	}
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func matchesInstalledSHA(path, expectedSum string) (string, bool) {
+	if cur, err := fileSHA256(path); err == nil && strings.EqualFold(cur, expectedSum) {
+		return path, true
+	}
+	if fb, ok := userFallbackPath(path); ok && fb != path {
+		if cur, err := fileSHA256(fb); err == nil && strings.EqualFold(cur, expectedSum) {
+			return fb, true
+		}
+	}
+	return path, false
+}
+
+// DefaultDesktopInstallPath returns the preferred user-writable path when installing srv-desktop via `--desktop`.
+func DefaultDesktopInstallPath(cliExe, goos string) string {
+	binName := "srv-desktop"
+	if goos == "windows" {
+		binName = "srv-desktop.exe"
+		if la := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); la != "" {
+			return filepath.Join(la, "SRV", binName)
+		}
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local", "bin", binName)
+	}
+	if cliExe != "" {
+		return filepath.Join(filepath.Dir(cliExe), binName)
+	}
+	return binName
+}
+
+// Options configures `srv update` execution.
+type Options struct {
+	IncludeCLI     bool
+	IncludeDesktop bool // explicit --desktop / --all (install even if absent)
+	AutoDesktop    bool // update desktop automatically if already installed
+	CheckOnly      bool
+	GOOS           string
+	GOARCH         string
+	CLIExe         string
+	DesktopExe     string // optional override for tests
+	Bases          []string
+	Client         *http.Client
+}
+
+// ApplyOptions executes a full CLI + Desktop update with parallel mirror racing and SHA-256 verification.
+func ApplyOptions(ctx context.Context, opts Options, out io.Writer) (cliUpdated, desktopUpdated bool, version string, err error) {
+	goos := opts.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	goarch := opts.GOARCH
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+	cliAsset, hasCLI := AssetName(goos, goarch)
+	if opts.IncludeCLI && !hasCLI {
+		return false, false, "", fmt.Errorf("unsupported platform %s/%s", goos, goarch)
+	}
+	desktopAsset, hasDesktop := DesktopAssetName(goos, goarch)
+
+	desktopPath := opts.DesktopExe
+	if desktopPath == "" {
+		desktopPath = FindInstalledDesktop(opts.CLIExe, goos)
+	}
+	wantDesktop := hasDesktop && (opts.IncludeDesktop || (opts.AutoDesktop && desktopPath != ""))
+	if wantDesktop && desktopPath == "" {
+		desktopPath = DefaultDesktopInstallPath(opts.CLIExe, goos)
+	}
+
+	client := opts.Client
+	if client == nil {
+		client = &http.Client{Timeout: 0}
+	}
+	bases := opts.Bases
+	if len(bases) == 0 {
+		bases = ReleaseBases()
+	}
+
+	manifestDesktop := ""
+	if wantDesktop {
+		manifestDesktop = desktopAsset
+	}
+	m, err := raceManifests(ctx, client, bases, cliAsset, manifestDesktop)
+	if err != nil {
+		return false, false, "", err
+	}
+	version = m.Version
+	verTag := "latest"
+	if version != "" {
+		verTag = "v" + version
+	}
+	if out != nil {
+		fmt.Fprintf(out, "◈ SRV %s · %s (%dms)\n", verTag, m.Label, m.Latency.Milliseconds())
+	}
+
+	if opts.CheckOnly {
+		if out != nil {
+			if opts.IncludeCLI {
+				if meta, ok := m.Assets[cliAsset]; ok {
+					if matched, ok := matchesInstalledSHA(opts.CLIExe, meta.SHA256); ok {
+						fmt.Fprintf(out, "  ✓ CLI      %s (актуально)\n", matched)
+					} else {
+						fmt.Fprintf(out, "  ↑ CLI      доступно обновление %s (%.1f MB)\n", verTag, float64(meta.Size)/(1024*1024))
+					}
+				}
+			}
+			if wantDesktop {
+				if meta, ok := m.Assets[desktopAsset]; ok {
+					if matched, ok := matchesInstalledSHA(desktopPath, meta.SHA256); ok {
+						fmt.Fprintf(out, "  ✓ Desktop  %s (актуально)\n", matched)
+					} else {
+						fmt.Fprintf(out, "  ↑ Desktop  доступно обновление %s (%.1f MB)\n", verTag, float64(meta.Size)/(1024*1024))
+					}
+				}
+			}
+		}
+		return false, false, version, nil
+	}
+
+	if opts.IncludeCLI {
+		meta, ok := m.Assets[cliAsset]
+		if !ok {
+			return false, false, version, fmt.Errorf("release missing %s", cliAsset)
+		}
+		upd, path, uerr := downloadAndReplace(ctx, client, m.Base, cliAsset, meta.SHA256, meta.Size, opts.CLIExe, "CLI", out)
+		if uerr != nil {
+			return false, false, version, uerr
+		}
+		cliUpdated = upd
+		if out != nil {
+			if upd {
+				fmt.Fprintf(out, "  ✓ CLI      обновлён -> %s (SHA-256 OK)\n", path)
+				if path != opts.CLIExe {
+					fmt.Fprintf(out, "  ℹ %s доступен только для чтения; добавь %s в начало PATH\n", opts.CLIExe, filepath.Dir(path))
+				}
+			} else {
+				fmt.Fprintf(out, "  ✓ CLI      уже актуален (%s)\n", path)
+			}
+		}
+	}
+
+	if wantDesktop {
+		meta, ok := m.Assets[desktopAsset]
+		if !ok {
+			if opts.IncludeDesktop {
+				return cliUpdated, false, version, fmt.Errorf("release missing %s", desktopAsset)
+			}
+		} else {
+			upd, path, uerr := downloadAndReplace(ctx, client, m.Base, desktopAsset, meta.SHA256, meta.Size, desktopPath, "Desktop", out)
+			if uerr != nil {
+				return cliUpdated, false, version, uerr
+			}
+			desktopUpdated = upd
+			if upd && version != "" && goos != "windows" {
+				_ = os.WriteFile(filepath.Join(filepath.Dir(path), ".srv-desktop-version"), []byte(version+"\n"), 0644)
+			}
+			if out != nil {
+				if upd {
+					fmt.Fprintf(out, "  ✓ Desktop  обновлён -> %s (SHA-256 OK)\n", path)
+				} else {
+					fmt.Fprintf(out, "  ✓ Desktop  уже актуален (%s)\n", path)
+				}
+			}
+		}
+	}
+
+	if out != nil {
+		if cliUpdated || desktopUpdated {
+			if desktopUpdated {
+				fmt.Fprintf(out, "◆ SRV %s обновлён! Если SRV Desktop открыт — перезапусти его.\n", verTag)
+			} else {
+				fmt.Fprintf(out, "◆ SRV %s обновлён!\n", verTag)
+			}
+		} else {
+			fmt.Fprintf(out, "◆ SRV %s — всё уже актуально.\n", verTag)
+		}
+	}
+	return cliUpdated, desktopUpdated, version, nil
+}
+
+// RunCLI executes `srv update [--cli|--desktop|--desktop-only|--check]` across Linux, macOS, and Windows.
+func RunCLI(args []string, out io.Writer) error {
+	opts := Options{
+		IncludeCLI:  true,
+		AutoDesktop: true,
+	}
+	for _, a := range args {
+		switch a {
+		case "--cli", "--cli-only", "--no-desktop":
+			opts.IncludeCLI = true
+			opts.IncludeDesktop = false
+			opts.AutoDesktop = false
+		case "--desktop", "--all":
+			opts.IncludeCLI = true
+			opts.IncludeDesktop = true
+			opts.AutoDesktop = true
+		case "--desktop-only":
+			opts.IncludeCLI = false
+			opts.IncludeDesktop = true
+			opts.AutoDesktop = true
+		case "--check":
+			opts.CheckOnly = true
+		case "-h", "--help":
+			fmt.Fprintln(out, "usage: srv update [--all|--desktop|--desktop-only|--cli|--check]")
+			fmt.Fprintln(out, "  Updates srv CLI (and srv-desktop automatically if installed) with SHA-256 verification on Linux, macOS & Windows.")
+			return nil
+		default:
+			return fmt.Errorf("unknown flag %q (usage: srv update [--all|--desktop|--desktop-only|--cli|--check])", a)
+		}
+	}
+
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -198,14 +788,12 @@ func RunManual(out io.Writer) error {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
-	updated, err := CheckAndApply(context.Background(), nil, ReleaseBases(), exe, runtime.GOOS, runtime.GOARCH, out)
-	if err != nil {
-		return err
-	}
-	if updated {
-		fmt.Fprintln(out, "◆ srv updated.")
-	} else {
-		fmt.Fprintln(out, "◆ srv is already up to date.")
-	}
-	return nil
+	opts.CLIExe = exe
+	_, _, _, err = ApplyOptions(context.Background(), opts, out)
+	return err
+}
+
+// RunManual executes `srv update` with default options.
+func RunManual(out io.Writer) error {
+	return RunCLI(nil, out)
 }

@@ -74,8 +74,8 @@ pub const DESKTOP_THEMES: &[DesktopThemeChoice] = &[
     },
     DesktopThemeChoice {
         key: "skip",
-        name: "Не запускать сейчас",
-        desc: "Завершить установку и вернуться в терминал",
+        name: "Оставить текущую тему",
+        desc: "Не менять тему и сразу запустить / перезапустить SRV Desktop (Esc — без запуска)",
         bg: rgb(20, 21, 25),
         sidebar: rgb(15, 16, 19),
         accent: rgb(136, 142, 158),
@@ -1227,7 +1227,7 @@ pub fn render_step4_themes(
     );
 }
 
-/// Builds a crisp final receipt card printed on normal screen (stays in terminal scrollback).
+/// Builds a pixel-aligned final receipt card printed on normal screen (stays in terminal scrollback).
 pub fn build_receipt_lines(
     dl: &DlSummary,
     cli_ok: bool,
@@ -1244,35 +1244,52 @@ pub fn build_receipt_lines(
     } else {
         0.0
     };
-    let mut rows = Vec::new();
-    rows.push(format!("\x1b[1;38;2;98;206;146m╭─ ✓ SRV {} установлен ───────────────────────────────────────────────╮\x1b[0m", ver));
-    rows.push(format!(
-        "\x1b[38;2;98;206;146m│\x1b[0m  ◈ Сборка    {} · SHA-256 OK · {} ({:.1} MB/s · {:.1}с)",
+    let title = format!(" ✓ SRV {} установлен ", ver);
+    let mut body: Vec<String> = Vec::new();
+    body.push(format!(
+        "◈ Сборка    {} · SHA-256 OK · {} ({:.1} MB/s · {:.1}с)",
         ver, dl.host_label, avg_spd, dl.elapsed_s
     ));
     if cli_ok {
-        rows.push("\x1b[38;2;98;206;146m│\x1b[0m  ├─ CLI      ~/.local/bin/srv  (готов)".into());
+        body.push("├─ CLI      ~/.local/bin/srv  (готов)".into());
     }
     if desk_ok {
-        rows.push("\x1b[38;2;98;206;146m│\x1b[0m  ├─ Desktop  ~/.local/bin/srv-desktop  (готов)".into());
+        body.push("├─ Desktop  ~/.local/bin/srv-desktop  (готов)".into());
         if os_name == "linux" {
-            rows.push("\x1b[38;2;98;206;146m│\x1b[0m  ├─ Ярлыки   Меню приложений + Рабочий стол + иконки".into());
+            body.push("├─ Ярлыки   Меню приложений + Рабочий стол + иконки".into());
         }
     }
     if !chosen_theme.is_empty() {
-        rows.push(format!("\x1b[38;2;98;206;146m│\x1b[0m  ├─ Тема     {} · ~/.config/srv/desktop.json", chosen_theme));
+        body.push(format!("├─ Тема     {} · ~/.config/srv/desktop.json", chosen_theme));
     }
     if let Some((gtitle, gbest)) = best_game {
-        rows.push(format!("\x1b[38;2;98;206;146m│\x1b[0m  ├─ Рекорд   {} · {}", gtitle, fmt_num(gbest)));
+        body.push(format!("├─ Рекорд   {} · {}", gtitle, fmt_num(gbest)));
     }
     if restart_old {
-        rows.push(format!("\x1b[38;2;98;206;146m│\x1b[0m  ╰─ Статус   Перезапускаю SRV Desktop {}...", ver));
+        body.push(format!("╰─ Статус   Перезапускаю SRV Desktop {}...", ver));
     } else if launch_desk {
-        rows.push(format!("\x1b[38;2;98;206;146m│\x1b[0m  ╰─ Статус   Запускаю SRV Desktop {}...", ver));
+        body.push(format!("╰─ Статус   Запускаю SRV Desktop {}...", ver));
     } else {
-        rows.push("\x1b[38;2;98;206;146m│\x1b[0m  ╰─ Запуск   srv-desktop (GUI) · srv (CLI / TUI)".into());
+        body.push("╰─ Запуск   srv-desktop (GUI) · srv (CLI / TUI) · srv update".into());
     }
-    rows.push("\x1b[1;38;2;98;206;146m╰─────────────────────────────────────────────────────────────────────╯\x1b[0m".into());
+
+    let max_body = body.iter().map(|s| s.chars().count()).max().unwrap_or(56);
+    let inner_w = max_body.max(title.chars().count() + 6).max(60) + 4; // 2 left + 2 right padding
+    let title_chars = title.chars().count();
+    let dashes_after = inner_w.saturating_sub(1 + title_chars);
+
+    let g = "\x1b[1;38;2;98;206;146m";
+    let g_thin = "\x1b[38;2;98;206;146m";
+    let rst = "\x1b[0m";
+
+    let mut rows = Vec::with_capacity(body.len() + 2);
+    rows.push(format!("{}╭─{}{}╮{}", g, title, "─".repeat(dashes_after), rst));
+    for line in body {
+        let len = line.chars().count();
+        let pad = inner_w.saturating_sub(2 + len);
+        rows.push(format!("{}│{}  {}{}{}│{}", g_thin, rst, line, " ".repeat(pad), g_thin, rst));
+    }
+    rows.push(format!("{}╰{}╯{}", g, "─".repeat(inner_w), rst));
     rows
 }
 

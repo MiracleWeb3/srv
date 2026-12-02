@@ -3959,6 +3959,91 @@ impl Workspace {
         cx.notify();
     }
 
+    fn remove_server(&mut self, host: String, cx: &mut Context<Self>) {
+        match config::remove_server(&self.config_path, &host) {
+            Ok(cfg) => self.config = cfg,
+            Err(e) => {
+                self.show_toast(format!("Failed to remove {host}: {e}"), true, cx);
+                return;
+            }
+        }
+
+        if let Some(stop_tx) = self.event_stops.remove(&host) {
+            let _ = stop_tx.send(());
+        }
+        self.clients.remove(&host);
+        self.online_map.remove(&host);
+        self.catalog_by_server.remove(&host);
+        self.sessions_by_server.remove(&host);
+        self.grants_by_server.remove(&host);
+        self.stats_by_server.remove(&host);
+        self.auto_opened_servers.remove(&host);
+        self.probed_agents.remove(&host);
+        self.probing_servers.remove(&host);
+
+        if self
+            .dir_watch_key
+            .as_ref()
+            .is_some_and(|(h, _)| h == &host)
+        {
+            if let Some(tx) = self.dir_watch_stop.take() {
+                let _ = tx.send(());
+            }
+            self.dir_watch_key = None;
+        }
+
+        for g_idx in 0..2 {
+            while let Some(idx) = self.groups[g_idx]
+                .tabs
+                .iter()
+                .position(|t| t.server_host == host)
+            {
+                self.groups[g_idx].tabs.remove(idx);
+                let new_len = self.groups[g_idx].tabs.len();
+                adjust_active_on_close(&mut self.groups[g_idx].active_idx, idx, new_len);
+            }
+        }
+        for g_idx in 0..2 {
+            if self.groups[g_idx].is_empty() && !self.groups[1 - g_idx].is_empty() {
+                self.split_open = false;
+                self.active_group = 1 - g_idx;
+                break;
+            }
+        }
+        if self.groups[0].is_empty() && self.groups[1].is_empty() {
+            self.split_open = false;
+        }
+
+        if self.active_server == host {
+            self.active_server = self
+                .config
+                .node_servers()
+                .first()
+                .map(|s| s.host.clone())
+                .or_else(|| self.config.servers.first().map(|s| s.host.clone()))
+                .unwrap_or_default();
+            if self.settings.show_files_in_explorer {
+                let next_host = self.active_server.clone();
+                self.file_tree.reset_for_server(&next_host);
+                if !next_host.is_empty() {
+                    let dir = self
+                        .config
+                        .server_by_host(&next_host)
+                        .map(|s| s.default_dir())
+                        .unwrap_or_else(|| "~".into());
+                    self.load_tree_root(&next_host, &dir, cx);
+                }
+            }
+        }
+        if self.access_server == host {
+            self.access_server = self.active_server.clone();
+        }
+        self.sync_explorer_to_active_session(cx);
+        self.sync_dir_activity_watch(cx);
+        self.show_toast(format!("Removed server {host}"), false, cx);
+        cx.notify();
+    }
+
     fn show_server_menu(&mut self, host: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let ws = cx.entity().clone();
         let h1 = host.clone();
@@ -3967,8 +4052,10 @@ impl Workspace {
         let w2 = ws.clone();
         let h3 = host.clone();
         let w3 = ws.clone();
-        let h4 = host;
-        let w4 = ws;
+        let h4 = host.clone();
+        let w4 = ws.clone();
+        let h5 = host;
+        let w5 = ws;
 
         let items = vec![
             ContextEntry::item(icons::SERVER, "Switch Server", None, move |w, cx| {
@@ -3997,6 +4084,12 @@ impl Workspace {
                         .map(|s| s.default_dir())
                         .unwrap_or_else(|| "~".into());
                     ws.load_tree_root(&h4, &dir, cx);
+                });
+            }),
+            ContextEntry::Divider,
+            ContextEntry::danger(icons::TRASH, "Remove Server", None, move |_, cx| {
+                w5.update(cx, |ws, cx| {
+                    ws.remove_server(h5.clone(), cx);
                 });
             }),
         ];

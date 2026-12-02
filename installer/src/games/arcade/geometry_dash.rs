@@ -1,121 +1,53 @@
-//! Game 3: Geometry Dash — Crisp rhythmic Cube + Anti-Grav Ship platformer with
-//! golden jump orbs, mode portals, stepped platforms, sector progress bar 0..100%,
-//! attempt counter, and fair 3 HP hearts + 1.4s i-frames!
+//! Game 3: Geometry Dash — 32/64-Bit HD zoomed-out neon canyon rhythm platformer featuring
+//! 4 vehicles (3D beveled rotating Cube, Starfighter Ship, UFO Saucer, Diamond Wave),
+//! multi-color plasma ribbon trail, spinning metallic toothed sawblades, jump-pad shockwave rings,
+//! gravity & speed portals, and a wide 320+ unit ahead-preview!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::sprite::{blit_sprite_centered, PopupManager, OUTLINE_DARK};
+use crate::engine::hd::{draw_hd_starfighter, HD_OUTLINE};
+use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
-    draw_action_buttons, draw_bar_px, draw_gameover_card, draw_help_card, draw_here_marker,
-    draw_start_card, draw_top_stats, fmt_num, ActionBtn,
+    draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
+    draw_top_stats, fmt_num, ActionBtn,
 };
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
-use crate::games::arcade::{draw_ground_shadow, shake_offset, DeathInfo, Phase, Stage, WorldParticles};
+use crate::games::arcade::{draw_bar_hd, shake_offset_hd, DeathInfo, Phase, Stage, WorldParticles};
 use crate::term::Key;
 
 const GROUND_Y: f32 = 85.0;
-const CEIL_Y: f32 = 12.0;
-const PLAYER_X: f32 = 38.0;
+const CEIL_Y: f32 = 13.0;
+const PLAYER_X: f32 = 56.0;
 const CUBE_GRAVITY: f32 = 265.0;
 const CUBE_JUMP_VY: f32 = -92.0;
-const SHIP_GRAVITY: f32 = 108.0;
-const SECTOR_LEN: f32 = 1180.0;
-
-const PAL_GD: &[(char, Rgb)] = &[
-    ('G', rgb(246, 204, 96)),  // warm champagne gold cube
-    ('Y', rgb(254, 236, 154)), // bright gold highlight
-    ('O', rgb(198, 134, 48)),  // deep amber shade
-    ('C', rgb(104, 218, 246)), // crisp ice cyan eyes / ship trim
-    ('W', rgb(246, 248, 252)), // pure crisp highlight
-    ('K', rgb(28, 34, 48)),    // dark cube cavity
-    ('R', rgb(232, 84, 102)),  // crimson coral spike
-    ('L', rgb(252, 166, 174)), // spike bright edge
-    ('D', rgb(142, 36, 52)),   // spike shadow
-    ('M', rgb(186, 136, 238)), // portal violet
-];
-
-// Large 11×11 crisp Cube (~30×30 px on 270×65!)
-const CUBE_F0: &[&str] = &[
-    "YYYYYYYYYYG",
-    "YGGGGGGGGGO",
-    "YGKKKGGKKGO",
-    "YGKCKGGCKGO",
-    "YGKKKGGKKGO",
-    "YGGGGGGGGGO",
-    "YGGKKKKKGGO",
-    "YGGKCCCKGGO",
-    "YGGKKKKKGGO",
-    "YOOOOOOOOOO",
-    "OOOOOOOOOOO",
-];
-
-const CUBE_F1: &[&str] = &[
-    "....YYY....",
-    "..YYGGGY...",
-    ".YGGKKGGO..",
-    "YGGKCKGGGO.",
-    "YGGKKGGKKGO",
-    ".OGGGGGCKGO",
-    "..OGKKKGGGO",
-    "...OGCCKGO.",
-    "....OGKKO..",
-    ".....OGO...",
-    "......O....",
-];
-
-// Large 14×9 crisp Anti-Grav Ship (~38×24 px on 270×65!)
-const SHIP_SPR: &[&str] = &[
-    ".....YYYY.....",
-    "....YGGGGY....",
-    "..CCYGKCKYCC..",
-    ".CCCGGGGGGWCC.",
-    "OCCCCCCCCWWWWW",
-    ".CCCGGGGGGWCC.",
-    "..CCOOOOOOCC..",
-    "....OOOOOO....",
-    "..............",
-];
-
-const SPIKE_UP: &[&str] = &[
-    ".....L.....",
-    "....LRL....",
-    "....RRR....",
-    "...LRRRL...",
-    "..LRRRRRL..",
-    "..RRDRDRR..",
-    ".LRRDRDRRL.",
-    ".RRRDRDRRR.",
-    "RRRRDRDRRRR",
-];
-
-const SPIKE_DOWN: &[&str] = &[
-    "RRRRDRDRRRR",
-    ".RRRDRDRRR.",
-    ".LRRDRDRRL.",
-    "..RRDRDRR..",
-    "..LRRRRRL..",
-    "...LRRRL...",
-    "....RRR....",
-    "....LRL....",
-    ".....L.....",
-];
-
-const ORB_SPR: &[&str] = &[
-    "..YYYYY..",
-    ".YGGGGGY.",
-    "YGWWWWWGY",
-    "YGWCCCWGY",
-    "YGWCCCWGY",
-    "YGWCCCWGY",
-    "YGWWWWWGY",
-    ".YGGGGGY.",
-    "..OOOOO..",
-];
+const SHIP_GRAVITY: f32 = 112.0;
+const SECTOR_LEN: f32 = 1860.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Cube,
     Ship,
+    Ufo,
+    Wave,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Cube => "КУБ",
+            Mode::Ship => "КОРАБЛЬ",
+            Mode::Ufo => "НЛО",
+            Mode::Wave => "ВОЛНА",
+        }
+    }
+    fn accent(self) -> Rgb {
+        match self {
+            Mode::Cube => rgb(248, 206, 92),
+            Mode::Ship => rgb(104, 222, 250),
+            Mode::Ufo => rgb(124, 232, 168),
+            Mode::Wave => rgb(224, 134, 252),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,25 +55,40 @@ enum ItemKind {
     SpikeFloor,
     SpikeCeil,
     Block,
+    Sawblade,
+    JumpPad,
     Orb,
     PortalShip,
+    PortalUfo,
+    PortalWave,
     PortalCube,
+    PortalGravFlip,
+    PortalGravNorm,
+    PortalSpeed,
 }
 
 struct LevelItem {
     kind: ItemKind,
     x: f32, // world-distance coordinate along sector
-    y: f32, // top Y for Block, base Y for Spike, center Y for Orb/Portal
+    y: f32, // top Y for Block, base Y for Spike/JumpPad, center Y for Orb/Sawblade/Portal
     w: f32,
     h: f32,
     used: bool,
 }
 
-struct TrailDot {
+struct TrailPt {
     x: f32,
     y: f32,
     ttl: f32,
-    ship: bool,
+    col: Rgb,
+}
+
+struct PadShock {
+    x: f32,
+    y: f32,
+    col: Rgb,
+    ttl: f32,
+    max_ttl: f32,
 }
 
 pub struct GeometryDash {
@@ -155,9 +102,11 @@ pub struct GeometryDash {
 
     // Player
     mode: Mode,
-    py: f32, // center Y (for Cube, bottom is py + 7.5; for Ship, half-h is 6.0)
+    py: f32,
     vy: f32,
     rot: f32,
+    grav_dir: f32, // +1 normal, -1 ceiling-flipped
+    speed_mult: f32,
     on_ground: bool,
     coyote_t: f32,
     jump_buf_t: f32,
@@ -171,7 +120,7 @@ pub struct GeometryDash {
     sector: i32,
     attempt: i32,
     dist: f32,
-    speed: f32,
+    base_speed: f32,
     score: i64,
     best: i64,
     ever_played: bool,
@@ -179,7 +128,8 @@ pub struct GeometryDash {
     shake: f32,
 
     items: Vec<LevelItem>,
-    trail: Vec<TrailDot>,
+    trail: Vec<TrailPt>,
+    shocks: Vec<PadShock>,
     particles: WorldParticles,
     popups: PopupManager,
     death: DeathInfo,
@@ -197,9 +147,11 @@ impl GeometryDash {
             phase: Phase::Start,
             show_help: false,
             mode: Mode::Cube,
-            py: GROUND_Y - 7.5,
+            py: GROUND_Y - 7.0,
             vy: 0.0,
             rot: 0.0,
+            grav_dir: 1.0,
+            speed_mult: 1.0,
             on_ground: true,
             coyote_t: 0.0,
             jump_buf_t: 0.0,
@@ -211,7 +163,7 @@ impl GeometryDash {
             sector: 1,
             attempt: 1,
             dist: 0.0,
-            speed: 74.0,
+            base_speed: 98.0,
             score: 0,
             best: 0,
             ever_played: false,
@@ -219,6 +171,7 @@ impl GeometryDash {
             shake: 0.0,
             items: Vec::new(),
             trail: Vec::new(),
+            shocks: Vec::new(),
             particles: WorldParticles::new(),
             popups: PopupManager::new(),
             death: DeathInfo::none(),
@@ -230,229 +183,68 @@ impl GeometryDash {
     fn build_sector(&mut self, sec: i32) {
         self.items.clear();
         self.dist = 0.0;
-        self.speed = (74.0 + (sec - 1) as f32 * 8.0).min(110.0);
+        self.grav_dir = 1.0;
+        self.speed_mult = 1.0;
+        self.base_speed = (98.0 + (sec - 1) as f32 * 9.0).min(138.0);
 
-        // Curated rhythmic phrase sequence from x=115 .. SECTOR_LEN-60
-        // Phrase 1: introductory single spike + stepped platform + golden orb!
-        self.items.push(LevelItem {
-            kind: ItemKind::SpikeFloor,
-            x: 118.0,
-            y: GROUND_Y,
-            w: 11.0,
-            h: 11.0,
-            used: false,
-        });
-        self.items.push(LevelItem {
-            kind: ItemKind::Block,
-            x: 162.0,
-            y: GROUND_Y - 16.0,
-            w: 36.0,
-            h: 16.0,
-            used: false,
-        });
-        self.items.push(LevelItem {
-            kind: ItemKind::Block,
-            x: 212.0,
-            y: GROUND_Y - 28.0,
-            w: 36.0,
-            h: 28.0,
-            used: false,
-        });
-        self.items.push(LevelItem {
-            kind: ItemKind::SpikeFloor,
-            x: 266.0,
-            y: GROUND_Y,
-            w: 11.0,
-            h: 11.0,
-            used: false,
-        });
-        self.items.push(LevelItem {
-            kind: ItemKind::Orb,
-            x: 298.0,
-            y: GROUND_Y - 28.0,
-            w: 12.0,
-            h: 12.0,
-            used: false,
-        });
-        self.items.push(LevelItem {
-            kind: ItemKind::SpikeFloor,
-            x: 312.0,
-            y: GROUND_Y,
-            w: 11.0,
-            h: 11.0,
-            used: false,
-        });
-        self.items.push(LevelItem {
-            kind: ItemKind::Block,
-            x: 342.0,
-            y: GROUND_Y - 34.0,
-            w: 44.0,
-            h: 12.0,
-            used: false,
-        });
+        let mut push = |kind: ItemKind, x: f32, y: f32, w: f32, h: f32| {
+            self.items.push(LevelItem {
+                kind,
+                x,
+                y,
+                w,
+                h,
+                used: false,
+            });
+        };
 
-        // Phrase 2: Rhythmic double-step & orb bounce before Ship Portal!
-        let mut cur = 420.0;
-        let ship_start = 520.0;
-        while cur < ship_start - 45.0 {
-            let p = ((cur as i32 + sec * 17) % 3).abs();
-            if p == 0 {
-                self.items.push(LevelItem {
-                    kind: ItemKind::SpikeFloor,
-                    x: cur,
-                    y: GROUND_Y,
-                    w: 11.0,
-                    h: 11.0,
-                    used: false,
-                });
-                cur += 54.0;
-            } else if p == 1 {
-                self.items.push(LevelItem {
-                    kind: ItemKind::Block,
-                    x: cur,
-                    y: GROUND_Y - 18.0,
-                    w: 32.0,
-                    h: 18.0,
-                    used: false,
-                });
-                self.items.push(LevelItem {
-                    kind: ItemKind::Orb,
-                    x: cur + 48.0,
-                    y: GROUND_Y - 30.0,
-                    w: 12.0,
-                    h: 12.0,
-                    used: false,
-                });
-                self.items.push(LevelItem {
-                    kind: ItemKind::SpikeFloor,
-                    x: cur + 52.0,
-                    y: GROUND_Y,
-                    w: 11.0,
-                    h: 11.0,
-                    used: false,
-                });
-                cur += 92.0;
-            } else {
-                self.items.push(LevelItem {
-                    kind: ItemKind::SpikeFloor,
-                    x: cur,
-                    y: GROUND_Y,
-                    w: 11.0,
-                    h: 11.0,
-                    used: false,
-                });
-                self.items.push(LevelItem {
-                    kind: ItemKind::SpikeFloor,
-                    x: cur + 12.0,
-                    y: GROUND_Y,
-                    w: 11.0,
-                    h: 11.0,
-                    used: false,
-                });
-                cur += 68.0;
-            }
+        // --- PHRASE 1: Cube Groove with Jump Pad, Stepped Blocks, Golden Orb & Sawblade (140..500) ---
+        push(ItemKind::SpikeFloor, 145.0, GROUND_Y, 12.0, 11.0);
+        push(ItemKind::JumpPad, 200.0, GROUND_Y, 16.0, 4.0);
+        push(ItemKind::SpikeFloor, 226.0, GROUND_Y, 12.0, 11.0);
+        push(ItemKind::Block, 252.0, GROUND_Y - 22.0, 48.0, 22.0);
+        push(ItemKind::Sawblade, 326.0, GROUND_Y - 9.0, 15.0, 15.0);
+        push(ItemKind::Orb, 326.0, GROUND_Y - 34.0, 12.0, 12.0);
+        push(ItemKind::Block, 366.0, GROUND_Y - 30.0, 52.0, 12.0);
+        push(ItemKind::SpikeFloor, 444.0, GROUND_Y, 12.0, 11.0);
+        push(ItemKind::SpikeFloor, 458.0, GROUND_Y, 12.0, 11.0);
+
+        // --- PHRASE 2: Anti-Grav Ship Slalom with Spinning Sawblades (520..900) ---
+        push(ItemKind::PortalShip, 512.0, 50.0, 12.0, 52.0);
+        push(ItemKind::Block, 590.0, GROUND_Y - 26.0, 28.0, 26.0);
+        push(ItemKind::Sawblade, 648.0, CEIL_Y + 12.0, 16.0, 16.0);
+        push(ItemKind::Block, 712.0, CEIL_Y, 28.0, 25.0);
+        push(ItemKind::Sawblade, 772.0, GROUND_Y - 12.0, 16.0, 16.0);
+        push(ItemKind::SpikeCeil, 830.0, CEIL_Y, 12.0, 11.0);
+        push(ItemKind::SpikeFloor, 848.0, GROUND_Y, 12.0, 11.0);
+
+        // --- PHRASE 3: UFO Saucer Hop + Gravity Flip Gate (910..1280) ---
+        push(ItemKind::PortalUfo, 905.0, 50.0, 12.0, 52.0);
+        push(ItemKind::Block, 982.0, GROUND_Y - 24.0, 26.0, 24.0);
+        push(ItemKind::Sawblade, 1044.0, 44.0, 16.0, 16.0);
+        push(ItemKind::PortalSpeed, 1094.0, 50.0, 12.0, 52.0);
+        push(ItemKind::Block, 1168.0, CEIL_Y, 28.0, 26.0);
+        push(ItemKind::Sawblade, 1228.0, GROUND_Y - 14.0, 16.0, 16.0);
+
+        // --- PHRASE 4: Razor Wave Zigzag Canyon (1290..1580) ---
+        push(ItemKind::PortalWave, 1288.0, 50.0, 12.0, 52.0);
+        push(ItemKind::Block, 1364.0, GROUND_Y - 28.0, 32.0, 28.0);
+        push(ItemKind::Block, 1438.0, CEIL_Y, 32.0, 28.0);
+        push(ItemKind::Sawblade, 1510.0, 50.0, 17.0, 17.0);
+
+        // --- PHRASE 5: Cube Finale with Gravity Flip & Pad Bounce to 100%! (1585..1860) ---
+        push(ItemKind::PortalCube, 1575.0, 50.0, 12.0, 52.0);
+        if sec % 2 == 0 {
+            push(ItemKind::PortalGravFlip, 1630.0, 50.0, 12.0, 52.0);
+            push(ItemKind::SpikeCeil, 1692.0, CEIL_Y, 12.0, 11.0);
+            push(ItemKind::PortalGravNorm, 1742.0, 50.0, 12.0, 52.0);
+        } else {
+            push(ItemKind::JumpPad, 1644.0, GROUND_Y, 16.0, 4.0);
+            push(ItemKind::Sawblade, 1676.0, GROUND_Y - 10.0, 16.0, 16.0);
+            push(ItemKind::Block, 1714.0, GROUND_Y - 24.0, 48.0, 24.0);
         }
-
-        // Ship Portal at x = ship_start!
-        self.items.push(LevelItem {
-            kind: ItemKind::PortalShip,
-            x: ship_start,
-            y: 48.0,
-            w: 10.0,
-            h: 48.0,
-            used: false,
-        });
-
-        // Phrase 3: Anti-Grav Ship Slalom (ship_start + 55 .. 900)
-        let mut sx = ship_start + 62.0;
-        let cube_return = 910.0;
-        let mut wave_i = 0;
-        while sx < cube_return - 50.0 {
-            let high_gate = (wave_i + sec) % 2 == 0;
-            if high_gate {
-                // Obstacle low, pass high
-                self.items.push(LevelItem {
-                    kind: ItemKind::Block,
-                    x: sx,
-                    y: GROUND_Y - 26.0,
-                    w: 22.0,
-                    h: 26.0,
-                    used: false,
-                });
-                self.items.push(LevelItem {
-                    kind: ItemKind::SpikeCeil,
-                    x: sx + 38.0,
-                    y: CEIL_Y,
-                    w: 11.0,
-                    h: 11.0,
-                    used: false,
-                });
-            } else {
-                // Obstacle high, pass low
-                self.items.push(LevelItem {
-                    kind: ItemKind::Block,
-                    x: sx,
-                    y: CEIL_Y,
-                    w: 22.0,
-                    h: 24.0,
-                    used: false,
-                });
-                self.items.push(LevelItem {
-                    kind: ItemKind::SpikeFloor,
-                    x: sx + 36.0,
-                    y: GROUND_Y,
-                    w: 11.0,
-                    h: 11.0,
-                    used: false,
-                });
-            }
-            sx += 78.0;
-            wave_i += 1;
-        }
-
-        // Return to Cube Portal!
-        self.items.push(LevelItem {
-            kind: ItemKind::PortalCube,
-            x: cube_return,
-            y: 52.0,
-            w: 10.0,
-            h: 48.0,
-            used: false,
-        });
-
-        // Phrase 4: Finale rhythmic steps & jump orb to 100% gate!
-        self.items.push(LevelItem {
-            kind: ItemKind::Block,
-            x: cube_return + 64.0,
-            y: GROUND_Y - 16.0,
-            w: 38.0,
-            h: 16.0,
-            used: false,
-        });
-        self.items.push(LevelItem {
-            kind: ItemKind::Orb,
-            x: cube_return + 122.0,
-            y: GROUND_Y - 32.0,
-            w: 12.0,
-            h: 12.0,
-            used: false,
-        });
-        self.items.push(LevelItem {
-            kind: ItemKind::SpikeFloor,
-            x: cube_return + 126.0,
-            y: GROUND_Y,
-            w: 11.0,
-            h: 11.0,
-            used: false,
-        });
-        self.items.push(LevelItem {
-            kind: ItemKind::Block,
-            x: cube_return + 158.0,
-            y: GROUND_Y - 26.0,
-            w: 44.0,
-            h: 26.0,
-            used: false,
-        });
+        push(ItemKind::Orb, 1796.0, GROUND_Y - 30.0, 12.0, 12.0);
+        push(ItemKind::SpikeFloor, 1802.0, GROUND_Y, 12.0, 11.0);
     }
 
     fn reset_run(&mut self, bump_attempt: bool) {
@@ -464,9 +256,11 @@ impl GeometryDash {
         }
         self.mode = Mode::Cube;
         self.sector = 1;
-        self.py = GROUND_Y - 7.5;
+        self.py = GROUND_Y - 7.0;
         self.vy = 0.0;
         self.rot = 0.0;
+        self.grav_dir = 1.0;
+        self.speed_mult = 1.0;
         self.on_ground = true;
         self.coyote_t = 0.0;
         self.jump_buf_t = 0.0;
@@ -478,6 +272,7 @@ impl GeometryDash {
         self.hitstop = 0.0;
         self.shake = 0.0;
         self.trail.clear();
+        self.shocks.clear();
         self.particles.clear();
         self.popups.clear();
         self.death = DeathInfo::none();
@@ -495,31 +290,52 @@ impl GeometryDash {
     }
 
     fn trigger_action(&mut self, sfx: &mut Sfx) {
-        if self.mode == Mode::Ship {
-            self.vy = -44.0;
-            self.thrust_t = 0.20;
-            sfx.play(SfxKind::Jump);
-            self.particles.directional(
-                &mut self.rng,
-                PLAYER_X - 8.0,
-                self.py + 1.0,
-                6,
-                std::f32::consts::PI,
-                0.35,
-                42.0,
-                rgb(246, 204, 96),
-                rgb(104, 218, 246),
-                10.0,
-            );
-            return;
+        match self.mode {
+            Mode::Ship => {
+                self.vy = -46.0;
+                self.thrust_t = 0.22;
+                sfx.play(SfxKind::Jump);
+                self.particles.directional(
+                    &mut self.rng,
+                    PLAYER_X - 8.0,
+                    self.py + 1.0,
+                    6,
+                    std::f32::consts::PI,
+                    0.35,
+                    48.0,
+                    rgb(246, 204, 96),
+                    rgb(104, 218, 246),
+                    10.0,
+                );
+                return;
+            }
+            Mode::Ufo => {
+                self.vy = -64.0;
+                self.thrust_t = 0.14;
+                sfx.play(SfxKind::Boost);
+                self.shocks.push(PadShock {
+                    x: PLAYER_X,
+                    y: self.py + 5.0,
+                    col: rgb(124, 232, 168),
+                    ttl: 0.24,
+                    max_ttl: 0.24,
+                });
+                return;
+            }
+            Mode::Wave => {
+                self.thrust_t = 0.25;
+                sfx.play(SfxKind::Select);
+                return;
+            }
+            Mode::Cube => {}
         }
 
-        // Check golden jump orb snap first!
+        // Cube mode: check golden jump orb snap first!
         let mut orb_hit: Option<(f32, f32)> = None;
         for it in &mut self.items {
             if it.kind == ItemKind::Orb && !it.used {
                 let sx = PLAYER_X + (it.x - self.dist);
-                if (sx - PLAYER_X).abs() < 16.0 && (it.y - self.py).abs() < 18.0 {
+                if (sx - PLAYER_X).abs() < 18.0 && (it.y - self.py).abs() < 19.0 {
                     it.used = true;
                     orb_hit = Some((sx, it.y));
                     break;
@@ -527,41 +343,48 @@ impl GeometryDash {
             }
         }
         if let Some((ox, oy)) = orb_hit {
-            self.vy = CUBE_JUMP_VY * 1.06;
+            self.vy = CUBE_JUMP_VY * 1.06 * self.grav_dir;
             self.on_ground = false;
             self.coyote_t = 0.0;
-            self.score += 100;
+            self.score += 120;
             self.best = self.best.max(self.score);
             sfx.play(SfxKind::Boost);
+            self.shocks.push(PadShock {
+                x: ox,
+                y: oy,
+                col: rgb(252, 224, 108),
+                ttl: 0.30,
+                max_ttl: 0.30,
+            });
             self.particles.burst(
                 &mut self.rng,
                 ox,
                 oy,
                 16,
-                52.0,
+                56.0,
                 rgb(254, 236, 154),
                 rgb(104, 218, 246),
                 20.0,
             );
-            self.push_popup_world(ox, oy - 12.0, "ОРБ! +100", self.theme.bg, self.theme.gold);
+            self.push_popup_world(ox, oy - 12.0, "ОРБ! +120", self.theme.bg, self.theme.gold);
             return;
         }
 
-        // Standard rhythmic Cube jump (with coyote + buffer)
+        // Standard rhythmic Cube jump (supports normal + flipped gravity!)
         if self.on_ground || self.coyote_t > 0.0 {
-            self.vy = CUBE_JUMP_VY;
+            self.vy = CUBE_JUMP_VY * self.grav_dir;
             self.on_ground = false;
             self.coyote_t = 0.0;
             sfx.play(SfxKind::Jump);
             self.particles.burst(
                 &mut self.rng,
                 PLAYER_X,
-                self.py + 7.0,
+                self.py + 6.0 * self.grav_dir,
                 8,
-                32.0,
+                36.0,
                 rgb(246, 204, 96),
                 rgb(104, 218, 246),
-                40.0,
+                40.0 * self.grav_dir,
             );
         } else {
             self.jump_buf_t = 0.14;
@@ -582,7 +405,7 @@ impl GeometryDash {
             PLAYER_X,
             self.py,
             24,
-            62.0,
+            68.0,
             rgb(232, 84, 102),
             rgb(246, 204, 96),
             65.0,
@@ -606,6 +429,132 @@ impl GeometryDash {
                 self.theme.bad,
             );
         }
+    }
+
+    /// Renders a 3D faceted neon spike pointing up (`dir = -1`) or down (`dir = +1`).
+    fn draw_hd_spike(&self, canvas: &mut PixelCanvas, hcx: f32, base_y: f32, s: f32, dir: f32) {
+        let sx = s * 2.0;
+        let tip_y = base_y + dir * s * 0.96;
+        let left_f = [(hcx, tip_y), (hcx - sx * 0.42, base_y), (hcx, base_y)];
+        let right_f = [(hcx, tip_y), (hcx, base_y), (hcx + sx * 0.42, base_y)];
+        canvas.fill_poly_grad_hd(&left_f, rgb(255, 188, 198), rgb(228, 68, 92), Some(HD_OUTLINE));
+        canvas.fill_poly_grad_hd(&right_f, rgb(208, 56, 82), rgb(112, 24, 44), Some(HD_OUTLINE));
+        canvas.aa_line_hd(hcx, tip_y, hcx, base_y, rgb(255, 242, 246), 0.85);
+    }
+
+    /// Renders a spinning 32-bit metallic toothed sawblade with Phong crimson hub!
+    fn draw_hd_sawblade(&self, canvas: &mut PixelCanvas, hcx: f32, hcy: f32, r_y: f32) {
+        let rx = r_y * 2.0;
+        let spin = self.t * 6.5;
+        canvas.radial_glow_hd(hcx as i32, hcy as i32, (rx * 1.4) as i32, (r_y * 1.4) as i32, rgb(236, 76, 98), 0.25);
+
+        // 8 sharp metallic teeth around gear perimeter
+        let teeth = 8usize;
+        let mut poly: [(f32, f32); 16] = [(0.0, 0.0); 16];
+        for i in 0..teeth {
+            let a0 = spin + (i as f32 / teeth as f32) * std::f32::consts::TAU;
+            let a1 = a0 + std::f32::consts::TAU / (teeth as f32 * 2.0);
+            poly[i * 2] = (hcx + a0.cos() * rx * 1.08, hcy + a0.sin() * r_y * 1.08);
+            poly[i * 2 + 1] = (hcx + a1.cos() * rx * 0.68, hcy + a1.sin() * r_y * 0.68);
+        }
+        canvas.fill_poly_grad_hd(&poly, rgb(212, 224, 242), rgb(84, 98, 124), Some(HD_OUTLINE));
+        // Dark machined inner ring + glowing crimson hub
+        canvas.fill_ellipse_hd(hcx as i32, hcy as i32, (rx * 0.56) as i32, (r_y * 0.56) as i32, rgb(32, 38, 54));
+        canvas.fill_sphere_hd(
+            hcx as i32,
+            hcy as i32,
+            (r_y * 0.34).max(1.8),
+            rgb(238, 78, 98),
+            rgb(255, 226, 228),
+            rgb(142, 30, 48),
+            Some(HD_OUTLINE),
+        );
+    }
+
+    /// Renders a 3D beveled rotating Cube hero!
+    fn draw_hd_cube(&self, canvas: &mut PixelCanvas, hcx: f32, hcy: f32, r_y: f32, flash: Option<Rgb>) {
+        let ca = self.rot.cos();
+        let sa = self.rot.sin();
+        let xf = |u: f32, v: f32| -> (f32, f32) {
+            let wx = u * ca - v * sa;
+            let wy = u * sa + v * ca;
+            (hcx + wx * 2.0, hcy + wy)
+        };
+        let hi = flash.unwrap_or(rgb(254, 226, 118));
+        let lo = flash.unwrap_or(rgb(208, 134, 44));
+        let mid_hi = flash.unwrap_or(rgb(246, 198, 78));
+        let mid_lo = flash.unwrap_or(rgb(174, 108, 36));
+        let visor = flash.unwrap_or(rgb(104, 232, 255));
+
+        canvas.radial_glow_hd(hcx as i32, hcy as i32, (r_y * 3.0) as i32, (r_y * 1.6) as i32, hi, 0.24);
+        let outer = [xf(-r_y, -r_y), xf(r_y, -r_y), xf(r_y, r_y), xf(-r_y, r_y)];
+        canvas.fill_poly_grad_hd(&outer, hi, lo, Some(HD_OUTLINE));
+
+        let ir = r_y * 0.72;
+        let inner = [xf(-ir, -ir), xf(ir, -ir), xf(ir, ir), xf(-ir, ir)];
+        canvas.fill_poly_grad_hd(&inner, mid_hi, mid_lo, Some(HD_OUTLINE));
+
+        // Crisp glowing geometric eyes & mouth!
+        let (e1x, e1y) = xf(-r_y * 0.34, -r_y * 0.22);
+        let (e2x, e2y) = xf(r_y * 0.34, -r_y * 0.22);
+        let er = (r_y * 0.19).max(1.2);
+        canvas.fill_ellipse_hd(e1x as i32, e1y as i32, (er * 2.0) as i32, er as i32, visor);
+        canvas.fill_ellipse_hd(e2x as i32, e2y as i32, (er * 2.0) as i32, er as i32, visor);
+        let (m0x, m0y) = xf(-r_y * 0.38, r_y * 0.30);
+        let (m1x, m1y) = xf(r_y * 0.38, r_y * 0.30);
+        canvas.aa_line_hd(m0x, m0y, m1x, m1y, visor, 0.95);
+    }
+
+    /// Renders a sleek 32-bit UFO saucer craft!
+    fn draw_hd_ufo(&self, canvas: &mut PixelCanvas, hcx: f32, hcy: f32, s: f32, flash: Option<Rgb>) {
+        let sx = s * 2.0;
+        let hi = flash.unwrap_or(rgb(138, 242, 184));
+        let lo = flash.unwrap_or(rgb(44, 134, 96));
+        let glass = flash.unwrap_or(rgb(124, 232, 255));
+
+        // Ventral hover glow
+        canvas.radial_glow_hd(hcx as i32, (hcy + s * 0.35) as i32, (sx * 0.65) as i32, (s * 0.35) as i32, hi, 0.35);
+        // Glass dome cockpit
+        canvas.fill_sphere_hd(hcx as i32, (hcy - s * 0.24) as i32, (s * 0.38).max(2.0), glass, rgb(255, 255, 255), hi, Some(HD_OUTLINE));
+        // Wide beveled metallic saucer rim
+        let saucer = [
+            (hcx - sx * 0.66, hcy + s * 0.04),
+            (hcx - sx * 0.36, hcy - s * 0.14),
+            (hcx + sx * 0.36, hcy - s * 0.14),
+            (hcx + sx * 0.66, hcy + s * 0.04),
+            (hcx + sx * 0.36, hcy + s * 0.28),
+            (hcx - sx * 0.36, hcy + s * 0.28),
+        ];
+        canvas.fill_poly_grad_hd(&saucer, hi, lo, Some(HD_OUTLINE));
+        // Running lights around saucer equator
+        for k in -2..=2 {
+            let lx = (hcx + k as f32 * sx * 0.22) as i32;
+            canvas.fill_rect_hd(lx - 1, (hcy + s * 0.03) as i32, 2, 1, rgb(255, 246, 174));
+        }
+    }
+
+    /// Renders a razor-sharp neon diamond Wave dart tilted along flight velocity!
+    fn draw_hd_wave(&self, canvas: &mut PixelCanvas, hcx: f32, hcy: f32, s: f32, flash: Option<Rgb>) {
+        let ang = (self.vy / 95.0).clamp(-0.75, 0.75);
+        let ca = ang.cos();
+        let sa = ang.sin();
+        let xf = |u: f32, v: f32| -> (f32, f32) {
+            let wx = u * ca - v * sa;
+            let wy = u * sa + v * ca;
+            (hcx + wx * 2.0, hcy + wy)
+        };
+        let hi = flash.unwrap_or(rgb(236, 152, 255));
+        let lo = flash.unwrap_or(rgb(112, 52, 178));
+        canvas.radial_glow_hd(hcx as i32, hcy as i32, (s * 2.2) as i32, (s * 1.2) as i32, hi, 0.42);
+        let dart = [
+            xf(s * 0.72, 0.0),
+            xf(-s * 0.46, -s * 0.44),
+            xf(-s * 0.22, 0.0),
+            xf(-s * 0.46, s * 0.44),
+        ];
+        canvas.fill_poly_grad_hd(&dart, hi, lo, Some(HD_OUTLINE));
+        let core = [xf(s * 0.42, 0.0), xf(-s * 0.10, -s * 0.16), xf(-s * 0.10, s * 0.16)];
+        canvas.fill_poly_grad_hd(&core, rgb(255, 252, 255), rgb(134, 232, 255), None);
     }
 }
 
@@ -672,6 +621,11 @@ impl Game for GeometryDash {
         self.popups.step(dt);
         self.shake = (self.shake - dt * 4.0).max(0.0);
 
+        for sh in &mut self.shocks {
+            sh.ttl -= dt;
+        }
+        self.shocks.retain(|s| s.ttl > 0.0);
+
         if self.phase == Phase::Start {
             return;
         }
@@ -688,58 +642,80 @@ impl Game for GeometryDash {
         self.jump_buf_t = (self.jump_buf_t - dt).max(0.0);
         self.thrust_t = (self.thrust_t - dt).max(0.0);
 
-        let dx = self.speed * dt;
+        let cur_spd = self.base_speed * self.speed_mult;
+        let dx = cur_spd * dt;
         self.dist += dx;
-        self.score += (dx * 0.65) as i64;
+        self.score += (dx * 0.55) as i64;
         self.best = self.best.max(self.score);
 
-        // Trail update
+        // Multi-color plasma ribbon trail points
         for td in &mut self.trail {
             td.x -= dx;
             td.ttl -= dt;
         }
         self.trail.retain(|td| td.ttl > 0.0);
-        if ((self.t * 40.0) as i32) % 2 == 0 {
-            self.trail.push(TrailDot {
-                x: PLAYER_X - 5.0,
-                y: self.py,
-                ttl: 0.28,
-                ship: self.mode == Mode::Ship,
-            });
+        let rainbow = match ((self.t * 8.0) as usize) % 3 {
+            0 => self.mode.accent(),
+            1 => rgb(104, 224, 252),
+            _ => rgb(236, 134, 248),
+        };
+        self.trail.push(TrailPt {
+            x: PLAYER_X - 4.0,
+            y: self.py,
+            ttl: 0.34,
+            col: rainbow,
+        });
+        if self.trail.len() > 36 {
+            self.trail.remove(0);
         }
 
-        // Physics by mode
-        let half_h = if self.mode == Mode::Cube { 7.5 } else { 5.8 };
+        // Physics by active vehicle mode
+        let half_h = match self.mode {
+            Mode::Cube => 7.0,
+            Mode::Ship => 5.6,
+            Mode::Ufo => 5.8,
+            Mode::Wave => 4.8,
+        };
         let prev_bot = self.py + half_h;
+        let prev_top = self.py - half_h;
+
         match self.mode {
             Mode::Cube => {
-                self.vy += CUBE_GRAVITY * dt;
+                self.vy += CUBE_GRAVITY * self.grav_dir * dt;
                 self.py += self.vy * dt;
             }
             Mode::Ship => {
                 if self.thrust_t > 0.0 {
-                    self.vy -= 145.0 * dt;
+                    self.vy -= 152.0 * dt;
                 } else {
                     self.vy += SHIP_GRAVITY * dt;
                 }
-                self.vy = self.vy.clamp(-52.0, 56.0);
+                self.vy = self.vy.clamp(-56.0, 58.0);
                 self.py += self.vy * dt;
-                if self.py - half_h < CEIL_Y {
-                    self.py = CEIL_Y + half_h;
-                    self.vy = self.vy.max(0.0);
-                }
+            }
+            Mode::Ufo => {
+                self.vy += 175.0 * dt;
+                self.vy = self.vy.clamp(-68.0, 74.0);
+                self.py += self.vy * dt;
+            }
+            Mode::Wave => {
+                self.vy = if self.thrust_t > 0.0 { -74.0 } else { 66.0 };
+                self.py += self.vy * dt;
             }
         }
 
-        // Floor & Block landing + collisions
+        // Floor / Ceiling clamps & Item collisions
         let mut grounded = false;
         let mut hit_info: Option<(&'static str, &'static str, (f32, f32))> = None;
         let mut mode_switch: Option<Mode> = None;
+        let mut pad_bounce: Option<(f32, f32)> = None;
+        let mut grav_switch: Option<f32> = None;
+        let mut speed_boost = false;
 
         for i in 0..self.items.len() {
             let kind = self.items[i].kind;
             let sx = PLAYER_X + (self.items[i].x - self.dist);
-            if sx < -40.0 || sx > self.world_w + 30.0 {
+            if sx < -60.0 || sx > self.world_w + 40.0 {
                 continue;
             }
             let iy = self.items[i].y;
@@ -752,21 +728,27 @@ impl Game for GeometryDash {
                     let bx1 = sx + iw;
                     let by0 = iy;
                     let by1 = iy + ih;
-                    let px0 = PLAYER_X - 6.0;
-                    let px1 = PLAYER_X + 6.0;
+                    let px0 = PLAYER_X - 5.8;
+                    let px1 = PLAYER_X + 5.8;
                     let py0 = self.py - half_h;
                     let py1 = self.py + half_h;
                     if px1 >= bx0 && px0 <= bx1 && py1 >= by0 && py0 <= by1 {
-                        if self.vy >= 0.0 && prev_bot <= by0 + 5.5 {
+                        if self.grav_dir > 0.0 && self.vy >= 0.0 && prev_bot <= by0 + 6.0 {
                             self.py = by0 - half_h;
                             self.vy = 0.0;
                             grounded = true;
-                        } else if self.mode == Mode::Ship && self.vy < 0.0 && py0 >= by1 - 5.5 {
+                        } else if (self.grav_dir < 0.0 || self.mode != Mode::Cube)
+                            && self.vy <= 0.0
+                            && prev_top >= by1 - 6.0
+                        {
                             self.py = by1 + half_h;
                             self.vy = 0.0;
+                            if self.grav_dir < 0.0 {
+                                grounded = true;
+                            }
                         } else {
                             hit_info = Some((
-                                "Удар в торец платформы",
+                                "Удар в торец неоновой платформы",
                                 "Прыгай чуть раньше [Space], чтобы запрыгнуть на верхнюю грань!",
                                 (bx0, self.py),
                             ));
@@ -774,48 +756,131 @@ impl Game for GeometryDash {
                     }
                 }
                 ItemKind::SpikeFloor => {
-                    if (sx - PLAYER_X).abs() < 7.2 && self.py + half_h > iy - 9.0 {
+                    if (sx - PLAYER_X).abs() < 6.8 && self.py + half_h > iy - 8.5 {
                         hit_info = Some((
-                            "Налетел на красный шип",
+                            "Налетел на лазерный шип",
                             "Прыгай по ритму [Space] или лови золотые орбы в воздухе!",
                             (sx, iy - 5.0),
                         ));
                     }
                 }
                 ItemKind::SpikeCeil => {
-                    if (sx - PLAYER_X).abs() < 7.2 && self.py - half_h < iy + 9.0 {
+                    if (sx - PLAYER_X).abs() < 6.8 && self.py - half_h < iy + 8.5 {
                         hit_info = Some((
-                            "Задел потолочный шип в режиме Корабля",
-                            "Короткими нажатиями [Space] держи корабль в середине коридора!",
+                            "Задел потолочный шип",
+                            "Управляй высотой короткими нажатиями [Space]!",
                             (sx, iy + 5.0),
                         ));
                     }
                 }
+                ItemKind::Sawblade => {
+                    let d = (sx - PLAYER_X).hypot(iy - self.py);
+                    if d < (iw * 0.45 + half_h * 0.72) {
+                        hit_info = Some((
+                            "Столкновение с вращающейся пилой",
+                            "Пролетай над или под пилой — используй трамплины и орбы!",
+                            (sx, iy),
+                        ));
+                    }
+                }
+                ItemKind::JumpPad => {
+                    if !self.items[i].used && (sx - PLAYER_X).abs() < 11.0 && (self.py + half_h) >= iy - 6.0 {
+                        self.items[i].used = true;
+                        pad_bounce = Some((sx, iy));
+                    }
+                }
                 ItemKind::PortalShip => {
-                    if !self.items[i].used && (sx - PLAYER_X).abs() < 8.0 {
+                    if !self.items[i].used && (sx - PLAYER_X).abs() < 9.0 {
                         self.items[i].used = true;
                         mode_switch = Some(Mode::Ship);
                     }
                 }
+                ItemKind::PortalUfo => {
+                    if !self.items[i].used && (sx - PLAYER_X).abs() < 9.0 {
+                        self.items[i].used = true;
+                        mode_switch = Some(Mode::Ufo);
+                    }
+                }
+                ItemKind::PortalWave => {
+                    if !self.items[i].used && (sx - PLAYER_X).abs() < 9.0 {
+                        self.items[i].used = true;
+                        mode_switch = Some(Mode::Wave);
+                    }
+                }
                 ItemKind::PortalCube => {
-                    if !self.items[i].used && (sx - PLAYER_X).abs() < 8.0 {
+                    if !self.items[i].used && (sx - PLAYER_X).abs() < 9.0 {
                         self.items[i].used = true;
                         mode_switch = Some(Mode::Cube);
+                    }
+                }
+                ItemKind::PortalGravFlip => {
+                    if !self.items[i].used && (sx - PLAYER_X).abs() < 9.0 {
+                        self.items[i].used = true;
+                        grav_switch = Some(-1.0);
+                    }
+                }
+                ItemKind::PortalGravNorm => {
+                    if !self.items[i].used && (sx - PLAYER_X).abs() < 9.0 {
+                        self.items[i].used = true;
+                        grav_switch = Some(1.0);
+                    }
+                }
+                ItemKind::PortalSpeed => {
+                    if !self.items[i].used && (sx - PLAYER_X).abs() < 9.0 {
+                        self.items[i].used = true;
+                        speed_boost = true;
                     }
                 }
                 ItemKind::Orb => {}
             }
         }
 
+        if let Some((px_b, py_b)) = pad_bounce {
+            self.vy = CUBE_JUMP_VY * 1.24 * self.grav_dir;
+            self.on_ground = false;
+            self.score += 100;
+            self.best = self.best.max(self.score);
+            sfx.play(SfxKind::Boost);
+            self.shocks.push(PadShock {
+                x: px_b,
+                y: py_b - 2.0,
+                col: rgb(252, 212, 86),
+                ttl: 0.34,
+                max_ttl: 0.34,
+            });
+            self.particles.burst(
+                &mut self.rng,
+                px_b,
+                py_b - 3.0,
+                16,
+                62.0,
+                rgb(252, 212, 86),
+                rgb(104, 224, 252),
+                20.0,
+            );
+            self.push_popup_world(px_b, py_b - 16.0, "ТРАМПЛИН! +100", self.theme.bg, self.theme.gold);
+        }
+
         if self.py + half_h >= GROUND_Y {
             self.py = GROUND_Y - half_h;
-            self.vy = 0.0;
-            grounded = true;
+            self.vy = self.vy.min(0.0);
+            if self.grav_dir > 0.0 {
+                grounded = true;
+            }
+        }
+        if self.py - half_h <= CEIL_Y {
+            self.py = CEIL_Y + half_h;
+            self.vy = self.vy.max(0.0);
+            if self.grav_dir < 0.0 {
+                grounded = true;
+            }
         }
         self.on_ground = grounded;
         if grounded {
             self.coyote_t = 0.09;
-            self.rot = 0.0;
+            // Snap cube cleanly to nearest 90° on ground
+            let snap = std::f32::consts::FRAC_PI_2;
+            self.rot = (self.rot / snap).round() * snap;
             if self.mode == Mode::Cube && self.jump_buf_t > 0.0 {
                 self.jump_buf_t = 0.0;
                 self.trigger_action(sfx);
@@ -823,27 +888,49 @@ impl Game for GeometryDash {
         } else {
             self.coyote_t = (self.coyote_t - dt).max(0.0);
             if self.mode == Mode::Cube {
-                self.rot += dt * 7.5;
+                self.rot += dt * 7.8 * self.grav_dir;
             }
         }
 
         if let Some(nm) = mode_switch {
             self.mode = nm;
+            self.grav_dir = 1.0;
             self.vy = 0.0;
             sfx.play(SfxKind::Confirm);
-            let msg = if nm == Mode::Ship {
-                "ПОРТАЛ: РЕЖИМ КОРАБЛЯ!"
-            } else {
-                "ПОРТАЛ: РЕЖИМ КУБА!"
-            };
-            let col = if nm == Mode::Ship {
-                rgb(104, 218, 246)
-            } else {
-                rgb(246, 204, 96)
-            };
-            self.particles
-                .burst(&mut self.rng, PLAYER_X, self.py, 22, 60.0, col, rgb(246, 248, 252), 0.0);
-            self.push_popup_world(PLAYER_X + 12.0, self.py - 16.0, msg, self.theme.bg, col);
+            let col = nm.accent();
+            self.shocks.push(PadShock {
+                x: PLAYER_X,
+                y: self.py,
+                col,
+                ttl: 0.34,
+                max_ttl: 0.34,
+            });
+            self.particles.burst(&mut self.rng, PLAYER_X, self.py, 22, 64.0, col, rgb(246, 248, 252), 0.0);
+            self.push_popup_world(
+                PLAYER_X + 14.0,
+                self.py - 16.0,
+                format!("ПОРТАЛ: {}!", nm.label()),
+                self.theme.bg,
+                col,
+            );
+        }
+        if let Some(ng) = grav_switch {
+            self.grav_dir = ng;
+            self.vy = ng * 34.0;
+            sfx.play(SfxKind::Boost);
+            let col = if ng < 0.0 { rgb(196, 128, 252) } else { rgb(248, 206, 92) };
+            self.push_popup_world(
+                PLAYER_X + 12.0,
+                self.py - 12.0,
+                if ng < 0.0 { "ГРАВИТАЦИЯ ↑!" } else { "ГРАВИТАЦИЯ ↓" },
+                self.theme.bg,
+                col,
+            );
+        }
+        if speed_boost {
+            self.speed_mult = 1.28;
+            sfx.play(SfxKind::Boost);
+            self.push_popup_world(PLAYER_X + 12.0, self.py - 14.0, "ГИПЕР-СКОРОСТЬ ×1.3!", self.theme.bg, rgb(248, 178, 72));
         }
 
         if let Some((c, tip, spot)) = hit_info {
@@ -854,16 +941,16 @@ impl Game for GeometryDash {
         if self.dist >= SECTOR_LEN {
             self.sector += 1;
             self.mode = Mode::Cube;
-            self.score += 800;
+            self.score += 900;
             self.best = self.best.max(self.score);
             self.hp = (self.hp + 1).min(3);
             sfx.play(SfxKind::Win);
             self.particles.burst(
                 &mut self.rng,
-                PLAYER_X + 16.0,
+                PLAYER_X + 18.0,
                 48.0,
-                34,
-                76.0,
+                36,
+                82.0,
                 rgb(246, 204, 96),
                 rgb(104, 218, 246),
                 35.0,
@@ -871,9 +958,9 @@ impl Game for GeometryDash {
             let sec_n = self.sector;
             self.build_sector(sec_n);
             self.push_popup_world(
-                self.world_w * 0.5,
+                self.world_w * 0.48,
                 28.0,
-                format!("СЕКТОР {} ОТКРЫТ! +800 · +1 ♥", sec_n),
+                format!("СЕКТОР {} ОТКРЫТ! +900 · +1 ♥", sec_n),
                 self.theme.bg,
                 self.theme.good,
             );
@@ -883,73 +970,79 @@ impl Game for GeometryDash {
     fn render(&self, canvas: &mut PixelCanvas) {
         let th = &self.theme;
         let st = Stage::from_canvas(canvas, self.world_w);
-        let (sx_off, sy_off) = shake_offset(self.shake, self.t, st.scale);
+        let (sx_hd, sy_hd) = shake_offset_hd(self.shake, self.t, st.scale);
+        let hdw = canvas.hdw as i32;
+        let ground_y = st.hpx_y(GROUND_Y) + sy_hd;
+        let ceil_y = st.hpx_y(CEIL_Y) + sy_hd;
+        let ground_i = ground_y.round() as i32;
+        let ceil_i = ceil_y.round() as i32;
 
-        // 1. Calm 128-BPM obsidian-indigo geometric sky
+        // 1. Zoomed-Out Neon Canyon Parallax with 128-BPM pulse!
         let beat = ((self.t * (128.0 / 60.0) * std::f32::consts::PI).sin().abs()).powi(4);
-        let sky_top = if self.mode == Mode::Ship {
-            rgb(10, 18, 30)
-        } else {
-            rgb(13, 15, 24)
-        };
-        let sky_bot = lerp_rgb(rgb(20, 24, 38), rgb(28, 34, 52), beat * 0.4);
-        canvas.clear_grad_v(sky_top, sky_bot);
+        let mode_acc = self.mode.accent();
+        let sky_top = lerp_rgb(rgb(9, 12, 24), scale_rgb(mode_acc, 0.16), 0.35);
+        let sky_bot = lerp_rgb(rgb(18, 24, 42), scale_rgb(mode_acc, 0.28), 0.25 + beat * 0.22);
+        canvas.fill_rect_grad_v_hd(0, st.top_px, hdw, (ground_i - st.top_px).max(8), sky_top, sky_bot);
 
-        let ground_px = st.px_y(GROUND_Y) + sy_off;
-        let ceil_px = st.px_y(CEIL_Y) + sy_off;
+        // Far neon canyon mountain ridge (parallax 0.16)
+        let span_h = (ground_i - ceil_i).max(16) as f32;
+        let ridge_step = 72i32;
+        let far_shift = (self.dist * 0.22) as i32;
+        let far_top = lerp_rgb(rgb(24, 30, 52), scale_rgb(mode_acc, 0.34), 0.25 + beat * 0.15);
+        let far_bot = rgb(13, 17, 30);
+        for i in -1..=(hdw / ridge_step + 2) {
+            let idx = i + far_shift.div_euclid(ridge_step);
+            let h_hash = ((idx.wrapping_mul(2654435761u32 as i32)) as u32) >> 22;
+            let peak_h = span_h * (0.28 + (h_hash as f32 / 1024.0) * 0.34);
+            let x0 = (i * ridge_step - far_shift.rem_euclid(ridge_step)) as f32;
+            let tri = [
+                (x0 - 12.0, ground_y),
+                (x0 + ridge_step as f32 * 0.5, ground_y - peak_h),
+                (x0 + ridge_step as f32 + 12.0, ground_y),
+            ];
+            canvas.fill_poly_grad_hd(&tri, far_top, far_bot, None);
+            canvas.aa_line_hd(tri[0].0, tri[0].1, tri[1].0, tri[1].1, scale_rgb(mode_acc, 0.38), 0.55);
+        }
 
-        // Subtle scrolling geometric grid + dark rhythm equalizer bars
-        let grid_step = (16.0 * st.scale).round().max(10.0) as i32;
-        let g_shift = (self.dist * 0.45 * st.w_px / self.world_w) as i32;
-        let grid_col = lerp_rgb(rgb(22, 26, 40), rgb(34, 42, 64), beat * 0.5);
+        // Near angular canyon spires (parallax 0.40)
+        let near_step = 56i32;
+        let near_shift = (self.dist * 0.55) as i32;
+        for i in -1..=(hdw / near_step + 2) {
+            let idx = i + near_shift.div_euclid(near_step);
+            let h_hash = ((idx.wrapping_mul(1103515245)) as u32) >> 22;
+            let ph = span_h * (0.14 + (h_hash as f32 / 1024.0) * 0.20);
+            let x0 = (i * near_step - near_shift.rem_euclid(near_step)) as f32;
+            let mesa = [
+                (x0, ground_y),
+                (x0 + 10.0, ground_y - ph),
+                (x0 + near_step as f32 - 14.0, ground_y - ph),
+                (x0 + near_step as f32 - 4.0, ground_y),
+            ];
+            canvas.fill_poly_grad_hd(&mesa, rgb(22, 28, 46), rgb(12, 15, 26), None);
+        }
+
+        // Crisp subtle geometric grid lines
+        let grid_step = (32.0 * st.scale).round().max(20.0) as i32;
+        let g_shift = (self.dist * 0.45 * st.hdw / self.world_w) as i32;
+        let grid_col = lerp_rgb(rgb(24, 30, 48), scale_rgb(mode_acc, 0.32), beat * 0.35);
         let mut gx = -(g_shift.rem_euclid(grid_step));
-        while gx < canvas.pw as i32 {
-            canvas.fill_rect_px(gx, ceil_px, 1, (ground_px - ceil_px).max(1), grid_col);
+        while gx < hdw {
+            canvas.fill_rect_alpha_hd(gx, ceil_i, 1, (ground_i - ceil_i).max(1), grid_col, 0.38);
             gx += grid_step;
         }
-        let mut gy = ceil_px;
-        while gy < ground_px {
-            canvas.fill_rect_px(0, gy, canvas.pw as i32, 1, grid_col);
-            gy += grid_step;
-        }
 
-        // Subtle dark equalizer bars rising from floor
-        let eq_step = (9.0 * st.scale).round().max(6.0) as i32;
-        let eq_col = rgb(24, 30, 46);
-        let mut ex = 2;
-        let mut idx = 0usize;
-        while ex < canvas.pw as i32 - 2 {
-            let phase = self.t * 4.5 + idx as f32 * 0.7;
-            let eh = ((0.35 + 0.65 * phase.sin().abs()) * (14.0 * st.scale) * (0.75 + beat * 0.35)) as i32;
-            canvas.fill_rect_px(ex, ground_px - eh, (eq_step - 2).max(2), eh, eq_col);
-            ex += eq_step;
-            idx += 1;
-        }
+        // Ceiling & Floor Neon Rails
+        canvas.fill_rect_grad_v_hd(0, st.top_px, hdw, (ceil_i - st.top_px).max(2), rgb(14, 18, 30), rgb(22, 28, 44));
+        canvas.fill_rect_hd(0, ceil_i, hdw, 2, if self.mode != Mode::Cube || self.grav_dir < 0.0 { mode_acc } else { rgb(56, 70, 96) });
+        let deck_h = (st.bot_px - ground_i).max(4);
+        canvas.fill_rect_grad_v_hd(0, ground_i, hdw, deck_h, rgb(28, 35, 54), rgb(12, 16, 26));
+        canvas.fill_rect_hd(0, ground_i, hdw, 2, mode_acc);
 
-        // Ceiling rail (prominent in Ship mode)
-        canvas.fill_rect_px(0, st.top_px, canvas.pw as i32, (ceil_px - st.top_px).max(1), rgb(18, 22, 34));
-        canvas.fill_rect_px(
-            0,
-            ceil_px,
-            canvas.pw as i32,
-            1,
-            if self.mode == Mode::Ship {
-                rgb(104, 218, 246)
-            } else {
-                rgb(46, 56, 76)
-            },
-        );
-
-        // Floor deck
-        let deck_h = (st.bot_px - ground_px).max(4);
-        canvas.fill_rect_grad_v(0, ground_px, canvas.pw as i32, deck_h, rgb(28, 34, 52), rgb(14, 17, 26));
-        canvas.fill_rect_px(0, ground_px, canvas.pw as i32, 2, rgb(246, 204, 96));
-
-        // 2. Sector progress gauge centered cleanly along top rail
+        // 2. Sector progress gauge cleanly along top rail
         let pct = ((self.dist / SECTOR_LEN) * 100.0).clamp(0.0, 100.0);
-        let bar_w = (canvas.pw as i32 / 3).clamp(24, 90);
-        let bar_x = (canvas.pw as i32 - bar_w) / 2;
-        draw_bar_px(
+        let bar_w = (hdw / 3).clamp(52, 190);
+        let bar_x = (hdw - bar_w) / 2;
+        draw_bar_hd(
             canvas,
             bar_x,
             st.top_px + 2,
@@ -964,130 +1057,118 @@ impl Game for GeometryDash {
             "СЕКТОР {} · {}% · ПОПЫТКА #{}",
             self.sector, pct as i32, self.attempt
         );
-        canvas.put_text_centered(
-            0,
-            canvas.w,
-            ((st.top_px + 5) / 2) as usize,
-            &prog_lbl,
-            th.text,
-            None,
-            true,
-        );
+        canvas.put_text_centered(0, canvas.w, ((st.top_px + 5) / 2) as usize, &prog_lbl, th.text, None, true);
 
-        // 3. Level Items: Blocks, Spikes, Orbs, Mode Portals
+        // 3. Level Items: Beveled Blocks, 3D Spikes, Spinning Sawblades, Jump Pads, Orbs, Portals!
+        let spike_s = st.entity_size(0.11);
         for it in &self.items {
             let sx_w = PLAYER_X + (it.x - self.dist);
-            if sx_w < -45.0 || sx_w > self.world_w + 25.0 {
+            if sx_w < -60.0 || sx_w > self.world_w + 35.0 {
                 continue;
             }
-            let x_px = st.px_x(sx_w) + sx_off;
+            let x_hd = st.hpx_x(sx_w) + sx_hd;
             match it.kind {
                 ItemKind::Block => {
-                    let y_px = st.px_y(it.y) + sy_off;
-                    let w_px = st.len_x(it.w);
-                    let h_px = st.len_y(it.h);
-                    canvas.fill_rect_px(x_px, y_px, w_px, h_px, rgb(28, 38, 56));
-                    canvas.stroke_rect_px(x_px, y_px, w_px, h_px, rgb(96, 198, 232));
-                    canvas.fill_rect_px(x_px + 1, y_px + 1, (w_px - 2).max(1), 1, rgb(236, 244, 252));
+                    let y_hd = st.hpx_y(it.y) + sy_hd;
+                    let w_hd = st.hlen_x(it.w).round() as i32;
+                    let h_hd = st.hlen_y(it.h).round() as i32;
+                    let x0 = x_hd.round() as i32;
+                    let y0 = y_hd.round() as i32;
+                    canvas.fill_rect_grad_v_hd(x0, y0, w_hd, h_hd, rgb(42, 56, 82), rgb(18, 25, 40));
+                    canvas.stroke_rect_hd(x0, y0, w_hd, h_hd, rgb(104, 212, 246));
+                    canvas.fill_rect_hd(x0 + 2, y0 + 1, (w_hd - 4).max(1), 1, rgb(238, 246, 255));
                 }
                 ItemKind::SpikeFloor => {
-                    let sh = (9.0 * st.scale * 1.1).round() as i32;
-                    let cy = st.px_y(it.y) + sy_off - sh / 2;
-                    blit_sprite_centered(
-                        canvas,
-                        SPIKE_UP,
-                        PAL_GD,
-                        x_px,
-                        cy,
-                        st.scale * 1.1,
-                        st.scale * 1.1,
-                        false,
-                        Some(OUTLINE_DARK),
-                        None,
-                    );
+                    self.draw_hd_spike(canvas, x_hd, st.hpx_y(it.y) + sy_hd, spike_s, -1.0);
                 }
                 ItemKind::SpikeCeil => {
-                    let sh = (9.0 * st.scale * 1.1).round() as i32;
-                    let cy = st.px_y(it.y) + sy_off + sh / 2;
-                    blit_sprite_centered(
-                        canvas,
-                        SPIKE_DOWN,
-                        PAL_GD,
-                        x_px,
-                        cy,
-                        st.scale * 1.1,
-                        st.scale * 1.1,
-                        false,
-                        Some(OUTLINE_DARK),
-                        None,
-                    );
+                    self.draw_hd_spike(canvas, x_hd, st.hpx_y(it.y) + sy_hd, spike_s, 1.0);
+                }
+                ItemKind::Sawblade => {
+                    let cy = st.hpx_y(it.y) + sy_hd;
+                    let r_y = st.hlen_y(it.h * 0.5).clamp(4.0, 12.0);
+                    self.draw_hd_sawblade(canvas, x_hd, cy, r_y);
+                }
+                ItemKind::JumpPad => {
+                    let py = st.hpx_y(it.y) + sy_hd;
+                    let pw = st.hlen_x(it.w);
+                    let pulse = 0.75 + 0.25 * (self.t * 10.0).sin();
+                    canvas.radial_glow_hd(x_hd as i32, (py - 2.0) as i32, (pw * 0.9) as i32, 6, rgb(252, 214, 86), 0.40 * pulse);
+                    let pad = [
+                        (x_hd - pw * 0.5, py),
+                        (x_hd - pw * 0.36, py - 4.0),
+                        (x_hd + pw * 0.36, py - 4.0),
+                        (x_hd + pw * 0.5, py),
+                    ];
+                    canvas.fill_poly_grad_hd(&pad, rgb(255, 236, 134), rgb(232, 146, 48), Some(HD_OUTLINE));
                 }
                 ItemKind::Orb => {
-                    let cy = st.px_y(it.y) + sy_off;
-                    let pulse_r = ((6.0 + (self.t * 6.0).sin() * 1.5) * st.scale).round() as i32;
-                    let ring_col = if it.used {
-                        rgb(84, 96, 118)
-                    } else {
-                        rgb(246, 204, 96)
-                    };
-                    canvas.stroke_circle_px(x_px, cy, pulse_r, ring_col);
+                    let cy = st.hpx_y(it.y) + sy_hd;
+                    let r = (st.h_px * 0.042).clamp(3.0, 5.2);
+                    let ring_r = r * (1.55 + 0.25 * (self.t * 8.0).sin());
+                    let col = if it.used { rgb(84, 96, 118) } else { rgb(252, 214, 92) };
+                    canvas.stroke_ellipse_hd(x_hd as i32, cy as i32, (ring_r * 2.0) as i32, ring_r as i32, col);
                     if !it.used {
-                        blit_sprite_centered(
-                            canvas,
-                            ORB_SPR,
-                            PAL_GD,
-                            x_px,
-                            cy,
-                            st.scale * 0.9,
-                            st.scale * 0.9,
-                            false,
-                            Some(OUTLINE_DARK),
-                            None,
-                        );
+                        canvas.radial_glow_hd(x_hd as i32, cy as i32, (ring_r * 2.4) as i32, (ring_r * 1.4) as i32, col, 0.35);
+                        canvas.fill_sphere_hd(x_hd as i32, cy as i32, r, col, rgb(255, 255, 240), rgb(104, 224, 252), Some(HD_OUTLINE));
                     }
                 }
-                ItemKind::PortalShip | ItemKind::PortalCube => {
-                    let cy = st.px_y(it.y) + sy_off;
-                    let ph = st.len_y(it.h);
-                    let pw = (4.0 * st.scale).round().clamp(3.0, 10.0) as i32;
-                    let col = if it.kind == ItemKind::PortalShip {
-                        rgb(104, 218, 246)
-                    } else {
-                        rgb(246, 204, 96)
+                ItemKind::PortalShip
+                | ItemKind::PortalUfo
+                | ItemKind::PortalWave
+                | ItemKind::PortalCube
+                | ItemKind::PortalGravFlip
+                | ItemKind::PortalGravNorm
+                | ItemKind::PortalSpeed => {
+                    let cy = st.hpx_y(it.y) + sy_hd;
+                    let ph = st.hlen_y(it.h);
+                    let pw = (st.h_px * 0.065).clamp(5.0, 10.0);
+                    let (col, lbl) = match it.kind {
+                        ItemKind::PortalShip => (rgb(104, 222, 250), "КОРАБЛЬ"),
+                        ItemKind::PortalUfo => (rgb(124, 232, 168), "НЛО"),
+                        ItemKind::PortalWave => (rgb(224, 134, 252), "ВОЛНА"),
+                        ItemKind::PortalCube => (rgb(248, 206, 92), "КУБ"),
+                        ItemKind::PortalGravFlip => (rgb(196, 126, 252), "ГРАВ ↑"),
+                        ItemKind::PortalGravNorm => (rgb(248, 206, 92), "ГРАВ ↓"),
+                        _ => (rgb(252, 168, 72), "×1.3 >>"),
                     };
-                    canvas.fill_rect_px(x_px - pw / 2 - 1, cy - ph / 2, pw + 2, ph, OUTLINE_DARK);
-                    canvas.fill_rect_px(x_px - pw / 2, cy - ph / 2 + 1, pw, (ph - 2).max(2), scale_rgb(col, 0.35));
-                    canvas.stroke_rect_px(x_px - pw / 2, cy - ph / 2 + 1, pw, (ph - 2).max(2), col);
-                    let lbl = if it.kind == ItemKind::PortalShip {
-                        "КОРАБЛЬ"
-                    } else {
-                        "КУБ"
-                    };
-                    let rr = ((cy - ph / 2 - 3).max(4) / 2) as usize;
-                    let cc = (x_px - 4).clamp(1, canvas.w as i32 - 10) as usize;
+                    canvas.radial_glow_hd(x_hd as i32, cy as i32, (pw * 2.2) as i32, (ph * 0.55) as i32, col, 0.28);
+                    canvas.stroke_ellipse_hd(x_hd as i32, cy as i32, pw as i32, (ph * 0.5) as i32, col);
+                    canvas.stroke_ellipse_hd(x_hd as i32, cy as i32, (pw * 0.65) as i32, (ph * 0.44) as i32, rgb(248, 252, 255));
+                    let rr = (((cy - ph * 0.5 - 4.0).max(4.0)) as usize) / 2;
+                    let cc = st.cell_x(sx_w).saturating_sub(lbl.chars().count() / 2).clamp(1, canvas.w.saturating_sub(10));
                     canvas.put_pill(cc, rr, lbl, th.bg, col, true);
                 }
             }
         }
 
-        // 4. Geometric breadcrumb trail
-        for td in &self.trail {
-            let f = (td.ttl / 0.28).clamp(0.0, 1.0);
-            let tx = st.px_x(td.x) + sx_off;
-            let ty = st.px_y(td.y) + sy_off;
-            let sz = ((2.2 * st.scale * f).round().max(1.0)) as i32;
-            let col = if td.ship {
-                lerp_rgb(rgb(36, 74, 102), rgb(104, 218, 246), f)
-            } else {
-                lerp_rgb(rgb(78, 62, 32), rgb(246, 204, 96), f)
-            };
-            canvas.fill_rect_px(tx - sz / 2, ty - sz / 2, sz, sz, col);
+        // 4. Jump-Pad / Portal Shockwave Rings
+        for sh in &self.shocks {
+            let p = 1.0 - (sh.ttl / sh.max_ttl).clamp(0.0, 1.0);
+            let rx = st.hpx_x(sh.x) + sx_hd;
+            let ry = st.hpx_y(sh.y) + sy_hd;
+            let rad_y = (st.h_px * (0.04 + p * 0.14)) as i32;
+            canvas.stroke_ellipse_hd(rx as i32, ry as i32, rad_y * 2, rad_y, sh.col);
         }
 
-        // 5. Large Crisp Cube / Ship Hero Sprite!
-        let hx = st.px_x(PLAYER_X) + sx_off;
-        let hy = st.px_y(self.py) + sy_off;
-        draw_ground_shadow(canvas, hx, ground_px, (6.0 * st.scale) as i32);
+        // 5. Multi-Color Plasma Ribbon Trail (`aa_line_hd` layered neon stream!)
+        for pair in self.trail.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            let f = (b.ttl / 0.34).clamp(0.0, 1.0);
+            let x0 = st.hpx_x(a.x) + sx_hd;
+            let y0 = st.hpx_y(a.y) + sy_hd;
+            let x1 = st.hpx_x(b.x) + sx_hd;
+            let y1 = st.hpx_y(b.y) + sy_hd;
+            canvas.aa_line_hd(x0, y0 - 1.0, x1, y1 - 1.0, b.col, 0.72 * f);
+            canvas.aa_line_hd(x0, y0, x1, y1, rgb(248, 252, 255), 0.85 * f);
+            canvas.aa_line_hd(x0, y0 + 1.0, x1, y1 + 1.0, b.col, 0.65 * f);
+        }
+
+        // 6. Sleek 32/64-Bit HD Craft (Cube / Ship / UFO / Wave!)
+        let hx = st.hpx_x(PLAYER_X) + sx_hd;
+        let hy = st.hpx_y(self.py) + sy_hd;
+        let craft_s = st.entity_size(0.145);
 
         let blink_hide = self.invuln_t > 0.0 && ((self.t * 18.0) as i32 % 2 == 0);
         if !blink_hide {
@@ -1097,71 +1178,53 @@ impl Game for GeometryDash {
                 None
             };
             match self.mode {
-                Mode::Cube => {
-                    let spr = if !self.on_ground && ((self.rot * 2.0) as i32 % 2 == 1) {
-                        CUBE_F1
-                    } else {
-                        CUBE_F0
-                    };
-                    blit_sprite_centered(
-                        canvas,
-                        spr,
-                        PAL_GD,
-                        hx,
-                        hy,
-                        st.scale * 1.08,
-                        st.scale * 1.08,
-                        false,
-                        Some(OUTLINE_DARK),
-                        flash,
-                    );
-                }
+                Mode::Cube => self.draw_hd_cube(canvas, hx, hy, craft_s * 0.48, flash),
                 Mode::Ship => {
-                    blit_sprite_centered(
+                    draw_hd_starfighter(
                         canvas,
-                        SHIP_SPR,
-                        PAL_GD,
                         hx,
                         hy,
-                        st.scale * 1.05,
-                        st.scale * 1.05,
-                        false,
-                        Some(OUTLINE_DARK),
+                        craft_s * 0.92,
+                        rgb(246, 250, 255),
+                        rgb(76, 138, 198),
+                        rgb(104, 228, 252),
+                        if self.thrust_t > 0.0 { 1.35 } else { 0.65 },
+                        self.t,
+                        true,
                         flash,
                     );
                 }
+                Mode::Ufo => self.draw_hd_ufo(canvas, hx, hy, craft_s * 0.88, flash),
+                Mode::Wave => self.draw_hd_wave(canvas, hx, hy, craft_s * 0.78, flash),
             }
         }
 
-        // 6. Particles & Popups
-        self.particles.render(canvas, &st, sx_off, sy_off);
+        // 7. HD Particles & Popups
+        self.particles.render(canvas, &st, sx_hd, sy_hd);
         self.popups.render(canvas);
 
-        // 7. Top Stats & Action Buttons
-        let mode_lbl = if self.mode == Mode::Cube {
-            "КУБ"
-        } else {
-            "КОРАБЛЬ"
-        };
+        // 8. Top Stats & Action Buttons
         let stats = [
             ("ОЧКИ", fmt_num(self.score), th.gold),
             ("СЕКТОР", format!("{} ({}%)", self.sector, pct as i32), th.accent2),
-            ("РЕЖИМ", mode_lbl.to_string(), if self.mode == Mode::Ship { rgb(104, 218, 246) } else { th.gold }),
+            ("РЕЖИМ", self.mode.label().to_string(), mode_acc),
             ("РЕКОРД", fmt_num(self.best), th.text),
         ];
         draw_top_stats(canvas, th, "GEOMETRY DASH", &stats, Some((self.hp, 3)));
 
+        let action_lbl = match self.mode {
+            Mode::Cube => "Прыжок / Орб",
+            Mode::Ship => "Тяга вверх",
+            Mode::Ufo => "Воздушный прыжок",
+            Mode::Wave => "Зигзаг вверх",
+        };
         let btns = match self.phase {
             Phase::Start => vec![
                 ActionBtn::primary("Space", "Начать ритм", th.good),
                 ActionBtn::normal("?", "Правила", th.accent2),
             ],
             Phase::Playing => vec![
-                ActionBtn::primary(
-                    "Space / ↑",
-                    if self.mode == Mode::Ship { "Тяга вверх" } else { "Прыжок / Орб" },
-                    th.gold,
-                ),
+                ActionBtn::primary("Space / ↑", action_lbl, mode_acc),
                 ActionBtn::normal("R", "Быстрый рестарт", th.accent2),
                 ActionBtn::normal("?", "Правила", th.muted),
             ],
@@ -1172,9 +1235,9 @@ impl Game for GeometryDash {
         };
         draw_action_buttons(canvas, th, &btns);
 
-        // 8. Overlays
+        // 9. Overlays
         if self.phase == Phase::Start {
-            let hero_top_row = ((hy - (8.0 * st.scale) as i32).max(6) / 2) as usize;
+            let hero_top_row = ((hy - craft_s * 0.7).max(6.0) as usize) / 2;
             let pulse = 0.5 + 0.5 * (self.t * 4.5).sin();
             draw_here_marker(
                 canvas,
@@ -1188,14 +1251,14 @@ impl Game for GeometryDash {
                 canvas,
                 th,
                 "GEOMETRY DASH",
-                "Прыгай по ритму, лови орбы и проходи порталы на 100%!",
+                "Неоновый каньон, 4 режима (Куб/Корабль/НЛО/Волна), пилы и трамплины!",
                 &[
-                    ("▲ ШИПЫ", rgb(232, 84, 102), "Перепрыгивай вовремя [Space / ↑]"),
-                    ("◎ ОРБ", rgb(246, 204, 96), "Жми [Space] рядом с орбом для рывка в воздухе!"),
-                    ("║ ПОРТАЛ", rgb(104, 218, 246), "Меняет режим: Куб ⇄ Антиграв-корабль"),
+                    ("▲ ПИЛЫ/ШИПЫ", rgb(232, 84, 102), "Перепрыгивай [Space / ↑] и облетай зубчатые диски"),
+                    ("◎ ОРБ / ПАД", rgb(246, 204, 96), "Трамплины подбрасывают сами, орбы — по [Space]"),
+                    ("║ ПОРТАЛЫ", rgb(104, 218, 246), "Меняют транспорт (Куб/Корабль/НЛО/Волна), гравитацию и скорость"),
                 ],
                 &[
-                    ("Space / ↑", "Прыжок (Куб) или тяга вверх (Корабль)"),
+                    ("Space / ↑", "Прыжок (Куб/НЛО), тяга (Корабль), зигзаг (Волна)"),
                     ("R", "Мгновенный рестарт попытки"),
                     ("?", "Открыть правила"),
                 ],
@@ -1229,10 +1292,10 @@ impl Game for GeometryDash {
                 th,
                 "ПРАВИЛА · GEOMETRY DASH",
                 &[
-                    "• У тебя 3 сердца (♥ ♥ ♥) и 1.4 сек неуязвимости после ошибки.",
-                    "• [Space / ↑] — прыжок в режиме Куба и подъём тяги в режиме Корабля.",
-                    "• На золотые блоки можно запрыгивать сверху, но нельзя врезаться в их бок.",
-                    "• Золотые орбы в воздухе дают дополнительный отскок при нажатии [Space].",
+                    "• У тебя 3 сердца (♥ ♥ ♥) и 1.4 сек неуязвимости после столкновения.",
+                    "• 4 режима транспорта: Куб (прыжок), Корабль (плавная тяга), НЛО (подскоки в воздухе), Волна (зигзаг).",
+                    "• Золотые трамплины подбрасывают автоматически; золотые орбы в воздухе срабатывают по [Space].",
+                    "• Фиолетовые порталы переворачивают гравитацию, оранжевые ускоряют трассу на ×1.3!",
                     "• Дойди до 100%, чтобы открыть следующий более быстрый сектор и вернуть +1 ♥!",
                 ],
             );

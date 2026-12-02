@@ -281,7 +281,6 @@ pub fn load_or_empty(path: &Path) -> Result<Config> {
     }
 }
 
-#[allow(dead_code)]
 pub fn save_atomic(path: &Path, cfg: &Config) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -299,6 +298,21 @@ pub fn save_atomic(path: &Path, cfg: &Config) -> Result<()> {
     fs::rename(&tmp, path)
         .with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+pub fn remove_server(path: &Path, host: &str) -> Result<Config> {
+    let host = host.trim();
+    if host.is_empty() {
+        anyhow::bail!("server alias is required");
+    }
+    let mut cfg = load_or_empty(path)?;
+    let before = cfg.servers.len();
+    cfg.servers.retain(|s| s.host != host);
+    if cfg.servers.len() == before {
+        anyhow::bail!("server {host} is not in config");
+    }
+    save_atomic(path, &cfg)?;
+    Ok(cfg)
 }
 
 impl Config {
@@ -382,6 +396,12 @@ presets:
         let loaded = load(&path).expect("reload");
         assert_eq!(loaded.servers.len(), 1);
         assert_eq!(loaded.servers[0].host, "node1");
+
+        let after = remove_server(&path, "node1").expect("remove");
+        assert!(after.servers.is_empty());
+        assert!(load(&path).expect("reload after remove").servers.is_empty());
+        assert!(remove_server(&path, "node1").is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

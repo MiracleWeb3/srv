@@ -1,41 +1,100 @@
-//! Cargo & Rust — Full-screen cutaway pixel-art freighter spaceship survival simulator.
-//! 4 interactive compartments (Двигатель, Реактор, О2-Отсек, Трюм), animated crew sprite walking
-//! between rooms, roaring pixel fires, hull breaches venting stars, O2 gauges, sector deliveries & upgrades!
+//! Cargo & Rust — 64-bit HD Star-Sector Logistics Map + Cutaway Freighter Survival Simulator!
+//! Zoomed-out star sector (`draw_hd_space_backdrop`), 5 Phong-lit 3D planets/stations with orbital rings,
+//! glowing `aa_line_hd` trade lanes, supply/demand multipliers, animated shaded freighters with thruster
+//! plumes, Pirate Encounter Defense turret [E], 4 HD cutaway compartments, EVA engineer & station upgrades!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::sprite::{blit_sprite_centered, ParticlePool, PopupManager, OUTLINE_DARK};
+use crate::engine::hd::{draw_hd_space_backdrop, draw_hd_worker, HD_OUTLINE};
+use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
-    draw_action_buttons, draw_bar_px, draw_gameover_card, draw_help_card, draw_here_marker,
-    draw_start_card, draw_top_stats, draw_turn_banner, fmt_num, ActionBtn,
+    draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
+    draw_top_stats, draw_turn_banner, fmt_num, ActionBtn,
 };
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
-use crate::games::strategy::Stage;
+use crate::games::strategy::{draw_bar_hd, wrap_text, Stage};
 use crate::term::Key;
 
-const CREW_IDLE: &[&str] = &[
-    "..CCCC..",
-    ".CWWWWC.",
-    "..CCCC..",
-    ".OOOOOO.",
-    "OOYYYYOO",
-    ".OOOOOO.",
-    "..O..O..",
-    ".GG..GG.",
-];
-
-const CREW_WALK: &[&str] = &[
-    "..CCCC..",
-    ".CWWWWC.",
-    "..CCCC..",
-    ".OOOOOO.",
-    "OOYYYYOO",
-    ".OOOOOO.",
-    ".O....O.",
-    "GG....GG",
-];
-
 const ROOM_NAMES: [&str; 4] = ["Двигатель", "Реактор", "О2-Отсек", "Трюм"];
+
+#[derive(Clone, Copy)]
+struct StationSpec {
+    name: &'static str,
+    supply: &'static str,
+    demand: &'static str,
+    nx: f32, // 0.08..0.92 across star map width
+    ny: f32, // 0.22..0.78 across star map height
+    radius: f32,
+    base_col: Rgb,
+    rim_col: Rgb,
+    has_ring: bool,
+    demand_mult: f32,
+}
+
+const STATIONS: [StationSpec; 5] = [
+    StationSpec {
+        name: "Титан-IV",
+        supply: "+РУДА",
+        demand: "-О2",
+        nx: 0.12,
+        ny: 0.54,
+        radius: 5.5,
+        base_col: rgb(198, 134, 78),
+        rim_col: rgb(246, 198, 128),
+        has_ring: false,
+        demand_mult: 1.15,
+    },
+    StationSpec {
+        name: "Аврора",
+        supply: "+О2",
+        demand: "-СПЛАВ",
+        nx: 0.31,
+        ny: 0.30,
+        radius: 5.8,
+        base_col: rgb(78, 168, 218),
+        rim_col: rgb(174, 242, 255),
+        has_ring: true,
+        demand_mult: 1.25,
+    },
+    StationSpec {
+        name: "Кузня-9",
+        supply: "+СПЛАВ",
+        demand: "-ЧИПЫ",
+        nx: 0.52,
+        ny: 0.66,
+        radius: 6.2,
+        base_col: rgb(196, 86, 76),
+        rim_col: rgb(252, 174, 96),
+        has_ring: false,
+        demand_mult: 1.35,
+    },
+    StationSpec {
+        name: "Неон-Хаб",
+        supply: "+ЧИПЫ",
+        demand: "-ТОПЛ.",
+        nx: 0.72,
+        ny: 0.34,
+        radius: 5.6,
+        base_col: rgb(124, 188, 152),
+        rim_col: rgb(186, 146, 246),
+        has_ring: true,
+        demand_mult: 1.40,
+    },
+    StationSpec {
+        name: "Цитадель",
+        supply: "+ТОПЛ.",
+        demand: "-РУДА",
+        nx: 0.89,
+        ny: 0.56,
+        radius: 6.5,
+        base_col: rgb(212, 178, 92),
+        rim_col: rgb(255, 244, 188),
+        has_ring: true,
+        demand_mult: 1.50,
+    },
+];
+
+const TRADE_LANES: &[(usize, usize)] = &[(0, 1), (0, 2), (1, 2), (1, 3), (2, 3), (2, 4), (3, 4)];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -67,6 +126,17 @@ impl Room {
 }
 
 #[derive(Clone, Copy)]
+struct PirateRaider {
+    active: bool,
+    hp: i32,
+    max_hp: i32,
+    nx: f32,
+    ny: f32,
+    eta: f32, // seconds until pirate strikes hull
+    hit_flash: f32,
+}
+
+#[derive(Clone, Copy)]
 struct UpgradeChoice {
     id: u8,
     title: &'static str,
@@ -83,8 +153,8 @@ const UPGRADE_POOL: &[UpgradeChoice] = &[
     },
     UpgradeChoice {
         id: 1,
-        title: "Турбо-инжектор",
-        desc: "+35% скорость полёта и +30% скорость ремонта",
+        title: "Турбо-двигатель",
+        desc: "+35% скорость полёта по маршрутам и +30% ремонт",
         accent: rgb(236, 184, 86),
     },
     UpgradeChoice {
@@ -101,18 +171,17 @@ const UPGRADE_POOL: &[UpgradeChoice] = &[
     },
     UpgradeChoice {
         id: 4,
-        title: "Контрабандный трюм",
-        desc: "+250 кредитов сразу и +35% к оплате за сектор",
+        title: "Увеличенный трюм",
+        desc: "+280 кредитов сразу и +35% к наценке спроса",
         accent: rgb(246, 212, 116),
     },
+    UpgradeChoice {
+        id: 5,
+        title: "Лазерная турель ПВО",
+        desc: "+1 урон ПВО по пиратам и +50% награда за сбитие",
+        accent: rgb(242, 108, 122),
+    },
 ];
-
-struct Star {
-    x: f32,
-    y: f32,
-    speed: f32,
-    bright: f32,
-}
 
 struct CargoRustGame {
     w: usize,
@@ -127,10 +196,13 @@ struct CargoRustGame {
     t: f32,
 
     sector: i32,
+    from_st: usize,
+    to_st: usize,
     progress: f32, // 0..1
     hull: f32,
     max_hull: f32,
     credits: i64,
+    pirates_downed: i32,
 
     // Permanent upgrade multipliers
     speed_mult: f32,
@@ -138,15 +210,18 @@ struct CargoRustGame {
     fire_resist: f32,
     o2_mult: f32,
     credit_mult: f32,
+    turret_dmg: i32,
 
     rooms: [Room; 4],
     selected: usize,
     crew_pos: f32, // 0.0..3.0 room coordinate
-    crew_facing_left: bool,
     crew_work_anim: f32,
 
+    pirate: PirateRaider,
+    laser_flash: f32,
+    laser_target: (f32, f32),
     hazard_cd: f32,
-    stars: Vec<Star>,
+    pirate_cd: f32,
     upgrades: [UpgradeChoice; 3],
     upgrade_sel: usize,
 
@@ -159,21 +234,11 @@ struct CargoRustGame {
 
 impl CargoRustGame {
     fn new(w: usize, h: usize) -> Self {
-        let mut rng = Rng::from_time();
-        let mut stars = Vec::with_capacity(75);
-        for _ in 0..75 {
-            stars.push(Star {
-                x: rng.f32(),
-                y: rng.f32(),
-                speed: rng.range_f32(0.04, 0.24),
-                bright: rng.range_f32(0.35, 1.0),
-            });
-        }
         let mut g = Self {
             w,
             h,
             th: THEMES[3], // Warm Sandstone default
-            rng,
+            rng: Rng::from_time(),
             phase: Phase::Start,
             help_open: false,
             ever_played: false,
@@ -181,32 +246,45 @@ impl CargoRustGame {
             best: 0,
             t: 0.0,
             sector: 1,
-            progress: 0.08,
+            from_st: 0,
+            to_st: 1,
+            progress: 0.22,
             hull: 100.0,
             max_hull: 100.0,
             credits: 0,
+            pirates_downed: 0,
             speed_mult: 1.0,
             repair_mult: 1.0,
             fire_resist: 1.0,
             o2_mult: 1.0,
             credit_mult: 1.0,
+            turret_dmg: 1,
             rooms: [Room::healthy(); 4],
             selected: 1,
             crew_pos: 1.0,
-            crew_facing_left: false,
             crew_work_anim: 0.0,
-            hazard_cd: 3.4,
-            stars,
-            upgrades: [UPGRADE_POOL[0], UPGRADE_POOL[1], UPGRADE_POOL[2]],
+            pirate: PirateRaider {
+                active: false,
+                hp: 2,
+                max_hp: 2,
+                nx: 0.5,
+                ny: 0.25,
+                eta: 0.0,
+                hit_flash: 0.0,
+            },
+            laser_flash: 0.0,
+            laser_target: (0.5, 0.3),
+            hazard_cd: 4.5,
+            pirate_cd: 6.5,
+            upgrades: [UPGRADE_POOL[0], UPGRADE_POOL[1], UPGRADE_POOL[4]],
             upgrade_sel: 0,
             particles: ParticlePool::new(),
             popups: PopupManager::new(),
-            status_ru: "Управляй отсеками [1-4], туши пожары [Space] и сбрасывай O2 [X]!".into(),
+            status_ru: "Веди грузовик по звёздным трассам! Ремонт [Space], ПВО [E], Шлюз O2 [X]!".into(),
             cause_ru: String::new(),
             tip_ru: String::new(),
         };
-        // Seed one tiny visual fire on Start preview so the ship looks alive immediately!
-        g.rooms[1].fire = 22.0;
+        g.rooms[1].fire = 18.0; // Live preview spark on Start screen
         g
     }
 
@@ -215,22 +293,35 @@ impl CargoRustGame {
         self.ever_played = true;
         self.score = 0;
         self.sector = 1;
+        self.from_st = 0;
+        self.to_st = 1;
         self.progress = 0.0;
         self.max_hull = 100.0;
         self.hull = 100.0;
         self.credits = 0;
+        self.pirates_downed = 0;
         self.speed_mult = 1.0;
         self.repair_mult = 1.0;
         self.fire_resist = 1.0;
         self.o2_mult = 1.0;
         self.credit_mult = 1.0;
+        self.turret_dmg = 1;
         self.rooms = [Room::healthy(); 4];
         self.selected = 1;
         self.crew_pos = 1.0;
-        self.hazard_cd = 2.6;
+        self.pirate.active = false;
+        self.laser_flash = 0.0;
+        self.hazard_cd = 4.2;
+        self.pirate_cd = 7.0;
         self.particles.clear();
         self.popups.clear();
-        self.status_ru = "Сектор 1: доставляем груз! Выбирай отсек [1-4] и чини поломки [Space].".into();
+        self.status_ru = format!(
+            "Рейс 1: {} → {} ({} ×{:.2}). Чини отсеки [1-4]+[Space] и сбивай пиратов [E]!",
+            STATIONS[self.from_st].name,
+            STATIONS[self.to_st].name,
+            STATIONS[self.to_st].demand,
+            STATIONS[self.to_st].demand_mult
+        );
     }
 
     fn crew_room_idx(&self) -> usize {
@@ -245,35 +336,119 @@ impl CargoRustGame {
         let eng = (self.rooms[0].hp / 100.0).clamp(0.0, 1.0);
         let rea = (self.rooms[1].hp / 100.0).clamp(0.0, 1.0);
         let base = if eng < 0.12 || rea < 0.12 {
-            0.05
+            0.06
         } else {
-            0.25 + 0.50 * eng + 0.25 * rea
+            0.28 + 0.48 * eng + 0.24 * rea
         };
         base * self.speed_mult
     }
 
+    /// Layout split in HD coords: top 42% Star-Sector Logistics Map, bottom 58% Cutaway Freighter Hull!
+    fn split_layout_hd(stage: &Stage) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+        let map_h = ((stage.hd_h as f32) * 0.42).round().clamp(18.0, 48.0) as i32;
+        let map_rect = (stage.hd_x0, stage.hd_y0, stage.hd_w, map_h);
+
+        let hull_area_y = stage.hd_y0 + map_h + 2;
+        let hull_area_h = (stage.hd_h - map_h - 4).max(16);
+        let hw = ((stage.hd_w as f32) * 0.78).round().clamp(112.0, 420.0) as i32;
+        let hh = ((hull_area_h as f32) * 0.84).round().clamp(16.0, 56.0) as i32;
+        let hx0 = stage.hd_x0 + (stage.hd_w - hw) / 2;
+        let hy0 = hull_area_y + (hull_area_h - hh) / 2;
+        (map_rect, (hx0, hy0, hw, hh))
+    }
+
+    fn ship_map_norm(&self) -> (f32, f32) {
+        let a = STATIONS[self.from_st];
+        let b = STATIONS[self.to_st];
+        let p = self.progress.clamp(0.0, 1.0);
+        (a.nx + (b.nx - a.nx) * p, a.ny + (b.ny - a.ny) * p)
+    }
+
     fn room_center_px(stage: &Stage, room_idx: usize) -> (i32, i32) {
-        let (hx0, hy0, hw, hh) = Self::hull_rect(stage);
-        let pad_x = (hw / 10).max(4);
+        let (_, (hx0, hy0, hw, hh)) = Self::split_layout_hd(stage);
+        let pad_x = (hw / 16).clamp(6, 20);
         let inner_x0 = hx0 + pad_x;
-        let inner_w = (hw - pad_x * 2).max(16);
+        let inner_w = (hw - pad_x * 2).max(32);
         let rw = inner_w / 4;
-        let cx = inner_x0 + (room_idx as i32) * rw + rw / 2;
-        let cy = hy0 + hh / 2;
-        (cx, cy)
+        let cx_hd = inner_x0 + (room_idx as i32) * rw + rw / 2;
+        let cy_hd = hy0 + hh / 2;
+        (cx_hd / 2, cy_hd)
     }
 
-    fn hull_rect(stage: &Stage) -> (i32, i32, i32, i32) {
-        let hw = ((stage.px_w as f32) * 0.78).round() as i32;
-        let hh = ((stage.px_h as f32) * 0.62).round().clamp(18.0, 68.0) as i32;
-        let hx0 = stage.px_x0 + (stage.px_w - hw) / 2;
-        let hy0 = stage.px_y0 + (stage.px_h - hh) / 2 + 2;
-        (hx0, hy0, hw, hh)
+    fn spawn_pirate(&mut self, sfx: &mut Sfx) {
+        let (sx, sy) = self.ship_map_norm();
+        let px = (sx + self.rng.range_f32(-0.18, 0.20)).clamp(0.10, 0.90);
+        let py = if sy > 0.5 { 0.16 } else { 0.82 };
+        let hp = (2 + (self.sector - 1) / 2).min(5);
+        let eta = (9.5 - (self.sector as f32 - 1.0) * 0.45).max(5.5);
+        self.pirate = PirateRaider {
+            active: true,
+            hp,
+            max_hp: hp,
+            nx: px,
+            ny: py,
+            eta,
+            hit_flash: 0.0,
+        };
+        sfx.play(SfxKind::Laser);
+        self.popups.push(
+            (self.w as f32) * 0.50,
+            4.0,
+            "⚠ ПИРАТСКИЙ ПЕРЕХВАТ! ЖМИ [E]!",
+            self.th.bg,
+            self.th.bad,
+        );
+        self.status_ru = format!(
+            "⚠ ПИРАТ НА КУРСЕ ({} HP, {:.0}с до залпа)! Жми [E / F] — огонь турелью ПВО!",
+            hp, eta
+        );
     }
 
-    fn spawn_hazard(&mut self, sfx: &mut Sfx) {
+    fn fire_defense_turret(&mut self, sfx: &mut Sfx) {
+        if !self.pirate.active {
+            // Fall back smoothly to repair if no pirate is present
+            self.do_repair_action(sfx);
+            return;
+        }
+        self.pirate.hp -= self.turret_dmg;
+        self.pirate.hit_flash = 0.22;
+        self.laser_flash = 0.26;
+        self.laser_target = (self.pirate.nx, self.pirate.ny);
+        sfx.play(SfxKind::Laser);
+
+        let stage = Stage::compute(self.w, self.h);
+        let ((mx0, my0, mw, mh), _) = Self::split_layout_hd(&stage);
+        let tx_px = (mx0 as f32 + self.pirate.nx * mw as f32) * 0.5;
+        let ty_px = my0 as f32 + self.pirate.ny * mh as f32;
+        self.particles.burst(&mut self.rng, tx_px, ty_px, 14, 26.0, rgb(252, 198, 96), rgb(242, 86, 98), 0.0);
+
+        if self.pirate.hp <= 0 {
+            self.pirate.active = false;
+            self.pirates_downed += 1;
+            let bounty = ((130 + self.sector * 35) as f32 * (1.0 + (self.turret_dmg - 1) as f32 * 0.5)) as i64;
+            self.credits += bounty;
+            self.score += bounty + 100;
+            self.best = self.best.max(self.score);
+            sfx.play(SfxKind::Win);
+            self.popups.push(
+                tx_px,
+                (ty_px * 0.5).max(3.0),
+                format!("ПИРАТ СБИТ! +{} КР", bounty),
+                self.th.bg,
+                self.th.gold,
+            );
+            self.status_ru = format!("Пиратский рейдер уничтожен турелью ПВО! Награда: +{} кредитов!", bounty);
+        } else {
+            self.status_ru = format!(
+                "Попадание ПВО! У пирата осталось {}/{} HP — добей клавишей [E]!",
+                self.pirate.hp, self.pirate.max_hp
+            );
+        }
+    }
+
+    fn spawn_hazard(&mut self, sfx: &mut Sfx, forced_from_pirate: bool) {
         let r_idx = self.rng.range_usize(0, 4);
-        let is_fire = self.rng.f32() < 0.54;
+        let is_fire = !forced_from_pirate && self.rng.f32() < 0.54;
         let stage = Stage::compute(self.w, self.h);
         let (cx, cy) = Self::room_center_px(&stage, r_idx);
         let sev = (36.0 + self.sector as f32 * 5.0).min(65.0);
@@ -286,47 +461,47 @@ impl CargoRustGame {
                 self.particles.burst(&mut self.rng, cx as f32, cy as f32, 14, 24.0, rgb(252, 206, 98), rgb(228, 86, 62), -14.0);
                 self.popups.push(cx as f32, (cy / 2).saturating_sub(2) as f32, "ПОЖАР!", self.th.bg, self.th.bad);
                 self.status_ru = format!(
-                    "⚠ ПОЖАР: {} [{}]! Жми [{}] + [Space] для тушения или [X] — сброс O2!",
+                    "⚠ ПОЖАР: {} [{}]! Туши [{}] + [Space] или сбрось O2 [X]!",
                     ROOM_NAMES[r_idx],
                     r_idx + 1,
                     r_idx + 1
                 );
             } else {
-                // Vented room gets a breach instead
                 self.rooms[r_idx].breach = (self.rooms[r_idx].breach + sev).min(100.0);
                 self.rooms[r_idx].hp = (self.rooms[r_idx].hp - 12.0).max(5.0);
                 sfx.play(SfxKind::Crash);
-                self.status_ru = format!(
-                    "⚠ ПРОБОИНА: {} [{}]! Срочно залатай обшивку [Space]!",
-                    ROOM_NAMES[r_idx],
-                    r_idx + 1
-                );
+                self.status_ru = format!("⚠ ПРОБОИНА: {} [{}]! Завари обшивку [Space]!", ROOM_NAMES[r_idx], r_idx + 1);
             }
         } else {
             self.rooms[r_idx].breach = (self.rooms[r_idx].breach + sev).min(100.0);
             self.rooms[r_idx].hp = (self.rooms[r_idx].hp - 12.0).max(5.0);
             let cargo_shield = if self.rooms[3].hp > 50.0 { 0.72 } else { 1.0 };
-            self.hull = (self.hull - 5.0 * cargo_shield).max(0.0);
+            let hull_hit = if forced_from_pirate { 11.0 } else { 5.0 };
+            self.hull = (self.hull - hull_hit * cargo_shield).max(0.0);
             sfx.play(SfxKind::Crash);
-            self.particles.burst(&mut self.rng, cx as f32, cy as f32, 14, 30.0, rgb(148, 224, 250), rgb(64, 118, 178), 0.0);
-            self.popups.push(cx as f32, (cy / 2).saturating_sub(2) as f32, "ПРОБОИНА!", self.th.bg, self.th.warn);
-            self.status_ru = format!(
-                "⚠ МИКРОМЕТЕОРИТ пробил {} [{}]! Отправь техника [{}] и жми [Space]!",
-                ROOM_NAMES[r_idx],
-                r_idx + 1,
-                r_idx + 1
+            self.particles.burst(&mut self.rng, cx as f32, cy as f32, 16, 30.0, rgb(148, 224, 250), rgb(64, 118, 178), 0.0);
+            self.popups.push(
+                cx as f32,
+                (cy / 2).saturating_sub(2) as f32,
+                if forced_from_pirate { "ЗАЛП ПИРАТА!" } else { "ПРОБОИНА!" },
+                self.th.bg,
+                self.th.bad,
             );
+            self.status_ru = if forced_from_pirate {
+                format!("⚠ ПИРАТ ПРОБИЛ {} [{}]! Чини [Space] — в следующий раз сбивай [E]!", ROOM_NAMES[r_idx], r_idx + 1)
+            } else {
+                format!("⚠ МИКРОМЕТЕОРИТ пробил {} [{}]! Отправь техника [{}] и жми [Space]!", ROOM_NAMES[r_idx], r_idx + 1, r_idx + 1)
+            };
         }
     }
 
     fn do_repair_action(&mut self, sfx: &mut Sfx) {
         let idx = self.selected;
-        // Require crew to be close to selected room, or give immediate dash boost + work
         if (self.crew_pos - idx as f32).abs() > 0.45 {
             self.crew_pos += (idx as f32 - self.crew_pos).signum() * 0.42;
             self.crew_work_anim = 0.25;
             sfx.play(SfxKind::Select);
-            self.status_ru = format!("Техник бежит в отсек «{}»...", ROOM_NAMES[idx]);
+            self.status_ru = format!("Инженер бежит в отсек «{}»...", ROOM_NAMES[idx]);
             return;
         }
         let stage = Stage::compute(self.w, self.h);
@@ -390,11 +565,13 @@ impl CargoRustGame {
 
     fn enter_upgrade_shop(&mut self, sfx: &mut Sfx) {
         let cargo_bonus = (self.rooms[3].hp / 100.0).clamp(0.4, 1.0);
-        let reward = ((320 + self.sector * 110) as f32 * cargo_bonus * self.credit_mult) as i64;
+        let st = STATIONS[self.to_st];
+        let reward = ((320 + self.sector * 110) as f32 * cargo_bonus * st.demand_mult * self.credit_mult) as i64;
         self.credits += reward;
         self.score += reward + 250;
         self.best = self.best.max(self.score);
-        self.hull = (self.hull + 22.0).min(self.max_hull);
+        self.hull = (self.hull + 24.0).min(self.max_hull);
+        self.pirate.active = false;
         for r in &mut self.rooms {
             r.fire = 0.0;
             r.breach = 0.0;
@@ -403,7 +580,6 @@ impl CargoRustGame {
             r.o2 = 100.0;
         }
 
-        // Pick 3 unique upgrades
         let mut pool: Vec<UpgradeChoice> = UPGRADE_POOL.to_vec();
         self.rng.shuffle(&mut pool);
         self.upgrades = [pool[0], pool[1], pool[2]];
@@ -411,8 +587,8 @@ impl CargoRustGame {
         self.phase = Phase::Upgrade;
         sfx.play(SfxKind::Win);
         self.status_ru = format!(
-            "ГРУЗ ДОСТАВЛЕН В СЕКТОР {}! +{} кредитов — выбери апгрейд корабля [1-3] + [Space]",
-            self.sector, reward
+            "ДОСТАВКА НА «{}» ({} ×{:.2})! +{} кр — выбери апгрейд [1-3] + [Space]",
+            st.name, st.demand, st.demand_mult, reward
         );
     }
 
@@ -433,22 +609,237 @@ impl CargoRustGame {
             3 => {
                 self.o2_mult += 0.45;
             }
-            _ => {
-                self.credits += 250;
-                self.score += 250;
+            4 => {
+                self.credits += 280;
+                self.score += 280;
                 self.best = self.best.max(self.score);
                 self.credit_mult += 0.35;
             }
+            _ => {
+                self.turret_dmg += 1;
+            }
         }
         self.sector += 1;
+        self.from_st = self.to_st;
+        self.to_st = (self.to_st + 1 + self.rng.range_usize(0, 2)) % STATIONS.len();
+        if self.to_st == self.from_st {
+            self.to_st = (self.from_st + 1) % STATIONS.len();
+        }
         self.progress = 0.0;
-        self.hazard_cd = 2.8;
+        self.hazard_cd = 3.5;
+        self.pirate_cd = 6.2;
         self.phase = Phase::Playing;
         sfx.play(SfxKind::Confirm);
         self.status_ru = format!(
-            "Установлено: {}! Курс на сектор {} — береги отсеки!",
-            up.title, self.sector
+            "Установлено: {}! Новый рейс: {} → {} ({} ×{:.2})!",
+            up.title,
+            STATIONS[self.from_st].name,
+            STATIONS[self.to_st].name,
+            STATIONS[self.to_st].demand,
+            STATIONS[self.to_st].demand_mult
         );
+    }
+
+    /// Draws an animated 32-bit shaded cargo freighter on the Star-Sector Map with volumetric thruster plume!
+    fn draw_map_freighter(
+        canvas: &mut PixelCanvas,
+        hx: f32,
+        hy: f32,
+        dir_x: f32,
+        body_hi: Rgb,
+        body_lo: Rgb,
+        plume_col: Rgb,
+        scale: f32,
+        t: f32,
+    ) {
+        let s = scale.clamp(3.0, 7.5);
+        let sx = s * 2.0;
+        let d = if dir_x >= 0.0 { 1.0 } else { -1.0 };
+        let fl = 0.75 + 0.25 * (t * 28.0).sin();
+
+        // Volumetric thruster plume behind ship
+        let plume = [
+            (hx - sx * d * 0.48, hy - s * 0.22),
+            (hx - sx * d * (0.55 + 0.65 * fl), hy),
+            (hx - sx * d * 0.48, hy + s * 0.22),
+        ];
+        canvas.radial_glow_hd((hx - sx * d * 0.65) as i32, hy as i32, (sx * 0.55) as i32, (s * 0.45) as i32, plume_col, 0.42);
+        canvas.fill_poly_grad_hd(&plume, rgb(252, 250, 230), plume_col, None);
+
+        // Armored cargo container hull + tapered prow
+        let hull = [
+            (hx + sx * d * 0.72, hy),
+            (hx + sx * d * 0.22, hy - s * 0.36),
+            (hx - sx * d * 0.52, hy - s * 0.34),
+            (hx - sx * d * 0.52, hy + s * 0.34),
+            (hx + sx * d * 0.22, hy + s * 0.36),
+        ];
+        canvas.fill_poly_grad_hd(&hull, body_hi, body_lo, Some(HD_OUTLINE));
+        // Glowing cockpit bridge window
+        canvas.fill_rect_hd((hx + sx * d * 0.24 - 1.5) as i32, (hy - 1.0) as i32, 3, 2, rgb(138, 236, 255));
+    }
+
+    /// Renders the zoomed-out 64-bit Star-Sector Logistics Map (top 42% of viewport)!
+    fn render_star_sector_map(&self, canvas: &mut PixelCanvas, mx0: i32, my0: i32, mw: i32, mh: i32) {
+        let st_pos = |idx: usize| -> (f32, f32) {
+            let st = STATIONS[idx];
+            (mx0 as f32 + st.nx * mw as f32, my0 as f32 + st.ny * mh as f32)
+        };
+
+        // 1. Glowing Trade Lanes network (`aa_line_hd`)
+        for &(a, b) in TRADE_LANES {
+            let (ax, ay) = st_pos(a);
+            let (bx, by) = st_pos(b);
+            let is_active = (a == self.from_st && b == self.to_st) || (b == self.from_st && a == self.to_st);
+            if is_active {
+                canvas.aa_line_hd(ax, ay - 0.7, bx, by - 0.7, self.th.gold, 0.38);
+                canvas.aa_line_hd(ax, ay + 0.7, bx, by + 0.7, self.th.gold, 0.38);
+                canvas.aa_line_hd(ax, ay, bx, by, rgb(252, 224, 118), 0.92);
+            } else {
+                canvas.aa_line_hd(ax, ay, bx, by, rgb(64, 108, 138), 0.45);
+            }
+        }
+        // Always draw active route even if jump skips non-adjacent station
+        let (ax, ay) = st_pos(self.from_st);
+        let (bx, by) = st_pos(self.to_st);
+        canvas.aa_line_hd(ax, ay, bx, by, rgb(252, 222, 116), 0.92);
+
+        // 2. Ambient NPC Cargo Convoys cruising trade lanes!
+        for k in 0..2 {
+            let (la, lb) = TRADE_LANES[(k * 3 + 1) % TRADE_LANES.len()];
+            let (p0x, p0y) = st_pos(la);
+            let (p1x, p1y) = st_pos(lb);
+            let frac = (self.t * (0.07 + k as f32 * 0.03) + k as f32 * 0.45) % 1.0;
+            let cx = p0x + (p1x - p0x) * frac;
+            let cy = p0y + (p1y - p0y) * frac;
+            Self::draw_map_freighter(
+                canvas,
+                cx,
+                cy,
+                p1x - p0x,
+                rgb(138, 162, 188),
+                rgb(58, 72, 92),
+                rgb(92, 198, 242),
+                3.2,
+                self.t + k as f32 * 2.0,
+            );
+        }
+
+        // 3. 3D Phong-Lit Planets & Orbital Stations (`fill_sphere_hd` + orbital rings + supply/demand tags!)
+        let rad_scale = (mh as f32 / 36.0).clamp(0.65, 1.25);
+        for (i, st) in STATIONS.iter().enumerate() {
+            let (px, py) = st_pos(i);
+            let r = (st.radius * rad_scale).clamp(3.2, 7.5);
+            let is_dest = i == self.to_st;
+
+            // Atmospheric halo / destination target beacon
+            canvas.radial_glow_hd(
+                px as i32,
+                py as i32,
+                (r * 3.8) as i32,
+                (r * 2.0) as i32,
+                if is_dest { self.th.gold } else { st.rim_col },
+                if is_dest { 0.34 } else { 0.18 },
+            );
+
+            // Back half of orbital ring
+            if st.has_ring {
+                canvas.stroke_ellipse_hd(px as i32, py as i32, (r * 3.2) as i32, (r * 0.55).max(1.5) as i32, scale_rgb(st.rim_col, 0.72));
+            }
+            // 3D Phong-lit planet sphere!
+            canvas.fill_sphere_hd(
+                px as i32,
+                py as i32,
+                r,
+                st.base_col,
+                rgb(255, 252, 236),
+                st.rim_col,
+                Some(HD_OUTLINE),
+            );
+            // Front orbital ring arc
+            if st.has_ring {
+                for step_i in 0..24 {
+                    let ang = (step_i as f32 / 23.0) * std::f32::consts::PI;
+                    let rx = px + ang.cos() * r * 3.2;
+                    let ry = py + ang.sin() * (r * 0.55).max(1.5);
+                    canvas.set_hd(rx as i32, ry as i32, st.rim_col);
+                }
+            }
+            if is_dest {
+                let pr = r * (1.55 + 0.25 * (self.t * 4.5).sin());
+                canvas.stroke_ellipse_hd(px as i32, py as i32, (pr * 2.0) as i32, pr as i32, self.th.gold);
+            }
+
+            // Crisp Station Name + Supply / Demand Commodity Tag!
+            let cell_x = (px as i32 / 2).saturating_sub(6);
+            let lbl_row = (((py + r + 2.0) as i32) / 2).clamp(2, (canvas.h as i32 - 5).max(2)) as usize;
+            let tag = if is_dest {
+                format!("★{} ({} ×{:.1})", st.name, st.demand, st.demand_mult)
+            } else {
+                format!("{} {}", st.name, st.supply)
+            };
+            canvas.put_text_clipped(
+                cell_x.max(1) as usize,
+                lbl_row,
+                22,
+                &tag,
+                if is_dest { self.th.gold } else { self.th.text },
+                None,
+                is_dest,
+            );
+        }
+
+        // 4. Player Freighter moving smoothly along the active trade lane!
+        let (sx, sy) = self.ship_map_norm();
+        let ship_hx = mx0 as f32 + sx * mw as f32;
+        let ship_hy = my0 as f32 + sy * mh as f32;
+        Self::draw_map_freighter(
+            canvas,
+            ship_hx,
+            ship_hy,
+            bx - ax,
+            rgb(244, 198, 96),
+            rgb(148, 96, 44),
+            rgb(104, 218, 252),
+            5.2 * rad_scale,
+            self.t,
+        );
+
+        // 5. Active Pirate Raider Interceptor + Point-Defense Laser Beam!
+        if self.pirate.active {
+            let phx = mx0 as f32 + self.pirate.nx * mw as f32;
+            let phy = my0 as f32 + self.pirate.ny * mh as f32;
+            let p_hi = if self.pirate.hit_flash > 0.0 { rgb(255, 252, 236) } else { rgb(242, 82, 98) };
+            let p_lo = rgb(124, 32, 46);
+            Self::draw_map_freighter(canvas, phx, phy, ship_hx - phx, p_hi, p_lo, rgb(252, 146, 62), 4.8 * rad_scale, self.t * 1.4);
+            // Pulsing red pirate lock-on ring + countdown
+            let lock_r = (5.0 + 1.5 * (self.t * 9.0).sin()) as i32;
+            canvas.stroke_ellipse_hd(phx as i32, phy as i32, lock_r * 2, lock_r, self.th.bad);
+            canvas.aa_line_hd(phx, phy, ship_hx, ship_hy, rgb(238, 86, 98), 0.35);
+            let pcol = ((phx as i32 / 2).saturating_sub(6)).clamp(2, (canvas.w as i32 - 18).max(2)) as usize;
+            let prow = ((phy as i32 / 2).saturating_sub(2)).max(2) as usize;
+            canvas.put_pill(
+                pcol,
+                prow,
+                &format!("ПИРАТ {}HP · {:.0}с [E]", self.pirate.hp, self.pirate.eta.ceil()),
+                self.th.bg,
+                self.th.bad,
+                true,
+            );
+        }
+
+        // Blazing Point-Defense Laser Beam flash!
+        if self.laser_flash > 0.01 {
+            let ltx = mx0 as f32 + self.laser_target.0 * mw as f32;
+            let lty = my0 as f32 + self.laser_target.1 * mh as f32;
+            let a = (self.laser_flash / 0.26).clamp(0.0, 1.0);
+            canvas.aa_line_hd(ship_hx, ship_hy - 1.0, ltx, lty - 1.0, rgb(252, 168, 72), a * 0.55);
+            canvas.aa_line_hd(ship_hx, ship_hy, ltx, lty, rgb(255, 248, 212), a);
+            canvas.radial_glow_hd(ltx as i32, lty as i32, 16, 8, rgb(252, 152, 68), a * 0.65);
+        }
+
+        // Subtle divider below star-sector map
+        canvas.fill_rect_alpha_hd(mx0 + 6, my0 + mh, mw - 12, 1, rgb(86, 124, 152), 0.45);
     }
 }
 
@@ -529,8 +920,11 @@ impl Game for CargoRustGame {
                     self.selected = (d - 1) as usize;
                     sfx.play(SfxKind::Select);
                 }
-                Key::Space | Key::Enter | Key::Action => {
+                Key::Space | Key::Enter => {
                     self.do_repair_action(sfx);
+                }
+                Key::Action => {
+                    self.fire_defense_turret(sfx);
                 }
                 Key::Alt => {
                     self.toggle_vent(sfx);
@@ -544,20 +938,7 @@ impl Game for CargoRustGame {
         self.t += dt;
         self.particles.step(dt);
         self.popups.step(dt);
-
-        // Animate scrolling deep-space stars
-        let star_spd = if self.phase == Phase::Playing {
-            0.35 + self.ship_speed_factor() * 0.95
-        } else {
-            0.45
-        };
-        for s in &mut self.stars {
-            s.x -= s.speed * star_spd * dt;
-            if s.x < 0.0 {
-                s.x += 1.0;
-                s.y = self.rng.f32();
-            }
-        }
+        self.laser_flash = (self.laser_flash - dt).max(0.0);
 
         if self.phase != Phase::Playing || self.help_open {
             return;
@@ -565,17 +946,16 @@ impl Game for CargoRustGame {
 
         self.crew_work_anim = (self.crew_work_anim - dt).max(0.0);
 
-        // Walk crew smoothly along interior catwalk toward selected room
+        // Walk EVA engineer smoothly along interior catwalk toward selected compartment
         let target = self.selected as f32;
         let diff = target - self.crew_pos;
         if diff.abs() > 0.02 {
-            self.crew_facing_left = diff < 0.0;
-            let walk_spd = 2.4 * self.repair_mult.sqrt();
+            let walk_spd = 2.5 * self.repair_mult.sqrt();
             let step_d = diff.signum() * (walk_spd * dt).min(diff.abs());
             self.crew_pos += step_d;
         }
 
-        // Passive auto-repair by crew when standing inside room
+        // Passive auto-repair by engineer standing inside room
         let cr = self.crew_room_idx();
         let at_selected = (self.crew_pos - self.selected as f32).abs() < 0.22;
         if at_selected {
@@ -609,7 +989,6 @@ impl Game for CargoRustGame {
 
             if rm.fire > 0.0 {
                 if rm.o2 < 10.0 {
-                    // Vacuum extinguishes fire rapidly!
                     rm.fire = (rm.fire - 38.0 * dt).max(0.0);
                 } else {
                     rm.fire = (rm.fire + 3.2 * self.fire_resist * dt).min(100.0);
@@ -626,32 +1005,51 @@ impl Game for CargoRustGame {
             }
         }
 
-        // Advance sector flight progress
+        // Update Pirate Raider intercepting on star-sector map!
+        if self.pirate.active {
+            self.pirate.hit_flash = (self.pirate.hit_flash - dt).max(0.0);
+            self.pirate.eta -= dt;
+            let (sx, sy) = self.ship_map_norm();
+            let k = (dt * 0.45).min(0.15);
+            self.pirate.nx += (sx - self.pirate.nx) * k;
+            self.pirate.ny += (sy - self.pirate.ny) * k;
+            if self.pirate.eta <= 0.0 {
+                self.pirate.active = false;
+                self.spawn_hazard(sfx, true);
+            }
+        } else {
+            self.pirate_cd -= dt;
+            if self.pirate_cd <= 0.0 && self.progress > 0.12 && self.progress < 0.85 {
+                self.spawn_pirate(sfx);
+                let next_p = (11.5 - (self.sector as f32 - 1.0) * 0.7).max(6.2);
+                self.pirate_cd = self.rng.range_f32(next_p * 0.85, next_p * 1.25);
+            }
+        }
+
+        // Advance star-lane flight progress
         let spd = self.ship_speed_factor();
         let sector_dur = 26.0 + (self.sector - 1) as f32 * 4.0;
         self.progress += (spd / sector_dur) * dt;
         self.score += (spd * 12.0 * dt) as i64;
         self.best = self.best.max(self.score);
 
-        // Dynamic hazards
+        // Environmental hazards
         self.hazard_cd -= dt;
         if self.hazard_cd <= 0.0 {
-            self.spawn_hazard(sfx);
-            let base_cd = (6.8 - (self.sector as f32 - 1.0) * 0.45).max(3.6);
+            self.spawn_hazard(sfx, false);
+            let base_cd = (7.4 - (self.sector as f32 - 1.0) * 0.45).max(4.0);
             self.hazard_cd = self.rng.range_f32(base_cd * 0.85, base_cd * 1.25);
         }
 
-        // Check sector completion!
         if self.progress >= 1.0 {
             self.enter_upgrade_shop(sfx);
             return;
         }
 
-        // Check defeat conditions
         if self.hull <= 0.0 {
             self.phase = Phase::GameOver;
-            self.cause_ru = format!("Корпус грузовика развалился в секторе {}!", self.sector);
-            self.tip_ru = "Совет: чини пробоины [Space] в первую очередь и держи Трюм [4] целым для щита!".into();
+            self.cause_ru = format!("Корпус грузовика развалился на рейсе {}!", self.sector);
+            self.tip_ru = "Совет: сбивай пиратов турелью [E] до их залпа и чини пробоины [Space]!".into();
             sfx.play(SfxKind::Crash);
         } else if self.avg_o2() <= 3.0 {
             self.phase = Phase::GameOver;
@@ -662,255 +1060,236 @@ impl Game for CargoRustGame {
     }
 
     fn render(&self, canvas: &mut PixelCanvas) {
-        let space_top = lerp_rgb(self.th.bg, rgb(8, 10, 18), 0.78);
-        let space_bot = lerp_rgb(self.th.bg, rgb(14, 15, 25), 0.72);
-        canvas.clear_grad_v(space_top, space_bot);
-
+        canvas.clear(rgb(7, 9, 18));
         let stage = Stage::compute(canvas.w, canvas.h);
 
-        // Parallax starfield + subtle nebula ribbon
-        for s in &self.stars {
-            let sx = (s.x * stage.px_w as f32) as i32;
-            let sy = stage.px_y0 + (s.y * stage.px_h as f32) as i32;
-            let col = lerp_rgb(rgb(64, 78, 112), rgb(236, 232, 214), s.bright);
-            canvas.set_px(sx, sy, col);
-            if s.speed > 0.18 && sx + 1 < canvas.pw as i32 {
-                canvas.set_px(sx + 1, sy, scale_rgb(col, 0.45));
-            }
-        }
-
-        // Sector travel progress strip cleanly above hull
-        let prog_row = stage.top_row;
-        let prog_w = ((canvas.w as i32) * 58 / 100).clamp(24, 96);
-        let prog_x = (canvas.w as i32 - prog_w) / 2;
-        draw_bar_px(
+        // 1. 64-BIT FULL DEEP-SPACE BACKDROP (`draw_hd_space_backdrop`)!
+        draw_hd_space_backdrop(
             canvas,
-            prog_x,
-            (prog_row * 2) as i32 + 1,
-            prog_w,
-            2,
-            self.progress,
-            self.th.accent2,
-            self.th.gold,
-            rgb(26, 30, 42),
-        );
-        let ship_mark = prog_x + ((prog_w - 1) as f32 * self.progress.clamp(0.0, 1.0)) as i32;
-        canvas.put_char(ship_mark.max(0) as usize, prog_row, '▸', self.th.gold, None, true);
-        let dest_lbl = format!(" СТАНЦИЯ {} ({:>2.0}%)", self.sector, self.progress * 100.0);
-        canvas.put_text(
-            (prog_x + prog_w + 1).min(canvas.w as i32 - 1) as usize,
-            prog_row,
-            &dest_lbl,
-            self.th.text,
-            None,
-            true,
+            stage.hd_y0,
+            stage.hd_y0 + stage.hd_h,
+            self.t * (14.0 + self.ship_speed_factor() * 24.0),
+            self.t,
         );
 
-        // === MASSIVE CUTAWAY SPACESHIP HULL (X+Y SCALED) ===
-        let (hx0, hy0, hw, hh) = Self::hull_rect(&stage);
-        let hull_outer = rgb(82, 74, 68);
-        let hull_plate = rgb(58, 52, 50);
-        let hull_dark = rgb(30, 28, 32);
-        let hull_hi = rgb(124, 110, 96);
+        let ((mx0, my0, mw, mh), (hx0, hy0, hw, hh)) = Self::split_layout_hd(&stage);
 
-        // Twin plasma thruster plumes on left!
-        let thrust_len = ((hw as f32 * 0.11) * (0.35 + self.ship_speed_factor())).round() as i32;
-        let flick = ((self.t * 22.0).sin() * 2.0) as i32;
-        for &ty_frac in &[0.28f32, 0.72f32] {
-            let ty = hy0 + (hh as f32 * ty_frac) as i32;
-            let noz_h = (hh / 6).clamp(3, 9);
-            // Thruster bell
-            canvas.fill_rect_px(hx0 - 4, ty - noz_h / 2, 5, noz_h, rgb(66, 62, 64));
-            canvas.stroke_rect_px(hx0 - 4, ty - noz_h / 2, 5, noz_h, hull_hi);
-            // Layered plasma flame
-            let fl = (thrust_len + flick).max(4);
-            let outer_h = (noz_h - 1).max(2);
-            canvas.fill_rect_px(hx0 - 4 - fl, ty - outer_h / 2, fl, outer_h, rgb(74, 152, 224));
-            canvas.fill_rect_px(hx0 - 4 - fl * 2 / 3, ty - (outer_h / 2).max(1) / 2, fl * 2 / 3, (outer_h / 2).max(1), rgb(228, 240, 252));
+        // 2. TOP 42%: ZOOMED-OUT STAR-SECTOR LOGISTICS MAP (Phong planets, glowing trade lanes, freighters & pirates!)
+        self.render_star_sector_map(canvas, mx0, my0, mw, mh);
+
+        // 3. BOTTOM 56%: 32-BIT HD CUTAWAY FREIGHTER SPACESHIP & 4 ILLUSTRATED DECKS!
+        let hull_hi = rgb(146, 132, 118);
+        let hull_mid = rgb(84, 76, 70);
+        let hull_lo = rgb(44, 40, 44);
+
+        // Twin Volumetric Plasma Thruster Plumes on Stern (left)
+        let thrust_len = ((hw as f32 * 0.14) * (0.40 + self.ship_speed_factor())).round().clamp(10.0, 56.0);
+        let flick = (self.t * 26.0).sin() * 4.0;
+        for &ty_frac in &[0.30f32, 0.70f32] {
+            let ty = hy0 as f32 + hh as f32 * ty_frac;
+            let noz_h = (hh / 5).clamp(4, 11);
+            // Shaded engine bell nozzle
+            canvas.fill_rect_grad_v_hd(hx0 - 8, ty as i32 - noz_h / 2, 9, noz_h, hull_hi, hull_lo);
+            canvas.stroke_rect_hd(hx0 - 8, ty as i32 - noz_h / 2, 9, noz_h, HD_OUTLINE);
+            // Multi-layer glowing plasma cone
+            let fl = (thrust_len + flick).max(8.0);
+            canvas.radial_glow_hd(hx0 - 10 - (fl * 0.4) as i32, ty as i32, (fl * 0.75) as i32, noz_h + 2, rgb(86, 186, 248), 0.36);
+            let outer = [
+                ((hx0 - 8) as f32, ty - noz_h as f32 * 0.44),
+                ((hx0 - 8) as f32 - fl, ty),
+                ((hx0 - 8) as f32, ty + noz_h as f32 * 0.44),
+            ];
+            let inner = [
+                ((hx0 - 8) as f32, ty - noz_h as f32 * 0.22),
+                ((hx0 - 8) as f32 - fl * 0.62, ty),
+                ((hx0 - 8) as f32, ty + noz_h as f32 * 0.22),
+            ];
+            canvas.fill_poly_grad_hd(&outer, rgb(92, 188, 250), rgb(44, 108, 198), None);
+            canvas.fill_poly_grad_hd(&inner, rgb(248, 252, 255), rgb(164, 232, 255), None);
         }
 
-        // Sloped armored prow on right!
-        let prow_w = (hw / 9).clamp(6, 22);
-        for dx in 0..prow_w {
-            let frac = dx as f32 / prow_w.max(1) as f32;
-            let inset = (frac * (hh as f32 * 0.34)) as i32;
-            let y_top = hy0 + inset;
-            let h_col = (hh - inset * 2).max(4);
-            let col = lerp_rgb(hull_outer, hull_plate, frac);
-            canvas.fill_rect_px(hx0 + hw + dx, y_top, 1, h_col, col);
-            canvas.set_px(hx0 + hw + dx, y_top, hull_hi);
-            canvas.set_px(hx0 + hw + dx, y_top + h_col - 1, hull_dark);
-        }
-        // Cockpit glass viewport on prow
-        let glass_w = (prow_w / 2).max(3);
-        let glass_h = (hh / 5).clamp(3, 10);
-        canvas.fill_rect_px(
-            hx0 + hw + 2,
-            hy0 + hh / 2 - glass_h / 2,
-            glass_w,
-            glass_h,
-            rgb(110, 198, 226),
+        // Sloped Armored Prow on Bow (right)
+        let prow_w = (hw / 9).clamp(14, 46);
+        let prow = [
+            ((hx0 + hw) as f32, hy0 as f32),
+            ((hx0 + hw + prow_w) as f32, (hy0 + hh * 35 / 100) as f32),
+            ((hx0 + hw + prow_w) as f32, (hy0 + hh * 65 / 100) as f32),
+            ((hx0 + hw) as f32, (hy0 + hh) as f32),
+        ];
+        canvas.fill_poly_grad_hd(&prow, hull_hi, hull_lo, Some(HD_OUTLINE));
+        // Glossy bridge cockpit window
+        let gw = (prow_w * 5 / 10).max(5);
+        let gh = (hh / 5).clamp(3, 10);
+        canvas.fill_rect_grad_h_hd(hx0 + hw + 4, hy0 + hh / 2 - gh / 2, gw, gh, rgb(186, 242, 255), rgb(72, 152, 196));
+        canvas.stroke_rect_hd(hx0 + hw + 4, hy0 + hh / 2 - gh / 2, gw, gh, HD_OUTLINE);
+
+        // Dorsal Point-Defense Laser Turret mounted on roof of ship!
+        let tur_x = hx0 + hw * 3 / 4;
+        canvas.fill_rect_grad_h_hd(tur_x - 6, hy0 - 3, 12, 3, hull_hi, hull_lo);
+        canvas.fill_capsule_hd(
+            tur_x as f32,
+            (hy0 - 2) as f32,
+            (tur_x + if self.pirate.active { 8 } else { 5 }) as f32,
+            (hy0 - 6) as f32,
+            1.2,
+            if self.pirate.active { self.th.bad } else { rgb(172, 192, 212) },
+            rgb(64, 72, 86),
+            Some(HD_OUTLINE),
         );
+        if self.laser_flash > 0.05 {
+            canvas.radial_glow_hd(tur_x + 6, hy0 - 6, 12, 6, rgb(252, 186, 86), 0.55);
+        }
 
-        // Dorsal antenna mast on top of hull
-        let ant_x = hx0 + hw * 3 / 4;
-        canvas.fill_rect_px(ant_x, hy0 - 4, 2, 4, hull_hi);
-        let blink = if ((self.t * 2.5) as i32) % 2 == 0 { self.th.good } else { self.th.warn };
-        canvas.set_px(ant_x, hy0 - 5, blink);
+        // Main Beveled Armored Freighter Hull
+        canvas.fill_rect_grad_v_hd(hx0, hy0, hw, hh, hull_mid, hull_lo);
+        canvas.stroke_rect_hd(hx0, hy0, hw, hh, hull_hi);
+        canvas.stroke_rect_hd(hx0 + 1, hy0 + 1, hw - 2, hh - 2, HD_OUTLINE);
 
-        // Main armored rectangular hull frame
-        canvas.fill_rect_px(hx0, hy0, hw, hh, hull_plate);
-        canvas.stroke_rect_px(hx0, hy0, hw, hh, hull_hi);
-        canvas.stroke_rect_px(hx0 + 1, hy0 + 1, hw - 2, hh - 2, hull_dark);
-
-        // Hull integrity stripe along dorsal spine
-        draw_bar_px(
+        // Dorsal Hull Integrity HD Bar
+        draw_bar_hd(
             canvas,
-            hx0 + 4,
+            hx0 + 8,
             hy0 + 2,
-            hw - 8,
+            hw - 16,
             2,
             self.hull / self.max_hull.max(1.0),
             self.th.bad,
             self.th.good,
-            rgb(26, 22, 24),
+            rgb(22, 18, 22),
+            None,
         );
 
-        // Interior cutaway cavity & 4 big interactive rooms!
-        let pad_x = (hw / 16).clamp(3, 10);
-        let pad_top = (hh / 6).clamp(5, 9);
-        let pad_bot = (hh / 8).clamp(3, 7);
+        // 4 Richly Illustrated HD Compartments!
+        let pad_x = (hw / 18).clamp(6, 18);
+        let pad_top = (hh / 7).clamp(5, 8);
+        let pad_bot = (hh / 9).clamp(3, 6);
         let inner_x0 = hx0 + pad_x;
         let inner_y0 = hy0 + pad_top;
-        let inner_w = (hw - pad_x * 2).max(20);
-        let inner_h = (hh - pad_top - pad_bot).max(10);
+        let inner_w = (hw - pad_x * 2).max(40);
+        let inner_h = (hh - pad_top - pad_bot).max(12);
         let rw = inner_w / 4;
 
         for i in 0..4 {
-            let rx = inner_x0 + (i as i32) * rw + 1;
-            let rwidth = (rw - 2).max(4);
+            let rx = inner_x0 + (i as i32) * rw + 2;
+            let rwidth = (rw - 4).max(10);
             let rm = self.rooms[i];
             let sel = i == self.selected;
 
-            // Room floor/wall background tinted gently by O2 and fire warmth
-            let o2_tint = lerp_rgb(rgb(22, 24, 38), rgb(34, 42, 52), rm.o2 / 100.0);
-            let room_bg = if rm.fire > 5.0 {
-                lerp_rgb(o2_tint, rgb(92, 44, 24), (rm.fire / 130.0).clamp(0.0, 0.7))
+            let o2_tint = lerp_rgb(rgb(18, 22, 36), rgb(30, 40, 52), rm.o2 / 100.0);
+            let room_top = if rm.fire > 5.0 {
+                lerp_rgb(o2_tint, rgb(104, 48, 24), (rm.fire / 120.0).clamp(0.0, 0.72))
             } else {
                 o2_tint
             };
-            canvas.fill_rect_px(rx, inner_y0, rwidth, inner_h, room_bg);
+            let room_bot = scale_rgb(room_top, 0.72);
+            canvas.fill_rect_grad_v_hd(rx, inner_y0, rwidth, inner_h, room_top, room_bot);
 
-            // Interior machinery pixel-art unique per room!
+            // Unique 32-bit HD machinery in every compartment!
             let mx = rx + rwidth / 2;
             let my = inner_y0 + inner_h / 2;
-            let mw = (rwidth / 3).clamp(3, 14);
-            let mh = (inner_h / 3).clamp(3, 12);
+            let mw = (rwidth * 42 / 100).clamp(8, 34);
+            let mh_m = (inner_h * 40 / 100).clamp(4, 14);
             match i {
                 0 => {
-                    // Двигатель: horizontal pistons + glowing manifold
-                    canvas.fill_rect_px(mx - mw / 2, my - mh / 2, mw, mh, rgb(76, 86, 102));
-                    let pist = ((self.t * 8.0).sin() * 2.0) as i32;
-                    canvas.fill_rect_px(mx - mw / 2 + 1, my - 1 + pist / 2, mw - 2, 2, rgb(232, 166, 78));
+                    // ДВИГАТЕЛЬ: shaded turbine + moving brass pistons
+                    canvas.fill_rect_grad_h_hd(mx - mw / 2, my - mh_m / 2, mw, mh_m, rgb(104, 118, 138), rgb(44, 52, 66));
+                    canvas.stroke_rect_hd(mx - mw / 2, my - mh_m / 2, mw, mh_m, HD_OUTLINE);
+                    let pist = (self.t * 9.0).sin() * 2.5;
+                    canvas.fill_capsule_hd((mx - mw / 2 + 2) as f32, my as f32 + pist * 0.5, (mx + mw / 2 - 2) as f32, my as f32 + pist * 0.5, 1.3, rgb(246, 186, 86), rgb(146, 88, 36), Some(HD_OUTLINE));
                 }
                 1 => {
-                    // Реактор: pulsing fusion core!
-                    let pulse = 0.7 + 0.3 * (self.t * 4.0).sin();
-                    let rad = (mw.min(mh) / 2).max(2);
-                    canvas.fill_circle_px(mx, my, rad, scale_rgb(rgb(238, 186, 76), pulse));
-                    canvas.stroke_circle_px(mx, my, rad + 1, rgb(120, 206, 232));
+                    // РЕАКТОР: Phong-lit pulsing fusion sphere + magnetic rings!
+                    let rad = (mh_m as f32 * 0.48).clamp(2.2, 5.5);
+                    canvas.radial_glow_hd(mx, my, (rad * 4.0) as i32, (rad * 2.2) as i32, rgb(246, 186, 76), 0.34);
+                    canvas.stroke_ellipse_hd(mx, my, (rad * 2.8) as i32, (rad * 1.35) as i32, rgb(118, 218, 246));
+                    canvas.fill_sphere_hd(mx, my, rad, rgb(246, 198, 88), rgb(255, 254, 224), rgb(114, 214, 246), Some(HD_OUTLINE));
                 }
                 2 => {
-                    // О2-Отсек: twin cyan oxygen cylinders + scrubber
-                    let tw = (mw / 3).max(2);
-                    canvas.fill_rect_px(mx - tw - 1, my - mh / 2, tw, mh, rgb(76, 174, 212));
-                    canvas.fill_rect_px(mx + 1, my - mh / 2, tw, mh, rgb(92, 198, 224));
-                    canvas.fill_rect_px(mx - tw - 1, my - 1, tw * 2 + 2, 1, rgb(202, 228, 240));
+                    // О2-ОТСЕК: twin 3D shaded cryo-oxygen glass cylinders + rising bubbles
+                    let tw = (mw / 3).max(4);
+                    canvas.fill_rect_grad_h_hd(mx - tw - 2, my - mh_m / 2, tw, mh_m, rgb(134, 228, 250), rgb(46, 118, 158));
+                    canvas.stroke_rect_hd(mx - tw - 2, my - mh_m / 2, tw, mh_m, HD_OUTLINE);
+                    canvas.fill_rect_grad_h_hd(mx + 2, my - mh_m / 2, tw, mh_m, rgb(134, 228, 250), rgb(46, 118, 158));
+                    canvas.stroke_rect_hd(mx + 2, my - mh_m / 2, tw, mh_m, HD_OUTLINE);
+                    canvas.fill_rect_hd(mx - tw - 2, my - 1, tw * 2 + 4, 2, rgb(198, 218, 232));
                 }
                 _ => {
-                    // Трюм: stacked industrial cargo crates
-                    canvas.fill_rect_px(mx - mw / 2, my, mw / 2, mh / 2, rgb(164, 122, 68));
-                    canvas.fill_rect_px(mx + 1, my - 1, mw / 2, mh / 2 + 1, rgb(192, 146, 82));
-                    canvas.stroke_rect_px(mx - mw / 2, my, mw / 2, mh / 2, rgb(92, 66, 36));
+                    // ТРЮМ: stacked 3D industrial cargo crates with gold bands!
+                    let cw = (mw / 2).max(6);
+                    let ch = (mh_m / 2).max(3);
+                    canvas.fill_rect_grad_v_hd(mx - cw, my, cw, ch, rgb(198, 148, 82), rgb(114, 78, 38));
+                    canvas.stroke_rect_hd(mx - cw, my, cw, ch, HD_OUTLINE);
+                    canvas.fill_rect_grad_v_hd(mx + 1, my - 2, cw, ch + 2, rgb(224, 172, 96), rgb(134, 92, 46));
+                    canvas.stroke_rect_hd(mx + 1, my - 2, cw, ch + 2, HD_OUTLINE);
                 }
             }
 
-            // Catwalk deck floor line
+            // Catwalk steel deck grating
             let floor_y = inner_y0 + inner_h - 3;
-            canvas.fill_rect_px(rx + 1, floor_y, rwidth - 2, 2, rgb(68, 72, 82));
+            canvas.fill_rect_hd(rx + 1, floor_y, rwidth - 2, 2, rgb(74, 80, 92));
 
-            // Hull breach visual: jagged dark crack venting starlight streaks!
+            // Hull Breach visual: jagged dark fissure venting cyan starlight streaks
             if rm.breach > 1.0 {
-                let bx = rx + rwidth - (rwidth / 4).max(3);
+                let bx = rx + rwidth - (rwidth / 4).max(6);
                 let by = inner_y0 + 3;
-                let crack_h = ((rm.breach / 100.0) * (inner_h as f32 * 0.45)).round().max(3.0) as i32;
-                canvas.thick_line_px(bx, by, bx - 3, by + crack_h, 2, rgb(10, 12, 20));
-                canvas.line_px(bx + 1, by, bx - 2, by + crack_h, rgb(138, 218, 248));
-                // Venting air streaks
-                for k in 0..3 {
-                    let phase = ((self.t * 14.0 + k as f32 * 2.7) as i32) % 8;
-                    canvas.set_px(bx + phase, by - phase / 2 - k, rgb(188, 236, 255));
+                let crack_h = ((rm.breach / 100.0) * (inner_h as f32 * 0.48)).round().max(4.0);
+                canvas.thick_line_hd(bx, by, bx - 6, by + crack_h as i32, 2, rgb(8, 10, 18));
+                canvas.aa_line_hd((bx + 1) as f32, by as f32, (bx - 5) as f32, by as f32 + crack_h, rgb(146, 232, 255), 0.95);
+                for k in 0..4 {
+                    let ph = ((self.t * 16.0 + k as f32 * 2.5) % 10.0) as i32;
+                    canvas.set_hd(bx + ph, by - ph / 2 - k, rgb(212, 246, 255));
                 }
             }
 
-            // Roaring pixel-art flames when on fire!
+            // Volumetric HD flames when on fire!
             if rm.fire > 1.0 {
-                let flame_cnt = ((rwidth / 6).clamp(2, 6)) as i32;
-                let max_fh = ((rm.fire / 100.0) * (inner_h as f32 * 0.58)).round().max(3.0) as i32;
-                for f in 0..flame_cnt {
-                    let fx = rx + 3 + f * ((rwidth - 6) / flame_cnt.max(1));
-                    let sway = ((self.t * 11.0 + f as f32 * 1.9).sin() * 2.0) as i32;
-                    let fh = (max_fh + ((self.t * 15.0 + f as f32 * 2.3).cos() * 2.0) as i32).max(2);
-                    for dy in 0..fh {
-                        let frac = dy as f32 / fh.max(1) as f32;
-                        let col = if frac < 0.35 {
-                            rgb(252, 224, 124)
-                        } else if frac < 0.72 {
-                            rgb(238, 146, 56)
-                        } else {
-                            rgb(206, 68, 56)
-                        };
-                        let w_sl = ((1.0 - frac) * 4.0).round().max(1.0) as i32;
-                        canvas.fill_rect_px(fx + sway / 2 - w_sl / 2, floor_y - 1 - dy, w_sl, 1, col);
-                    }
+                let fcnt = (rwidth / 16).clamp(2, 5);
+                let fh = ((rm.fire / 100.0) * (inner_h as f32 * 0.60)).clamp(4.0, (inner_h - 4).max(4) as f32);
+                for f in 0..fcnt {
+                    let fx = rx as f32 + 6.0 + f as f32 * ((rwidth - 12).max(4) as f32 / fcnt.max(1) as f32);
+                    let sway = (self.t * 12.0 + f as f32 * 1.9).sin() * 2.5;
+                    let tri = [(fx - 4.0, floor_y as f32), (fx + sway, floor_y as f32 - fh), (fx + 4.0, floor_y as f32)];
+                    canvas.fill_poly_grad_hd(&tri, rgb(252, 214, 96), rgb(218, 66, 48), None);
+                    canvas.radial_glow_hd(fx as i32, (floor_y as f32 - fh * 0.4) as i32, 12, 6, rgb(246, 132, 56), 0.32);
                 }
             }
 
-            // Crisp room border (golden highlight on selected compartment!)
+            // Room focus border
             let bdr = if sel {
                 self.th.gold
             } else if rm.fire > 20.0 || rm.breach > 20.0 {
                 self.th.bad
             } else {
-                rgb(94, 98, 112)
+                rgb(94, 102, 118)
             };
-            canvas.stroke_rect_px(rx, inner_y0, rwidth, inner_h, bdr);
+            canvas.stroke_rect_hd(rx, inner_y0, rwidth, inner_h, bdr);
             if sel {
-                canvas.stroke_rect_px(rx - 1, inner_y0 - 1, rwidth + 2, inner_h + 2, self.th.accent);
+                canvas.stroke_rect_hd(rx - 1, inner_y0 - 1, rwidth + 2, inner_h + 2, self.th.accent);
             }
 
-            // Room header label + key badge `[1]`..`[4]`
+            // Room header label + key badge `[1]..[4]`
             let hdr_row = (inner_y0 / 2) as usize;
             let hdr = format!("[{}] {}", i + 1, ROOM_NAMES[i]);
             canvas.put_text_centered(
-                rx.max(0) as usize,
-                rwidth.max(1) as usize,
+                (rx / 2).max(0) as usize,
+                (rwidth / 2).max(1) as usize,
                 hdr_row,
                 &hdr,
                 if sel { self.th.gold } else { self.th.text },
-                Some(room_bg),
+                Some(room_top),
                 sel,
             );
 
-            // Status tags & O2/HP pixel bars at bottom of room
-            let bar_w = (rwidth - 4).max(4);
-            let bar_x = rx + 2;
+            // HD HP & O2 bars tucked cleanly inside bottom of room
+            let bar_w = (rwidth - 8).max(8);
+            let bar_x = rx + 4;
             let o2_col = if rm.o2 < 25.0 { self.th.bad } else { self.th.accent2 };
             let hp_col = if rm.hp < 35.0 { self.th.bad } else { self.th.good };
-            draw_bar_px(canvas, bar_x, inner_y0 + inner_h - 6, bar_w, 1, rm.hp / 100.0, hp_col, hp_col, rgb(22, 26, 34));
-            draw_bar_px(canvas, bar_x, inner_y0 + inner_h - 4, bar_w, 1, rm.o2 / 100.0, o2_col, o2_col, rgb(22, 26, 34));
+            draw_bar_hd(canvas, bar_x, inner_y0 + inner_h - 6, bar_w, 1, rm.hp / 100.0, hp_col, hp_col, rgb(18, 22, 30), None);
+            draw_bar_hd(canvas, bar_x, inner_y0 + inner_h - 4, bar_w, 1, rm.o2 / 100.0, o2_col, o2_col, rgb(18, 22, 30), None);
 
-            let info_row = ((inner_y0 + inner_h + 1) / 2).min(stage.bot_row as i32 - 1) as usize;
+            // Live compartment status tag directly below hull
+            let info_row = ((inner_y0 + inner_h + 2) / 2).min(stage.bot_row as i32 - 1) as usize;
             let badge = if rm.venting {
                 "ШЛЮЗ ОТКР".to_string()
             } else if rm.fire > 1.0 {
@@ -928,8 +1307,8 @@ impl Game for CargoRustGame {
                 self.th.muted
             };
             canvas.put_text_centered(
-                rx.max(0) as usize,
-                rwidth.max(1) as usize,
+                (rx / 2).max(0) as usize,
+                (rwidth / 2).max(1) as usize,
                 info_row,
                 &badge,
                 bcol,
@@ -938,42 +1317,43 @@ impl Game for CargoRustGame {
             );
         }
 
-        // Animated Engineer Crew Sprite walking along interior catwalk!
-        let crew_x = inner_x0 + ((self.crew_pos + 0.5) * rw as f32).round() as i32;
-        let crew_y = inner_y0 + inner_h - 8;
-        let crew_scale = (inner_h as f32 / 22.0).clamp(0.75, 1.8);
+        // 4. 32-bit HD EVA Engineer Crew walking along interior catwalk (`draw_hd_worker`)!
+        let crew_hx = inner_x0 as f32 + (self.crew_pos + 0.5) * rw as f32;
+        let crew_feet_y = (inner_y0 + inner_h - 3) as f32;
+        let crew_size = (inner_h as f32 * 0.48).clamp(7.0, 14.0);
         let moving = (self.crew_pos - self.selected as f32).abs() > 0.05;
-        let sprite = if moving && ((self.t * 10.0) as i32 % 2 == 0) {
-            CREW_WALK
+        let eva_col = if self.crew_work_anim > 0.18 {
+            rgb(252, 214, 98)
         } else {
-            CREW_IDLE
+            rgb(238, 142, 62)
         };
-        let crew_pal: &[(char, Rgb)] = &[
-            ('C', rgb(118, 214, 236)),
-            ('W', rgb(246, 248, 252)),
-            ('O', rgb(236, 152, 68)),
-            ('Y', rgb(248, 214, 108)),
-            ('G', rgb(112, 122, 138)),
-        ];
-        blit_sprite_centered(
+        draw_hd_worker(
             canvas,
-            sprite,
-            crew_pal,
-            crew_x,
-            crew_y,
-            crew_scale,
-            crew_scale,
-            self.crew_facing_left,
-            Some(OUTLINE_DARK),
-            if self.crew_work_anim > 0.22 { Some(self.th.gold) } else { None },
+            crew_hx,
+            crew_feet_y,
+            crew_size,
+            if moving { self.t * 10.0 } else { self.t * 2.0 },
+            self.crew_work_anim > 0.05,
+            eva_col,
         );
+
+        // Route progress pill cleanly tucked top-left of star map
+        let route_lbl = format!(
+            " РЕЙС {}: {} → {} ({:>2.0}%) · ПВО УР.{} ",
+            self.sector,
+            STATIONS[self.from_st].name,
+            STATIONS[self.to_st].name,
+            self.progress * 100.0,
+            self.turret_dmg
+        );
+        canvas.put_pill(2, stage.top_row, &route_lbl, self.th.bg, self.th.accent2, true);
 
         self.particles.render(canvas);
         self.popups.render(canvas);
 
         // Top stats + live turn banner + bottom action buttons
         let stats = [
-            ("СЕКТОР", format!("{}", self.sector), self.th.accent2),
+            ("РЕЙС", format!("{}", self.sector), self.th.accent2),
             ("КОРПУС", format!("{:.0}/{:.0}", self.hull, self.max_hull), if self.hull < 35.0 { self.th.bad } else { self.th.good }),
             ("O2", format!("{:.0}%", self.avg_o2()), if self.avg_o2() < 30.0 { self.th.bad } else { self.th.accent2 }),
             ("КРЕДИТЫ", fmt_num(self.credits), self.th.gold),
@@ -984,7 +1364,7 @@ impl Game for CargoRustGame {
             &self.th,
             1,
             &self.status_ru,
-            if self.rooms.iter().any(|r| r.fire > 25.0 || r.breach > 25.0) {
+            if self.pirate.active || self.rooms.iter().any(|r| r.fire > 25.0 || r.breach > 25.0) {
                 self.th.bad
             } else {
                 self.th.accent
@@ -992,7 +1372,6 @@ impl Game for CargoRustGame {
         );
 
         if self.phase == Phase::Upgrade {
-            // Clean 3-card Russian Upgrade Shop modal!
             let mw = canvas.w.saturating_sub(8).clamp(54, 108);
             let mh = 13usize.min(canvas.h.saturating_sub(6));
             let x0 = (canvas.w.saturating_sub(mw)) / 2;
@@ -1016,7 +1395,7 @@ impl Game for CargoRustGame {
                 }
                 canvas.put_pill(cx + 2, cy + 1, &format!("{}", i + 1), self.th.bg, up.accent, true);
                 canvas.put_text_clipped(cx + 6, cy + 1, cw.saturating_sub(8), up.title, self.th.text, Some(cbg), true);
-                let lines = crate::games::strategy::wrap_text(up.desc, cw.saturating_sub(4));
+                let lines = wrap_text(up.desc, cw.saturating_sub(4));
                 for (li, line) in lines.iter().take(ch.saturating_sub(3)).enumerate() {
                     canvas.put_text_clipped(cx + 2, cy + 3 + li, cw.saturating_sub(4), line, self.th.muted, Some(cbg), false);
                 }
@@ -1039,13 +1418,18 @@ impl Game for CargoRustGame {
             let vent_lbl = if self.rooms[self.selected].venting {
                 "Закрыть шлюз O2"
             } else {
-                "Сброс O2 (тушит огонь)"
+                "Сброс O2"
+            };
+            let pvo_btn = if self.pirate.active {
+                ActionBtn::primary("E", "ОГОНЬ ПВО (ПИРАТ!)", self.th.bad)
+            } else {
+                ActionBtn::normal("E", "Турель ПВО", self.th.warn)
             };
             let btns = [
-                ActionBtn::normal("1-4 / ←→", "Выбрать отсек", self.th.accent2),
+                ActionBtn::normal("1-4 / ←→", "Отсек", self.th.accent2),
                 ActionBtn::primary("Space", "Тушить / Чинить", self.th.good),
-                ActionBtn::normal("X", vent_lbl, self.th.warn),
-                ActionBtn::normal("R", "Заново", self.th.muted),
+                pvo_btn,
+                ActionBtn::normal("X", vent_lbl, self.th.muted),
             ];
             draw_action_buttons(canvas, &self.th, &btns);
         }
@@ -1055,25 +1439,25 @@ impl Game for CargoRustGame {
             draw_here_marker(
                 canvas,
                 &self.th,
-                crew_x.clamp(4, canvas.w as i32 - 4) as usize,
+                (crew_hx as i32 / 2).clamp(4, (canvas.w as i32 - 4).max(4)) as usize,
                 ((hy0 - 4).max(4) / 2) as usize,
-                "ТЕХНИК",
+                "ГРУЗОВИК",
                 pulse,
             );
             draw_start_card(
                 canvas,
                 &self.th,
                 "CARGO & RUST",
-                "Доставь груз до станции, туши пожары и латай пробоины 4 отсеков!",
+                "Вози грузы между 5 станциями сектора, чини отсеки и отбивай пиратов!",
                 &[
-                    ("1-4", self.th.accent2, "Отсеки: Двигатель, Реактор, О2, Трюм"),
-                    ("▲", self.th.bad, "Пожары жгут корпус — туши [Space] или вакуумом [X]"),
-                    ("★", self.th.gold, "Долети до станции — получи кредиты и апгрейд!"),
+                    ("★", self.th.gold, "Звёздная карта: спрос планет даёт до ×1.5 кредитов!"),
+                    ("E", self.th.bad, "Пиратские рейдеры — сбивай лазерной турелью ПВО [E]!"),
+                    ("1-4", self.th.accent2, "4 отсека: Двигатель, Реактор, О2, Трюм + шлюз [X]"),
                 ],
                 &[
-                    ("1-4 / ←→", "Отправить техника в нужный отсек"),
+                    ("1-4 / ←→", "Отправить инженера в нужный отсек"),
                     ("Space / Enter", "Интенсивный ремонт, сварка и тушение"),
-                    ("X / C", "Открыть/закрыть шлюз сброса O2 (гасит огонь)"),
+                    ("E / F · X", "[E] Огонь ПВО по пиратам · [X] Сброс O2"),
                 ],
                 self.t,
             );
@@ -1085,14 +1469,14 @@ impl Game for CargoRustGame {
                 &self.cause_ru,
                 &self.tip_ru,
                 &format!(
-                    "Сектор: {}  ·  Кредиты: {}  ·  Счёт: {}  ·  Рекорд: {}",
+                    "Рейс: {}  ·  Пиратов сбито: {}  ·  Кредиты: {}  ·  Рекорд: {}",
                     self.sector,
+                    self.pirates_downed,
                     fmt_num(self.credits),
-                    fmt_num(self.score),
                     fmt_num(self.best)
                 ),
                 false,
-                Some((crew_x, crew_y)),
+                Some((crew_hx as i32 / 2, crew_feet_y as i32 - 4)),
                 self.t,
             );
         }
@@ -1103,12 +1487,11 @@ impl Game for CargoRustGame {
                 &self.th,
                 "ПРАВИЛА: CARGO & RUST",
                 &[
-                    "• Направляй инженера по 4 отсекам клавишами [1-4] или [← / →].",
-                    "• [Space] ускоряет тушение пожаров, заваривание пробоин и ремонт систем.",
-                    "• [X] открывает шлюз в отсеке: вакуум мгновенно гасит сильный пожар!",
-                    "• Не забудь закрыть шлюз [X] после тушения, чтобы восстановился кислород.",
-                    "• Двигатель [1] и Реактор [2] влияют на скорость полёта к торговой станции.",
-                    "• После каждого сектора выбирай 1 из 3 улучшений для грузовика!",
+                    "• Сверху — звёздная карта сектора: вези грузы по торговым трассам между планетами.",
+                    "• Пираты атакуют в пути — сбивай их лазерной турелью [E / F] ради наград!",
+                    "• Направляй инженера по 4 отсекам [1-4 / ←→] и жми [Space] для ремонта и тушения.",
+                    "• [X] открывает шлюз O2: вакуум мигом гасит пожар (не забудь закрыть [X]!).",
+                    "• На каждой станции покупай бесплатный апгрейд корпуса, двигателя, трюма или ПВО!",
                 ],
             );
         }

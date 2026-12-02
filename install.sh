@@ -335,27 +335,23 @@ if [ "${receipt_shown:-false}" != "true" ]; then
     printf '╰──────────────────────────────────────────────────────────────────╯\n'
 fi
 
-if [ "${restart_old_desktop:-false}" = "true" ] && [ -n "${running_pids:-}" ]; then
-    for _pid in $running_pids; do
-        kill "$_pid" 2>/dev/null || true
-    done
-    _wait=0
-    while [ "$_wait" -lt 20 ]; do
-        _still=false
-        for _pid in $running_pids; do
-            if kill -0 "$_pid" 2>/dev/null; then
-                _still=true
-            fi
-        done
-        if ! "$_still"; then break; fi
-        sleep 0.1
-        _wait=$((_wait + 1))
-    done
-fi
-
 if "$launch_desktop" && "$desktop_installed"; then
     if [ "$os" = "darwin" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-        nohup "$bin/srv-desktop" </dev/null >/dev/null 2>&1 &
+        if [ "${restart_old_desktop:-false}" = "true" ] && [ -n "${running_pids:-}" ]; then
+            # Run detached in a new session so killing the old srv-desktop never aborts relaunch (even if run inside SRV Desktop!)
+            _relaunch_cmd="trap '' HUP; sleep 0.25; for _p in $running_pids; do kill \"\$_p\" 2>/dev/null || true; done; _w=0; while [ \"\$_w\" -lt 25 ]; do _s=0; for _p in $running_pids; do kill -0 \"\$_p\" 2>/dev/null && _s=1; done; [ \"\$_s\" = 0 ] && break; sleep 0.1; _w=\$((_w + 1)); done; exec \"$bin/srv-desktop\" </dev/null >/dev/null 2>&1"
+            if command -v setsid >/dev/null 2>&1; then
+                setsid sh -c "$_relaunch_cmd" </dev/null >/dev/null 2>&1 &
+            else
+                nohup sh -c "$_relaunch_cmd" </dev/null >/dev/null 2>&1 &
+            fi
+        else
+            if command -v setsid >/dev/null 2>&1; then
+                setsid "$bin/srv-desktop" </dev/null >/dev/null 2>&1 &
+            else
+                nohup "$bin/srv-desktop" </dev/null >/dev/null 2>&1 &
+            fi
+        fi
     else
         printf '  ◈ Тема сохранена (%s). GUI-дисплей не найден — запусти srv-desktop на рабочем столе.\n' "${chosen_theme:-dark-modern}"
     fi

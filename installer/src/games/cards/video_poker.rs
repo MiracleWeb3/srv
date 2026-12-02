@@ -3,15 +3,16 @@
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::kits::{pick_card_size, standard_deck, Card, Suit};
+use crate::engine::kits::{draw_chip_stack_px, pick_card_size, standard_deck, Card, Suit};
 use crate::engine::sprite::ParticlePool;
 use crate::engine::ui::{
     draw_action_buttons, draw_help_card, draw_start_card, draw_top_stats, fmt_num, ActionBtn,
 };
-use crate::engine::{lerp_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
+use crate::engine::{lerp_rgb, rgb, scale_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::cards::{
-    card_row_layout, clamp_bet_to_bank, draw_anim_card, draw_felt_backdrop, draw_result_banner,
-    eval_5, play_bottom_row, step_bet, AnimCard, FeltStyle, PokerCat,
+    card_row_layout, card_row_span, clamp_bet_to_bank, draw_anim_card, draw_beveled_box_hd,
+    draw_felt_backdrop, draw_hand_glow, draw_result_banner, eval_5, play_bottom_row, step_bet,
+    AnimCard, FeltStyle, PokerCat,
 };
 use crate::term::Key;
 
@@ -303,15 +304,32 @@ impl Game for VideoPokerGame {
         draw_top_stats(canvas, th, "♣ VIDEO POKER 9/6", &stats, None);
 
         let active_pay = self.current_pay_idx();
+        let pulse = 0.72 + 0.28 * (self.t * 4.5).sin().abs();
 
-        // --- CLEAN HORIZONTAL RUSSIAN PAYTABLE (2 compact rows, highlights winning hand!) ---
+        // --- GLOWING 32-BIT CASINO PAYTABLE MATRIX (highlights LIVE winning hand + exact ₽ payout!) ---
         let pt_r = 2usize;
-        let pt_w = canvas.w.saturating_sub(6).min(136);
+        let pt_w = canvas.w.saturating_sub(10).min(156);
         let pt_x = canvas.w.saturating_sub(pt_w) / 2;
-        let pt_h = if canvas.h >= 26 { 4 } else { 2 };
-        let pt_bg = lerp_rgb(th.bg2, th.panel, 0.80);
-        if pt_h == 4 {
-            canvas.draw_panel(pt_x, pt_r, pt_w, 4, pt_bg, th.border, None, false);
+        let pt_h = if canvas.h >= 28 { 5 } else if canvas.h >= 24 { 4 } else { 2 };
+        let pt_bg = rgb(18, 22, 34);
+        if pt_h >= 4 {
+            let bdr = if active_pay.is_some() { th.gold } else { rgb(98, 108, 138) };
+            draw_beveled_box_hd(
+                canvas,
+                (pt_x * 2) as i32,
+                (pt_r * 2) as i32,
+                (pt_w * 2) as i32,
+                (pt_h * 2) as i32,
+                rgb(26, 32, 48),
+                rgb(13, 16, 26),
+                bdr,
+                scale_rgb(bdr, 0.45),
+                if active_pay.is_some() { Some(th.gold) } else { None },
+            );
+            if pt_h >= 5 {
+                let hdr = format!("ТАБЛИЦА ВЫПЛАТ 9/6 · ПРИ СТАВКЕ {} ₽", fmt_num(self.bet));
+                canvas.put_text_centered(pt_x + 2, pt_w.saturating_sub(4), pt_r, &hdr, th.gold, None, true);
+            }
         } else {
             canvas.fill_cell_rect(pt_x, pt_r, pt_w, 2, pt_bg);
         }
@@ -319,14 +337,22 @@ impl Game for VideoPokerGame {
         let row1 = &PAYTABLE[0..5];
         let row2 = &PAYTABLE[5..9];
         let inner_w = pt_w.saturating_sub(4);
+        let show_rubles = inner_w >= 108;
         let draw_pt_row = |canvas: &mut PixelCanvas, r: usize, items: &[(&str, i64)], base_idx: usize| {
             let col_w = inner_w / items.len();
             for (k, &(name, mult)) in items.iter().enumerate() {
                 let idx = base_idx + k;
                 let lit = active_pay == Some(idx);
                 let cx = pt_x + 2 + k * col_w;
-                let s = format!("{} ×{}", name, mult);
+                let s = if show_rubles {
+                    format!("{} ×{} ({}₽)", name, mult, fmt_num(self.bet * mult))
+                } else {
+                    format!("{} ×{}", name, mult)
+                };
                 if lit {
+                    let hcx = ((cx * 2) + col_w) as i32;
+                    let hcy = (r * 2 + 1) as i32;
+                    canvas.radial_glow_hd(hcx, hcy, (col_w as i32).max(16), 4, th.gold, 0.34 * pulse);
                     if col_w >= s.chars().count() + 2 {
                         let bx = cx + col_w.saturating_sub(s.chars().count() + 2) / 2;
                         canvas.put_pill(bx, r, &s, th.bg, th.gold, true);
@@ -334,26 +360,63 @@ impl Game for VideoPokerGame {
                         canvas.put_text_centered(cx, col_w, r, &s, th.bg, Some(th.gold), true);
                     }
                 } else {
-                    canvas.put_text_centered(cx, col_w, r, &s, if idx <= 2 { th.accent } else { th.muted }, Some(pt_bg), false);
+                    let col = if idx <= 2 {
+                        rgb(246, 206, 108)
+                    } else if idx <= 5 {
+                        rgb(142, 214, 246)
+                    } else {
+                        th.muted
+                    };
+                    canvas.put_text_centered(cx, col_w, r, &s, col, None, idx == 0);
                 }
             }
         };
-        let r1 = if pt_h == 4 { pt_r + 1 } else { pt_r };
+        let r1 = if pt_h >= 5 { pt_r + 2 } else if pt_h == 4 { pt_r + 1 } else { pt_r };
         let r2 = r1 + 1;
         draw_pt_row(canvas, r1, row1, 0);
         draw_pt_row(canvas, r2, row2, 5);
 
+        // Live current hand badge right below paytable!
+        let live_r = pt_r + pt_h + 1;
+        if canvas.h >= 26 && self.phase != Phase::Result {
+            let (live_msg, live_col, live_bg) = if let Some(idx) = active_pay {
+                let (name, mult) = PAYTABLE[idx];
+                (
+                    format!(" ★ ТЕКУЩАЯ РУКА: {} (×{} → {} ₽) ", name, mult, fmt_num(self.bet * mult)),
+                    th.bg,
+                    th.gold,
+                )
+            } else {
+                let held_cnt = self.held.iter().filter(|&&b| b).count();
+                (
+                    format!(
+                        " УДЕРЖАНО: {} / 5 · Отметь нужные карты [1-5 / ↑] и жми [Space] ",
+                        held_cnt
+                    ),
+                    th.accent2,
+                    lerp_rgb(th.panel, th.bg, 0.30),
+                )
+            };
+            let lx = canvas.w.saturating_sub(live_msg.chars().count() + 2) / 2;
+            canvas.put_pill(lx, live_r, &live_msg, live_col, live_bg, true);
+        }
+
         // --- 5 GIANT CARDS ACROSS THE FULL SCREEN ---
         let bot_y = play_bottom_row(canvas.h);
-        let cards_top = pt_r + pt_h + 2;
+        let cards_top = live_r + 2;
         let avail_h = bot_y.saturating_sub(cards_top + 4).max(5);
-        let avail_w = canvas.w.saturating_sub(8);
+        let avail_w = canvas.w.saturating_sub(10);
         let (cw, ch) = pick_card_size(avail_w, avail_h, 5);
-        let gap = if cw >= 15 { 4 } else if cw >= 11 { 2 } else { 1 };
-        let (start_x, step_x) = card_row_layout(4, avail_w, cw, gap, 5);
+        let gap = if cw >= 15 { 4 } else if cw >= 11 { 3 } else { 1 };
+        let (start_x, step_x) = card_row_layout(5, avail_w, cw, gap, 5);
         let base_card_r = cards_top + avail_h.saturating_sub(ch) / 2 + 1;
         let shoe_col = canvas.w.saturating_sub(cw + 4);
         let shoe_row = pt_r + pt_h + 1;
+
+        if active_pay.is_some() {
+            let span = card_row_span(5, cw, step_x);
+            draw_hand_glow(canvas, start_x, base_card_r, span, ch, th.gold, 0.22 * pulse);
+        }
 
         for i in 0..5 {
             let cx = start_x + i * step_x;
@@ -368,24 +431,38 @@ impl Game for VideoPokerGame {
                 None
             };
 
+            if self.held[i] {
+                canvas.radial_glow_hd(((cx * 2) + cw) as i32, ((cr * 2) + ch) as i32, cw as i32 + 5, ch as i32 + 3, th.gold, 0.22);
+            }
             draw_anim_card(canvas, cx, cr, shoe_col, shoe_row, cw, ch, self.cards[i], hi);
 
-            // Clean golden ОСТАВИТЬ badge above held card
+            // Crisp golden УДЕРЖАТЬ badge above held card!
             if self.held[i] && cr >= 2 {
-                let badge = "ОСТАВИТЬ";
+                let badge = if cw >= 11 { "УДЕРЖАТЬ" } else { "ДЕРЖ." };
                 let bx = cx + cw.saturating_sub(badge.chars().count() + 2) / 2;
                 canvas.put_pill(bx, cr - 1, badge, th.bg, th.gold, true);
             } else if is_cur && cr >= 2 {
                 canvas.put_char(cx + cw / 2, cr - 1, '▼', th.accent2, None, true);
             }
 
-            // Keycap number [1..5] neatly below card during Hold phase
+            // Keycap number [1..5] neatly below card
             let num_r = base_card_r + ch;
             if num_r < bot_y {
                 let tag = format!("[{}]", i + 1);
                 let col = if is_cur { th.accent2 } else if self.held[i] { th.gold } else { th.muted };
                 canvas.put_text_centered(cx, cw, num_r, &tag, col, None, is_cur || self.held[i]);
             }
+        }
+
+        // Subtle 3D bet chip stack on the left margin when wide
+        if start_x >= 18 && canvas.h >= 30 {
+            draw_chip_stack_px(
+                canvas,
+                (start_x / 2).max(6) as i32,
+                ((base_card_r + ch / 2) * 2) as i32,
+                self.bet,
+                &format!("{} ₽", fmt_num(self.bet)),
+            );
         }
 
         // Result banner cleanly positioned below cards
@@ -399,7 +476,7 @@ impl Game for VideoPokerGame {
         match self.phase {
             Phase::Hold => {
                 let btns = [
-                    ActionBtn::normal("1-5 / ↑", "ОСТАВИТЬ КАРТУ", th.gold),
+                    ActionBtn::normal("1-5 / ↑", "УДЕРЖАТЬ КАРТУ", th.gold),
                     ActionBtn::normal("←/→", "ВЫБОР КАРТЫ", th.accent2),
                     ActionBtn::primary("Space", "ЗАМЕНИТЬ ОСТАЛЬНЫЕ", th.good),
                 ];
@@ -429,7 +506,7 @@ impl Game for VideoPokerGame {
                         ("HOLD", th.accent2, "Отмеченные карты приподнимаются и сохраняются при обмене"),
                     ],
                     &[
-                        ("1-5 / ↑", "Отметить карту (ОСТАВИТЬ)"),
+                        ("1-5 / ↑", "Отметить карту (УДЕРЖАТЬ)"),
                         ("← / →", "Перемещать курсор / Менять ставку"),
                         ("Space", "Заменить невыбранные / Новая раздача"),
                     ],

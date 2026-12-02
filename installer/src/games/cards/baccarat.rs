@@ -8,10 +8,11 @@ use crate::engine::sprite::ParticlePool;
 use crate::engine::ui::{
     draw_action_buttons, draw_help_card, draw_start_card, draw_top_stats, fmt_num, ActionBtn,
 };
-use crate::engine::{lerp_rgb, rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
+use crate::engine::{lerp_rgb, rgb, scale_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::cards::{
-    card_row_layout, clamp_bet_to_bank, draw_anim_card, draw_card_slot, draw_felt_backdrop,
-    draw_result_banner, draw_shoe, felt_colors, play_bottom_row, step_bet, AnimCard, FeltStyle,
+    card_row_layout, card_row_span, clamp_bet_to_bank, draw_anim_card, draw_beveled_box_hd,
+    draw_card_slot, draw_felt_backdrop, draw_hand_glow, draw_result_banner, draw_shoe,
+    felt_colors, play_bottom_row, step_bet, AnimCard, FeltStyle,
 };
 use crate::term::Key;
 
@@ -106,7 +107,16 @@ impl BaccaratGame {
             bankroll: 1000,
             bet: 100,
             best_bank: 1000,
-            history: vec![BetSide::Player, BetSide::Banker, BetSide::Player],
+            history: vec![
+                BetSide::Player,
+                BetSide::Banker,
+                BetSide::Banker,
+                BetSide::Player,
+                BetSide::Tie,
+                BetSide::Player,
+                BetSide::Banker,
+                BetSide::Player,
+            ],
             banner_title: String::new(),
             banner_sub: String::new(),
             banner_col: th.gold,
@@ -189,7 +199,7 @@ impl BaccaratGame {
         };
 
         self.history.push(winner);
-        if self.history.len() > 18 {
+        if self.history.len() > 36 {
             self.history.remove(0);
         }
 
@@ -388,82 +398,254 @@ impl Game for BaccaratGame {
         draw_top_stats(canvas, th, "♦ BACCARAT VIP", &stats, None);
         draw_shoe(canvas, th, self.shoe.len());
 
-        // Clean Bead-Road History Strip right below top bar
-        let hist_r = 2usize;
-        if !self.history.is_empty() && canvas.w >= 60 {
-            let lbl = "ИСТОРИЯ:";
-            let total_w = lbl.chars().count() + 1 + self.history.len() * 4;
-            let mut hx = canvas.w.saturating_sub(total_w) / 2;
-            canvas.put_text(hx, hist_r, lbl, th.muted, None, false);
-            hx += lbl.chars().count() + 2;
-            for &h in &self.history {
-                let (ch, col) = match h {
-                    BetSide::Player => ("И", rgb(82, 162, 232)),
-                    BetSide::Banker => ("Б", rgb(216, 86, 98)),
-                    BetSide::Tie => ("Н", th.gold),
-                };
-                if hx + 4 < canvas.w {
-                    let used = canvas.put_pill(hx, hist_r, ch, th.bg, col, true);
-                    hx += used + 1;
+        let p_col = rgb(92, 188, 246);
+        let b_col = rgb(236, 92, 108);
+        let t_col = rgb(248, 210, 92);
+
+        // --- BIG 3D BEAD ROAD / BIG ROAD HISTORY BOARD (with Phong `fill_sphere_hd` beads!) ---
+        let p_cnt = self.history.iter().filter(|&&h| h == BetSide::Player).count();
+        let b_cnt = self.history.iter().filter(|&&h| h == BetSide::Banker).count();
+        let t_cnt = self.history.iter().filter(|&&h| h == BetSide::Tie).count();
+
+        let big_road_mode = canvas.h >= 34 && canvas.w >= 96;
+        let top_y: usize;
+        if big_road_mode {
+            let bw = (canvas.w.saturating_sub(34)).clamp(58, 128);
+            let bh = 7usize; // 14 HD rows -> header + 3 rows of 3D spheres
+            let bx = canvas.w.saturating_sub(bw) / 2;
+            let by = 2usize;
+
+            let bhx = (bx * 2) as i32;
+            let bhy = (by * 2) as i32;
+            let bhw = (bw * 2) as i32;
+            let bhh = (bh * 2) as i32;
+            draw_beveled_box_hd(
+                canvas,
+                bhx,
+                bhy,
+                bhw,
+                bhh,
+                rgb(16, 26, 24),
+                rgb(9, 15, 14),
+                rgb(192, 162, 88),
+                rgb(54, 46, 28),
+                None,
+            );
+            // Header tally inside Bead Road board
+            let hdr = format!(
+                "ТАБЛО ДОРОГ (BEAD + BIG ROAD)   ● ИГРОК: {}   ● БАНКИР: {}   ● НИЧЬЯ: {}",
+                p_cnt, b_cnt, t_cnt
+            );
+            canvas.put_text_centered(bx + 2, bw - 4, by, &hdr, th.gold, None, true);
+
+            // Split board into left Bead Road (grid of 3 rows) and right Big Road (streak columns)
+            let split_x = bhx + bhw / 2;
+            canvas.fill_rect_hd(split_x, bhy + 3, 1, bhh - 5, rgb(64, 86, 76));
+
+            let grid_y0 = bhy + 4;
+            let bead_cols = (((split_x - bhx - 8) / 8) as usize).clamp(4, 14);
+            let bead_rows = 3usize;
+            // Subtle Bead Road grid cells
+            for r in 0..bead_rows {
+                for c in 0..bead_cols {
+                    let gx = bhx + 4 + (c as i32) * 8;
+                    let gy = grid_y0 + (r as i32) * 3;
+                    canvas.stroke_rect_hd(gx, gy, 8, 3, rgb(28, 44, 40));
                 }
             }
+            let max_beads = bead_cols * bead_rows;
+            let start_i = self.history.len().saturating_sub(max_beads);
+            for (idx, &side) in self.history[start_i..].iter().enumerate() {
+                let col = idx / bead_rows;
+                let row = idx % bead_rows;
+                let cx = bhx + 8 + (col as i32) * 8;
+                let cy = grid_y0 + 1 + (row as i32) * 3;
+                let (base, spec, rim) = match side {
+                    BetSide::Player => (p_col, rgb(230, 248, 255), rgb(34, 84, 148)),
+                    BetSide::Banker => (b_col, rgb(255, 224, 228), rgb(138, 32, 46)),
+                    BetSide::Tie => (t_col, rgb(255, 252, 214), rgb(164, 114, 30)),
+                };
+                canvas.fill_sphere_hd(cx, cy, 1.35, base, spec, rim, None);
+            }
+
+            // Right half: Authentic Big Road streak columns!
+            let br_x0 = split_x + 4;
+            let br_cols = (((bhx + bhw - br_x0 - 4) / 8) as usize).clamp(4, 14);
+            for r in 0..bead_rows {
+                for c in 0..br_cols {
+                    let gx = br_x0 + (c as i32) * 8;
+                    let gy = grid_y0 + (r as i32) * 3;
+                    canvas.stroke_rect_hd(gx, gy, 8, 3, rgb(28, 44, 40));
+                }
+            }
+            let mut streak_cols: Vec<(BetSide, usize, bool)> = Vec::new(); // (side, count, had_tie)
+            for &h in &self.history {
+                match h {
+                    BetSide::Tie => {
+                        if let Some(last) = streak_cols.last_mut() {
+                            last.2 = true;
+                        }
+                    }
+                    side => {
+                        if let Some(last) = streak_cols.last_mut() {
+                            if last.0 == side {
+                                last.1 += 1;
+                                continue;
+                            }
+                        }
+                        streak_cols.push((side, 1, false));
+                    }
+                }
+            }
+            let s_start = streak_cols.len().saturating_sub(br_cols);
+            for (ci, &(side, cnt, had_tie)) in streak_cols[s_start..].iter().enumerate() {
+                let (base, spec, rim) = match side {
+                    BetSide::Player => (p_col, rgb(230, 248, 255), rgb(34, 84, 148)),
+                    _ => (b_col, rgb(255, 224, 228), rgb(138, 32, 46)),
+                };
+                for k in 0..cnt.min(bead_rows) {
+                    let cx = br_x0 + 4 + (ci as i32) * 8;
+                    let cy = grid_y0 + 1 + (k as i32) * 3;
+                    canvas.fill_sphere_hd(cx, cy, 1.35, base, spec, rim, None);
+                    if had_tie && k + 1 == cnt.min(bead_rows) {
+                        canvas.set_hd(cx, cy, t_col);
+                        canvas.set_hd(cx + 1, cy, t_col);
+                    }
+                }
+            }
+
+            top_y = by + bh + 1;
+        } else {
+            // Compact HD Bead Road strip with 3D mini spheres on smaller terminals
+            let hist_r = 2usize;
+            if !self.history.is_empty() && canvas.w >= 58 {
+                let lbl = format!("ДОРОГА (И:{} Б:{} Н:{}):", p_cnt, b_cnt, t_cnt);
+                let max_show = ((canvas.w.saturating_sub(lbl.chars().count() + 8)) / 3).min(self.history.len());
+                let total_w = lbl.chars().count() + 2 + max_show * 3;
+                let hx0 = canvas.w.saturating_sub(total_w) / 2;
+                canvas.put_text(hx0, hist_r, &lbl, th.muted, None, false);
+                let start_i = self.history.len().saturating_sub(max_show);
+                let cy = (hist_r * 2 + 1) as i32;
+                for (i, &side) in self.history[start_i..].iter().enumerate() {
+                    let cx = ((hx0 + lbl.chars().count() + 2 + i * 3) * 2 + 1) as i32;
+                    let (base, spec, rim) = match side {
+                        BetSide::Player => (p_col, rgb(230, 248, 255), rgb(34, 84, 148)),
+                        BetSide::Banker => (b_col, rgb(255, 224, 228), rgb(138, 32, 46)),
+                        BetSide::Tie => (t_col, rgb(255, 252, 214), rgb(164, 114, 30)),
+                    };
+                    canvas.fill_sphere_hd(cx, cy, 1.15, base, spec, rim, None);
+                }
+            }
+            top_y = 4usize;
         }
 
-        let top_y = 4usize;
         let bot_y = play_bottom_row(canvas.h);
         let avail_h = bot_y.saturating_sub(top_y);
-        let half_w = (canvas.w.saturating_sub(8)) / 2;
+        let half_w = (canvas.w.saturating_sub(10)) / 2;
         let shoe_col = canvas.w.saturating_sub(14);
         let shoe_row = 3usize;
 
-        // Reserve 5 rows at bottom of felt for the 3 clean betting boxes (ИГРОК / НИЧЬЯ / БАНКИР)
-        let bet_box_h = if avail_h >= 24 { 5 } else { 3 };
+        // Reserve 5 rows at bottom of felt for the 3 clean betting boxes (ИГРОК / БАНКИР / НИЧЬЯ)
+        let bet_box_h = if avail_h >= 22 { 5 } else { 3 };
         let cards_zone_h = avail_h.saturating_sub(bet_box_h + 6).max(6);
-        let (cw, ch) = pick_card_size(half_w.saturating_sub(4), cards_zone_h, 3);
-        let gap = if cw >= 15 { 2 } else { 1 };
+        let (cw, ch) = pick_card_size(half_w.saturating_sub(6), cards_zone_h, 3);
+        let gap = if cw >= 15 { 3 } else if cw >= 11 { 2 } else { 1 };
 
         let card_r = top_y + 2;
         let p_tot = bac_total(&self.player_cards);
         let b_tot = bac_total(&self.banker_cards);
-        let p_col = rgb(104, 194, 242);
-        let b_col = rgb(232, 108, 118);
+        let p_nat = self.player_cards.len() == 2 && p_tot >= 8;
+        let b_nat = self.banker_cards.len() == 2 && b_tot >= 8;
+        let p_wins = self.phase == Phase::Ready && p_tot > b_tot;
+        let b_wins = self.phase == Phase::Ready && b_tot > p_tot;
+
+        let mid_x = canvas.w / 2;
+        let p_x0 = 5usize;
+        let b_x0 = mid_x + 2;
+        let b_w = canvas.w.saturating_sub(b_x0 + 5);
+
+        // --- GLOWING ИГРОК (SAPPHIRE) vs БАНКИР (CRIMSON) TABLE ZONES ---
+        let zone_hy = (top_y * 2) as i32 - 1;
+        let zone_hh = ((ch + 3) * 2) as i32;
+        let pulse = 0.78 + 0.22 * (self.t * 4.0).sin().abs();
+
+        // Player zone spotlight & beveled zone frame
+        let p_hx = (p_x0 * 2) as i32;
+        let p_hw = ((half_w * 2) as i32 - 2).max(0);
+        let p_glow = if p_wins { 0.30 * pulse } else if self.selected_side == BetSide::Player { 0.16 } else { 0.09 };
+        if p_hw >= 8 && zone_hh >= 6 {
+            canvas.radial_glow_hd(p_hx + p_hw / 2, zone_hy + zone_hh / 2, p_hw / 2, zone_hh / 2 + 4, p_col, p_glow);
+            canvas.stroke_rect_hd(
+                p_hx,
+                zone_hy,
+                p_hw,
+                zone_hh,
+                if p_wins { p_col } else { scale_rgb(p_col, 0.45) },
+            );
+        }
+
+        // Banker zone spotlight & beveled zone frame
+        let b_hx = (b_x0 * 2) as i32;
+        let b_hw = (b_w * 2) as i32;
+        let b_glow = if b_wins { 0.30 * pulse } else if self.selected_side == BetSide::Banker { 0.16 } else { 0.09 };
+        if b_hw >= 8 && zone_hh >= 6 {
+            canvas.radial_glow_hd(b_hx + b_hw / 2, zone_hy + zone_hh / 2, b_hw / 2, zone_hh / 2 + 4, b_col, b_glow);
+            canvas.stroke_rect_hd(
+                b_hx,
+                zone_hy,
+                b_hw,
+                zone_hh,
+                if b_wins { b_col } else { scale_rgb(b_col, 0.45) },
+            );
+        }
 
         // --- LEFT HALF: PLAYER ---
-        let p_x0 = 4usize;
-        let p_badge = format!(" ИГРОК  ·  {} ", p_tot);
+        let p_badge = if p_nat {
+            format!(" ★ ИГРОК · {} (НАТУРАЛЬНАЯ!) ", p_tot)
+        } else {
+            format!(" ИГРОК  ·  {} ", p_tot)
+        };
         let p_bx = p_x0 + half_w.saturating_sub(p_badge.chars().count() + 2) / 2;
-        canvas.put_pill(p_bx, top_y, &p_badge, p_col, lerp_rgb(th.panel, p_col, 0.16), true);
+        canvas.put_pill(p_bx, top_y, &p_badge, p_col, lerp_rgb(th.panel, p_col, if p_wins { 0.30 } else { 0.16 }), true);
 
         let (ps, pstep) = card_row_layout(p_x0, half_w, cw, gap, self.player_cards.len().max(2));
+        if p_wins {
+            draw_hand_glow(canvas, ps, card_r, card_row_span(self.player_cards.len(), cw, pstep), ch, p_col, 0.24);
+        }
         for i in 0..self.player_cards.len().max(2) {
             if let Some(&ac) = self.player_cards.get(i) {
-                let hi = if self.phase == Phase::Ready && p_tot > b_tot { Some(p_col) } else { None };
+                let hi = if p_wins { Some(p_col) } else { None };
                 draw_anim_card(canvas, ps + i * pstep, card_r, shoe_col, shoe_row, cw, ch, ac, hi);
             } else {
-                draw_card_slot(canvas, ps + i * pstep, card_r, cw, ch, th.border, lerp_rgb(felt_e, felt_c, 0.3), "");
+                draw_card_slot(canvas, ps + i * pstep, card_r, cw, ch, scale_rgb(p_col, 0.55), lerp_rgb(felt_e, felt_c, 0.3), "");
             }
         }
 
-        // Subtle center divider line
-        let mid_x = canvas.w / 2;
+        // Crisp gilded VS emblem on center divider
         for r in top_y..(card_r + ch) {
-            canvas.put_char(mid_x, r, '│', lerp_rgb(felt_c, th.border, 0.45), None, false);
+            canvas.put_char(mid_x, r, '│', lerp_rgb(felt_c, th.gold, 0.35), None, false);
         }
+        canvas.put_pill(mid_x.saturating_sub(2), card_r + ch / 2, "VS", th.bg, th.gold, true);
 
         // --- RIGHT HALF: BANKER ---
-        let b_x0 = mid_x + 2;
-        let b_w = canvas.w.saturating_sub(b_x0 + 4);
-        let b_badge = format!(" БАНКИР  ·  {} ", b_tot);
+        let b_badge = if b_nat {
+            format!(" ★ БАНКИР · {} (НАТУРАЛЬНАЯ!) ", b_tot)
+        } else {
+            format!(" БАНКИР  ·  {} ", b_tot)
+        };
         let b_bx = b_x0 + b_w.saturating_sub(b_badge.chars().count() + 2) / 2;
-        canvas.put_pill(b_bx, top_y, &b_badge, b_col, lerp_rgb(th.panel, b_col, 0.16), true);
+        canvas.put_pill(b_bx, top_y, &b_badge, b_col, lerp_rgb(th.panel, b_col, if b_wins { 0.30 } else { 0.16 }), true);
 
         let (bs, bstep) = card_row_layout(b_x0, b_w, cw, gap, self.banker_cards.len().max(2));
+        if b_wins {
+            draw_hand_glow(canvas, bs, card_r, card_row_span(self.banker_cards.len(), cw, bstep), ch, b_col, 0.24);
+        }
         for i in 0..self.banker_cards.len().max(2) {
             if let Some(&ac) = self.banker_cards.get(i) {
-                let hi = if self.phase == Phase::Ready && b_tot > p_tot { Some(b_col) } else { None };
+                let hi = if b_wins { Some(b_col) } else { None };
                 draw_anim_card(canvas, bs + i * bstep, card_r, shoe_col, shoe_row, cw, ch, ac, hi);
             } else {
-                draw_card_slot(canvas, bs + i * bstep, card_r, cw, ch, th.border, lerp_rgb(felt_e, felt_c, 0.3), "");
+                draw_card_slot(canvas, bs + i * bstep, card_r, cw, ch, scale_rgb(b_col, 0.55), lerp_rgb(felt_e, felt_c, 0.3), "");
             }
         }
 
@@ -475,7 +657,7 @@ impl Game for BaccaratGame {
         }
 
         // --- 3 BIG BETTING BOXES (ИГРОК / БАНКИР / НИЧЬЯ) ---
-        let box_w = ((canvas.w.saturating_sub(10)) / 3).clamp(14, 42);
+        let box_w = ((canvas.w.saturating_sub(12)) / 3).clamp(14, 42);
         let total_bw = box_w * 3 + 4;
         let start_bx = canvas.w.saturating_sub(total_bw) / 2;
         let options = [
@@ -486,9 +668,10 @@ impl Game for BaccaratGame {
         for (idx, &(side, title, odds, col)) in options.iter().enumerate() {
             let bx = start_bx + idx * (box_w + 2);
             let sel = self.selected_side == side;
-            let bg = if sel { lerp_rgb(th.panel, col, 0.22) } else { lerp_rgb(th.bg2, th.panel, 0.65) };
+            let bg = if sel { lerp_rgb(th.panel, col, 0.24) } else { lerp_rgb(th.bg2, th.panel, 0.65) };
             let bdr = if sel { th.gold } else { th.border };
             if sel {
+                canvas.radial_glow_hd(((bx * 2) + box_w) as i32, ((boxes_r * 2) + bet_box_h) as i32, box_w as i32, bet_box_h as i32 + 2, col, 0.18);
                 canvas.draw_focus_panel(bx, boxes_r, box_w, bet_box_h, bg, bdr);
             } else {
                 canvas.draw_panel(bx, boxes_r, box_w, bet_box_h, bg, bdr, None, false);

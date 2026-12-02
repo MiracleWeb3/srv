@@ -86,7 +86,7 @@ jobs:
       - name: Install musl and ARM64 cross-linkers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Build and benchmark Pure-Rust srv-installer binaries
         run: |
           mkdir -p dist

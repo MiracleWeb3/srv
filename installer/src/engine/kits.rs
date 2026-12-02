@@ -116,8 +116,9 @@ pub fn pick_card_size(avail_w: usize, avail_h: usize, max_cards_in_row: usize) -
     }
 }
 
-/// Draws a clean, ultra-readable, eye-friendly warm-ivory playing card with crisp drop shadow,
-/// bold corner rank+suit, and clean centered pixel-art emblem (ZERO noisy ASCII clutter!).
+/// Draws a luxury 32-bit/64-bit HD playing card in `2×2` Quadrant space (`540×130` at `270×65`),
+/// with soft drop shadow, subtle ivory linen sheen, crisp beveled border, sculpted HD suit pips,
+/// and jeweled gold court crowns (J/Q/K).
 pub fn draw_card(
     canvas: &mut PixelCanvas,
     col: usize,
@@ -131,173 +132,215 @@ pub fn draw_card(
     if cw < 5 || ch < 3 || col >= canvas.w || row >= canvas.h {
         return;
     }
-    let px = col as i32;
-    let py = (row * 2) as i32;
-    let pw = cw as i32;
-    let ph = (ch * 2) as i32;
+    let hx = (col * 2) as i32;
+    let hy = (row * 2) as i32;
+    let hw = (cw * 2) as i32;
+    let hh = (ch * 2) as i32;
 
-    // Soft grounded shadow underneath card
-    let shadow_col = rgb(8, 12, 11);
-    canvas.fill_rect_px(px + 1, py + 2, pw, ph, shadow_col);
+    // Soft layered drop shadow underneath card
+    canvas.fill_rect_alpha_hd(hx + 3, hy + 2, hw, hh, rgb(6, 9, 10), 0.72);
+    canvas.fill_rect_alpha_hd(hx + 4, hy + 3, hw, hh, rgb(4, 6, 8), 0.38);
 
     if face_down {
-        let back_bg = rgb(28, 44, 78);
-        let back_in = rgb(38, 60, 104);
-        let trim = highlight.unwrap_or(rgb(132, 168, 224));
-        canvas.fill_rect_px(px, py, pw, ph, back_bg);
-        canvas.stroke_rect_px(px, py, pw, ph, trim);
-        if pw >= 9 && ph >= 10 {
-            canvas.fill_rect_px(px + 2, py + 2, pw - 4, ph - 4, back_in);
-            canvas.stroke_rect_px(px + 2, py + 2, pw - 4, ph - 4, rgb(212, 184, 112));
-            // Subtle centered geometric diamond emblem
-            let cx = px + pw / 2;
-            let cy = py + ph / 2;
-            let rad = (pw.min(ph) / 4).clamp(2, 5);
-            for dy in -rad..=rad {
-                let dx = rad - dy.abs();
-                canvas.fill_rect_px(cx - dx, cy + dy, dx * 2 + 1, 1, rgb(228, 198, 118));
-            }
-            if rad >= 3 {
-                for dy in -(rad - 2)..=(rad - 2) {
-                    let dx = (rad - 2) - dy.abs();
-                    canvas.fill_rect_px(cx - dx, cy + dy, dx * 2 + 1, 1, back_bg);
-                }
+        let back_top = rgb(34, 56, 98);
+        let back_bot = rgb(20, 34, 64);
+        let back_in = rgb(44, 70, 122);
+        let gold = rgb(228, 196, 114);
+        let trim = highlight.unwrap_or(rgb(148, 182, 232));
+        canvas.fill_rect_grad_v_hd(hx, hy, hw, hh, back_top, back_bot);
+        canvas.stroke_rect_hd(hx, hy, hw, hh, trim);
+        if hw >= 14 && hh >= 10 {
+            canvas.fill_rect_grad_v_hd(hx + 3, hy + 2, hw - 6, hh - 4, back_in, back_bot);
+            canvas.stroke_rect_hd(hx + 3, hy + 2, hw - 6, hh - 4, gold);
+            canvas.stroke_rect_hd(hx + 5, hy + 3, hw - 10, hh - 6, scale_rgb(gold, 0.55));
+            // Ornate gilded diamond filigree emblem
+            let hcx = hx + hw / 2;
+            let hcy = hy + hh / 2;
+            let ry = (hh / 4).clamp(2, 6) as f32;
+            let rx = ry * 1.9;
+            let outer = [
+                (hcx as f32, hcy as f32 - ry),
+                (hcx as f32 + rx, hcy as f32),
+                (hcx as f32, hcy as f32 + ry),
+                (hcx as f32 - rx, hcy as f32),
+            ];
+            canvas.fill_poly_grad_hd(&outer, rgb(248, 222, 138), rgb(178, 132, 52), Some(rgb(18, 28, 52)));
+            if ry >= 3.0 {
+                let iry = ry * 0.52;
+                let irx = rx * 0.52;
+                let inner = [
+                    (hcx as f32, hcy as f32 - iry),
+                    (hcx as f32 + irx, hcy as f32),
+                    (hcx as f32, hcy as f32 + iry),
+                    (hcx as f32 - irx, hcy as f32),
+                ];
+                canvas.fill_poly_hd(&inner, back_top);
             }
         }
         return;
     }
 
-    // Crisp warm ivory face (far gentler on the eyes than harsh #FFFFFF!)
-    let ivory = if highlight.is_some() {
-        rgb(252, 247, 230)
-    } else {
-        rgb(242, 238, 226)
-    };
-    let border = highlight.unwrap_or(rgb(184, 176, 158));
+    // Subtle warm ivory vertical sheen (32-bit tactile linen feel)
+    let ivory_top = if highlight.is_some() { rgb(254, 250, 236) } else { rgb(246, 242, 232) };
+    let ivory_bot = if highlight.is_some() { rgb(242, 235, 212) } else { rgb(228, 222, 206) };
+    let ivory_mid = lerp_rgb(ivory_top, ivory_bot, 0.35);
+    let border_hi = highlight.unwrap_or(rgb(212, 204, 186));
+    let border_lo = highlight.unwrap_or(rgb(142, 134, 118));
     let ink = card.suit.ink();
-    let gold = rgb(196, 146, 44);
+    let gold_hi = rgb(248, 212, 102);
+    let gold_lo = rgb(174, 122, 34);
 
-    canvas.fill_rect_px(px, py, pw, ph, ivory);
-    canvas.stroke_rect_px(px, py, pw, ph, border);
+    canvas.fill_rect_grad_v_hd(hx, hy, hw, hh, ivory_top, ivory_bot);
+    // 3D beveled edge (bright top/left, shaded bottom/right)
+    canvas.fill_rect_hd(hx, hy, hw, 1, border_hi);
+    canvas.fill_rect_hd(hx, hy, 1, hh, border_hi);
+    canvas.fill_rect_hd(hx, hy + hh - 1, hw, 1, border_lo);
+    canvas.fill_rect_hd(hx + hw - 1, hy, 1, hh, border_lo);
     if let Some(hi) = highlight {
-        canvas.stroke_rect_px(px - 1, py - 1, pw + 2, ph + 2, hi);
+        canvas.stroke_rect_hd(hx - 1, hy - 1, hw + 2, hh + 2, hi);
+        canvas.stroke_rect_hd(hx - 2, hy - 1, hw + 4, hh + 2, scale_rgb(hi, 0.65));
     }
 
     // Corner rank + suit (razor sharp cell text)
     let rk = card.rank_str();
     let su = card.suit.symbol();
     let top_l = format!("{}{}", rk, su);
-    canvas.put_text(col + 1, row + 1, &top_l, ink, Some(ivory), true);
+    canvas.put_text(col + 1, row + 1, &top_l, ink, Some(ivory_top), true);
     if ch >= 7 {
         let bot_r = format!("{}{}", su, rk);
         let bx = (col + cw).saturating_sub(bot_r.chars().count() + 1);
-        canvas.put_text(bx, row + ch - 2, &bot_r, ink, Some(ivory), true);
+        canvas.put_text(bx, row + ch - 2, &bot_r, ink, Some(ivory_bot), true);
     }
 
-    // Center artwork scaled proportionally to card size!
-    let cx = px + pw / 2;
-    let cy = py + ph / 2;
+    // Center HD artwork
+    let cx_px = col as i32 + cw as i32 / 2;
+    let hcx = hx + hw / 2;
+    let hcy = hy + hh / 2;
 
     if cw >= 15 && ch >= 11 {
-        // Large card: crisp sculpted pixel emblem or court crown + large rank!
         if card.rank >= 11 && card.rank <= 13 {
-            // Subtle inner royal frame
-            canvas.stroke_rect_px(px + 3, py + 5, pw - 6, ph - 10, rgb(216, 204, 176));
-            // Crisp pixel crown above court letter
-            let cr_y = cy - 6;
-            canvas.fill_rect_px(cx - 4, cr_y + 2, 9, 2, gold);
-            canvas.set_px(cx - 4, cr_y + 1, gold);
-            canvas.set_px(cx - 4, cr_y, ink);
-            canvas.set_px(cx, cr_y + 1, gold);
-            canvas.set_px(cx, cr_y, ink);
-            canvas.set_px(cx + 4, cr_y + 1, gold);
-            canvas.set_px(cx + 4, cr_y, ink);
-            draw_big_centered(canvas, cx, cy - 1, rk, 1, 1, ink, scale_rgb(ink, 0.8), false);
+            // Ornate double royal gilded inner court frame
+            canvas.fill_rect_grad_v_hd(hx + 6, hy + 5, hw - 12, hh - 10, lerp_rgb(ivory_top, gold_hi, 0.08), lerp_rgb(ivory_bot, gold_lo, 0.08));
+            canvas.stroke_rect_hd(hx + 6, hy + 5, hw - 12, hh - 10, rgb(206, 184, 134));
+            canvas.stroke_rect_hd(hx + 8, hy + 6, hw - 16, hh - 12, rgb(228, 214, 178));
+            // 32-bit HD jeweled gold crown above court letter!
+            let cr_y = hcy as f32 - 6.0;
+            let crown_pts = [
+                (hcx as f32 - 9.0, cr_y + 3.0),
+                (hcx as f32 - 10.0, cr_y - 2.0),
+                (hcx as f32 - 4.0, cr_y + 0.5),
+                (hcx as f32, cr_y - 3.5),
+                (hcx as f32 + 4.0, cr_y + 0.5),
+                (hcx as f32 + 10.0, cr_y - 2.0),
+                (hcx as f32 + 9.0, cr_y + 3.0),
+            ];
+            canvas.fill_poly_grad_hd(&crown_pts, gold_hi, gold_lo, Some(rgb(72, 48, 18)));
+            canvas.fill_circle_hd(hcx, (cr_y + 1.0) as i32, 1, ink);
+            draw_big_centered(canvas, cx_px, hcy - 1, rk, 1, 1, ink, scale_rgb(ink, 0.72), false);
+            draw_pixel_suit_hd(canvas, hcx, hcy + 7, 2.2, card.suit, ink);
         } else if card.rank == 14 {
-            draw_pixel_suit(canvas, cx, cy, (pw / 4).clamp(3, 5), card.suit, ink);
+            draw_pixel_suit_hd(canvas, hcx, hcy, ((hh / 4) as f32).clamp(3.5, 6.2), card.suit, ink);
         } else {
-            draw_big_centered(canvas, cx, cy - 6, rk, 1, 1, ink, scale_rgb(ink, 0.85), false);
-            draw_pixel_suit(canvas, cx, cy + 5, 2, card.suit, ink);
+            draw_big_centered(canvas, cx_px, hcy - 6, rk, 1, 1, ink, scale_rgb(ink, 0.78), false);
+            draw_pixel_suit_hd(canvas, hcx, hcy + 5, 2.8, card.suit, ink);
         }
     } else if cw >= 9 && ch >= 7 {
         if card.rank >= 11 && card.rank <= 13 {
-            canvas.fill_rect_px(cx - 2, cy - 3, 5, 1, gold);
-            canvas.put_text(col + cw / 2, row + ch / 2, rk, ink, Some(ivory), true);
+            let cr_y = hcy as f32 - 4.0;
+            let crown_pts = [
+                (hcx as f32 - 5.0, cr_y + 2.0),
+                (hcx as f32 - 5.0, cr_y - 1.0),
+                (hcx as f32, cr_y - 2.0),
+                (hcx as f32 + 5.0, cr_y - 1.0),
+                (hcx as f32 + 5.0, cr_y + 2.0),
+            ];
+            canvas.fill_poly_grad_hd(&crown_pts, gold_hi, gold_lo, None);
+            canvas.put_text(col + cw / 2, row + ch / 2, rk, ink, Some(ivory_mid), true);
         } else {
-            draw_pixel_suit(canvas, cx, cy, 2, card.suit, ink);
+            draw_pixel_suit_hd(canvas, hcx, hcy, 2.5, card.suit, ink);
         }
     } else {
-        canvas.put_text(col + cw / 2, row + ch / 2, su, ink, Some(ivory), true);
+        canvas.put_text(col + cw / 2, row + ch / 2, su, ink, Some(ivory_mid), true);
     }
 }
 
-/// Draws a crisp symmetric half-block pixel suit icon (`♠`, `♥`, `♦`, `♣`).
-pub fn draw_pixel_suit(canvas: &mut PixelCanvas, cx: i32, cy: i32, rad: i32, suit: Suit, col: Rgb) {
-    let r = rad.max(2);
+/// Sculpted 2×2 Quadrant HD suit emblem (`♠`, `♥`, `♦`, `♣`) with top-left specular bevel!
+pub fn draw_pixel_suit_hd(canvas: &mut PixelCanvas, hcx: i32, hcy: i32, rad_y: f32, suit: Suit, col: Rgb) {
+    let r = rad_y.max(2.0);
+    let rx = r * 2.0;
+    let cx = hcx as f32;
+    let cy = hcy as f32;
+    let hi = lerp_rgb(col, rgb(255, 240, 236), 0.25);
+    let lo = scale_rgb(col, 0.68);
+    let out = Some(scale_rgb(col, 0.42));
+
     match suit {
         Suit::Diamonds => {
-            for dy in -r..=r {
-                let w = r - dy.abs();
-                canvas.fill_rect_px(cx - w, cy + dy, w * 2 + 1, 1, col);
-            }
+            let pts = [(cx, cy - r), (cx + rx * 0.85, cy), (cx, cy + r), (cx - rx * 0.85, cy)];
+            canvas.fill_poly_grad_hd(&pts, hi, lo, out);
+            canvas.line_hd((cx - rx * 0.25) as i32, (cy - r * 0.45) as i32, (cx - rx * 0.05) as i32, (cy - r * 0.72) as i32, lerp_rgb(hi, rgb(255, 255, 255), 0.45));
         }
         Suit::Hearts => {
-            let hr = (r / 2).max(1);
-            canvas.fill_circle_px(cx - hr, cy - hr / 2, hr, col);
-            canvas.fill_circle_px(cx + hr, cy - hr / 2, hr, col);
-            for dy in 0..=r {
-                let w = (r - dy).max(0);
-                canvas.fill_rect_px(cx - w, cy + dy, w * 2 + 1, 1, col);
-            }
+            let hr = (r * 0.52).max(1.2);
+            canvas.fill_sphere_hd((cx - rx * 0.36) as i32, (cy - r * 0.28) as i32, hr, col, hi, lo, None);
+            canvas.fill_sphere_hd((cx + rx * 0.36) as i32, (cy - r * 0.28) as i32, hr, col, hi, lo, None);
+            let tri = [(cx - rx * 0.84, cy - r * 0.14), (cx + rx * 0.84, cy - r * 0.14), (cx, cy + r * 0.98)];
+            canvas.fill_poly_grad_hd(&tri, col, lo, None);
         }
         Suit::Spades => {
-            for dy in -r..=0 {
-                let w = r + dy;
-                canvas.fill_rect_px(cx - w, cy + dy, w * 2 + 1, 1, col);
-            }
-            let hr = (r / 2).max(1);
-            canvas.fill_circle_px(cx - hr, cy + 1, hr, col);
-            canvas.fill_circle_px(cx + hr, cy + 1, hr, col);
-            canvas.fill_rect_px(cx - 1, cy + 1, 3, r, col);
-            canvas.fill_rect_px(cx - hr, cy + r, hr * 2 + 1, 1, col);
+            let tri = [(cx, cy - r * 0.98), (cx + rx * 0.84, cy + r * 0.16), (cx - rx * 0.84, cy + r * 0.16)];
+            canvas.fill_poly_grad_hd(&tri, hi, col, None);
+            let hr = (r * 0.46).max(1.2);
+            canvas.fill_sphere_hd((cx - rx * 0.36) as i32, (cy + r * 0.24) as i32, hr, col, hi, lo, None);
+            canvas.fill_sphere_hd((cx + rx * 0.36) as i32, (cy + r * 0.24) as i32, hr, col, hi, lo, None);
+            let stem = [(cx - rx * 0.16, cy + r * 0.25), (cx + rx * 0.16, cy + r * 0.25), (cx + rx * 0.42, cy + r * 0.96), (cx - rx * 0.42, cy + r * 0.96)];
+            canvas.fill_poly_grad_hd(&stem, col, lo, None);
         }
         Suit::Clubs => {
-            let hr = (r / 2).max(1);
-            canvas.fill_circle_px(cx, cy - hr, hr, col);
-            canvas.fill_circle_px(cx - hr, cy + 1, hr, col);
-            canvas.fill_circle_px(cx + hr, cy + 1, hr, col);
-            canvas.fill_rect_px(cx - 1, cy + 1, 3, r, col);
-            canvas.fill_rect_px(cx - hr, cy + r, hr * 2 + 1, 1, col);
+            let hr = (r * 0.46).max(1.2);
+            canvas.fill_sphere_hd(hcx, (cy - r * 0.44) as i32, hr, col, hi, lo, None);
+            canvas.fill_sphere_hd((cx - rx * 0.42) as i32, (cy + r * 0.14) as i32, hr, col, hi, lo, None);
+            canvas.fill_sphere_hd((cx + rx * 0.42) as i32, (cy + r * 0.14) as i32, hr, col, hi, lo, None);
+            let stem = [(cx - rx * 0.16, cy + r * 0.18), (cx + rx * 0.16, cy + r * 0.18), (cx + rx * 0.42, cy + r * 0.96), (cx - rx * 0.42, cy + r * 0.96)];
+            canvas.fill_poly_grad_hd(&stem, col, lo, None);
         }
     }
 }
 
-/// Draws a clean stacked 3D casino chip pile in half-block pixels.
+/// Backward-compatible wrapper routing `draw_pixel_suit` straight into 2×2 HD sculpted rendering!
+#[allow(dead_code)]
+pub fn draw_pixel_suit(canvas: &mut PixelCanvas, cx: i32, cy: i32, rad: i32, suit: Suit, col: Rgb) {
+    draw_pixel_suit_hd(canvas, cx * 2 + 1, cy, rad.max(2) as f32, suit, col);
+}
+
+/// Draws a 32-bit HD stacked 3D casino chip pile with edge inlay stripes and metallic rim sheen.
 pub fn draw_chip_stack_px(canvas: &mut PixelCanvas, cx: i32, base_y: i32, amount: i64, label: &str) {
     let chips = [
-        (500i64, rgb(148, 86, 198), rgb(242, 212, 128)),
-        (100, rgb(44, 52, 68), rgb(238, 196, 102)),
-        (50, rgb(64, 128, 206), rgb(236, 240, 246)),
-        (25, rgb(54, 158, 104), rgb(236, 242, 232)),
-        (5, rgb(194, 64, 76), rgb(242, 236, 226)),
+        (500i64, rgb(148, 86, 198), rgb(246, 218, 134)),
+        (100, rgb(46, 54, 72), rgb(242, 200, 108)),
+        (50, rgb(64, 132, 210), rgb(240, 244, 250)),
+        (25, rgb(54, 164, 108), rgb(240, 246, 236)),
+        (5, rgb(202, 66, 78), rgb(246, 240, 230)),
     ];
     let mut rem = amount.max(0);
     let mut stack_idx = 0i32;
+    let hcx0 = cx * 2 + 1;
     for &(val, body, stripe) in &chips {
         if rem >= val && stack_idx < 3 {
             let cnt = ((rem / val) as i32).clamp(1, 5);
             rem %= val;
-            let sx = cx + stack_idx * 9;
+            let sx = hcx0 + stack_idx * 18;
+            canvas.fill_ellipse_hd(sx + 2, base_y + 2, 7, 2, rgb(7, 10, 11));
             for k in 0..cnt {
                 let y = base_y - k * 2;
-                canvas.fill_rect_px(sx - 3, y, 7, 2, scale_rgb(body, 0.78));
-                canvas.set_px(sx - 2, y, stripe);
-                canvas.set_px(sx, y, stripe);
-                canvas.set_px(sx + 2, y, stripe);
+                canvas.fill_rect_grad_h_hd(sx - 6, y, 13, 2, scale_rgb(body, 0.92), scale_rgb(body, 0.54));
+                canvas.fill_rect_hd(sx - 4, y, 2, 1, stripe);
+                canvas.fill_rect_hd(sx, y, 2, 1, stripe);
+                canvas.fill_rect_hd(sx + 4, y, 2, 1, stripe);
             }
             let top_y = base_y - cnt * 2;
-            canvas.fill_ellipse_px(sx, top_y, 3, 1, body);
-            canvas.set_px(sx, top_y, stripe);
+            canvas.fill_ellipse_hd(sx, top_y, 7, 2, lerp_rgb(body, rgb(255, 255, 255), 0.14));
+            canvas.stroke_ellipse_hd(sx, top_y, 5, 1, stripe);
             stack_idx += 1;
         }
     }
@@ -316,7 +359,8 @@ pub fn draw_chip_stack_px(canvas: &mut PixelCanvas, cx: i32, base_y: i32, amount
     }
 }
 
-/// Draws a crisp 3D-shaded, full-axis-scaled pixel die (`size_px` = 9..22 pixels).
+/// Draws a 32-bit/64-bit HD 3D beveled ivory die with rounded corners, specular bevels,
+/// soft shadow, and recessed 3D circular shaded pips (`size_px` = 7..22 visual rows).
 pub fn draw_die_px(
     canvas: &mut PixelCanvas,
     cx: i32,
@@ -326,58 +370,70 @@ pub fn draw_die_px(
     locked: bool,
     rolling: bool,
 ) {
-    let s = size_px.clamp(7, 22);
-    let x0 = cx - s / 2;
-    let y0 = cy - s / 2;
+    let sh = size_px.clamp(7, 22);
+    let sw = sh * 2;
+    let hcx = cx * 2 + 1;
+    let x0 = hcx - sw / 2;
+    let y0 = cy - sh / 2;
 
-    // Grounded drop shadow
-    canvas.fill_rect_px(x0 + 2, y0 + 2, s, s, rgb(9, 11, 15));
+    // Grounded soft 3D shadow
+    canvas.fill_rect_alpha_hd(x0 + 3, y0 + 2, sw, sh, rgb(6, 8, 12), 0.72);
+    canvas.fill_rect_alpha_hd(x0 + 4, y0 + 3, sw, sh, rgb(4, 6, 9), 0.35);
 
-    let face = if locked {
-        rgb(252, 238, 196)
+    let (top_face, bot_face, bevel_hi, bevel_lo) = if locked {
+        (rgb(255, 244, 206), rgb(228, 204, 148), rgb(252, 226, 134), rgb(186, 142, 54))
     } else if rolling {
-        rgb(226, 224, 218)
+        (rgb(232, 232, 228), rgb(192, 194, 198), rgb(246, 246, 248), rgb(124, 128, 138))
     } else {
-        rgb(242, 238, 228)
+        (rgb(250, 247, 238), rgb(218, 212, 198), rgb(255, 254, 248), rgb(146, 140, 128))
     };
-    let border = if locked { rgb(236, 190, 84) } else { rgb(156, 150, 138) };
-    let pip = if value == 1 || value == 4 {
-        rgb(198, 48, 62)
+    let pip_col = if value == 1 || value == 4 {
+        rgb(206, 48, 62)
     } else {
-        rgb(28, 32, 44)
+        rgb(26, 30, 44)
     };
 
-    canvas.fill_rect_px(x0, y0, s, s, face);
-    canvas.stroke_rect_px(x0, y0, s, s, border);
+    // Main beveled die body (softened 1px rounded corners)
+    canvas.fill_rect_grad_v_hd(x0 + 1, y0, sw - 2, sh, top_face, bot_face);
+    canvas.fill_rect_grad_v_hd(x0, y0 + 1, sw, sh - 2, top_face, bot_face);
+    // 3D studio top-left specular bevel + bottom-right shadow bevel
+    canvas.fill_rect_hd(x0 + 1, y0, sw - 2, 1, bevel_hi);
+    canvas.fill_rect_hd(x0, y0 + 1, 1, sh - 2, bevel_hi);
+    canvas.fill_rect_hd(x0 + 1, y0 + sh - 1, sw - 2, 1, bevel_lo);
+    canvas.fill_rect_hd(x0 + sw - 1, y0 + 1, 1, sh - 2, bevel_lo);
+
     if locked {
-        canvas.stroke_rect_px(x0 - 1, y0 - 1, s + 2, s + 2, rgb(242, 206, 112));
+        canvas.stroke_rect_hd(x0 - 1, y0 - 1, sw + 2, sh + 2, rgb(246, 208, 108));
     }
 
-    let off = (s as f32 * 0.27).round() as i32;
-    let pr = if s >= 15 { 2 } else { 1 };
+    let off_y = (sh as f32 * 0.27).round() as i32;
+    let off_x = off_y * 2;
+    let pr = (sh as f32 * 0.115).clamp(1.1, 2.3);
     let mut dot = |dx: i32, dy: i32| {
-        if pr == 2 {
-            canvas.fill_rect_px(cx + dx - 1, cy + dy - 1, 3, 2, pip);
-        } else {
-            canvas.fill_rect_px(cx + dx, cy + dy, 2, 2, pip);
-        }
+        let px = hcx + dx;
+        let py = cy + dy;
+        // Recessed dimple rim highlight on lower-right
+        canvas.fill_ellipse_hd(px + 1, py + 1, (pr * 1.9) as i32, pr as i32, bevel_hi);
+        // Glossy recessed pip core
+        canvas.fill_sphere_hd(px, py, pr, pip_col, lerp_rgb(pip_col, rgb(255, 240, 236), 0.35), scale_rgb(pip_col, 0.5), None);
     };
     match value {
         1 => dot(0, 0),
-        2 => { dot(-off, -off); dot(off, off); }
-        3 => { dot(-off, -off); dot(0, 0); dot(off, off); }
-        4 => { dot(-off, -off); dot(off, -off); dot(-off, off); dot(off, off); }
-        5 => { dot(-off, -off); dot(off, -off); dot(0, 0); dot(-off, off); dot(off, off); }
+        2 => { dot(-off_x, -off_y); dot(off_x, off_y); }
+        3 => { dot(-off_x, -off_y); dot(0, 0); dot(off_x, off_y); }
+        4 => { dot(-off_x, -off_y); dot(off_x, -off_y); dot(-off_x, off_y); dot(off_x, off_y); }
+        5 => { dot(-off_x, -off_y); dot(off_x, -off_y); dot(0, 0); dot(-off_x, off_y); dot(off_x, off_y); }
         _ => {
-            dot(-off, -off); dot(off, -off);
-            dot(-off, 0); dot(off, 0);
-            dot(-off, off); dot(off, off);
+            dot(-off_x, -off_y); dot(off_x, -off_y);
+            dot(-off_x, 0); dot(off_x, 0);
+            dot(-off_x, off_y); dot(off_x, off_y);
         }
     }
 }
 
-/// Draws a large anti-aliased half-block spinning circular wheel (Roulette / Crazy Wheel)
-/// dynamically scaled to `radius_px` in both X and Y!
+/// Draws a 64-bit HD glossy mahogany & brass circular wheel (Roulette / Crazy Wheel) directly in
+/// `2×2` Quadrant HD space (`540×130` at `270×65`) with 2× smoother edges, radial gold pocket frets,
+/// directional studio wood lighting, diamond deflectors, metallic turret speculars, and a 3D Phong ivory ball!
 pub fn draw_wheel_px(
     canvas: &mut PixelCanvas,
     cx: i32,
@@ -385,53 +441,93 @@ pub fn draw_wheel_px(
     radius_y: i32,
     sector_colors: &[Rgb],
     angle_rad: f32,
-    ball_angle: Option<(f32, f32)>, // (angle, radius_frac)
+    ball_angle: Option<(f32, f32)>,
     center_label: &str,
     center_bg: Rgb,
 ) {
     let ry = radius_y.clamp(8, 54);
-    let rx = ((ry as f32) * 1.05).round() as i32; // half-block pixels are already ~square!
+    let rx = ((ry as f32) * 2.08).round() as i32; // 2× horizontal HD density for razor-smooth circles!
+    let hcx = cx * 2 + 1;
     let n = sector_colors.len().max(1);
-    let wood_outer = rgb(78, 48, 30);
-    let wood_inner = rgb(52, 32, 20);
-    let brass = rgb(214, 174, 92);
+    let wood_hi = rgb(104, 62, 36);
+    let wood_mid = rgb(72, 42, 24);
+    let wood_lo = rgb(38, 22, 13);
+    let brass_hi = rgb(252, 224, 132);
+    let brass_lo = rgb(146, 108, 44);
 
-    let y0 = (cy - ry - 3).max(0);
-    let y1 = (cy + ry + 3).min(canvas.ph as i32 - 1);
-    let x0 = (cx - rx - 3).max(0);
-    let x1 = (cx + rx + 3).min(canvas.pw as i32 - 1);
+    let y0 = (cy - ry - 4).max(0);
+    let y1 = (cy + ry + 4).min(canvas.hdh as i32 - 1);
+    let x0 = (hcx - rx - 6).max(0);
+    let x1 = (hcx + rx + 6).min(canvas.hdw as i32 - 1);
 
     for y in y0..=y1 {
         let dy = (y - cy) as f32 / ry as f32;
+        let off = y as usize * canvas.hdw;
         for x in x0..=x1 {
-            let dx = (x - cx) as f32 / rx as f32;
+            let dx = (x - hcx) as f32 / rx as f32;
             let d = (dx * dx + dy * dy).sqrt();
-            if d > 1.08 {
+            if d > 1.12 {
                 continue;
             }
-            let col = if d > 0.94 {
-                lerp_rgb(wood_outer, wood_inner, (d - 0.94) / 0.14)
-            } else if d > 0.90 {
-                brass
-            } else if d > 0.50 {
-                let mut a = dy.atan2(dx) - angle_rad;
-                a = a.rem_euclid(std::f32::consts::TAU);
-                let sec = ((a / std::f32::consts::TAU) * n as f32) as usize % n;
-                let base = sector_colors[sec];
-                let shade = if d < 0.56 { 0.82 } else if d > 0.85 { 1.10 } else { 1.0 };
-                scale_rgb(base, shade)
-            } else if d > 0.45 {
-                brass
-            } else {
-                // Rotating brass turret spokes over mahogany hub
-                let spoke_a = (dy.atan2(dx) - angle_rad * 0.7).rem_euclid(std::f32::consts::FRAC_PI_2);
-                if d > 0.16 && (spoke_a < 0.12 || spoke_a > std::f32::consts::FRAC_PI_2 - 0.12) {
-                    brass
+            // Directional top-left studio lighting factor
+            let light = (0.78 - 0.34 * (dx * 0.65 + dy * 0.75)).clamp(0.45, 1.25);
+
+            if d > 1.07 {
+                // Soft ambient shadow rim underneath wheel bowl
+                canvas.hd_pixels[off + x as usize] = lerp_rgb(canvas.hd_pixels[off + x as usize], rgb(6, 8, 9), 0.65);
+                continue;
+            }
+            let ang = dy.atan2(dx);
+            let col = if d > 0.93 {
+                // Polished mahogany bowl with woodgrain ring + 8 brass diamond deflectors!
+                let defl_a = (ang + std::f32::consts::PI).rem_euclid(std::f32::consts::FRAC_PI_4);
+                let on_deflector = d > 0.96 && d < 1.02 && (defl_a < 0.06 || defl_a > std::f32::consts::FRAC_PI_4 - 0.06);
+                if on_deflector {
+                    scale_rgb(brass_hi, light)
                 } else {
-                    wood_inner
+                    let grain = ((d * 48.0).sin() * 0.5 + 0.5) * 0.14;
+                    let wbase = lerp_rgb(wood_hi, wood_lo, ((d - 0.93) / 0.14).clamp(0.0, 1.0) + grain);
+                    scale_rgb(wbase, light)
+                }
+            } else if d > 0.89 {
+                // Gleaming outer brass track lip
+                let spec = ((dx + dy + 0.6).abs() < 0.42) as i32;
+                let b = if spec != 0 { brass_hi } else { lerp_rgb(brass_lo, brass_hi, 0.55) };
+                scale_rgb(b, light)
+            } else if d > 0.49 {
+                // Crisp radial pockets with golden fret separators!
+                let a = (ang - angle_rad).rem_euclid(std::f32::consts::TAU);
+                let sec_f = (a / std::f32::consts::TAU) * n as f32;
+                let sec = (sec_f as usize) % n;
+                let frac = sec_f.fract();
+                let fret_w = (0.045 * (37.0 / n as f32).clamp(0.5, 1.4)).min(0.10);
+                if frac < fret_w || frac > 1.0 - fret_w {
+                    scale_rgb(brass_lo, light * 1.15)
+                } else {
+                    let base = sector_colors[sec];
+                    let radial = if d < 0.56 {
+                        0.76
+                    } else if d > 0.83 {
+                        1.12
+                    } else {
+                        1.0
+                    };
+                    scale_rgb(base, radial * (0.86 + 0.18 * light))
+                }
+            } else if d > 0.44 {
+                scale_rgb(brass_hi, light * 0.92)
+            } else {
+                // Polished mahogany central cone + gleaming 4-spoke brass turret with specular highlight!
+                let spoke_a = (ang - angle_rad * 0.72).rem_euclid(std::f32::consts::FRAC_PI_2);
+                if d < 0.16 {
+                    scale_rgb(brass_hi, light * 1.08)
+                } else if spoke_a < 0.10 || spoke_a > std::f32::consts::FRAC_PI_2 - 0.10 {
+                    scale_rgb(lerp_rgb(brass_lo, brass_hi, (1.0 - d * 1.6).clamp(0.2, 1.0)), light * 1.05)
+                } else {
+                    scale_rgb(lerp_rgb(wood_mid, wood_lo, (d / 0.44).clamp(0.0, 1.0)), light)
                 }
             };
-            canvas.set_px(x, y, col);
+            canvas.hd_pixels[off + x as usize] = col;
         }
     }
 
@@ -443,14 +539,16 @@ pub fn draw_wheel_px(
         canvas.put_pill(col, row, center_label, rgb(250, 246, 234), center_bg, true);
     }
 
-    // Top golden pointer
+    // Top golden studio pointer
     let ptr_r = ((cy - ry - 3).max(0) / 2) as usize;
-    canvas.put_char(cx.max(0) as usize, ptr_r, '▼', rgb(246, 214, 112), None, true);
+    canvas.put_char(cx.max(0) as usize, ptr_r, '▼', rgb(252, 220, 112), None, true);
 
-    // Orbiting ivory ball
+    // 3D Phong-shaded glossy ivory ball with soft motion shadow!
     if let Some((ba, br)) = ball_angle {
-        let bx = cx + (ba.cos() * rx as f32 * br).round() as i32;
+        let bx = hcx + (ba.cos() * rx as f32 * br).round() as i32;
         let by = cy + (ba.sin() * ry as f32 * br).round() as i32;
-        canvas.fill_circle_px(bx, by, if ry >= 20 { 2 } else { 1 }, rgb(250, 248, 240));
+        let ball_r = if ry >= 22 { 2.0 } else { 1.35 };
+        canvas.fill_ellipse_hd(bx + 2, by + 1, (ball_r * 2.0) as i32, ball_r as i32, rgb(14, 10, 8));
+        canvas.fill_sphere_hd(bx, by, ball_r, rgb(246, 242, 230), rgb(255, 255, 255), rgb(182, 168, 146), None);
     }
 }

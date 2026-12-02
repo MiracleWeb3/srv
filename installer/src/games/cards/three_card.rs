@@ -8,10 +8,11 @@ use crate::engine::sprite::ParticlePool;
 use crate::engine::ui::{
     draw_action_buttons, draw_help_card, draw_start_card, draw_top_stats, fmt_num, ActionBtn,
 };
-use crate::engine::{lerp_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
+use crate::engine::{lerp_rgb, rgb, scale_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::cards::{
-    card_row_layout, clamp_bet_to_bank, draw_anim_card, draw_felt_backdrop, draw_result_banner,
-    draw_shoe, eval_3_card, play_bottom_row, step_bet, AnimCard, FeltStyle,
+    card_row_layout, card_row_span, clamp_bet_to_bank, draw_anim_card, draw_beveled_box_hd,
+    draw_felt_backdrop, draw_hand_glow, draw_result_banner, draw_shoe, draw_table_arc_hd,
+    eval_3_card, felt_colors, play_bottom_row, step_bet, AnimCard, FeltStyle,
 };
 use crate::term::Key;
 
@@ -375,6 +376,7 @@ impl Game for ThreeCardPokerGame {
     fn render(&self, canvas: &mut PixelCanvas) {
         let th = &self.theme;
         draw_felt_backdrop(canvas, th, FeltStyle::Burgundy);
+        let (felt_c, _) = felt_colors(th, FeltStyle::Burgundy);
 
         let stats = [
             ("БАНК", format!("{} ₽", fmt_num(self.bankroll)), th.gold),
@@ -385,17 +387,17 @@ impl Game for ThreeCardPokerGame {
         draw_top_stats(canvas, th, "♠ THREE CARD POKER", &stats, None);
         draw_shoe(canvas, th, self.deck.len());
 
-        // Compact Pair Plus payout ribbon
+        // Compact Pair Plus & Ante Bonus payout ribbon
         if canvas.h >= 24 {
-            let rib = "PAIR+: Стрит-Флеш 40:1 · Сет 30:1 · Стрит 6:1 · Флеш 3:1 · Пара 1:1   (Стрит > Флеш!)";
-            canvas.put_text_centered(2, canvas.w.saturating_sub(4), 1, rib, th.muted, None, false);
+            let rib = "PAIR+: Стрит-Флеш 40:1 · Сет 30:1 · Стрит 6:1 · Флеш 3:1 · Пара 1:1  │  АНТЕ-БОНУС: Стрит 1:1 · Сет 4:1 · СФ 5:1";
+            canvas.put_text_centered(2, canvas.w.saturating_sub(4), 1, rib, lerp_rgb(th.muted, th.gold, 0.25), None, false);
         }
 
         let top_y = if canvas.h >= 24 { 3 } else { 2 };
         let bot_y = play_bottom_row(canvas.h);
         let avail_h = bot_y.saturating_sub(top_y);
-        let avail_w = canvas.w.saturating_sub(8);
-        let (cw, ch) = pick_card_size(avail_w, avail_h.saturating_sub(4) / 2, 3);
+        let avail_w = canvas.w.saturating_sub(10);
+        let (cw, ch) = pick_card_size(avail_w, avail_h.saturating_sub(5) / 2, 3);
         let gap = if cw >= 15 { 4 } else if cw >= 11 { 3 } else { 2 };
         let shoe_col = canvas.w.saturating_sub(cw + 4);
         let shoe_row = 3usize;
@@ -407,52 +409,121 @@ impl Game for ThreeCardPokerGame {
         let player_lbl_r = player_card_r.saturating_sub(1);
         let mid_r = (dealer_card_r + ch + player_lbl_r) / 2;
 
-        // Dealer
+        draw_table_arc_hd(canvas, mid_r, th.gold, felt_c);
+
+        // --- DEALER ZONE + EXPLICIT QUALIFICATION INDICATOR (Q+) ---
         let d_open = self.dealer.iter().all(|c| !c.face_down);
-        let d_lbl = if d_open {
+        let (d_lbl, d_col, d_bg) = if d_open {
             let d_raw = [self.dealer[0].card, self.dealer[1].card, self.dealer[2].card];
-            let (_, _, d_name) = eval_3_card(&d_raw);
-            format!(" ДИЛЕР · {} ", d_name)
+            let (d_cat, d_tb, d_name) = eval_3_card(&d_raw);
+            let d_qual = d_cat >= 1 || d_tb[0] >= 12;
+            if d_qual {
+                (
+                    format!(" ДИЛЕР · {} · ✓ КВАЛИФИЦИРОВАН (Q+) ", d_name),
+                    th.text,
+                    lerp_rgb(th.panel, th.good, 0.14),
+                )
+            } else {
+                (
+                    format!(" ДИЛЕР · {} · ✕ НЕТ ДАМЫ (Q+) → PLAY ВОЗВРАТ ", d_name),
+                    th.gold,
+                    lerp_rgb(th.panel, th.gold, 0.22),
+                )
+            }
         } else {
-            " ДИЛЕР · ОТКРЫВАЕТСЯ ОТ ДАМЫ ".into()
+            (
+                " ДИЛЕР · КВАЛИФИКАЦИЯ ОТ ДАМЫ (Q+) ".into(),
+                th.text,
+                pill_bg,
+            )
         };
         let dx = canvas.w.saturating_sub(d_lbl.chars().count() + 2) / 2;
-        canvas.put_pill(dx, dealer_lbl_r, &d_lbl, th.text, pill_bg, true);
+        canvas.put_pill(dx, dealer_lbl_r, &d_lbl, d_col, d_bg, true);
 
-        let (ds, dstep) = card_row_layout(4, avail_w, cw, gap, 3);
+        let (ds, dstep) = card_row_layout(5, avail_w, cw, gap, 3);
         for i in 0..3 {
             draw_anim_card(canvas, ds + i * dstep, dealer_card_r, shoe_col, shoe_row, cw, ch, self.dealer[i], None);
         }
 
-        // Center banner or chips
-        if self.phase == Phase::Result && !self.banner_title.is_empty() {
-            draw_result_banner(canvas, th, mid_r, &self.banner_title, &self.banner_sub, self.banner_col);
-        } else if player_lbl_r > dealer_card_r + ch + 3 {
-            let tot = self.active_ante + self.active_pp;
-            draw_chip_stack_px(
-                canvas,
-                (canvas.w / 2) as i32 - 3,
-                (mid_r * 2) as i32,
-                tot,
-                &format!("{} ₽", fmt_num(tot)),
-            );
-        }
-
-        // Player
+        // Evaluate Player hand upfront for live Ante / Pair+ / Play plaques!
         let p_raw = [self.player[0].card, self.player[1].card, self.player[2].card];
         let (p_cat, _, p_name) = eval_3_card(&p_raw);
         let pp_m = pair_plus_mult(p_cat);
-        let p_lbl = if pp_m > 0 && self.active_pp > 0 {
+        let ab_m = ante_bonus_mult(p_cat);
+
+        // --- CENTER FELT: RESULT BANNER OR ANTE / PLAY / PAIR+ BREAKDOWN PLAQUES ---
+        if self.phase == Phase::Result && !self.banner_title.is_empty() {
+            draw_result_banner(canvas, th, mid_r, &self.banner_title, &self.banner_sub, self.banner_col);
+        } else if player_lbl_r > dealer_card_r + ch + 3 {
+            let bw = 20usize.min((canvas.w.saturating_sub(14)) / 3).max(12);
+            let total_bw = bw * 3 + 4;
+            let bx0 = canvas.w.saturating_sub(total_bw) / 2;
+            let box_r = mid_r.saturating_sub(1);
+            let play_txt = match self.phase {
+                Phase::Decision => format!("? +{} ₽", fmt_num(self.active_ante)),
+                Phase::Reveal => format!("{} ₽", fmt_num(self.active_ante)),
+                _ => format!("{} ₽", fmt_num(self.ante)),
+            };
+            let ante_sub = if ab_m > 0 {
+                format!("{} ₽ (БОНУС ×{})", fmt_num(self.active_ante), ab_m)
+            } else {
+                format!("{} ₽", fmt_num(self.active_ante))
+            };
+            let pp_sub = if self.active_pp > 0 && pp_m > 0 {
+                format!("{} ₽ (×{}!)", fmt_num(self.active_pp), pp_m)
+            } else {
+                format!("{} ₽", fmt_num(self.active_pp))
+            };
+            let plaques = [
+                ("АНТЕ", ante_sub, if ab_m > 0 { th.gold } else { th.accent }),
+                ("PLAY (ИГРА)", play_txt, if self.phase == Phase::Reveal { th.good } else { th.warn }),
+                ("PAIR PLUS", pp_sub, if self.active_pp > 0 && pp_m > 0 { th.gold } else { th.accent2 }),
+            ];
+            for (k, (title, val, col)) in plaques.iter().enumerate() {
+                let x = bx0 + k * (bw + 2);
+                draw_beveled_box_hd(
+                    canvas,
+                    (x * 2) as i32,
+                    (box_r * 2) as i32,
+                    (bw * 2) as i32,
+                    6,
+                    lerp_rgb(rgb(42, 18, 28), *col, 0.16),
+                    rgb(22, 10, 16),
+                    *col,
+                    scale_rgb(*col, 0.42),
+                    None,
+                );
+                canvas.put_text_centered(x + 1, bw - 2, box_r, title, th.muted, None, false);
+                canvas.put_text_centered(x + 1, bw - 2, box_r + 1, val, *col, None, true);
+            }
+            if bx0 >= 18 && canvas.w >= 110 {
+                let tot = self.active_ante + self.active_pp;
+                draw_chip_stack_px(canvas, (bx0 / 2).max(6) as i32, (mid_r * 2) as i32, tot, &format!("{} ₽", fmt_num(tot)));
+            }
+        }
+
+        // --- PLAYER ZONE + LIVE HAND RANK BADGE & GLOW ---
+        let p_lbl = if pp_m > 0 && self.active_pp > 0 && ab_m > 0 {
+            format!(" ТВОЯ РУКА · {} · PAIR+ ×{} · АНТЕ-БОНУС ×{} ", p_name, pp_m, ab_m)
+        } else if pp_m > 0 && self.active_pp > 0 {
             format!(" ТВОЯ РУКА · {} · PAIR+ ×{} ", p_name, pp_m)
+        } else if ab_m > 0 {
+            format!(" ТВОЯ РУКА · {} · АНТЕ-БОНУС ×{} ", p_name, ab_m)
         } else {
             format!(" ТВОЯ РУКА · {} ", p_name)
         };
         let p_fg = if p_cat >= 2 { th.gold } else if p_cat == 1 { th.good } else { th.accent };
+        let p_bg = lerp_rgb(th.panel, p_fg, 0.20);
         let px = canvas.w.saturating_sub(p_lbl.chars().count() + 2) / 2;
-        canvas.put_pill(px, player_lbl_r, &p_lbl, p_fg, pill_bg, true);
+        canvas.put_pill(px, player_lbl_r, &p_lbl, p_fg, p_bg, true);
 
-        let (ps, pstep) = card_row_layout(4, avail_w, cw, gap, 3);
-        let hi = if self.phase == Phase::Decision { Some(th.accent) } else if p_cat >= 2 { Some(th.gold) } else { None };
+        let (ps, pstep) = card_row_layout(5, avail_w, cw, gap, 3);
+        let span = card_row_span(3, cw, pstep);
+        if self.phase == Phase::Decision || p_cat >= 1 {
+            let glow_col = if p_cat >= 2 { th.gold } else { th.accent };
+            draw_hand_glow(canvas, ps, player_card_r, span, ch, glow_col, if p_cat >= 2 { 0.24 } else { 0.16 });
+        }
+        let hi = if p_cat >= 2 { Some(th.gold) } else if self.phase == Phase::Decision { Some(th.accent) } else { None };
         for i in 0..3 {
             draw_anim_card(canvas, ps + i * pstep, player_card_r, shoe_col, shoe_row, cw, ch, self.player[i], hi);
         }

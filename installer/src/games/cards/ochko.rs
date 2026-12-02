@@ -10,8 +10,9 @@ use crate::engine::ui::{
 };
 use crate::engine::{lerp_rgb, theme_index_by_key, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::cards::{
-    card_row_layout, clamp_bet_to_bank, draw_anim_card, draw_felt_backdrop, draw_result_banner,
-    draw_shoe, play_bottom_row, step_bet, AnimCard, FeltStyle, BET_STEPS,
+    card_row_layout, card_row_span, clamp_bet_to_bank, draw_anim_card, draw_felt_backdrop,
+    draw_hand_glow, draw_result_banner, draw_shoe, draw_table_arc_hd, felt_colors,
+    play_bottom_row, step_bet, AnimCard, FeltStyle, BET_STEPS,
 };
 use crate::term::Key;
 
@@ -35,6 +36,21 @@ fn ochko_val(c: Card) -> i32 {
 
 fn hand_sum(cards: &[AnimCard]) -> i32 {
     cards.iter().filter(|c| !c.face_down).map(|c| ochko_val(c.card)).sum()
+}
+
+fn hand_breakdown_ru(cards: &[AnimCard]) -> String {
+    let mut parts = Vec::new();
+    for ac in cards.iter().filter(|c| !c.face_down) {
+        let sym = match ac.card.rank {
+            11 => "В=2".into(),
+            12 => "Д=3".into(),
+            13 => "К=4".into(),
+            14 => "Т=11".into(),
+            r => format!("{}", r),
+        };
+        parts.push(sym);
+    }
+    parts.join(" + ")
 }
 
 fn is_golden_ochko(cards: &[AnimCard]) -> bool {
@@ -382,6 +398,7 @@ impl Game for OchkoGame {
     fn render(&self, canvas: &mut PixelCanvas) {
         let th = &self.theme;
         draw_felt_backdrop(canvas, th, FeltStyle::Sandstone);
+        let (felt_c, _) = felt_colors(th, FeltStyle::Sandstone);
 
         let stats = [
             ("БАНК", format!("{} ₽", fmt_num(self.bankroll)), th.gold),
@@ -394,19 +411,19 @@ impl Game for OchkoGame {
 
         // Crisp 1-line card value key right below top bar
         if canvas.h >= 24 {
-            let legend = "В=2 · Д=3 · К=4 · Т=11 · Т+Т = ЗОЛОТОЕ ОЧКО (2:1)";
-            canvas.put_text_centered(2, canvas.w.saturating_sub(4), 1, legend, th.muted, None, false);
+            let legend = "В=2 · Д=3 · К=4 · Т=11  │  Т+Т = ЗОЛОТОЕ ОЧКО (2:1)  │  НАТ. 21 = 3:2  │  БАНКОМЁТ ДО 17";
+            canvas.put_text_centered(2, canvas.w.saturating_sub(4), 1, legend, lerp_rgb(th.muted, th.gold, 0.28), None, false);
         }
 
         let top_y = if canvas.h >= 24 { 3 } else { 2 };
         let bot_y = play_bottom_row(canvas.h);
         let avail_h = bot_y.saturating_sub(top_y);
-        let avail_w = canvas.w.saturating_sub(8);
+        let avail_w = canvas.w.saturating_sub(10);
 
         let max_cards = self.dealer.len().max(self.player.len()).max(5);
-        let per_zone_h = avail_h.saturating_sub(4) / 2;
+        let per_zone_h = avail_h.saturating_sub(5) / 2;
         let (cw, ch) = pick_card_size(avail_w, per_zone_h, max_cards);
-        let gap = if cw >= 15 { 3 } else if cw >= 11 { 2 } else { 1 };
+        let gap = if cw >= 15 { 4 } else if cw >= 11 { 3 } else { 1 };
         let shoe_col = canvas.w.saturating_sub(cw + 4);
         let shoe_row = 3usize;
 
@@ -417,27 +434,34 @@ impl Game for OchkoGame {
         let mid_r = (dealer_card_r + ch + player_lbl_r) / 2;
         let pill_bg = lerp_rgb(th.panel, th.bg, 0.25);
 
-        // Dealer
+        draw_table_arc_hd(canvas, mid_r, th.gold, felt_c);
+
+        // --- DEALER (БАНКОМЁТ) ---
         let d_hidden = self.dealer.iter().any(|c| c.face_down);
         let dsum = hand_sum(&self.dealer);
-        let d_lbl = if d_hidden {
-            format!(" БАНКОМЁТ · {} + ? ", dsum)
+        let (d_lbl, d_fg, d_bg) = if d_hidden {
+            (format!(" БАНКОМЁТ · {} + ? (ДОБИРАЕТ ДО 17) ", dsum), th.text, pill_bg)
         } else if is_golden_ochko(&self.dealer) {
-            " БАНКОМЁТ · ЗОЛОТОЕ ОЧКО! ".into()
+            (" БАНКОМЁТ · ★ ЗОЛОТОЕ ОЧКО (Т+Т)! ".into(), th.bad, lerp_rgb(th.panel, th.bad, 0.22))
         } else if dsum > 21 {
-            format!(" БАНКОМЁТ · ПЕРЕБОР ({}) ", dsum)
+            (format!(" БАНКОМЁТ · ✕ ПЕРЕБОР ({}) ", dsum), th.good, lerp_rgb(th.panel, th.good, 0.18))
+        } else if self.phase == Phase::DealerTurn && dsum < 17 {
+            (format!(" БАНКОМЁТ · {} (ТЯНЕТ ДО 17...) ", dsum), th.gold, lerp_rgb(th.panel, th.gold, 0.18))
         } else {
-            format!(" БАНКОМЁТ · {} ", dsum)
+            (format!(" БАНКОМЁТ · {} (СТОИТ) ", dsum), th.text, pill_bg)
         };
         let dx = canvas.w.saturating_sub(d_lbl.chars().count() + 2) / 2;
-        canvas.put_pill(dx, dealer_lbl_r, &d_lbl, th.text, pill_bg, true);
+        canvas.put_pill(dx, dealer_lbl_r, &d_lbl, d_fg, d_bg, true);
 
-        let (ds, dstep) = card_row_layout(4, avail_w, cw, gap, self.dealer.len());
+        let (ds, dstep) = card_row_layout(5, avail_w, cw, gap, self.dealer.len());
+        if self.phase == Phase::DealerTurn {
+            draw_hand_glow(canvas, ds, dealer_card_r, card_row_span(self.dealer.len(), cw, dstep), ch, th.gold, 0.18);
+        }
         for (i, &ac) in self.dealer.iter().enumerate() {
             draw_anim_card(canvas, ds + i * dstep, dealer_card_r, shoe_col, shoe_row, cw, ch, ac, None);
         }
 
-        // Center banner or chips
+        // --- CENTER FELT: RESULT BANNER OR CHIPS ---
         if self.phase == Phase::RoundEnd && !self.banner_title.is_empty() {
             draw_result_banner(canvas, th, mid_r, &self.banner_title, &self.banner_sub, self.banner_col);
         } else if self.phase == Phase::DealerTurn {
@@ -446,20 +470,22 @@ impl Game for OchkoGame {
             canvas.put_pill(mx, mid_r, msg, th.gold, th.panel, true);
         } else if self.phase == Phase::PlayerTurn && player_lbl_r > dealer_card_r + ch + 3 {
             let bl = format!("{} ₽", fmt_num(self.bet));
+            canvas.radial_glow_hd((canvas.hdw / 2) as i32, (mid_r * 2) as i32, 24, 6, th.gold, 0.14);
             draw_chip_stack_px(canvas, (canvas.w / 2) as i32 - 3, (mid_r * 2) as i32, self.bet, &bl);
         }
 
-        // Player
+        // --- PLAYER ZONE + LIVE 36-CARD BREAKDOWN & GOLDEN HALO ---
         let psum = hand_sum(&self.player);
         let p_gold = is_golden_ochko(&self.player);
+        let brk = hand_breakdown_ru(&self.player);
         let p_lbl = if p_gold {
-            " ТВОИ КАРТЫ · ЗОЛОТОЕ ОЧКО (Т+Т)! ".into()
+            " ★ ТВОИ КАРТЫ · ЗОЛОТОЕ ОЧКО (Т+Т = 2:1!) ".into()
         } else if psum > 21 {
-            format!(" ТВОИ КАРТЫ · ПЕРЕБОР ({}) ", psum)
+            format!(" ✕ ТВОИ КАРТЫ · ПЕРЕБОР ({}) [{}] ", psum, brk)
         } else if psum == 21 {
-            " ТВОИ КАРТЫ · ОЧКО 21! ".into()
+            format!(" ★ ТВОИ КАРТЫ · ОЧКО 21! [{}] ", brk)
         } else {
-            format!(" ТВОИ КАРТЫ · {} / 21 ", psum)
+            format!(" ТВОИ КАРТЫ · {} / 21 [{}] ", psum, brk)
         };
         let p_fg = if p_gold || psum == 21 {
             th.gold
@@ -468,11 +494,25 @@ impl Game for OchkoGame {
         } else {
             th.accent
         };
+        let p_bg = lerp_rgb(th.panel, p_fg, 0.20);
         let px = canvas.w.saturating_sub(p_lbl.chars().count() + 2) / 2;
-        canvas.put_pill(px, player_lbl_r, &p_lbl, p_fg, pill_bg, true);
+        canvas.put_pill(px, player_lbl_r, &p_lbl, p_fg, p_bg, true);
 
-        let (ps, pstep) = card_row_layout(4, avail_w, cw, gap, self.player.len());
-        let hi = if p_gold { Some(th.gold) } else if self.phase == Phase::PlayerTurn { Some(th.accent) } else { None };
+        let (ps, pstep) = card_row_layout(5, avail_w, cw, gap, self.player.len());
+        let p_span = card_row_span(self.player.len(), cw, pstep);
+        if p_gold || psum == 21 {
+            draw_hand_glow(canvas, ps, player_card_r, p_span, ch, th.gold, 0.26);
+        } else if self.phase == Phase::PlayerTurn {
+            let pulse = 0.16 + 0.05 * (self.t * 3.5).sin().abs();
+            draw_hand_glow(canvas, ps, player_card_r, p_span, ch, th.gold, pulse);
+        }
+        let hi = if p_gold || psum == 21 {
+            Some(th.gold)
+        } else if self.phase == Phase::PlayerTurn {
+            Some(th.accent)
+        } else {
+            None
+        };
         for (i, &ac) in self.player.iter().enumerate() {
             draw_anim_card(canvas, ps + i * pstep, player_card_r, shoe_col, shoe_row, cw, ch, ac, hi);
         }

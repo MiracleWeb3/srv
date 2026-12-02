@@ -21,8 +21,8 @@ pub use three_card::create_three_card_poker;
 pub use video_poker::create_video_poker;
 
 use crate::engine::canvas::PixelCanvas;
+use crate::engine::hd::{draw_hd_felt_table, HD_OUTLINE};
 use crate::engine::kits::{draw_card, Card};
-use crate::engine::ui::draw_calm_table_bg;
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Rgb, Theme};
 
 pub const BET_STEPS: &[i64] = &[25, 50, 100, 250, 500];
@@ -38,54 +38,196 @@ pub enum FeltStyle {
 
 pub fn felt_colors(th: &Theme, style: FeltStyle) -> (Rgb, Rgb) {
     let (base_c, base_e) = match style {
-        FeltStyle::Emerald => (rgb(16, 48, 37), rgb(8, 22, 18)),
-        FeltStyle::Burgundy => (rgb(44, 18, 28), rgb(18, 9, 14)),
-        FeltStyle::Obsidian => (rgb(22, 26, 38), rgb(10, 12, 18)),
-        FeltStyle::Sandstone => (rgb(44, 34, 24), rgb(20, 15, 11)),
+        FeltStyle::Emerald => (rgb(18, 58, 44), rgb(7, 22, 17)),
+        FeltStyle::Burgundy => (rgb(56, 20, 34), rgb(18, 8, 14)),
+        FeltStyle::Obsidian => (rgb(24, 30, 46), rgb(9, 11, 18)),
+        FeltStyle::Sandstone => (rgb(56, 42, 28), rgb(20, 15, 11)),
     };
-    let center = lerp_rgb(base_c, th.bg2, 0.28);
-    let edge = lerp_rgb(base_e, th.bg, 0.40);
+    let center = lerp_rgb(base_c, th.bg2, 0.22);
+    let edge = lerp_rgb(base_e, th.bg, 0.34);
     (center, edge)
 }
 
-/// Clears canvas overlays and paints a restful vignette velvet felt with optional brass trim.
+fn rail_colors(style: FeltStyle) -> (Rgb, Rgb) {
+    match style {
+        FeltStyle::Emerald => (rgb(86, 48, 28), rgb(236, 198, 104)),
+        FeltStyle::Burgundy => (rgb(74, 38, 30), rgb(242, 198, 106)),
+        FeltStyle::Obsidian => (rgb(52, 60, 82), rgb(216, 188, 118)),
+        FeltStyle::Sandstone => (rgb(98, 58, 30), rgb(244, 206, 112)),
+    }
+}
+
+/// Clears canvas overlays and paints a 32/64-bit HD overhead-spotlight woven baize felt table
+/// framed by a polished mahogany wood rail and gilded brass trim.
 pub fn draw_felt_backdrop(canvas: &mut PixelCanvas, th: &Theme, style: FeltStyle) {
     canvas.clear(th.bg);
     let (center, edge) = felt_colors(th, style);
-    draw_calm_table_bg(canvas, center, edge);
+    let (rail_wood, gold_trim) = rail_colors(style);
 
-    // Subtle inset felt rail on generous viewports (zero visual clutter)
-    if canvas.w >= 96 && canvas.h >= 28 {
-        let rail = lerp_rgb(edge, th.border, 0.32);
-        let top_py = 4;
-        let bot_py = ((canvas.h.saturating_sub(5)) * 2).saturating_sub(2) as i32;
-        if bot_py > top_py + 8 {
-            canvas.stroke_rect_px(2, top_py, canvas.pw as i32 - 4, bot_py - top_py, rail);
+    let top_y = 2i32; // starts right below row 0 top stats bar
+    let bot_y = (play_bottom_row(canvas.h) * 2).min(canvas.hdh) as i32;
+    if bot_y > top_y + 4 {
+        draw_hd_felt_table(canvas, top_y, bot_y, center, edge, rail_wood, gold_trim);
+
+        // Warm overhead studio lamp pool in center of table
+        let hdw = canvas.hdw as i32;
+        let mid_y = (top_y + bot_y) / 2;
+        canvas.radial_glow_hd(
+            hdw / 2,
+            mid_y,
+            (hdw / 3).max(16),
+            ((bot_y - top_y) / 3).max(8),
+            lerp_rgb(center, gold_trim, 0.14),
+            0.14,
+        );
+
+        // Subtle curved inner casino rail corner inlays on generous viewports
+        if canvas.w >= 110 && canvas.h >= 30 {
+            let corner_col = scale_rgb(gold_trim, 0.45);
+            let x0 = 10;
+            let x1 = hdw - 11;
+            let y0 = top_y + 5;
+            let y1 = bot_y - 6;
+            for &(cx, cy, dx, dy) in &[
+                (x0, y0, 1, 1),
+                (x1, y0, -1, 1),
+                (x0, y1, 1, -1),
+                (x1, y1, -1, -1),
+            ] {
+                canvas.line_hd(cx, cy, cx + dx * 10, cy, corner_col);
+                canvas.line_hd(cx, cy, cx, cy + dy * 4, corner_col);
+            }
         }
     }
 }
 
-/// Draws a neat miniature card shoe in the top-right corner of the table when spacious.
+/// Draws a delicate subtle golden casino felt arc in the center of the table on spacious screens.
+pub fn draw_table_arc_hd(canvas: &mut PixelCanvas, center_row: usize, gold: Rgb, felt: Rgb) {
+    if canvas.w < 110 || canvas.h < 30 {
+        return;
+    }
+    let hcx = canvas.hdw as i32 / 2;
+    let hcy = (center_row * 2) as i32;
+    let rx = ((canvas.hdw as i32) * 34 / 100).clamp(48, 170);
+    let ry = ((canvas.hdh as i32) * 14 / 100).clamp(6, 18);
+    let col = lerp_rgb(felt, gold, 0.24);
+    let steps = 72;
+    for i in 0..=steps {
+        let a = std::f32::consts::PI * (0.12 + 0.76 * (i as f32 / steps as f32));
+        let x = hcx + (a.cos() * rx as f32).round() as i32;
+        let y = hcy + ((a.sin() - 0.65) * ry as f32).round() as i32;
+        canvas.blend_hd(x, y, col, 0.55);
+    }
+}
+
+/// Draws a soft volumetric golden/accent halo on the felt beneath an active or winning card hand.
+pub fn draw_hand_glow(
+    canvas: &mut PixelCanvas,
+    start_col: usize,
+    row: usize,
+    span_cols: usize,
+    ch: usize,
+    col: Rgb,
+    strength: f32,
+) {
+    if span_cols == 0 || ch == 0 {
+        return;
+    }
+    let hcx = ((start_col * 2) + span_cols) as i32;
+    let hcy = ((row * 2) + ch) as i32;
+    let rx = (span_cols as i32 + 12).max(16);
+    let ry = (ch as i32 + 6).max(8);
+    canvas.radial_glow_hd(hcx, hcy, rx, ry, col, strength);
+}
+
+/// Draws a crisp 32-bit studio beveled box in native HD subpixel space.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_beveled_box_hd(
+    canvas: &mut PixelCanvas,
+    hx: i32,
+    hy: i32,
+    hw: i32,
+    hh: i32,
+    top_col: Rgb,
+    bot_col: Rgb,
+    bevel_hi: Rgb,
+    bevel_lo: Rgb,
+    outer_glow: Option<Rgb>,
+) {
+    if hw < 4 || hh < 3 {
+        return;
+    }
+    // Soft grounded drop shadow
+    canvas.fill_rect_alpha_hd(hx + 2, hy + 2, hw, hh, rgb(5, 7, 10), 0.58);
+    // Gradient body
+    canvas.fill_rect_grad_v_hd(hx, hy, hw, hh, top_col, bot_col);
+    // Crisp 3D bevel edges
+    canvas.fill_rect_hd(hx, hy, hw, 1, bevel_hi);
+    canvas.fill_rect_hd(hx, hy, 1, hh, bevel_hi);
+    canvas.fill_rect_hd(hx, hy + hh - 1, hw, 1, bevel_lo);
+    canvas.fill_rect_hd(hx + hw - 1, hy, 1, hh, bevel_lo);
+    if let Some(gl) = outer_glow {
+        canvas.stroke_rect_hd(hx - 1, hy - 1, hw + 2, hh + 2, gl);
+    } else {
+        canvas.stroke_rect_hd(hx - 1, hy - 1, hw + 2, hh + 2, HD_OUTLINE);
+    }
+}
+
+/// Draws a crisp 3D mahogany & brass card shoe with stacked fanned cards in the top-right corner.
 pub fn draw_shoe(canvas: &mut PixelCanvas, th: &Theme, cards_left: usize) {
     if canvas.w < 108 || canvas.h < 28 {
         return;
     }
-    let sx = (canvas.w - 11) as i32;
-    let sy = 6i32;
-    let back = rgb(30, 48, 84);
-    let trim = rgb(196, 170, 108);
-    // 3 stacked card edges
-    for off in (0..3).rev() {
-        canvas.fill_rect_px(sx + off, sy + off, 7, 10, scale_rgb(back, 0.8 + off as f32 * 0.08));
-        canvas.stroke_rect_px(sx + off, sy + off, 7, 10, scale_rgb(trim, 0.65 + off as f32 * 0.15));
+    let col = canvas.w.saturating_sub(14);
+    let hx = (col * 2) as i32;
+    let hy = 6i32;
+    let sw = 18i32;
+    let sh = 11i32;
+
+    // Grounded drop shadow
+    canvas.fill_rect_alpha_hd(hx + 3, hy + 2, sw + 4, sh + 2, rgb(4, 6, 9), 0.65);
+
+    // Polished mahogany shoe casing (angled trapezoid)
+    let case_pts = [
+        (hx as f32 + 2.0, hy as f32),
+        ((hx + sw + 4) as f32, hy as f32 + 1.0),
+        ((hx + sw + 2) as f32, (hy + sh + 2) as f32),
+        (hx as f32 - 2.0, (hy + sh + 1) as f32),
+    ];
+    canvas.fill_poly_grad_hd(&case_pts, rgb(104, 60, 34), rgb(52, 28, 16), Some(HD_OUTLINE));
+
+    // Stacked ivory card edges inside shoe
+    let back_top = rgb(36, 60, 108);
+    let back_bot = rgb(20, 34, 64);
+    let gold = rgb(236, 200, 110);
+    for layer in (0..4).rev() {
+        let ox = hx + 2 + layer * 2;
+        let oy = hy + 1 + layer;
+        if layer > 0 {
+            canvas.fill_rect_hd(ox, oy, 12, 8, rgb(228, 222, 206));
+            canvas.stroke_rect_hd(ox, oy, 12, 8, rgb(134, 126, 112));
+        } else {
+            canvas.fill_rect_grad_v_hd(ox, oy, 12, 8, back_top, back_bot);
+            canvas.stroke_rect_hd(ox, oy, 12, 8, gold);
+            // Tiny gold center diamond emblem
+            let dcx = (ox + 6) as f32;
+            let dcy = (oy + 4) as f32;
+            let d = [(dcx, dcy - 2.0), (dcx + 3.0, dcy), (dcx, dcy + 2.0), (dcx - 3.0, dcy)];
+            canvas.fill_poly_hd(&d, gold);
+        }
     }
-    let lbl = format!("{}", cards_left);
+
+    // Brass mouth lip at front of shoe
+    canvas.fill_rect_hd(hx - 1, hy + sh, 16, 1, gold);
+
+    let lbl = format!("КОЛОДА: {}", cards_left);
+    let lbl_row = ((hy + sh + 4) / 2) as usize;
     canvas.put_text_centered(
-        (sx as usize).saturating_sub(1),
-        9,
-        ((sy + 12) / 2) as usize,
+        col.saturating_sub(2),
+        14,
+        lbl_row,
         &lbl,
-        th.muted,
+        lerp_rgb(th.muted, gold, 0.35),
         None,
         false,
     );
@@ -164,7 +306,16 @@ pub fn card_row_layout(avail_x: usize, avail_w: usize, cw: usize, gap: usize, co
     }
 }
 
-/// Draws a subtle empty card slot outline on the felt (e.g. unrevealed Hold'em community cards).
+/// Total column span occupied by `count` cards laid out with `(cw, step)`.
+pub fn card_row_span(count: usize, cw: usize, step: usize) -> usize {
+    if count == 0 {
+        0
+    } else {
+        (count - 1) * step + cw
+    }
+}
+
+/// Draws a recessed HD luxury card slot on the felt (e.g. unrevealed Hold'em community cards).
 pub fn draw_card_slot(
     canvas: &mut PixelCanvas,
     col: usize,
@@ -178,18 +329,24 @@ pub fn draw_card_slot(
     if cw < 5 || ch < 3 || col >= canvas.w || row >= canvas.h {
         return;
     }
-    let px = col as i32;
-    let py = (row * 2) as i32;
-    let pw = cw as i32;
-    let ph = (ch * 2) as i32;
-    canvas.fill_rect_px(px, py, pw, ph, fill);
-    canvas.stroke_rect_px(px, py, pw, ph, border);
+    let hx = (col * 2) as i32;
+    let hy = (row * 2) as i32;
+    let hw = (cw * 2) as i32;
+    let hh = (ch * 2) as i32;
+    let fill_top = scale_rgb(fill, 0.85);
+    let fill_bot = lerp_rgb(fill, border, 0.08);
+    canvas.fill_rect_grad_v_hd(hx, hy, hw, hh, fill_top, fill_bot);
+    canvas.stroke_rect_hd(hx, hy, hw, hh, border);
+    if hw >= 12 && hh >= 8 {
+        let inner = scale_rgb(border, 0.60);
+        canvas.stroke_rect_hd(hx + 3, hy + 2, hw - 6, hh - 4, inner);
+    }
     if !label.is_empty() && ch >= 5 {
         canvas.put_text_centered(col + 1, cw.saturating_sub(2), row + ch / 2, label, border, Some(fill), false);
     }
 }
 
-/// Crisp centered Russian result banner (3 rows on standard terminals, 1 row on compact screens).
+/// Crisp centered Russian result banner with volumetric accent halo & HD shadow.
 pub fn draw_result_banner(
     canvas: &mut PixelCanvas,
     th: &Theme,
@@ -211,16 +368,27 @@ pub fn draw_result_banner(
         };
         let w = combined.chars().count() + 2;
         let x = canvas.w.saturating_sub(w) / 2;
-        let bg = lerp_rgb(th.panel, accent, 0.20);
+        let bg = lerp_rgb(th.panel, accent, 0.22);
+        canvas.radial_glow_hd((canvas.hdw / 2) as i32, (row * 2 + 1) as i32, (w as i32).max(20), 4, accent, 0.24);
         canvas.put_pill(x, row, &combined, accent, bg, true);
         return;
     }
     let max_bw = canvas.w.saturating_sub(6).max(16);
     let bw = (h_len.max(s_len) + 8).clamp(16, max_bw);
     let bx = canvas.w.saturating_sub(bw) / 2;
-    let bg = lerp_rgb(th.bg, th.panel, 0.92);
+    let bg = lerp_rgb(th.bg, th.panel, 0.94);
     let r0 = row.saturating_sub(1);
     let bh = if r0 + 4 < canvas.h.saturating_sub(4) { 4 } else { 3 };
+    // Soft volumetric glow & grounded shadow behind result plaque
+    canvas.radial_glow_hd(
+        ((bx + bw / 2) * 2) as i32,
+        ((r0 + bh / 2) * 2) as i32,
+        (bw as i32 + 10).min(canvas.hdw as i32 / 2),
+        (bh as i32 + 5).max(8),
+        accent,
+        0.22,
+    );
+    canvas.fill_rect_alpha_hd((bx * 2 + 3) as i32, (r0 * 2 + 2) as i32, (bw * 2) as i32, (bh * 2) as i32, rgb(4, 6, 9), 0.65);
     canvas.draw_panel(bx, r0, bw, bh, bg, accent, None, false);
     canvas.put_text_centered(bx + 2, bw - 4, r0 + 1, headline, accent, Some(bg), true);
     if bh >= 4 {

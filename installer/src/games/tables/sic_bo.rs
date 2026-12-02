@@ -1,9 +1,11 @@
-//! Golden Sic Bo — Imperial crimson/gold table, animated glass dome shaker with 3 giant pixel dice,
-//! and 6 crisp highlighted Russian bet cards (Small, Big, Even, Odd, Any Triple 30:1, Double 8:1).
+//! Golden Sic Bo — Imperial crimson & gold luxury felt table, 64-bit HD crystal glass shaker dome
+//! (`stroke_ellipse_hd` + curved speculars + `radial_glow_hd`) shaking 3 beveled 3D dice,
+//! and Asian luxury betting grid (МАЛО 4-10, МНОГО 11-17, СУММА, ПАРЫ, ЛЮБОЙ ТРИПЛ, ТОЧНЫЙ ТРИПЛ)!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::font::draw_big_centered;
+use crate::engine::hd::HD_OUTLINE;
 use crate::engine::kits::{draw_chip_stack_px, draw_die_px};
 use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
@@ -12,10 +14,23 @@ use crate::engine::ui::{
 };
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::tables::{
-    die_glyph, draw_signature_table, fmt_rub, CASINO_GREEN, CASINO_RED, CHIP_STEPS, GOLD_TRIM,
+    die_glyph, draw_mini_chip_hd, draw_signature_table, fmt_rub, stage_bounds, CASINO_GREEN,
+    CASINO_RED, CHIP_STEPS, GOLD_TRIM,
 };
 use crate::term::Key;
 use std::f32::consts::PI;
+
+/// Authentic Macau Sic Bo payout multiplier (`N:1`) for exact 3-dice total `4..=17`.
+fn sum_payout_mult(sum: u8) -> i64 {
+    match sum {
+        4 | 17 => 50,
+        5 | 16 => 18,
+        6 | 15 => 14,
+        7 | 14 => 12,
+        8 | 13 => 8,
+        _ => 6, // 9, 10, 11, 12
+    }
+}
 
 pub fn create_sic_bo(w: usize, h: usize) -> Box<dyn Game> {
     Box::new(SicBoGame::new(w, h))
@@ -34,8 +49,9 @@ struct SicBoGame {
     bankroll: i64,
     best: i64,
     chip_idx: usize,
-    cursor: usize,       // 0..6 bet card
-    double_face: u8,     // 1..=6 target face for ДУБЛЬ (8:1)
+    cursor: usize,   // 0..6 bet card
+    target_sum: u8,  // 4..=17 for СУММА
+    target_face: u8, // 1..=6 for ПАРЫ (8:1) & ТОЧНЫЙ ТРИПЛ (150:1)
     bets: [i64; 6],
 
     dice: [u8; 3],
@@ -57,7 +73,7 @@ struct SicBoGame {
 
 impl SicBoGame {
     fn new(w: usize, h: usize) -> Self {
-        let th = THEMES[3]; // Warm Sandstone default
+        let th = THEMES[3]; // Warm Sandstone / Imperial Gold default
         Self {
             w,
             h,
@@ -71,17 +87,18 @@ impl SicBoGame {
             best: 1_000,
             chip_idx: 2, // 50 ₽
             cursor: 0,
-            double_face: 6,
+            target_sum: 10,
+            target_face: 6,
             bets: [0; 6],
             dice: [2, 5, 4],
             disp_dice: [2, 5, 4],
             rolling: false,
             roll_t: 0.0,
-            roll_dur: 0.72,
+            roll_dur: 0.76,
             flicker_acc: 0.0,
             has_rolled: false,
             win_cards: [false; 6],
-            banner: "Выбери ставку [←/→], настрой фишку [↑/↓] и тряси купол [Space]!".into(),
+            banner: "Выбери сектор [←/→ / 1-6], фишку [↑/↓] и встряхни хрустальный купол [Space]!".into(),
             banner_col: th.gold,
             history: vec![(9, false), (14, false), (12, true), (7, false), (15, false)],
             particles: ParticlePool::new(),
@@ -95,6 +112,22 @@ impl SicBoGame {
 
     fn chip_val(&self) -> i64 {
         CHIP_STEPS[self.chip_idx]
+    }
+
+    fn card_title(&self, idx: usize) -> String {
+        match idx {
+            0 => "МАЛО 4–10 (1:1)".into(),
+            1 => "МНОГО 11–17 (1:1)".into(),
+            2 => format!("СУММА {} ({}:1)", self.target_sum, sum_payout_mult(self.target_sum)),
+            3 => format!("ПАРЫ {}{} (8:1)", die_glyph(self.target_face), die_glyph(self.target_face)),
+            4 => "ЛЮБОЙ ТРИПЛ (30:1)".into(),
+            _ => format!(
+                "ТРИПЛ {}{}{} (150:1)",
+                die_glyph(self.target_face),
+                die_glyph(self.target_face),
+                die_glyph(self.target_face)
+            ),
+        }
     }
 
     fn place_chip(&mut self, sfx: &mut Sfx) -> bool {
@@ -132,15 +165,26 @@ impl SicBoGame {
         }
     }
 
-    fn card_title(&self, idx: usize) -> String {
-        match idx {
-            0 => "МАЛОЕ 4-10 (1:1)".into(),
-            1 => "БОЛЬШОЕ 11-17 (1:1)".into(),
-            2 => "ЧЁТ (1:1)".into(),
-            3 => "НЕЧЁТ (1:1)".into(),
-            4 => "ЛЮБАЯ ТРОЙКА (30:1)".into(),
-            _ => format!("ДУБЛЬ {}{} (8:1)", die_glyph(self.double_face), die_glyph(self.double_face)),
+    fn cycle_custom_target(&mut self, sfx: &mut Sfx) {
+        if self.rolling {
+            return;
         }
+        if self.cursor == 2 {
+            self.target_sum = if self.target_sum >= 17 { 4 } else { self.target_sum + 1 };
+            self.banner = format!(
+                "Точная СУММА = {} · Выплата {}:1!",
+                self.target_sum,
+                sum_payout_mult(self.target_sum)
+            );
+        } else {
+            self.target_face = (self.target_face % 6) + 1;
+            self.banner = format!(
+                "Целевая грань для ПАР (8:1) и ТРИПЛА (150:1): [{}]!",
+                die_glyph(self.target_face)
+            );
+        }
+        self.banner_col = self.theme.gold;
+        sfx.play(SfxKind::Select);
     }
 
     fn start_roll(&mut self, sfx: &mut Sfx) {
@@ -162,7 +206,7 @@ impl SicBoGame {
         self.roll_t = 0.0;
         self.flicker_acc = 0.0;
         self.win_cards = [false; 6];
-        self.banner = format!("Купол встряхнут! На кону {}...", fmt_rub(self.total_bet()));
+        self.banner = format!("Хрустальный купол встряхнут! На кону {}...", fmt_rub(self.total_bet()));
         self.banner_col = self.theme.accent;
         sfx.play(SfxKind::Confirm);
     }
@@ -173,15 +217,15 @@ impl SicBoGame {
         self.disp_dice = self.dice;
         let sum = self.dice[0] + self.dice[1] + self.dice[2];
         let is_triple = self.dice[0] == self.dice[1] && self.dice[1] == self.dice[2];
-        let dbl_cnt = self.dice.iter().filter(|&&d| d == self.double_face).count();
+        let face_cnt = self.dice.iter().filter(|&&d| d == self.target_face).count();
 
         self.win_cards = [
-            !is_triple && (4..=10).contains(&sum),  // МАЛОЕ
-            !is_triple && (11..=17).contains(&sum), // БОЛЬШОЕ
-            !is_triple && sum % 2 == 0,             // ЧЁТ
-            !is_triple && sum % 2 == 1,             // НЕЧЁТ
-            is_triple,                              // ЛЮБАЯ ТРОЙКА 30:1
-            dbl_cnt >= 2,                           // ДУБЛЬ 8:1
+            !is_triple && (4..=10).contains(&sum),   // [1] МАЛО 4-10
+            !is_triple && (11..=17).contains(&sum),  // [2] МНОГО 11-17
+            sum == self.target_sum,                  // [3] СУММА N
+            face_cnt >= 2,                           // [4] ПАРЫ (8:1)
+            is_triple,                               // [5] ЛЮБОЙ ТРИПЛ (30:1)
+            is_triple && self.dice[0] == self.target_face, // [6] ТОЧНЫЙ ТРИПЛ (150:1)
         ];
 
         self.history.insert(0, (sum, is_triple));
@@ -189,7 +233,14 @@ impl SicBoGame {
             self.history.pop();
         }
 
-        let mults: [i64; 6] = [2, 2, 2, 2, 31, 9];
+        let mults: [i64; 6] = [
+            2,                                      // 1:1
+            2,                                      // 1:1
+            sum_payout_mult(self.target_sum) + 1,   // 6:1..50:1
+            9,                                      // 8:1
+            31,                                     // 30:1
+            151,                                    // 150:1
+        ];
         let staked = self.total_bet();
         let mut payout: i64 = 0;
         for i in 0..6 {
@@ -204,11 +255,11 @@ impl SicBoGame {
         self.bets = [0; 6];
 
         let kind_ru = if is_triple {
-            format!("ТРОЙКА {}-{}-{}!", self.dice[0], self.dice[1], self.dice[2])
+            format!("ТРИПЛ {}-{}-{}!", self.dice[0], self.dice[1], self.dice[2])
         } else if sum <= 10 {
-            format!("Сумма {} (МАЛОЕ, {})", sum, if sum % 2 == 0 { "ЧЁТ" } else { "НЕЧЁТ" })
+            format!("Сумма {} (МАЛО 4-10)", sum)
         } else {
-            format!("Сумма {} (БОЛЬШОЕ, {})", sum, if sum % 2 == 0 { "ЧЁТ" } else { "НЕЧЁТ" })
+            format!("Сумма {} (МНОГО 11-17)", sum)
         };
 
         let cx = (self.w / 2) as f32;
@@ -226,8 +277,8 @@ impl SicBoGame {
                 &mut self.rng,
                 cx,
                 cy * 2.0,
-                if is_triple { 52 } else { 32 },
-                42.0,
+                if is_triple { 58 } else { 34 },
+                44.0,
                 self.theme.gold,
                 self.theme.good,
                 22.0,
@@ -265,6 +316,127 @@ impl SicBoGame {
         self.banner = "Банк пополнен: 1 000 ₽ · Императорский стол ждёт!".into();
         self.banner_col = self.theme.good;
         sfx.play(SfxKind::Coin);
+    }
+
+    /// 64-bit HD shaded crystal glass dome shaker with Fresnel rim, curved speculars,
+    /// overhead lantern glow, ornate gold-brass pedestal, and Phong finial!
+    fn draw_hd_crystal_dome(
+        &self,
+        canvas: &mut PixelCanvas,
+        d_hcx: i32,
+        base_y: i32,
+        dome_rx_hd: i32,
+        dome_ry: i32,
+        is_triple: bool,
+    ) {
+        let pulse = 0.5 + 0.5 * (self.t * 4.0).sin();
+
+        // Warm imperial overhead spotlight & crystal glow aura
+        let glow_col = if is_triple {
+            rgb(255, 218, 102)
+        } else {
+            rgb(236, 176, 108)
+        };
+        canvas.radial_glow_hd(
+            d_hcx,
+            base_y - dome_ry / 2,
+            (dome_rx_hd * 105) / 100,
+            dome_ry,
+            glow_col,
+            if is_triple { 0.34 + 0.12 * pulse } else { 0.18 },
+        );
+
+        // Smooth translucent crystal hemisphere with subtle Fresnel rim tint (sqrt-free inner loop!)
+        let glass_deep = rgb(34, 18, 26);
+        let glass_rim = rgb(214, 216, 224);
+        let glass_cyan = rgb(164, 216, 232);
+        let top_y = (base_y - dome_ry).max(2);
+        let inv_rx = 1.0 / dome_rx_hd.max(1) as f32;
+        let inv_ry = 1.0 / dome_ry.max(1) as f32;
+        for y in top_y..=base_y {
+            let ny = (base_y - y) as f32 * inv_ry;
+            let ny2 = ny * ny;
+            let rem = 1.0 - ny2;
+            if rem < 0.0 {
+                continue;
+            }
+            let half_x = (rem.sqrt() * dome_rx_hd as f32).round() as i32;
+            let x0 = (d_hcx - half_x).max(0);
+            let x1 = (d_hcx + half_x).min(canvas.hdw as i32 - 1);
+            for x in x0..=x1 {
+                let nx = (x - d_hcx) as f32 * inv_rx;
+                let r2 = nx * nx + ny2;
+                if r2 > 0.88 {
+                    canvas.blend_hd(x, y, glass_rim, 0.72);
+                } else if r2 > 0.72 {
+                    canvas.blend_hd(x, y, glass_cyan, 0.28);
+                } else {
+                    canvas.blend_hd(x, y, glass_deep, 0.38);
+                }
+            }
+        }
+
+        // Crisp curved crystal specular reflection arc on upper-left of dome
+        let spec_steps = 22;
+        for i in 0..spec_steps {
+            let a0 = PI + 0.36 + (i as f32 / spec_steps as f32) * 0.68;
+            let a1 = PI + 0.36 + ((i + 1) as f32 / spec_steps as f32) * 0.68;
+            let x0 = d_hcx as f32 + a0.cos() * (dome_rx_hd as f32 * 0.78);
+            let y0 = base_y as f32 + a0.sin() * (dome_ry as f32 * 0.82);
+            let x1 = d_hcx as f32 + a1.cos() * (dome_rx_hd as f32 * 0.78);
+            let y1 = base_y as f32 + a1.sin() * (dome_ry as f32 * 0.82);
+            canvas.aa_line_hd(x0, y0, x1, y1, rgb(252, 250, 244), 0.70);
+            canvas.aa_line_hd(x0 + 2.0, y0 + 1.0, x1 + 2.0, y1 + 1.0, rgb(214, 236, 248), 0.34);
+        }
+
+        // Secondary subtle right rim catchlight
+        for i in 0..10 {
+            let a = -0.35 - (i as f32 / 10.0) * 0.50;
+            let gx = d_hcx + (a.cos() * dome_rx_hd as f32 * 0.88).round() as i32;
+            let gy = base_y + (a.sin() * dome_ry as f32 * 0.88).round() as i32;
+            canvas.blend_hd(gx, gy, rgb(248, 224, 152), 0.48);
+        }
+
+        // Crisp glass dome rim contour (`stroke_ellipse_hd`) + crimson velvet platter ellipse!
+        canvas.fill_ellipse_hd(d_hcx, base_y, dome_rx_hd, 3, rgb(104, 24, 34));
+        canvas.stroke_ellipse_hd(d_hcx, base_y, dome_rx_hd, 3, rgb(246, 214, 126));
+
+        // Ornate stepped imperial gold & dark lacquer pedestal base
+        canvas.fill_rect_grad_h_hd(
+            d_hcx - dome_rx_hd - 4,
+            base_y + 1,
+            dome_rx_hd * 2 + 8,
+            2,
+            rgb(172, 126, 46),
+            rgb(252, 222, 126),
+        );
+        canvas.fill_rect_grad_h_hd(
+            d_hcx - dome_rx_hd,
+            base_y + 3,
+            dome_rx_hd * 2,
+            2,
+            rgb(64, 24, 22),
+            rgb(112, 42, 34),
+        );
+        canvas.stroke_rect_hd(
+            d_hcx - dome_rx_hd - 4,
+            base_y + 1,
+            dome_rx_hd * 2 + 8,
+            4,
+            HD_OUTLINE,
+        );
+
+        // Gleaming 3D Phong gold finial sphere crowning the crystal dome
+        let apex_y = (base_y - dome_ry - 1).max(4);
+        canvas.fill_sphere_hd(
+            d_hcx,
+            apex_y,
+            2.2,
+            GOLD_TRIM,
+            rgb(255, 252, 220),
+            rgb(154, 102, 32),
+            Some(HD_OUTLINE),
+        );
     }
 }
 
@@ -337,17 +509,7 @@ impl Game for SicBoGame {
                     sfx.play(SfxKind::Select);
                 }
             }
-            Key::Action => {
-                if !self.rolling {
-                    self.double_face = (self.double_face % 6) + 1;
-                    self.banner = format!(
-                        "Целевой дубль (8:1): две кости [{}]!",
-                        die_glyph(self.double_face)
-                    );
-                    self.banner_col = self.theme.gold;
-                    sfx.play(SfxKind::Select);
-                }
-            }
+            Key::Action => self.cycle_custom_target(sfx),
             Key::Enter => {
                 self.place_chip(sfx);
             }
@@ -381,13 +543,14 @@ impl Game for SicBoGame {
         let w = canvas.w;
         let h = canvas.h;
         let th = &self.theme;
+        let pulse = 0.5 + 0.5 * (self.t * 4.8).sin();
 
-        // Warm imperial crimson velvet & antique gold trim
+        // Imperial crimson-and-gold Asian luxury felt
         draw_signature_table(
             canvas,
             th,
-            rgb(56, 18, 22),
-            rgb(24, 9, 12),
+            rgb(68, 18, 24),
+            rgb(26, 8, 12),
             GOLD_TRIM,
         );
 
@@ -402,14 +565,13 @@ impl Game for SicBoGame {
 
         draw_turn_banner(canvas, th, 2, &self.banner, self.banner_col);
 
-        let stage_top = 4usize;
-        let stage_bot = h.saturating_sub(4).max(stage_top + 10);
+        let (stage_top, stage_bot) = stage_bounds(h);
         let stage_h = stage_bot - stage_top;
 
         let table_w = w.saturating_sub(8).clamp(58, 236);
         let tx0 = (w.saturating_sub(table_w)) / 2;
 
-        // Split vertical height: Upper Glass Dome Shaker (~50%) + Lower 2×3 Bet Cards (~50%)
+        // Upper HD Crystal Dome Shaker (~50%) + Lower 2×3 Crimson-Gold Betting Grid (~50%)
         let card_h = if stage_h >= 38 {
             7
         } else if stage_h >= 28 {
@@ -430,79 +592,65 @@ impl Game for SicBoGame {
             0
         };
         let d_cx = dome_cx + shake_dx;
+        let d_hcx = d_cx * 2 + 1;
         let base_y = (stage_top * 2) as i32 + dome_ph - 4;
 
-        // Glass dome arc & brass pedestal
-        let dome_ry = (dome_ph - 8).clamp(10, 44);
-        let dome_rx = ((dome_ry as f32 * 1.9).round() as i32).min((table_w as i32 / 2) - 4).max(20);
-        let glass_fill = rgb(36, 20, 26);
-        let glass_rim = rgb(186, 170, 134);
-        let glass_gleam = rgb(232, 224, 204);
-
-        // Soft shaded dome interior (upper hemisphere)
-        for y in (base_y - dome_ry).max(4)..=base_y {
-            let ny = (base_y - y) as f32 / dome_ry.max(1) as f32;
-            let rem = 1.0 - ny * ny;
-            if rem < 0.0 {
-                continue;
-            }
-            let half_x = (rem.sqrt() * dome_rx as f32).round() as i32;
-            for x in (d_cx - half_x)..=(d_cx + half_x) {
-                let edge_dist = (half_x - (x - d_cx).abs()).min(3);
-                if edge_dist == 0 {
-                    canvas.set_px(x, y, glass_rim);
-                } else {
-                    canvas.blend_px(x, y, glass_fill, 0.45);
-                }
-            }
-            // Subtle curved specular glass glint on upper-left
-            if ny > 0.35 && ny < 0.85 {
-                let gx = d_cx - (half_x as f32 * 0.68).round() as i32;
-                canvas.blend_px(gx, y, glass_gleam, 0.38);
-                canvas.blend_px(gx + 1, y, glass_gleam, 0.22);
-            }
-        }
-        // Ornate brass & crimson dome base pedestal
-        canvas.fill_rect_px(d_cx - dome_rx - 2, base_y, dome_rx * 2 + 5, 2, GOLD_TRIM);
-        canvas.fill_rect_px(d_cx - dome_rx, base_y + 2, dome_rx * 2 + 1, 2, rgb(76, 40, 26));
-        // Golden dome finial knob at apex
-        canvas.fill_circle_px(d_cx, (base_y - dome_ry - 1).max(5), 2, GOLD_TRIM);
-
-        // THREE GIANT SCALED PIXEL DICE inside the glass dome!
-        let die_size = ((dome_ry as f32 * 0.56).round() as i32)
-            .min((dome_rx * 2 / 4).max(8))
-            .clamp(8, 20);
-        let die_spacing = (die_size + (dome_rx / 6).clamp(3, 10)).min((dome_rx * 2) / 3);
-        let die_base_cy = base_y - die_size / 2 - 2;
+        let dome_ry = (dome_ph - 8).clamp(10, 42);
+        let dome_rx_cells = ((dome_ry as f32 * 1.85).round() as i32)
+            .min((table_w as i32 / 2) - 4)
+            .max(20);
+        let dome_rx_hd = dome_rx_cells * 2;
 
         let is_triple = self.has_rolled
             && !self.rolling
             && self.disp_dice[0] == self.disp_dice[1]
             && self.disp_dice[1] == self.disp_dice[2];
 
+        // 1) Draw Crystal Dome backdrop + speculars + pedestal
+        self.draw_hd_crystal_dome(canvas, d_hcx, base_y, dome_rx_hd, dome_ry, is_triple);
+
+        // 2) THREE GLEAMING 3D BEVELED HD DICE inside the crystal dome!
+        let die_size = ((dome_ry as f32 * 0.54).round() as i32)
+            .min((dome_rx_cells * 2 / 4).max(8))
+            .clamp(8, 19);
+        let die_spacing = (die_size + (dome_rx_cells / 6).clamp(3, 10)).min((dome_rx_cells * 2) / 3);
+        let die_base_cy = base_y - die_size / 2 - 2;
+
         for i in 0..3 {
             let offset = (i as i32 - 1) * die_spacing;
-            let (px, py) = if self.rolling {
+            let (px, py, hop) = if self.rolling {
                 let p = (self.roll_t / self.roll_dur).clamp(0.0, 1.0);
-                let phase = p * PI * 3.0 + i as f32 * 1.1;
-                let hop = (phase.sin().abs() * (dome_ry as f32 * 0.32) * (1.0 - p)).round() as i32;
+                let phase = p * PI * 3.5 + i as f32 * 1.1;
+                let h_off = (phase.sin().abs() * (dome_ry as f32 * 0.34) * (1.0 - p)).round() as i32;
                 let sway = (phase.cos() * 4.0 * (1.0 - p)).round() as i32;
-                (d_cx + offset + sway, die_base_cy - hop)
+                (d_cx + offset + sway, die_base_cy - h_off, h_off)
             } else {
-                (d_cx + offset, die_base_cy)
+                (d_cx + offset, die_base_cy, 0)
             };
+            if hop > 1 {
+                canvas.fill_ellipse_hd(px * 2 + 1, base_y - 1, die_size, 2, rgb(18, 6, 8));
+            }
             let hi = is_triple
-                || (self.has_rolled && !self.rolling && self.win_cards[5] && self.disp_dice[i] == self.double_face);
+                || (self.has_rolled && !self.rolling && self.win_cards[3] && self.disp_dice[i] == self.target_face);
             draw_die_px(canvas, px, py, die_size, self.disp_dice[i], hi, self.rolling);
         }
 
+        // Front crystal glass rim stroke drawn gently over the lower edge of the dome
+        canvas.stroke_ellipse_hd(d_hcx, base_y, dome_rx_hd, 3, rgb(252, 224, 134));
+
         // Big sculpted sum readout right beside the dome on medium/wide screens!
         if !self.rolling && table_w >= 100 && dome_rows >= 10 {
-            let right_cx = (d_cx + dome_rx + (tx0 + table_w) as i32) / 2;
+            let right_cx = (d_cx + dome_rx_cells + (tx0 + table_w) as i32) / 2;
             if right_cx + 12 < (tx0 + table_w) as i32 {
                 let sum_txt = format!("{}", sum_now);
                 let sc = if table_w >= 170 && dome_rows >= 16 { 2 } else { 1 };
-                let top_c = if is_triple { th.gold } else if sum_now <= 10 { th.accent2 } else { th.accent };
+                let top_c = if is_triple {
+                    th.gold
+                } else if sum_now <= 10 {
+                    th.accent2
+                } else {
+                    th.accent
+                };
                 draw_big_centered(
                     canvas,
                     right_cx,
@@ -515,11 +663,11 @@ impl Game for SicBoGame {
                     true,
                 );
                 let sub = if is_triple {
-                    "ТРОЙКА!"
+                    "★ ТРИПЛ! ★"
                 } else if sum_now <= 10 {
-                    "МАЛОЕ 4-10"
+                    "МАЛО 4–10"
                 } else {
-                    "БОЛЬШОЕ 11-17"
+                    "МНОГО 11–17"
                 };
                 canvas.put_text_centered(
                     (right_cx - 10).max(0) as usize,
@@ -535,21 +683,26 @@ impl Game for SicBoGame {
 
         // Recent roll history pills on left of dome when wide
         if table_w >= 96 {
-            let left_end = (d_cx - dome_rx - 2).max(tx0 as i32 + 2) as usize;
+            let left_end = (d_cx - dome_rx_cells - 2).max(tx0 as i32 + 2) as usize;
             if left_end > tx0 + 12 {
-                canvas.put_text(tx0 + 2, stage_top, "ИСТОРИЯ:", th.muted, None, false);
-                for (idx, &(s, tr)) in self.history.iter().take(dome_rows.saturating_sub(2).min(7)).enumerate() {
+                canvas.put_text(tx0 + 2, stage_top, "ИСТОРИЯ:", GOLD_TRIM, None, true);
+                for (idx, &(s, tr)) in self
+                    .history
+                    .iter()
+                    .take(dome_rows.saturating_sub(2).min(7))
+                    .enumerate()
+                {
                     let lbl = if tr {
                         format!("{:2} ★3×", s)
                     } else if s <= 10 {
                         format!("{:2} МАЛ", s)
                     } else {
-                        format!("{:2} БОЛ", s)
+                        format!("{:2} МНГ", s)
                     };
                     let bg = if tr {
                         GOLD_TRIM
                     } else if s <= 10 {
-                        rgb(48, 86, 114)
+                        rgb(46, 86, 118)
                     } else {
                         CASINO_RED
                     };
@@ -559,25 +712,25 @@ impl Game for SicBoGame {
             }
         }
 
-        // --- LOWER 6 CRISP HIGHLIGHTED BET CARDS (2 rows × 3 cols) ---
+        // --- LOWER 6 IMPERIAL CRIMSON & GOLD BET CARDS (2 rows × 3 cols) ---
         let cards_top = stage_top + dome_rows + 1;
         let gap_x = 2usize;
         let card_w = (table_w.saturating_sub(gap_x * 2)) / 3;
         let sub_descs = [
-            "Сумма 4–10 (кроме тройки)",
-            "Сумма 11–17 (кроме тройки)",
-            "Чётная сумма (кроме тройки)",
-            "Нечётная сумма (кроме тройки)",
-            "Три одинаковые кости!",
-            "2+ кости выбранной грани [Z]",
+            "Сумма 4–10 (кроме трипла)",
+            "Сумма 11–17 (кроме трипла)",
+            "Точная сумма 4–17 · [Z] число",
+            "2+ кости грани · [Z] грань",
+            "Три любые одинаковые кости!",
+            "Три кости грани · [Z] грань",
         ];
         let base_tints = [
-            rgb(36, 56, 74),
-            rgb(88, 32, 38),
-            rgb(44, 68, 56),
-            rgb(64, 46, 78),
-            rgb(106, 78, 28),
-            rgb(84, 54, 28),
+            rgb(44, 62, 86),  // Small sapphire
+            rgb(112, 30, 38), // Big imperial crimson
+            rgb(96, 56, 26),  // Exact Sum amber
+            rgb(88, 42, 68),  // Pairs plum-crimson
+            rgb(118, 84, 24), // Any Triple gold
+            rgb(128, 62, 22), // Exact Triple dragon-gold
         ];
 
         for i in 0..6 {
@@ -592,36 +745,47 @@ impl Game for SicBoGame {
             let won = self.has_rolled && !self.rolling && self.win_cards[i];
             let staked = self.bets[i];
             let bg = if won {
-                lerp_rgb(CASINO_GREEN, th.gold, 0.35)
+                lerp_rgb(CASINO_GREEN, th.gold, 0.30 + 0.16 * pulse)
             } else if focused {
                 lerp_rgb(base_tints[i], th.gold, 0.24)
             } else {
-                lerp_rgb(base_tints[i], th.panel, 0.32)
+                lerp_rgb(base_tints[i], th.panel, 0.28)
             };
             let bdr = if focused {
                 th.gold
             } else if won {
-                th.good
+                lerp_rgb(th.gold, rgb(255, 252, 224), pulse)
             } else if staked > 0 {
-                th.accent
+                GOLD_TRIM
             } else {
-                th.border
+                scale_rgb(GOLD_TRIM, 0.55)
             };
 
-            if focused {
+            if focused || won {
                 canvas.draw_focus_panel(cx, cy, card_w, card_h, bg, bdr);
             } else {
                 canvas.draw_panel(cx, cy, card_w, card_h, bg, bdr, None, false);
             }
 
+            if won {
+                canvas.radial_glow_hd(
+                    ((cx + card_w / 2) * 2) as i32,
+                    ((cy + card_h / 2) * 2) as i32,
+                    (card_w as i32).max(12),
+                    (card_h as i32 + 2).max(4),
+                    rgb(255, 218, 102),
+                    0.22 + 0.14 * pulse,
+                );
+            }
+
             let title = if card_w < 26 {
                 match i {
-                    0 => "[1] МАЛОЕ 4-10".into(),
-                    1 => "[2] БОЛЬШОЕ 11-17".into(),
-                    2 => "[3] ЧЁТ (1:1)".into(),
-                    3 => "[4] НЕЧЁТ (1:1)".into(),
-                    4 => "[5] ТРОЙКА (30:1)".into(),
-                    _ => format!("[6] ДУБЛЬ {} (8:1)", die_glyph(self.double_face)),
+                    0 => "[1] МАЛО 4-10".into(),
+                    1 => "[2] МНОГО 11-17".into(),
+                    2 => format!("[3] СУММА {} ({}:1)", self.target_sum, sum_payout_mult(self.target_sum)),
+                    3 => format!("[4] ПАРЫ {} (8:1)", die_glyph(self.target_face)),
+                    4 => "[5] ТРИПЛ (30:1)".into(),
+                    _ => format!("[6] 3×{} (150:1)", die_glyph(self.target_face)),
                 }
             } else {
                 format!("[{}] {}", i + 1, self.card_title(i))
@@ -629,7 +793,7 @@ impl Game for SicBoGame {
             let title_fg = if won {
                 th.bg
             } else if focused {
-                rgb(252, 248, 232)
+                rgb(255, 250, 232)
             } else {
                 th.text
             };
@@ -669,14 +833,24 @@ impl Game for SicBoGame {
                 );
             }
 
-            if card_h >= 7 && staked > 0 && card_w >= 26 {
-                draw_chip_stack_px(
-                    canvas,
-                    (cx + 5) as i32,
-                    ((cy + card_h - 2) * 2) as i32,
-                    staked,
-                    "",
-                );
+            // 3D HD chip markers & stacked piles on staked cards!
+            if staked > 0 {
+                if card_h >= 7 && card_w >= 26 {
+                    draw_chip_stack_px(
+                        canvas,
+                        (cx + 5) as i32,
+                        ((cy + card_h - 2) * 2) as i32,
+                        staked,
+                        "",
+                    );
+                } else if card_h >= 4 && card_w >= 18 {
+                    draw_mini_chip_hd(
+                        canvas,
+                        ((cx + card_w - 4) * 2) as i32,
+                        ((cy + 1) * 2 + 1) as i32,
+                        staked,
+                    );
+                }
             }
         }
 
@@ -710,12 +884,17 @@ impl Game for SicBoGame {
             } else {
                 btns.push(ActionBtn::normal(
                     "↑/↓",
-                    if compact { "Размер" } else { "Размер фишки" },
+                    if compact { "Фишка" } else { "Размер фишки" },
                     th.accent2,
                 ));
             }
             if !compact {
-                btns.push(ActionBtn::normal("Z", "Грань дубля", th.accent));
+                let z_lbl = if self.cursor == 2 {
+                    "Число суммы"
+                } else {
+                    "Грань пар/трипла"
+                };
+                btns.push(ActionBtn::normal("Z", z_lbl, th.accent));
             }
             draw_action_buttons(canvas, th, &btns);
         }
@@ -725,17 +904,17 @@ impl Game for SicBoGame {
                 canvas,
                 th,
                 "GOLDEN SIC BO",
-                "Три кости под стеклянным куполом — угадай сумму, чётность или Тройку!",
+                "Императорский стол и 3 кости под хрустальным куполом — выплаты до 150:1!",
                 &[
-                    ("1:1", th.accent2, "Малое (4–10), Большое (11–17), Чёт и Нечёт"),
-                    ("8:1", th.accent, "Дубль: две кости выбранной грани ([Z] смена грани)"),
-                    ("30:1", th.gold, "Любая Тройка (1-1-1 .. 6-6-6) — императорский куш!"),
+                    ("1:1", th.accent2, "МАЛО (4–10) и МНОГО (11–17) — классика Макао"),
+                    ("6–50:1", th.accent, "Точная СУММА (4..17) и ПАРЫ (8:1) — настройка [Z]"),
+                    ("150:1", th.gold, "ЛЮБОЙ ТРИПЛ (30:1) и ТОЧНЫЙ ТРИПЛ (150:1)!"),
                 ],
                 &[
-                    ("← / → / 1-6", "Выбор карточки ставки"),
+                    ("← / → / 1-6", "Выбор сектора ставки"),
                     ("↑ / ↓", "Размер фишки (10–500 ₽)"),
-                    ("Enter / Space", "Добавить фишку / Бросить 3 кости"),
-                    ("X / Z", "Очистить ставки / Сменить грань дубля"),
+                    ("Enter / Space", "Поставить фишку / Бросить 3 кости"),
+                    ("X / Z", "Очистить ставки / Сменить сумму или грань"),
                 ],
                 self.t,
             );
@@ -745,12 +924,12 @@ impl Game for SicBoGame {
                 th,
                 "ПРАВИЛА: GOLDEN SIC BO",
                 &[
-                    "Бросаются 3 кости под стеклянным куполом (сумма от 3 до 18).",
-                    "МАЛОЕ (4–10), БОЛЬШОЕ (11–17), ЧЁТ и НЕЧЁТ платят 1:1 (кроме Тройки).",
-                    "ЛЮБАЯ ТРОЙКА (три одинаковых числа) платит грандиозные 30:1!",
-                    "ДУБЛЬ (8:1) выигрывает, если выпало 2 или 3 кости выбранной грани ([Z]).",
-                    "Можно ставить сразу на несколько карточек через [Enter] и бросать [Space].",
-                    "Если банк пуст — нажми [R] для мгновенного пополнения 1 000 ₽.",
+                    "3 кости трясутся под хрустальным куполом (сумма от 3 до 18).",
+                    "МАЛО (4–10) и МНОГО (11–17) платят 1:1 (кроме любого Трипла).",
+                    "СУММА (6:1..50:1): угадай точную сумму 4..17 (выбирается кнопкой [Z]).",
+                    "ПАРЫ (8:1): выпало 2+ кости выбранной грани ([Z]).",
+                    "ЛЮБОЙ ТРИПЛ платит 30:1, а ТОЧНЫЙ ТРИПЛ (3× выбранной грани) — 150:1!",
+                    "Ставь сразу на несколько зон [Enter] и бросай [Space]. [R] — 1 000 ₽.",
                 ],
             );
         }

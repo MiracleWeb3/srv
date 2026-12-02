@@ -1,61 +1,22 @@
-//! AUTOWAR // CELL — Full-screen calm petri-dish organic cell auto-battler!
-//! Scaled animated organic units (Фаланга, Вирус, Митоз, Титан) with membrane breathing pulse,
-//! cell division animations, Titan shockwaves, active spore drop, and 3-card Russian mutation draft!
+//! AUTOWAR // CELL — Zoomed-out 32/64-bit HD Tactical Bio-Mech & Petri-Dish Auto-Battler!
+//! Smooth 2×2 Quadrant HD optical glass dish lighting (`hd_pixels`), articulated 32-bit HD shaded
+//! bio-mech units (`draw_hd_gladiator` + cellular membranes/organelles/HD HP bars), glowing `aa_line_hd`
+//! projectile trails, double-ring AoE shockwaves, live Colony Synergies & 8-wave progression track!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::sprite::{blit_sprite_centered, ParticlePool, PopupManager, OUTLINE_DARK};
+use crate::engine::hd::draw_hd_gladiator;
+use crate::engine::sprite::{ParticlePool, PopupManager};
 use crate::engine::ui::{
-    draw_action_buttons, draw_bar_px, draw_gameover_card, draw_help_card, draw_here_marker,
-    draw_start_card, draw_top_stats, draw_turn_banner, fmt_num, ActionBtn,
+    draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
+    draw_top_stats, draw_turn_banner, fmt_num, ActionBtn,
 };
-use crate::engine::{lerp_rgb, rgb, Game, Rgb, Rng, Theme, THEMES};
-use crate::games::strategy::{wrap_text, Stage};
+use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
+use crate::games::strategy::{draw_bar_hd, wrap_text, Stage};
 use crate::term::Key;
 
 const MAX_WAVES: i32 = 8;
 const MAX_TEAM_CELLS: usize = 18;
-
-const PHALANX_SPRITE: &[&str] = &[
-    "..SSSS..",
-    ".SCCCCS.",
-    "SCWWWWCS",
-    "SCWNNWCS",
-    "SCWWWWCS",
-    ".SCCCCS.",
-    "..SSSS..",
-];
-
-const VIRUS_SPRITE: &[&str] = &[
-    "...S...",
-    ".S.C.S.",
-    "..CCC..",
-    "SCCWCCS",
-    "..CCC..",
-    ".S.C.S.",
-    "...S...",
-];
-
-const MITOSIS_SPRITE: &[&str] = &[
-    "..CCCC..",
-    ".CWWWWC.",
-    "CWNCNCWC",
-    "CWWCCWWC",
-    ".CWWWWC.",
-    "..CCCC..",
-];
-
-const TITAN_SPRITE: &[&str] = &[
-    "...SSSS...",
-    ".SSCCCCSS.",
-    "SCCWWWWCCS",
-    "SCWNNNNWCS",
-    "SCWNWWNNCS",
-    "SCWNNNNWCS",
-    "SCCWWWWCCS",
-    ".SSCCCCSS.",
-    "...SSSS...",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellKind {
@@ -90,6 +51,15 @@ impl CellKind {
             CellKind::Titan => 95.0,
         }
     }
+
+    fn class_id(self) -> usize {
+        match self {
+            CellKind::Phalanx => 0, // Armored Shield Knight
+            CellKind::Virus => 3,   // Twin-Blade Assassin
+            CellKind::Mitosis => 2, // Crystal-Staff Bio-Mage
+            CellKind::Titan => 4,   // Heavy Siege Bio-Mech
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,7 +75,7 @@ enum Phase {
 struct CellUnit {
     kind: CellKind,
     ally: bool,
-    nx: f32, // normalized petri dish coords (-0.9..0.9)
+    nx: f32, // normalized petri dish coords (-0.88..0.88)
     ny: f32,
     vx: f32,
     vy: f32,
@@ -115,10 +85,12 @@ struct CellUnit {
     spd: f32,
     rad: f32,
     atk_cd: f32,
+    atk_anim: f32,
     ability_cd: f32,
     div_anim: f32,
     hit_flash: f32,
     pulse_phase: f32,
+    facing_right: bool,
 }
 
 struct Shockwave {
@@ -126,6 +98,16 @@ struct Shockwave {
     ny: f32,
     r: f32,
     max_r: f32,
+    col: Rgb,
+}
+
+struct Projectile {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    t: f32, // 0..1
+    spd: f32,
     col: Rgb,
 }
 
@@ -179,7 +161,16 @@ const MUTATIONS: &[MutationCard] = &[
 struct SporeSpeck {
     nx: f32,
     ny: f32,
+    rad: f32,
     phase: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Synergies {
+    shield_wall: bool,  // 2+ Phalanx -> -15% incoming dmg
+    viral_swarm: bool,  // 3+ Virus   -> +18% attack speed
+    bio_division: bool, // 2+ Mitosis -> +25% bio-energy recharge
+    titan_alpha: bool,  // 1+ Titan   -> +16% colony damage
 }
 
 struct AutowarCellGame {
@@ -206,6 +197,7 @@ struct AutowarCellGame {
     selected_drop: usize,
     units: Vec<CellUnit>,
     waves_fx: Vec<Shockwave>,
+    projectiles: Vec<Projectile>,
     specks: Vec<SporeSpeck>,
 
     draft_cards: [MutationCard; 3],
@@ -221,13 +213,14 @@ struct AutowarCellGame {
 impl AutowarCellGame {
     fn new(w: usize, h: usize) -> Self {
         let mut rng = Rng::from_time();
-        let mut specks = Vec::with_capacity(38);
-        for _ in 0..38 {
+        let mut specks = Vec::with_capacity(48);
+        for _ in 0..48 {
             let a = rng.range_f32(0.0, std::f32::consts::TAU);
-            let r = rng.f32().sqrt() * 0.88;
+            let r = rng.f32().sqrt() * 0.89;
             specks.push(SporeSpeck {
                 nx: a.cos() * r,
                 ny: a.sin() * r,
+                rad: rng.range_f32(1.0, 2.5),
                 phase: rng.range_f32(0.0, 6.28),
             });
         }
@@ -253,12 +246,13 @@ impl AutowarCellGame {
             selected_drop: 1,
             units: Vec::new(),
             waves_fx: Vec::new(),
+            projectiles: Vec::new(),
             specks,
             draft_cards: [MUTATIONS[0], MUTATIONS[1], MUTATIONS[2]],
             draft_sel: 0,
             particles: ParticlePool::new(),
             popups: PopupManager::new(),
-            status_ru: "Управляй клеточным роем в чашке Петри! Сброс подкрепления [Space], выбор [1-4].".into(),
+            status_ru: "Управляй био-роем в чашке Петри! Высадка [Space], выбор [1-4], копи синергии!".into(),
             cause_ru: String::new(),
             tip_ru: String::new(),
         };
@@ -281,15 +275,36 @@ impl AutowarCellGame {
         self.selected_drop = 1;
         self.particles.clear();
         self.popups.clear();
+        self.projectiles.clear();
         self.spawn_wave(1);
+    }
+
+    fn active_synergies(&self) -> Synergies {
+        let mut c = [0usize; 4];
+        for u in &self.units {
+            if u.ally {
+                match u.kind {
+                    CellKind::Phalanx => c[0] += 1,
+                    CellKind::Virus => c[1] += 1,
+                    CellKind::Mitosis => c[2] += 1,
+                    CellKind::Titan => c[3] += 1,
+                }
+            }
+        }
+        Synergies {
+            shield_wall: c[0] >= 2,
+            viral_swarm: c[1] >= 3,
+            bio_division: c[2] >= 2,
+            titan_alpha: c[3] >= 1,
+        }
     }
 
     fn make_unit(&mut self, kind: CellKind, ally: bool, nx: f32, ny: f32, enemy_scale: f32) -> CellUnit {
         let (base_hp, base_dmg, spd, rad, ab_cd) = match kind {
-            CellKind::Phalanx => (118.0, 14.0, 0.21, 0.068, 99.0),
-            CellKind::Virus => (56.0, 19.0, 0.42, 0.054, 99.0),
-            CellKind::Mitosis => (72.0, 11.0, 0.25, 0.060, 4.5),
-            CellKind::Titan => (245.0, 29.0, 0.14, 0.092, 2.7),
+            CellKind::Phalanx => (122.0, 14.0, 0.21, 0.068, 99.0),
+            CellKind::Virus => (58.0, 19.0, 0.42, 0.054, 99.0),
+            CellKind::Mitosis => (74.0, 12.0, 0.24, 0.060, 4.5),
+            CellKind::Titan => (250.0, 30.0, 0.14, 0.092, 2.7),
         };
         let hp = if ally {
             base_hp * self.hp_mult
@@ -319,10 +334,12 @@ impl AutowarCellGame {
             spd,
             rad,
             atk_cd: self.rng.range_f32(0.0, 0.35),
+            atk_anim: 0.0,
             ability_cd,
             div_anim: 0.0,
             hit_flash: 0.0,
             pulse_phase: self.rng.range_f32(0.0, std::f32::consts::TAU),
+            facing_right: ally,
         }
     }
 
@@ -330,9 +347,9 @@ impl AutowarCellGame {
         self.wave = wave;
         self.units.clear();
         self.waves_fx.clear();
+        self.projectiles.clear();
         self.bio_charge = self.bio_charge.max(55.0).min(100.0);
 
-        // Spawn player colony on left arc of petri dish
         let kinds = CellKind::ALL;
         let roster = self.roster;
         for (ki, cnt) in roster.into_iter().enumerate() {
@@ -343,17 +360,16 @@ impl AutowarCellGame {
                 }
                 let x_base = match kind {
                     CellKind::Phalanx | CellKind::Titan => -0.34,
-                    CellKind::Virus => -0.52,
-                    CellKind::Mitosis => -0.62,
+                    CellKind::Virus => -0.54,
+                    CellKind::Mitosis => -0.66,
                 };
-                let nx = (x_base + self.rng.range_f32(-0.14, 0.10)).clamp(-0.78, -0.15);
-                let ny = self.rng.range_f32(-0.52, 0.52);
+                let nx = (x_base + self.rng.range_f32(-0.14, 0.10)).clamp(-0.80, -0.16);
+                let ny = self.rng.range_f32(-0.56, 0.56);
                 let u = self.make_unit(kind, true, nx, ny, 1.0);
                 self.units.push(u);
             }
         }
 
-        // Spawn enemy pathogen swarm on right arc (escalating nicely across 8 waves)
         let e_scale = 0.85 + (wave - 1) as f32 * 0.14;
         let e_phalanx = 1 + (wave / 2) as usize;
         let e_virus = 2 + wave as usize;
@@ -373,36 +389,34 @@ impl AutowarCellGame {
                 }
                 let x_base = match kind {
                     CellKind::Phalanx | CellKind::Titan => 0.34,
-                    CellKind::Virus => 0.52,
-                    CellKind::Mitosis => 0.62,
+                    CellKind::Virus => 0.54,
+                    CellKind::Mitosis => 0.66,
                 };
-                let nx = (x_base + self.rng.range_f32(-0.10, 0.14)).clamp(0.15, 0.78);
-                let ny = self.rng.range_f32(-0.52, 0.52);
+                let nx = (x_base + self.rng.range_f32(-0.10, 0.14)).clamp(0.16, 0.80);
+                let ny = self.rng.range_f32(-0.56, 0.56);
                 let u = self.make_unit(kind, false, nx, ny, e_scale);
                 self.units.push(u);
             }
         }
 
         self.status_ru = format!(
-            "Волна {}/{}: выбери клетку [1-4 / ←→] и жми [Space] при готовности Био-заряда!",
+            "Волна {}/{}: выбери юнит [1-4 / ←→] и жми [Space] при готовности Био-заряда!",
             wave, MAX_WAVES
         );
     }
 
-    fn dish_geometry(stage: &Stage) -> (i32, i32, i32, i32) {
-        let cx = stage.px_x0 + stage.px_w / 2;
-        let cy = stage.px_y0 + stage.px_h / 2;
-        let rx = ((stage.px_w as f32) * 0.43).round().clamp(28.0, 114.0) as i32;
-        let ry = ((stage.px_h as f32) * 0.44).round().clamp(13.0, 52.0) as i32;
+    /// Zoomed-out spacious elliptical Petri dish geometry in native 2×2 Quadrant HD coordinates!
+    fn dish_geometry_hd(stage: &Stage) -> (i32, i32, i32, i32) {
+        let cx = stage.hd_x0 + stage.hd_w / 2;
+        let cy = stage.hd_y0 + stage.hd_h / 2 + 1;
+        let rx = ((stage.hd_w as f32) * 0.45).round().clamp(58.0, 240.0) as i32;
+        let ry = ((stage.hd_h as f32) * 0.43).round().clamp(14.0, 54.0) as i32;
         (cx, cy, rx, ry)
     }
 
-    fn norm_to_px(stage: &Stage, nx: f32, ny: f32) -> (i32, i32) {
-        let (cx, cy, rx, ry) = Self::dish_geometry(stage);
-        (
-            cx + (nx * rx as f32).round() as i32,
-            cy + (ny * ry as f32).round() as i32,
-        )
+    fn norm_to_hd(stage: &Stage, nx: f32, ny: f32) -> (f32, f32) {
+        let (cx, cy, rx, ry) = Self::dish_geometry_hd(stage);
+        (cx as f32 + nx * rx as f32, cy as f32 + ny * ry as f32)
     }
 
     fn drop_reinforcement(&mut self, sfx: &mut Sfx) {
@@ -411,7 +425,7 @@ impl AutowarCellGame {
         if self.bio_charge < cost {
             sfx.play(SfxKind::Hit);
             self.status_ru = format!(
-                "Нужно {:.0}% биомассы для клетки «{}» (сейчас {:.0}%)!",
+                "Нужно {:.0}% биомассы для юнита «{}» (сейчас {:.0}%)!",
                 cost, kind.name(), self.bio_charge
             );
             return;
@@ -423,23 +437,30 @@ impl AutowarCellGame {
             return;
         }
         self.bio_charge = (self.bio_charge - cost).max(0.0);
-        let nx = self.rng.range_f32(-0.56, -0.22);
-        let ny = self.rng.range_f32(-0.42, 0.42);
+        let nx = self.rng.range_f32(-0.58, -0.22);
+        let ny = self.rng.range_f32(-0.44, 0.44);
         let u = self.make_unit(kind, true, nx, ny, 1.0);
         self.units.push(u);
+        self.waves_fx.push(Shockwave {
+            nx,
+            ny,
+            r: 0.02,
+            max_r: 0.16,
+            col: self.th.good,
+        });
         sfx.play(SfxKind::Boost);
 
         let stage = Stage::compute(self.w, self.h);
-        let (px, py) = Self::norm_to_px(&stage, nx, ny);
-        self.particles.burst(&mut self.rng, px as f32, py as f32, 14, 24.0, self.th.good, self.th.accent2, 0.0);
+        let (hx, hy) = Self::norm_to_hd(&stage, nx, ny);
+        self.particles.burst(&mut self.rng, hx * 0.5, hy, 14, 24.0, self.th.good, self.th.accent2, 0.0);
         self.popups.push(
-            px as f32,
-            (py / 2).saturating_sub(1) as f32,
+            hx * 0.5,
+            (hy * 0.5 - 1.0).max(2.0),
             format!("+{}", kind.name()),
             self.th.bg,
             self.th.good,
         );
-        self.status_ru = format!("Высадка подкрепления: {} вступает в бой!", kind.name());
+        self.status_ru = format!("Десант био-юнита: {} вступает в бой!", kind.name());
     }
 
     fn open_mutation_draft(&mut self, sfx: &mut Sfx) {
@@ -449,10 +470,10 @@ impl AutowarCellGame {
         sfx.play(SfxKind::Win);
 
         if self.wave >= MAX_WAVES {
-            self.score += 750;
+            self.score += 800;
             self.best = self.best.max(self.score);
             self.phase = Phase::Victory;
-            self.cause_ru = "Твой штамм победил все 8 волн патогенов и захватил чашку Петри!".into();
+            self.cause_ru = "Твой штамм победил все 8 волн патогенов и захватил арену Петри!".into();
             self.tip_ru = "Эволюционное превосходство! Нажми [Space], чтобы собрать новый билд мутаций.".into();
             return;
         }
@@ -595,16 +616,21 @@ impl Game for AutowarCellGame {
         self.particles.step(dt);
         self.popups.step(dt);
         self.waves_fx.retain_mut(|sw| {
-            sw.r += dt * 0.55;
+            sw.r += dt * 0.58;
             sw.r < sw.max_r
+        });
+        self.projectiles.retain_mut(|pr| {
+            pr.t += dt * pr.spd;
+            pr.t < 1.0
         });
 
         if self.phase != Phase::Battle || self.help_open {
             return;
         }
 
-        // Recharge bio-energy smoothly
-        self.bio_charge = (self.bio_charge + self.bio_rate * dt).min(100.0);
+        let syn = self.active_synergies();
+        let bio_mult = if syn.bio_division { 1.25 } else { 1.0 };
+        self.bio_charge = (self.bio_charge + self.bio_rate * bio_mult * dt).min(100.0);
 
         let n = self.units.len();
         let mut dmg_events: Vec<(usize, f32, f32, f32)> = Vec::new();
@@ -622,9 +648,8 @@ impl Game for AutowarCellGame {
             let my_rad = u.rad;
             let my_spd = u.spd;
             let my_kind = u.kind;
-            let my_dmg = u.dmg;
+            let my_dmg = u.dmg * if my_ally && syn.titan_alpha { 1.16 } else { 1.0 };
 
-            // Find nearest opposing cell
             let mut best_j = None;
             let mut best_d2 = f32::MAX;
             let mut sep_x = 0.0f32;
@@ -638,13 +663,12 @@ impl Game for AutowarCellGame {
                 let dx = o.nx - my_x;
                 let dy = o.ny - my_y;
                 let d2 = dx * dx + dy * dy;
-                // Soft crowding repulsion so cells form clean readable organic swarms!
                 let min_d = my_rad + o.rad;
                 if d2 < min_d * min_d && d2 > 0.0001 {
                     let d = d2.sqrt();
                     let push = (min_d - d) / min_d;
-                    sep_x -= (dx / d) * push * 0.9;
-                    sep_y -= (dy / d) * push * 0.9;
+                    sep_x -= (dx / d) * push * 0.95;
+                    sep_y -= (dy / d) * push * 0.95;
                 }
                 if o.ally != my_ally && d2 < best_d2 {
                     best_d2 = d2;
@@ -655,20 +679,51 @@ impl Game for AutowarCellGame {
             let mut steer_x = sep_x;
             let mut steer_y = sep_y;
             let mut did_attack = false;
+            let mut new_facing = self.units[i].facing_right;
 
             if let Some(tj) = best_j {
                 let target = &self.units[tj];
                 let dx = target.nx - my_x;
                 let dy = target.ny - my_y;
+                if dx.abs() > 0.01 {
+                    new_facing = dx > 0.0;
+                }
                 let dist = (dx * dx + dy * dy).sqrt().max(0.001);
-                let reach = my_rad + target.rad + 0.025;
+                // Mitosis casts ranged bio-bolts; melee classes close in
+                let reach = if my_kind == CellKind::Mitosis {
+                    0.28
+                } else {
+                    my_rad + target.rad + 0.030
+                };
                 if dist <= reach {
                     if self.units[i].atk_cd <= 0.0 {
-                        let dmg_mult = if target.kind == CellKind::Phalanx { 0.75 } else { 1.0 };
+                        let mut dmg_mult = if target.kind == CellKind::Phalanx { 0.75 } else { 1.0 };
+                        if target.ally && syn.shield_wall {
+                            dmg_mult *= 0.85;
+                        }
                         dmg_events.push((tj, my_dmg * dmg_mult, dx / dist, dy / dist));
-                        // Phalanx shield reflects small thorns damage
-                        if target.kind == CellKind::Phalanx {
+                        if target.kind == CellKind::Phalanx && my_kind != CellKind::Mitosis {
                             dmg_events.push((i, 4.0, -dx / dist, -dy / dist));
+                        }
+                        // Glowing combat projectile / strike trail!
+                        let pcol = match (my_kind, my_ally) {
+                            (CellKind::Mitosis, true) => rgb(148, 248, 186),
+                            (CellKind::Mitosis, false) => rgb(214, 124, 246),
+                            (CellKind::Titan, true) => rgb(252, 214, 102),
+                            (CellKind::Titan, false) => rgb(246, 106, 98),
+                            (_, true) => rgb(118, 232, 250),
+                            (_, false) => rgb(248, 128, 102),
+                        };
+                        if self.projectiles.len() < 40 {
+                            self.projectiles.push(Projectile {
+                                x0: my_x,
+                                y0: my_y,
+                                x1: target.nx,
+                                y1: target.ny,
+                                t: 0.0,
+                                spd: if my_kind == CellKind::Mitosis { 4.2 } else { 7.5 },
+                                col: pcol,
+                            });
                         }
                         did_attack = true;
                     }
@@ -679,21 +734,25 @@ impl Game for AutowarCellGame {
             }
 
             let u_mut = &mut self.units[i];
+            u_mut.facing_right = new_facing;
             if my_ally && self.regen_per_s > 0.0 {
                 u_mut.hp = (u_mut.hp + self.regen_per_s * dt).min(u_mut.max_hp);
             }
             u_mut.hit_flash = (u_mut.hit_flash - dt).max(0.0);
             u_mut.div_anim = (u_mut.div_anim - dt).max(0.0);
+            u_mut.atk_anim = (u_mut.atk_anim - dt).max(0.0);
             u_mut.atk_cd = (u_mut.atk_cd - dt).max(0.0);
             if did_attack {
+                let speed_k = if my_ally && syn.viral_swarm { 0.84 } else { 1.0 };
+                u_mut.atk_anim = 0.24;
                 u_mut.atk_cd = match my_kind {
-                    CellKind::Virus => 0.48,
-                    CellKind::Titan => 1.05,
-                    _ => 0.72,
+                    CellKind::Virus => 0.48 * speed_k,
+                    CellKind::Titan => 1.05 * speed_k,
+                    _ => 0.72 * speed_k,
                 };
             }
 
-            // Mitosis cell division animation & cloning!
+            // Mitosis cell division animation & cloning
             if my_kind == CellKind::Mitosis {
                 u_mut.ability_cd -= dt;
                 if u_mut.ability_cd <= 0.55 && u_mut.div_anim <= 0.0 {
@@ -708,29 +767,41 @@ impl Game for AutowarCellGame {
                         let mut child = self.make_unit(CellKind::Mitosis, my_ally, ox, oy, 0.85 + (self.wave - 1) as f32 * 0.12);
                         child.hp = child.max_hp * 0.85;
                         spawns.push(child);
-                        let (px, py) = Self::norm_to_px(&stage, my_x, my_y);
+                        let (hx, hy) = Self::norm_to_hd(&stage, my_x, my_y);
                         let col = if my_ally { rgb(146, 238, 178) } else { rgb(228, 126, 178) };
-                        self.particles.burst(&mut self.rng, px as f32, py as f32, 8, 18.0, col, self.th.text, 0.0);
+                        self.particles.burst(&mut self.rng, hx * 0.5, hy, 8, 18.0, col, self.th.text, 0.0);
+                        self.waves_fx.push(Shockwave {
+                            nx: my_x,
+                            ny: my_y,
+                            r: 0.02,
+                            max_r: 0.14,
+                            col,
+                        });
                     }
                 }
             } else if my_kind == CellKind::Titan {
                 // Titan AoE shockwave pulse!
                 u_mut.ability_cd -= dt;
-                if u_mut.ability_cd <= 0.0 && best_d2 < 0.25 * 0.25 {
+                if u_mut.ability_cd <= 0.0 && best_d2 < 0.27 * 0.27 {
                     u_mut.ability_cd = 2.8;
                     let col = if my_ally { self.th.gold } else { self.th.bad };
                     self.waves_fx.push(Shockwave {
                         nx: my_x,
                         ny: my_y,
                         r: 0.04,
-                        max_r: 0.28,
+                        max_r: 0.30,
                         col,
                     });
                     for j in 0..n {
                         if self.units[j].ally != my_ally {
                             let d = (self.units[j].nx - my_x).hypot(self.units[j].ny - my_y);
-                            if d < 0.26 {
-                                dmg_events.push((j, my_dmg * 0.65, (self.units[j].nx - my_x) / d.max(0.01), (self.units[j].ny - my_y) / d.max(0.01)));
+                            if d < 0.28 {
+                                dmg_events.push((
+                                    j,
+                                    my_dmg * 0.65,
+                                    (self.units[j].nx - my_x) / d.max(0.01),
+                                    (self.units[j].ny - my_y) / d.max(0.01),
+                                ));
                             }
                         }
                     }
@@ -744,7 +815,6 @@ impl Game for AutowarCellGame {
             u_mut.nx += u_mut.vx * dt;
             u_mut.ny += u_mut.vy * dt;
 
-            // Keep smoothly inside elliptical petri dish boundary
             let r = u_mut.nx.hypot(u_mut.ny);
             if r > 0.86 {
                 u_mut.nx = (u_mut.nx / r) * 0.86;
@@ -752,7 +822,6 @@ impl Game for AutowarCellGame {
             }
         }
 
-        // Apply combat damage & knockback
         let mut played_hit = false;
         for (idx, dmg, kx, ky) in dmg_events {
             if idx < self.units.len() {
@@ -767,12 +836,11 @@ impl Game for AutowarCellGame {
             }
         }
 
-        // Collect death bursts & score
         let mut i = 0;
         while i < self.units.len() {
             if self.units[i].hp <= 0.0 {
                 let dead = self.units.swap_remove(i);
-                let (px, py) = Self::norm_to_px(&stage, dead.nx, dead.ny);
+                let (hx, hy) = Self::norm_to_hd(&stage, dead.nx, dead.ny);
                 if !dead.ally {
                     let pts = match dead.kind {
                         CellKind::Titan => 110,
@@ -783,9 +851,9 @@ impl Game for AutowarCellGame {
                     self.score += pts;
                     self.best = self.best.max(self.score);
                     self.bio_charge = (self.bio_charge + 10.0).min(100.0);
-                    self.particles.burst(&mut self.rng, px as f32, py as f32, 10, 22.0, self.th.bad, self.th.gold, 0.0);
+                    self.particles.burst(&mut self.rng, hx * 0.5, hy, 10, 22.0, self.th.bad, self.th.gold, 0.0);
                 } else {
-                    self.particles.burst(&mut self.rng, px as f32, py as f32, 8, 18.0, self.th.good, self.th.muted, 0.0);
+                    self.particles.burst(&mut self.rng, hx * 0.5, hy, 8, 18.0, self.th.good, self.th.muted, 0.0);
                 }
             } else {
                 i += 1;
@@ -793,7 +861,6 @@ impl Game for AutowarCellGame {
         }
         self.units.extend(spawns);
 
-        // Check wave victory / defeat
         let allies_left = self.units.iter().filter(|u| u.ally).count();
         let enemies_left = self.units.len() - allies_left;
         if enemies_left == 0 {
@@ -801,202 +868,219 @@ impl Game for AutowarCellGame {
         } else if allies_left == 0 {
             self.phase = Phase::GameOver;
             self.cause_ru = format!("Патогены поглотили твой штамм на волне {}/{}!", self.wave, MAX_WAVES);
-            self.tip_ru = "Совет: сбрасывай Фаланги [1] впереди, а Митоз [3] прикроет тыл делением!".into();
+            self.tip_ru = "Совет: сбрасывай Фаланги [1] впереди ради синергии ЩИТ, а Митоз [3] прикроет тыл!".into();
             sfx.play(SfxKind::Crash);
         }
     }
 
     fn render(&self, canvas: &mut PixelCanvas) {
-        let lab_bg = lerp_rgb(self.th.bg, rgb(9, 17, 16), 0.72);
-        canvas.clear(lab_bg);
+        let lab_top = lerp_rgb(self.th.bg, rgb(7, 15, 16), 0.78);
+        let lab_bot = lerp_rgb(self.th.bg, rgb(11, 21, 22), 0.78);
+        canvas.clear_grad_v(lab_top, lab_bot);
 
         let stage = Stage::compute(canvas.w, canvas.h);
-        let (cx, cy, rx, ry) = Self::dish_geometry(&stage);
+        let (cx, cy, rx, ry) = Self::dish_geometry_hd(&stage);
 
-        // Render calm elliptical Petri Dish (fast squared-distance loop — zero sqrt!)
+        // 1. SMOOTH 2×2 QUADRANT HD OPTICAL GLASS PETRI DISH (`canvas.hd_pixels` direct write!)
         let inv_rx2 = 1.0 / (rx.max(1) as f32 * rx.max(1) as f32);
         let inv_ry2 = 1.0 / (ry.max(1) as f32 * ry.max(1) as f32);
-        let agar_center = lerp_rgb(self.th.bg2, rgb(22, 46, 40), 0.68);
-        let agar_edge = lerp_rgb(self.th.bg, rgb(12, 26, 24), 0.78);
-        let glass_rim = rgb(104, 152, 156);
-        let glass_hi = rgb(176, 222, 226);
+        let agar_center = lerp_rgb(self.th.bg2, rgb(22, 54, 48), 0.72);
+        let agar_mid = lerp_rgb(self.th.bg2, rgb(15, 36, 34), 0.78);
+        let agar_edge = lerp_rgb(self.th.bg, rgb(10, 22, 24), 0.82);
+        let glass_rim = rgb(98, 156, 164);
+        let glass_hi = rgb(206, 242, 248);
+        let glass_sh = rgb(34, 62, 66);
 
-        let y0 = (cy - ry - 2).max(stage.px_y0).max(0);
-        let y1 = (cy + ry + 2).min(stage.px_y0 + stage.px_h - 1).min(canvas.ph as i32 - 1);
-        let x0 = (cx - rx - 2).max(0);
-        let x1 = (cx + rx + 2).min(canvas.pw as i32 - 1);
+        let y0 = (cy - ry - 4).max(stage.hd_y0).max(0);
+        let y1 = (cy + ry + 4).min(stage.hd_y0 + stage.hd_h - 1).min(canvas.hdh as i32 - 1);
+        let x0 = (cx - rx - 6).max(0);
+        let x1 = (cx + rx + 6).min(canvas.hdw as i32 - 1);
 
         for py in y0..=y1 {
             let dy = (py - cy) as f32;
             let dy2 = dy * dy * inv_ry2;
-            let off = py as usize * canvas.pw;
+            let off = py as usize * canvas.hdw;
             for px in x0..=x1 {
                 let dx = (px - cx) as f32;
                 let d2 = dx * dx * inv_rx2 + dy2;
-                if d2 > 1.08 {
+                if d2 > 1.09 {
                     continue;
                 }
-                let col = if d2 > 0.99 {
-                    if dx < 0.0 && dy < 0.0 { glass_hi } else { glass_rim }
-                } else if d2 > 0.94 {
-                    rgb(28, 54, 52)
+                let col = if d2 > 1.02 {
+                    // Outer beveled optical glass lip with directional studio specular reflection
+                    if dx < -rx as f32 * 0.15 && dy < -ry as f32 * 0.15 {
+                        glass_hi
+                    } else if dx > rx as f32 * 0.25 && dy > ry as f32 * 0.20 {
+                        lerp_rgb(glass_rim, rgb(148, 206, 214), 0.35)
+                    } else {
+                        glass_rim
+                    }
+                } else if d2 > 0.96 {
+                    // Inner glass meniscus shadow wall
+                    lerp_rgb(glass_sh, glass_rim, ((d2 - 0.96) / 0.06).clamp(0.0, 1.0) * 0.5)
                 } else {
-                    let mut c = lerp_rgb(agar_center, agar_edge, d2);
-                    // Subtle microscope hairline crosshair
-                    if px == cx || py == cy {
-                        c = lerp_rgb(c, glass_rim, 0.16);
+                    // Smooth microscope backlit agar plate with subtle reticle rings!
+                    let mut c = if d2 < 0.45 {
+                        lerp_rgb(agar_center, agar_mid, d2 / 0.45)
+                    } else {
+                        lerp_rgb(agar_mid, agar_edge, (d2 - 0.45) / 0.51)
+                    };
+                    // Subtle top-left backlit specular caustics
+                    let caust = (-dx * 0.35 / rx.max(1) as f32 - dy * 0.35 / ry.max(1) as f32).clamp(0.0, 0.4);
+                    if caust > 0.05 {
+                        c = lerp_rgb(c, rgb(58, 122, 114), caust * 0.32);
+                    }
+                    // Precision microscope hairline crosshair & concentric measurement rings
+                    if px == cx || py == cy || (d2 - 0.25).abs() < 0.008 || (d2 - 0.62).abs() < 0.008 {
+                        c = lerp_rgb(c, glass_rim, 0.18);
                     }
                     c
                 };
-                canvas.pixels[off + px as usize] = col;
+                canvas.hd_pixels[off + px as usize] = col;
             }
         }
 
-        // Gentle floating microscopic agar bubbles
+        // Subtle curved top-left glass reflection arc inside petri rim
+        for i in 0..34 {
+            let a = std::f32::consts::PI * (1.08 + (i as f32 / 33.0) * 0.34);
+            let gx = cx + (a.cos() * rx as f32 * 0.91) as i32;
+            let gy = cy + (a.sin() * ry as f32 * 0.91) as i32;
+            canvas.blend_hd(gx, gy, rgb(224, 248, 252), 0.45);
+        }
+
+        // Gentle floating microscopic organelles & agar bubbles
         for sp in &self.specks {
             let bx = cx + ((sp.nx + (self.t * 0.35 + sp.phase).sin() * 0.015) * rx as f32) as i32;
             let by = cy + ((sp.ny + (self.t * 0.28 + sp.phase).cos() * 0.015) * ry as f32) as i32;
-            canvas.set_px(bx, by, rgb(52, 92, 84));
-        }
-
-        // Render Titan shockwave rings
-        for sw in &self.waves_fx {
-            let (sx, sy) = Self::norm_to_px(&stage, sw.nx, sw.ny);
-            let rr = (sw.r * ry as f32).round().max(2.0) as i32;
-            canvas.stroke_circle_px(sx, sy, rr, sw.col);
-        }
-
-        // Render scaled animated organic cell units!
-        let base_scale = (ry as f32 / 26.0).clamp(0.70, 1.95);
-        for u in &self.units {
-            let (ux, uy) = Self::norm_to_px(&stage, u.nx, u.ny);
-            let breath = 1.0 + 0.08 * (self.t * 4.4 + u.pulse_phase).sin();
-            let mut sx = base_scale * breath;
-            let mut sy = base_scale * breath;
-            if u.div_anim > 0.0 {
-                // Organic Mitosis pinch/stretch division animation!
-                let stretch = (u.div_anim / 0.55).clamp(0.0, 1.0);
-                sx *= 1.0 + 0.42 * stretch;
-                sy *= 1.0 - 0.22 * stretch;
+            canvas.blend_hd(bx, by, rgb(86, 152, 142), 0.55);
+            if sp.rad > 1.8 {
+                canvas.blend_hd(bx + 1, by, rgb(124, 198, 186), 0.35);
             }
-            let (sprite, pal): (&[&str], &[(char, Rgb)]) = match (u.kind, u.ally) {
-                (CellKind::Phalanx, true) => (
-                    PHALANX_SPRITE,
-                    &[
-                        ('S', rgb(104, 218, 162)),
-                        ('C', rgb(56, 152, 114)),
-                        ('W', rgb(198, 246, 222)),
-                        ('N', rgb(246, 214, 112)),
-                    ],
-                ),
-                (CellKind::Phalanx, false) => (
-                    PHALANX_SPRITE,
-                    &[
-                        ('S', rgb(228, 102, 112)),
-                        ('C', rgb(156, 52, 66)),
-                        ('W', rgb(248, 198, 202)),
-                        ('N', rgb(246, 184, 92)),
-                    ],
-                ),
-                (CellKind::Virus, true) => (
-                    VIRUS_SPRITE,
-                    &[
-                        ('S', rgb(118, 224, 246)),
-                        ('C', rgb(62, 166, 202)),
-                        ('W', rgb(242, 248, 252)),
-                    ],
-                ),
-                (CellKind::Virus, false) => (
-                    VIRUS_SPRITE,
-                    &[
-                        ('S', rgb(236, 128, 92)),
-                        ('C', rgb(186, 68, 76)),
-                        ('W', rgb(252, 226, 178)),
-                    ],
-                ),
-                (CellKind::Mitosis, true) => (
-                    MITOSIS_SPRITE,
-                    &[
-                        ('C', rgb(156, 232, 152)),
-                        ('W', rgb(224, 250, 220)),
-                        ('N', rgb(72, 178, 122)),
-                    ],
-                ),
-                (CellKind::Mitosis, false) => (
-                    MITOSIS_SPRITE,
-                    &[
-                        ('C', rgb(206, 124, 228)),
-                        ('W', rgb(244, 212, 252)),
-                        ('N', rgb(138, 62, 168)),
-                    ],
-                ),
-                (CellKind::Titan, true) => (
-                    TITAN_SPRITE,
-                    &[
-                        ('S', rgb(244, 204, 104)),
-                        ('C', rgb(72, 176, 136)),
-                        ('W', rgb(238, 246, 224)),
-                        ('N', rgb(246, 216, 118)),
-                    ],
-                ),
-                (CellKind::Titan, false) => (
-                    TITAN_SPRITE,
-                    &[
-                        ('S', rgb(236, 92, 108)),
-                        ('C', rgb(136, 42, 66)),
-                        ('W', rgb(250, 198, 196)),
-                        ('N', rgb(244, 156, 86)),
-                    ],
-                ),
+        }
+
+        // 2. Glowing AoE Shockwave Rings (double-layered aspect-corrected HD rings!)
+        for sw in &self.waves_fx {
+            let (sx, sy) = Self::norm_to_hd(&stage, sw.nx, sw.ny);
+            let rr_y = (sw.r * ry as f32).round().max(2.0) as i32;
+            let rr_x = (sw.r * rx as f32).round().max(4.0) as i32;
+            let fade = (1.0 - sw.r / sw.max_r.max(0.01)).clamp(0.0, 1.0);
+            canvas.radial_glow_hd(sx as i32, sy as i32, rr_x / 2, rr_y / 2, sw.col, fade * 0.24);
+            canvas.stroke_ellipse_hd(sx as i32, sy as i32, rr_x, rr_y, sw.col);
+            if rr_x > 4 && rr_y > 2 {
+                canvas.stroke_ellipse_hd(sx as i32, sy as i32, rr_x - 2, rr_y - 1, lerp_rgb(sw.col, rgb(252, 250, 236), 0.45));
+            }
+        }
+
+        // 3. Glowing `aa_line_hd` Projectile Trails & Bio-Bolts!
+        for pr in &self.projectiles {
+            let (ax, ay) = Self::norm_to_hd(&stage, pr.x0, pr.y0);
+            let (bx, by) = Self::norm_to_hd(&stage, pr.x1, pr.y1);
+            let t1 = pr.t.clamp(0.0, 1.0);
+            let t0 = (pr.t - 0.36).max(0.0);
+            let px0 = ax + (bx - ax) * t0;
+            let py0 = ay + (by - ay) * t0;
+            let px1 = ax + (bx - ax) * t1;
+            let py1 = ay + (by - ay) * t1;
+            canvas.aa_line_hd(px0, py0, px1, py1, pr.col, 0.92);
+            canvas.fill_circle_hd(px1 as i32, py1 as i32, 1, rgb(252, 254, 248));
+            canvas.radial_glow_hd(px1 as i32, py1 as i32, 6, 3, pr.col, 0.40);
+        }
+
+        // 4. 32-BIT HD SHADED MULTI-PART BIO-MECH UNITS (`draw_hd_gladiator` + cellular membranes + HD HP bars!)
+        // Sort by Y for clean isometric depth layering!
+        let mut order: Vec<usize> = (0..self.units.len()).collect();
+        order.sort_by(|&a, &b| self.units[a].ny.total_cmp(&self.units[b].ny));
+
+        let base_size = (ry as f32 * 0.26).clamp(8.0, 14.5);
+        for &idx in &order {
+            let u = &self.units[idx];
+            let (ux, uy) = Self::norm_to_hd(&stage, u.nx, u.ny);
+            let breath = 1.0 + 0.05 * (self.t * 4.2 + u.pulse_phase).sin();
+            let kind_scale = match u.kind {
+                CellKind::Titan => 1.24,
+                CellKind::Phalanx => 1.04,
+                CellKind::Mitosis => 0.96,
+                CellKind::Virus => 0.88,
             };
-            blit_sprite_centered(
+            let size = (base_size * kind_scale * breath).clamp(8.0, 18.0);
+            let feet_y = uy + size * 0.42;
+
+            let (col_hi, col_acc, mem_col) = match (u.kind, u.ally) {
+                (CellKind::Phalanx, true) => (rgb(98, 214, 158), rgb(244, 212, 112), rgb(86, 218, 158)),
+                (CellKind::Phalanx, false) => (rgb(218, 86, 102), rgb(246, 178, 88), rgb(228, 92, 108)),
+                (CellKind::Virus, true) => (rgb(104, 218, 246), rgb(224, 250, 255), rgb(96, 216, 246)),
+                (CellKind::Virus, false) => (rgb(236, 118, 82), rgb(252, 216, 128), rgb(238, 112, 86)),
+                (CellKind::Mitosis, true) => (rgb(148, 232, 144), rgb(118, 248, 212), rgb(142, 236, 152)),
+                (CellKind::Mitosis, false) => (rgb(198, 116, 234), rgb(246, 198, 252), rgb(202, 112, 238)),
+                (CellKind::Titan, true) => (rgb(242, 202, 96), rgb(104, 228, 182), rgb(246, 206, 98)),
+                (CellKind::Titan, false) => (rgb(232, 78, 98), rgb(252, 168, 76), rgb(238, 86, 102)),
+            };
+
+            // Translucent cellular membrane aura & organelle ring around each bio-mech!
+            let mem_rx = (size * 1.15 * if u.div_anim > 0.0 { 1.25 } else { 1.0 }) as i32;
+            let mem_ry = (size * 0.56) as i32;
+            canvas.radial_glow_hd(ux as i32, uy as i32, mem_rx + 4, mem_ry + 3, mem_col, if u.div_anim > 0.0 { 0.32 } else { 0.14 });
+            canvas.stroke_ellipse_hd(ux as i32, uy as i32, mem_rx, mem_ry, scale_rgb(mem_col, 0.58));
+
+            // 32-bit HD Articulated Bio-Gladiator unit!
+            draw_hd_gladiator(
                 canvas,
-                sprite,
-                pal,
                 ux,
-                uy,
-                sx,
-                sy,
-                false,
-                Some(OUTLINE_DARK),
+                feet_y,
+                size,
+                u.kind.class_id(),
+                self.t * 6.0 + u.pulse_phase,
+                u.facing_right,
+                u.atk_anim > 0.0,
+                col_hi,
+                col_acc,
                 if u.hit_flash > 0.0 { Some(rgb(252, 248, 236)) } else { None },
             );
 
-            // Crisp miniature HP bar above damaged cells
+            // Mitosis division twin-core flash
+            if u.div_anim > 0.0 {
+                let sp = (u.div_anim / 0.55) * size * 0.7;
+                canvas.fill_circle_hd((ux - sp) as i32, uy as i32, 1, rgb(232, 255, 242));
+                canvas.fill_circle_hd((ux + sp) as i32, uy as i32, 1, rgb(232, 255, 242));
+            }
+
+            // Crisp HD HP bar above damaged cells
             if u.hp < u.max_hp * 0.98 {
-                let bw = (7.0 * base_scale).round() as i32;
+                let bw = (size * 1.8).round().clamp(10.0, 26.0) as i32;
                 let hp_col = if u.ally { self.th.good } else { self.th.bad };
-                draw_bar_px(
+                draw_bar_hd(
                     canvas,
-                    ux - bw / 2,
-                    uy - (4.5 * base_scale) as i32 - 2,
+                    ux as i32 - bw / 2,
+                    (feet_y - size - 3.0) as i32,
                     bw,
-                    1,
+                    2,
                     u.hp / u.max_hp.max(1.0),
                     hp_col,
-                    hp_col,
-                    rgb(16, 20, 24),
+                    lerp_rgb(hp_col, rgb(252, 250, 224), 0.3),
+                    rgb(14, 18, 22),
+                    None,
                 );
             }
         }
 
-        // Clean compact Spore Drop selector bar in top-left of stage
-        let bio_w = (canvas.w as i32 / 5).clamp(16, 36);
+        // 5. Compact Bio-Drop Bar (top-left), Wave Progression Track (top-center) & Active Synergies (top-right)!
+        let bio_w = (stage.hd_w / 5).clamp(28, 72);
         let sel_kind = CellKind::ALL[self.selected_drop.min(3)];
         let ready = self.bio_charge >= sel_kind.bio_cost();
-        draw_bar_px(
+        draw_bar_hd(
             canvas,
-            2,
-            stage.px_y0 + 1,
+            4,
+            stage.hd_y0 + 1,
             bio_w,
-            2,
+            3,
             self.bio_charge / 100.0,
             if ready { self.th.good } else { self.th.accent2 },
             self.th.gold,
-            rgb(18, 28, 26),
+            rgb(14, 24, 24),
+            Some(rgb(56, 86, 84)),
         );
         canvas.put_text(
-            (bio_w + 4) as usize,
+            (bio_w / 2 + 4) as usize,
             stage.top_row,
             &format!(
                 "БИО {:>3.0}% · [{}] {} ({:.0}%)",
@@ -1009,6 +1093,51 @@ impl Game for AutowarCellGame {
             None,
             ready,
         );
+
+        // Clear visual 8-Wave Progression Track centered at top of dish!
+        let mut wave_str = String::from("ВОЛНЫ: ");
+        for w in 1..=MAX_WAVES {
+            if w < self.wave {
+                wave_str.push('●');
+            } else if w == self.wave {
+                wave_str.push('◉');
+            } else {
+                wave_str.push('○');
+            }
+            if w < MAX_WAVES {
+                wave_str.push(' ');
+            }
+        }
+        let wlen = wave_str.chars().count();
+        let w_col = canvas.w.saturating_sub(wlen) / 2;
+        if w_col > (bio_w / 2 + 28) as usize {
+            canvas.put_text(w_col, stage.top_row, &wave_str, self.th.accent2, None, true);
+        }
+
+        // Active Colony Synergy Badges on top-right!
+        let syn = self.active_synergies();
+        let mut syn_tags: Vec<(&str, Rgb)> = Vec::new();
+        if syn.shield_wall {
+            syn_tags.push(("ЩИТ -15%ур", rgb(104, 218, 158)));
+        }
+        if syn.viral_swarm {
+            syn_tags.push(("РОЙ +18%ск", rgb(118, 224, 246)));
+        }
+        if syn.bio_division {
+            syn_tags.push(("МИТОЗ +25%био", rgb(176, 236, 148)));
+        }
+        if syn.titan_alpha {
+            syn_tags.push(("ТИТАН +16%ур", rgb(246, 208, 102)));
+        }
+        let mut s_row = stage.top_row;
+        for &(tag, col) in syn_tags.iter().take(4) {
+            let tw = tag.chars().count() + 2;
+            let sx = canvas.w.saturating_sub(tw + 2);
+            if sx > w_col + wlen + 2 && s_row < stage.bot_row {
+                canvas.put_pill(sx, s_row, tag, self.th.bg, col, true);
+                s_row += 1;
+            }
+        }
 
         self.particles.render(canvas);
         self.popups.render(canvas);
@@ -1032,7 +1161,6 @@ impl Game for AutowarCellGame {
         );
 
         if self.phase == Phase::Draft {
-            // Clean 3-card Russian Mutation Draft Modal!
             let mw = canvas.w.saturating_sub(8).clamp(54, 110);
             let mh = 13usize.min(canvas.h.saturating_sub(6));
             let x0 = (canvas.w.saturating_sub(mw)) / 2;
@@ -1087,7 +1215,7 @@ impl Game for AutowarCellGame {
         } else {
             let drop_lbl = format!("Высадить: {}", sel_kind.name());
             let btns = [
-                ActionBtn::normal("1-4 / ←→", "Тип клетки", self.th.accent2),
+                ActionBtn::normal("1-4 / ←→", "Тип био-юнита", self.th.accent2),
                 if ready {
                     ActionBtn::primary("Space", &drop_lbl, self.th.good)
                 } else {
@@ -1100,12 +1228,12 @@ impl Game for AutowarCellGame {
 
         if self.phase == Phase::Start {
             let pulse = 0.5 + 0.5 * (self.t * 4.0).sin();
-            let (ax, ay) = Self::norm_to_px(&stage, -0.42, 0.0);
+            let (ax, ay) = Self::norm_to_hd(&stage, -0.44, 0.0);
             draw_here_marker(
                 canvas,
                 &self.th,
-                ax.clamp(6, canvas.w as i32 - 6) as usize,
-                ((ay - 8).max(6) / 2) as usize,
+                (ax as i32 / 2).clamp(6, (canvas.w as i32 - 6).max(6)) as usize,
+                ((ay as i32 - 10).max(6) / 2) as usize,
                 "ТВОЙ ШТАММ",
                 pulse,
             );
@@ -1113,14 +1241,14 @@ impl Game for AutowarCellGame {
                 canvas,
                 &self.th,
                 "AUTOWAR // CELL",
-                "Веди клеточный рой в чашке Петри, высаживай подкрепление и мутируй!",
+                "Веди 32-битный био-рой в чашке Петри, собирай синергии и мутируй!",
                 &[
-                    ("1", rgb(104, 218, 162), "Фаланга — крепкий щит, отражает урон"),
-                    ("2", rgb(118, 224, 246), "Вирус — высокая скорость и частые удары"),
-                    ("3/4", self.th.gold, "Митоз делится сам · Титан бьёт ударной волной!"),
+                    ("1/2", rgb(104, 218, 162), "Фаланга (щит) и Вирус (скорость + синергия Роя)"),
+                    ("3/4", self.th.gold, "Митоз (дальние болты + деление) и Титан (ударная волна!)"),
+                    ("★", self.th.accent2, "Синергии активируются автоматически при сборе отряда"),
                 ],
                 &[
-                    ("1-4 / ←→", "Выбрать тип клетки для сброса в чашку"),
+                    ("1-4 / ←→", "Выбрать тип био-юнита для высадки"),
                     ("Space / Enter", "Высадить подкрепление / Выбрать мутацию"),
                     ("R", "Начать с нового штамма (Волна 1)"),
                 ],
@@ -1142,7 +1270,7 @@ impl Game for AutowarCellGame {
                     fmt_num(self.best)
                 ),
                 won,
-                Some((cx, cy)),
+                Some((cx / 2, cy)),
                 self.t,
             );
         }
@@ -1153,12 +1281,12 @@ impl Game for AutowarCellGame {
                 &self.th,
                 "ПРАВИЛА: AUTOWAR // CELL",
                 &[
-                    "• Твои зелёно-голубые клетки слева сражаются с патогенами справа автоматически.",
-                    "• Во время боя копится БИО-заряд (ускоряется за уничтожение врагов).",
-                    "• Выбирай клетку [1-4 / ←→] и жми [Space] для тактической высадки в бой:",
-                    "  [1] Фаланга (щит) · [2] Вирус (скорость) · [3] Митоз (деление) · [4] Титан!",
-                    "• После каждой победной волны открывается драфт 1 из 3 мощных мутаций.",
-                    "• Победи все 8 волн патогенов, чтобы вывести идеальный штамм!",
+                    "• Твои био-мехи слева сражаются с патогенами справа автоматически.",
+                    "• Копи БИО-заряд, выбирай юнит [1-4 / ←→] и жми [Space] для высадки:",
+                    "  [1] Фаланга (щит) · [2] Вирус (ассасин) · [3] Митоз (маг-клон) · [4] Титан!",
+                    "• Синергии: 2+ Фаланги (-15% урон), 3+ Вируса (+18% скорость),",
+                    "  2+ Митоза (+25% био-заряд), 1+ Титан (+16% урон всей колонии)!",
+                    "• После каждой волны выбирай 1 из 3 мутаций — победи все 8 волн!",
                 ],
             );
         }

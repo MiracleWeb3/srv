@@ -3,6 +3,8 @@
 pub mod canvas;
 pub mod catalog_art;
 pub mod font;
+pub mod hd;
+pub mod hd_atlas;
 pub mod kits;
 pub mod sprite;
 pub mod ui;

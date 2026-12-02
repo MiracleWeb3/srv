@@ -1,146 +1,29 @@
-//! Game 2: Katana ZERO — Neo-noir cyber-samurai rooftop action with Chronos slow-mo,
-//! crisp katana crescent smear, golden parryable bullets with dashed yellow laser aims,
-//! balconies, shield mechs, and giant BigFont Style Rank (D..S+)!
+//! Game 2: Katana ZERO — 32/64-Bit HD zoomed-out neo-noir rooftop action with
+//! megacity parallax, glowing neon signs, anti-aliased rain & wet specular reflections,
+//! articulated HD Cyber-Samurai with Chronos slow-mo afterimage ghosts, smooth crescent
+//! `aa_line_hd` slash arcs, Phong parryable bullets with parry ring indicator, balconies & waves!
 
 use crate::audio::{Sfx, SfxKind};
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::font::{draw_big, measure_big};
-use crate::engine::sprite::{blit_sprite_centered, PopupManager, OUTLINE_DARK};
+use crate::engine::hd::{
+    draw_hd_megacity, draw_hd_samurai, draw_hd_soldier, SamuraiPose, HD_OUTLINE,
+};
+use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
-    draw_action_buttons, draw_bar_px, draw_gameover_card, draw_help_card, draw_here_marker,
-    draw_start_card, draw_telegraph, draw_top_stats, fmt_num, ActionBtn,
+    draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
+    draw_telegraph, draw_top_stats, fmt_num, ActionBtn,
 };
 use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng, Theme, THEMES};
 use crate::games::arcade::{
-    draw_calm_skyline, draw_dashed_line_px, draw_ground_shadow, shake_offset, DeathInfo, Phase,
-    Stage, WorldParticles,
+    draw_bar_hd, draw_dashed_line_hd, shake_offset_hd, DeathInfo, Phase, Stage, WorldParticles,
 };
 use crate::term::Key;
 
 const GROUND_Y: f32 = 85.0;
 const BALCONY_Y: f32 = 54.0;
-const GRAVITY: f32 = 240.0;
+const GRAVITY: f32 = 245.0;
 const JUMP_VY: f32 = -88.0;
-
-// BRIGHT crisp white+cyan samurai with flowing crimson scarf!
-const PAL_SAMURAI: &[(char, Rgb)] = &[
-    ('W', rgb(246, 248, 252)), // crisp white haori & katana core
-    ('C', rgb(104, 222, 248)), // bright ice-cyan trim & visor glow
-    ('R', rgb(236, 72, 92)),   // vivid flowing crimson scarf
-    ('M', rgb(176, 44, 64)),   // scarf fold shadow
-    ('D', rgb(30, 36, 52)),    // midnight charcoal hakama
-    ('S', rgb(188, 212, 230)), // steel katana edge
-];
-
-const SAMURAI_RUN0: &[&str] = &[
-    ".....WWWW...",
-    "....WWCCWW..",
-    ".RMR.WWWW...",
-    "RR..WWCCWW..",
-    "...WWWWWW.SS",
-    "...WWCCWSS..",
-    "....DDDD....",
-    "...DD..DD...",
-    "..DD....DD..",
-    "..WW....DD..",
-    ".........WW.",
-    "............",
-];
-
-const SAMURAI_RUN1: &[&str] = &[
-    ".....WWWW...",
-    "....WWCCWW..",
-    "RMR..WWWW...",
-    ".RR.WWCCWW..",
-    "...WWWWWWSS.",
-    "...WWCCWSS..",
-    "....DDDD....",
-    "....DDDD....",
-    "...DD..DD...",
-    "...WW..WW...",
-    "............",
-    "............",
-];
-
-const SAMURAI_SLASH: &[&str] = &[
-    "......WWWW....",
-    ".....WWCCWW...",
-    ".RRMR.WWWW..CC",
-    "RR...WWCCWWCCW",
-    "....WWWWWWWWW.",
-    "....WWCCWW....",
-    "....DDDDDD....",
-    "...DD....DD...",
-    "..WW......WW..",
-    "..............",
-];
-
-const SAMURAI_ROLL: &[&str] = &[
-    "....WWWW....",
-    "..RRWWCCWW..",
-    ".RRWWDDDDWW.",
-    "..WWDDDDCC..",
-    "....WWWW....",
-];
-
-const SAMURAI_JUMP: &[&str] = &[
-    ".....WWWW...",
-    "....WWCCWW..",
-    ".RMR.WWWW...",
-    "RR..WWCCWWSS",
-    "...WWWWWWSS.",
-    "...DDDDDD...",
-    "..DD....DD..",
-    "..WW....WW..",
-    "............",
-];
-
-// DISTINCT AMBER-GOLD enemy palette — zero red-on-red mud against midnight slate!
-const PAL_ENEMY: &[(char, Rgb)] = &[
-    ('G', rgb(248, 206, 88)),  // bright amber-gold armor & visor
-    ('O', rgb(198, 130, 48)),  // rich bronze coat
-    ('Y', rgb(252, 236, 152)), // bright gold highlight
-    ('D', rgb(36, 42, 58)),    // gunmetal dark body
-    ('S', rgb(118, 134, 156)), // weapon barrel steel
-    ('C', rgb(104, 214, 242)), // shield emitter core
-];
-
-const GUNNER_SPR: &[&str] = &[
-    "...GGGG....",
-    "..GGYYGG...",
-    "...OOOO....",
-    ".SSOOOOOO..",
-    "SSSOOGGOO..",
-    "...OOOOOO..",
-    "....DDDD...",
-    "...DD..DD..",
-    "..DD....DD.",
-    "..GG....GG.",
-];
-
-const SHIELD_MECH_SPR: &[&str] = &[
-    "....GGGGGG...",
-    "...GGYYYYGG..",
-    ".CC.OOOOOO...",
-    "CGG.OOGGOOO..",
-    "CGG.OOOOOOO..",
-    "CGG.OOGGOOO..",
-    "CGG..DDDDD...",
-    "CGG..DD.DD...",
-    ".CC.DD...DD..",
-    "....GG...GG..",
-];
-
-const BLADER_SPR: &[&str] = &[
-    "....GGGG...",
-    "...GGYYGG..",
-    "..Y.OOOO...",
-    ".YYOOOOOO..",
-    "YY.OOGGOO..",
-    "....DDDD...",
-    "...DD..DD..",
-    "..GG....GG.",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EnemyKind {
@@ -193,6 +76,15 @@ struct ReflectArc {
     max_ttl: f32,
 }
 
+struct AfterImage {
+    x: f32,
+    y: f32,
+    pose: SamuraiPose,
+    facing_right: bool,
+    ttl: f32,
+    max_ttl: f32,
+}
+
 pub struct KatanaZero {
     w: usize,
     h: usize,
@@ -207,6 +99,7 @@ pub struct KatanaZero {
     py: f32,
     vx: f32,
     vy: f32,
+    run_phase: f32,
     facing: f32,
     jumps_left: u8,
     drop_t: f32,
@@ -214,16 +107,19 @@ pub struct KatanaZero {
     slash_cd: f32,
     roll_t: f32,
     roll_cd: f32,
+    ghost_cd: f32,
     hp: i32,
     invuln_t: f32,
     hit_flash: f32,
 
-    // Chronos slow-mo & Style Rank
+    // Chronos slow-mo, Style Rank & Waves
     chronos_on: bool,
     chronos_energy: f32, // 0..100
-    style_pts: f32,      // 0..100+ maps to D, C, B, A, S, S+
+    style_pts: f32,      // 0..100+ -> D, C, B, A, S, S+
     combo: i32,
     combo_t: f32,
+    wave: i32,
+    wave_kills: i32,
     kills: i32,
     parries: i32,
 
@@ -242,6 +138,7 @@ pub struct KatanaZero {
     bullets: Vec<Bullet>,
     slashes: Vec<SlashArc>,
     reflects: Vec<ReflectArc>,
+    ghosts: Vec<AfterImage>,
     particles: WorldParticles,
     popups: PopupManager,
     death: DeathInfo,
@@ -258,10 +155,11 @@ impl KatanaZero {
             rng: Rng::from_time(),
             phase: Phase::Start,
             show_help: false,
-            px: world_w * 0.24,
+            px: world_w * 0.22,
             py: GROUND_Y,
             vx: 0.0,
             vy: 0.0,
+            run_phase: 0.0,
             facing: 1.0,
             jumps_left: 2,
             drop_t: 0.0,
@@ -269,14 +167,17 @@ impl KatanaZero {
             slash_cd: 0.0,
             roll_t: 0.0,
             roll_cd: 0.0,
+            ghost_cd: 0.0,
             hp: 3,
             invuln_t: 0.0,
             hit_flash: 0.0,
             chronos_on: false,
             chronos_energy: 100.0,
-            style_pts: 22.0,
+            style_pts: 24.0,
             combo: 0,
             combo_t: 0.0,
+            wave: 1,
+            wave_kills: 0,
             kills: 0,
             parries: 0,
             t: 0.0,
@@ -292,6 +193,7 @@ impl KatanaZero {
             bullets: Vec::new(),
             slashes: Vec::new(),
             reflects: Vec::new(),
+            ghosts: Vec::new(),
             particles: WorldParticles::new(),
             popups: PopupManager::new(),
             death: DeathInfo::none(),
@@ -306,60 +208,73 @@ impl KatanaZero {
         self.bullets.clear();
         self.slashes.clear();
         self.reflects.clear();
+        self.ghosts.clear();
         self.particles.clear();
         self.popups.clear();
 
         let w = self.world_w;
-        self.px = w * 0.23;
+        self.px = w * 0.21;
         self.py = GROUND_Y;
         self.facing = 1.0;
 
         self.balconies.push(Balcony {
-            x: w * 0.42,
-            w: 44.0,
+            x: w * 0.36,
+            w: 58.0,
         });
         self.balconies.push(Balcony {
-            x: w * 0.78,
-            w: 42.0,
+            x: w * 0.72,
+            w: 56.0,
         });
 
-        // Place an amber-gold gunner already aiming from balcony + one on rooftop for instant visual clarity!
         self.enemies.push(Enemy {
             kind: EnemyKind::Gunner,
-            x: w * 0.72,
+            x: w * 0.62,
             y: GROUND_Y,
-            vx: -14.0,
+            vx: -18.0,
             hp: 1,
             aim_t: 0.48,
             fire_cd: 1.1,
             aim_target_x: self.px,
-            aim_target_y: GROUND_Y - 11.0,
+            aim_target_y: GROUND_Y - 10.0,
             flash: 0.0,
             alive: true,
         });
         self.enemies.push(Enemy {
             kind: EnemyKind::Gunner,
-            x: w * 0.56,
+            x: w * 0.48,
             y: BALCONY_Y,
             vx: 0.0,
             hp: 1,
             aim_t: 0.0,
             fire_cd: 1.55,
             aim_target_x: self.px,
-            aim_target_y: GROUND_Y - 11.0,
+            aim_target_y: GROUND_Y - 10.0,
             flash: 0.0,
             alive: true,
         });
         self.enemies.push(Enemy {
             kind: EnemyKind::ShieldMech,
-            x: w * 0.90,
+            x: w * 0.80,
             y: GROUND_Y,
-            vx: -12.0,
+            vx: -15.0,
             hp: 2,
             aim_t: 0.0,
             fire_cd: 2.0,
             aim_target_x: self.px,
-            aim_target_y: GROUND_Y - 11.0,
+            aim_target_y: GROUND_Y - 10.0,
+            flash: 0.0,
+            alive: true,
+        });
+        self.enemies.push(Enemy {
+            kind: EnemyKind::Blader,
+            x: w * 0.92,
+            y: GROUND_Y,
+            vx: -26.0,
+            hp: 1,
+            aim_t: 0.0,
+            fire_cd: 1.8,
+            aim_target_x: self.px,
+            aim_target_y: GROUND_Y - 10.0,
             flash: 0.0,
             alive: true,
         });
@@ -371,26 +286,30 @@ impl KatanaZero {
         self.show_help = false;
         self.vx = 0.0;
         self.vy = 0.0;
+        self.run_phase = 0.0;
         self.jumps_left = 2;
         self.drop_t = 0.0;
         self.slash_t = 0.0;
         self.slash_cd = 0.0;
         self.roll_t = 0.0;
         self.roll_cd = 0.0;
+        self.ghost_cd = 0.0;
         self.hp = 3;
         self.invuln_t = 0.0;
         self.hit_flash = 0.0;
         self.chronos_on = false;
         self.chronos_energy = 100.0;
-        self.style_pts = 15.0;
+        self.style_pts = 18.0;
         self.combo = 0;
         self.combo_t = 0.0;
+        self.wave = 1;
+        self.wave_kills = 0;
         self.kills = 0;
         self.parries = 0;
         self.score = 0;
         self.hitstop = 0.0;
         self.shake = 0.0;
-        self.spawn_cd = 1.45;
+        self.spawn_cd = 1.35;
         self.death = DeathInfo::none();
         self.seed_scene();
     }
@@ -428,16 +347,50 @@ impl KatanaZero {
         self.chronos_energy = (self.chronos_energy + 16.0).min(100.0);
     }
 
+    fn register_kill(&mut self, sfx: &mut Sfx) {
+        self.kills += 1;
+        self.wave_kills += 1;
+        let need = 7 + self.wave * 2;
+        if self.wave_kills >= need {
+            self.wave_kills = 0;
+            self.wave += 1;
+            self.score += 350;
+            self.best = self.best.max(self.score);
+            self.hp = (self.hp + 1).min(3);
+            self.chronos_energy = 100.0;
+            sfx.play(SfxKind::Win);
+            let nw = self.wave;
+            self.push_popup_world(
+                self.world_w * 0.45,
+                22.0,
+                format!("ВОЛНА {} ЗАЧИЩЕНА! +350 · +1 ♥", nw),
+                self.theme.bg,
+                self.theme.gold,
+            );
+        }
+    }
+
+    fn current_pose(&self) -> SamuraiPose {
+        if self.slash_t > 0.0 {
+            SamuraiPose::Slash
+        } else if self.roll_t > 0.0 {
+            SamuraiPose::Roll
+        } else if self.py < GROUND_Y - 2.0 && self.vy.abs() > 2.0 {
+            SamuraiPose::Jump
+        } else {
+            SamuraiPose::Run
+        }
+    }
+
     fn perform_slash(&mut self, sfx: &mut Sfx) {
         if self.slash_cd > 0.0 {
             return;
         }
-        // Auto-orient toward nearest threat within close range if none in front
         let mut dir = self.facing;
-        let threat_left = self.enemies.iter().any(|e| e.alive && e.x < self.px && (self.px - e.x) < 28.0)
-            || self.bullets.iter().any(|b| b.alive && !b.reflected && b.x < self.px && (self.px - b.x) < 24.0);
-        let threat_right = self.enemies.iter().any(|e| e.alive && e.x >= self.px && (e.x - self.px) < 36.0)
-            || self.bullets.iter().any(|b| b.alive && !b.reflected && b.x >= self.px && (b.x - self.px) < 30.0);
+        let threat_left = self.enemies.iter().any(|e| e.alive && e.x < self.px && (self.px - e.x) < 34.0)
+            || self.bullets.iter().any(|b| b.alive && !b.reflected && b.x < self.px && (self.px - b.x) < 30.0);
+        let threat_right = self.enemies.iter().any(|e| e.alive && e.x >= self.px && (e.x - self.px) < 42.0)
+            || self.bullets.iter().any(|b| b.alive && !b.reflected && b.x >= self.px && (b.x - self.px) < 36.0);
         if threat_left && !threat_right {
             dir = -1.0;
         } else if threat_right {
@@ -445,26 +398,34 @@ impl KatanaZero {
         }
         self.facing = dir;
         self.slash_t = 0.22;
-        self.slash_cd = 0.24;
+        self.slash_cd = 0.23;
         self.roll_t = 0.0;
-        self.vx = dir * 68.0;
+        self.vx = dir * 82.0;
+        self.ghosts.push(AfterImage {
+            x: self.px,
+            y: self.py,
+            pose: SamuraiPose::Slash,
+            facing_right: dir >= 0.0,
+            ttl: 0.26,
+            max_ttl: 0.26,
+        });
         sfx.play(SfxKind::Slash);
 
-        let sx = self.px + dir * 13.0;
-        let sy = self.py - 11.0;
+        let sx = self.px + dir * 16.0;
+        let sy = self.py - 10.0;
         let mut parried_any = false;
 
-        // 1. Parry golden bullets in generous arc!
+        // 1. Parry glowing golden bullets in generous arc!
         for i in 0..self.bullets.len() {
             if !self.bullets[i].alive || self.bullets[i].reflected {
                 continue;
             }
             let bx = self.bullets[i].x;
             let by = self.bullets[i].y;
-            let d = ((bx - sx).powi(2) + (by - sy).powi(2)).sqrt();
-            if d < 22.0 || ((bx - self.px).abs() < 18.0 && (by - sy).abs() < 15.0) {
+            let d = (bx - sx).hypot(by - sy);
+            if d < 26.0 || ((bx - self.px).abs() < 22.0 && (by - sy).abs() < 16.0) {
                 self.bullets[i].reflected = true;
-                self.bullets[i].vx = -self.bullets[i].vx * 1.45;
+                self.bullets[i].vx = -self.bullets[i].vx * 1.50;
                 self.bullets[i].vy = -self.bullets[i].vy * 1.35;
                 parried_any = true;
                 self.parries += 1;
@@ -477,15 +438,15 @@ impl KatanaZero {
                 self.reflects.push(ReflectArc {
                     x: bx,
                     y: by,
-                    ttl: 0.28,
-                    max_ttl: 0.28,
+                    ttl: 0.30,
+                    max_ttl: 0.30,
                 });
                 self.particles.burst(
                     &mut self.rng,
                     bx,
                     by,
                     18,
-                    64.0,
+                    72.0,
                     rgb(252, 232, 128),
                     rgb(106, 222, 248),
                     15.0,
@@ -506,6 +467,7 @@ impl KatanaZero {
         // 2. Slice enemies in slash arc!
         let mut kill_events: Vec<(f32, f32, &'static str, Rgb)> = Vec::new();
         let mut blocked_spot: Option<(f32, f32)> = None;
+        let mut kill_count = 0usize;
         for i in 0..self.enemies.len() {
             if !self.enemies[i].alive {
                 continue;
@@ -514,22 +476,21 @@ impl KatanaZero {
             let ey = self.enemies[i].y;
             let ekind = self.enemies[i].kind;
             let dx = ex - self.px;
-            let dy = (ey - 11.0) - sy;
-            if dx * dir > -8.0 && dx * dir < 30.0 && dy.abs() < 18.0 {
-                // Shield mech blocks frontal ground slashes unless struck from above or behind!
+            let dy = (ey - 10.0) - sy;
+            if dx * dir > -10.0 && dx * dir < 36.0 && dy.abs() < 18.0 {
                 let from_above = self.py < ey - 6.0;
-                let from_behind = dx < -2.0;
+                let from_behind = dx * dir < -2.0;
                 if ekind == EnemyKind::ShieldMech && !from_above && !from_behind {
                     self.enemies[i].flash = 0.14;
-                    self.vx = -dir * 42.0;
-                    blocked_spot = Some((ex - 6.0, ey - 12.0));
+                    self.vx = -dir * 48.0;
+                    blocked_spot = Some((ex - 7.0, ey - 11.0));
                     sfx.play(SfxKind::Deflect);
                     self.particles.burst(
                         &mut self.rng,
-                        ex - 6.0,
-                        ey - 12.0,
+                        ex - 7.0,
+                        ey - 11.0,
                         12,
-                        46.0,
+                        50.0,
                         rgb(106, 222, 248),
                         rgb(248, 206, 88),
                         30.0,
@@ -539,7 +500,7 @@ impl KatanaZero {
                     self.enemies[i].flash = 0.14;
                     if self.enemies[i].hp <= 0 || from_above || from_behind {
                         self.enemies[i].alive = false;
-                        self.kills += 1;
+                        kill_count += 1;
                         self.add_style(16.0);
                         let pts = if ekind == EnemyKind::ShieldMech {
                             220
@@ -555,9 +516,9 @@ impl KatanaZero {
                         self.particles.burst(
                             &mut self.rng,
                             ex,
-                            ey - 11.0,
+                            ey - 10.0,
                             20,
-                            68.0,
+                            74.0,
                             rgb(246, 248, 252),
                             rgb(248, 206, 88),
                             45.0,
@@ -569,10 +530,13 @@ impl KatanaZero {
                         } else {
                             "РАЗРЕЗ! +150"
                         };
-                        kill_events.push((ex, ey - 20.0, lbl, rgb(106, 222, 248)));
+                        kill_events.push((ex, ey - 18.0, lbl, rgb(106, 222, 248)));
                     }
                 }
             }
+        }
+        for _ in 0..kill_count {
+            self.register_kill(sfx);
         }
         if let Some((bx, by)) = blocked_spot {
             self.push_popup_world(bx, by - 10.0, "ЩИТ! Прыгай [↑]!", self.theme.bg, self.theme.warn);
@@ -585,8 +549,8 @@ impl KatanaZero {
             x: sx,
             y: sy,
             dir,
-            ttl: 0.22,
-            max_ttl: 0.22,
+            ttl: 0.24,
+            max_ttl: 0.24,
             parry_flash: parried_any,
         });
     }
@@ -605,9 +569,9 @@ impl KatanaZero {
         self.particles.burst(
             &mut self.rng,
             self.px,
-            self.py - 12.0,
+            self.py - 10.0,
             22,
-            56.0,
+            60.0,
             rgb(236, 72, 92),
             rgb(248, 206, 88),
             55.0,
@@ -626,7 +590,7 @@ impl KatanaZero {
             sfx.play(SfxKind::Hit);
             self.push_popup_world(
                 self.px,
-                self.py - 26.0,
+                self.py - 22.0,
                 "-1 ♥ НЕУЯЗВИМОСТЬ",
                 self.theme.bg,
                 self.theme.bad,
@@ -635,11 +599,11 @@ impl KatanaZero {
     }
 
     fn spawn_enemy(&mut self) {
-        if self.enemies.len() >= 6 {
+        if self.enemies.len() >= 7 {
             return;
         }
         let roll = self.rng.range_usize(0, 100);
-        let kind = if roll < 50 {
+        let kind = if roll < 48 {
             EnemyKind::Gunner
         } else if roll < 76 {
             EnemyKind::Blader
@@ -647,20 +611,20 @@ impl KatanaZero {
             EnemyKind::ShieldMech
         };
 
-        // Choose rooftop or an active balcony
         let mut ey = GROUND_Y;
-        let mut ex = self.world_w + 10.0;
-        if kind == EnemyKind::Gunner && self.rng.f32() < 0.35 {
-            if let Some(b) = self.balconies.iter().find(|b| b.x > self.world_w * 0.62) {
+        let mut ex = self.world_w + 14.0;
+        if kind == EnemyKind::Gunner && self.rng.f32() < 0.38 {
+            if let Some(b) = self.balconies.iter().find(|b| b.x > self.world_w * 0.58) {
                 ey = BALCONY_Y;
                 ex = b.x + b.w * 0.55;
             }
         }
         let hp = if kind == EnemyKind::ShieldMech { 2 } else { 1 };
+        let w_boost = 1.0 + (self.wave - 1) as f32 * 0.08;
         let vx = match kind {
-            EnemyKind::Gunner => -16.0,
-            EnemyKind::ShieldMech => -13.0,
-            EnemyKind::Blader => -24.0,
+            EnemyKind::Gunner => -20.0 * w_boost,
+            EnemyKind::ShieldMech => -16.0 * w_boost,
+            EnemyKind::Blader => -30.0 * w_boost,
         };
         self.enemies.push(Enemy {
             kind,
@@ -669,9 +633,9 @@ impl KatanaZero {
             vx,
             hp,
             aim_t: 0.0,
-            fire_cd: self.rng.range_f32(0.85, 1.5),
+            fire_cd: self.rng.range_f32(0.80, 1.45),
             aim_target_x: self.px,
-            aim_target_y: self.py - 11.0,
+            aim_target_y: self.py - 10.0,
             flash: 0.0,
             alive: true,
         });
@@ -687,7 +651,7 @@ impl Game for KatanaZero {
         self.w = w.max(40);
         self.h = h.max(16);
         self.world_w = Stage::world_w_for(w, h);
-        self.px = self.px.clamp(16.0, self.world_w - 16.0);
+        self.px = self.px.clamp(18.0, self.world_w - 18.0);
     }
 
     fn set_theme(&mut self, theme: Theme) {
@@ -738,7 +702,7 @@ impl Game for KatanaZero {
                             self.px,
                             self.py,
                             8,
-                            28.0,
+                            32.0,
                             rgb(106, 222, 248),
                             rgb(246, 248, 252),
                             40.0,
@@ -748,7 +712,7 @@ impl Game for KatanaZero {
                 Key::Down => {
                     if self.py < GROUND_Y - 2.0 {
                         self.drop_t = 0.28;
-                        self.vy = self.vy.max(60.0);
+                        self.vy = self.vy.max(64.0);
                         sfx.play(SfxKind::Select);
                     }
                 }
@@ -756,7 +720,7 @@ impl Game for KatanaZero {
                     if self.roll_cd <= 0.0 {
                         self.roll_t = 0.34;
                         self.roll_cd = 0.46;
-                        self.vx = -62.0;
+                        self.vx = -78.0;
                         self.facing = 1.0;
                         sfx.play(SfxKind::Boost);
                         self.particles.directional(
@@ -766,7 +730,7 @@ impl Game for KatanaZero {
                             10,
                             0.0,
                             0.4,
-                            36.0,
+                            42.0,
                             rgb(106, 222, 248),
                             rgb(236, 72, 92),
                             20.0,
@@ -779,7 +743,7 @@ impl Game for KatanaZero {
                         sfx.play(SfxKind::Slowmo);
                         self.push_popup_world(
                             self.px,
-                            self.py - 28.0,
+                            self.py - 24.0,
                             "CHRONOS ×0.3",
                             self.theme.bg,
                             rgb(106, 222, 248),
@@ -807,7 +771,8 @@ impl Game for KatanaZero {
         self.shake = (self.shake - dt * 4.0).max(0.0);
 
         if self.phase == Phase::Start {
-            self.scroll += dt * 18.0;
+            self.scroll += dt * 26.0;
+            self.run_phase += dt * 8.5;
             return;
         }
         if self.phase != Phase::Playing {
@@ -839,6 +804,27 @@ impl Game for KatanaZero {
         self.roll_t = (self.roll_t - dt).max(0.0);
         self.roll_cd = (self.roll_cd - dt).max(0.0);
         self.drop_t = (self.drop_t - dt).max(0.0);
+        self.run_phase += dt * if self.chronos_on { 6.5 } else { 10.5 };
+
+        // Record Chronos / Roll afterimage ghosts!
+        self.ghost_cd -= dt;
+        if (self.chronos_on || self.roll_t > 0.0 || self.slash_t > 0.0) && self.ghost_cd <= 0.0 {
+            self.ghost_cd = 0.055;
+            if self.ghosts.len() < 8 {
+                self.ghosts.push(AfterImage {
+                    x: self.px,
+                    y: self.py,
+                    pose: self.current_pose(),
+                    facing_right: self.facing >= 0.0,
+                    ttl: 0.24,
+                    max_ttl: 0.24,
+                });
+            }
+        }
+        for g in &mut self.ghosts {
+            g.ttl -= dt;
+        }
+        self.ghosts.retain(|g| g.ttl > 0.0);
 
         if self.combo_t > 0.0 {
             self.combo_t -= dt;
@@ -846,7 +832,7 @@ impl Game for KatanaZero {
                 self.combo = 0;
             }
         }
-        self.style_pts = (self.style_pts - dt * 3.4).max(0.0);
+        self.style_pts = (self.style_pts - dt * 3.2).max(0.0);
 
         for s in &mut self.slashes {
             s.ttl -= dt;
@@ -858,41 +844,40 @@ impl Game for KatanaZero {
         self.reflects.retain(|r| r.ttl > 0.0);
 
         // Smooth camera rooftop scroll & samurai physics
-        let scroll_spd = 26.0 * world_dt;
+        let scroll_spd = 34.0 * world_dt;
         self.scroll += scroll_spd;
-        self.score += (scroll_spd * 0.45) as i64;
+        self.score += (scroll_spd * 0.42) as i64;
         self.best = self.best.max(self.score);
 
-        // Gently guide samurai back toward sweet-spot left-center if idle
-        let home_x = self.world_w * 0.28;
+        let home_x = self.world_w * 0.25;
         if self.slash_t <= 0.0 && self.roll_t <= 0.0 {
-            self.vx += (home_x - self.px).clamp(-22.0, 22.0) * dt * 2.2;
+            self.vx += (home_x - self.px).clamp(-28.0, 28.0) * dt * 2.2;
         }
         self.vx *= (1.0 - dt * 5.2).clamp(0.0, 1.0);
-        self.px = (self.px + self.vx * dt).clamp(16.0, self.world_w * 0.68);
+        self.px = (self.px + self.vx * dt).clamp(18.0, self.world_w * 0.72);
 
         let prev_y = self.py;
         self.vy += GRAVITY * dt;
         self.py += self.vy * dt;
 
-        // Scroll balconies & check balcony landing
+        // Scroll balconies & landing
         for b in &mut self.balconies {
             b.x -= scroll_spd;
         }
-        if self.balconies.iter().all(|b| b.x + b.w < self.world_w - 30.0) {
+        if self.balconies.iter().all(|b| b.x + b.w < self.world_w - 42.0) {
             self.balconies.push(Balcony {
-                x: self.world_w + self.rng.range_f32(10.0, 28.0),
-                w: self.rng.range_f32(36.0, 52.0),
+                x: self.world_w + self.rng.range_f32(14.0, 36.0),
+                w: self.rng.range_f32(48.0, 68.0),
             });
         }
-        self.balconies.retain(|b| b.x + b.w > -20.0);
+        self.balconies.retain(|b| b.x + b.w > -24.0);
 
         let mut grounded = false;
         if self.vy >= 0.0 && self.drop_t <= 0.0 {
             for b in &self.balconies {
-                if self.px + 4.0 >= b.x
-                    && self.px - 4.0 <= b.x + b.w
-                    && prev_y <= BALCONY_Y + 2.5
+                if self.px + 5.0 >= b.x
+                    && self.px - 5.0 <= b.x + b.w
+                    && prev_y <= BALCONY_Y + 2.8
                     && self.py >= BALCONY_Y
                 {
                     self.py = BALCONY_Y;
@@ -915,10 +900,10 @@ impl Game for KatanaZero {
         self.spawn_cd -= world_dt;
         if self.spawn_cd <= 0.0 {
             self.spawn_enemy();
-            self.spawn_cd = (1.65 - (self.kills as f32 * 0.025)).clamp(0.82, 1.65);
+            self.spawn_cd = (1.50 - (self.kills as f32 * 0.022)).clamp(0.75, 1.50);
         }
 
-        // Enemy AI (telegraph + aim laser + shoot / rush)
+        // Enemy AI
         let mut contact_hit: Option<(&'static str, &'static str, (f32, f32))> = None;
         let px = self.px;
         let py = self.py;
@@ -930,16 +915,14 @@ impl Game for KatanaZero {
 
             match e.kind {
                 EnemyKind::Gunner => {
-                    // Keep comfortable shooting distance
                     let desired = if e.y < GROUND_Y - 5.0 {
-                        // Ride balcony smoothly
                         e.x - scroll_spd
                     } else {
                         let dist = e.x - px;
-                        if dist > 62.0 {
+                        if dist > 86.0 {
                             e.x + e.vx * world_dt
-                        } else if dist < 34.0 {
-                            e.x + 14.0 * world_dt
+                        } else if dist < 44.0 {
+                            e.x + 18.0 * world_dt
                         } else {
                             e.x - scroll_spd * 0.35
                         }
@@ -948,38 +931,38 @@ impl Game for KatanaZero {
                     if e.aim_t > 0.0 {
                         e.aim_t -= world_dt;
                         if e.aim_t <= 0.0 {
-                            let dx = e.aim_target_x - (e.x - 5.0);
-                            let dy = e.aim_target_y - (e.y - 12.0);
-                            let d = (dx * dx + dy * dy).sqrt().max(1.0);
-                            let spd = 96.0;
+                            let dx = e.aim_target_x - (e.x - 6.0);
+                            let dy = e.aim_target_y - (e.y - 10.0);
+                            let d = dx.hypot(dy).max(1.0);
+                            let spd = 124.0;
                             self.bullets.push(Bullet {
-                                x: e.x - 5.0,
-                                y: e.y - 12.0,
+                                x: e.x - 6.0,
+                                y: e.y - 10.0,
                                 vx: dx / d * spd,
                                 vy: dy / d * spd,
                                 reflected: false,
                                 alive: true,
                             });
                             sfx.play(SfxKind::Laser);
-                            e.fire_cd = self.rng.range_f32(1.4, 2.0);
+                            e.fire_cd = self.rng.range_f32(1.35, 1.95);
                         }
                     } else {
                         e.fire_cd -= world_dt;
-                        if e.fire_cd <= 0.0 && e.x < self.world_w - 6.0 && e.x > 8.0 {
+                        if e.fire_cd <= 0.0 && e.x < self.world_w - 8.0 && e.x > 10.0 {
                             e.aim_t = 0.68;
                             e.aim_target_x = px;
-                            e.aim_target_y = py - 11.0;
+                            e.aim_target_y = py - 10.0;
                         }
                     }
                 }
                 EnemyKind::ShieldMech => {
                     let dir_to_p = if px < e.x { -1.0 } else { 1.0 };
-                    e.x += dir_to_p * 16.0 * world_dt;
-                    if (e.x - px).abs() < 11.0 && (e.y - py).abs() < 14.0 && self.slash_t <= 0.0 {
+                    e.x += dir_to_p * 20.0 * world_dt;
+                    if (e.x - px).abs() < 12.0 && (e.y - py).abs() < 13.0 && self.slash_t <= 0.0 {
                         contact_hit = Some((
                             "Таран бронированного щитовика",
                             "Перепрыгивай щитовика [↑] и бей катаной сверху или сзади!",
-                            (e.x, e.y - 12.0),
+                            (e.x, e.y - 10.0),
                         ));
                     }
                 }
@@ -988,36 +971,36 @@ impl Game for KatanaZero {
                         e.aim_t -= world_dt;
                         if e.aim_t <= 0.0 {
                             let dir_to_p = if px < e.x { -1.0 } else { 1.0 };
-                            e.vx = dir_to_p * 95.0;
+                            e.vx = dir_to_p * 116.0;
                             sfx.play(SfxKind::Slash);
                         }
                     } else {
                         e.x += e.vx * world_dt;
                         e.vx *= (1.0 - world_dt * 2.4).clamp(0.0, 1.0);
-                        if e.vx.abs() < 20.0 {
+                        if e.vx.abs() < 24.0 {
                             let dir_to_p = if px < e.x { -1.0 } else { 1.0 };
-                            e.x += dir_to_p * 20.0 * world_dt;
+                            e.x += dir_to_p * 26.0 * world_dt;
                             e.fire_cd -= world_dt;
-                            if e.fire_cd <= 0.0 && (e.x - px).abs() < 68.0 {
+                            if e.fire_cd <= 0.0 && (e.x - px).abs() < 86.0 {
                                 e.aim_t = 0.52;
                                 e.aim_target_x = px;
-                                e.aim_target_y = py - 11.0;
-                                e.fire_cd = 1.65;
+                                e.aim_target_y = py - 10.0;
+                                e.fire_cd = 1.60;
                             }
                         }
                     }
-                    if (e.x - px).abs() < 10.0 && (e.y - py).abs() < 13.0 && self.slash_t <= 0.0 {
+                    if (e.x - px).abs() < 10.5 && (e.y - py).abs() < 12.0 && self.slash_t <= 0.0 {
                         contact_hit = Some((
                             "Рывок кибер-ниндзя",
                             "Когда видишь [!] — руби навстречу [Space] или перекатись [←]!",
-                            (e.x, e.y - 11.0),
+                            (e.x, e.y - 10.0),
                         ));
                     }
                 }
             }
         }
 
-        // Bullets update & enemy/player hits
+        // Bullets update & reflected kills
         let mut bullet_hit: Option<(f32, f32)> = None;
         let mut reflected_kills: Vec<(f32, f32)> = Vec::new();
         for b in &mut self.bullets {
@@ -1027,12 +1010,12 @@ impl Game for KatanaZero {
             let bdt = if b.reflected { dt } else { world_dt };
             b.x += b.vx * bdt;
             b.y += b.vy * bdt;
-            if b.x < -10.0 || b.x > self.world_w + 15.0 || b.y < -10.0 || b.y > 105.0 {
+            if b.x < -12.0 || b.x > self.world_w + 18.0 || b.y < -10.0 || b.y > 105.0 {
                 b.alive = false;
                 continue;
             }
             if !b.reflected {
-                if (b.x - px).abs() < 7.5 && b.y >= py - 21.0 && b.y <= py - 2.0 {
+                if (b.x - px).abs() < 8.0 && b.y >= py - 17.5 && b.y <= py - 1.5 {
                     b.alive = false;
                     bullet_hit = Some((b.x, b.y));
                 }
@@ -1041,20 +1024,21 @@ impl Game for KatanaZero {
                     if !e.alive {
                         continue;
                     }
-                    if (b.x - e.x).abs() < 10.0 && b.y >= e.y - 22.0 && b.y <= e.y {
+                    if (b.x - e.x).abs() < 11.0 && b.y >= e.y - 19.0 && b.y <= e.y {
                         e.alive = false;
                         b.alive = false;
-                        reflected_kills.push((e.x, e.y - 12.0));
+                        reflected_kills.push((e.x, e.y - 10.0));
                         break;
                     }
                 }
             }
         }
         self.bullets.retain(|b| b.alive);
-        self.enemies.retain(|e| e.alive && e.x > -24.0 && e.x < self.world_w + 55.0);
+        self.enemies
+            .retain(|e| e.alive && e.x > -28.0 && e.x < self.world_w + 65.0);
 
         for (rx, ry) in reflected_kills {
-            self.kills += 1;
+            self.register_kill(sfx);
             self.add_style(26.0);
             self.score += 320;
             self.best = self.best.max(self.score);
@@ -1064,12 +1048,12 @@ impl Game for KatanaZero {
                 rx,
                 ry,
                 24,
-                74.0,
+                82.0,
                 rgb(252, 224, 108),
                 rgb(106, 222, 248),
                 40.0,
             );
-            self.push_popup_world(rx, ry - 12.0, "РИКОШЕТ! +320", self.theme.bg, self.theme.gold);
+            self.push_popup_world(rx, ry - 10.0, "РИКОШЕТ! +320", self.theme.bg, self.theme.gold);
         }
 
         if let Some(spot) = bullet_hit {
@@ -1087,57 +1071,61 @@ impl Game for KatanaZero {
     fn render(&self, canvas: &mut PixelCanvas) {
         let th = &self.theme;
         let st = Stage::from_canvas(canvas, self.world_w);
-        let (sx_off, sy_off) = shake_offset(self.shake, self.t, st.scale);
+        let (sx_hd, sy_hd) = shake_offset_hd(self.shake, self.t, st.scale);
+        let ground_y = st.hpx_y(GROUND_Y) + sy_hd;
+        let ground_i = ground_y.round() as i32;
+        let hdw = canvas.hdw as i32;
 
-        // 1. Deep midnight slate sky (calm sapphire shift when Chronos active — ZERO red mud!)
-        let (sky_top, sky_bot) = if self.chronos_on {
-            (rgb(8, 16, 30), rgb(16, 30, 50))
-        } else {
-            (rgb(10, 14, 24), rgb(19, 25, 39))
-        };
-        canvas.clear_grad_v(sky_top, sky_bot);
-
-        let ground_px = st.px_y(GROUND_Y) + sy_off;
-
-        // 2. Dark low-contrast distant rooftop silhouettes
-        draw_calm_skyline(
-            canvas,
-            &st,
-            self.scroll * 0.18,
-            ground_px,
-            rgb(14, 19, 31),
-            rgb(44, 62, 86),
-            73,
-            (st.h_px * 0.55) as i32,
-        );
-        draw_calm_skyline(
-            canvas,
-            &st,
-            self.scroll * 0.36,
-            ground_px,
-            rgb(20, 26, 40),
-            rgb(62, 78, 98),
-            97,
-            (st.h_px * 0.34) as i32,
-        );
-
-        // 3. Subtle dark cool-slate rain streaks
-        let rain_speed = if self.chronos_on { 16.0 } else { 58.0 };
-        let rain_col = if self.chronos_on {
-            rgb(56, 86, 118)
-        } else {
-            rgb(38, 52, 74)
-        };
-        let rain_count = (canvas.pw / 6).clamp(14, 48);
-        for i in 0..rain_count {
-            let rx = ((i * 37 + (self.t * rain_speed * 0.35) as usize) % canvas.pw.max(1)) as i32;
-            let ry = st.top_px
-                + ((i * 29 + (self.t * rain_speed) as usize) % (ground_px - st.top_px).max(1) as usize)
-                    as i32;
-            canvas.line_px(rx, ry, rx - 1, (ry + 3).min(ground_px - 1), rain_col);
+        // 1. 32/64-Bit Neo-Noir Megacity Parallax (biome shifts subtly by wave!)
+        let biome = ((self.wave - 1) as usize) % 3;
+        draw_hd_megacity(canvas, st.top_px, ground_i, self.scroll * 1.15, biome, self.t);
+        if self.chronos_on {
+            // Calm sapphire Chronos time-dilation tint over skyline
+            canvas.fill_rect_alpha_hd(0, st.top_px, hdw, (ground_i - st.top_px).max(1), rgb(24, 72, 128), 0.24);
         }
 
-        // 4. Giant BigFont Style Rank (D..S+) cleanly in upper-right sky!
+        // Glowing mid-ground vertical noir neon signs on scrolling towers
+        let sign_step = (118.0 * st.scale).round().max(64.0) as i32;
+        let sign_shift = (self.scroll * 0.55 * st.hdw / self.world_w) as i32;
+        let mut sx_s = -(sign_shift.rem_euclid(sign_step)) + 24;
+        let mut s_idx = sign_shift.div_euclid(sign_step);
+        while sx_s < hdw - 10 {
+            let nc = match s_idx.rem_euclid(3) {
+                0 => rgb(104, 224, 250),
+                1 => rgb(242, 92, 124),
+                _ => rgb(248, 198, 86),
+            };
+            let sh = (st.h_px * 0.20).clamp(10.0, 24.0) as i32;
+            let sy_s = (ground_i - sh - 12).max(st.top_px + 6);
+            canvas.radial_glow_hd(sx_s + 4, sy_s + sh / 2, 14, sh / 2 + 4, nc, 0.16);
+            canvas.fill_rect_hd(sx_s, sy_s, 8, sh, scale_rgb(nc, 0.22));
+            canvas.stroke_rect_hd(sx_s, sy_s, 8, sh, nc);
+            // Stylized neon glyph bars inside sign
+            for k in 0..3 {
+                canvas.fill_rect_hd(sx_s + 2, sy_s + 3 + k * (sh / 4).max(2), 4, 1, nc);
+            }
+            sx_s += sign_step;
+            s_idx += 1;
+        }
+
+        // 2. Angled Anti-Aliased Rain Streaks (slowing smoothly during Chronos!)
+        let rain_spd = if self.chronos_on { 22.0 } else { 96.0 };
+        let rain_col = if self.chronos_on {
+            rgb(112, 196, 236)
+        } else {
+            rgb(76, 108, 142)
+        };
+        let rain_count = (canvas.hdw / 10).clamp(24, 54);
+        let rain_span = (ground_i - st.top_px).max(8) as f32;
+        for i in 0..rain_count {
+            let rx = (i as f32 * 53.7 - self.t * rain_spd * 0.45).rem_euclid(hdw as f32);
+            let ry = st.top_px as f32
+                + ((i as f32 * 37.3 + self.t * rain_spd).rem_euclid(rain_span));
+            let len = if self.chronos_on { 3.5 } else { 6.0 };
+            canvas.aa_line_hd(rx, ry, rx - len * 0.55, (ry + len).min(ground_y - 1.0), rain_col, 0.48);
+        }
+
+        // 3. Giant BigFont Style Rank (D..S+) cleanly in upper-right sky!
         let (rank_str, r_top, r_bot) = self.style_rank();
         let rank_sx = if st.scale >= 2.2 { 2 } else { 1 };
         let rank_sy = if st.scale >= 2.2 { 2 } else { 1 };
@@ -1146,11 +1134,11 @@ impl Game for KatanaZero {
         let ry0 = st.top_px + 4;
         draw_big(canvas, rx0, ry0, rank_str, rank_sx, rank_sy, r_top, r_bot, true);
         let bar_y = ry0 + 7 * rank_sy + 2;
-        draw_bar_px(
+        draw_bar_hd(
             canvas,
-            rx0 - 2,
+            (rx0 - 2) * 2,
             bar_y,
-            rw + 4,
+            (rw + 4) * 2,
             2,
             (self.style_pts / 100.0).clamp(0.0, 1.0),
             r_bot,
@@ -1164,238 +1152,251 @@ impl Game for KatanaZero {
             canvas.put_text(cc, cr, &lbl, r_top, None, true);
         }
 
-        // 5. Rooftop Floor Deck & Elevated Steel Balconies
-        let deck_h = (st.bot_px - ground_px).max(4);
-        canvas.fill_rect_grad_v(
-            0,
-            ground_px,
-            canvas.pw as i32,
-            deck_h,
-            rgb(30, 38, 54),
-            rgb(16, 21, 31),
-        );
-        canvas.fill_rect_px(0, ground_px, canvas.pw as i32, 2, rgb(76, 98, 128));
-        // Wet rooftop specular reflections
-        let tile_step = (16.0 * st.scale).round().max(10.0) as i32;
-        let shift = (self.scroll * st.w_px / self.world_w) as i32;
+        // 4. Wet Rooftop Floor Deck & Specular Neon Reflections
+        let deck_h = (st.bot_px - ground_i).max(6);
+        canvas.fill_rect_grad_v_hd(0, ground_i, hdw, deck_h, rgb(28, 36, 52), rgb(12, 16, 26));
+        canvas.fill_rect_hd(0, ground_i, hdw, 2, rgb(92, 134, 174));
+        // Mirrored wet rooftop neon puddles!
+        let tile_step = (38.0 * st.scale).round().max(22.0) as i32;
+        let shift = (self.scroll * st.hdw / self.world_w) as i32;
         let mut tx = -(shift.rem_euclid(tile_step));
-        while tx < canvas.pw as i32 {
-            canvas.fill_rect_px(tx, ground_px + 3, tile_step / 3, 1, rgb(48, 64, 88));
+        let mut p_idx = shift.div_euclid(tile_step);
+        while tx < hdw {
+            let rc = match p_idx.rem_euclid(3) {
+                0 => rgb(84, 186, 224),
+                1 => rgb(216, 78, 114),
+                _ => rgb(228, 178, 78),
+            };
+            let pw = (tile_step / 2).max(10);
+            canvas.fill_rect_alpha_hd(tx, ground_i + 2, pw, 2, rc, 0.24);
+            canvas.fill_rect_alpha_hd(tx + 3, ground_i + 5, pw / 2, 1, rc, 0.16);
             tx += tile_step;
+            p_idx += 1;
         }
 
-        // Elevated balconies with crisp steel railing posts
-        let bal_y = st.px_y(BALCONY_Y) + sy_off;
-        let rail_h = (4.0 * st.scale).round().clamp(3.0, 8.0) as i32;
+        // 5. Elevated Steel Balconies with Beveled Girders & Handrails
+        let bal_y = st.hpx_y(BALCONY_Y) + sy_hd;
+        let bal_i = bal_y.round() as i32;
+        let rail_h = (st.h_px * 0.055).clamp(4.0, 8.0) as i32;
         for b in &self.balconies {
-            let bx0 = st.px_x(b.x) + sx_off;
-            let bw = st.len_x(b.w);
-            canvas.fill_rect_px(bx0, bal_y, bw, 3, rgb(44, 56, 76));
-            canvas.fill_rect_px(bx0, bal_y, bw, 1, rgb(104, 146, 182));
-            // Top handrail
-            canvas.fill_rect_px(bx0, bal_y - rail_h, bw, 1, rgb(56, 74, 100));
-            let post_step = (bw / 5).max(5);
+            let bx0 = (st.hpx_x(b.x) + sx_hd).round() as i32;
+            let bw = st.hlen_x(b.w).round() as i32;
+            canvas.fill_rect_grad_v_hd(bx0, bal_i, bw, 4, rgb(64, 82, 108), rgb(24, 32, 46));
+            canvas.fill_rect_hd(bx0, bal_i, bw, 1, rgb(124, 192, 232));
+            canvas.fill_rect_hd(bx0, bal_i - rail_h, bw, 1, rgb(74, 98, 128));
+            let post_step = (bw / 5).max(10);
             let mut px_p = bx0;
             while px_p <= bx0 + bw {
-                canvas.fill_rect_px(px_p, bal_y - rail_h, 1, rail_h, rgb(46, 60, 84));
+                canvas.fill_rect_hd(px_p, bal_i - rail_h, 2, rail_h, rgb(52, 68, 94));
                 px_p += post_step;
             }
         }
 
-        // 6. Distinct AMBER-GOLD Enemies + Pulsing [!] + Crisp Dashed Yellow Laser Aim!
+        // 6. 32-Bit HD Soldiers (Gunner with laser sight, ShieldMech with energy shield, Blader)
+        let soldier_s = st.entity_size(0.175);
         for e in &self.enemies {
             if !e.alive {
                 continue;
             }
-            let ex = st.px_x(e.x) + sx_off;
-            let e_feet = st.px_y(e.y) + sy_off;
-            draw_ground_shadow(canvas, ex, e_feet, (6.0 * st.scale) as i32);
+            let ex = st.hpx_x(e.x) + sx_hd;
+            let e_feet = st.hpx_y(e.y) + sy_hd;
 
             if e.aim_t > 0.0 {
-                let ax = st.px_x(e.aim_target_x) + sx_off;
-                let ay = st.px_y(e.aim_target_y) + sy_off;
-                let origin_y = e_feet - (6.0 * st.scale) as i32;
+                let ax = st.hpx_x(e.aim_target_x) + sx_hd;
+                let ay = st.hpx_y(e.aim_target_y) + sy_hd;
+                let origin_y = e_feet - soldier_s * 0.56;
                 let laser_col = if e.aim_t < 0.22 {
                     rgb(255, 240, 142)
                 } else {
                     rgb(246, 198, 72)
                 };
-                draw_dashed_line_px(
+                draw_dashed_line_hd(
                     canvas,
-                    ex - (4.0 * st.scale) as i32,
+                    ex - soldier_s * 0.45,
                     origin_y,
                     ax,
                     ay,
-                    4,
-                    3,
-                    (self.t * 28.0) as i32,
+                    7.0,
+                    5.0,
+                    self.t * 44.0,
                     laser_col,
+                    0.85,
+                );
+                canvas.radial_glow_hd(
+                    (ex - soldier_s * 0.55) as i32,
+                    origin_y as i32,
+                    8,
+                    4,
+                    laser_col,
+                    0.55,
                 );
                 draw_telegraph(
                     canvas,
                     th,
                     st.cell_x(e.x),
-                    ((e_feet - (13.0 * st.scale) as i32).max(4) / 2) as usize,
+                    ((e_feet - soldier_s * 1.15).max(4.0) as usize) / 2,
                     1.0 - (e.aim_t / 0.68).clamp(0.0, 1.0),
                 );
             }
 
-            let (spr, sh) = match e.kind {
-                EnemyKind::Gunner => (GUNNER_SPR, 10.0),
-                EnemyKind::ShieldMech => (SHIELD_MECH_SPR, 10.0),
-                EnemyKind::Blader => (BLADER_SPR, 8.0),
+            let kind_id = match e.kind {
+                EnemyKind::Gunner => 0,
+                EnemyKind::ShieldMech => 1,
+                EnemyKind::Blader => 2,
             };
-            let sc = if e.kind == EnemyKind::ShieldMech {
-                st.scale * 1.18
+            let esize = if e.kind == EnemyKind::ShieldMech {
+                st.entity_size(0.19)
             } else {
-                st.scale * 1.08
+                soldier_s
             };
-            let dh = (sh * sc).round() as i32;
             let flash = if e.flash > 0.0 {
                 Some(rgb(252, 248, 240))
             } else {
                 None
             };
-            blit_sprite_centered(
+            draw_hd_soldier(
                 canvas,
-                spr,
-                PAL_ENEMY,
                 ex,
-                e_feet - dh / 2,
-                sc,
-                sc,
-                false,
-                Some(OUTLINE_DARK),
+                e_feet,
+                esize,
+                kind_id,
+                self.t * 6.0 + e.x * 0.08,
+                e.x >= self.px,
                 flash,
             );
         }
 
-        // 7. Bright Golden Parryable Bullets + Chronos Predicted Paths!
+        // 7. Glowing Phong Parryable Bullets + Parry Ring Indicator + Chronos Trajectories!
+        let br = (st.h_px * 0.026).clamp(1.8, 3.6);
         for b in &self.bullets {
             if !b.alive {
                 continue;
             }
-            let bx = st.px_x(b.x) + sx_off;
-            let by = st.px_y(b.y) + sy_off;
+            let bx = st.hpx_x(b.x) + sx_hd;
+            let by = st.hpx_y(b.y) + sy_hd;
+
             if self.chronos_on && !b.reflected {
-                let tx = st.px_x(b.x + b.vx * 0.45) + sx_off;
-                let ty = st.px_y(b.y + b.vy * 0.45) + sy_off;
-                draw_dashed_line_px(canvas, bx, by, tx, ty, 3, 3, 0, rgb(246, 206, 86));
+                let tx = st.hpx_x(b.x + b.vx * 0.45) + sx_hd;
+                let ty = st.hpx_y(b.y + b.vy * 0.45) + sy_hd;
+                draw_dashed_line_hd(canvas, bx, by, tx, ty, 6.0, 5.0, 0.0, rgb(246, 206, 86), 0.75);
             }
-            // Motion tail
-            let tail_x = st.px_x(b.x - b.vx * 0.05) + sx_off;
-            let tail_y = st.px_y(b.y - b.vy * 0.05) + sy_off;
-            let (outer, core) = if b.reflected {
-                (rgb(104, 222, 248), rgb(248, 252, 255))
+
+            // Highlight parry ring indicator when bullet enters katana deflection window!
+            let dist_to_hero = (b.x - self.px).hypot(b.y - (self.py - 10.0));
+            if !b.reflected && dist_to_hero < 38.0 {
+                let pr = br * (2.6 + 0.5 * (self.t * 20.0).sin());
+                canvas.stroke_ellipse_hd(
+                    bx as i32,
+                    by as i32,
+                    (pr * 2.0) as i32,
+                    pr as i32,
+                    rgb(112, 236, 255),
+                );
+            }
+
+            let tail_x = st.hpx_x(b.x - b.vx * 0.055) + sx_hd;
+            let tail_y = st.hpx_y(b.y - b.vy * 0.055) + sy_hd;
+            let (outer, rim) = if b.reflected {
+                (rgb(104, 226, 252), rgb(248, 252, 255))
             } else {
-                (rgb(252, 212, 84), rgb(255, 252, 236))
+                (rgb(252, 212, 84), rgb(246, 134, 62))
             };
-            canvas.thick_line_px(tail_x, tail_y, bx, by, 2, outer);
-            let r = (2.0 * st.scale).round().clamp(2.0, 4.0) as i32;
-            canvas.fill_circle_px(bx, by, r + 1, OUTLINE_DARK);
-            canvas.fill_circle_px(bx, by, r, outer);
-            canvas.fill_circle_px(bx, by, (r - 1).max(1), core);
+            canvas.aa_line_hd(tail_x, tail_y, bx, by, outer, 0.95);
+            canvas.aa_line_hd(tail_x, tail_y + 1.0, bx, by + 1.0, rim, 0.70);
+            canvas.radial_glow_hd(bx as i32, by as i32, (br * 3.4) as i32, (br * 2.0) as i32, outer, 0.45);
+            canvas.fill_sphere_hd(bx as i32, by as i32, br, outer, rgb(255, 255, 245), rim, Some(HD_OUTLINE));
         }
 
-        // 8. Bright White+Cyan Samurai with Flowing Crimson Scarf!
-        let hx = st.px_x(self.px) + sx_off;
-        let h_feet = st.px_y(self.py) + sy_off;
-        draw_ground_shadow(canvas, hx, h_feet, (6.5 * st.scale) as i32);
+        // 8. Chronos Slow-Mo Afterimage Ghosts + Sleek 32/64-Bit HD Cyber-Samurai!
+        let hero_s = st.entity_size(0.175);
+        for g in &self.ghosts {
+            let f = (g.ttl / g.max_ttl).clamp(0.0, 1.0);
+            let tint = lerp_rgb(rgb(26, 52, 86), rgb(88, 198, 238), f * 0.75);
+            draw_hd_samurai(
+                canvas,
+                st.hpx_x(g.x) + sx_hd,
+                st.hpx_y(g.y) + sy_hd,
+                hero_s,
+                g.pose,
+                self.run_phase,
+                g.facing_right,
+                self.t,
+                Some(tint),
+            );
+        }
 
+        let hx = st.hpx_x(self.px) + sx_hd;
+        let h_feet = st.hpx_y(self.py) + sy_hd;
         let blink_hide = self.invuln_t > 0.0 && ((self.t * 18.0) as i32 % 2 == 0);
         if !blink_hide {
-            let flip = self.facing < 0.0;
-            let (spr, sh) = if self.slash_t > 0.0 {
-                (SAMURAI_SLASH, 10.0)
-            } else if self.roll_t > 0.0 {
-                (SAMURAI_ROLL, 5.0)
-            } else if self.py < GROUND_Y - 2.0 && self.vy.abs() > 2.0 {
-                (SAMURAI_JUMP, 9.0)
-            } else if ((self.t * 9.0) as usize) % 2 == 0 {
-                (SAMURAI_RUN0, 12.0)
-            } else {
-                (SAMURAI_RUN1, 12.0)
-            };
-            let sc = st.scale * 1.05;
-            let dh = (sh * sc).round() as i32;
             let flash = if self.hit_flash > 0.0 {
                 Some(rgb(252, 248, 242))
             } else {
                 None
             };
-            // Roll cool cyan afterimage
-            if self.roll_t > 0.0 {
-                blit_sprite_centered(
-                    canvas,
-                    spr,
-                    PAL_SAMURAI,
-                    hx + (8.0 * st.scale) as i32,
-                    h_feet - dh / 2,
-                    sc,
-                    sc,
-                    flip,
-                    None,
-                    Some(rgb(48, 96, 132)),
-                );
-            }
-            blit_sprite_centered(
+            draw_hd_samurai(
                 canvas,
-                spr,
-                PAL_SAMURAI,
                 hx,
-                h_feet - dh / 2,
-                sc,
-                sc,
-                flip,
-                Some(OUTLINE_DARK),
+                h_feet,
+                hero_s,
+                self.current_pose(),
+                self.run_phase,
+                self.facing >= 0.0,
+                self.t,
                 flash,
             );
         }
 
-        // 9. Glowing Crisp White-Cyan Katana Crescent Slash Smear Arc!
+        // 9. Smooth Anti-Aliased Crescent Slash Arcs (`aa_line_hd` multi-layered!)
         for s in &self.slashes {
             let frac = (s.ttl / s.max_ttl).clamp(0.0, 1.0);
-            let cx = st.px_x(s.x) + sx_off;
-            let cy = st.px_y(s.y) + sy_off;
-            let rx = (11.5 * st.scale).round() as f32;
-            let ry = (9.5 * st.scale).round() as f32;
-            let steps = 18;
+            let cx = st.hpx_x(s.x) + sx_hd;
+            let cy = st.hpx_y(s.y) + sy_hd;
+            let rx = hero_s * 1.85;
+            let ry = hero_s * 0.92;
             let outer_col = if s.parry_flash {
                 rgb(252, 224, 108)
             } else {
-                lerp_rgb(rgb(64, 168, 212), rgb(118, 232, 255), frac)
+                lerp_rgb(rgb(64, 168, 212), rgb(124, 236, 255), frac)
             };
-            let core_col = rgb(248, 252, 255);
-            let mut prev: Option<(i32, i32)> = None;
+            let core_col = rgb(248, 254, 255);
+            canvas.radial_glow_hd(cx as i32, cy as i32, (rx * 0.85) as i32, (ry * 0.85) as i32, outer_col, 0.28 * frac);
+            let steps = 20;
+            let mut prev_o: Option<(f32, f32)> = None;
+            let mut prev_i: Option<(f32, f32)> = None;
             for i in 0..=steps {
-                let a = -1.25 + (i as f32 / steps as f32) * 2.50;
-                let px = cx + (a.cos() * rx * s.dir).round() as i32;
-                let py = cy + (a.sin() * ry).round() as i32;
-                if let Some((lx, ly)) = prev {
-                    canvas.thick_line_px(lx, ly, px, py, (2.0 * st.scale).clamp(2.0, 4.0) as i32, outer_col);
-                    canvas.line_px(lx, ly, px, py, core_col);
+                let a = -1.32 + (i as f32 / steps as f32) * 2.64;
+                let ox = cx + a.cos() * rx * s.dir;
+                let oy = cy + a.sin() * ry;
+                let ix = cx + a.cos() * (rx * 0.82) * s.dir;
+                let iy = cy + a.sin() * (ry * 0.82);
+                if let (Some((lox, loy)), Some((lix, liy))) = (prev_o, prev_i) {
+                    canvas.aa_line_hd(lox, loy, ox, oy, outer_col, 0.92 * frac);
+                    canvas.aa_line_hd(lox, loy + 1.0, ox, oy + 1.0, core_col, 0.95 * frac);
+                    canvas.aa_line_hd(lix, liy, ix, iy, outer_col, 0.65 * frac);
                 }
-                prev = Some((px, py));
+                prev_o = Some((ox, oy));
+                prev_i = Some((ix, iy));
             }
         }
 
-        // Clear reflection shockwave arc on bullet parry!
+        // Reflection shockwave rings on bullet parry!
         for r in &self.reflects {
             let p = 1.0 - (r.ttl / r.max_ttl).clamp(0.0, 1.0);
-            let rx = st.px_x(r.x) + sx_off;
-            let ry = st.px_y(r.y) + sy_off;
-            let rad = ((4.0 + p * 12.0) * st.scale).round() as i32;
-            canvas.stroke_circle_px(rx, ry, rad, rgb(252, 224, 108));
-            canvas.stroke_circle_px(rx, ry, (rad - 1).max(1), rgb(106, 222, 248));
+            let rx = st.hpx_x(r.x) + sx_hd;
+            let ry = st.hpx_y(r.y) + sy_hd;
+            let rad_y = (hero_s * (0.35 + p * 0.95)) as i32;
+            canvas.stroke_ellipse_hd(rx as i32, ry as i32, rad_y * 2, rad_y, rgb(252, 224, 108));
+            canvas.stroke_ellipse_hd(rx as i32, ry as i32, (rad_y - 1).max(1) * 2, (rad_y - 1).max(1), rgb(106, 222, 248));
         }
 
         // Chronos Energy gauge cleanly below rooftop edge
-        let chr_w = (22.0 * st.scale).round().clamp(16.0, 56.0) as i32;
-        let chr_x = (4.0 * st.scale).round() as i32;
-        draw_bar_px(
+        let chr_w = (hero_s * 3.8).round().clamp(32.0, 110.0) as i32;
+        let chr_x = 12i32;
+        draw_bar_hd(
             canvas,
             chr_x,
-            ground_px + 3,
+            ground_i + 4,
             chr_w,
             2,
             self.chronos_energy / 100.0,
@@ -1403,7 +1404,7 @@ impl Game for KatanaZero {
             rgb(164, 242, 255),
             rgb(20, 26, 38),
         );
-        let lbl_r = ((ground_px + 5) / 2).min(canvas.h.saturating_sub(5) as i32) as usize;
+        let lbl_r = ((ground_i + 6) / 2).min(canvas.h.saturating_sub(5) as i32) as usize;
         if lbl_r < canvas.h.saturating_sub(4) {
             let c_lbl = if self.chronos_on {
                 "CHRONOS АКТИВЕН"
@@ -1411,7 +1412,7 @@ impl Game for KatanaZero {
                 "CHRONOS [X]"
             };
             canvas.put_text(
-                chr_x.max(1) as usize,
+                (chr_x / 2).max(1) as usize,
                 lbl_r,
                 c_lbl,
                 if self.chronos_on {
@@ -1424,16 +1425,16 @@ impl Game for KatanaZero {
             );
         }
 
-        // 10. Particles & Popups
-        self.particles.render(canvas, &st, sx_off, sy_off);
+        // 10. HD Particles & Popups
+        self.particles.render(canvas, &st, sx_hd, sy_hd);
         self.popups.render(canvas);
 
         // 11. Top Stats & Context Russian Buttons
         let stats = [
             ("ОЧКИ", fmt_num(self.score), th.gold),
+            ("ВОЛНА", format!("{}", self.wave), th.accent2),
             ("РАНГ", rank_str.to_string(), r_top),
-            ("ОТРАЖ.", format!("{}", self.parries), rgb(106, 222, 248)),
-            ("CHRONOS", format!("{}%", self.chronos_energy as i32), th.accent2),
+            ("CHRONOS", format!("{}%", self.chronos_energy as i32), rgb(106, 222, 248)),
         ];
         draw_top_stats(canvas, th, "KATANA ZERO", &stats, Some((self.hp, 3)));
 
@@ -1444,7 +1445,11 @@ impl Game for KatanaZero {
             ],
             Phase::Playing => vec![
                 ActionBtn::primary("Space / →", "Удар / Отбить", th.accent),
-                ActionBtn::primary("X", if self.chronos_on { "Chronos ВКЛ" } else { "Замедлить" }, rgb(106, 222, 248)),
+                ActionBtn::primary(
+                    "X",
+                    if self.chronos_on { "Chronos ВКЛ" } else { "Замедлить" },
+                    rgb(106, 222, 248),
+                ),
                 ActionBtn::normal("↑", "Прыжок ×2", th.gold),
                 ActionBtn::normal("←", "Перекат", th.accent2),
             ],
@@ -1457,7 +1462,7 @@ impl Game for KatanaZero {
 
         // 12. Start / Game Over / Help Cards
         if self.phase == Phase::Start {
-            let hero_top_row = ((h_feet - (14.0 * st.scale) as i32).max(6) / 2) as usize;
+            let hero_top_row = ((h_feet - hero_s * 1.15).max(6.0) as usize) / 2;
             let pulse = 0.5 + 0.5 * (self.t * 4.5).sin();
             draw_here_marker(
                 canvas,
@@ -1471,15 +1476,15 @@ impl Game for KatanaZero {
                 canvas,
                 th,
                 "KATANA ZERO",
-                "Руби врагов катаной, замедляй время и отражай золотые пули!",
+                "Руби волны врагов под неоновым дождём и отражай золотые пули!",
                 &[
-                    ("⚔ САМУРАЙ", rgb(106, 222, 248), "Взмах [Space / →] рубит врагов и отражает пули"),
-                    ("◎ СТРЕЛОК", rgb(248, 206, 88), "Жёлтый лазер [!] предупреждает о выстреле"),
+                    ("⚔ САМУРАЙ", rgb(106, 222, 248), "Взмах [Space / →] рубит врагов и отбивает пули в кольце"),
+                    ("◎ СТРЕЛОК", rgb(248, 206, 88), "Жёлтый лазер [!] — замедли Chronos [X] и отрази!"),
                     ("▣ ЩИТОВИК", rgb(232, 158, 72), "Блокирует в лоб — прыгай сверху [↑] и руби!"),
                 ],
                 &[
                     ("Space / →", "Удар катаной / Отражение пули"),
-                    ("X / C", "Замедление Chronos (удобно ловить пули!)"),
+                    ("X / C", "Замедление Chronos (оставляет призраков!)"),
                     ("↑ / ↓", "Двойной прыжок на балконы / спуск"),
                     ("←", "Перекат с неуязвимостью"),
                 ],
@@ -1488,11 +1493,11 @@ impl Game for KatanaZero {
         } else if self.phase == Phase::GameOver {
             let spot_px = self.death.spot.map(|(wx, wy)| (st.px_x(wx), st.px_y(wy)));
             let score_line = format!(
-                "Счёт: {}  ·  Ранг: {}  ·  Отражений: {}  ·  Рекорд: {}",
+                "Счёт: {}  ·  Волна: {}  ·  Ранг: {}  ·  Отражений: {}",
                 fmt_num(self.score),
+                self.wave,
                 rank_str,
-                self.parries,
-                fmt_num(self.best)
+                self.parries
             );
             draw_gameover_card(
                 canvas,
@@ -1514,10 +1519,10 @@ impl Game for KatanaZero {
                 "ПРАВИЛА · KATANA ZERO",
                 &[
                     "• У самурая 3 жизни (♥ ♥ ♥) и 1.4 сек неуязвимости после попадания.",
-                    "• [Space / →] — удар катаной. Если ударить по золотой пуле — она полетит обратно во врага!",
-                    "• [X / C] — Chronos замедляет врагов и пули в 3 раза, подсвечивая их траекторию.",
-                    "• [↑] — двойной прыжок (запрыгивай на балконы и перепрыгивай щитовиков).",
-                    "• [←] — перекат: даёт краткую неуязвимость против пуль и атак.",
+                    "• [Space / →] — удар катаной. Когда у пули загорается голубое кольцо — руби и отбей её!",
+                    "• [X / C] — Chronos замедляет врагов и пули в 3 раза, показывая траекторию выстрелов.",
+                    "• [↑] — двойной прыжок на балконы и за спину щитовикам. [←] — перекат с i-frames.",
+                    "• Зачистка каждой волны даёт +350 очков, полный Chronos и +1 ♥!",
                 ],
             );
         }

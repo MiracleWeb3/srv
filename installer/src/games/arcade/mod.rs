@@ -1,4 +1,4 @@
-//! SRV Arcade V3 — 7 Pure-Rust 60 FPS Arcade & Action Games:
+//! SRV Arcade V3 — 7 Pure-Rust 60 FPS 32/64-Bit HD Arcade & Action Games:
 //! 1. Cyber Runner      (`create_cyber_runner`)
 //! 2. Katana ZERO       (`create_katana_zero`)
 //! 3. Geometry Dash     (`create_geometry_dash`)
@@ -16,7 +16,7 @@ mod space_blaster;
 mod vampire_shell;
 
 use crate::engine::canvas::PixelCanvas;
-use crate::engine::{lerp_rgb, rgb, scale_rgb, Game, Rgb, Rng};
+use crate::engine::{lerp_rgb, Game, Rgb, Rng};
 
 pub use cyber_runner::create_cyber_runner;
 pub use geometry_dash::create_geometry_dash;
@@ -53,8 +53,8 @@ impl DeathInfo {
     }
 }
 
-/// Resolution-independent stage projection mapping logical world coordinates
-/// `(0..world_w, 0..100)` onto the half-block `PixelCanvas` with true X+Y sprite scaling.
+/// Resolution-independent zoomed-out stage projection mapping logical world coordinates
+/// `(0..world_w, 0..100)` onto the `2×2` Quadrant HD `PixelCanvas` (`540×130` at `270×65`).
 #[derive(Clone, Copy)]
 pub(crate) struct Stage {
     pub w: usize,
@@ -63,15 +63,20 @@ pub(crate) struct Stage {
     pub bot_px: i32,
     pub h_px: f32,
     pub w_px: f32,
+    pub hdw: f32,
     pub world_w: f32,
     pub scale: f32,
 }
 
 impl Stage {
+    /// Zoomed-out camera width (`220..380` world units) so the player sees ~1.7× more road,
+    /// rooftop, arena, or space ahead across `80×24`..`270×65`!
     pub fn world_w_for(w: usize, h: usize) -> f32 {
         let dock = if h >= 22 { 4 } else { 2 };
         let h_px = ((h.saturating_sub(dock)) * 2).saturating_sub(2).max(20) as f32;
-        (w.max(40) as f32 / (h_px / WORLD_H)).clamp(120.0, 250.0)
+        let base = w.max(40) as f32 / (h_px / WORLD_H);
+        let zoom = (1.28 + (w as f32 / 270.0) * 0.42).clamp(1.30, 1.70);
+        (base * zoom).clamp(220.0, 380.0)
     }
 
     pub fn from_dims(w: usize, h: usize, world_w: f32) -> Self {
@@ -80,6 +85,7 @@ impl Stage {
         let bot_px = ((h.saturating_sub(dock)) * 2).max(22) as i32;
         let h_px = (bot_px - top_px).max(20) as f32;
         let w_px = w.max(40) as f32;
+        let hdw = w_px * 2.0;
         let scale = ((h as f32 / 24.0).min(w as f32 / 90.0)).clamp(1.0, 3.2);
         Self {
             w: w.max(40),
@@ -88,13 +94,42 @@ impl Stage {
             bot_px,
             h_px,
             w_px,
-            world_w: world_w.max(80.0),
+            hdw,
+            world_w: world_w.max(120.0),
             scale,
         }
     }
 
     pub fn from_canvas(canvas: &PixelCanvas, world_w: f32) -> Self {
         Self::from_dims(canvas.w, canvas.h, world_w)
+    }
+
+    /// Maps logical world X (`0..world_w`) onto native HD horizontal subpixels (`0..canvas.hdw`).
+    #[inline]
+    pub fn hpx_x(&self, wx: f32) -> f32 {
+        (wx / self.world_w) * self.hdw
+    }
+
+    /// Maps logical world Y (`0..WORLD_H`) onto native HD vertical subpixels (`top_px..bot_px`).
+    #[inline]
+    pub fn hpx_y(&self, wy: f32) -> f32 {
+        self.top_px as f32 + (wy / WORLD_H) * self.h_px
+    }
+
+    #[inline]
+    pub fn hlen_x(&self, dw: f32) -> f32 {
+        ((dw / self.world_w) * self.hdw).max(1.0)
+    }
+
+    #[inline]
+    pub fn hlen_y(&self, dh: f32) -> f32 {
+        ((dh / WORLD_H) * self.h_px).max(1.0)
+    }
+
+    /// Sleek zoomed-out entity visual height in HD rows (`15..19%` of stage height).
+    #[inline]
+    pub fn entity_size(&self, frac_of_h: f32) -> f32 {
+        (self.h_px * frac_of_h).clamp(6.5, 25.0)
     }
 
     #[inline]
@@ -108,16 +143,6 @@ impl Stage {
     }
 
     #[inline]
-    pub fn len_x(&self, dw: f32) -> i32 {
-        ((dw / self.world_w) * self.w_px).round().max(1.0) as i32
-    }
-
-    #[inline]
-    pub fn len_y(&self, dh: f32) -> i32 {
-        ((dh / WORLD_H) * self.h_px).round().max(1.0) as i32
-    }
-
-    #[inline]
     pub fn cell_x(&self, wx: f32) -> usize {
         self.px_x(wx).clamp(0, self.w.saturating_sub(1) as i32) as usize
     }
@@ -128,7 +153,7 @@ impl Stage {
     }
 }
 
-/// World-space particle system that stays proportional across all terminal sizes (`80×24`..`270×65`).
+/// World-space HD particle system that renders crisp subpixel sparks & embers.
 #[derive(Clone, Copy)]
 pub(crate) struct WParticle {
     pub x: f32,
@@ -150,7 +175,7 @@ pub(crate) struct WorldParticles {
 impl WorldParticles {
     pub fn new() -> Self {
         Self {
-            items: Vec::with_capacity(140),
+            items: Vec::with_capacity(160),
         }
     }
 
@@ -170,7 +195,7 @@ impl WorldParticles {
         gravity: f32,
     ) {
         for _ in 0..count {
-            if self.items.len() >= 180 {
+            if self.items.len() >= 200 {
                 break;
             }
             let ang = rng.range_f32(0.0, std::f32::consts::TAU);
@@ -205,7 +230,7 @@ impl WorldParticles {
         gravity: f32,
     ) {
         for _ in 0..count {
-            if self.items.len() >= 180 {
+            if self.items.len() >= 200 {
                 break;
             }
             let ang = base_ang + rng.range_f32(-spread, spread);
@@ -236,119 +261,98 @@ impl WorldParticles {
         });
     }
 
-    pub fn render(&self, canvas: &mut PixelCanvas, st: &Stage, sx_off: i32, sy_off: i32) {
-        let base_sz = (st.scale * 0.72).round().clamp(1.0, 2.0) as i32;
+    pub fn render(&self, canvas: &mut PixelCanvas, st: &Stage, sx_hd: f32, sy_hd: f32) {
         for p in &self.items {
             let t = 1.0 - (p.ttl / p.max_ttl.max(0.001));
             let col = lerp_rgb(p.c0, p.c1, t);
-            let sz = if p.big { (base_sz + 1).min(3) } else { base_sz };
-            canvas.fill_rect_px(st.px_x(p.x) + sx_off, st.px_y(p.y) + sy_off, sz, sz, col);
-        }
-    }
-}
-
-/// Draws a crisp dashed pixel line (ideal for Katana ZERO laser telegraphs & targeting rails).
-pub(crate) fn draw_dashed_line_px(
-    canvas: &mut PixelCanvas,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    dash: i32,
-    gap: i32,
-    phase: i32,
-    col: Rgb,
-) {
-    let dx = (x1 - x0) as f32;
-    let dy = (y1 - y0) as f32;
-    let dist = (dx * dx + dy * dy).sqrt();
-    let steps = dist.ceil().clamp(1.0, 640.0) as i32;
-    let cycle = (dash + gap).max(2);
-    for i in 0..=steps {
-        if ((i + phase).rem_euclid(cycle)) < dash {
-            let t = i as f32 / steps as f32;
-            let px = (x0 as f32 + dx * t).round() as i32;
-            let py = (y0 as f32 + dy * t).round() as i32;
-            canvas.set_px(px, py, col);
-        }
-    }
-}
-
-/// Subtle grounded ellipse drop shadow under standing characters or objects.
-pub(crate) fn draw_ground_shadow(canvas: &mut PixelCanvas, cx: i32, ground_y: i32, rx: i32) {
-    let rx = rx.max(2);
-    let ry = (rx / 4).clamp(1, 2);
-    canvas.fill_ellipse_px(cx, ground_y, rx, ry, rgb(8, 10, 16));
-}
-
-/// Draws calm low-luminance distant cityscape silhouettes (zero neon border clutter!).
-pub(crate) fn draw_calm_skyline(
-    canvas: &mut PixelCanvas,
-    st: &Stage,
-    scroll: f32,
-    base_y: i32,
-    layer_col: Rgb,
-    win_col: Rgb,
-    seed: u32,
-    max_h_px: i32,
-) {
-    let b_w = (14.0 * st.scale).round().max(8.0) as i32;
-    let shift = (scroll * st.scale) as i32;
-    let first_idx = shift.div_euclid(b_w) - 1;
-    let count = (canvas.pw as i32 / b_w) + 3;
-    let win_step = (4.0 * st.scale).round().max(3.0) as i32;
-
-    for i in 0..count {
-        let idx = first_idx + i;
-        let h_hash = ((idx.wrapping_mul(73856093) ^ (seed as i32).wrapping_mul(19349663)) as u32)
-            .wrapping_mul(2654435761);
-        let frac = 0.28 + ((h_hash & 0xFF) as f32 / 255.0) * 0.72;
-        let bh = ((max_h_px as f32) * frac).round().max(6.0) as i32;
-        let x0 = idx * b_w - shift;
-        let y0 = (base_y - bh).max(st.top_px);
-        let draw_h = (base_y - y0).max(0);
-        if draw_h <= 0 {
-            continue;
-        }
-        let gap = if (h_hash >> 8) % 5 == 0 { 2 } else { 1 };
-        let bw_actual = (b_w - gap).max(4);
-        canvas.fill_rect_px(x0, y0, bw_actual, draw_h, layer_col);
-
-        // Occasional architectural rooftop antenna/spire (subtle, dark)
-        if (h_hash >> 12) % 4 == 0 && y0 > st.top_px + 4 {
-            let ax = x0 + bw_actual / 2;
-            canvas.fill_rect_px(ax, y0 - 4, 1, 4, scale_rgb(layer_col, 1.15));
-        }
-
-        // Sparse calm low-contrast window lights
-        let mut wy = y0 + 3;
-        let mut row_i = 0u32;
-        while wy + 1 < base_y - 2 {
-            let mut wx = x0 + 2;
-            let mut col_i = 0u32;
-            while wx + 1 < x0 + bw_actual - 1 {
-                let wh = h_hash.wrapping_add(row_i * 97 + col_i * 31);
-                if wh % 7 == 0 {
-                    canvas.set_px(wx, wy, win_col);
-                }
-                wx += win_step;
-                col_i += 1;
+            let hx = (st.hpx_x(p.x) + sx_hd).round() as i32;
+            let hy = (st.hpx_y(p.y) + sy_hd).round() as i32;
+            if p.big {
+                canvas.fill_rect_hd(hx - 1, hy, 3, 2, col);
+                canvas.blend_hd(hx - 2, hy, col, 0.45);
+                canvas.blend_hd(hx + 2, hy, col, 0.45);
+            } else {
+                canvas.fill_rect_hd(hx, hy, 2, 1, col);
             }
-            wy += win_step;
-            row_i += 1;
         }
     }
 }
 
-/// Computes calm screen-shake offset `(dx, dy)` in pixels.
+/// Smooth anti-aliased dashed laser/telegraph line in native `2×2` HD subpixel space.
+pub(crate) fn draw_dashed_line_hd(
+    canvas: &mut PixelCanvas,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dash: f32,
+    gap: f32,
+    phase: f32,
+    col: Rgb,
+    alpha: f32,
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dist = dx.hypot(dy);
+    if dist < 1.0 {
+        return;
+    }
+    let cycle = (dash + gap).max(2.0);
+    let steps = (dist / 1.5).ceil().clamp(1.0, 420.0) as i32;
+    let mut i = 0;
+    while i < steps {
+        let d0 = (i as f32 / steps as f32) * dist;
+        if ((d0 + phase).rem_euclid(cycle)) < dash {
+            let d1 = (d0 + dash.min(dist - d0)).min(dist);
+            let t0 = d0 / dist;
+            let t1 = d1 / dist;
+            canvas.aa_line_hd(
+                x0 + dx * t0,
+                y0 + dy * t0,
+                x0 + dx * t1,
+                y0 + dy * t1,
+                col,
+                alpha,
+            );
+            let skip = ((dash + gap) / 1.5).floor().max(1.0) as i32;
+            i += skip;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Smooth HD gradient progress / charge / HP bar in native HD pixel coords.
+pub(crate) fn draw_bar_hd(
+    canvas: &mut PixelCanvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    frac: f32,
+    fill_left: Rgb,
+    fill_right: Rgb,
+    track: Rgb,
+) {
+    if w <= 2 || h <= 0 {
+        return;
+    }
+    canvas.fill_rect_hd(x, y, w, h, track);
+    let fw = ((w as f32) * frac.clamp(0.0, 1.0)).round() as i32;
+    if fw > 0 {
+        canvas.fill_rect_grad_h_hd(x, y, fw, h, fill_left, fill_right);
+    }
+}
+
+/// Computes calm screen-shake offset `(dx_hd, dy_hd)` in native HD pixels.
 #[inline]
-pub(crate) fn shake_offset(shake: f32, t: f32, scale: f32) -> (i32, i32) {
+pub(crate) fn shake_offset_hd(shake: f32, t: f32, scale: f32) -> (f32, f32) {
     if shake <= 0.005 {
-        return (0, 0);
+        return (0.0, 0.0);
     }
     let amp = (shake * 2.4 * scale).min(4.0);
-    let dx = ((t * 58.0).sin() * amp).round() as i32;
-    let dy = ((t * 47.0).cos() * amp * 0.7).round() as i32;
+    let dx = (t * 58.0).sin() * amp * 2.0;
+    let dy = (t * 47.0).cos() * amp * 0.7;
     (dx, dy)
 }
 
