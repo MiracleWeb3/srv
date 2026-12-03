@@ -1,8 +1,8 @@
 use gpui::{
     div, img, prelude::*, px, relative, uniform_list, App, Context, CursorStyle,
-    DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, MouseButton,
-    ObjectFit, Pixels, Rgba, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString,
-    TextRun, UniformListScrollHandle, Window,
+    DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, LineLayout,
+    MouseButton, ObjectFit, Pixels, Rgba, ScrollDelta, ScrollStrategy, ScrollWheelEvent,
+    SharedString, StyledText, TextLayout, TextRun, UniformListScrollHandle, Window,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -121,6 +121,7 @@ fn expanded_line_len(line: &str, tab_size: usize) -> usize {
     line.chars().map(|c| if c == '\t' { tw } else { 1 }).sum()
 }
 
+#[cfg(test)]
 fn visual_col_to_char_col(line: &str, target_vis_col: usize, tab_size: usize) -> usize {
     let tw = tab_size.clamp(2, 8);
     let mut vis = 0usize;
@@ -134,6 +135,77 @@ fn visual_col_to_char_col(line: &str, target_vis_col: usize, tab_size: usize) ->
         chars += 1;
     }
     chars
+}
+
+fn char_col_to_display_byte(line: &str, char_col: usize, tab_size: usize) -> usize {
+    let tab_w = tab_spaces(tab_size).len();
+    let mut bytes = 0usize;
+    for ch in line.chars().take(char_col) {
+        if ch == '\t' {
+            bytes += tab_w;
+        } else {
+            bytes += ch.len_utf8();
+        }
+    }
+    bytes
+}
+
+fn display_byte_to_char_col(line: &str, display_byte: usize, tab_size: usize) -> usize {
+    let tab_w = tab_spaces(tab_size).len();
+    let mut cur_bytes = 0usize;
+    let mut col = 0usize;
+    for ch in line.chars() {
+        let step = if ch == '\t' { tab_w } else { ch.len_utf8() };
+        if display_byte < cur_bytes + step {
+            if display_byte.saturating_sub(cur_bytes) * 2 >= step {
+                col += 1;
+            }
+            return col;
+        }
+        cur_bytes += step;
+        col += 1;
+    }
+    col
+}
+
+fn closest_byte_for_x(layout: &LineLayout, x: Pixels) -> usize {
+    let mut prev_index = 0usize;
+    let mut prev_x = px(0.0);
+    for run in layout.runs.iter() {
+        for glyph in run.glyphs.iter() {
+            if glyph.position.x >= x {
+                return if glyph.position.x - x < x - prev_x {
+                    glyph.index
+                } else {
+                    prev_index
+                };
+            }
+            prev_index = glyph.index;
+            prev_x = glyph.position.x;
+        }
+    }
+    if layout.width - x < x - prev_x {
+        layout.len
+    } else {
+        prev_index
+    }
+}
+
+fn build_line_runs(display_line: &str, ext: &str, font: &gpui::Font) -> Vec<TextRun> {
+    if display_line.is_empty() {
+        return Vec::new();
+    }
+    tokenize_line(display_line, ext)
+        .into_iter()
+        .map(|(seg, col)| TextRun {
+            len: seg.len(),
+            font: font.clone(),
+            color: col.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        })
+        .collect()
 }
 
 fn first_diff_col(old_line: &str, new_line: &str) -> usize {
@@ -1340,34 +1412,102 @@ impl EditorPane {
         }
     }
 
-    fn ensure_col_visible_x(&mut self, line_idx: usize, char_col: usize) {
-        let tw = self.tab_size;
-        let vis_col = self
-            .lines
-            .get(line_idx)
-            .map(|l| expanded_visual_col(l, char_col, tw))
-            .unwrap_or(0);
-        let caret_x = vis_col as f32 * self.char_width_px();
+    fn col_x_px(&self, line_idx: usize, char_col: usize, window: Option<&Window>) -> f32 {
+        let Some(line) = self.lines.get(line_idx) else {
+            return 0.0;
+        };
+        if line.is_empty() || char_col == 0 {
+            return 0.0;
+        }
+        if let Some(window) = window {
+            let ts = tab_spaces(self.tab_size);
+            let display_line = line.replace('\t', ts);
+            let base_font = theme::mono_font_with_family(&self.font_family, false, false);
+            let run = TextRun {
+                len: display_line.len(),
+                font: base_font,
+                color: theme::ink_primary().into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(display_line),
+                self.font_size,
+                &[run],
+                None,
+            );
+            let byte_idx = char_col_to_display_byte(line, char_col, self.tab_size);
+            return f32::from(shaped.x_for_index(byte_idx));
+        }
+        let vis_col = expanded_visual_col(line, char_col, self.tab_size);
+        vis_col as f32 * self.char_width_px()
+    }
+
+    fn ensure_col_visible_x_opt(&mut self, line_idx: usize, char_col: usize, window: Option<&Window>) {
+        let caret_x = self.col_x_px(line_idx, char_col, window);
         let vp_w = self.code_viewport_width();
-        let max_x = self.max_scroll_x();
+        let max_x = self.max_scroll_x().max((caret_x - vp_w + 64.0).max(0.0));
         self.scroll_x = clamp_scroll_x_for_cursor(self.scroll_x, caret_x, vp_w, max_x);
     }
 
-    fn ensure_cursor_visible_x(&mut self) {
-        self.ensure_col_visible_x(self.cursor_line, self.cursor_col);
+    fn ensure_col_visible_x(&mut self, line_idx: usize, char_col: usize) {
+        self.ensure_col_visible_x_opt(line_idx, char_col, None);
     }
 
-    fn x_to_char_col(&self, line_idx: usize, pos_x: Pixels) -> usize {
+    fn ensure_cursor_visible_x(&mut self) {
+        self.ensure_col_visible_x_opt(self.cursor_line, self.cursor_col, None);
+    }
+
+    fn ensure_cursor_visible_x_with_window(&mut self, window: &Window) {
+        self.ensure_col_visible_x_opt(self.cursor_line, self.cursor_col, Some(window));
+    }
+
+    fn x_to_char_col_with_layout(
+        &self,
+        line_idx: usize,
+        pos_x: Pixels,
+        layout: Option<&TextLayout>,
+        window: &Window,
+    ) -> usize {
+        let Some(line) = self.lines.get(line_idx) else {
+            return 0;
+        };
+        if line.is_empty() {
+            return 0;
+        }
         let base_x = f32::from(self.scroll_handle.0.borrow().base_handle.bounds().origin.x);
         let code_origin_x = base_x + 48.0;
-        let cw = self.char_width_px();
-        let rel = (f32::from(pos_x) - code_origin_x + self.scroll_x).max(0.0);
-        let vis_col = (rel / cw).round() as usize;
-        let tw = self.tab_size;
-        self.lines
-            .get(line_idx)
-            .map(|l| visual_col_to_char_col(l, vis_col, tw))
-            .unwrap_or(0)
+        if f32::from(pos_x) < code_origin_x {
+            return 0;
+        }
+        if let Some(tl) = layout {
+            if let Some(wrapped) = tl.line_layout_for_index(0) {
+                let rel_x = (pos_x - tl.bounds().origin.x).max(px(0.0));
+                let byte_idx = closest_byte_for_x(&wrapped.unwrapped_layout, rel_x);
+                return display_byte_to_char_col(line, byte_idx, self.tab_size);
+            }
+        }
+        let ts = tab_spaces(self.tab_size);
+        let display_line = line.replace('\t', ts);
+        let base_font = theme::mono_font_with_family(&self.font_family, false, false);
+        let run = TextRun {
+            len: display_line.len(),
+            font: base_font,
+            color: theme::ink_primary().into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(
+            SharedString::from(display_line),
+            self.font_size,
+            &[run],
+            None,
+        );
+        let rel_x = px((f32::from(pos_x) - code_origin_x + self.scroll_x).max(0.0));
+        let byte_idx = closest_byte_for_x(&shaped, rel_x);
+        display_byte_to_char_col(line, byte_idx, self.tab_size)
     }
 
     fn on_scroll_wheel(
@@ -1452,7 +1592,7 @@ impl EditorPane {
             .scroll_to_item(line_idx, ScrollStrategy::Center);
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let key = ks.key.to_ascii_lowercase();
         let mods = ks.modifiers;
@@ -1790,7 +1930,7 @@ impl EditorPane {
                     }
                 }
                 self.ensure_cursor_visible_y();
-                self.ensure_cursor_visible_x();
+                self.ensure_cursor_visible_x_with_window(window);
                 cx.notify();
             }
             "down" if !mods.alt => {
@@ -1822,7 +1962,7 @@ impl EditorPane {
                     }
                 }
                 self.ensure_cursor_visible_y();
-                self.ensure_cursor_visible_x();
+                self.ensure_cursor_visible_x_with_window(window);
                 cx.notify();
             }
             "pageup" if !mods.platform => {
@@ -1868,7 +2008,7 @@ impl EditorPane {
                         self.cursor_col = sc;
                         self.sel_anchor = None;
                         self.ensure_cursor_visible_y();
-                        self.ensure_cursor_visible_x();
+                        self.ensure_cursor_visible_x_with_window(window);
                         cx.notify();
                         return;
                     }
@@ -1893,7 +2033,7 @@ impl EditorPane {
                     self.cursor_col = self.lines[self.cursor_line].chars().count();
                 }
                 self.ensure_cursor_visible_y();
-                self.ensure_cursor_visible_x();
+                self.ensure_cursor_visible_x_with_window(window);
                 cx.notify();
             }
             "right" => {
@@ -1905,7 +2045,7 @@ impl EditorPane {
                         self.cursor_col = ec;
                         self.sel_anchor = None;
                         self.ensure_cursor_visible_y();
-                        self.ensure_cursor_visible_x();
+                        self.ensure_cursor_visible_x_with_window(window);
                         cx.notify();
                         return;
                     }
@@ -1930,7 +2070,7 @@ impl EditorPane {
                     self.cursor_col = 0;
                 }
                 self.ensure_cursor_visible_y();
-                self.ensure_cursor_visible_x();
+                self.ensure_cursor_visible_x_with_window(window);
                 cx.notify();
             }
             "home" if !mods.alt => {
@@ -1949,7 +2089,7 @@ impl EditorPane {
                     self.cursor_col = if self.cursor_col == indent_col { 0 } else { indent_col };
                 }
                 self.ensure_cursor_visible_y();
-                self.ensure_cursor_visible_x();
+                self.ensure_cursor_visible_x_with_window(window);
                 cx.notify();
             }
             "end" if !mods.alt => {
@@ -1965,7 +2105,7 @@ impl EditorPane {
                 }
                 self.cursor_col = self.lines[self.cursor_line].chars().count();
                 self.ensure_cursor_visible_y();
-                self.ensure_cursor_visible_x();
+                self.ensure_cursor_visible_x_with_window(window);
                 cx.notify();
             }
             "backspace" if !mods.platform => {
@@ -2213,7 +2353,7 @@ impl Render for EditorPane {
         let ts = tab_spaces(tw);
         let line_h = px(self.row_height_px());
         let font_sz = self.font_size;
-        let font_fam: SharedString = self.font_family.clone().into();
+        let base_font = theme::mono_font_with_family(&self.font_family, false, false);
         let ext = file_extension(&self.path).to_string();
         let cur_line = self.cursor_line;
         let cur_col = self.cursor_col;
@@ -2668,7 +2808,7 @@ impl Render for EditorPane {
                 let list_el = uniform_list(
                     SharedString::from(format!("ed-lines-{}", self.path)),
                     line_count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, _cx| {
                         let mut rows = Vec::with_capacity(range.len());
                         for idx in range {
                             let line_text = this
@@ -2713,107 +2853,100 @@ impl Render for EditorPane {
                             };
 
                             let display_line = line_text.replace('\t', ts);
-                            let tokens = tokenize_line(&display_line, &ext);
+                            let runs = build_line_runs(&display_line, &ext, &base_font);
+                            let in_sel = sel_range
+                                .map(|((sl, _), (el, _))| idx >= sl && idx <= el)
+                                .unwrap_or(false);
+                            let shaped_opt = if !display_line.is_empty()
+                                && ((is_cur && focused) || is_agent_cur || in_sel)
+                            {
+                                Some(window.text_system().shape_line(
+                                    SharedString::from(display_line.clone()),
+                                    font_sz,
+                                    &runs,
+                                    None,
+                                ))
+                            } else {
+                                None
+                            };
                             let ent = entity.clone();
                             let ent_move = entity.clone();
 
-                            // Compute selection span geometry (in visual columns) if this row falls in selection.
+                            // Compute exact pixel selection span from shaped glyph positions.
                             let sel_span_px: Option<(f32, f32)> = sel_range.and_then(|((sl, sc), (el, ec))| {
                                 if idx < sl || idx > el {
                                     return None;
                                 }
-                                let c0 = if idx == sl { sc } else { 0 };
-                                let c1 = if idx == el {
-                                    ec
-                                } else {
-                                    line_text.chars().count().max(1)
-                                };
-                                let v0 = expanded_visual_col(line_text, c0, tw);
-                                let mut v1 = expanded_visual_col(line_text, c1, tw);
+                                let line_chars = line_text.chars().count();
+                                let c0 = if idx == sl { sc.min(line_chars) } else { 0 };
+                                let c1 = if idx == el { ec.min(line_chars) } else { line_chars };
+                                let b0 = char_col_to_display_byte(line_text, c0, tw);
+                                let b1 = char_col_to_display_byte(line_text, c1, tw);
+                                let x0 = shaped_opt
+                                    .as_ref()
+                                    .map(|s| f32::from(s.x_for_index(b0)))
+                                    .unwrap_or(0.0);
+                                let mut x1 = shaped_opt
+                                    .as_ref()
+                                    .map(|s| f32::from(s.x_for_index(b1)))
+                                    .unwrap_or(0.0);
                                 if idx < el {
-                                    v1 = v1.max(v0 + 1);
+                                    x1 = x1.max(x0) + cw;
                                 }
-                                let left = -scroll_x + (v0 as f32 * cw);
-                                let width = ((v1.saturating_sub(v0)) as f32 * cw).max(if idx < el { cw } else { 0.0 });
+                                let left = x0 - scroll_x;
+                                let width = (x1 - x0).max(if idx < el { cw } else { 0.0 });
                                 (width > 0.5).then_some((left, width))
                             });
 
-                            let mut line_content = div()
-                                .h_full()
-                                .ml(px(-scroll_x))
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .font_family(font_fam.clone())
-                                .text_size(font_sz);
+                            let caret_x_px: Option<f32> = if is_cur && focused {
+                                let b_cur = char_col_to_display_byte(line_text, cur_col, tw);
+                                Some(
+                                    shaped_opt
+                                        .as_ref()
+                                        .map(|s| f32::from(s.x_for_index(b_cur)))
+                                        .unwrap_or(0.0),
+                                )
+                            } else {
+                                None
+                            };
 
-                            if is_agent_cur {
-                                // Show live remote Agent cursor on the exact edit column even when terminal is focused.
+                            let agent_x_px: Option<f32> = if is_agent_cur {
                                 let acol = agent_col
                                     .unwrap_or(0)
                                     .min(line_text.chars().count());
-                                let byte_pos = Self::char_to_byte(line_text, acol);
-                                let left_str = line_text[..byte_pos].replace('\t', ts);
-                                let right_str = line_text[byte_pos..].replace('\t', ts);
-                                if !left_str.is_empty() {
-                                    for (seg, col) in tokenize_line(&left_str, &ext) {
-                                        line_content = line_content
-                                            .child(div().text_color(col).child(SharedString::from(seg)));
-                                    }
-                                }
-                                line_content = line_content.child(
-                                    div()
-                                        .w(px(2.0))
-                                        .h(line_h - px(2.0))
-                                        .bg(theme::accent()),
-                                );
-                                if !right_str.is_empty() {
-                                    for (seg, col) in tokenize_line(&right_str, &ext) {
-                                        line_content = line_content
-                                            .child(div().text_color(col).child(SharedString::from(seg)));
-                                    }
-                                }
-                                line_content = line_content.child(
-                                    div()
-                                        .ml(px(8.0))
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(3.0))
-                                        .bg(theme::accent())
-                                        .text_size(px(9.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::accent_fg())
-                                        .child("AGENT"),
-                                );
-                            } else if is_cur && focused {
-                                // Show exact caret marker on the active editing line.
-                                let byte_pos = Self::char_to_byte(line_text, cur_col);
-                                let left_str = line_text[..byte_pos].replace('\t', ts);
-                                let right_str = line_text[byte_pos..].replace('\t', ts);
-                                for (seg, col) in tokenize_line(&left_str, &ext) {
-                                    if !left_str.is_empty() {
-                                        line_content = line_content
-                                            .child(div().text_color(col).child(SharedString::from(seg)));
-                                    }
-                                }
-                                line_content = line_content.child(
-                                    div()
-                                        .w(px(1.5))
-                                        .h(line_h - px(2.0))
-                                        .bg(theme::accent_link()),
-                                );
-                                if !right_str.is_empty() {
-                                    for (seg, col) in tokenize_line(&right_str, &ext) {
-                                        line_content = line_content
-                                            .child(div().text_color(col).child(SharedString::from(seg)));
-                                    }
-                                }
+                                let b_agent = char_col_to_display_byte(line_text, acol, tw);
+                                Some(
+                                    shaped_opt
+                                        .as_ref()
+                                        .map(|s| f32::from(s.x_for_index(b_agent)))
+                                        .unwrap_or(0.0),
+                                )
                             } else {
-                                for (seg, col) in tokens {
-                                    line_content = line_content
-                                        .child(div().text_color(col).child(SharedString::from(seg)));
-                                }
-                            }
+                                None
+                            };
+
+                            let mut line_content = div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(-scroll_x))
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .text_size(font_sz)
+                                .line_height(line_h);
+
+                            let row_text_layout: Option<TextLayout> = if !display_line.is_empty() {
+                                let styled = StyledText::new(SharedString::from(display_line))
+                                    .with_runs(runs);
+                                let tl = styled.layout().clone();
+                                line_content = line_content.child(styled);
+                                Some(tl)
+                            } else {
+                                None
+                            };
+                            let tl_down = row_text_layout.clone();
+                            let tl_move = row_text_layout;
 
                             let mut row = div()
                                 .id(SharedString::from(format!("ed-row-{idx}")))
@@ -2823,8 +2956,14 @@ impl Render for EditorPane {
                                 .items_center()
                                 .cursor_text()
                                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                                    cx.stop_propagation();
                                     ent.update(cx, |ed, cx| {
-                                        let col = ed.x_to_char_col(idx, ev.position.x);
+                                        let col = ed.x_to_char_col_with_layout(
+                                            idx,
+                                            ev.position.x,
+                                            tl_down.as_ref(),
+                                            window,
+                                        );
                                         if ev.modifiers.shift {
                                             if ed.sel_anchor.is_none() {
                                                 ed.sel_anchor = Some((ed.cursor_line, ed.cursor_col));
@@ -2868,13 +3007,18 @@ impl Render for EditorPane {
                                         cx.notify();
                                     });
                                 })
-                                .on_mouse_move(move |ev, _, cx| {
+                                .on_mouse_move(move |ev, window, cx| {
                                     if !ev.dragging() {
                                         return;
                                     }
                                     ent_move.update(cx, |ed, cx| {
                                         if ed.selecting {
-                                            let col = ed.x_to_char_col(idx, ev.position.x);
+                                            let col = ed.x_to_char_col_with_layout(
+                                                idx,
+                                                ev.position.x,
+                                                tl_move.as_ref(),
+                                                window,
+                                            );
                                             if ed.cursor_line != idx || ed.cursor_col != col {
                                                 ed.cursor_line = idx;
                                                 ed.cursor_col = col;
@@ -2906,6 +3050,41 @@ impl Render for EditorPane {
                                 );
                             }
                             code_box = code_box.child(line_content);
+                            if let Some(ax) = agent_x_px {
+                                code_box = code_box.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(1.0))
+                                        .bottom(px(1.0))
+                                        .left(px(ax - scroll_x))
+                                        .flex()
+                                        .items_center()
+                                        .child(div().w(px(2.0)).h_full().bg(theme::accent()))
+                                        .child(
+                                            div()
+                                                .ml(px(6.0))
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(theme::accent())
+                                                .text_size(px(9.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::accent_fg())
+                                                .child("AGENT"),
+                                        ),
+                                );
+                            }
+                            if let Some(cx_px) = caret_x_px {
+                                code_box = code_box.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(1.0))
+                                        .bottom(px(1.0))
+                                        .left(px(cx_px - scroll_x))
+                                        .w(px(1.5))
+                                        .bg(theme::accent_link()),
+                                );
+                            }
 
                             row = row
                                 // 3px VS Code Diff Gutter Bar
@@ -3183,5 +3362,20 @@ mod tests {
         assert_eq!(word_boundary_left(s, 20), 12);
         assert_eq!(word_boundary_left(s, 12), 10);
         assert_eq!(word_boundary_left(s, 10), 4);
+    }
+
+    #[test]
+    fn display_byte_and_char_col_roundtrip_cyrillic_and_tabs() {
+        let s = "\tища. Модель сама видит 8-12 ег";
+        let chars: Vec<char> = s.chars().collect();
+        for col in 0..=chars.len() {
+            let b = char_col_to_display_byte(s, col, 4);
+            assert_eq!(display_byte_to_char_col(s, b, 4), col);
+        }
+        // Mid-tab byte snaps to nearest boundary.
+        assert_eq!(display_byte_to_char_col(s, 1, 4), 0);
+        assert_eq!(display_byte_to_char_col(s, 2, 4), 1);
+        // Past end of display string clamps to line end.
+        assert_eq!(display_byte_to_char_col(s, 9999, 4), chars.len());
     }
 }

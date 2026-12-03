@@ -116,6 +116,100 @@ pub fn spawn_download(
         let chunk_size = settings.chunk_bytes();
         let streams = settings.transfer_streams.clamp(1, 16);
 
+        // Fast path for small files (< 1 MiB): single pooled HTTP GET on existing connection
+        // (avoids cold multi-socket TLS handshakes, .srvpart/.srvresume metadata, and Range overhead).
+        if total_size < 1024 * 1024 {
+            let _ = tx.send(TransferUpdate {
+                id,
+                transport: Some("1x HTTP".into()),
+                bytes_done: 0,
+                bytes_total: total_size,
+                speed_bps: 0.0,
+                state: TransferState::Running,
+                error: None,
+            });
+            let res = if total_size == 0 {
+                Ok(Vec::new())
+            } else {
+                client
+                    .read_file_bytes(&remote_path, 1024 * 1024)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(TransferUpdate {
+                    id,
+                    transport: None,
+                    bytes_done: 0,
+                    bytes_total: total_size,
+                    speed_bps: 0.0,
+                    state: TransferState::Cancelled,
+                    error: Some("cancelled".into()),
+                });
+                return;
+            }
+            match res {
+                Ok(bytes) => {
+                    let target = local_target.clone();
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        if let Some(parent) = target.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::write(&target, &bytes)
+                    })
+                    .await;
+                    match write_res {
+                        Ok(Ok(())) => {
+                            let _ = tx.send(TransferUpdate {
+                                id,
+                                transport: None,
+                                bytes_done: total_size,
+                                bytes_total: total_size,
+                                speed_bps: total_size as f64 / elapsed,
+                                state: TransferState::Done,
+                                error: None,
+                            });
+                        }
+                        Ok(Err(e)) => {
+                            let _ = tx.send(TransferUpdate {
+                                id,
+                                transport: None,
+                                bytes_done: 0,
+                                bytes_total: total_size,
+                                speed_bps: 0.0,
+                                state: TransferState::Failed,
+                                error: Some(format!("write failed: {e}")),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(TransferUpdate {
+                                id,
+                                transport: None,
+                                bytes_done: 0,
+                                bytes_total: total_size,
+                                speed_bps: 0.0,
+                                state: TransferState::Failed,
+                                error: Some(e.to_string()),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(TransferUpdate {
+                        id,
+                        transport: None,
+                        bytes_done: 0,
+                        bytes_total: total_size,
+                        speed_bps: 0.0,
+                        state: TransferState::Failed,
+                        error: Some(e),
+                    });
+                }
+            }
+            return;
+        }
+
         let mut part_os = local_target.as_os_str().to_os_string();
         part_os.push(".srvpart");
         let part_path = PathBuf::from(part_os);
@@ -125,10 +219,13 @@ pub fn spawn_download(
         let prog_stop = stop_prog.clone();
         let prog_bytes = bytes_done.clone();
         let prog_tx = tx.clone();
-        tokio::spawn(async move {
+        let prog_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(200));
-            while !prog_stop.load(Ordering::Relaxed) {
+            while !prog_stop.load(Ordering::Acquire) {
                 ticker.tick().await;
+                if prog_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let done = prog_bytes.load(Ordering::Relaxed);
                 let elapsed = started.elapsed().as_secs_f64().max(0.05);
                 let _ = prog_tx.send(TransferUpdate {
@@ -210,11 +307,14 @@ pub fn spawn_download(
             .await
         };
 
-        stop_prog.store(true, Ordering::Relaxed);
+        stop_prog.store(true, Ordering::Release);
+        prog_handle.abort();
         let elapsed = started.elapsed().as_secs_f64().max(0.05);
 
         match res {
             Ok(()) => {
+                #[cfg(windows)]
+                let _ = std::fs::remove_file(&local_target);
                 if let Err(e) = std::fs::rename(&part_path, &local_target) {
                     let _ = tx.send(TransferUpdate {
                         id,
@@ -384,10 +484,13 @@ pub fn spawn_upload(
         let prog_stop = stop_prog.clone();
         let prog_bytes = bytes_done.clone();
         let prog_tx = tx.clone();
-        tokio::spawn(async move {
+        let prog_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(200));
-            while !prog_stop.load(Ordering::Relaxed) {
+            while !prog_stop.load(Ordering::Acquire) {
                 ticker.tick().await;
+                if prog_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let done = prog_bytes.load(Ordering::Relaxed);
                 let elapsed = started.elapsed().as_secs_f64().max(0.05);
                 let _ = prog_tx.send(TransferUpdate {
@@ -466,7 +569,8 @@ pub fn spawn_upload(
             .await
         };
 
-        stop_prog.store(true, Ordering::Relaxed);
+        stop_prog.store(true, Ordering::Release);
+        prog_handle.abort();
         let elapsed = started.elapsed().as_secs_f64().max(0.05);
 
         match upload_res {

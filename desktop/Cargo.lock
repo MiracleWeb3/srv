@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "srv-desktop"
-version = "0.8.18"
+version = "0.8.19"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

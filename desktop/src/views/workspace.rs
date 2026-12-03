@@ -361,6 +361,7 @@ pub struct Workspace {
     next_transfer_id: u64,
     transfer_tx: mpsc::UnboundedSender<TransferUpdate>,
     transfers_open: bool,
+    transfers_anim_seq: u64,
     pending_open_transfers: HashSet<u64>,
     update_status: UpdateStatus,
     update_cancel: Option<Arc<AtomicBool>>,
@@ -633,6 +634,7 @@ impl Workspace {
             next_transfer_id: 1,
             transfer_tx,
             transfers_open: false,
+            transfers_anim_seq: 0,
             pending_open_transfers: HashSet::new(),
             update_status: UpdateStatus::Idle,
             update_cancel: None,
@@ -685,6 +687,13 @@ impl Workspace {
                     let mut open_when_ready: Option<(String, PathBuf)> = None;
                     let mut open_failed: Option<(String, String)> = None;
                     if let Some(item) = ws.transfers.iter_mut().find(|t| t.id == upd.id) {
+                        if matches!(
+                            item.state,
+                            TransferState::Done | TransferState::Failed | TransferState::Cancelled
+                        ) && upd.state == TransferState::Running
+                        {
+                            return;
+                        }
                         if let Some(tr) = upd.transport {
                             item.transport = tr;
                         }
@@ -2807,16 +2816,6 @@ impl Workspace {
         }
     }
 
-    fn collect_terminable_session(&self, tab: &OpenTab, cx: &App) -> Option<(String, String)> {
-        if let TabKind::Terminal { session_id, pane } = &tab.kind {
-            let p = pane.read(cx);
-            if !p.session.read_only {
-                return Some((tab.server_host.clone(), session_id.clone()));
-            }
-        }
-        None
-    }
-
     fn send_close_session(&mut self, host: String, sid: String, cx: &mut Context<Self>) {
         let key = (host.clone(), sid.clone());
         self.closing_sessions
@@ -2858,28 +2857,6 @@ impl Workspace {
             }
         })
         .detach();
-    }
-
-    fn terminate_unreferenced_sessions(
-        &mut self,
-        candidates: Vec<(String, String)>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut seen = HashSet::with_capacity(candidates.len());
-        for (host, sid) in candidates {
-            if !seen.insert((host.clone(), sid.clone())) {
-                continue;
-            }
-            let still_open = self.groups.iter().any(|g| {
-                g.tabs
-                    .iter()
-                    .any(|t| t.server_host == host && t.session_id() == Some(sid.as_str()))
-            });
-            if still_open {
-                continue;
-            }
-            self.send_close_session(host, sid, cx);
-        }
     }
 
     fn close_tabs_for_remote_exit(
@@ -2930,15 +2907,14 @@ impl Workspace {
             return;
         }
         let removed = self.groups[group_idx].tabs.remove(tab_idx);
-        let term_candidate = self.collect_terminable_session(&removed, cx);
+        // Closing a tab only detaches the tab; keep the remote session alive in the sidebar
+        // and prevent the next session poll from auto-reopening it.
+        self.auto_opened_servers.insert(removed.server_host);
         let new_len = self.groups[group_idx].tabs.len();
         adjust_active_on_close(&mut self.groups[group_idx].active_idx, tab_idx, new_len);
         if self.groups[group_idx].is_empty() && !self.groups[1 - group_idx].is_empty() {
             self.split_open = false;
             self.active_group = 1 - group_idx;
-        }
-        if let Some(cand) = term_candidate {
-            self.terminate_unreferenced_sessions(vec![cand], cx);
         }
         self.sync_explorer_to_active_session(cx);
         self.sync_dir_activity_watch(cx);
@@ -2960,15 +2936,11 @@ impl Workspace {
         }
         let kept = self.groups[group_idx].tabs.remove(keep_idx);
         let removed: Vec<OpenTab> = self.groups[group_idx].tabs.drain(..).collect();
+        for tab in removed {
+            self.auto_opened_servers.insert(tab.server_host);
+        }
         self.groups[group_idx].tabs.push(kept);
         self.groups[group_idx].active_idx = Some(0);
-        let cands: Vec<(String, String)> = removed
-            .iter()
-            .filter_map(|t| self.collect_terminable_session(t, cx))
-            .collect();
-        if !cands.is_empty() {
-            self.terminate_unreferenced_sessions(cands, cx);
-        }
         self.sync_explorer_to_active_session(cx);
         self.sync_dir_activity_watch(cx);
         if let Some(w) = window {
@@ -2987,17 +2959,13 @@ impl Workspace {
             return;
         }
         let removed: Vec<OpenTab> = self.groups[group_idx].tabs.drain(..).collect();
+        for tab in removed {
+            self.auto_opened_servers.insert(tab.server_host);
+        }
         self.groups[group_idx].active_idx = None;
         if !self.groups[1 - group_idx].is_empty() {
             self.split_open = false;
             self.active_group = 1 - group_idx;
-        }
-        let cands: Vec<(String, String)> = removed
-            .iter()
-            .filter_map(|t| self.collect_terminable_session(t, cx))
-            .collect();
-        if !cands.is_empty() {
-            self.terminate_unreferenced_sessions(cands, cx);
         }
         self.sync_explorer_to_active_session(cx);
         self.sync_dir_activity_watch(cx);
@@ -8112,6 +8080,9 @@ impl Workspace {
                                 cx.listener(|ws, _, _, cx| {
                                     cx.stop_propagation();
                                     ws.transfers_open = !ws.transfers_open;
+                                    if ws.transfers_open {
+                                        ws.transfers_anim_seq = ws.transfers_anim_seq.wrapping_add(1);
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -9598,10 +9569,10 @@ impl Render for Workspace {
                             })),
                     )
                     .with_animation(
-                        "transfers-pop-enter",
-                        Animation::new(Duration::from_millis(120))
+                        SharedString::from(format!("transfers-pop-enter-{}", self.transfers_anim_seq)),
+                        Animation::new(Duration::from_millis(200))
                             .with_easing(theme::ease_out_cubic),
-                        |el, d| el.opacity(0.25 + 0.75 * d),
+                        |el, d| el.opacity(d).bottom(theme::s(16.0 + 14.0 * d)),
                     )
                     .into_any_element(),
             )

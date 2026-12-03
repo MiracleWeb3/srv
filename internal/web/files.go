@@ -298,7 +298,7 @@ func (h *hub) uploadInit(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	dst := filepath.Join(dirAbs, name)
-	if isProtectedProvisionPath(dst) || (v.policy != nil && !pathAllowed(home, dst, v.policy.AllowedDirs)) {
+	if isProtectedFileMutationPath(dst, home, v) || (v.policy != nil && !pathAllowed(home, dst, v.policy.AllowedDirs)) {
 		http.Error(w, errForbiddenPath.Error(), http.StatusForbidden)
 		return
 	}
