@@ -991,13 +991,7 @@ impl EditorPane {
 
         if self.dirty && !was_loading {
             if incoming_lines != self.saved_lines {
-                self.external_conflict = true;
                 self.pending_remote = Some(prev);
-                self.set_toast(
-                    "Changed on server — click Reload or Ctrl+Shift+S to overwrite".into(),
-                    true,
-                    cx,
-                );
             }
             return;
         }
@@ -1105,14 +1099,13 @@ impl EditorPane {
         .detach();
     }
 
-    pub fn save(&mut self, force: bool, cx: &mut Context<Self>) {
+    pub fn save(&mut self, _force: bool, cx: &mut Context<Self>) {
         if self.saving || self.binary {
             return;
         }
         let content = self.lines.join("\n");
         let client = self.client.clone();
         let path = self.path.clone();
-        let expected_mod = if force { 0 } else { self.mod_time };
         self.saving = true;
         cx.notify();
 
@@ -1120,7 +1113,7 @@ impl EditorPane {
         self.rt.spawn(async move {
             let _ = tx.send(
                 client
-                    .write_file(&path, &content, expected_mod)
+                    .write_file(&path, &content, 0)
                     .await
                     .map_err(|e| e.to_string()),
             );
