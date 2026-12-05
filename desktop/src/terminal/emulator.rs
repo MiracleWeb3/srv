@@ -729,6 +729,16 @@ impl TerminalEmulator {
         self.bells.swap(0, Ordering::AcqRel) > 0
     }
 
+    /// Drops transient snapshot scratch/cache buffers when a terminal tab is hidden.
+    pub fn release_cached_rows(&mut self) {
+        if !self.scratch_rows.is_empty() {
+            self.scratch_rows = Vec::new();
+        }
+        if !self.cached_rows.is_empty() {
+            self.cached_rows = Vec::new();
+        }
+    }
+
     pub fn feed_bytes(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -2305,5 +2315,21 @@ mod tests {
         assert_eq!(match_tab_hotkey("tab", None, false, false, false, false), None);
         assert_eq!(match_tab_hotkey("pageup", None, false, false, true, false), None);
         assert_eq!(match_tab_hotkey("1", Some("1"), false, true, false, false), None);
+    }
+
+    #[test]
+    fn release_cached_rows_frees_buffers_and_rebuilds_cleanly() {
+        let mut emu = TerminalEmulator::new(40, 6);
+        emu.feed_bytes(b"hello optimization\r\nsecond");
+        let before = emu.snapshot().plain_lines();
+        assert!(!emu.scratch_rows.is_empty());
+        assert!(!emu.cached_rows.is_empty());
+
+        emu.release_cached_rows();
+        assert!(emu.scratch_rows.is_empty());
+        assert!(emu.cached_rows.is_empty());
+
+        let after = emu.snapshot().plain_lines();
+        assert_eq!(before, after);
     }
 }

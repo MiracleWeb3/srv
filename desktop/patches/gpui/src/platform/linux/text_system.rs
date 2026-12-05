@@ -35,6 +35,7 @@ impl FontKey {
 
 struct CosmicTextSystemState {
     swash_cache: SwashCache,
+    rasterized_since_trim: u32,
     font_system: FontSystem,
     scratch: ShapeBuffer,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
@@ -58,6 +59,7 @@ impl CosmicTextSystem {
         Self(RwLock::new(CosmicTextSystemState {
             font_system,
             swash_cache: SwashCache::new(),
+            rasterized_since_trim: 0,
             scratch: ShapeBuffer::default(),
             loaded_fonts: Vec::new(),
             font_ids_by_family_cache: HashMap::default(),
@@ -335,6 +337,14 @@ impl CosmicTextSystemState {
                 for pixel in image.data.chunks_exact_mut(4) {
                     pixel.swap(0, 2);
                 }
+            }
+
+            // Once uploaded to GPU BladeAtlas, CPU glyph bitmaps in SwashCache are redundant;
+            // reset periodically so SwashCache doesn't grow unboundedly in RAM.
+            self.rasterized_since_trim = self.rasterized_since_trim.wrapping_add(1);
+            if self.rasterized_since_trim >= 256 {
+                self.swash_cache = SwashCache::new();
+                self.rasterized_since_trim = 0;
             }
 
             Ok((bitmap_size, image.data))

@@ -29,7 +29,8 @@ impl LinuxDispatcher {
         let (background_sender, background_receiver) = flume::unbounded::<Runnable>();
         let thread_count = std::thread::available_parallelism()
             .map(|i| i.get())
-            .unwrap_or(1);
+            .unwrap_or(2)
+            .clamp(2, 4);
 
         let mut background_threads = (0..thread_count)
             .map(|i| {

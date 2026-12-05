@@ -562,6 +562,7 @@ pub fn render_settings_view(
                 &settings.terminal_scrollback.to_string(),
                 &[
                     ("2k lines", "2000"),
+                    ("4k lines", "4000"),
                     ("10k lines", "10000"),
                     ("25k lines", "25000"),
                     ("50k lines", "50000"),

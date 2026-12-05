@@ -7,7 +7,7 @@
 <p><strong>Remote desktop workspace for AI coding agents and SSH servers.</strong></p>
 
 <p>
-  Native Rust + GPUI desktop client (~70 MB RAM, no Electron), web console, and terminal multiplexer<br />
+  Native Rust + GPUI desktop client (no Electron), web console, and terminal multiplexer<br />
   for Claude Code, Codex, Agy, OpenCode, Gemini, and shells across your Linux machines.
 </p>
 
@@ -87,7 +87,7 @@ irm https://github.com/MiracleWeb3/srv/releases/latest/download/install.ps1 | ie
   <tr>
     <td width="50%" valign="top">
       <strong>Native Rust + GPUI, zero Electron</strong><br />
-      Hardware GPU rendering over DirectX, Metal, and Vulkan. Uses ~60–80 MB RAM, ~1% idle CPU, and starts instantly with native OS window icons.
+      Hardware GPU rendering over DirectX, Metal, and Vulkan. Event-driven idle rendering (~1% idle CPU), zero Electron overhead, and native OS window icons.
     </td>
     <td width="50%" valign="top">
       <strong>Sessions, files, and live code in one split</strong><br />

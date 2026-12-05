@@ -273,6 +273,7 @@ pub struct X11WindowState {
     edge_constraints: Option<EdgeConstraints>,
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
+    pub(crate) drew_frame: bool,
 }
 
 impl X11WindowState {
@@ -692,6 +693,7 @@ impl X11WindowState {
                 edge_constraints: None,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
+                drew_frame: false,
             })
         });
 
@@ -986,11 +988,14 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn refresh(&self, request_frame_options: RequestFrameOptions) {
+    pub fn refresh(&self, request_frame_options: RequestFrameOptions) -> bool {
+        self.state.borrow_mut().drew_frame = false;
         let mut cb = self.callbacks.borrow_mut();
         if let Some(ref mut fun) = cb.request_frame {
             fun(request_frame_options);
         }
+        drop(cb);
+        self.state.borrow().drew_frame
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
@@ -1472,6 +1477,7 @@ impl PlatformWindow for X11Window {
 
     fn draw(&self, scene: &Scene) {
         let mut inner = self.0.state.borrow_mut();
+        inner.drew_frame = true;
         inner.renderer.draw(scene);
     }
 

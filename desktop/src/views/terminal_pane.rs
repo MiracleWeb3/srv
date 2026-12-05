@@ -5,6 +5,7 @@ use gpui::{
 };
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -28,6 +29,24 @@ fn parse_cursor_shape(raw: &str) -> Option<CursorShape> {
         "underline" => Some(CursorShape::Underline),
         _ => None,
     }
+}
+
+/// Suppresses full-window repaints from +/-1..9 ms RTT jitter on idle pings while
+/// updating immediately on real spikes or latency color threshold crossings.
+pub fn should_update_displayed_latency(prev: Option<u32>, next: u32) -> bool {
+    let Some(p) = prev else {
+        return true;
+    };
+    let bucket = |ms: u32| {
+        if ms < 80 {
+            0u8
+        } else if ms < 180 {
+            1
+        } else {
+            2
+        }
+    };
+    bucket(p) != bucket(next) || p.abs_diff(next) >= 10
 }
 
 fn is_code_hint_ext(ext: &str) -> bool {
@@ -185,6 +204,9 @@ pub struct TerminalPane {
     reconnect_attempt: u32,
     disconnect_reason: Option<String>,
     last_file_hint: Option<String>,
+    visible: Arc<AtomicBool>,
+    snapshot_dirty: bool,
+    follow_agent_code: bool,
 }
 
 impl TerminalPane {
@@ -260,6 +282,9 @@ impl TerminalPane {
             reconnect_attempt: 0,
             disconnect_reason: None,
             last_file_hint: None,
+            visible: Arc::new(AtomicBool::new(true)),
+            snapshot_dirty: false,
+            follow_agent_code: settings.follow_agent_code,
         };
 
         pane.connect_stream(cx);
@@ -300,6 +325,10 @@ impl TerminalPane {
         .detach();
 
         pane
+    }
+
+    pub fn visible_flag(&self) -> Arc<AtomicBool> {
+        self.visible.clone()
     }
 
     pub fn set_on_context_menu(
@@ -475,6 +504,7 @@ impl TerminalPane {
             cx.notify();
         }
         self.copy_on_select = s.copy_on_select;
+        self.follow_agent_code = s.follow_agent_code;
         if theme_changed {
             self.refresh_theme(cx);
         }
@@ -513,7 +543,7 @@ impl TerminalPane {
         if self.session.exited {
             self.exited = true;
         }
-        if changed {
+        if changed && self.visible.load(Ordering::Relaxed) {
             cx.notify();
         }
     }
@@ -578,7 +608,9 @@ impl TerminalPane {
                             }
                             TerminalStreamEvent::LatencyMs(ms) => {
                                 pane.link_stats.observe_rtt(ms);
-                                if pane.latency_ms != Some(ms) {
+                                if pane.visible.load(Ordering::Relaxed)
+                                    && should_update_displayed_latency(pane.latency_ms, ms)
+                                {
                                     pane.latency_ms = Some(ms);
                                     dirty = true;
                                 }
@@ -647,6 +679,7 @@ impl TerminalPane {
                             }
                         }
                     }
+                    let is_visible = pane.visible.load(Ordering::Relaxed);
                     if got_frame {
                         let bell_fired = pane.emulator.take_bell_fired();
                         if !pane.exited && (bell_fired || osc_alert.is_some()) {
@@ -654,22 +687,36 @@ impl TerminalPane {
                                 pending_alert = Some((pane.session.id.clone(), osc_alert, cb));
                             }
                         }
-                        pane.snapshot = Arc::new(pane.emulator.snapshot());
-                        pane.prediction
-                            .reconcile(&pane.snapshot, &mut pane.link_stats);
-                        if !pane.exited {
-                            if let Some(ref cb) = pane.on_file_hint {
-                                if let Some((path, line)) = detect_agent_file_hint(&pane.snapshot) {
-                                    let key = format!("{path}:{}", line.unwrap_or(0));
-                                    if pane.last_file_hint.as_deref() != Some(key.as_str()) {
-                                        pane.last_file_hint = Some(key);
-                                        pending_hint = Some((path, line, cb.clone()));
+                        if is_visible {
+                            pane.snapshot = Arc::new(pane.emulator.snapshot());
+                            pane.snapshot_dirty = false;
+                            pane.prediction
+                                .reconcile(&pane.snapshot, &mut pane.link_stats);
+                            if !pane.exited && pane.follow_agent_code {
+                                if let Some(ref cb) = pane.on_file_hint {
+                                    if let Some((path, line)) =
+                                        detect_agent_file_hint(&pane.snapshot)
+                                    {
+                                        let key = format!("{path}:{}", line.unwrap_or(0));
+                                        if pane.last_file_hint.as_deref() != Some(key.as_str()) {
+                                            pane.last_file_hint = Some(key);
+                                            pending_hint = Some((path, line, cb.clone()));
+                                        }
                                     }
                                 }
                             }
+                        } else {
+                            pane.snapshot_dirty = true;
+                            dirty = false;
+                            let mut rc = pane.row_cache.borrow_mut();
+                            if !rc.is_empty() {
+                                rc.clear_entries();
+                            }
+                            drop(rc);
+                            pane.emulator.release_cached_rows();
                         }
                     }
-                    if dirty {
+                    if dirty && is_visible {
                         cx.notify();
                     }
                 });
@@ -1284,6 +1331,17 @@ mod tests {
             Some(("src/lib.rs".to_string(), Some(42)))
         );
     }
+
+    #[test]
+    fn latency_display_suppresses_small_jitter_but_tracks_real_changes() {
+        assert!(should_update_displayed_latency(None, 42));
+        assert!(!should_update_displayed_latency(Some(42), 45));
+        assert!(!should_update_displayed_latency(Some(42), 34));
+        assert!(should_update_displayed_latency(Some(42), 52));
+        // Crossing color threshold (80ms / 180ms) always updates immediately.
+        assert!(should_update_displayed_latency(Some(78), 81));
+        assert!(should_update_displayed_latency(Some(179), 182));
+    }
 }
 
 impl Drop for TerminalPane {
@@ -1302,6 +1360,11 @@ impl Focusable for TerminalPane {
 
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.visible.store(true, Ordering::Relaxed);
+        if self.snapshot_dirty {
+            self.snapshot = Arc::new(self.emulator.snapshot());
+            self.snapshot_dirty = false;
+        }
         let focused = self.focus_handle.is_focused(window);
         let resize_tx = self.resize_tx.clone();
         let pending = self.pending_resize.clone();
@@ -1974,14 +2037,16 @@ impl Render for TerminalPane {
                     )
                 })
             })
-            // Architectural connection state: centered clean card during initial connect,
+            // Architectural connection state: centered clean card during initial connect / snapshot load,
             // compact non-intrusive top-right chip during live reconnect or session exit.
-            .when(!self.connected && !self.ever_had_frame && !self.exited, |el| {
+            .when((!self.connected || !self.ever_had_frame) && !self.exited, |el| {
                 let host_lbl = self.server_host.clone();
                 let sess_lbl = format!("{} · {}", self.session.display_title(), self.session.agent);
                 let attempt = self.reconnect_attempt;
                 let reason = self.disconnect_reason.clone();
-                let title = if attempt > 0 {
+                let title = if self.connected {
+                    format!("Loading session from {host_lbl}…")
+                } else if attempt > 0 {
                     format!("Reconnecting to {host_lbl} · #{attempt}")
                 } else {
                     format!("Connecting to {host_lbl}")

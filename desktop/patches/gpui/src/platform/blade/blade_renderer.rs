@@ -336,8 +336,8 @@ pub struct BladeRenderer {
     atlas_sampler: gpu::Sampler,
     #[cfg(target_os = "macos")]
     core_video_texture_cache: CVMetalTextureCache,
-    path_intermediate_texture: gpu::Texture,
-    path_intermediate_texture_view: gpu::TextureView,
+    path_intermediate_texture: Option<gpu::Texture>,
+    path_intermediate_texture_view: Option<gpu::TextureView>,
     path_intermediate_msaa_texture: Option<gpu::Texture>,
     path_intermediate_msaa_texture_view: Option<gpu::TextureView>,
     rendering_parameters: RenderingParameters,
@@ -385,23 +385,7 @@ impl BladeRenderer {
             ..Default::default()
         });
 
-        let (path_intermediate_texture, path_intermediate_texture_view) =
-            create_path_intermediate_texture(
-                &context.gpu,
-                surface.info().format,
-                config.size.width,
-                config.size.height,
-            );
-        let (path_intermediate_msaa_texture, path_intermediate_msaa_texture_view) =
-            create_msaa_texture_if_needed(
-                &context.gpu,
-                surface.info().format,
-                config.size.width,
-                config.size.height,
-                rendering_parameters.path_sample_count,
-            )
-            .unzip();
-
+        // Lazily allocate path intermediate + MSAA textures only if vector paths are actually drawn.
         #[cfg(target_os = "macos")]
         let core_video_texture_cache = unsafe {
             CVMetalTextureCache::new(
@@ -422,10 +406,10 @@ impl BladeRenderer {
             atlas_sampler,
             #[cfg(target_os = "macos")]
             core_video_texture_cache,
-            path_intermediate_texture,
-            path_intermediate_texture_view,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_texture_view,
+            path_intermediate_texture: None,
+            path_intermediate_texture_view: None,
+            path_intermediate_msaa_texture: None,
+            path_intermediate_msaa_texture_view: None,
             rendering_parameters,
         })
     }
@@ -479,36 +463,50 @@ impl BladeRenderer {
             self.surface_config.size = gpu_size;
             self.gpu
                 .reconfigure_surface(&mut self.surface, self.surface_config);
-            self.gpu.destroy_texture(self.path_intermediate_texture);
-            self.gpu
-                .destroy_texture_view(self.path_intermediate_texture_view);
-            if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
-                self.gpu.destroy_texture(msaa_texture);
-            }
-            if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
-                self.gpu.destroy_texture_view(msaa_view);
-            }
-            let (path_intermediate_texture, path_intermediate_texture_view) =
-                create_path_intermediate_texture(
-                    &self.gpu,
-                    self.surface.info().format,
-                    gpu_size.width,
-                    gpu_size.height,
-                );
-            self.path_intermediate_texture = path_intermediate_texture;
-            self.path_intermediate_texture_view = path_intermediate_texture_view;
-            let (path_intermediate_msaa_texture, path_intermediate_msaa_texture_view) =
-                create_msaa_texture_if_needed(
-                    &self.gpu,
-                    self.surface.info().format,
-                    gpu_size.width,
-                    gpu_size.height,
-                    self.rendering_parameters.path_sample_count,
-                )
-                .unzip();
-            self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
-            self.path_intermediate_msaa_texture_view = path_intermediate_msaa_texture_view;
+            self.destroy_path_intermediate_textures();
         }
+    }
+
+    fn destroy_path_intermediate_textures(&mut self) {
+        if let Some(tex) = self.path_intermediate_texture.take() {
+            self.gpu.destroy_texture(tex);
+        }
+        if let Some(view) = self.path_intermediate_texture_view.take() {
+            self.gpu.destroy_texture_view(view);
+        }
+        if let Some(msaa_texture) = self.path_intermediate_msaa_texture.take() {
+            self.gpu.destroy_texture(msaa_texture);
+        }
+        if let Some(msaa_view) = self.path_intermediate_msaa_texture_view.take() {
+            self.gpu.destroy_texture_view(msaa_view);
+        }
+    }
+
+    fn ensure_path_intermediate_textures(&mut self) {
+        if self.path_intermediate_texture.is_some() {
+            return;
+        }
+        let gpu_size = self.surface_config.size;
+        let (path_intermediate_texture, path_intermediate_texture_view) =
+            create_path_intermediate_texture(
+                &self.gpu,
+                self.surface.info().format,
+                gpu_size.width,
+                gpu_size.height,
+            );
+        self.path_intermediate_texture = Some(path_intermediate_texture);
+        self.path_intermediate_texture_view = Some(path_intermediate_texture_view);
+        let (path_intermediate_msaa_texture, path_intermediate_msaa_texture_view) =
+            create_msaa_texture_if_needed(
+                &self.gpu,
+                self.surface.info().format,
+                gpu_size.width,
+                gpu_size.height,
+                self.rendering_parameters.path_sample_count,
+            )
+            .unzip();
+        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
+        self.path_intermediate_msaa_texture_view = path_intermediate_msaa_texture_view;
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
@@ -567,8 +565,10 @@ impl BladeRenderer {
         width: f32,
         height: f32,
     ) {
-        self.command_encoder
-            .init_texture(self.path_intermediate_texture);
+        self.ensure_path_intermediate_textures();
+        let path_tex = self.path_intermediate_texture.unwrap();
+        let path_view = self.path_intermediate_texture_view.unwrap();
+        self.command_encoder.init_texture(path_tex);
         if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
             self.command_encoder.init_texture(msaa_texture);
         }
@@ -577,11 +577,11 @@ impl BladeRenderer {
             gpu::RenderTarget {
                 view: msaa_view,
                 init_op: gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack),
-                finish_op: gpu::FinishOp::ResolveTo(self.path_intermediate_texture_view),
+                finish_op: gpu::FinishOp::ResolveTo(path_view),
             }
         } else {
             gpu::RenderTarget {
-                view: self.path_intermediate_texture_view,
+                view: path_view,
                 init_op: gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack),
                 finish_op: gpu::FinishOp::Store,
             }
@@ -629,15 +629,7 @@ impl BladeRenderer {
         self.gpu.destroy_command_encoder(&mut self.command_encoder);
         self.pipelines.destroy(&self.gpu);
         self.gpu.destroy_surface(&mut self.surface);
-        self.gpu.destroy_texture(self.path_intermediate_texture);
-        self.gpu
-            .destroy_texture_view(self.path_intermediate_texture_view);
-        if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
-            self.gpu.destroy_texture(msaa_texture);
-        }
-        if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
-            self.gpu.destroy_texture_view(msaa_view);
-        }
+        self.destroy_path_intermediate_textures();
     }
 
     pub fn draw(&mut self, scene: &Scene) {
@@ -751,7 +743,7 @@ impl BladeRenderer {
                         0,
                         &ShaderPathsData {
                             globals,
-                            t_sprite: self.path_intermediate_texture_view,
+                            t_sprite: self.path_intermediate_texture_view.unwrap(),
                             s_sprite: self.atlas_sampler,
                             b_path_sprites: instance_buf,
                         },
@@ -1006,17 +998,13 @@ struct RenderingParameters {
 }
 
 impl RenderingParameters {
-    fn from_env(context: &BladeContext) -> Self {
+    fn from_env(_context: &BladeContext) -> Self {
         use std::env;
 
+        // Default to 1x (no 4x MSAA full-window intermediate buffer) to avoid 32-132 MB VRAM/RAM overhead.
         let path_sample_count = env::var("ZED_PATH_SAMPLE_COUNT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .or_else(|| {
-                [4, 2, 1]
-                    .into_iter()
-                    .find(|&n| (context.gpu.capabilities().sample_count_mask & n) != 0)
-            })
             .unwrap_or(1);
         let gamma = env::var("ZED_FONTS_GAMMA")
             .ok()

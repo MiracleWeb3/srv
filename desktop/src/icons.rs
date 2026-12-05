@@ -45,6 +45,8 @@ pub const CLOUD_DOWNLOAD: &str = "icons/cloud-download.svg";
 pub const NEW_FILE: &str = "icons/new-file.svg";
 pub const NEW_FOLDER: &str = "icons/new-folder.svg";
 pub const COPY: &str = "icons/copy.svg";
+pub const OPEN_EXTERNAL: &str = "icons/open-external.svg";
+pub const SCREEN_FULL: &str = "icons/screen-full.svg";
 
 pub const ALL_ICONS: &[&str] = &[
     SRV_MARK,
@@ -87,6 +89,8 @@ pub const ALL_ICONS: &[&str] = &[
     NEW_FILE,
     NEW_FOLDER,
     COPY,
+    OPEN_EXTERNAL,
+    SCREEN_FULL,
 ];
 
 pub fn icon(path: &'static str, size_px: f32, color: Rgba) -> Svg {
@@ -344,6 +348,19 @@ pub fn lookup_svg(path: &str) -> Option<&'static [u8]> {
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
   <path fill-rule="evenodd" clip-rule="evenodd" d="M4 4l1-1h5.414L14 6.586V14l-1 1H5l-1-1V4zm9 3l-3-3H5v10h8V7z"/>
   <path fill-rule="evenodd" clip-rule="evenodd" d="M3 1L2 2v10l1 1V2h6.414l-1-1H3z"/>
+</svg>"##,
+        ),
+        // Codicon: link-external (Pop out to separate OS window)
+        OPEN_EXTERNAL => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path d="M1.5 1H6v1H2v12h12v-4h1v4.5l-.5.5h-13l-.5-.5v-13l.5-.5z"/>
+  <path d="M15 1.5V8h-1V2.707L7.243 9.465l-.707-.708L13.293 2H8V1h6.5l.5.5z"/>
+</svg>"##,
+        ),
+        // Codicon: screen-full (Toggle OS fullscreen)
+        SCREEN_FULL => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path d="M3 12h10V4H3v8zm2-6h6v4H5V6zM2 6H1V2.5l.5-.5H5v1H2v3zm13-3.5V6h-1V3h-3V2h3.5l.5.5zM14 10h1v3.5l-.5.5H11v-1h3v-3zM2 13h3v1H1.5l-.5-.5V10h1v3z"/>
 </svg>"##,
         ),
         _ => None,

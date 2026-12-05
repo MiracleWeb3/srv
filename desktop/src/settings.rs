@@ -56,7 +56,8 @@ pub struct DesktopSettings {
     pub agent_usage: HashMap<String, u32>,
     #[serde(default)]
     pub recent_dirs: HashMap<String, Vec<String>>,
-    #[serde(default = "default_true")]
+    // Renamed key so upgrades from <=v0.8.20 (which persisted default `true`) start OFF until opted in.
+    #[serde(default, rename = "follow_agent_opt_in")]
     pub follow_agent_code: bool,
     #[serde(default = "default_cursor_shape")]
     pub terminal_cursor_shape: String,
@@ -174,7 +175,7 @@ fn default_editor_line_height() -> f32 {
     1.42
 }
 fn default_scrollback() -> usize {
-    10_000
+    4_000
 }
 fn default_tab_size() -> usize {
     4
@@ -226,7 +227,7 @@ impl Default for DesktopSettings {
             explorer_order: default_explorer_order(),
             agent_usage: HashMap::new(),
             recent_dirs: HashMap::new(),
-            follow_agent_code: true,
+            follow_agent_code: false,
             terminal_cursor_shape: default_cursor_shape(),
             terminal_line_height: default_term_line_height(),
             terminal_scrollback: default_scrollback(),
@@ -487,6 +488,17 @@ mod tests {
         assert_eq!(migrated.notify_sound_volume, 1.0);
         assert_eq!(migrated.notify_sound_preset, "chime");
         assert!(migrated.notify_on_question && migrated.notify_on_completed && migrated.notify_on_error);
+        assert!(!migrated.follow_agent_code);
+
+        // Legacy desktop.json with persisted default `"follow_agent_code": true` migrates to OFF.
+        fs::write(&path, r#"{"follow_agent_code":true}"#).unwrap();
+        assert!(!load_or_default(&path).follow_agent_code);
+
+        // Explicit opt-in persists across reloads.
+        let mut opted_in = DesktopSettings::default();
+        opted_in.follow_agent_code = true;
+        save_atomic(&path, &opted_in).expect("save opted_in");
+        assert!(load_or_default(&path).follow_agent_code);
         let _ = fs::remove_dir_all(&dir);
     }
 

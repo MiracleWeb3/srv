@@ -1250,10 +1250,14 @@ impl NodeClient {
                         let _ = ev_tx.send(TerminalStreamEvent::Connected);
                         let (mut write, mut read) = ws_stream.split();
 
-                        let mut ping_interval = tokio::time::interval(Duration::from_millis(2500));
+                        let mut ping_interval = tokio::time::interval_at(
+                            tokio::time::Instant::now() + Duration::from_millis(5000),
+                            Duration::from_millis(5000),
+                        );
                         let mut ping_nonce: u64 = 0;
                         let mut pending_ping: Option<(String, Instant)> = None;
                         let mut missed_pongs: u8 = 0;
+                        let mut saw_first_frame = false;
                         let mut should_stop = false;
                         let mut disconnect_reason = "reconnecting".to_string();
 
@@ -1298,7 +1302,11 @@ impl NodeClient {
                                 _ = ping_interval.tick() => {
                                     if pending_ping.is_some() {
                                         missed_pongs = missed_pongs.saturating_add(1);
-                                        if missed_pongs >= 3 {
+                                        // Initial snapshot frames on long-running non-alt-screen sessions can be
+                                        // ~1 MB uncompressed; allow up to 60s before Frame #1 arrives so slow links
+                                        // don't kill & restart the stream every few seconds.
+                                        let max_missed = if saw_first_frame { 3 } else { 12 };
+                                        if missed_pongs >= max_missed {
                                             disconnect_reason = "stream unresponsive".into();
                                             break;
                                         }
@@ -1334,6 +1342,7 @@ impl NodeClient {
                                                 }
                                                 // Omit per-frame acks on healthy streams: servers with maxInFlight=2
                                                 // stall 500ms-RTT harnesses (e.g. Claude Code) down to ~4fps once acks start.
+                                                saw_first_frame = true;
                                                 let exited = frame.exited;
                                                 if ev_tx.send(TerminalStreamEvent::Frame(frame)).is_err() {
                                                     should_stop = true;

@@ -84,6 +84,7 @@ pub(crate) struct WindowRef {
     expose_event_received: bool,
     last_visibility: Visibility,
     is_mapped: bool,
+    idle_ticks: u8,
 }
 
 impl WindowRef {
@@ -102,6 +103,9 @@ impl Deref for WindowRef {
 
 enum RefreshState {
     Hidden {
+        refresh_rate: Duration,
+    },
+    Idle {
         refresh_rate: Duration,
     },
     PeriodicRefresh {
@@ -317,8 +321,9 @@ impl X11Client {
                         // Insert the runnables as idle callbacks, so we make sure that user-input and X11
                         // events have higher priority and runnables are only worked off after the event
                         // callbacks.
-                        handle.insert_idle(|_| {
+                        handle.insert_idle(|client| {
                             runnable.run();
+                            client.wake_idle_windows();
                         });
                     }
                 }
@@ -461,6 +466,7 @@ impl X11Client {
                         for window in client.0.borrow_mut().windows.values_mut() {
                             window.window.set_appearance(appearance);
                         }
+                        client.wake_idle_windows();
                     }
                     XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                         // noop, X11 manages this for us.
@@ -522,6 +528,7 @@ impl X11Client {
         &self,
         xcb_connection: &XCBConnection,
     ) -> Result<(), EventHandlerError> {
+        let mut any_processed = false;
         loop {
             let mut events = Vec::new();
             let mut windows_to_refresh = HashSet::new();
@@ -609,6 +616,7 @@ impl X11Client {
             if events.is_empty() && windows_to_refresh.is_empty() {
                 break;
             }
+            any_processed = true;
 
             for window in windows_to_refresh.into_iter() {
                 let mut state = self.0.borrow_mut();
@@ -667,7 +675,30 @@ impl X11Client {
                 }
             }
         }
+        if any_processed {
+            self.wake_idle_windows();
+        }
         Ok(())
+    }
+
+    pub fn wake_idle_windows(&self) {
+        let mut state = self.0.borrow_mut();
+        let mut to_wake = Vec::new();
+        for (&x_window, window_ref) in state.windows.iter_mut() {
+            window_ref.idle_ticks = 0;
+            if let Some(RefreshState::Idle { refresh_rate }) = window_ref.refresh_state {
+                to_wake.push((x_window, refresh_rate));
+            }
+        }
+        for (x_window, refresh_rate) in to_wake {
+            let token = state.start_refresh_loop(x_window, refresh_rate);
+            if let Some(window_ref) = state.windows.get_mut(&x_window) {
+                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
+                    refresh_rate,
+                    event_loop_token: token,
+                });
+            }
+        }
     }
 
     pub fn enable_ime(&self) {
@@ -1555,6 +1586,7 @@ impl LinuxClient for X11Client {
             expose_event_received: false,
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
+            idle_ticks: 0,
         };
 
         state.windows.insert(x_window, window_ref);
@@ -1771,6 +1803,9 @@ impl X11ClientState {
             | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
                 window_ref.refresh_state = refresh_state;
             }
+            (false, Some(RefreshState::Idle { refresh_rate })) => {
+                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
+            }
             (
                 false,
                 Some(RefreshState::PeriodicRefresh {
@@ -1781,7 +1816,9 @@ impl X11ClientState {
                 self.loop_handle.remove(event_loop_token);
                 window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
             }
-            (true, Some(RefreshState::Hidden { refresh_rate })) => {
+            (true, Some(RefreshState::Hidden { refresh_rate }))
+            | (true, Some(RefreshState::Idle { refresh_rate })) => {
+                window_ref.idle_ticks = 0;
                 let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
@@ -1849,22 +1886,47 @@ impl X11ClientState {
         self.loop_handle
             .insert_source(calloop::timer::Timer::immediate(), {
                 move |mut instant, (), client| {
-                    let xcb_connection = {
+                    let (xcb_connection, drew) = {
                         let mut state = client.0.borrow_mut();
                         let xcb_connection = state.xcb_connection.clone();
+                        let mut drew = false;
                         if let Some(window) = state.windows.get_mut(&x_window) {
                             let expose_event_received = window.expose_event_received;
                             window.expose_event_received = false;
                             let window = window.window.clone();
                             drop(state);
-                            window.refresh(RequestFrameOptions {
+                            drew = window.refresh(RequestFrameOptions {
                                 require_presentation: expose_event_received,
                                 force_render: false,
                             });
                         }
-                        xcb_connection
+                        (xcb_connection, drew)
                     };
                     client.process_x11_events(&xcb_connection).log_err();
+
+                    {
+                        let mut state = client.0.borrow_mut();
+                        if let Some(window_ref) = state.windows.get_mut(&x_window) {
+                            if drew || window_ref.expose_event_received {
+                                window_ref.idle_ticks = 0;
+                            } else {
+                                window_ref.idle_ticks = window_ref.idle_ticks.saturating_add(1);
+                                // Drop the 60-144Hz periodic timer once idle; X11/task wakeups restart it immediately.
+                                if window_ref.idle_ticks >= 4
+                                    && matches!(
+                                        window_ref.refresh_state,
+                                        Some(RefreshState::PeriodicRefresh { .. })
+                                    )
+                                {
+                                    window_ref.refresh_state =
+                                        Some(RefreshState::Idle { refresh_rate });
+                                    return calloop::timer::TimeoutAction::Drop;
+                                }
+                            }
+                        } else {
+                            return calloop::timer::TimeoutAction::Drop;
+                        }
+                    }
 
                     // Take into account that some frames have been skipped
                     let now = Instant::now();

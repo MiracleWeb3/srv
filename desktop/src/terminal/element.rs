@@ -50,6 +50,14 @@ impl RowShapeCache {
         self.by_hash.clear();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.by_hash.is_empty()
+    }
+
+    pub fn clear_entries(&mut self) {
+        self.by_hash = HashMap::new();
+    }
+
     /// Maps a window-space pointer position to 1-based terminal `(col, row)` cell coordinates.
     pub fn cell_coords_1based(
         &self,
@@ -282,7 +290,7 @@ impl Element for TerminalElement {
             cache.font_family = self.font_family.clone();
             cache.by_hash.clear();
         }
-        if cache.by_hash.len() > 512 {
+        if cache.by_hash.len() > 256 {
             cache
                 .by_hash
                 .retain(|_, (g, _)| frame_gen.saturating_sub(*g) <= 2);

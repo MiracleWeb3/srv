@@ -183,6 +183,32 @@ func TestDesktopScreenOmitsUnchangedRows(t *testing.T) {
 	}
 }
 
+func TestDesktopInitialSnapshotCapsPrimaryHistory(t *testing.T) {
+	s := &session{
+		info: Info{Launch: Launch{Cols: 80, Rows: 10}},
+		vt:   vt.NewEmulator(80, 10),
+	}
+	for i := range historyLines {
+		s.lines[i] = fmt.Sprintf("hist-%04d-%s", i, strings.Repeat("x", 180))
+	}
+	s.count = historyLines
+	s.vt.WriteString("VISIBLE PROMPT")
+
+	f, nextSeq, _ := s.screenFrame(0, true, &streamScreen{desktop: true})
+	if nextSeq != historyLines {
+		t.Fatalf("nextSeq = %d, want %d", nextSeq, historyLines)
+	}
+	if len(f.Data) > 220<<10 {
+		t.Fatalf("desktop initial snapshot too large: %d bytes", len(f.Data))
+	}
+	if !strings.Contains(f.Data, "hist-5999-") || strings.Contains(f.Data, "hist-0000-") {
+		t.Fatalf("expected recent trimmed history, got len=%d", len(f.Data))
+	}
+	if !strings.Contains(f.Data, "VISIBLE PROMPT") {
+		t.Fatalf("missing visible screen content in snapshot")
+	}
+}
+
 func TestDesktopLaunchKeepsArgumentsAndPreparesOMX(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

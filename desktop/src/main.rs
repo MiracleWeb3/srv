@@ -21,12 +21,33 @@ use gpui::{
 use std::sync::Arc;
 use views::workspace::Workspace;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_linux_allocator() {
+    // Limit glibc per-thread arenas and return >=128 KiB transient allocations (WS snapshots,
+    // image previews, JSON frames) directly to the OS via munmap instead of hoarding RSS.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+}
+
+pub fn trim_process_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_linux_allocator();
+
     updater::maybe_handoff_to_user_update();
     updater::cleanup_stale_update_artifacts();
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(2)
             .thread_name("srv-net")
             .enable_all()
             .build()
@@ -56,9 +77,6 @@ fn main() {
             .expect("failed to open SRV window");
             window_icon::apply();
             cx.activate(true);
-            #[cfg(target_os = "linux")]
-            unsafe {
-                libc::malloc_trim(0);
-            }
+            trim_process_memory();
         });
 }

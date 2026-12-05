@@ -1,11 +1,12 @@
 use gpui::{
-    div, prelude::*, px, relative, Animation, AnimationExt, AnyElement, AnyWindowHandle, App,
-    Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, Pixels, Point, SharedString, Window, WindowHandle,
+    div, prelude::*, px, relative, size, Animation, AnimationExt, AnyElement, AnyWindowHandle, App,
+    Bounds, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, Pixels, Point, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowHandle, WindowOptions,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -35,7 +36,7 @@ use crate::views::context_menu::{self, ContextEntry, ContextMenuState};
 use crate::views::drag::{
     DragBlock, DragGhost, DragSidebar, DragSplitter, DragTab, EmptyDrag,
 };
-use crate::views::editor_pane::EditorPane;
+use crate::views::editor_pane::{self, EditorPane};
 use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
 use crate::views::notification_overlay::{self, NotificationOverlay, ToastCardData, ToastTone};
 use crate::views::onboard::{self, OnboardState, OnboardTab};
@@ -221,10 +222,13 @@ enum TabKind {
     Terminal {
         session_id: String,
         pane: Entity<TerminalPane>,
+        visible: Arc<AtomicBool>,
+        fallback_title: String,
     },
     Editor {
         path: String,
         pane: Entity<EditorPane>,
+        tab_flags: Arc<AtomicU8>,
     },
 }
 
@@ -377,6 +381,7 @@ pub struct Workspace {
     path_input: Entity<TextInput>,
     file_prompt_modal: FilePromptModal,
     context_menu: ContextMenuState,
+    context_menu_window: Option<AnyWindowHandle>,
     palette: PaletteState,
     onboard: OnboardState,
 
@@ -390,6 +395,7 @@ pub struct Workspace {
     probing_servers: HashSet<String>,
     dir_watch_stop: Option<mpsc::UnboundedSender<()>>,
     dir_watch_key: Option<(String, String)>,
+    agent_follow_tab: Option<(String, String)>,
 
     access_server: String,
     access_modal: AccessModalState,
@@ -397,6 +403,7 @@ pub struct Workspace {
     qr_copied_key: Option<String>,
     access_toast: Option<String>,
     main_window: AnyWindowHandle,
+    code_window: Option<WindowHandle<CodeWindow>>,
     overlay_window: Option<WindowHandle<NotificationOverlay>>,
     toasts: Vec<ToastCardData>,
     toast_seq: u64,
@@ -648,6 +655,7 @@ impl Workspace {
             path_input,
             file_prompt_modal,
             context_menu: ContextMenuState::default(),
+            context_menu_window: None,
             palette,
             onboard,
             view_anim_seq: 0,
@@ -660,12 +668,14 @@ impl Workspace {
             probing_servers: HashSet::new(),
             dir_watch_stop: None,
             dir_watch_key: None,
+            agent_follow_tab: None,
             access_server,
             access_modal,
             invite_modal: None,
             qr_copied_key: None,
             access_toast: None,
             main_window: window.window_handle(),
+            code_window: None,
             overlay_window: None,
             toasts: Vec::new(),
             toast_seq: 0,
@@ -766,6 +776,16 @@ impl Workspace {
                 .unwrap_or_else(|| "~".into());
             ws.load_tree_root(&host, &dir, cx);
         }
+        let ws_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let code_win = ws_close.upgrade().and_then(|ent| {
+                ent.update(cx, |ws, _| ws.code_window.take())
+            });
+            if let Some(handle) = code_win {
+                let _ = handle.update(cx, |_, w, _| w.remove_window());
+            }
+            true
+        });
         ws.root_focus.focus(window);
         ws
     }
@@ -984,8 +1004,11 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             while let Some((host, st)) = rx.recv().await {
                 let alive = this.update(cx, |ws, cx| {
+                    let is_active = ws.active_server == host;
                     ws.stats_by_server.insert(host, st);
-                    cx.notify();
+                    if is_active {
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -1063,7 +1086,9 @@ impl Workspace {
         if !self.settings.allows_notification_kind(ev.kind) {
             return;
         }
-        let app_focused = cx.active_window() == Some(self.main_window);
+        let active_win = cx.active_window();
+        let app_focused = active_win == Some(self.main_window)
+            || self.code_window.map(Into::into) == active_win;
         if app_focused && self.settings.notify_background_only {
             return;
         }
@@ -1274,6 +1299,9 @@ impl Workspace {
     }
 
     fn visible_single_slot(&self) -> usize {
+        if self.code_window.is_some() {
+            return self.group_slot(GroupRole::Agent);
+        }
         if !self.groups[self.active_group].is_empty() {
             self.active_group
         } else if !self.groups[1 - self.active_group].is_empty() {
@@ -1608,7 +1636,7 @@ impl Workspace {
             return;
         }
         let code_slot = self.group_slot(GroupRole::Code);
-        if !self.split_open && self.groups[code_slot].is_empty() {
+        if !self.split_open && self.code_window.is_none() && self.groups[code_slot].is_empty() {
             return;
         }
         if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
@@ -1659,11 +1687,31 @@ impl Workspace {
                 .detach();
             });
         });
-        let idx = self.groups[code_slot].tabs.len();
-        self.groups[code_slot].tabs.push(OpenTab {
-            server_host: host,
-            kind: TabKind::Editor { path, pane },
-        });
+        let replace_idx = find_reusable_follow_slot(
+            self.groups[code_slot].tabs.iter().map(|t| {
+                let dirty = t.editor_pane().map(|e| e.read(cx).dirty).unwrap_or(true);
+                (t.server_host.as_str(), t.editor_path(), dirty)
+            }),
+            self.agent_follow_tab.as_ref().map(|(h, p)| (h.as_str(), p.as_str())),
+        );
+        let tab_flags = pane.read(cx).tab_flags();
+        let tab = OpenTab {
+            server_host: host.clone(),
+            kind: TabKind::Editor {
+                path: path.clone(),
+                pane,
+                tab_flags,
+            },
+        };
+        let idx = if let Some(slot) = replace_idx {
+            self.groups[code_slot].tabs[slot] = tab;
+            slot
+        } else {
+            let i = self.groups[code_slot].tabs.len();
+            self.groups[code_slot].tabs.push(tab);
+            i
+        };
+        self.agent_follow_tab = Some((host, path));
         self.groups[code_slot].active_idx = Some(idx);
         self.tab_anim_seqs[code_slot] = self.tab_anim_seqs[code_slot].wrapping_add(1);
         cx.notify();
@@ -1672,6 +1720,7 @@ impl Workspace {
     fn handle_agent_file_hint(
         &mut self,
         server_host: String,
+        session_id: String,
         workdir: String,
         raw_path: String,
         line_1based: Option<usize>,
@@ -1680,8 +1729,16 @@ impl Workspace {
         if !self.settings.follow_agent_code {
             return;
         }
+        // Only the active terminal session may drive Follow Agent.
+        let is_active_session = self.active_pane().is_some_and(|p| {
+            let pr = p.read(cx);
+            pr.server_host == server_host && pr.session.id == session_id
+        });
+        if !is_active_session {
+            return;
+        }
         let code_slot = self.group_slot(GroupRole::Code);
-        if !self.split_open && self.groups[code_slot].is_empty() {
+        if !self.split_open && self.code_window.is_none() && self.groups[code_slot].is_empty() {
             return;
         }
         let resolved = resolve_hint_path(&workdir, &raw_path, self.file_tree.root_path.as_str());
@@ -1764,6 +1821,21 @@ impl Workspace {
         self.save_and_apply_settings(cx);
     }
 
+    fn adjust_editor_font_size(&mut self, delta: Option<f32>, ui_only: bool, cx: &mut Context<Self>) {
+        if ui_only {
+            self.settings.ui_scale = match delta {
+                Some(d) => self.settings.ui_scale + d,
+                None => 0.92,
+            };
+        } else {
+            self.settings.editor_font_size = match delta {
+                Some(d) => self.settings.editor_font_size + d,
+                None => theme::DEFAULT_FONT_SIZE,
+            };
+        }
+        self.save_and_apply_settings(cx);
+    }
+
     fn handle_settings_action(
         &mut self,
         act: SettingsAction,
@@ -1838,6 +1910,9 @@ impl Workspace {
             }
             SettingsAction::ToggleFollowAgentCode => {
                 self.settings.follow_agent_code = !self.settings.follow_agent_code;
+                if !self.settings.follow_agent_code {
+                    self.agent_follow_tab = None;
+                }
                 self.sync_dir_activity_watch(cx);
             }
             SettingsAction::SetDefaultAgent(a) => self.settings.default_agent = a,
@@ -2578,7 +2653,7 @@ impl Workspace {
     ) {
         self.view_mode = ViewMode::Terminal;
         if let Some((g, idx)) = self.find_session_tab(server_host, &session.id) {
-            if !self.groups[1 - g].is_empty() {
+            if self.code_window.is_none() && !self.groups[1 - g].is_empty() {
                 self.split_open = true;
             }
             self.activate_tab_in_group(g, idx, None, cx);
@@ -2592,6 +2667,7 @@ impl Workspace {
         let sid = session.id.clone();
         let dir_for_files = session.dir.clone();
         self.record_recent_dir(server_host, &dir_for_files);
+        let fallback_title = session.display_title();
         let settings_snap = self.settings.clone();
         let pane = cx.new(|cx| {
             TerminalPane::new(
@@ -2603,6 +2679,7 @@ impl Workspace {
                 cx,
             )
         });
+        let visible_flag = pane.read(cx).visible_flag();
         let dir_for_hint = dir_for_files;
         let host_for_cbs = host.clone();
         let ws_ctx = cx.entity().clone();
@@ -2670,10 +2747,12 @@ impl Workspace {
                 });
             });
             let h_hint = host_for_cbs;
+            let sid_for_hint = sid.clone();
             p.set_on_file_hint(move |path, line, cx| {
                 ws_hint.update(cx, |ws, cx| {
                     ws.handle_agent_file_hint(
                         h_hint.clone(),
+                        sid_for_hint.clone(),
                         dir_for_hint.clone(),
                         path,
                         line,
@@ -2693,12 +2772,14 @@ impl Workspace {
             kind: TabKind::Terminal {
                 session_id: sid,
                 pane,
+                visible: visible_flag,
+                fallback_title,
             },
         });
         self.groups[target].active_idx = Some(idx);
         self.active_group = target;
         self.active_server = server_host.to_string();
-        if into_other_block || !self.groups[1 - target].is_empty() {
+        if self.code_window.is_none() && (into_other_block || !self.groups[1 - target].is_empty()) {
             self.split_open = true;
         }
         self.sync_explorer_to_session_tab(target, idx, cx);
@@ -2727,8 +2808,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.view_mode = ViewMode::Terminal;
+        if self.agent_follow_tab.as_ref().is_some_and(|(h, p)| h == server_host && p == &path) {
+            self.agent_follow_tab = None;
+        }
         if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
             self.groups[g].active_idx = Some(idx);
+            if self.code_window.is_some() && g == self.group_slot(GroupRole::Code) {
+                self.focus_code_window(cx);
+                cx.notify();
+                return;
+            }
             self.active_group = g;
             if into_other_block || !self.groups[1 - g].is_empty() {
                 self.split_open = true;
@@ -2774,22 +2863,34 @@ impl Workspace {
                 .detach();
             });
         });
-        let target = if into_other_block {
+        let target = if self.code_window.is_some() {
+            self.group_slot(GroupRole::Code)
+        } else if into_other_block {
             1 - self.active_group
         } else {
             self.group_slot(GroupRole::Code)
         };
+        let tab_flags = pane.read(cx).tab_flags();
         let idx = self.groups[target].tabs.len();
         self.groups[target].tabs.push(OpenTab {
             server_host: host,
-            kind: TabKind::Editor { path, pane },
+            kind: TabKind::Editor {
+                path,
+                pane,
+                tab_flags,
+            },
         });
         self.groups[target].active_idx = Some(idx);
+        self.tab_anim_seqs[target] = self.tab_anim_seqs[target].wrapping_add(1);
+        if self.code_window.is_some() && target == self.group_slot(GroupRole::Code) {
+            self.focus_code_window(cx);
+            cx.notify();
+            return;
+        }
         self.active_group = target;
         if into_other_block || !self.groups[1 - target].is_empty() {
             self.split_open = true;
         }
-        self.tab_anim_seqs[target] = self.tab_anim_seqs[target].wrapping_add(1);
         if let Some(w) = window {
             self.groups[target].tabs[idx].focus(w, cx);
         }
@@ -2893,6 +2994,7 @@ impl Workspace {
         }
         self.sync_explorer_to_active_session(cx);
         self.sync_dir_activity_watch(cx);
+        crate::trim_process_memory();
         cx.notify();
     }
 
@@ -2912,6 +3014,25 @@ impl Workspace {
         self.auto_opened_servers.insert(removed.server_host);
         let new_len = self.groups[group_idx].tabs.len();
         adjust_active_on_close(&mut self.groups[group_idx].active_idx, tab_idx, new_len);
+        let code_slot = self.group_slot(GroupRole::Code);
+        if self.code_window.is_some() && group_idx == code_slot {
+            if self.groups[code_slot].is_empty() {
+                self.dock_code_window(cx);
+                let main_win = self.main_window;
+                cx.spawn(async move |_, cx| {
+                    let _ = cx.update(|cx| {
+                        let _ = main_win.update(cx, |_, w, _| w.activate_window());
+                    });
+                })
+                .detach();
+            } else if let Some(w) = window {
+                if let Some(tab) = self.groups[code_slot].active_tab() {
+                    tab.focus(w, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
         if self.groups[group_idx].is_empty() && !self.groups[1 - group_idx].is_empty() {
             self.split_open = false;
             self.active_group = 1 - group_idx;
@@ -2921,6 +3042,7 @@ impl Workspace {
         if let Some(w) = window {
             self.restore_focus(w, cx);
         }
+        crate::trim_process_memory();
         cx.notify();
     }
 
@@ -2946,6 +3068,7 @@ impl Workspace {
         if let Some(w) = window {
             self.restore_focus(w, cx);
         }
+        crate::trim_process_memory();
         cx.notify();
     }
 
@@ -2972,6 +3095,7 @@ impl Workspace {
         if let Some(w) = window {
             self.restore_focus(w, cx);
         }
+        crate::trim_process_memory();
         cx.notify();
     }
 
@@ -3424,7 +3548,7 @@ impl Workspace {
                                     for group in &mut ws.groups {
                                         for tab in &mut group.tabs {
                                             if tab.server_host == host {
-                                                if let TabKind::Editor { path, pane } = &mut tab.kind
+                                                if let TabKind::Editor { path, pane, .. } = &mut tab.kind
                                                 {
                                                     if *path == old_path {
                                                         *path = new_path.clone();
@@ -3495,9 +3619,160 @@ impl Workspace {
     }
 
     fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        if self.code_window.is_some() {
+            self.dock_code_window(cx);
+            return;
+        }
         self.split_open = !self.split_open;
         self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
         cx.notify();
+    }
+
+    fn code_window_title(&self, cx: &App) -> String {
+        let code_slot = self.group_slot(GroupRole::Code);
+        let name = self.groups[code_slot]
+            .active_tab()
+            .and_then(|t| t.editor_pane())
+            .map(|e| e.read(cx).file_name());
+        format_code_window_title(name.as_deref())
+    }
+
+    fn focus_code_window(&self, cx: &mut Context<Self>) {
+        let Some(handle) = self.code_window else {
+            return;
+        };
+        let ws = cx.entity().clone();
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let active_tab = {
+                        let r = ws.read(cx);
+                        let slot = r.group_slot(GroupRole::Code);
+                        r.groups[slot].active_tab().and_then(|t| t.editor_pane())
+                    };
+                    if let Some(ed) = active_tab {
+                        ed.read(cx).focus_handle.focus(window);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn pop_out_code_window(&mut self, cx: &mut Context<Self>) {
+        if self.code_window.is_some() {
+            self.focus_code_window(cx);
+            return;
+        }
+        let code_slot = self.group_slot(GroupRole::Code);
+        if self.groups[code_slot].is_empty() {
+            self.show_toast("Open a file first to pop out File View", false, cx);
+            return;
+        }
+        let agent_slot = self.group_slot(GroupRole::Agent);
+        self.split_open = false;
+        self.active_group = agent_slot;
+        self.context_menu.close();
+        self.context_menu_window = None;
+        let title = self.code_window_title(cx);
+        let ws_entity = cx.entity().clone();
+        cx.spawn(async move |this, cx| {
+            let _ = cx.update(|cx| {
+                if this.upgrade().is_some_and(|e| e.read(cx).code_window.is_some()) {
+                    return;
+                }
+                let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
+                let ws_for_view = ws_entity.clone();
+                let ws_for_close = ws_entity.downgrade();
+                let title_for_view = title.clone();
+                let opened = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Maximized(bounds)),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some(title.into()),
+                            appears_transparent: false,
+                            traffic_light_position: None,
+                        }),
+                        app_id: Some("srv-desktop".into()),
+                        focus: true,
+                        show: true,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        window.on_window_should_close(cx, move |_, cx| {
+                            if let Some(ent) = ws_for_close.upgrade() {
+                                ent.update(cx, |ws, cx| ws.on_code_window_closed(cx));
+                            }
+                            true
+                        });
+                        let view = cx.new(|cx| CodeWindow::new(ws_for_view.clone(), title_for_view, cx));
+                        let active_ed = {
+                            let r = ws_for_view.read(cx);
+                            let slot = r.group_slot(GroupRole::Code);
+                            r.groups[slot].active_tab().and_then(|t| t.editor_pane())
+                        };
+                        if let Some(ed) = active_ed {
+                            ed.read(cx).focus_handle.focus(window);
+                        }
+                        view
+                    },
+                );
+                if let Ok(handle) = opened {
+                    crate::window_icon::apply();
+                    if let Some(ent) = this.upgrade() {
+                        ent.update(cx, |ws, cx| {
+                            ws.code_window = Some(handle);
+                            ws.split_open = false;
+                            ws.active_group = ws.group_slot(GroupRole::Agent);
+                            cx.notify();
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn dock_code_window(&mut self, cx: &mut Context<Self>) {
+        let handle = self.code_window.take();
+        self.on_code_window_closed(cx);
+        if let Some(h) = handle {
+            cx.spawn(async move |_, cx| {
+                let _ = cx.update(|cx| {
+                    let _ = h.update(cx, |_, window, _| window.remove_window());
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn on_code_window_closed(&mut self, cx: &mut Context<Self>) {
+        self.code_window = None;
+        if self.context_menu_window != Some(self.main_window) {
+            self.context_menu.close();
+            self.context_menu_window = None;
+        }
+        let code_slot = self.group_slot(GroupRole::Code);
+        let agent_slot = self.group_slot(GroupRole::Agent);
+        if !self.groups[code_slot].is_empty() {
+            self.active_group = code_slot;
+            self.split_open = !self.groups[agent_slot].is_empty();
+        } else {
+            self.active_group = agent_slot;
+            self.split_open = false;
+        }
+        crate::trim_process_memory();
+        cx.notify();
+    }
+
+    fn toggle_code_window(&mut self, cx: &mut Context<Self>) {
+        if self.code_window.is_some() {
+            self.dock_code_window(cx);
+        } else {
+            self.pop_out_code_window(cx);
+        }
     }
 
     fn load_tree_root(&mut self, server_host: &str, path: &str, cx: &mut Context<Self>) {
@@ -4386,7 +4661,7 @@ impl Workspace {
         }
 
         match &tab.kind {
-            TabKind::Terminal { session_id, pane } => {
+            TabKind::Terminal { session_id, pane, .. } => {
                 let sid = session_id.clone();
                 let cur_name = pane.read(cx).session.name.clone();
                 let h_ren = host.clone();
@@ -4659,7 +4934,7 @@ impl Workspace {
         &mut self,
         pane: Entity<EditorPane>,
         pos: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ws = cx.entity().clone();
@@ -4676,7 +4951,9 @@ impl Workspace {
         let p_pc = path;
         let w_cp = ws.clone();
         let w_pc = ws.clone();
-        let w5 = ws;
+        let w5 = ws.clone();
+        let w6 = ws;
+        let popped = self.code_window.is_some();
 
         let items = vec![
             ContextEntry::item(icons::CHECK, "Save", Some("Ctrl+S"), move |_, cx| {
@@ -4703,6 +4980,18 @@ impl Workspace {
                 e4.update(cx, |e, cx| e.reload_from_remote(cx));
             }),
             ContextEntry::item(
+                icons::OPEN_EXTERNAL,
+                if popped {
+                    "Dock File View to Main Window"
+                } else {
+                    "Pop Out File View to Fullscreen Window"
+                },
+                Some("Ctrl+Shift+O"),
+                move |_, cx| {
+                    w6.update(cx, |ws, cx| ws.toggle_code_window(cx));
+                },
+            ),
+            ContextEntry::item(
                 icons::SPLIT_HORIZONTAL,
                 "Toggle Split",
                 Some("Ctrl+\\"),
@@ -4711,6 +5000,7 @@ impl Workspace {
                 },
             ),
         ];
+        self.context_menu_window = Some(window.window_handle());
         self.context_menu.show(pos, items);
         cx.notify();
     }
@@ -5550,6 +5840,16 @@ impl Workspace {
                 action: PaletteAction::ToggleSplit,
             },
             PaletteItem {
+                title: if self.code_window.is_some() {
+                    "Dock File View to Main Window".into()
+                } else {
+                    "Pop Out File View to Fullscreen Window".into()
+                },
+                subtitle: "Open editor in its own OS window for Alt+Tab switching".into(),
+                badge: "Ctrl+Shift+O".into(),
+                action: PaletteAction::ToggleCodeWindow,
+            },
+            PaletteItem {
                 title: "Swap Code & Agent Blocks".into(),
                 subtitle: "Flip Left and Right workbench blocks".into(),
                 badge: "LAYOUT".into(),
@@ -5628,6 +5928,7 @@ impl Workspace {
                 }
             }
             PaletteAction::ToggleSplit => self.toggle_split(cx),
+            PaletteAction::ToggleCodeWindow => self.toggle_code_window(cx),
             PaletteAction::SwapBlocks => self.swap_blocks(cx),
             PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteAction::ToggleSidebarSide => {
@@ -5875,6 +6176,11 @@ impl Workspace {
         if (mods.control || mods.platform) && !mods.alt && (norm == Some('d') || key == "\\") {
             cx.stop_propagation();
             self.toggle_split(cx);
+            return;
+        }
+        if (mods.control || mods.platform) && mods.shift && !mods.alt && norm == Some('o') {
+            cx.stop_propagation();
+            self.toggle_code_window(cx);
             return;
         }
         if (mods.control || mods.platform) && mods.shift && norm == Some('p') {
@@ -6486,6 +6792,40 @@ impl Workspace {
                             .flex_shrink_0()
                             .bg(theme::border_subtle()),
                     )
+                    .when(self.code_window.is_some(), |row| {
+                        row.child(
+                            div()
+                                .id("tb-code-win-pill")
+                                .h(theme::s(22.0))
+                                .px(theme::s(8.0))
+                                .mr(theme::s(4.0))
+                                .rounded(theme::s(6.0))
+                                .bg(theme::bg_list_active())
+                                .border_1()
+                                .border_color(theme::accent())
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip(
+                                    "Focus Pop-Out File View Window (Ctrl+Shift+O to dock)",
+                                    Some("Ctrl+Shift+O"),
+                                ))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(4.0))
+                                .text_size(theme::st(10.5))
+                                .text_color(theme::accent_link())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|ws, _, _, cx| {
+                                        cx.stop_propagation();
+                                        ws.focus_code_window(cx);
+                                    }),
+                                )
+                                .child(icons::icon(icons::OPEN_EXTERNAL, 11.5, theme::accent_link()))
+                                .child("Files"),
+                        )
+                    })
                     .child(titlebar_icon_btn(
                         "tb-toggle-split",
                         "Toggle Code | Agent Split",
@@ -6698,27 +7038,63 @@ impl Workspace {
                     .children(group.tabs.iter().enumerate().map(|(idx, tab)| {
                         let is_active = active_idx == Some(idx);
                         let (tab_icon, dot, title, is_dirty) = match &tab.kind {
-                            TabKind::Terminal { pane, .. } => {
-                                let p = pane.read(cx);
-                                let dot = if p.exited {
+                            TabKind::Terminal {
+                                session_id,
+                                pane,
+                                fallback_title,
+                                ..
+                            } => {
+                                // Avoid calling `pane.read(cx)` on inactive tabs so background WS frames
+                                // never register hidden panes in GPUI's window invalidator set.
+                                let live_sess = self
+                                    .sessions_by_server
+                                    .get(&tab.server_host)
+                                    .and_then(|list| list.iter().find(|s| s.id == *session_id));
+                                let (exited, waiting, title) = if let Some(s) = live_sess {
+                                    (s.exited, s.waiting, s.display_title())
+                                } else if is_active {
+                                    let p = pane.read(cx);
+                                    (p.exited, p.session.waiting, p.session.display_title())
+                                } else {
+                                    (false, false, fallback_title.clone())
+                                };
+                                let dot = if exited {
                                     theme::ink_muted()
-                                } else if p.session.waiting {
+                                } else if waiting {
                                     theme::waiting()
                                 } else {
                                     theme::ready()
                                 };
-                                (icons::TERMINAL, Some(dot), p.session.display_title(), false)
+                                (icons::TERMINAL, Some(dot), title, false)
                             }
-                            TabKind::Editor { pane, .. } => {
-                                let ed = pane.read(cx);
-                                let dot = if ed.dirty {
+                            TabKind::Editor {
+                                path,
+                                pane,
+                                tab_flags,
+                            } => {
+                                let (dirty, has_diff, fname) = if is_active {
+                                    let ed = pane.read(cx);
+                                    (
+                                        ed.dirty,
+                                        ed.added_count + ed.modified_count + ed.deleted_count > 0,
+                                        ed.file_name(),
+                                    )
+                                } else {
+                                    let f = tab_flags.load(Ordering::Relaxed);
+                                    (
+                                        (f & editor_pane::TAB_FLAG_DIRTY) != 0,
+                                        (f & editor_pane::TAB_FLAG_HAS_DIFF) != 0,
+                                        path.rsplit('/').next().unwrap_or(path).to_string(),
+                                    )
+                                };
+                                let dot = if dirty {
                                     Some(theme::waiting())
-                                } else if ed.added_count + ed.modified_count + ed.deleted_count > 0 {
+                                } else if has_diff {
                                     Some(theme::diff_added_bar())
                                 } else {
                                     None
                                 };
-                                (icons::FILE_CODE, dot, ed.file_name(), ed.dirty)
+                                (icons::FILE_CODE, dot, fname, dirty)
                             }
                         };
                         let drag_title = title.clone();
@@ -7046,6 +7422,16 @@ impl Workspace {
                                     ws.open_rename_modal(host, s.id, s.name, window, cx);
                                 }
                             }),
+                        ))
+                    })
+                    .when(role == GroupRole::Code && !group.is_empty(), |row| {
+                        row.child(titlebar_icon_btn(
+                            SharedString::from(format!("blk-popout-{slot}")),
+                            "Pop Out File View to Fullscreen Window (Alt+Tab)",
+                            Some("Ctrl+Shift+O"),
+                            icons::OPEN_EXTERNAL,
+                            false,
+                            cx.listener(|ws, _, _, cx| ws.pop_out_code_window(cx)),
                         ))
                     })
                     // Split button also works as a Drop-to-Split target for any dragged tab!
@@ -7417,6 +7803,9 @@ impl Workspace {
                                             cx.stop_propagation();
                                             ws.settings.follow_agent_code =
                                                 !ws.settings.follow_agent_code;
+                                            if !ws.settings.follow_agent_code {
+                                                ws.agent_follow_tab = None;
+                                            }
                                             ws.persist_layout();
                                             ws.sync_dir_activity_watch(cx);
                                             cx.notify();
@@ -8893,6 +9282,24 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Sync terminal visibility atomics before rendering so background tabs skip snapshot & repaint work.
+        let code_slot_vis = self.group_slot(GroupRole::Code);
+        let main_show_both = self.view_mode == ViewMode::Terminal
+            && self.split_open
+            && self.code_window.is_none();
+        let main_single_slot = self.visible_single_slot();
+        for (slot, group) in self.groups.iter().enumerate() {
+            let group_visible = (self.view_mode == ViewMode::Terminal
+                && (main_show_both || slot == main_single_slot))
+                || (self.code_window.is_some() && slot == code_slot_vis);
+            for (idx, tab) in group.tabs.iter().enumerate() {
+                if let TabKind::Terminal { visible, .. } = &tab.kind {
+                    let is_vis = group_visible && group.active_idx == Some(idx);
+                    visible.store(is_vis, Ordering::Relaxed);
+                }
+            }
+        }
+
         let active_session_id = self
             .active_tab()
             .and_then(|t| t.session_id().map(|s| s.to_string()))
@@ -9021,7 +9428,13 @@ impl Render for Workspace {
                 },
             )
         } else {
-            let blocks_area: AnyElement = if !self.split_open && self.total_tabs() == 0 {
+            let agent_slot = self.group_slot(GroupRole::Agent);
+            let show_watermark = if self.code_window.is_some() {
+                self.groups[agent_slot].is_empty()
+            } else {
+                !self.split_open && self.total_tabs() == 0
+            };
+            let blocks_area: AnyElement = if show_watermark {
                 // Iconic Empty Editor Watermark
                 div()
                     .flex_1()
@@ -9144,7 +9557,7 @@ impl Render for Workspace {
                         )
                     })
                     .into_any_element()
-            } else if self.split_open {
+            } else if self.split_open && self.code_window.is_none() {
                 let left_el = self.render_block_group(0, true, cx);
                 let right_el = self.render_block_group(1, true, cx);
                 let ratio = self.settings.split_ratio.clamp(0.22, 0.78);
@@ -9370,7 +9783,9 @@ impl Render for Workspace {
 
         let global_toast_el = self.render_global_toast(cx);
 
-        let context_menu_el = if self.context_menu.open {
+        let context_menu_el = if self.context_menu.open
+            && self.context_menu_window != self.code_window.map(Into::into)
+        {
             let e_cm = ws_entity.clone();
             Some(context_menu::render_context_menu(
                 &self.context_menu,
@@ -9378,6 +9793,7 @@ impl Render for Workspace {
                 move |_, cx| {
                     e_cm.update(cx, |ws, cx| {
                         ws.context_menu.close();
+                        ws.context_menu_window = None;
                         cx.notify();
                     });
                 },
@@ -9701,6 +10117,771 @@ impl Render for Workspace {
     }
 }
 
+fn format_code_window_title(active_file: Option<&str>) -> String {
+    match active_file.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => format!("SRV — {name}"),
+        None => "SRV — File View".to_string(),
+    }
+}
+
+/// Detached OS window hosting the Workspace's Code group (`GroupRole::Code`) full-screen
+/// so the user can native Alt+Tab between the terminal window and full-width files.
+pub struct CodeWindow {
+    ws: Entity<Workspace>,
+    focus_handle: FocusHandle,
+    last_title: String,
+    _ws_sub: Subscription,
+}
+
+impl CodeWindow {
+    fn new(ws: Entity<Workspace>, initial_title: String, cx: &mut Context<Self>) -> Self {
+        let _ws_sub = cx.observe(&ws, |_, _, cx| cx.notify());
+        Self {
+            ws,
+            focus_handle: cx.focus_handle(),
+            last_title: initial_title,
+            _ws_sub,
+        }
+    }
+
+    fn dock_back(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let main_win = self.ws.read(cx).main_window;
+        self.ws.update(cx, |ws, cx| ws.on_code_window_closed(cx));
+        window.remove_window();
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                let _ = main_win.update(cx, |_, w, _| w.activate_window());
+            });
+        })
+        .detach();
+    }
+
+    fn switch_code_tab_relative(
+        &self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ws.update(cx, |ws, cx| {
+            let slot = ws.group_slot(GroupRole::Code);
+            let len = ws.groups[slot].tabs.len();
+            if len == 0 {
+                return;
+            }
+            let cur = ws.groups[slot].active_idx.unwrap_or(0) as isize;
+            let next = (cur + delta).rem_euclid(len as isize) as usize;
+            ws.groups[slot].active_idx = Some(next);
+            ws.tab_anim_seqs[slot] = ws.tab_anim_seqs[slot].wrapping_add(1);
+            ws.groups[slot].tabs[next].focus(window, cx);
+            cx.notify();
+        });
+    }
+
+    fn switch_code_tab_index(
+        &self,
+        target_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ws.update(cx, |ws, cx| {
+            let slot = ws.group_slot(GroupRole::Code);
+            let len = ws.groups[slot].tabs.len();
+            if len == 0 {
+                return;
+            }
+            let idx = if target_idx == 8 {
+                len - 1
+            } else if target_idx < len {
+                target_idx
+            } else {
+                return;
+            };
+            ws.groups[slot].active_idx = Some(idx);
+            ws.tab_anim_seqs[slot] = ws.tab_anim_seqs[slot].wrapping_add(1);
+            ws.groups[slot].tabs[idx].focus(window, cx);
+            cx.notify();
+        });
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let mods = ks.modifiers;
+        if !mods.control
+            && !mods.alt
+            && !mods.platform
+            && ks.key.eq_ignore_ascii_case("escape")
+            && self.ws.read(cx).context_menu.open
+        {
+            cx.stop_propagation();
+            self.ws.update(cx, |ws, cx| {
+                ws.context_menu.close();
+                ws.context_menu_window = None;
+                cx.notify();
+            });
+            return;
+        }
+        if let Some(tab_cmd) = crate::terminal::emulator::match_tab_hotkey(
+            &ks.key,
+            ks.key_char.as_deref(),
+            mods.control,
+            mods.alt,
+            mods.shift,
+            mods.platform,
+        ) {
+            cx.stop_propagation();
+            match tab_cmd {
+                crate::terminal::emulator::TabHotkey::Next => {
+                    self.switch_code_tab_relative(1, window, cx);
+                }
+                crate::terminal::emulator::TabHotkey::Prev => {
+                    self.switch_code_tab_relative(-1, window, cx);
+                }
+                crate::terminal::emulator::TabHotkey::Index(idx) => {
+                    self.switch_code_tab_index(idx, window, cx);
+                }
+            }
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let key = ks.key.to_ascii_lowercase();
+        let mods = ks.modifiers;
+        let norm = normalize_hotkey(&key, ks.key_char.as_deref());
+
+        if !mods.control && !mods.alt && !mods.platform && key == "f11" {
+            cx.stop_propagation();
+            window.toggle_fullscreen();
+            return;
+        }
+        if (mods.control || mods.platform) && mods.shift && !mods.alt && norm == Some('o') {
+            cx.stop_propagation();
+            self.dock_back(window, cx);
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && norm == Some('w') {
+            cx.stop_propagation();
+            self.ws.update(cx, |ws, cx| {
+                let slot = ws.group_slot(GroupRole::Code);
+                if let Some(idx) = ws.groups[slot].active_idx {
+                    ws.close_tab(slot, idx, Some(window), cx);
+                }
+            });
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && (key == "=" || key == "+") {
+            cx.stop_propagation();
+            self.ws.update(cx, |ws, cx| {
+                ws.adjust_editor_font_size(
+                    Some(if mods.shift { 0.05 } else { 0.5 }),
+                    mods.shift,
+                    cx,
+                );
+            });
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "-" {
+            cx.stop_propagation();
+            self.ws.update(cx, |ws, cx| {
+                ws.adjust_editor_font_size(
+                    Some(if mods.shift { -0.05 } else { -0.5 }),
+                    mods.shift,
+                    cx,
+                );
+            });
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "0" {
+            cx.stop_propagation();
+            self.ws.update(cx, |ws, cx| {
+                ws.adjust_editor_font_size(None, mods.shift, cx);
+            });
+        }
+    }
+}
+
+impl Focusable for CodeWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for CodeWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.ws.read(cx).code_window_title(cx);
+        if title != self.last_title {
+            window.set_window_title(&title);
+            self.last_title = title;
+        }
+
+        let ws_r = self.ws.read(cx);
+        let code_slot = ws_r.group_slot(GroupRole::Code);
+        let group = &ws_r.groups[code_slot];
+        let active_idx = group.active_idx;
+        let follow_agent = ws_r.settings.follow_agent_code;
+        let show_cm =
+            ws_r.context_menu.open && ws_r.context_menu_window == Some(window.window_handle());
+        let toasts_snap = if cx.active_window() == Some(window.window_handle()) {
+            ws_r.toasts.clone()
+        } else {
+            Vec::new()
+        };
+
+        struct TabSnap {
+            idx: usize,
+            title: String,
+            icon: &'static str,
+            dirty: bool,
+            active: bool,
+        }
+        let tabs: Vec<TabSnap> = group
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let is_active = active_idx == Some(idx);
+                let (title, icon, dirty) = match &tab.kind {
+                    TabKind::Editor {
+                        path,
+                        pane,
+                        tab_flags,
+                    } => {
+                        let dirty = if is_active {
+                            pane.read(cx).dirty
+                        } else {
+                            (tab_flags.load(Ordering::Relaxed) & editor_pane::TAB_FLAG_DIRTY) != 0
+                        };
+                        (
+                            path.rsplit('/').next().unwrap_or(path).to_string(),
+                            icons::FILE_CODE,
+                            dirty,
+                        )
+                    }
+                    TabKind::Terminal {
+                        session_id,
+                        pane,
+                        visible,
+                        fallback_title,
+                    } => {
+                        visible.store(is_active, Ordering::Relaxed);
+                        let title = ws_r
+                            .sessions_by_server
+                            .get(&tab.server_host)
+                            .and_then(|list| list.iter().find(|s| s.id == *session_id))
+                            .map(|s| s.display_title())
+                            .unwrap_or_else(|| {
+                                if is_active {
+                                    pane.read(cx).session.display_title()
+                                } else {
+                                    fallback_title.clone()
+                                }
+                            });
+                        (title, icons::TERMINAL, false)
+                    }
+                };
+                TabSnap {
+                    idx,
+                    title,
+                    icon,
+                    dirty,
+                    active: is_active,
+                }
+            })
+            .collect();
+
+        let active_editor = group.active_tab().and_then(|t| t.editor_pane());
+        let active_el = group.active_tab().map(|t| t.into_pane_element());
+
+        let context_menu_el = if show_cm {
+            let ws_cm = self.ws.clone();
+            Some(context_menu::render_context_menu(
+                &ws_r.context_menu,
+                window.viewport_size(),
+                move |_, cx| {
+                    ws_cm.update(cx, |ws, cx| {
+                        ws.context_menu.close();
+                        ws.context_menu_window = None;
+                        cx.notify();
+                    });
+                },
+            ))
+        } else {
+            None
+        };
+
+        let ws_entity = self.ws.clone();
+        let tab_strip = div()
+            .h(theme::s(36.0))
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme::bg_rail())
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .id("code-win-tabs-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_x_scroll()
+                    .children(tabs.into_iter().map(|t| {
+                        let idx = t.idx;
+                        let is_active = t.active;
+                        let ws_click = ws_entity.clone();
+                        let ws_mid = ws_entity.clone();
+                        let ws_close = ws_entity.clone();
+                        div()
+                            .id(SharedString::from(format!("cw-tab-{idx}")))
+                            .relative()
+                            .h_full()
+                            .px(theme::s(11.0))
+                            .flex_shrink_0()
+                            .bg(if is_active {
+                                theme::bg_canvas()
+                            } else {
+                                theme::bg_rail()
+                            })
+                            .border_r_1()
+                            .border_color(theme::border_subtle())
+                            .when(!is_active, |el| el.border_b_1())
+                            .hover(|s| {
+                                s.bg(if is_active {
+                                    theme::bg_canvas()
+                                } else {
+                                    theme::bg_surface()
+                                })
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(7.0))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                ws_click.update(cx, |ws, cx| {
+                                    let slot = ws.group_slot(GroupRole::Code);
+                                    if idx < ws.groups[slot].tabs.len() {
+                                        ws.groups[slot].active_idx = Some(idx);
+                                        ws.groups[slot].tabs[idx].focus(window, cx);
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                                cx.stop_propagation();
+                                ws_mid.update(cx, |ws, cx| {
+                                    let slot = ws.group_slot(GroupRole::Code);
+                                    ws.close_tab(slot, idx, Some(window), cx);
+                                });
+                            })
+                            .when(is_active, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(2.0))
+                                        .bg(theme::accent()),
+                                )
+                            })
+                            .child(icons::icon(
+                                t.icon,
+                                13.0,
+                                if is_active {
+                                    theme::accent_link()
+                                } else {
+                                    theme::ink_muted()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(theme::st(12.0))
+                                    .text_color(if is_active {
+                                        theme::ink_bright()
+                                    } else {
+                                        theme::ink_secondary()
+                                    })
+                                    .child(SharedString::from(if t.dirty {
+                                        format!("● {}", t.title)
+                                    } else {
+                                        t.title
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("cw-tab-close-{idx}")))
+                                    .ml(theme::s(3.0))
+                                    .w(theme::s(19.0))
+                                    .h(theme::s(19.0))
+                                    .rounded(theme::s(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip("Close Tab", Some("Ctrl+W")))
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        ws_close.update(cx, |ws, cx| {
+                                            let slot = ws.group_slot(GroupRole::Code);
+                                            ws.close_tab(slot, idx, Some(window), cx);
+                                        });
+                                    })
+                                    .child(icons::icon(
+                                        icons::CLOSE,
+                                        12.0,
+                                        if is_active {
+                                            theme::ink_primary()
+                                        } else {
+                                            theme::ink_muted()
+                                        },
+                                    )),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .border_b_1()
+                            .border_color(theme::border_subtle()),
+                    ),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .px(theme::s(8.0))
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(6.0))
+                    .child(titlebar_icon_btn(
+                        "cw-fullscreen",
+                        "Toggle Fullscreen",
+                        Some("F11"),
+                        icons::SCREEN_FULL,
+                        window.is_fullscreen(),
+                        |_, window, _| window.toggle_fullscreen(),
+                    ))
+                    .child(
+                        div()
+                            .id("cw-dock-back")
+                            .h(theme::s(23.0))
+                            .px(theme::s(8.0))
+                            .rounded(theme::s(6.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::accent()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip(
+                                "Dock File View back into Main Window",
+                                Some("Ctrl+Shift+O"),
+                            ))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(5.0))
+                            .text_size(theme::st(11.0))
+                            .text_color(theme::ink_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.dock_back(window, cx);
+                                }),
+                            )
+                            .child(icons::icon(
+                                icons::SPLIT_HORIZONTAL,
+                                12.5,
+                                theme::accent_link(),
+                            ))
+                            .child("Dock"),
+                    ),
+            );
+
+        let breadcrumbs = active_editor.map(|editor| {
+            let ed = editor.read(cx);
+            let host = ed.server_host.clone();
+            let path = ed.path.clone();
+            let live_badge = if ed.live_ws { "live" } else { "poll" };
+            let follow = ed.follow_edits;
+            let dirty = ed.dirty;
+            let conflict = ed.external_conflict;
+            let ed_follow = editor.clone();
+            let ed_reload = editor.clone();
+            let ed_save = editor.clone();
+            let ws_fa = ws_entity.clone();
+
+            div()
+                .h(theme::s(24.0))
+                .px(theme::s(12.0))
+                .bg(theme::bg_canvas())
+                .border_b_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(8.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(5.0))
+                        .overflow_hidden()
+                        .child(icons::icon(icons::SERVER, 12.0, theme::ink_muted()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(theme::st(11.0))
+                                .text_color(theme::ink_secondary())
+                                .child(SharedString::from(host)),
+                        )
+                        .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(10.5))
+                                .text_color(theme::ink_primary())
+                                .child(SharedString::from(path)),
+                        )
+                        .child(
+                            div()
+                                .ml(theme::s(4.0))
+                                .flex_shrink_0()
+                                .px(theme::s(6.0))
+                                .rounded(theme::s(4.0))
+                                .bg(theme::ready_tint())
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(9.5))
+                                .text_color(theme::ready())
+                                .child(SharedString::from(format!("● {live_badge}"))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(4.0))
+                        .child(
+                            div()
+                                .id("cw-follow-agent")
+                                .h(theme::s(19.0))
+                                .px(theme::s(7.0))
+                                .rounded(theme::s(5.0))
+                                .bg(if follow_agent {
+                                    theme::bg_list_active()
+                                } else {
+                                    theme::bg_rail()
+                                })
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip(
+                                    "Automatically open files modified or inspected by the active agent",
+                                    None,
+                                ))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(10.0))
+                                .text_color(if follow_agent {
+                                    theme::accent_link()
+                                } else {
+                                    theme::ink_muted()
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    ws_fa.update(cx, |ws, cx| {
+                                        ws.settings.follow_agent_code =
+                                            !ws.settings.follow_agent_code;
+                                        if !ws.settings.follow_agent_code {
+                                            ws.agent_follow_tab = None;
+                                        }
+                                        ws.persist_layout();
+                                        ws.sync_dir_activity_watch(cx);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(if follow_agent {
+                                    "Follow Agent: ON"
+                                } else {
+                                    "Follow Agent: OFF"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("cw-follow-edits")
+                                .h(theme::s(19.0))
+                                .px(theme::s(7.0))
+                                .rounded(theme::s(5.0))
+                                .bg(if follow {
+                                    theme::bg_list_active()
+                                } else {
+                                    theme::bg_rail()
+                                })
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip(
+                                    "Auto-scroll to live remote edits",
+                                    None,
+                                ))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(10.0))
+                                .text_color(if follow {
+                                    theme::ink_bright()
+                                } else {
+                                    theme::ink_muted()
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    ed_follow.update(cx, |e, cx| e.toggle_follow_edits(cx));
+                                })
+                                .child(if follow {
+                                    "Follow Edits: ON"
+                                } else {
+                                    "Follow Edits: OFF"
+                                }),
+                        )
+                        .when(conflict || dirty, |el| {
+                            el.child(breadcrumb_action(
+                                "cw-ed-reload",
+                                "Reload",
+                                "Reload file from server",
+                                None,
+                                move |_, _, cx| {
+                                    ed_reload.update(cx, |e, cx| e.reload_from_remote(cx));
+                                },
+                            ))
+                        })
+                        .child(
+                            div()
+                                .id("cw-ed-save")
+                                .h(theme::s(19.0))
+                                .px(theme::s(8.0))
+                                .rounded(theme::s(5.0))
+                                .bg(if dirty {
+                                    theme::btn_primary_bg()
+                                } else {
+                                    theme::bg_rail()
+                                })
+                                .hover(|s| {
+                                    s.bg(if dirty {
+                                        theme::btn_primary_hover()
+                                    } else {
+                                        theme::bg_elevated()
+                                    })
+                                })
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip("Save file to server", Some("Ctrl+S")))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(10.0))
+                                .text_color(if dirty {
+                                    theme::btn_primary_fg()
+                                } else {
+                                    theme::ink_muted()
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    ed_save.update(cx, |e, cx| e.save(false, cx));
+                                })
+                                .child(if dirty { "Save ●" } else { "Save" }),
+                        ),
+                )
+        });
+
+        let toast_el = if toasts_snap.is_empty() {
+            None
+        } else {
+            let ws_weak = self.ws.downgrade();
+            Some(
+                div()
+                    .id("cw-toast-stack")
+                    .absolute()
+                    .bottom(theme::s(16.0))
+                    .right(theme::s(16.0))
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(theme::s(8.0))
+                    .children(toasts_snap.into_iter().map(|t| {
+                        let id = t.id;
+                        let w1 = ws_weak.clone();
+                        let w2 = ws_weak.clone();
+                        notification_overlay::render_toast_card(
+                            &t,
+                            "cw-toast",
+                            move |_, cx| {
+                                if let Some(ent) = w1.upgrade() {
+                                    ent.update(cx, |ws, cx| ws.dismiss_toast(id, cx));
+                                }
+                            },
+                            move |_, cx| {
+                                if let Some(ent) = w2.upgrade() {
+                                    ent.update(cx, |ws, cx| ws.dismiss_toast(id, cx));
+                                }
+                            },
+                        )
+                    })),
+            )
+        };
+
+        div()
+            .id("code-window-root")
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
+            .size_full()
+            .bg(theme::bg_canvas())
+            .text_color(theme::ink_primary())
+            .font_family(theme::ui_font_family())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(tab_strip)
+            .when_some(breadcrumbs, |col, bc| col.child(bc))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .when_some(active_el, |el, pane| el.child(pane)),
+            )
+            .when_some(toast_el, |root, t| root.child(t))
+            .when_some(context_menu_el, |root, cm| root.child(cm))
+    }
+}
+
 fn menubar_item(
     id: &'static str,
     label: &'static str,
@@ -9977,6 +11158,20 @@ fn rank_and_filter_agents(
     });
 
     kept.into_iter().map(|(_, _, _, id, name)| (id, name)).collect()
+}
+
+fn find_reusable_follow_slot<'a>(
+    tabs: impl IntoIterator<Item = (&'a str, Option<&'a str>, bool)>,
+    follow_key: Option<(&str, &str)>,
+) -> Option<usize> {
+    let (target_host, target_path) = follow_key?;
+    tabs.into_iter().enumerate().find_map(|(idx, (host, path, dirty))| {
+        if !dirty && host == target_host && path == Some(target_path) {
+            Some(idx)
+        } else {
+            None
+        }
+    })
 }
 
 fn resolve_hint_path(workdir: &str, raw: &str, tree_root: &str) -> String {
@@ -10299,5 +11494,42 @@ mod tests {
         assert!(!should_close_vanished_tab(true, true, true, Duration::from_secs(30)));
         // Reconnecting from offline never drops tabs.
         assert!(!should_close_vanished_tab(false, true, false, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn reusable_follow_slot_replaces_only_clean_follow_tab() {
+        let tabs = [
+            ("srv1", Some("/root/PLAN.md"), false),
+            ("srv1", Some("/root/a.py"), false),
+        ];
+        assert_eq!(
+            find_reusable_follow_slot(tabs, Some(("srv1", "/root/a.py"))),
+            Some(1)
+        );
+        // Dirty tab edited by user must not be replaced.
+        let dirty_tabs = [
+            ("srv1", Some("/root/PLAN.md"), false),
+            ("srv1", Some("/root/a.py"), true),
+        ];
+        assert_eq!(
+            find_reusable_follow_slot(dirty_tabs, Some(("srv1", "/root/a.py"))),
+            None
+        );
+        // Unrelated user tabs or missing follow slot return None.
+        assert_eq!(find_reusable_follow_slot(tabs, None), None);
+        assert_eq!(
+            find_reusable_follow_slot(tabs, Some(("srv1", "/root/closed.py"))),
+            None
+        );
+    }
+
+    #[test]
+    fn code_window_title_formats_active_filename_and_fallback() {
+        assert_eq!(
+            format_code_window_title(Some("lead_copilot.py")),
+            "SRV — lead_copilot.py"
+        );
+        assert_eq!(format_code_window_title(Some("  ")), "SRV — File View");
+        assert_eq!(format_code_window_title(None), "SRV — File View");
     }
 }

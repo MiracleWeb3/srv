@@ -1018,9 +1018,11 @@ impl Window {
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
+            #[cfg(target_os = "macos")]
             let active = active.clone();
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
+            #[cfg(target_os = "macos")]
             let last_input_timestamp = last_input_timestamp.clone();
             move |request_frame_options| {
                 let next_frame_callbacks = next_frame_callbacks.take();
@@ -1035,11 +1037,16 @@ impl Window {
                 }
 
                 // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
+                // last input on macOS ProMotion to prevent underclocking the refresh rate.
+                // On Linux/Windows this needlessly re-presents identical frames at 60-144Hz.
+                #[cfg(target_os = "macos")]
+                let keep_presenting_after_input = active.get()
+                    && last_input_timestamp.get().elapsed() < Duration::from_secs(1);
+                #[cfg(not(target_os = "macos"))]
+                let keep_presenting_after_input = false;
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || (active.get()
-                        && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
+                    || keep_presenting_after_input;
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
                     measure("frame duration", || {

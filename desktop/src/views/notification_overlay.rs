@@ -482,6 +482,7 @@ impl NotificationOverlay {
                     });
                     if should_close {
                         on_closed(cx);
+                        crate::trim_process_memory();
                     }
                 }
             });

@@ -1,11 +1,13 @@
 use gpui::{
     div, img, prelude::*, px, relative, uniform_list, App, Context, CursorStyle,
     DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, LineLayout,
-    MouseButton, ObjectFit, Pixels, Rgba, ScrollDelta, ScrollStrategy, ScrollWheelEvent,
-    SharedString, StyledText, TextLayout, TextRun, UniformListScrollHandle, Window,
+    MouseButton, ObjectFit, Pixels, RenderImage, Rgba, ScrollDelta, ScrollStrategy,
+    ScrollWheelEvent, SharedString, StyledText, TextLayout, TextRun, UniformListScrollHandle,
+    Window,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -42,6 +44,28 @@ struct EditSnapshot {
     cursor_col: usize,
     sel_anchor: Option<(usize, usize)>,
 }
+
+const MAX_UNDO_ENTRIES: usize = 64;
+const MAX_UNDO_BYTES: usize = 4 * 1024 * 1024;
+const MIN_UNDO_ENTRIES: usize = 8;
+
+fn snapshot_approx_bytes(snap: &EditSnapshot) -> usize {
+    snap.lines.iter().map(|l| l.len() + 24).sum::<usize>() + 64
+}
+
+fn trim_undo_stack(stack: &mut Vec<EditSnapshot>, max_entries: usize, max_bytes: usize) {
+    while stack.len() > max_entries {
+        stack.remove(0);
+    }
+    let mut total: usize = stack.iter().map(snapshot_approx_bytes).sum();
+    while stack.len() > MIN_UNDO_ENTRIES && total > max_bytes {
+        let removed = stack.remove(0);
+        total = total.saturating_sub(snapshot_approx_bytes(&removed));
+    }
+}
+
+pub const TAB_FLAG_DIRTY: u8 = 1 << 0;
+pub const TAB_FLAG_HAS_DIFF: u8 = 1 << 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharClass {
@@ -579,7 +603,7 @@ pub struct EditorPane {
     pub mod_time: i64,
     pub size: i64,
 
-    image_preview: Option<Arc<Image>>,
+    image_preview: Option<Arc<RenderImage>>,
     image_loading: bool,
     image_error: Option<String>,
     image_loaded_mod: i64,
@@ -633,6 +657,7 @@ pub struct EditorPane {
     pub focus_handle: FocusHandle,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
     on_toast: Option<Rc<dyn Fn(String, bool, &mut App)>>,
+    tab_flags: Arc<AtomicU8>,
 }
 
 impl EditorPane {
@@ -708,12 +733,34 @@ impl EditorPane {
             focus_handle,
             on_context_menu: None,
             on_toast: None,
+            tab_flags: Arc::new(AtomicU8::new(0)),
         };
+        cx.on_release(|pane, cx| {
+            if let Some(img) = pane.image_preview.take() {
+                cx.defer(move |cx| cx.drop_image(img, None));
+            }
+        })
+        .detach();
         pane.start_watch(cx);
         if image_format_for_path(&pane.path).is_some() {
             pane.load_image_preview(cx);
         }
         pane
+    }
+
+    pub fn tab_flags(&self) -> Arc<AtomicU8> {
+        self.tab_flags.clone()
+    }
+
+    fn sync_tab_flags(&self) {
+        let mut flags = 0u8;
+        if self.dirty {
+            flags |= TAB_FLAG_DIRTY;
+        }
+        if self.added_count + self.modified_count + self.deleted_count > 0 {
+            flags |= TAB_FLAG_HAS_DIFF;
+        }
+        self.tab_flags.store(flags, Ordering::Relaxed);
     }
 
     fn load_image_preview(&mut self, cx: &mut Context<Self>) {
@@ -725,12 +772,23 @@ impl EditorPane {
         let client = self.client.clone();
         let path = self.path.clone();
         let mod_at_req = self.mod_time;
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
+        let svg_renderer = cx.svg_renderer();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(usize, Arc<RenderImage>), String>>();
         self.rt.spawn(async move {
-            let res = client
-                .read_file_bytes(&path, 20 * 1024 * 1024)
-                .await
-                .map_err(|e| e.to_string());
+            let res = match client.read_file_bytes(&path, 20 * 1024 * 1024).await {
+                Ok(bytes) => {
+                    let byte_len = bytes.len();
+                    tokio::task::spawn_blocking(move || {
+                        Image::from_bytes(fmt, bytes)
+                            .to_image_data(svg_renderer)
+                            .map(|img| (byte_len, img))
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                }
+                Err(e) => Err(e.to_string()),
+            };
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -738,11 +796,13 @@ impl EditorPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.image_loading = false;
                     match res {
-                        Ok(bytes) => {
+                        Ok((byte_len, render_img)) => {
                             if pane.size == 0 {
-                                pane.size = bytes.len() as i64;
+                                pane.size = byte_len as i64;
                             }
-                            pane.image_preview = Some(Arc::new(Image::from_bytes(fmt, bytes)));
+                            if let Some(old) = pane.image_preview.replace(render_img) {
+                                cx.defer(move |cx| cx.drop_image(old, None));
+                            }
                             pane.image_loaded_mod = pane.mod_time.max(mod_at_req);
                             pane.image_error = None;
                             pane.loading = false;
@@ -1064,6 +1124,7 @@ impl EditorPane {
         }
         self.recompute_max_line_cols();
         self.recompute_search_matches();
+        self.sync_tab_flags();
     }
 
     pub fn reload_from_remote(&mut self, cx: &mut Context<Self>) {
@@ -1136,6 +1197,7 @@ impl EditorPane {
                             pane.dirty = false;
                             pane.external_conflict = false;
                             pane.pending_remote = None;
+                            pane.sync_tab_flags();
                             pane.set_toast("Saved to server".into(), false, cx);
                         }
                         Err(e) => {
@@ -1174,15 +1236,13 @@ impl EditorPane {
                 .unwrap_or(false)
             && !self.undo_stack.is_empty();
         if !coalesce {
-            if self.undo_stack.len() >= 128 {
-                self.undo_stack.remove(0);
-            }
             self.undo_stack.push(EditSnapshot {
                 lines: self.lines.clone(),
                 cursor_line: self.cursor_line,
                 cursor_col: self.cursor_col,
                 sel_anchor: self.sel_anchor,
             });
+            trim_undo_stack(&mut self.undo_stack, MAX_UNDO_ENTRIES, MAX_UNDO_BYTES);
         }
         self.redo_stack.clear();
         self.last_edit_at = Some(now);
@@ -1553,6 +1613,7 @@ impl EditorPane {
         self.recompute_max_line_cols();
         self.ensure_cursor_visible_x();
         self.recompute_search_matches();
+        self.sync_tab_flags();
     }
 
     fn recompute_search_matches(&mut self) {
@@ -3370,5 +3431,25 @@ mod tests {
         assert_eq!(display_byte_to_char_col(s, 2, 4), 1);
         // Past end of display string clamps to line end.
         assert_eq!(display_byte_to_char_col(s, 9999, 4), chars.len());
+    }
+
+    #[test]
+    fn undo_stack_respects_entry_cap_byte_budget_and_min_floor() {
+        let mut stack = Vec::new();
+        for i in 0..80 {
+            stack.push(EditSnapshot {
+                lines: vec![format!("line-{i}: {}", "x".repeat(500))],
+                cursor_line: 0,
+                cursor_col: 0,
+                sel_anchor: None,
+            });
+        }
+        trim_undo_stack(&mut stack, 64, 4 * 1024 * 1024);
+        assert_eq!(stack.len(), 64);
+
+        // Tight byte budget evicts down to MIN_UNDO_ENTRIES but never below it.
+        trim_undo_stack(&mut stack, 64, 1_024);
+        assert_eq!(stack.len(), MIN_UNDO_ENTRIES);
+        assert!(stack.last().unwrap().lines[0].starts_with("line-79:"));
     }
 }

@@ -441,6 +441,24 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 			f.History = append(f.History, ansi.Strip(s.lines[from%historyLines]))
 		}
 	} else if first || from < s.count {
+		if first && client != nil && client.desktop && s.count > from {
+			const maxDesktopInitLines = 1200
+			const maxDesktopInitBytes = 192 << 10
+			if s.count-from > maxDesktopInitLines {
+				from = s.count - maxDesktopInitLines
+			}
+			usedBytes := 0
+			trimmedFrom := s.count
+			for i := s.count; i > from; i-- {
+				lineBytes := len(s.lines[(i-1)%historyLines]) + 8
+				if trimmedFrom < s.count && usedBytes+lineBytes > maxDesktopInitBytes {
+					break
+				}
+				usedBytes += lineBytes
+				trimmedFrom = i - 1
+			}
+			from = trimmedFrom
+		}
 		b.WriteString("\x1b[H")
 		for ; from < s.count; from++ {
 			b.WriteString("\x1b[2K")
