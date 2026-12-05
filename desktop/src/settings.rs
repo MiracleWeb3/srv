@@ -99,6 +99,10 @@ pub struct DesktopSettings {
     pub update_source: String,
     #[serde(default)]
     pub custom_release_url: String,
+    #[serde(default = "default_arcade_lang")]
+    pub arcade_lang: String,
+    #[serde(default = "default_arcade_theme")]
+    pub arcade_theme: String,
 }
 
 fn default_sidebar_width() -> f32 {
@@ -189,6 +193,12 @@ fn default_notify_volume() -> f32 {
 fn default_sound_preset() -> String {
     "chime".to_string()
 }
+fn default_arcade_lang() -> String {
+    "ru".to_string()
+}
+fn default_arcade_theme() -> String {
+    "ronin-ink".to_string()
+}
 fn default_download_dir() -> String {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -248,6 +258,8 @@ impl Default for DesktopSettings {
             default_agent: default_auto(),
             update_source: default_auto(),
             custom_release_url: String::new(),
+            arcade_lang: default_arcade_lang(),
+            arcade_theme: default_arcade_theme(),
         }
     }
 }
@@ -307,6 +319,11 @@ impl DesktopSettings {
         }
         .to_string();
         self.custom_release_url = self.custom_release_url.trim().trim_end_matches('/').to_string();
+        self.arcade_lang = srv_arcade::Lang::from_str_lossy(&self.arcade_lang)
+            .code()
+            .to_string();
+        let arcade_theme_idx = srv_arcade::theme_index_by_key(&self.arcade_theme);
+        self.arcade_theme = srv_arcade::THEMES[arcade_theme_idx].key.to_string();
         let valid_secs = ["servers", "sessions", "files"];
         let mut norm: Vec<String> = self
             .explorer_order
@@ -489,6 +506,8 @@ mod tests {
         assert_eq!(migrated.notify_sound_preset, "chime");
         assert!(migrated.notify_on_question && migrated.notify_on_completed && migrated.notify_on_error);
         assert!(!migrated.follow_agent_code);
+        assert_eq!(migrated.arcade_lang, "ru");
+        assert_eq!(migrated.arcade_theme, "ronin-ink");
 
         // Legacy desktop.json with persisted default `"follow_agent_code": true` migrates to OFF.
         fs::write(&path, r#"{"follow_agent_code":true}"#).unwrap();

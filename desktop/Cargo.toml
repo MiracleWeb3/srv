@@ -1,10 +1,11 @@
 [package]
 name = "srv-desktop"
-version = "0.8.21"
+version = "0.9.0"
 edition = "2021"
 description = "Native GPUI desktop workspace for SRV"
 
 [dependencies]
+srv-arcade = { path = "../arcade" }
 gpui = "0.2.2"
 alacritty_terminal = "0.26"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }

@@ -55,9 +55,11 @@ jobs:
             \`\`\`
 
           ### What's Included
+          - **New GPU 3D ASCII Arcade (\`ViewMode::Arcade\`)** powered by a shared zero-dependency pure-Rust 3D ASCII engine (\`srv-arcade\`): 1-draw-call depth-ordered GPU instanced ASCII rendering (Vulkan + DirectX 11), live animated Ronin diorama lobby, **all 37 games** rebuilt natively in 3D/2.5D ASCII with dynamic lights, cast shadows, sparks, smooth zoom, mouse + keyboard controls, **RU + EN** localization (\`[L]\` toggle), and **0% idle CPU / +0 MB idle RAM** when closed
+          - **Upgraded 3D ASCII \`srv-installer\`**: live 3D ASCII Ronin diorama & all 37 games projected onto TrueColor Z-buffered terminal at 600+ FPS (\`--lang ru|en\`, \`--arcade\`, \`--game <slug>\`) in a ~2.4 MB static binary
           - Clean VS Code workbench with draggable tabs, side-by-side Code & Agent split, draggable Explorer docking, and 60fps resize splitters
-          - 1-click clickable file links & URLs in Terminal (OSC 8 `file://`, underlined & wrapped paths, live session dir + Explorer fallback) and native GPU image/SVG preview right inside File View (zero unnecessary PC downloads; `Shift+Click` opens on PC)
-          - 1-click Auto-Updater right in the titlebar & status bar with fast `latest.json` Mirror+GitHub racing, inline live progress/speed, SHA-256 verification, cross-OS relaunch, and 2s cancellable auto-restart
+          - 1-click clickable file links & URLs in Terminal (OSC 8 \`file://\`, underlined & wrapped paths, live session dir + Explorer fallback) and native GPU image/SVG preview right inside File View (zero unnecessary PC downloads; \`Shift+Click\` opens on PC)
+          - 1-click Auto-Updater right in the titlebar & status bar with fast \`latest.json\` Mirror+GitHub racing, inline live progress/speed, SHA-256 verification, cross-OS relaunch, and 2s cancellable auto-restart
           - Native app icons on Linux and Windows (\`.ico\` + Inno Setup)
           - Full horizontal + vertical code editor scrolling with live agent diff gutter & follow mode
           EOF

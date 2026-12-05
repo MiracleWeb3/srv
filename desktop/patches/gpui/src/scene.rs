@@ -64,6 +64,13 @@ impl Scene {
         self.paint_operations.push(PaintOperation::EndLayer);
     }
 
+    fn next_order(&mut self, bounds: Bounds<ScaledPixels>) -> DrawOrder {
+        self.layer_stack
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.primitive_bounds.insert(bounds))
+    }
+
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let mut primitive = primitive.into();
         let clipped_bounds = primitive
@@ -74,11 +81,7 @@ impl Scene {
             return;
         }
 
-        let order = self
-            .layer_stack
-            .last()
-            .copied()
-            .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
+        let order = self.next_order(clipped_bounds);
         match &mut primitive {
             Primitive::Shadow(shadow) => {
                 shadow.order = order;
@@ -114,6 +117,24 @@ impl Scene {
             .push(PaintOperation::Primitive(primitive));
     }
 
+    pub fn insert_monochrome_sprite_batch(
+        &mut self,
+        batch_bounds: Bounds<ScaledPixels>,
+        sprites: impl IntoIterator<Item = MonochromeSprite>,
+    ) {
+        if batch_bounds.is_empty() {
+            return;
+        }
+        let order = self.next_order(batch_bounds);
+        let iter = sprites.into_iter();
+        let (lower, upper) = iter.size_hint();
+        self.monochrome_sprites.reserve(upper.unwrap_or(lower));
+        for mut sprite in iter {
+            sprite.order = order;
+            self.monochrome_sprites.push(sprite);
+        }
+    }
+
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
@@ -129,8 +150,13 @@ impl Scene {
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
         self.underlines.sort_by_key(|underline| underline.order);
-        self.monochrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+        self.monochrome_sprites.sort_by_key(|sprite| {
+            (
+                sprite.order,
+                sprite.tile.texture_id.index,
+                sprite.tile.texture_id.kind as u8,
+            )
+        });
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
@@ -828,6 +854,108 @@ impl PathVertex<Pixels> {
             xy_position: self.xy_position.scale(factor),
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AtlasTextureKind, DevicePixels, TileId, size};
+
+    fn make_sprite(texture_index: u32, tile_id: u32, x: f32) -> MonochromeSprite {
+        let bounds = Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(0.0)),
+            size(ScaledPixels(16.0), ScaledPixels(16.0)),
+        );
+        MonochromeSprite {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size(ScaledPixels(200.0), ScaledPixels(200.0)),
+                ),
+            },
+            color: Hsla::default(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: texture_index,
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(tile_id),
+                padding: 0,
+                bounds: Bounds::new(
+                    point(DevicePixels(0), DevicePixels(0)),
+                    size(DevicePixels(16), DevicePixels(16)),
+                ),
+            },
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    #[test]
+    fn monochrome_sprite_batch_preserves_back_to_front_submission_order() {
+        let mut scene = Scene::default();
+        let stage = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(200.0), ScaledPixels(200.0)),
+        );
+
+        // Background quad before sprites.
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: stage,
+            content_mask: ContentMask { bounds: stage },
+            background: Background::default(),
+            border_color: Hsla::default(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        });
+
+        // Submit two same-order sprites on the same atlas texture where the second
+        // (foreground) sprite has a SMALLER tile_id than the first (background) sprite.
+        let back_sprite = make_sprite(0, 99, 10.0);
+        let front_sprite = make_sprite(0, 5, 10.0);
+        scene.insert_monochrome_sprite_batch(stage, [back_sprite, front_sprite]);
+
+        // Foreground HUD quad overlapping the stage must sort AFTER the sprite batch.
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: stage,
+            content_mask: ContentMask { bounds: stage },
+            background: Background::default(),
+            border_color: Hsla::default(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        });
+
+        scene.finish();
+
+        assert_eq!(scene.monochrome_sprites.len(), 2);
+        assert_eq!(
+            scene.monochrome_sprites[0].order,
+            scene.monochrome_sprites[1].order
+        );
+        // Back-to-front submission order preserved (tile_id 99 stays before tile_id 5).
+        assert_eq!(scene.monochrome_sprites[0].tile.tile_id, TileId(99));
+        assert_eq!(scene.monochrome_sprites[1].tile.tile_id, TileId(5));
+        assert!(scene.quads[0].order < scene.monochrome_sprites[0].order);
+        assert!(scene.monochrome_sprites[0].order < scene.quads[1].order);
+
+        // Emits as a single GPU MonochromeSprites batch sandwiched between the two quads.
+        let batches: Vec<_> = scene.batches().collect();
+        assert_eq!(batches.len(), 3);
+        match batches[1] {
+            PrimitiveBatch::MonochromeSprites { sprites, .. } => {
+                assert_eq!(sprites.len(), 2);
+                assert_eq!(sprites[0].tile.tile_id, TileId(99));
+                assert_eq!(sprites[1].tile.tile_id, TileId(5));
+            }
+            ref other => panic!("expected MonochromeSprites batch, got {other:?}"),
         }
     }
 }

@@ -47,6 +47,7 @@ pub const NEW_FOLDER: &str = "icons/new-folder.svg";
 pub const COPY: &str = "icons/copy.svg";
 pub const OPEN_EXTERNAL: &str = "icons/open-external.svg";
 pub const SCREEN_FULL: &str = "icons/screen-full.svg";
+pub const GAMEPAD: &str = "icons/gamepad.svg";
 
 pub const ALL_ICONS: &[&str] = &[
     SRV_MARK,
@@ -91,6 +92,7 @@ pub const ALL_ICONS: &[&str] = &[
     COPY,
     OPEN_EXTERNAL,
     SCREEN_FULL,
+    GAMEPAD,
 ];
 
 pub fn icon(path: &'static str, size_px: f32, color: Rgba) -> Svg {
@@ -361,6 +363,12 @@ pub fn lookup_svg(path: &str) -> Option<&'static [u8]> {
         SCREEN_FULL => Some(
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
   <path d="M3 12h10V4H3v8zm2-6h6v4H5V6zM2 6H1V2.5l.5-.5H5v1H2v3zm13-3.5V6h-1V3h-3V2h3.5l.5.5zM14 10h1v3.5l-.5.5H11v-1h3v-3zM2 13h3v1H1.5l-.5-.5V10h1v3z"/>
+</svg>"##,
+        ),
+        // Codicon-style 16x16 gamepad (SRV Arcade 3D)
+        GAMEPAD => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M3.5 3.5h9a2.5 2.5 0 0 1 2.45 2.02l.95 4.76A2.25 2.25 0 0 1 13.7 13c-.86 0-1.65-.49-2.03-1.26L10.8 10H5.2l-.87 1.74A2.26 2.26 0 0 1 2.3 13a2.25 2.25 0 0 1-2.2-2.72l.95-4.76A2.5 2.5 0 0 1 3.5 3.5zm0 1a1.5 1.5 0 0 0-1.47 1.21l-.95 4.76A1.25 1.25 0 0 0 2.3 12c.48 0 .92-.27 1.13-.7L4.58 9h6.84l1.15 2.3c.21.43.65.7 1.13.7a1.25 1.25 0 0 0 1.22-1.53l-.95-4.76A1.5 1.5 0 0 0 12.5 4.5h-9zM4.5 5.5h1v1h1v1h-1v1h-1v-1h-1v-1h1v-1zm5.75.75a.75.75 0 1 1 0 1.5.75.75 0 0 1 0-1.5zm1.75 1a.75.75 0 1 1 0 1.5.75.75 0 0 1 0-1.5z"/>
 </svg>"##,
         ),
         _ => None,

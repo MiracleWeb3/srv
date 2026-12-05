@@ -32,6 +32,7 @@ use crate::updater::{self, UpdateSourcePref, UpdateStatus};
 use crate::views::access::{
     self, AccessAction, AccessModalAction, AccessModalState,
 };
+use crate::views::arcade_view::ArcadeView;
 use crate::views::context_menu::{self, ContextEntry, ContextMenuState};
 use crate::views::drag::{
     DragBlock, DragGhost, DragSidebar, DragSplitter, DragTab, EmptyDrag,
@@ -52,6 +53,7 @@ pub enum ViewMode {
     Terminal,
     Access,
     Settings,
+    Arcade,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +418,7 @@ pub struct Workspace {
 
     new_session_modal: NewSessionModal,
     rename_modal: RenameModal,
+    arcade_view: Option<Entity<ArcadeView>>,
     root_focus: FocusHandle,
 }
 
@@ -687,6 +690,7 @@ impl Workspace {
             settings_tab_hover: theme::HoverCrossfade::default(),
             new_session_modal,
             rename_modal,
+            arcade_view: None,
             root_focus,
         };
 
@@ -1445,19 +1449,60 @@ impl Workspace {
         cx.notify();
     }
 
+    fn ensure_arcade_view(&mut self, cx: &mut Context<Self>) -> Entity<ArcadeView> {
+        if let Some(ref view) = self.arcade_view {
+            return view.clone();
+        }
+        let lang = self.settings.arcade_lang.clone();
+        let theme_key = self.settings.arcade_theme.clone();
+        let font_family = self.settings.terminal_font_family.clone();
+        let ws_ent = cx.entity().clone();
+        let view = cx.new(|cx| {
+            let mut av = ArcadeView::new(&lang, &theme_key, font_family, cx);
+            av.set_on_prefs_changed(move |new_lang, new_theme, cx| {
+                ws_ent.update(cx, |ws, _| {
+                    ws.settings.arcade_lang = new_lang.code().to_string();
+                    ws.settings.arcade_theme = new_theme.to_string();
+                    ws.persist_layout();
+                });
+            });
+            av
+        });
+        self.arcade_view = Some(view.clone());
+        view
+    }
+
+    fn transition_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        let was_arcade = self.view_mode == ViewMode::Arcade;
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+        }
+        if was_arcade && mode != ViewMode::Arcade {
+            if let Some(ref arcade) = self.arcade_view {
+                arcade.update(cx, |v, cx| v.set_active(false, cx));
+            }
+            crate::trim_process_memory();
+        } else if mode == ViewMode::Arcade {
+            let arcade = self.ensure_arcade_view(cx);
+            arcade.update(cx, |v, cx| v.set_active(true, cx));
+        }
+    }
+
     fn set_view_mode(
         &mut self,
         mode: ViewMode,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.view_mode != mode {
-            self.view_mode = mode;
-            self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
-        }
+        self.transition_view_mode(mode, cx);
         if let Some(w) = window {
             if mode == ViewMode::Terminal {
                 self.restore_focus(w, cx);
+            } else if mode == ViewMode::Arcade {
+                if let Some(ref arcade) = self.arcade_view {
+                    arcade.read(cx).focus_handle(cx).focus(w);
+                }
             } else {
                 self.root_focus.focus(w);
             }
@@ -1797,6 +1842,10 @@ impl Workspace {
             for tab in &group.tabs {
                 tab.apply_settings(&self.settings, theme_changed, cx);
             }
+        }
+        if let Some(ref arcade) = self.arcade_view {
+            let font_family = self.settings.terminal_font_family.clone();
+            arcade.update(cx, |v, cx| v.apply_font_family(font_family, cx));
         }
         cx.notify();
     }
@@ -2651,7 +2700,7 @@ impl Workspace {
         into_other_block: bool,
         cx: &mut Context<Self>,
     ) {
-        self.view_mode = ViewMode::Terminal;
+        self.transition_view_mode(ViewMode::Terminal, cx);
         if let Some((g, idx)) = self.find_session_tab(server_host, &session.id) {
             if self.code_window.is_none() && !self.groups[1 - g].is_empty() {
                 self.split_open = true;
@@ -2807,7 +2856,7 @@ impl Workspace {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.view_mode = ViewMode::Terminal;
+        self.transition_view_mode(ViewMode::Terminal, cx);
         if self.agent_follow_tab.as_ref().is_some_and(|(h, p)| h == server_host && p == &path) {
             self.agent_follow_tab = None;
         }
@@ -3163,7 +3212,7 @@ impl Workspace {
             return;
         }
         self.context_menu.close();
-        self.view_mode = ViewMode::Terminal;
+        self.transition_view_mode(ViewMode::Terminal, cx);
         self.active_group = slot;
         self.groups[slot].active_idx = Some(idx);
         self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
@@ -3305,7 +3354,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.view_mode = ViewMode::Terminal;
+        self.transition_view_mode(ViewMode::Terminal, cx);
         for slot in 0..2 {
             if let Some(idx) = self.groups[slot]
                 .tabs
@@ -5874,6 +5923,12 @@ impl Workspace {
                 action: PaletteAction::ToggleAccess,
             },
             PaletteItem {
+                title: "SRV Arcade 3D".into(),
+                subtitle: "37 GPU 3D ASCII games & live Ronin courtyard".into(),
+                badge: "ARCADE".into(),
+                action: PaletteAction::ToggleArcade,
+            },
+            PaletteItem {
                 title: "Toggle Prompt Composer".into(),
                 subtitle: "Bottom multi-line prompt panel".into(),
                 badge: "Ctrl+Shift+P".into(),
@@ -5913,7 +5968,7 @@ impl Workspace {
         match action {
             PaletteAction::SwitchServer(host) => {
                 self.active_server = host;
-                self.view_mode = ViewMode::Terminal;
+                self.transition_view_mode(ViewMode::Terminal, cx);
             }
             PaletteAction::OpenSession { server, session_id } => {
                 self.active_server = server.clone();
@@ -5943,6 +5998,14 @@ impl Workspace {
                     self.refresh_grants(self.access_server.clone(), cx);
                     self.set_view_mode(ViewMode::Access, Some(window), cx);
                 }
+            }
+            PaletteAction::ToggleArcade => {
+                let next = if self.view_mode == ViewMode::Arcade {
+                    ViewMode::Terminal
+                } else {
+                    ViewMode::Arcade
+                };
+                self.set_view_mode(next, Some(window), cx);
             }
             PaletteAction::ToggleComposer => self.toggle_composer(window, cx),
             PaletteAction::PasteClipboard => {
@@ -6006,7 +6069,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn dismiss_top_overlay(&mut self) -> bool {
+    fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
         if self.context_menu.open {
             self.context_menu.close();
             true
@@ -6037,9 +6100,15 @@ impl Workspace {
         } else if self.composer_open {
             self.composer_open = false;
             true
+        } else if self.view_mode == ViewMode::Arcade
+            && self.arcade_view.as_ref().is_some_and(|a| {
+                let r = a.read(cx);
+                r.is_playing() || r.has_open_overlay()
+            })
+        {
+            false
         } else if self.view_mode != ViewMode::Terminal {
-            self.view_mode = ViewMode::Terminal;
-            self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+            self.transition_view_mode(ViewMode::Terminal, cx);
             true
         } else {
             false
@@ -6058,7 +6127,7 @@ impl Workspace {
             && !mods.alt
             && !mods.platform
             && ks.key.eq_ignore_ascii_case("escape")
-            && self.dismiss_top_overlay()
+            && self.dismiss_top_overlay(cx)
         {
             cx.stop_propagation();
             self.restore_focus(window, cx);
@@ -6200,7 +6269,7 @@ impl Workspace {
             }
             return;
         }
-        if key == "escape" && self.dismiss_top_overlay() {
+        if key == "escape" && self.dismiss_top_overlay(cx) {
             cx.stop_propagation();
             self.restore_focus(window, cx);
             cx.notify();
@@ -6844,6 +6913,7 @@ impl Workspace {
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let in_access = self.view_mode == ViewMode::Access;
         let in_settings = self.view_mode == ViewMode::Settings;
+        let in_arcade = self.view_mode == ViewMode::Arcade;
         let waiting_cnt = self.waiting_sessions_count();
         let grants_cnt = self
             .grants_by_server
@@ -6881,7 +6951,7 @@ impl Workspace {
                         "Explorer",
                         Some("Ctrl+B"),
                         icons::FILES,
-                        !in_access && !in_settings && self.sidebar_open,
+                        !in_access && !in_settings && !in_arcade && self.sidebar_open,
                         true,
                         if waiting_cnt > 0 {
                             Some(waiting_cnt)
@@ -6904,7 +6974,7 @@ impl Workspace {
                         "Toggle Code | Agent Split",
                         Some("Ctrl+\\"),
                         icons::SPLIT_HORIZONTAL,
-                        !in_access && !in_settings && self.split_open,
+                        !in_access && !in_settings && !in_arcade && self.split_open,
                         false,
                         None,
                         cx.listener(|ws, _, window, cx| {
@@ -6942,6 +7012,23 @@ impl Workspace {
                                 ws.refresh_grants(ws.access_server.clone(), cx);
                                 ws.set_view_mode(ViewMode::Access, Some(window), cx);
                             }
+                        }),
+                    ))
+                    .child(activity_bar_item(
+                        "act-arcade",
+                        "SRV Arcade 3D",
+                        None,
+                        icons::GAMEPAD,
+                        in_arcade,
+                        true,
+                        None,
+                        cx.listener(|ws, _, window, cx| {
+                            let next = if ws.view_mode == ViewMode::Arcade {
+                                ViewMode::Terminal
+                            } else {
+                                ViewMode::Arcade
+                            };
+                            ws.set_view_mode(next, Some(window), cx);
                         }),
                     )),
             )
@@ -9313,9 +9400,10 @@ impl Render for Workspace {
 
         let ws_entity = cx.entity().clone();
 
-        // Sidebar with zero-reflow opacity transition (closed sidebar renders nothing).
+        // Sidebar with zero-reflow opacity transition (closed or Arcade hides Explorer for full-bleed stage).
         let sb_ent = ws_entity.clone();
-        let sidebar_el = if self.sidebar_open {
+        let show_sidebar = self.sidebar_open && self.view_mode != ViewMode::Arcade;
+        let sidebar_el = if show_sidebar {
             let inner = sidebar::render_sidebar(
                 SidebarProps {
                     servers: &self.config.servers,
@@ -9367,7 +9455,7 @@ impl Render for Workspace {
             None
         };
 
-        let sidebar_splitter = if self.sidebar_open {
+        let sidebar_splitter = if show_sidebar {
             Some(
                 div()
                     .id("sidebar-resize-handle")
@@ -9427,6 +9515,9 @@ impl Render for Workspace {
                     ea.update(cx, |ws, cx| ws.handle_access_action(act, w, cx));
                 },
             )
+        } else if self.view_mode == ViewMode::Arcade {
+            let arcade = self.ensure_arcade_view(cx);
+            arcade.into_any_element()
         } else {
             let agent_slot = self.group_slot(GroupRole::Agent);
             let show_watermark = if self.code_window.is_some() {

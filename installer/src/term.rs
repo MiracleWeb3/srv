@@ -2,7 +2,8 @@
 //! Features: raw mode, SIGWINCH / Win32 resize, Russian+Latin+Kitty CSI u key decoder,
 //! repeat-burst coalescing, and zero-alloc cell-level differential ANSI flush.
 
-use crate::engine::canvas::EncodedCell;
+use srv_arcade::EncodedCell;
+pub use srv_arcade::Key;
 #[cfg(unix)]
 use std::ffi::CString;
 #[cfg(unix)]
@@ -35,30 +36,6 @@ pub fn set_interrupted() {
 
 pub fn take_resized() -> bool {
     RESIZED.swap(false, Ordering::Relaxed)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    Up,
-    Down,
-    Left,
-    Right,
-    Space,
-    Enter,
-    Tab,
-    Esc,
-    PgUp,
-    PgDn,
-    Action,  // z/e/f
-    Alt,     // x/c
-    Restart, // r
-    Theme,   // t
-    Mute,    // m
-    Games,   // g
-    Help,    // ? / / / F1
-    Finish,  // F2 / Ctrl+G
-    Quit,    // q
-    Digit(u8),
 }
 
 #[inline]
@@ -101,7 +78,7 @@ fn push_char_utf8(buf: &mut Vec<u8>, ch: char) {
 
 /// Maps any Latin or Russian UTF-8 character to a unified Arcade `Key`.
 #[inline]
-fn decode_char_key(ch: char) -> Option<Key> {
+pub(crate) fn decode_char_key(ch: char) -> Option<Key> {
     match ch {
         '\r' | '\n' => Some(Key::Enter),
         '\t' => Some(Key::Tab),
@@ -109,13 +86,16 @@ fn decode_char_key(ch: char) -> Option<Key> {
         'w' | 'W' | 'k' | 'K' | 'ц' | 'Ц' | 'л' | 'Л' => Some(Key::Up),
         's' | 'S' | 'j' | 'J' | 'ы' | 'Ы' | 'о' | 'О' => Some(Key::Down),
         'a' | 'A' | 'h' | 'H' | 'ф' | 'Ф' | 'р' | 'Р' => Some(Key::Left),
-        'd' | 'D' | 'l' | 'L' | 'в' | 'В' | 'д' | 'Д' => Some(Key::Right),
+        'd' | 'D' | 'в' | 'В' => Some(Key::Right),
         'z' | 'Z' | 'e' | 'E' | 'f' | 'F' | 'я' | 'Я' | 'у' | 'У' | 'а' | 'А' => Some(Key::Action),
         'x' | 'X' | 'c' | 'C' | 'ч' | 'Ч' | 'с' | 'С' => Some(Key::Alt),
         'r' | 'R' | 'к' | 'К' => Some(Key::Restart),
         't' | 'T' | 'е' | 'Е' => Some(Key::Theme),
         'm' | 'M' | 'ь' | 'Ь' => Some(Key::Mute),
         'g' | 'G' | 'п' | 'П' => Some(Key::Games),
+        'l' | 'L' | 'д' | 'Д' => Some(Key::Lang),
+        '+' | '=' => Some(Key::ZoomIn),
+        '-' | '_' => Some(Key::ZoomOut),
         '?' | '/' => Some(Key::Help),
         'q' | 'Q' | 'й' | 'Й' => Some(Key::Quit),
         '0'..='9' => Some(Key::Digit((ch as u8) - b'0')),
@@ -956,8 +936,10 @@ impl Tty {
                         0x1B => Some(Key::Esc),    // VK_ESCAPE
                         0x21 => Some(Key::PgUp),   // VK_PRIOR
                         0x22 => Some(Key::PgDn),   // VK_NEXT
-                        0x70 => Some(Key::Help),   // VK_F1
-                        0x71 => Some(Key::Finish), // VK_F2
+                        0x70 => Some(Key::Help),             // VK_F1
+                        0x71 => Some(Key::Finish),           // VK_F2
+                        0x6B | 0xBB => Some(Key::ZoomIn),    // VK_ADD / VK_OEM_PLUS
+                        0x6D | 0xBD => Some(Key::ZoomOut),   // VK_SUBTRACT / VK_OEM_MINUS
                         _ => char::from_u32(ke.unicode_char as u32).and_then(decode_char_key),
                     };
                     if let Some(k) = mapped {
@@ -1084,6 +1066,17 @@ mod tests {
         assert_eq!(decode_csi(b"\x1b[32;1:3u"), None);
         assert_eq!(decode_char_key('ц'), Some(Key::Up));
         assert_eq!(decode_char_key('в'), Some(Key::Right));
+        assert_eq!(decode_char_key('l'), Some(Key::Lang));
+        assert_eq!(decode_char_key('L'), Some(Key::Lang));
+        assert_eq!(decode_char_key('д'), Some(Key::Lang));
+        assert_eq!(decode_char_key('+'), Some(Key::ZoomIn));
+        assert_eq!(decode_char_key('='), Some(Key::ZoomIn));
+        assert_eq!(decode_char_key('-'), Some(Key::ZoomOut));
+        assert_eq!(decode_char_key('_'), Some(Key::ZoomOut));
+        assert_eq!(decode_csi(b"\x1b[108u"), Some(Key::Lang));
+        assert_eq!(decode_csi(b"\x1b[43u"), Some(Key::ZoomIn));
+        assert_eq!(decode_csi(b"\x1b[61u"), Some(Key::ZoomIn));
+        assert_eq!(decode_csi(b"\x1b[45u"), Some(Key::ZoomOut));
         #[cfg(windows)]
         assert_eq!(std::mem::size_of::<win32::InputRecord>(), 20);
     }

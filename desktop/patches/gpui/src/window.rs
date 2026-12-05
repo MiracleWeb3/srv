@@ -2,7 +2,8 @@
 use crate::Inspector;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
+    AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
+    Capslock,
     Context, Corners, CursorStyle, Decorations, DevicePixels, DispatchActionListener,
     DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter,
     FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler, IsZero,
@@ -13,10 +14,11 @@ use crate::{
     Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
     SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
     SharedString, Size, StrikethroughStyle, Style, SubscriberSet, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextStyle, TextStyleRefinement,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowOptions, WindowParams, WindowTextSystem,
-    point, prelude::*, px, rems, size, transparent_black,
+    SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextRun, TextStyle,
+    TextStyleRefinement, TransformationMatrix, Underline, UnderlineStyle, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowOptions,
+    WindowParams, WindowTextSystem, font, point, prelude::*, px, rems, size, transparent_black,
+    white,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
@@ -815,6 +817,23 @@ impl Frame {
     }
 }
 
+const ASCII_ATLAS_FONT_SIZE: f32 = 32.0;
+
+#[derive(Clone, Debug)]
+struct CachedAsciiGlyph {
+    tile: AtlasTile,
+    rel_x: f32,
+    rel_y: f32,
+    rel_w: f32,
+    rel_h: f32,
+}
+
+struct AsciiGlyphAtlas {
+    font_id: FontId,
+    glyphs: [Option<CachedAsciiGlyph>; 95],
+    cell_aspect: f32,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -823,6 +842,7 @@ pub struct Window {
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     display_id: Option<DisplayId>,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    ascii_glyph_atlas: Option<AsciiGlyphAtlas>,
     text_system: Arc<WindowTextSystem>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -1218,6 +1238,7 @@ impl Window {
             platform_window,
             display_id,
             sprite_atlas,
+            ascii_glyph_atlas: None,
             text_system,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -3004,6 +3025,198 @@ impl Window {
             });
         }
         Ok(())
+    }
+
+    fn ensure_ascii_glyph_atlas(&mut self, font_id: FontId) -> &AsciiGlyphAtlas {
+        let needs_build = self
+            .ascii_glyph_atlas
+            .as_ref()
+            .is_none_or(|atlas| atlas.font_id != font_id);
+        if needs_build {
+            let atlas = self.build_ascii_glyph_atlas(font_id);
+            self.ascii_glyph_atlas = Some(atlas);
+        }
+        self.ascii_glyph_atlas.as_ref().unwrap()
+    }
+
+    fn build_ascii_glyph_atlas(&self, font_id: FontId) -> AsciiGlyphAtlas {
+        let resolved_font = self
+            .text_system()
+            .get_font_for_id(font_id)
+            .unwrap_or_else(|| font("monospace"));
+        let font_size = px(ASCII_ATLAS_FONT_SIZE);
+        let ascent = f32::from(self.text_system().ascent(font_id, font_size)).abs();
+        let descent = f32::from(self.text_system().descent(font_id, font_size)).abs();
+        let cell_h = (ascent + descent).max(ASCII_ATLAS_FONT_SIZE);
+        let baseline_y = if ascent > 1.0 {
+            ascent
+        } else {
+            ASCII_ATLAS_FONT_SIZE * 0.8
+        };
+
+        let sample_run = TextRun {
+            len: 1,
+            font: resolved_font.clone(),
+            color: white(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let sample_m =
+            self.text_system()
+                .shape_line(SharedString::from("M"), font_size, &[sample_run], None);
+        let base_cell_w = f32::from(sample_m.width).max(ASCII_ATLAS_FONT_SIZE * 0.52);
+        let cell_aspect = (base_cell_w / cell_h).clamp(0.45, 0.85);
+
+        let mut glyphs: [Option<CachedAsciiGlyph>; 95] = std::array::from_fn(|_| None);
+        let mut buf = [0u8; 1];
+
+        for byte in 33u8..=126u8 {
+            buf[0] = byte;
+            let text = std::str::from_utf8(&buf).unwrap_or(" ");
+            let run = TextRun {
+                len: 1,
+                font: resolved_font.clone(),
+                color: white(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = self.text_system().shape_line(
+                SharedString::from(text.to_string()),
+                font_size,
+                &[run],
+                None,
+            );
+            let Some(shaped_run) = shaped.runs.first() else {
+                continue;
+            };
+            let Some(glyph) = shaped_run.glyphs.first() else {
+                continue;
+            };
+            let params = RenderGlyphParams {
+                font_id: shaped_run.font_id,
+                glyph_id: glyph.id,
+                font_size,
+                subpixel_variant: Point::default(),
+                scale_factor: 1.0,
+                is_emoji: false,
+            };
+            let Ok(raster_bounds) = self.text_system().raster_bounds(&params) else {
+                continue;
+            };
+            if raster_bounds.is_zero() {
+                continue;
+            }
+            let Ok(Some(tile)) =
+                self.sprite_atlas
+                    .get_or_insert_with(&params.clone().into(), &mut || {
+                        let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
+                        Ok(Some((size, Cow::Owned(bytes))))
+                    })
+            else {
+                continue;
+            };
+            let cell_w = f32::from(shaped.width).max(base_cell_w).max(1.0);
+            glyphs[(byte - 32) as usize] = Some(CachedAsciiGlyph {
+                rel_x: raster_bounds.origin.x.0 as f32 / cell_w,
+                rel_y: (baseline_y + raster_bounds.origin.y.0 as f32) / cell_h,
+                rel_w: tile.bounds.size.width.0 as f32 / cell_w,
+                rel_h: tile.bounds.size.height.0 as f32 / cell_h,
+                tile,
+            });
+        }
+
+        AsciiGlyphAtlas {
+            font_id,
+            glyphs,
+            cell_aspect,
+        }
+    }
+
+    /// Returns the cached monospace `width / height` aspect ratio for printable ASCII glyphs
+    /// rasterized for `font_id` at 32px.
+    pub fn ascii_glyph_cell_aspect(&mut self, font_id: FontId) -> f32 {
+        self.ensure_ascii_glyph_atlas(font_id).cell_aspect
+    }
+
+    /// Paints a depth-ordered batch of printable ASCII glyphs (`32..=126`) in a single
+    /// GPU instanced `MonochromeSprite` batch using a cached 32px glyph atlas.
+    ///
+    /// Each sprite tuple is `(cell_bounds, ascii_byte, color, rotation_radians)`.
+    /// Relative submission order is preserved for same-texture glyphs on both Vulkan and DirectX 11.
+    pub fn paint_ascii_sprites(
+        &mut self,
+        stage_bounds: Bounds<Pixels>,
+        font_id: FontId,
+        sprites: &[(Bounds<Pixels>, u8, Hsla, f32)],
+    ) {
+        self.invalidator.debug_assert_paint();
+        if sprites.is_empty() || stage_bounds.is_empty() {
+            return;
+        }
+
+        let clipped_stage = stage_bounds.intersect(&self.content_mask().bounds);
+        if clipped_stage.is_empty() {
+            return;
+        }
+
+        let scale_factor = self.scale_factor();
+        let element_opacity = self.element_opacity();
+        let scaled_stage = clipped_stage.scale(scale_factor);
+        let content_mask = ContentMask {
+            bounds: scaled_stage,
+        };
+
+        let _ = self.ensure_ascii_glyph_atlas(font_id);
+        let atlas = self.ascii_glyph_atlas.as_ref().unwrap();
+
+        let iter = sprites.iter().filter_map(|&(cell_bounds, byte, color, rotation)| {
+            if byte <= 32 || byte > 126 {
+                return None;
+            }
+            let cached = atlas.glyphs[(byte - 32) as usize].as_ref()?;
+            let scaled_cell = cell_bounds.scale(scale_factor);
+            let gw = scaled_cell.size.width.0;
+            let gh = scaled_cell.size.height.0;
+            if gw <= 0.0 || gh <= 0.0 {
+                return None;
+            }
+            let glyph_bounds = Bounds {
+                origin: point(
+                    ScaledPixels(scaled_cell.origin.x.0 + cached.rel_x * gw),
+                    ScaledPixels(scaled_cell.origin.y.0 + cached.rel_y * gh),
+                ),
+                size: size(
+                    ScaledPixels(cached.rel_w * gw),
+                    ScaledPixels(cached.rel_h * gh),
+                ),
+            };
+            let transformation = if rotation.abs() < 1e-4 {
+                TransformationMatrix::unit()
+            } else {
+                let cx = scaled_cell.origin.x.0 + gw * 0.5;
+                let cy = scaled_cell.origin.y.0 + gh * 0.5;
+                let (sin, cos) = rotation.sin_cos();
+                TransformationMatrix {
+                    rotation_scale: [[cos, -sin], [sin, cos]],
+                    translation: [cx - (cos * cx - sin * cy), cy - (sin * cx + cos * cy)],
+                }
+            };
+            Some(MonochromeSprite {
+                order: 0,
+                pad: 0,
+                bounds: glyph_bounds,
+                content_mask: content_mask.clone(),
+                color: color.opacity(element_opacity),
+                tile: cached.tile.clone(),
+                transformation,
+            })
+        });
+
+        self.next_frame
+            .scene
+            .insert_monochrome_sprite_batch(scaled_stage, iter);
     }
 
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.

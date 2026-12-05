@@ -1,6 +1,6 @@
 //! Parallel GitHub vs Fast Mirror racer, multi-stream HTTP Range downloader, and SHA-256 verifier.
 
-use crate::sha256::Sha256;
+use srv_arcade::sha256::Sha256;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};

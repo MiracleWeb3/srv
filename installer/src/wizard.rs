@@ -1,20 +1,29 @@
-//! Full-Screen 60 FPS Interactive SRV Installer Wizard, Game Browser, Download Toast & Theme Preview.
+//! Full-Screen 60 FPS Interactive SRV Installer Wizard, 3D ASCII Game Browser, Download Toast & Theme Preview.
 
-use crate::engine::canvas::PixelCanvas;
-use crate::engine::catalog_art::{render_hero_preview, GAMES};
-use crate::engine::font::draw_big_centered;
-use crate::engine::sprite::{blit_sprite_centered, OUTLINE_DARK};
-use crate::engine::ui::{draw_bar_px, fmt_num};
-use crate::engine::{lerp_rgb, rgb, Category, GameMeta, Rgb, Theme};
+use srv_arcade::engine::font::draw_big_centered;
+use srv_arcade::engine::sprite::{blit_sprite_centered, OUTLINE_DARK};
+use srv_arcade::engine::ui::{draw_bar_px, fmt_num};
+use srv_arcade::{
+    game_badge, game_controls, game_hook, game_long_desc, lerp_rgb, project_scene_to_cells, rgb,
+    tr, AsciiScene, Category, EncodedCell, GameMeta, Lang, PixelCanvas, Rgb, RoninDiorama, Theme,
+    GAMES,
+};
 
 pub struct DesktopThemeChoice {
     pub key: &'static str,
     pub name: &'static str,
     pub desc: &'static str,
+    pub desc_en: &'static str,
     pub bg: Rgb,
     pub sidebar: Rgb,
     pub accent: Rgb,
     pub code: Rgb,
+}
+
+impl DesktopThemeChoice {
+    pub fn desc_lang(&self, lang: Lang) -> &'static str {
+        tr(lang, self.desc, self.desc_en)
+    }
 }
 
 pub const DESKTOP_THEMES: &[DesktopThemeChoice] = &[
@@ -22,6 +31,7 @@ pub const DESKTOP_THEMES: &[DesktopThemeChoice] = &[
         key: "dark-modern",
         name: "Dark Modern",
         desc: "Классический графит VS Code и лазурный акцент",
+        desc_en: "Classic VS Code graphite with crisp azure accent",
         bg: rgb(24, 26, 31),
         sidebar: rgb(18, 20, 24),
         accent: rgb(68, 162, 240),
@@ -31,6 +41,7 @@ pub const DESKTOP_THEMES: &[DesktopThemeChoice] = &[
         key: "deus-ex",
         name: "Deus Ex: HR",
         desc: "Обсидиан Sarif Industries и тёплое кибер-золото",
+        desc_en: "Sarif obsidian with warm cyber-gold highlights",
         bg: rgb(18, 17, 15),
         sidebar: rgb(13, 12, 10),
         accent: rgb(232, 184, 76),
@@ -40,6 +51,7 @@ pub const DESKTOP_THEMES: &[DesktopThemeChoice] = &[
         key: "katana-zero",
         name: "Katana ZERO",
         desc: "Нео-нуар Нью-Мекки: полночный индиго, бирюза и роза",
+        desc_en: "Neo-noir New Mecca: midnight indigo, cyan & rose",
         bg: rgb(18, 16, 28),
         sidebar: rgb(13, 11, 21),
         accent: rgb(104, 216, 240),
@@ -49,6 +61,7 @@ pub const DESKTOP_THEMES: &[DesktopThemeChoice] = &[
         key: "fallout-nv",
         name: "Fallout: New Vegas",
         desc: "Тёплый янтарь Pip-Boy 3000 пустоши Мохаве",
+        desc_en: "Warm Mojave amber Pip-Boy 3000 phosphor",
         bg: rgb(22, 17, 10),
         sidebar: rgb(16, 12, 7),
         accent: rgb(240, 178, 68),
@@ -58,6 +71,7 @@ pub const DESKTOP_THEMES: &[DesktopThemeChoice] = &[
         key: "black-mesa",
         name: "Half-Life: Black Mesa",
         desc: "Сланцевый металл HEV Mark IV и оранжевая лямбда",
+        desc_en: "HEV Mark IV slate steel with lambda orange",
         bg: rgb(23, 25, 28),
         sidebar: rgb(17, 19, 22),
         accent: rgb(236, 138, 62),
@@ -67,6 +81,7 @@ pub const DESKTOP_THEMES: &[DesktopThemeChoice] = &[
         key: "warm-obsidian",
         name: "Warm Obsidian",
         desc: "Матовый тёплый уголь и песчаник, ноль синего света",
+        desc_en: "Matte warm charcoal & sandstone, zero blue glare",
         bg: rgb(24, 21, 18),
         sidebar: rgb(18, 16, 14),
         accent: rgb(216, 174, 124),
@@ -76,6 +91,7 @@ pub const DESKTOP_THEMES: &[DesktopThemeChoice] = &[
         key: "skip",
         name: "Оставить текущую тему",
         desc: "Не менять тему и сразу запустить / перезапустить SRV Desktop (Esc — без запуска)",
+        desc_en: "Keep current theme and launch / restart SRV Desktop (Esc to skip launch)",
         bg: rgb(20, 21, 25),
         sidebar: rgb(15, 16, 19),
         accent: rgb(136, 142, 158),
@@ -116,37 +132,42 @@ impl DlSummary {
         }
     }
 
-    pub fn eta_str(&self) -> String {
+    pub fn eta_str_lang(&self, lang: Lang) -> String {
         if self.done {
-            return "готово".into();
+            return tr(lang, "готово", "done").into();
         }
         if self.speed_bps > 2048.0 && self.tot_bytes > self.cur_bytes {
             let rem = (self.tot_bytes - self.cur_bytes) as f64 / self.speed_bps;
             if rem < 1.0 {
-                "<1с".into()
+                tr(lang, "<1с", "<1s").into()
             } else {
-                format!("~{:.0}с", rem)
+                format!("~{:.0}{}", rem, tr(lang, "с", "s"))
             }
         } else {
             "...".into()
         }
     }
 
-    pub fn compact_pill(&self, t: f32) -> String {
+    pub fn compact_pill_lang(&self, t: f32, lang: Lang) -> String {
         let spin = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][(t * 10.0) as usize % 10];
         if self.done && self.fatal.is_empty() {
-            let v = if self.version.is_empty() { "SRV".into() } else { format!("SRV v{}", self.version) };
-            format!("✓ {} ГОТОВ · [F2] УСТАНОВИТЬ", v)
+            let v = if self.version.is_empty() {
+                "SRV".into()
+            } else {
+                format!("SRV v{}", self.version)
+            };
+            format!("✓ {} {}", v, tr(lang, "ГОТОВ · [F2] УСТАНОВИТЬ", "READY · [F2] INSTALL"))
         } else if !self.started || self.item_rows.is_empty() {
-            format!("{} Подключение к зеркалу...", spin)
+            format!("{} {}", spin, tr(lang, "Подключение к зеркалу...", "Connecting to mirror..."))
         } else {
             let mb_s = self.speed_bps / (1024.0 * 1024.0);
             format!(
-                "{} Загрузка {:.0}% · {:.1} MB/s · {}",
+                "{} {} {:.0}% · {:.1} MB/s · {}",
                 spin,
+                tr(lang, "Загрузка", "Downloading"),
                 self.pct(),
                 mb_s,
-                self.eta_str()
+                self.eta_str_lang(lang)
             )
         }
     }
@@ -154,6 +175,36 @@ impl DlSummary {
 
 pub fn fmt_mb(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// Projects a finalized 3D `AsciiScene` into a rectangular sub-viewport of `PixelCanvas`.
+pub fn blit_scene_to_canvas(
+    canvas: &mut PixelCanvas,
+    scene: &AsciiScene,
+    dst_x: usize,
+    dst_y: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dim: Option<(Rgb, f32)>,
+    scratch: &mut Vec<EncodedCell>,
+) {
+    if dst_w == 0 || dst_h == 0 || dst_x >= canvas.w || dst_y >= canvas.h {
+        return;
+    }
+    let w = dst_w.min(canvas.w - dst_x);
+    let h = dst_h.min(canvas.h - dst_y);
+    project_scene_to_cells(scene, w, h, scratch);
+    for r in 0..h {
+        let row_off = r * w;
+        for c in 0..w {
+            let cell = scratch[row_off + c];
+            let (fg, bg, bold) = match dim {
+                Some((base, k)) => (lerp_rgb(base, cell.fg, k), lerp_rgb(base, cell.bg, k), false),
+                None => (cell.fg, cell.bg, cell.bold),
+            };
+            canvas.put_char(dst_x + c, dst_y + r, cell.ch, fg, Some(bg), bold);
+        }
+    }
 }
 
 /// Subtle calm animated star/grid backdrop (zero harsh glare!).
@@ -222,27 +273,51 @@ const ICON_CLI: &[&str] = &[
     "..............",
 ];
 
-/// STEP 1: Full-Screen Interactive Animated Install Mode Cards Wizard.
+/// STEP 1: Full-Screen Interactive Animated Install Mode Cards Wizard with live 3D ASCII Ronin backdrop.
+#[allow(clippy::too_many_arguments)]
 pub fn render_step1_wizard(
     canvas: &mut PixelCanvas,
     th: &Theme,
+    ronin: &RoninDiorama,
+    scene: &mut AsciiScene,
+    scratch: &mut Vec<EncodedCell>,
     username: &str,
     sel: usize,
     probe_info: Option<(&str, &str, u64, u64, u64)>, // (version, host_label, latency_ms, cli_size, desk_size)
     sfx_on: bool,
-    t: f32,
+    lang: Lang,
 ) {
-    draw_ambient_bg(canvas, th, t);
+    canvas.clear(th.bg);
     let w = canvas.w;
     let h = canvas.h;
 
+    // Live animated nocturnal 3D ASCII Ronin courtyard backdrop!
+    if h > 2 {
+        let bh = h - 2;
+        scene.begin_frame(w as f32 * 9.0, bh as f32 * 18.0, th.bg);
+        ronin.render(scene, *th);
+        scene.finalize();
+        blit_scene_to_canvas(canvas, scene, 0, 1, w, bh, Some((th.bg, 0.42)), scratch);
+    }
+
     // Top thin status bar
     canvas.fill_cell_rect(0, 0, w, 1, th.panel);
-    canvas.put_text(2, 0, "◈ SRV INSTALLER · NATIVE RUST", th.accent, Some(th.panel), true);
+    canvas.put_text(
+        2,
+        0,
+        "◈ SRV INSTALLER · 3D ASCII RUST",
+        th.accent,
+        Some(th.panel),
+        true,
+    );
     let right_hdr = format!(
-        "ТЕМА: {} [T]  ·  ЗВУК: {} [M]",
+        "{}: {} [L]  ·  {}: {} [T]  ·  {}: {} [M]",
+        tr(lang, "ЯЗЫК", "LANG"),
+        lang.label(),
+        tr(lang, "ТЕМА", "THEME"),
         th.name,
-        if sfx_on { "ВКЛ" } else { "ВЫКЛ" }
+        tr(lang, "ЗВУК", "SFX"),
+        if sfx_on { tr(lang, "ВКЛ", "ON") } else { tr(lang, "ВЫКЛ", "OFF") }
     );
     canvas.put_text(
         w.saturating_sub(right_hdr.chars().count() + 2),
@@ -253,9 +328,17 @@ pub fn render_step1_wizard(
         false,
     );
 
-    // Big sculpted SRV logo + version telemetry
-    let top_row = if h >= 36 { 4 } else { 2 };
-    let logo_scale = if h >= 42 && w >= 120 { 2 } else { 1 };
+    // Big sculpted SRV logo + version telemetry on a clean recessed header card
+    let top_row: usize = if h >= 36 { 3 } else { 2 };
+    let logo_scale: i32 = if h >= 44 && w >= 120 { 2 } else { 1 };
+    let after_logo: usize = top_row + if logo_scale == 2 { 8 } else { 5 };
+    let hdr_y = top_row.saturating_sub(1).max(1);
+    let hdr_h = (after_logo + 4).saturating_sub(hdr_y);
+    let hdr_w = w.saturating_sub(8).clamp(44.min(w), 88);
+    let hdr_x = w.saturating_sub(hdr_w) / 2;
+    let hdr_bg = lerp_rgb(th.bg, th.bg2, 0.72);
+    canvas.draw_panel(hdr_x, hdr_y, hdr_w, hdr_h, hdr_bg, th.border, None, false);
+
     draw_big_centered(
         canvas,
         (w / 2) as i32,
@@ -267,23 +350,34 @@ pub fn render_step1_wizard(
         th.accent,
         true,
     );
-    let after_logo = top_row + if logo_scale == 2 { 8 } else { 5 };
 
-    let greet = format!("Привет, {}! Выбери, что установить на этот компьютер:", username);
-    canvas.put_text_centered(2, w - 4, after_logo, &greet, th.text, None, true);
+    let greet = match lang {
+        Lang::Ru => format!("Привет, {}! Выбери, что установить на этот компьютер:", username),
+        Lang::En => format!("Welcome, {}! Choose what to install on this machine:", username),
+    };
+    canvas.put_text_centered(hdr_x + 2, hdr_w.saturating_sub(4), after_logo, &greet, th.text, Some(hdr_bg), true);
 
     let (cli_mb, desk_mb, probe_line) = if let Some((ver, host, lat, cs, ds)) = probe_info {
         let v_s = if ver.is_empty() { "latest".into() } else { format!("v{}", ver) };
+        let line = match lang {
+            Lang::Ru => format!("✓ Релиз {} найден на {} ({} мс) · SHA-256", v_s, host, lat),
+            Lang::En => format!("✓ Release {} found on {} ({} ms) · SHA-256", v_s, host, lat),
+        };
         (
             if cs > 0 { format!("~{} MB", fmt_mb(cs)) } else { "~13 MB".into() },
             if ds > 0 { format!("~{} MB", fmt_mb(ds)) } else { "~33 MB".into() },
-            format!("✓ Релиз {} найден на {} ({} мс) · SHA-256", v_s, host, lat),
+            line,
         )
     } else {
         (
             "~13 MB".into(),
             "~33 MB".into(),
-            "⠋ Поиск самого быстрого сервера (GitHub vs Fast Mirror)...".into(),
+            tr(
+                lang,
+                "⠋ Поиск самого быстрого сервера (GitHub vs Fast Mirror)...",
+                "⠋ Racing fastest mirror (GitHub vs Fast Mirror)...",
+            )
+            .into(),
         )
     };
     let both_mb = if let Some((_, _, _, cs, ds)) = probe_info {
@@ -293,59 +387,58 @@ pub fn render_step1_wizard(
     };
 
     canvas.put_text_centered(
-        2,
-        w - 4,
+        hdr_x + 2,
+        hdr_w.saturating_sub(4),
         after_logo + 2,
         &probe_line,
         if probe_info.is_some() { th.good } else { th.muted },
-        None,
+        Some(hdr_bg),
         false,
     );
 
-    let cards: [(&str, Option<&str>, &[&str], &[&str], &str, Rgb); 3] = [
+    let cards: [(&str, Option<&str>, &[&str], [&str; 3], &str, Rgb); 3] = [
         (
             "Desktop + CLI",
-            Some("РЕКОМЕНДУЕМ"),
+            Some(tr(lang, "РЕКОМЕНДУЕМ", "RECOMMENDED")),
             ICON_BOTH,
-            &[
-                "Нативное GPU-приложение SRV",
-                "Консольный клиент и TUI (srv)",
-                "Ярлыки меню + иконка на рабочем столе",
+            [
+                tr(lang, "Нативное GPU-приложение SRV", "Native GPU SRV Desktop app"),
+                tr(lang, "Консольный клиент и TUI (srv)", "Terminal client & TUI (srv)"),
+                tr(lang, "Ярлыки меню + иконка на рабочем столе", "App menu shortcuts & desktop icons"),
             ],
             &both_mb,
             th.accent,
         ),
         (
-            "Только Desktop",
+            tr(lang, "Только Desktop", "Desktop Only"),
             None,
             ICON_DESKTOP,
-            &[
-                "Только нативное GPU-приложение",
-                "Без установки консольной утилиты",
-                "Ярлыки меню и иконки системы",
+            [
+                tr(lang, "Только нативное GPU-приложение", "Native GPU application only"),
+                tr(lang, "Без установки консольной утилиты", "Skips terminal CLI binary"),
+                tr(lang, "Ярлыки меню и иконки системы", "System menu entries & icons"),
             ],
             &desk_mb,
             th.good,
         ),
         (
-            "Только CLI",
-            Some("СЕРВЕР / SSH"),
+            tr(lang, "Только CLI", "CLI Only"),
+            Some(tr(lang, "СЕРВЕР / SSH", "SERVER / SSH")),
             ICON_CLI,
-            &[
-                "Только быстрый бинарник srv",
-                "Идеально для SSH-серверов и TUI",
-                "Минимальный размер загрузки",
+            [
+                tr(lang, "Только быстрый бинарник srv", "Standalone fast srv binary"),
+                tr(lang, "Идеально для SSH-серверов и TUI", "Ideal for SSH servers & TUI"),
+                tr(lang, "Минимальный размер загрузки", "Smallest download footprint"),
             ],
             &cli_mb,
             th.gold,
         ),
     ];
 
-    let cards_top = after_logo + 4;
-    let avail_h = h.saturating_sub(cards_top + 4);
+    let cards_top = hdr_y + hdr_h + 1;
+    let avail_h = h.saturating_sub(cards_top + 2);
 
     if w >= 106 && avail_h >= 14 {
-        // 3 large side-by-side interactive cards!
         let gap = if w >= 160 { 4 } else { 2 };
         let card_w = ((w.saturating_sub(12 + gap * 2)) / 3).clamp(30, 48);
         let card_h = avail_h.clamp(15, 22);
@@ -363,14 +456,19 @@ pub fn render_step1_wizard(
                 canvas.draw_panel(cx, cy, card_w, card_h, bg, th.border, None, false);
             }
 
-            // Number pill + optional badge at top of card
-            canvas.put_pill(cx + 2, cy + 1, &format!("{}", i + 1), th.bg, if active { *acc } else { th.border }, true);
+            canvas.put_pill(
+                cx + 2,
+                cy + 1,
+                &format!("{}", i + 1),
+                th.bg,
+                if active { *acc } else { th.border },
+                true,
+            );
             if let Some(b) = badge {
                 let bx = (cx + card_w).saturating_sub(b.chars().count() + 4);
                 canvas.put_pill(bx, cy + 1, b, th.bg, if i == 0 { th.good } else { th.gold }, true);
             }
 
-            // Scaled pixel-art icon in center upper area
             let icon_cy_px = ((cy + 5) * 2) as i32;
             let sc = if card_h >= 19 { 1.45 } else { 1.15 };
             blit_sprite_centered(
@@ -386,33 +484,45 @@ pub fn render_step1_wizard(
                 None,
             );
 
-            // Card Title
             let title_r = cy + if card_h >= 19 { 9 } else { 8 };
-            canvas.put_text_centered(cx + 2, card_w - 4, title_r, title, if active { th.text } else { th.muted }, Some(bg), true);
+            canvas.put_text_centered(
+                cx + 2,
+                card_w - 4,
+                title_r,
+                title,
+                if active { th.text } else { th.muted },
+                Some(bg),
+                true,
+            );
 
-            // Bullets
             for (bi, btxt) in bullets.iter().enumerate() {
                 let br = title_r + 2 + bi;
                 if br + 2 < cy + card_h {
                     let line = format!("• {}", btxt);
-                    canvas.put_text_clipped(cx + 3, br, card_w - 6, &line, if active { th.text } else { th.muted }, Some(bg), false);
+                    canvas.put_text_clipped(
+                        cx + 3,
+                        br,
+                        card_w - 6,
+                        &line,
+                        if active { th.text } else { th.muted },
+                        Some(bg),
+                        false,
+                    );
                 }
             }
 
-            // Size & active CTA at bottom of card
             let foot_r = cy + card_h - 2;
             if active {
-                let cta = format!(" ▶ УСТАНОВИТЬ ({}) ", size_s);
+                let cta = format!(" ▶ {} ({}) ", tr(lang, "УСТАНОВИТЬ", "INSTALL"), size_s);
                 let px = cx + card_w.saturating_sub(cta.chars().count() + 2) / 2;
                 canvas.put_pill(px, foot_r, &cta, th.bg, *acc, true);
             } else {
-                let sz = format!("Размер: {}", size_s);
+                let sz = format!("{}: {}", tr(lang, "Размер", "Size"), size_s);
                 canvas.put_text_centered(cx + 2, card_w - 4, foot_r, &sz, th.muted, Some(bg), false);
             }
         }
     } else {
-        // Compact stacked cards for narrow terminals
-        let mw = w.saturating_sub(6).clamp(44, 72);
+        let mw = w.saturating_sub(6).clamp(44.min(w), 72);
         let x0 = (w.saturating_sub(mw)) / 2;
         for (i, (title, badge, _, bullets, size_s, acc)) in cards.iter().enumerate() {
             let active = i == sel;
@@ -428,7 +538,15 @@ pub fn render_step1_wizard(
             }
             let ptr = if active { "▸" } else { " " };
             let head = format!("{} [{}] {}  ({})", ptr, i + 1, title, size_s);
-            canvas.put_text_clipped(x0 + 2, cy + 1, mw - 4, &head, if active { *acc } else { th.text }, Some(bg), active);
+            canvas.put_text_clipped(
+                x0 + 2,
+                cy + 1,
+                mw.saturating_sub(4),
+                &head,
+                if active { *acc } else { th.text },
+                Some(bg),
+                active,
+            );
             if let Some(b) = badge {
                 let bx = (x0 + mw).saturating_sub(b.chars().count() + 4);
                 canvas.put_pill(bx, cy + 1, b, th.bg, th.good, true);
@@ -440,13 +558,16 @@ pub fn render_step1_wizard(
         }
     }
 
-    // Bottom hint bar
     canvas.fill_cell_rect(0, h - 1, w, 1, th.panel);
     canvas.put_text_centered(
         0,
         w,
         h - 1,
-        "[←/→ / 1-3] Выбрать вариант   ·   [Enter / Space] Начать установку   ·   [T] Сменить тему   ·   [Ctrl+C] Выход",
+        tr(
+            lang,
+            "[←/→ / 1-3] Выбор  ·  [Enter / Space] Установить  ·  [L] RU/EN  ·  [T] Тема  ·  [Ctrl+C] Выход",
+            "[←/→ / 1-3] Choose  ·  [Enter / Space] Install  ·  [L] RU/EN  ·  [T] Theme  ·  [Ctrl+C] Quit",
+        ),
         th.muted,
         Some(th.panel),
         false,
@@ -454,12 +575,12 @@ pub fn render_step1_wizard(
 }
 
 /// STEP 2: Interactive Transition Dialog right after download starts in background!
-/// Explains clearly that download is already running & invites the user to play while waiting.
 pub fn render_step2_dialog(
     canvas: &mut PixelCanvas,
     th: &Theme,
     sel: usize,
     dl: &DlSummary,
+    lang: Lang,
     t: f32,
 ) {
     draw_ambient_bg(canvas, th, t);
@@ -467,8 +588,15 @@ pub fn render_step2_dialog(
     let h = canvas.h;
 
     canvas.fill_cell_rect(0, 0, w, 1, th.panel);
-    canvas.put_text(2, 0, "◈ SRV INSTALLER · ЗАГРУЗКА В ФОНЕ", th.accent, Some(th.panel), true);
-    let pill = dl.compact_pill(t);
+    canvas.put_text(
+        2,
+        0,
+        tr(lang, "◈ SRV INSTALLER · ЗАГРУЗКА В ФОНЕ", "◈ SRV INSTALLER · BACKGROUND DOWNLOAD"),
+        th.accent,
+        Some(th.panel),
+        true,
+    );
+    let pill = dl.compact_pill_lang(t, lang);
     canvas.put_text(
         w.saturating_sub(pill.chars().count() + 2),
         0,
@@ -478,21 +606,24 @@ pub fn render_step2_dialog(
         true,
     );
 
-    let mw = w.saturating_sub(8).clamp(58, 98);
-    let mh = h.saturating_sub(6).clamp(22, 30);
+    let mw = w.saturating_sub(8).clamp(58.min(w), 98);
+    let mh = h.saturating_sub(6).clamp(22.min(h), 30);
     let x0 = (w.saturating_sub(mw)) / 2;
     let y0 = (h.saturating_sub(mh)) / 2;
 
     canvas.draw_panel(x0, y0, mw, mh, th.panel, if dl.done { th.good } else { th.accent }, None, false);
 
-    // Big friendly title
     let mut r = y0 + 2;
     if dl.done && dl.fatal.is_empty() {
         canvas.put_text_centered(
             x0 + 2,
-            mw - 4,
+            mw.saturating_sub(4),
             r,
-            "✓  ЗАГРУЗКА SRV УЖЕ ЗАВЕРШЕНА! (SHA-256 OK)",
+            tr(
+                lang,
+                "✓  ЗАГРУЗКА SRV УЖЕ ЗАВЕРШЕНА! (SHA-256 OK)",
+                "✓  SRV DOWNLOAD COMPLETE! (SHA-256 OK)",
+            ),
             th.good,
             Some(th.panel),
             true,
@@ -500,9 +631,13 @@ pub fn render_step2_dialog(
     } else {
         canvas.put_text_centered(
             x0 + 2,
-            mw - 4,
+            mw.saturating_sub(4),
             r,
-            "↓  ЗАГРУЗКА SRV УЖЕ ИДЁТ В ФОНОВОМ РЕЖИМЕ!",
+            tr(
+                lang,
+                "↓  ЗАГРУЗКА SRV УЖЕ ИДЁТ В ФОНОВОМ РЕЖИМЕ!",
+                "↓  SRV IS ALREADY DOWNLOADING IN THE BACKGROUND!",
+            ),
             th.gold,
             Some(th.panel),
             true,
@@ -510,8 +645,7 @@ pub fn render_step2_dialog(
     }
     r += 2;
 
-    // Live smooth pixel progress bar inside dialog
-    let bar_w = (mw - 10) as i32;
+    let bar_w = mw.saturating_sub(10) as i32;
     let bar_x = (x0 + 5) as i32;
     let bar_y_px = (r * 2) as i32;
     let frac = if dl.tot_bytes > 0 || dl.done {
@@ -533,62 +667,89 @@ pub fn render_step2_dialog(
     r += 1;
 
     let dl_meta = if dl.done && dl.fatal.is_empty() {
-        format!(
-            "100% · {} MB проверены за {:.1}с · можно сразу нажать [F2] для установки или поиграть!",
-            fmt_mb(dl.tot_bytes),
-            dl.elapsed_s
-        )
+        match lang {
+            Lang::Ru => format!(
+                "100% · {} MB проверены за {:.1}с · можно сразу нажать [F2] для установки или поиграть!",
+                fmt_mb(dl.tot_bytes),
+                dl.elapsed_s
+            ),
+            Lang::En => format!(
+                "100% · {} MB verified in {:.1}s · press [F2] to finish install or play Arcade!",
+                fmt_mb(dl.tot_bytes),
+                dl.elapsed_s
+            ),
+        }
     } else if dl.tot_bytes > 0 {
-        format!(
-            "{:.1}%  ·  {} / {} MB  ·  {:.1} MB/s  ·  осталось {}  ({} потоков · {})",
-            dl.pct(),
-            fmt_mb(dl.cur_bytes),
-            fmt_mb(dl.tot_bytes),
-            dl.speed_bps / (1024.0 * 1024.0),
-            dl.eta_str(),
-            dl.streams.max(1),
-            dl.host_label
-        )
+        match lang {
+            Lang::Ru => format!(
+                "{:.1}%  ·  {} / {} MB  ·  {:.1} MB/s  ·  осталось {}  ({} потоков · {})",
+                dl.pct(),
+                fmt_mb(dl.cur_bytes),
+                fmt_mb(dl.tot_bytes),
+                dl.speed_bps / (1024.0 * 1024.0),
+                dl.eta_str_lang(lang),
+                dl.streams.max(1),
+                dl.host_label
+            ),
+            Lang::En => format!(
+                "{:.1}%  ·  {} / {} MB  ·  {:.1} MB/s  ·  ETA {}  ({} streams · {})",
+                dl.pct(),
+                fmt_mb(dl.cur_bytes),
+                fmt_mb(dl.tot_bytes),
+                dl.speed_bps / (1024.0 * 1024.0),
+                dl.eta_str_lang(lang),
+                dl.streams.max(1),
+                dl.host_label
+            ),
+        }
     } else {
-        format!("Подключение к самому быстрому зеркалу ({})...", dl.host_label)
+        match lang {
+            Lang::Ru => format!("Подключение к самому быстрому зеркалу ({})...", dl.host_label),
+            Lang::En => format!("Connecting to fastest mirror ({})...", dl.host_label),
+        }
     };
-    canvas.put_text_centered(x0 + 3, mw - 6, r, &dl_meta, th.muted, Some(th.panel), false);
+    canvas.put_text_centered(x0 + 3, mw.saturating_sub(6), r, &dl_meta, th.muted, Some(th.panel), false);
     r += 2;
 
-    // Clear calm explanation block (properly wrapped so never clips!)
-    let info_lines = [
-        "Пока файлы скачиваются, вы можете поиграть в одну из 37 игр SRV Arcade прямо в терминале.",
-        "Как только загрузка закончится — мы сразу покажем яркое уведомление и подадим звук,",
-        "но НЕ выкинем вас из игры: вы сами решите, когда перейти к запуску SRV!",
-    ];
+    let info_lines: [&str; 3] = match lang {
+        Lang::Ru => [
+            "Пока файлы скачиваются, вы можете поиграть в одну из 37 игр SRV Arcade прямо в терминале.",
+            "Как только загрузка закончится — мы сразу покажем яркое уведомление и подадим звук,",
+            "но НЕ выкинем вас из игры: вы сами решите, когда перейти к запуску SRV!",
+        ],
+        Lang::En => [
+            "While binaries download, play any of 37 native 3D ASCII games in SRV Arcade right here.",
+            "As soon as the download completes & passes SHA-256, we will show an alert and chime,",
+            "without interrupting your game — you decide when to finish setup!",
+        ],
+    };
     for line in &info_lines {
         for wl in wrap_ru(line, mw.saturating_sub(8)) {
             if r + 10 < y0 + mh {
-                canvas.put_text_centered(x0 + 3, mw - 6, r, &wl, th.text, Some(th.panel), false);
+                canvas.put_text_centered(x0 + 3, mw.saturating_sub(6), r, &wl, th.text, Some(th.panel), false);
                 r += 1;
             }
         }
     }
     r += 1;
 
-    // 3 big interactive choice buttons (single-width crisp icons!)
     let options: [(&str, &str, &str, Rgb); 3] = [
         (
             "1",
-            "▶  Открыть каталог игр SRV Arcade (37 игр)",
-            "Крупные карточки с пиксель-иконками, живым превью и описанием",
+            tr(lang, "▶  Открыть каталог игр SRV Arcade (37 игр)", "▶  Open SRV Arcade Catalog (37 games)"),
+            tr(lang, "Живое 3D ASCII превью Ronin, карточки и описания", "Live 3D ASCII Ronin preview, cards & controls"),
             th.accent,
         ),
         (
             "2",
-            "★  Запустить случайную хитовую игру прямо сейчас",
-            "Мгновенный старт за 0 мс — сменить игру клавишей [Tab]",
+            tr(lang, "★  Запустить случайную хитовую игру прямо сейчас", "★  Launch a random hit game right now"),
+            tr(lang, "Мгновенный старт за 0 мс — сменить игру клавишей [Tab]", "Instant 0ms launch — switch games with [Tab]"),
             th.gold,
         ),
         (
             "3",
-            "▤  Просто следить за прогрессом загрузки",
-            "Спокойный экран загрузки (в игры можно зайти по [Tab])",
+            tr(lang, "▤  Просто следить за прогрессом загрузки", "▤  Watch download progress only"),
+            tr(lang, "Спокойный экран загрузки (в игры можно зайти по [Tab])", "Calm progress screen (press [Tab] anytime for games)"),
             th.muted,
         ),
     ];
@@ -599,7 +760,7 @@ pub fn render_step2_dialog(
         }
         let active = idx == sel;
         let bx = x0 + 4;
-        let bw = mw - 8;
+        let bw = mw.saturating_sub(8);
         let bbg = if active { lerp_rgb(th.bg2, *acc, 0.16) } else { th.bg2 };
         if active {
             canvas.draw_focus_panel(bx, r, bw, 3, bbg, *acc);
@@ -607,7 +768,15 @@ pub fn render_step2_dialog(
             canvas.draw_panel(bx, r, bw, 3, bbg, th.border, None, false);
         }
         canvas.put_pill(bx + 2, r + 1, num, th.bg, if active { *acc } else { th.border }, true);
-        canvas.put_text_clipped(bx + 7, r + 1, bw - 9, label, if active { th.text } else { th.muted }, Some(bbg), active);
+        canvas.put_text_clipped(
+            bx + 7,
+            r + 1,
+            bw.saturating_sub(9),
+            label,
+            if active { th.text } else { th.muted },
+            Some(bbg),
+            active,
+        );
         if active && bw > 64 {
             let d_x = (bx + bw).saturating_sub(desc.chars().count().min(36) + 3);
             if d_x > bx + 7 + label.chars().count() + 2 {
@@ -622,9 +791,17 @@ pub fn render_step2_dialog(
 
     canvas.fill_cell_rect(0, h - 1, w, 1, th.panel);
     let foot = if dl.done {
-        "[↑/↓ / 1-3] Выбор  ·  [Enter] Далее  ·  [F2] Сразу перейти к установке SRV!"
+        tr(
+            lang,
+            "[↑/↓ / 1-3] Выбор  ·  [Enter] Далее  ·  [F2] Установить SRV!  ·  [L] RU/EN",
+            "[↑/↓ / 1-3] Select  ·  [Enter] Continue  ·  [F2] Install SRV!  ·  [L] RU/EN",
+        )
     } else {
-        "[↑/↓ / 1-3] Выбор  ·  [Enter / Space] Продолжить  ·  [T] Тема  ·  [M] Звук"
+        tr(
+            lang,
+            "[↑/↓ / 1-3] Выбор  ·  [Enter / Space] Продолжить  ·  [L] RU/EN  ·  [T] Тема  ·  [M] Звук",
+            "[↑/↓ / 1-3] Select  ·  [Enter / Space] Continue  ·  [L] RU/EN  ·  [T] Theme  ·  [M] SFX",
+        )
     };
     canvas.put_text_centered(0, w, h - 1, foot, th.muted, Some(th.panel), false);
 }
@@ -643,19 +820,21 @@ pub fn browser_layout(w: usize, cat_idx: usize) -> (Vec<&'static GameMeta>, usiz
     (filtered, grid_cols)
 }
 
-/// STEP 3A: Completely Redesigned Full-Screen SRV Arcade Game Catalog Browser!
-/// Solves every issue in `/tmp/clip_1796177574_4148773568.png`:
-/// - Left ~58%: Spacious 2-column visual Game Cards with unique 12×8 pixel-art icons + genre badges
-/// - Right ~42% (never capped at 46!): Live animated hero preview + BigFont title + large clear Russian description + keycaps!
+/// STEP 3A: Full-Screen SRV Arcade 3D ASCII Game Catalog Browser with live animated `RoninDiorama` hero!
+#[allow(clippy::too_many_arguments)]
 pub fn render_game_browser(
     canvas: &mut PixelCanvas,
     th: &Theme,
+    ronin: &RoninDiorama,
+    scene: &mut AsciiScene,
+    scratch: &mut Vec<EncodedCell>,
     cat_idx: usize,
     sel: usize,
     scroll_row: usize,
     active_slug: Option<&str>,
     dl: &DlSummary,
     sfx_on: bool,
+    lang: Lang,
     t: f32,
 ) -> (Vec<&'static GameMeta>, usize, usize, usize) {
     let w = canvas.w;
@@ -672,11 +851,21 @@ pub fn render_game_browser(
 
     // --- ROW 0: Top Brand + Live Download Pill ---
     canvas.fill_cell_rect(0, 0, w, 1, th.panel);
-    let left_hdr = format!(" ◈ SRV ARCADE  ·  {} ИГР  ·  {} ", GAMES.len(), th.name);
+    let left_hdr = format!(
+        " ◈ SRV ARCADE  ·  {} {}  ·  {} ",
+        GAMES.len(),
+        tr(lang, "ИГР", "GAMES"),
+        th.name
+    );
     canvas.put_text(1, 0, &left_hdr, th.accent, Some(th.panel), true);
-    let dl_pill = dl.compact_pill(t);
+    let dl_pill = dl.compact_pill_lang(t, lang);
     let dl_col = if dl.done { th.good } else { th.accent2 };
-    let r_extra = format!(" [T] Тема · [M] {} ", if sfx_on { "Звук" } else { "Тихо" });
+    let r_extra = format!(
+        " [L] {} · [T] {} · [M] {} ",
+        lang.label(),
+        tr(lang, "Тема", "Theme"),
+        if sfx_on { tr(lang, "Звук", "SFX") } else { tr(lang, "Тихо", "Mute") }
+    );
     let dl_x = w.saturating_sub(dl_pill.chars().count() + r_extra.chars().count() + 4);
     canvas.put_pill(dl_x, 0, &dl_pill, th.bg, dl_col, true);
     canvas.put_text(
@@ -697,7 +886,7 @@ pub fn render_game_browser(
         } else {
             GAMES.iter().filter(|g| g.category == c).count()
         };
-        let tok = format!("[{}] {} ({})", ci + 1, c.label(), cnt);
+        let tok = format!("[{}] {} ({})", ci + 1, c.label_lang(lang), cnt);
         if tx + tok.chars().count() + 3 >= w {
             break;
         }
@@ -715,14 +904,13 @@ pub fn render_game_browser(
         canvas.put_char(c, 2, '─', th.border, Some(th.bg), false);
     }
 
-    // --- BODY SPLIT: Full-Screen Proportional 56% Left Cards / 44% Right Showcase ---
+    // --- BODY SPLIT: Full-Screen Proportional 58% Left Cards / 42% Right 3D ASCII Showcase ---
     let body_top = 3usize;
     let body_h = h.saturating_sub(body_top + 2);
     let show_right = w >= 104;
     let right_w = if show_right { ((w as f32) * 0.42).round() as usize } else { 0 };
     let left_w = if show_right { w - right_w - 1 } else { w };
 
-    // Determine card grid dimensions inside left pane
     let grid_cols: usize = if left_w >= 88 { 2 } else { 1 };
     let card_h: usize = if body_h >= 24 { 6 } else { 4 };
     let vis_rows = (body_h / card_h).max(1);
@@ -766,15 +954,29 @@ pub fn render_game_browser(
             if active {
                 canvas.draw_focus_panel(cx, cy, card_w, ch, card_bg, th.accent);
             } else {
-                canvas.draw_panel(cx, cy, card_w, ch, card_bg, if is_playing { th.good } else { th.border }, None, false);
+                canvas.draw_panel(
+                    cx,
+                    cy,
+                    card_w,
+                    ch,
+                    card_bg,
+                    if is_playing { th.good } else { th.border },
+                    None,
+                    false,
+                );
             }
 
-            // Left side of card: Crisp unique 12×8 pixel-art icon!
             let icon_area_w = if ch >= 5 && card_w >= 34 { 14 } else { 0 };
             if icon_area_w > 0 {
                 let icx = (cx + 7) as i32;
                 let icy = ((cy + ch / 2) * 2 + 1) as i32;
-                canvas.fill_rect_px(cx as i32 + 1, (cy as i32 + 1) * 2, 13, (ch as i32 - 2) * 2, lerp_rgb(th.bg, card_bg, 0.45));
+                canvas.fill_rect_px(
+                    cx as i32 + 1,
+                    (cy as i32 + 1) * 2,
+                    13,
+                    (ch as i32 - 2) * 2,
+                    lerp_rgb(th.bg, card_bg, 0.45),
+                );
                 blit_sprite_centered(
                     canvas,
                     meta.icon_pixels,
@@ -792,7 +994,7 @@ pub fn render_game_browser(
             let tx0 = cx + 2 + icon_area_w;
             let tw = (cx + card_w - 2).saturating_sub(tx0);
             if tw >= 10 {
-                // Title + playing indicator
+                let badge = game_badge(meta, lang);
                 let title_str = if is_playing {
                     format!("★ {}", meta.title)
                 } else {
@@ -801,22 +1003,20 @@ pub fn render_game_browser(
                 canvas.put_text_clipped(
                     tx0,
                     cy + 1,
-                    tw.saturating_sub(meta.badge.chars().count() + 3),
+                    tw.saturating_sub(badge.chars().count() + 3),
                     &title_str,
                     if active { th.gold } else { th.text },
                     Some(card_bg),
                     true,
                 );
-                // Category / Style badge pill on top-right of card
-                let b_len = meta.badge.chars().count() + 2;
+                let b_len = badge.chars().count() + 2;
                 if tw > b_len + 8 {
                     let bx = (cx + card_w - 2).saturating_sub(b_len);
-                    canvas.put_pill(bx, cy + 1, meta.badge, th.bg, cat_col, true);
+                    canvas.put_pill(bx, cy + 1, badge, th.bg, cat_col, true);
                 }
 
-                // Clean wrapped 1-2 line hook underneath title
                 if ch >= 5 {
-                    let wrapped = wrap_ru(meta.short_hook, tw);
+                    let wrapped = wrap_ru(game_hook(meta, lang), tw);
                     for (li, wline) in wrapped.iter().take(2).enumerate() {
                         canvas.put_text_clipped(
                             tx0,
@@ -841,11 +1041,18 @@ pub fn render_game_browser(
         let thumb_y = body_top + ((scroll_row as f32 / max_sc) * (body_h.saturating_sub(thumb_h)) as f32).round() as usize;
         for r in body_top..(body_top + body_h) {
             let is_t = r >= thumb_y && r < thumb_y + thumb_h;
-            canvas.put_char(sb_x, r, if is_t { '┃' } else { '│' }, if is_t { th.accent } else { th.border }, Some(th.bg), is_t);
+            canvas.put_char(
+                sb_x,
+                r,
+                if is_t { '┃' } else { '│' },
+                if is_t { th.accent } else { th.border },
+                Some(th.bg),
+                is_t,
+            );
         }
     }
 
-    // --- RIGHT PANE: RICH INTERACTIVE GAME SHOWCASE ---
+    // --- RIGHT PANE: LIVE 3D ASCII RONIN DIORAMA + BILINGUAL SHOWCASE ---
     if show_right {
         let rx0 = left_w;
         for r in body_top..(body_top + body_h) {
@@ -859,25 +1066,39 @@ pub fn render_game_browser(
         let pad_x = px0 + 3;
         let inner_w = pw.saturating_sub(6);
 
-        // 1. Live Animated Hero Key-Art Preview Box!
-        let hero_h_cells = (body_h as f32 * 0.34).round().clamp(8.0, 17.0) as usize;
-        let hero_x0 = pad_x as i32;
-        let hero_y0 = ((body_top + 1) * 2) as i32;
-        let hero_pw = inner_w as i32;
-        let hero_ph = (hero_h_cells * 2) as i32;
-        render_hero_preview(canvas, meta.slug, hero_x0, hero_y0, hero_pw, hero_ph, t, th);
+        // 1. Live Animated 3D ASCII Ronin Courtyard Diorama Hero Viewport!
+        let hero_h_cells = (body_h as f32 * 0.36).round().clamp(9.0, 19.0) as usize;
+        let hero_y = body_top + 1;
+        if inner_w >= 8 && hero_h_cells >= 4 {
+            let hero_hdr = tr(lang, "3D ASCII · RONIN · [+/-] Зум", "3D ASCII · RONIN · [+/-] Zoom");
+            canvas.draw_panel(
+                pad_x,
+                hero_y,
+                inner_w,
+                hero_h_cells,
+                th.bg,
+                th.border,
+                Some((hero_hdr, th.accent)),
+                false,
+            );
+            let vw = inner_w.saturating_sub(2);
+            let vh = hero_h_cells.saturating_sub(2);
+            scene.begin_frame(vw as f32 * 9.0, vh as f32 * 18.0, th.bg);
+            ronin.render(scene, *th);
+            scene.finalize();
+            blit_scene_to_canvas(canvas, scene, pad_x + 1, hero_y + 1, vw, vh, None, scratch);
+        }
 
         let mut r = body_top + 2 + hero_h_cells;
 
-        // 2. Sculpted BigFont Title (if room) + Genre Badge
+        // 2. Sculpted BigFont Title + Genre Badge
         if r + 5 < body_top + body_h && inner_w >= 34 {
-            let sc_x = if inner_w >= 72 && meta.title.chars().count() <= 14 { 1 } else { 1 };
             draw_big_centered(
                 canvas,
                 (pad_x + inner_w / 2) as i32,
                 (r * 2) as i32,
                 meta.title,
-                sc_x,
+                1,
                 1,
                 th.gold,
                 th.accent,
@@ -885,23 +1106,38 @@ pub fn render_game_browser(
             );
             r += 4;
         } else {
-            canvas.put_text_clipped(pad_x, r, inner_w, &meta.title.to_uppercase(), th.gold, Some(th.bg2), true);
+            canvas.put_text_clipped(
+                pad_x,
+                r,
+                inner_w,
+                &meta.title.to_uppercase(),
+                th.gold,
+                Some(th.bg2),
+                true,
+            );
             r += 1;
         }
 
-        // Pills strip: Category + Style + Native 60 FPS
+        // Pills strip: Category + Style + 3D ASCII 60 FPS
         let mut bx = pad_x;
-        let u1 = canvas.put_pill(bx, r, meta.category.label(), th.bg, meta.category.badge_rgb(), true);
+        let u1 = canvas.put_pill(
+            bx,
+            r,
+            meta.category.label_lang(lang),
+            th.bg,
+            meta.category.badge_rgb(),
+            true,
+        );
         bx += u1 + 1;
-        let u2 = canvas.put_pill(bx, r, meta.badge, th.text, th.panel, true);
+        let u2 = canvas.put_pill(bx, r, game_badge(meta, lang), th.text, th.panel, true);
         bx += u2 + 1;
         if bx + 18 < px0 + pw {
-            canvas.put_pill(bx, r, "RUST · 60 FPS · 0мс", th.good, th.panel, false);
+            canvas.put_pill(bx, r, "3D ASCII · 60 FPS", th.good, th.panel, false);
         }
         r += 2;
 
-        // 3. LARGE, CLEAR, MULTI-PARAGRAPH RUSSIAN DESCRIPTION
-        for para in meta.long_desc {
+        // 3. Multi-paragraph localized description
+        for para in game_long_desc(meta, lang) {
             let lines = wrap_ru(para, inner_w);
             for ln in lines {
                 if r + 7 >= body_top + body_h {
@@ -916,7 +1152,8 @@ pub fn render_game_browser(
         }
 
         // 4. Dedicated Keycap Controls Card
-        let ctrl_box_h = (meta.controls.len() + 2).min(6);
+        let ctrls = game_controls(meta, lang);
+        let ctrl_box_h = (ctrls.len() + 2).min(6);
         let ctrl_top = (body_top + body_h).saturating_sub(ctrl_box_h + 4);
         if ctrl_top > r && ctrl_box_h >= 3 {
             canvas.draw_panel(
@@ -926,10 +1163,10 @@ pub fn render_game_browser(
                 ctrl_box_h,
                 th.panel,
                 th.border,
-                Some(("УПРАВЛЕНИЕ В ИГРЕ", th.accent2)),
+                Some((tr(lang, "УПРАВЛЕНИЕ В ИГРЕ", "GAME CONTROLS"), th.accent2)),
                 false,
             );
-            for (ci, (k, desc)) in meta.controls.iter().take(ctrl_box_h - 2).enumerate() {
+            for (ci, (k, desc)) in ctrls.iter().take(ctrl_box_h - 2).enumerate() {
                 let cr = ctrl_top + 1 + ci;
                 let u = canvas.put_pill(pad_x + 2, cr, k, th.bg, th.accent2, true);
                 canvas.put_text_clipped(
@@ -944,30 +1181,49 @@ pub fn render_game_browser(
             }
         }
 
-        // 5. Big Glowing Launch CTA at bottom of Showcase
+        // 5. Glowing Launch CTA at bottom of Showcase
         let cta_r = (body_top + body_h).saturating_sub(2);
         let pulse = 0.5 + 0.5 * (t * 4.2).sin();
         let cta_bg = lerp_rgb(th.good, th.gold, pulse * 0.25);
-        let cta_txt = format!("   ▶   ИГРАТЬ: {}   [Enter]   ", meta.title);
+        let cta_txt = format!(
+            "   ▶   {}: {}   [Enter]   ",
+            tr(lang, "ИГРАТЬ", "PLAY"),
+            meta.title
+        );
         let cx = pad_x + inner_w.saturating_sub(cta_txt.chars().count() + 2) / 2;
         canvas.put_pill(cx, cta_r, &cta_txt, th.bg, cta_bg, true);
     }
 
     // --- BOTTOM BAR ---
     canvas.fill_cell_rect(0, h - 1, w, 1, th.panel);
-    let foot_l = format!(
-        " [←→↑↓ / WASD] Выбор ({}/{})  ·  [1-6] Категории  ·  [Enter] Играть  ·  [R] Случайная игра ",
-        sel + 1,
-        total
-    );
-    let foot_r = if active_slug.is_some() {
-        " [Tab / Esc] Вернуться в игру "
-    } else if dl.done {
-        " [F2] Установить SRV · [Esc] Прогресс "
-    } else {
-        " [Esc] Экран загрузки "
+    let foot_l = match lang {
+        Lang::Ru => format!(
+            " [←→↑↓ / WASD] Выбор ({}/{})  ·  [1-6] Категории  ·  [L] RU/EN  ·  [+/-] Зум  ·  [R] Случайная ",
+            sel + 1,
+            total
+        ),
+        Lang::En => format!(
+            " [←→↑↓ / WASD] Select ({}/{})  ·  [1-6] Categories  ·  [L] RU/EN  ·  [+/-] Zoom  ·  [R] Random ",
+            sel + 1,
+            total
+        ),
     };
-    canvas.put_text_clipped(1, h - 1, w.saturating_sub(foot_r.chars().count() + 2), &foot_l, th.muted, Some(th.panel), false);
+    let foot_r = if active_slug.is_some() {
+        tr(lang, " [Tab / Esc] Вернуться в игру ", " [Tab / Esc] Resume Game ")
+    } else if dl.done {
+        tr(lang, " [F2] Установить SRV · [Esc] Прогресс ", " [F2] Install SRV · [Esc] Progress ")
+    } else {
+        tr(lang, " [Esc] Экран загрузки ", " [Esc] Download Screen ")
+    };
+    canvas.put_text_clipped(
+        1,
+        h - 1,
+        w.saturating_sub(foot_r.chars().count() + 2),
+        &foot_l,
+        th.muted,
+        Some(th.panel),
+        false,
+    );
     canvas.put_text(
         w.saturating_sub(foot_r.chars().count() + 1),
         h - 1,
@@ -981,55 +1237,113 @@ pub fn render_game_browser(
 }
 
 /// Non-blocking, unmissable floating Download Completion Notification Toast!
-/// Renders cleanly near top-center over ANY screen (game, catalog, dialog, pause) without blocking keys.
-pub fn overlay_completion_toast(canvas: &mut PixelCanvas, th: &Theme, dl: &DlSummary, toast_age_s: f32) {
+/// Returns the drawn `(x0, y0, w, h)` rect when visible so callers can also composite onto 3D ASCII frames.
+pub fn overlay_completion_toast(
+    canvas: &mut PixelCanvas,
+    th: &Theme,
+    dl: &DlSummary,
+    lang: Lang,
+    toast_age_s: f32,
+) -> Option<(usize, usize, usize, usize)> {
     if toast_age_s < 0.0 || toast_age_s > 8.0 || !dl.done || !dl.fatal.is_empty() {
-        return;
+        return None;
     }
-    let mw = canvas.w.saturating_sub(8).clamp(52, 78);
-    let mh = 5usize;
+    let mw = canvas.w.saturating_sub(8).clamp(52.min(canvas.w), 78);
+    let mh = 5usize.min(canvas.h);
     let x0 = (canvas.w.saturating_sub(mw)) / 2;
-    let y0 = if toast_age_s < 0.25 {
-        1
-    } else {
-        2
-    };
+    let y0 = if toast_age_s < 0.25 { 1 } else { 2 }.min(canvas.h.saturating_sub(mh));
     let pulse = 0.5 + 0.5 * (toast_age_s * 6.0).sin();
     let bdr = lerp_rgb(th.good, th.gold, pulse * 0.45);
     let bg = lerp_rgb(th.bg, th.good, 0.16);
 
     canvas.draw_panel(x0, y0, mw, mh, bg, bdr, None, true);
     let ver = if dl.version.is_empty() { "SRV".into() } else { format!("SRV v{}", dl.version) };
-    let line1 = format!(
-        "✓  ЗАГРУЗКА {} ЗАВЕРШЕНА!  ({} MB · {:.1}с · SHA-256 OK)",
-        ver,
-        fmt_mb(dl.tot_bytes),
-        dl.elapsed_s
+    let line1 = match lang {
+        Lang::Ru => format!(
+            "✓  ЗАГРУЗКА {} ЗАВЕРШЕНА!  ({} MB · {:.1}с · SHA-256 OK)",
+            ver,
+            fmt_mb(dl.tot_bytes),
+            dl.elapsed_s
+        ),
+        Lang::En => format!(
+            "✓  {} DOWNLOAD COMPLETE!  ({} MB · {:.1}s · SHA-256 OK)",
+            ver,
+            fmt_mb(dl.tot_bytes),
+            dl.elapsed_s
+        ),
+    };
+    let line2 = tr(
+        lang,
+        "Доигрывай спокойно — нажми [F2] или [Ctrl+G] чтобы перейти к установке!",
+        "Keep playing — press [F2] or [Ctrl+G] whenever you're ready to install!",
     );
-    let line2 = "Доигрывай спокойно — нажми [F2] или [Ctrl+G] чтобы перейти к установке!";
-    canvas.put_text_centered(x0 + 2, mw - 4, y0 + 1, &line1, th.gold, Some(bg), true);
-    canvas.put_text_centered(x0 + 2, mw - 4, y0 + 3, line2, th.text, Some(bg), false);
+    canvas.put_text_centered(x0 + 2, mw.saturating_sub(4), y0 + 1, &line1, th.gold, Some(bg), true);
+    canvas.put_text_centered(x0 + 2, mw.saturating_sub(4), y0 + 3, line2, th.text, Some(bg), false);
+    Some((x0, y0, mw, mh))
 }
 
-/// Clean Centered Pause Modal over active gameplay.
-pub fn overlay_pause_modal(canvas: &mut PixelCanvas, th: &Theme, sel: usize, dl_done: bool) {
-    let mw = canvas.w.saturating_sub(8).clamp(46, 66);
-    let mh = 15usize.min(canvas.h.saturating_sub(4));
+/// Clean Centered Pause Modal over active gameplay. Returns `(x0, y0, w, h)` for cell compositing.
+pub fn overlay_pause_modal(
+    canvas: &mut PixelCanvas,
+    th: &Theme,
+    sel: usize,
+    dl_done: bool,
+    lang: Lang,
+) -> (usize, usize, usize, usize) {
+    let mw = canvas.w.saturating_sub(8).clamp(46.min(canvas.w), 66);
+    let mh = 15usize.min(canvas.h.saturating_sub(4).max(6));
     let x0 = (canvas.w.saturating_sub(mw)) / 2;
     let y0 = (canvas.h.saturating_sub(mh)) / 2;
     let bg = lerp_rgb(th.bg, th.panel, 0.96);
 
-    let title = if dl_done { "✓ SRV ГОТОВ · ПАУЗА" } else { "◈ ПАУЗА · SRV ARCADE" };
-    canvas.draw_panel(x0, y0, mw, mh, bg, if dl_done { th.good } else { th.accent }, Some((title, if dl_done { th.good } else { th.gold })), false);
+    let title = if dl_done {
+        tr(lang, "✓ SRV ГОТОВ · ПАУЗА", "✓ SRV READY · PAUSED")
+    } else {
+        tr(lang, "◈ ПАУЗА · SRV ARCADE", "◈ PAUSED · SRV ARCADE")
+    };
+    canvas.draw_panel(
+        x0,
+        y0,
+        mw,
+        mh,
+        bg,
+        if dl_done { th.good } else { th.accent },
+        Some((title, if dl_done { th.good } else { th.gold })),
+        false,
+    );
 
-    let theme_lbl = format!("◐  Сменить цветовую тему ({})", th.name);
+    let theme_lbl = format!(
+        "◐  {} ({})",
+        tr(lang, "Сменить цветовую тему", "Switch color theme"),
+        th.name
+    );
     let opts: [(&str, &str, Rgb); 4] = [
-        ("▶  Продолжить игру", "Вернуться прямо туда, где остановился", th.accent),
-        ("◈  Выбрать другую игру (37 игр)", "Открыть каталог SRV Arcade (мгновенно)", th.accent2),
-        (&theme_lbl, "Спокойные палитры без нагрузки на глаза", th.gold),
         (
-            if dl_done { "✓  Перейти к установке SRV" } else { "▤  Смотреть прогресс загрузки" },
-            if dl_done { "Выбрать тему SRV Desktop и запустить!" } else { "Вернуться в игры можно клавишей [Tab]" },
+            tr(lang, "▶  Продолжить игру", "▶  Resume game"),
+            tr(lang, "Вернуться прямо туда, где остановился", "Jump right back where you left off"),
+            th.accent,
+        ),
+        (
+            tr(lang, "◈  Выбрать другую игру (37 игр)", "◈  Pick another game (37 games)"),
+            tr(lang, "Открыть каталог SRV Arcade (мгновенно)", "Open the SRV Arcade catalog instantly"),
+            th.accent2,
+        ),
+        (
+            &theme_lbl,
+            tr(lang, "Ночные 3D ASCII палитры без нагрузки на глаза", "Nocturnal 3D ASCII palettes easy on the eyes"),
+            th.gold,
+        ),
+        (
+            if dl_done {
+                tr(lang, "✓  Перейти к установке SRV", "✓  Proceed to SRV Setup")
+            } else {
+                tr(lang, "▤  Смотреть прогресс загрузки", "▤  View download progress")
+            },
+            if dl_done {
+                tr(lang, "Выбрать тему SRV Desktop и запустить!", "Pick SRV Desktop theme and launch!")
+            } else {
+                tr(lang, "Вернуться в игры можно клавишей [Tab]", "Return to games anytime with [Tab]")
+            },
             if dl_done { th.good } else { th.muted },
         ),
     ];
@@ -1041,50 +1355,97 @@ pub fn overlay_pause_modal(canvas: &mut PixelCanvas, th: &Theme, sel: usize, dl_
         }
         let act = i == sel;
         let row_bg = if act { lerp_rgb(bg, *col, 0.16) } else { bg };
-        canvas.fill_cell_rect(x0 + 2, r, mw - 4, 2, row_bg);
+        canvas.fill_cell_rect(x0 + 2, r, mw.saturating_sub(4), 2, row_bg);
         let ptr = if act { "▸ " } else { "  " };
-        canvas.put_text_clipped(x0 + 3, r, mw - 6, &format!("{}{}", ptr, lbl), if act { *col } else { th.text }, Some(row_bg), act);
-        canvas.put_text_clipped(x0 + 5, r + 1, mw - 8, desc, th.muted, Some(row_bg), false);
+        canvas.put_text_clipped(
+            x0 + 3,
+            r,
+            mw.saturating_sub(6),
+            &format!("{}{}", ptr, lbl),
+            if act { *col } else { th.text },
+            Some(row_bg),
+            act,
+        );
+        canvas.put_text_clipped(x0 + 5, r + 1, mw.saturating_sub(8), desc, th.muted, Some(row_bg), false);
     }
 
     canvas.put_text_centered(
         x0 + 2,
-        mw - 4,
+        mw.saturating_sub(4),
         y0 + mh - 2,
-        "[↑/↓] Выбор · [Enter] Ок · [Esc] Вернуться в игру",
+        tr(
+            lang,
+            "[↑/↓] Выбор · [Enter] Ок · [L] RU/EN · [Esc] В игру",
+            "[↑/↓] Select · [Enter] OK · [L] RU/EN · [Esc] Resume",
+        ),
         th.muted,
         Some(bg),
         false,
     );
+    (x0, y0, mw, mh)
 }
 
-/// Clean Full-Screen Download Progress Dashboard (when user chooses "Просто смотреть прогресс").
-pub fn render_download_dashboard(canvas: &mut PixelCanvas, th: &Theme, dl: &DlSummary, t: f32) {
+/// Clean Full-Screen Download Progress Dashboard.
+pub fn render_download_dashboard(
+    canvas: &mut PixelCanvas,
+    th: &Theme,
+    dl: &DlSummary,
+    lang: Lang,
+    t: f32,
+) {
     draw_ambient_bg(canvas, th, t);
     let w = canvas.w;
     let h = canvas.h;
     canvas.fill_cell_rect(0, 0, w, 1, th.panel);
-    canvas.put_text(2, 0, "◈ SRV INSTALLER · ПРОГРЕСС ЗАГРУЗКИ", th.accent, Some(th.panel), true);
+    canvas.put_text(
+        2,
+        0,
+        tr(lang, "◈ SRV INSTALLER · ПРОГРЕСС ЗАГРУЗКИ", "◈ SRV INSTALLER · DOWNLOAD PROGRESS"),
+        th.accent,
+        Some(th.panel),
+        true,
+    );
 
-    let mw = w.saturating_sub(8).clamp(52, 92);
-    let mh = (12 + dl.item_rows.len() * 3).min(h.saturating_sub(6));
+    let mw = w.saturating_sub(8).clamp(52.min(w), 92);
+    let mh = (12 + dl.item_rows.len() * 3).min(h.saturating_sub(6).max(8));
     let x0 = (w.saturating_sub(mw)) / 2;
     let y0 = (h.saturating_sub(mh)) / 2;
 
     canvas.draw_panel(x0, y0, mw, mh, th.panel, if dl.done { th.good } else { th.accent }, None, false);
     let ver = if dl.version.is_empty() { "latest".into() } else { format!("v{}", dl.version) };
-    let head = format!("Загрузка SRV {} · {} ({} потоков)", ver, dl.host_label, dl.streams.max(1));
-    canvas.put_text_centered(x0 + 2, mw - 4, y0 + 2, &head, th.gold, Some(th.panel), true);
+    let head = match lang {
+        Lang::Ru => format!("Загрузка SRV {} · {} ({} потоков)", ver, dl.host_label, dl.streams.max(1)),
+        Lang::En => format!("Downloading SRV {} · {} ({} streams)", ver, dl.host_label, dl.streams.max(1)),
+    };
+    canvas.put_text_centered(x0 + 2, mw.saturating_sub(4), y0 + 2, &head, th.gold, Some(th.panel), true);
 
     let mut r = y0 + 4;
     if dl.item_rows.is_empty() {
-        canvas.put_text_centered(x0 + 2, mw - 4, r, "Поиск самого быстрого зеркала (GitHub vs Fast Mirror)...", th.text, Some(th.panel), false);
+        canvas.put_text_centered(
+            x0 + 2,
+            mw.saturating_sub(4),
+            r,
+            tr(
+                lang,
+                "Поиск самого быстрого зеркала (GitHub vs Fast Mirror)...",
+                "Finding fastest mirror (GitHub vs Fast Mirror)...",
+            ),
+            th.text,
+            Some(th.panel),
+            false,
+        );
     } else {
         for (lbl, cur, tot, verified, failed, status) in &dl.item_rows {
             if r + 3 >= y0 + mh {
                 break;
             }
-            let fr = if *verified { 1.0 } else if *tot > 0 { (*cur as f32 / *tot as f32).clamp(0.0, 0.999) } else { 0.1 };
+            let fr = if *verified {
+                1.0
+            } else if *tot > 0 {
+                (*cur as f32 / *tot as f32).clamp(0.0, 0.999)
+            } else {
+                0.1
+            };
             let pct = fr * 100.0;
             let info = format!(
                 "{:<8}  {:>5.1}%   {} / {} MB   [{}]",
@@ -1095,12 +1456,12 @@ pub fn render_download_dashboard(canvas: &mut PixelCanvas, th: &Theme, dl: &DlSu
                 status
             );
             let col = if *verified { th.good } else if *failed { th.bad } else { th.text };
-            canvas.put_text_clipped(x0 + 4, r, mw - 8, &info, col, Some(th.panel), true);
+            canvas.put_text_clipped(x0 + 4, r, mw.saturating_sub(8), &info, col, Some(th.panel), true);
             draw_bar_px(
                 canvas,
                 (x0 + 4) as i32,
                 ((r + 1) * 2) as i32,
-                (mw - 8) as i32,
+                mw.saturating_sub(8) as i32,
                 2,
                 fr,
                 if *verified { th.good } else { th.accent },
@@ -1111,15 +1472,34 @@ pub fn render_download_dashboard(canvas: &mut PixelCanvas, th: &Theme, dl: &DlSu
         }
     }
 
-    let speed_line = format!(
-        "Скорость: {:.1} MB/s  ·  Осталось: {}  ·  Нажми [Tab] чтобы поиграть в 37 игр!",
-        dl.speed_bps / (1024.0 * 1024.0),
-        dl.eta_str()
-    );
-    canvas.put_text_centered(x0 + 2, mw - 4, y0 + mh - 2, &speed_line, th.muted, Some(th.panel), false);
+    let speed_line = match lang {
+        Lang::Ru => format!(
+            "Скорость: {:.1} MB/s  ·  Осталось: {}  ·  Нажми [Tab] чтобы поиграть в 37 игр!",
+            dl.speed_bps / (1024.0 * 1024.0),
+            dl.eta_str_lang(lang)
+        ),
+        Lang::En => format!(
+            "Speed: {:.1} MB/s  ·  ETA: {}  ·  Press [Tab] to play 37 Arcade games!",
+            dl.speed_bps / (1024.0 * 1024.0),
+            dl.eta_str_lang(lang)
+        ),
+    };
+    canvas.put_text_centered(x0 + 2, mw.saturating_sub(4), y0 + mh - 2, &speed_line, th.muted, Some(th.panel), false);
 
     canvas.fill_cell_rect(0, h - 1, w, 1, th.panel);
-    canvas.put_text_centered(0, w, h - 1, "[Tab] Открыть SRV Arcade (37 игр)  ·  [T] Тема  ·  [Ctrl+C] Отмена", th.muted, Some(th.panel), false);
+    canvas.put_text_centered(
+        0,
+        w,
+        h - 1,
+        tr(
+            lang,
+            "[Tab] Открыть SRV Arcade (37 игр)  ·  [L] RU/EN  ·  [T] Тема  ·  [Ctrl+C] Отмена",
+            "[Tab] Open SRV Arcade (37 games)  ·  [L] RU/EN  ·  [T] Theme  ·  [Ctrl+C] Cancel",
+        ),
+        th.muted,
+        Some(th.panel),
+        false,
+    );
 }
 
 /// STEP 4: Full-Screen Interactive Theme Picker with Live TrueColor SRV Desktop Window Mockup!
@@ -1129,6 +1509,7 @@ pub fn render_step4_themes(
     sel: usize,
     dl: &DlSummary,
     running_pids: &[u32],
+    lang: Lang,
     t: f32,
 ) {
     draw_ambient_bg(canvas, th, t);
@@ -1136,33 +1517,57 @@ pub fn render_step4_themes(
     let h = canvas.h;
     canvas.fill_cell_rect(0, 0, w, 1, th.panel);
     let ver = if dl.version.is_empty() { "latest".into() } else { format!("v{}", dl.version) };
-    canvas.put_text(2, 0, &format!("✓ SRV {} УСТАНОВЛЕН · ВЫБОР ТЕМЫ DESKTOP", ver), th.good, Some(th.panel), true);
+    let top_title = match lang {
+        Lang::Ru => format!("✓ SRV {} УСТАНОВЛЕН · ВЫБОР ТЕМЫ DESKTOP", ver),
+        Lang::En => format!("✓ SRV {} INSTALLED · DESKTOP THEME PICKER", ver),
+    };
+    canvas.put_text(2, 0, &top_title, th.good, Some(th.panel), true);
 
     let sub = if running_pids.is_empty() {
-        format!(
-            "✓ Загрузка завершена ({} MB за {:.1}с · SHA-256 OK). Выбери тему для запуска SRV Desktop:",
-            fmt_mb(dl.tot_bytes),
-            dl.elapsed_s
-        )
+        match lang {
+            Lang::Ru => format!(
+                "✓ Загрузка завершена ({} MB за {:.1}с · SHA-256 OK). Выбери тему для запуска SRV Desktop:",
+                fmt_mb(dl.tot_bytes),
+                dl.elapsed_s
+            ),
+            Lang::En => format!(
+                "✓ Download verified ({} MB in {:.1}s · SHA-256 OK). Choose a theme to launch SRV Desktop:",
+                fmt_mb(dl.tot_bytes),
+                dl.elapsed_s
+            ),
+        }
     } else {
-        format!(
-            "! Обнаружен запущенный старый SRV Desktop (PID {}). Выбери тему — закрою старое окно и запущу {}:",
-            running_pids[0], ver
-        )
+        match lang {
+            Lang::Ru => format!(
+                "! Обнаружен запущенный старый SRV Desktop (PID {}). Выбери тему — закрою старое окно и запущу {}:",
+                running_pids[0], ver
+            ),
+            Lang::En => format!(
+                "! Running SRV Desktop detected (PID {}). Pick a theme to restart into {}:",
+                running_pids[0], ver
+            ),
+        }
     };
-    canvas.put_text_centered(2, w - 4, 2, &sub, if running_pids.is_empty() { th.good } else { th.gold }, None, true);
+    canvas.put_text_centered(
+        2,
+        w.saturating_sub(4),
+        2,
+        &sub,
+        if running_pids.is_empty() { th.good } else { th.gold },
+        None,
+        true,
+    );
 
     let list_h = DESKTOP_THEMES.len() * 3;
     let body_h = h.saturating_sub(6);
     let top = 4 + body_h.saturating_sub(list_h.max(22)) / 2;
     let split = w >= 112;
-    let left_w = if split { (w * 42 / 100).clamp(50, 84) } else { w - 4 };
+    let left_w = if split { (w * 42 / 100).clamp(50, 84) } else { w.saturating_sub(4) };
     let gap = 4usize;
     let rw = if split { (w * 42 / 100).clamp(44, 88) } else { 0 };
     let tot_w = if split { left_w + gap + rw } else { left_w };
     let lx0 = (w.saturating_sub(tot_w)) / 2;
 
-    // Left: Theme Cards
     for (i, dt) in DESKTOP_THEMES.iter().enumerate() {
         let cy = top + i * 3;
         if cy + 3 > h - 1 {
@@ -1175,57 +1580,88 @@ pub fn render_step4_themes(
         } else {
             canvas.draw_panel(lx0, cy, left_w, 3, bg, th.border, None, false);
         }
-        // Color swatch pill
         canvas.fill_rect_px((lx0 + 2) as i32, ((cy + 1) * 2) as i32, 4, 2, dt.accent);
         canvas.fill_rect_px((lx0 + 6) as i32, ((cy + 1) * 2) as i32, 3, 2, dt.bg);
-        let label = if dt.key == "skip" && !running_pids.is_empty() {
-            "Оставить старое окно"
+        let label = if dt.key == "skip" {
+            if !running_pids.is_empty() {
+                tr(lang, "Оставить старое окно", "Keep current window")
+            } else {
+                tr(lang, dt.name, "Keep current theme")
+            }
         } else {
             dt.name
         };
         canvas.put_text_clipped(lx0 + 11, cy + 1, 22, label, if act { th.text } else { th.muted }, Some(bg), act);
         if left_w > 38 {
-            canvas.put_text_clipped(lx0 + 34, cy + 1, left_w.saturating_sub(36), dt.desc, th.muted, Some(bg), false);
+            canvas.put_text_clipped(
+                lx0 + 34,
+                cy + 1,
+                left_w.saturating_sub(36),
+                dt.desc_lang(lang),
+                th.muted,
+                Some(bg),
+                false,
+            );
         }
     }
 
-    // Right: Live Miniature SRV Desktop GPU Window Mockup!
     if split {
         let dt = &DESKTOP_THEMES[sel.min(DESKTOP_THEMES.len() - 1)];
         let rx0 = lx0 + left_w + gap;
         let rh = list_h.min(h.saturating_sub(top + 2));
         if rw >= 36 && rh >= 14 {
-            canvas.draw_panel(rx0, top, rw, rh, dt.bg, dt.accent, Some((&format!("ПРЕВЬЮ: {}", dt.name), dt.accent)), false);
-            // Titlebar dots
+            let preview_lbl = format!("{}: {}", tr(lang, "ПРЕВЬЮ", "PREVIEW"), dt.name);
+            canvas.draw_panel(rx0, top, rw, rh, dt.bg, dt.accent, Some((&preview_lbl, dt.accent)), false);
             canvas.put_text(rx0 + 2, top + 1, "● ● ●   SRV Desktop · main.rs · Agent", dt.accent, Some(dt.sidebar), true);
             canvas.fill_cell_rect(rx0 + 1, top + 2, 16.min(rw / 3), rh - 4, dt.sidebar);
-            let files = ["▾ srv/", "  ▸ cmd/", "  ▸ desktop/", "  ▸ installer/", "    main.rs", "    canvas.rs"];
+            let files = ["▾ srv/", "  ▸ arcade/", "  ▸ desktop/", "  ▸ installer/", "    main.rs", "    scene.rs"];
             for (fi, f) in files.iter().enumerate() {
                 if top + 3 + fi < top + rh - 2 {
-                    canvas.put_text_clipped(rx0 + 2, top + 3 + fi, 14, f, if fi == 4 { dt.accent } else { rgb(170, 174, 184) }, Some(dt.sidebar), fi == 4);
+                    canvas.put_text_clipped(
+                        rx0 + 2,
+                        top + 3 + fi,
+                        14,
+                        f,
+                        if fi == 4 { dt.accent } else { rgb(170, 174, 184) },
+                        Some(dt.sidebar),
+                        fi == 4,
+                    );
                 }
             }
             let ed_x = rx0 + 18;
             let ed_w = (rx0 + rw - 2).saturating_sub(ed_x);
             let code_lines = [
-                "pub fn render_frame(&mut self) {",
-                "    canvas.clear(theme.bg);",
-                "    self.draw_stage(canvas);",
-                "    self.draw_buttons(canvas);",
+                "pub fn render_scene(&self, s: &mut AsciiScene) {",
+                "    s.begin_frame(w, h, theme.bg);",
+                "    self.draw_world_3d(s);",
+                "    s.finalize();",
                 "}",
                 "",
-                "❯ cargo build --release --musl",
-                "  ✓ Finished in 1.8s (60 FPS)",
+                "❯ cargo build --release --locked",
+                "  ✓ Finished in 1.8s (3D ASCII · 60 FPS)",
             ];
             for (ci, cl) in code_lines.iter().enumerate() {
                 if top + 3 + ci < top + rh - 2 {
-                    let col = if cl.starts_with('❯') { dt.accent } else if cl.contains('✓') { th.good } else { dt.code };
+                    let col = if cl.starts_with('❯') {
+                        dt.accent
+                    } else if cl.contains('✓') {
+                        th.good
+                    } else {
+                        dt.code
+                    };
                     canvas.put_text_clipped(ed_x, top + 3 + ci, ed_w, cl, col, Some(dt.bg), ci == 0);
                 }
             }
-            // Status bar
             canvas.fill_cell_rect(rx0 + 1, top + rh - 2, rw - 2, 1, dt.sidebar);
-            canvas.put_text_clipped(rx0 + 2, top + rh - 2, rw - 4, "● Connected · GPU 60 FPS · SSH Ready", dt.accent, Some(dt.sidebar), false);
+            canvas.put_text_clipped(
+                rx0 + 2,
+                top + rh - 2,
+                rw - 4,
+                "● Connected · GPU 60 FPS · SSH Ready",
+                dt.accent,
+                Some(dt.sidebar),
+                false,
+            );
         }
     }
 
@@ -1234,7 +1670,11 @@ pub fn render_step4_themes(
         0,
         w,
         h - 1,
-        "[↑/↓] Выбрать тему  ·  [Enter / Space] Сохранить и запустить SRV Desktop  ·  [Esc] Пропустить",
+        tr(
+            lang,
+            "[↑/↓] Выбрать тему  ·  [Enter / Space] Сохранить и запустить SRV Desktop  ·  [L] RU/EN  ·  [Esc] Пропустить",
+            "[↑/↓] Select theme  ·  [Enter / Space] Save & launch SRV Desktop  ·  [L] RU/EN  ·  [Esc] Skip",
+        ),
         th.muted,
         Some(th.panel),
         false,
@@ -1242,6 +1682,7 @@ pub fn render_step4_themes(
 }
 
 /// Builds a pixel-aligned final receipt card printed on normal screen (stays in terminal scrollback).
+#[allow(clippy::too_many_arguments)]
 pub fn build_receipt_lines(
     dl: &DlSummary,
     cli_ok: bool,
@@ -1251,6 +1692,7 @@ pub fn build_receipt_lines(
     restart_old: bool,
     launch_desk: bool,
     best_game: Option<(&str, i64)>,
+    lang: Lang,
 ) -> Vec<String> {
     let ver = if dl.version.is_empty() { "latest".into() } else { format!("v{}", dl.version) };
     let avg_spd = if dl.elapsed_s > 0.05 {
@@ -1258,37 +1700,75 @@ pub fn build_receipt_lines(
     } else {
         0.0
     };
-    let title = format!(" ✓ SRV {} установлен ", ver);
+    let title = format!(" ✓ SRV {} {} ", ver, tr(lang, "установлен", "installed"));
     let mut body: Vec<String> = Vec::new();
     body.push(format!(
-        "◈ Сборка    {} · SHA-256 OK · {} ({:.1} MB/s · {:.1}с)",
-        ver, dl.host_label, avg_spd, dl.elapsed_s
+        "◈ {:<8} {} · SHA-256 OK · {} ({:.1} MB/s · {:.1}{})",
+        tr(lang, "Сборка", "Build"),
+        ver,
+        dl.host_label,
+        avg_spd,
+        dl.elapsed_s,
+        tr(lang, "с", "s")
     ));
     if cli_ok {
-        body.push("├─ CLI      ~/.local/bin/srv  (готов)".into());
+        body.push(format!(
+            "├─ CLI      ~/.local/bin/srv  ({})",
+            tr(lang, "готов", "ready")
+        ));
     }
     if desk_ok {
-        body.push("├─ Desktop  ~/.local/bin/srv-desktop  (готов)".into());
+        body.push(format!(
+            "├─ Desktop  ~/.local/bin/srv-desktop  ({})",
+            tr(lang, "готов", "ready")
+        ));
         if os_name == "linux" {
-            body.push("├─ Ярлыки   Меню приложений + Рабочий стол + иконки".into());
+            body.push(tr(
+                lang,
+                "├─ Ярлыки   Меню приложений + Рабочий стол + иконки",
+                "├─ Icons    Application menu + Desktop shortcut + icons",
+            )
+            .into());
         }
     }
     if !chosen_theme.is_empty() {
-        body.push(format!("├─ Тема     {} · ~/.config/srv/desktop.json", chosen_theme));
+        body.push(format!(
+            "├─ {:<8} {} · ~/.config/srv/desktop.json",
+            tr(lang, "Тема", "Theme"),
+            chosen_theme
+        ));
     }
     if let Some((gtitle, gbest)) = best_game {
-        body.push(format!("├─ Рекорд   {} · {}", gtitle, fmt_num(gbest)));
+        body.push(format!(
+            "├─ {:<8} {} · {}",
+            tr(lang, "Рекорд", "Best"),
+            gtitle,
+            fmt_num(gbest)
+        ));
     }
     if restart_old {
-        body.push(format!("╰─ Статус   Перезапускаю SRV Desktop {}...", ver));
+        body.push(format!(
+            "╰─ {:<8} {} {}...",
+            tr(lang, "Статус", "Status"),
+            tr(lang, "Перезапускаю SRV Desktop", "Restarting SRV Desktop"),
+            ver
+        ));
     } else if launch_desk {
-        body.push(format!("╰─ Статус   Запускаю SRV Desktop {}...", ver));
+        body.push(format!(
+            "╰─ {:<8} {} {}...",
+            tr(lang, "Статус", "Status"),
+            tr(lang, "Запускаю SRV Desktop", "Launching SRV Desktop"),
+            ver
+        ));
     } else {
-        body.push("╰─ Запуск   srv-desktop (GUI) · srv (CLI / TUI) · srv update".into());
+        body.push(format!(
+            "╰─ {:<8} srv-desktop (GUI) · srv (CLI / TUI) · srv update",
+            tr(lang, "Запуск", "Launch")
+        ));
     }
 
     let max_body = body.iter().map(|s| s.chars().count()).max().unwrap_or(56);
-    let inner_w = max_body.max(title.chars().count() + 6).max(60) + 4; // 2 left + 2 right padding
+    let inner_w = max_body.max(title.chars().count() + 6).max(60) + 4;
     let title_chars = title.chars().count();
     let dashes_after = inner_w.saturating_sub(1 + title_chars);
 
@@ -1307,7 +1787,7 @@ pub fn build_receipt_lines(
     rows
 }
 
-/// Simple UTF-8 word-wrapper for clean Russian paragraphs.
+/// Simple UTF-8 word-wrapper for clean RU/EN paragraphs.
 pub fn wrap_ru(text: &str, max_w: usize) -> Vec<String> {
     if max_w < 8 {
         return vec![text.to_string()];
