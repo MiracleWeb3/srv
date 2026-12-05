@@ -64,13 +64,10 @@ pub enum SidebarAction {
     CancelPathEdit,
     PromptNewFile(String),
     PromptNewFolder(String),
-    PromptRenameFile(String),
     RefreshTree,
-    CollapseAllTree,
     ToggleTreeHidden,
     OpenFile(String, bool),
-    DownloadFile(String),
-    DeleteFile(String),
+    OpenFileInWindow(String),
     InsertPath(String),
     DropFiles(Vec<PathBuf>, String),
     // Right-click (context menu) triggers
@@ -152,9 +149,6 @@ pub fn render_sidebar(
     let crumbs = tree.root_crumbs();
     let tree_anim_id = SharedString::from(format!("tree-anim-{}", tree.anim_seq));
 
-    let act_new = on_action.clone();
-    let act_add = on_action.clone();
-
     // Build ordered draggable Explorer sections according to persisted `section_order`.
     let mut rendered_sections: Vec<AnyElement> = Vec::new();
     for (order_idx, key) in props.section_order.iter().enumerate() {
@@ -221,15 +215,11 @@ pub fn render_sidebar(
                                         .get(&srv.host)
                                         .map(|v| v.iter().filter(|s| !s.exited).count())
                                         .unwrap_or(0);
-                                    let dot_color = if !is_node {
-                                        theme::ink_muted()
-                                    } else if online {
-                                        theme::ready()
-                                    } else {
-                                        theme::waiting()
-                                    };
+                                    let is_offline = is_node && !online;
                                     let badge = if !is_node {
                                         "SSH".to_string()
+                                    } else if is_offline {
+                                        "offline".to_string()
                                     } else if is_active {
                                         props
                                             .active_latency_ms
@@ -237,6 +227,11 @@ pub fn render_sidebar(
                                             .unwrap_or_else(|| format!("{count}"))
                                     } else {
                                         format!("{count}")
+                                    };
+                                    let status_tip = if is_offline {
+                                        format!("{} (offline) — right-click for menu", srv.host)
+                                    } else {
+                                        format!("Switch to {} (right-click for menu)", srv.host)
                                     };
                                     let host = srv.host.clone();
                                     let host_ctx = srv.host.clone();
@@ -259,7 +254,7 @@ pub fn render_sidebar(
                                     div()
                                         .id(SharedString::from(format!("srv-row-{idx}")))
                                         .relative()
-                                        .h(theme::s(25.0))
+                                        .h(theme::s(26.0))
                                         .mx(theme::s(6.0))
                                         .px(theme::s(8.0))
                                         .rounded(theme::s(6.0))
@@ -279,10 +274,7 @@ pub fn render_sidebar(
                                             );
                                         })
                                         .active(|s| s.opacity(0.78))
-                                        .tooltip(tooltip::tip(
-                                            format!("Switch to {} (right-click for menu)", srv.host),
-                                            None,
-                                        ))
+                                        .tooltip(tooltip::tip(status_tip, None))
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
@@ -314,18 +306,32 @@ pub fn render_sidebar(
                                                     13.5,
                                                     if is_active {
                                                         theme::ink_bright()
+                                                    } else if is_offline {
+                                                        theme::ink_muted()
                                                     } else {
                                                         theme::ink_secondary()
                                                     },
                                                 ))
-                                                .child(
+                                                .child(if is_offline {
+                                                    div()
+                                                        .w(theme::s(7.0))
+                                                        .h(theme::s(7.0))
+                                                        .rounded(theme::s(4.0))
+                                                        .flex_shrink_0()
+                                                        .border_1()
+                                                        .border_color(theme::ink_muted())
+                                                } else {
                                                     div()
                                                         .w(theme::s(6.0))
                                                         .h(theme::s(6.0))
                                                         .rounded(theme::s(3.0))
                                                         .flex_shrink_0()
-                                                        .bg(dot_color),
-                                                )
+                                                        .bg(if !is_node {
+                                                            theme::ink_muted()
+                                                        } else {
+                                                            theme::ready()
+                                                        })
+                                                })
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -334,6 +340,8 @@ pub fn render_sidebar(
                                                         .text_size(theme::st(12.5))
                                                         .text_color(if is_active {
                                                             theme::ink_bright()
+                                                        } else if is_offline {
+                                                            theme::ink_secondary()
                                                         } else {
                                                             theme::ink_primary()
                                                         })
@@ -343,7 +351,21 @@ pub fn render_sidebar(
                                                         )),
                                                 ),
                                         )
-                                        .child(
+                                        .child(if is_offline {
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(theme::s(5.0))
+                                                .py(px(0.5))
+                                                .rounded(theme::s(4.0))
+                                                .bg(theme::bg_canvas())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .whitespace_nowrap()
+                                                .font_family(theme::mono_font_family())
+                                                .text_size(theme::st(10.0))
+                                                .text_color(theme::ink_muted())
+                                                .child("offline")
+                                        } else {
                                             div()
                                                 .flex_shrink_0()
                                                 .whitespace_nowrap()
@@ -354,8 +376,8 @@ pub fn render_sidebar(
                                                 } else {
                                                     theme::ink_muted()
                                                 })
-                                                .child(SharedString::from(badge)),
-                                        )
+                                                .child(SharedString::from(badge))
+                                        })
                                 })),
                         )
                     });
@@ -514,9 +536,7 @@ pub fn render_sidebar(
                 let act_nf = on_action.clone();
                 let act_nd = on_action.clone();
                 let act_up = on_action.clone();
-                let act_hid = on_action.clone();
                 let act_ref = on_action.clone();
-                let act_col = on_action.clone();
                 let act_drop_root = on_action.clone();
                 let act_empty_ctx = on_action.clone();
                 let up_target = parent_path.clone();
@@ -581,21 +601,6 @@ pub fn render_sidebar(
                             )
                             .into_any_element(),
                             sidebar_mini_btn(
-                                "ft-hidden",
-                                if tree.show_hidden {
-                                    "Hide Dotfiles"
-                                } else {
-                                    "Show Hidden Files"
-                                },
-                                None,
-                                icons::EYE,
-                                tree.show_hidden,
-                                move |w, cx| {
-                                    act_hid(SidebarAction::ToggleTreeHidden, w, cx);
-                                },
-                            )
-                            .into_any_element(),
-                            sidebar_mini_btn(
                                 "ft-refresh",
                                 "Refresh Explorer",
                                 None,
@@ -603,17 +608,6 @@ pub fn render_sidebar(
                                 false,
                                 move |w, cx| {
                                     act_ref(SidebarAction::RefreshTree, w, cx);
-                                },
-                            )
-                            .into_any_element(),
-                            sidebar_mini_btn(
-                                "ft-collapse",
-                                "Collapse Folders in Explorer",
-                                None,
-                                icons::COLLAPSE_ALL,
-                                false,
-                                move |w, cx| {
-                                    act_col(SidebarAction::CollapseAllTree, w, cx);
                                 },
                             )
                             .into_any_element(),
@@ -666,7 +660,7 @@ pub fn render_sidebar(
                                 .child(
                                     div()
                                         .id("ft-path-cancel")
-                                        .w(theme::s(22.0))
+                                        .w(theme::s(24.0))
                                         .h(theme::s(26.0))
                                         .flex_shrink_0()
                                         .rounded(theme::s(5.0))
@@ -692,7 +686,7 @@ pub fn render_sidebar(
                         } else {
                             div()
                                 .id("ft-path-bar")
-                                .h(theme::s(24.0))
+                                .h(theme::s(26.0))
                                 .mx(theme::s(6.0))
                                 .mb(theme::s(4.0))
                                 .px(theme::s(7.0))
@@ -731,7 +725,7 @@ pub fn render_sidebar(
                                                 if cidx > 0 {
                                                     items.push(
                                                         div()
-                                                            .text_size(theme::st(9.5))
+                                                            .text_size(theme::st(10.0))
                                                             .text_color(theme::ink_muted())
                                                             .child("/")
                                                             .into_any_element(),
@@ -781,8 +775,8 @@ pub fn render_sidebar(
                                 .child(
                                     div()
                                         .id("ft-path-edit-btn")
-                                        .w(theme::s(18.0))
-                                        .h(theme::s(18.0))
+                                        .w(theme::s(22.0))
+                                        .h(theme::s(22.0))
                                         .flex_shrink_0()
                                         .rounded(theme::s(4.0))
                                         .hover(|s| s.bg(theme::bg_elevated()))
@@ -932,8 +926,9 @@ pub fn render_sidebar(
                 .id("explorer-drag-hdr")
                 .h(theme::s(36.0))
                 .pl(theme::s(14.0))
-                .pr(theme::s(8.0))
+                .pr(theme::s(10.0))
                 .cursor(CursorStyle::OpenHand)
+                .tooltip(tooltip::tip("Drag header to dock Explorer Left or Right", None))
                 .on_drag(DragSidebar, |_, _, _, cx| {
                     cx.new(|_| DragGhost {
                         icon: icons::FILES,
@@ -942,45 +937,12 @@ pub fn render_sidebar(
                 })
                 .flex()
                 .items_center()
-                .justify_between()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(5.0))
-                        .child(
-                            div()
-                                .text_size(theme::st(11.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::ink_secondary())
-                                .child("EXPLORER"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(2.0))
-                        .child(sidebar_icon_btn(
-                            "exp-hdr-new-sess",
-                            "New Terminal Session",
-                            Some("Ctrl+N"),
-                            icons::ADD,
-                            false,
-                            move |w, cx| {
-                                act_new(SidebarAction::NewSession, w, cx);
-                            },
-                        ))
-                        .child(sidebar_icon_btn(
-                            "exp-hdr-add-srv",
-                            "Add Server",
-                            None,
-                            icons::PLUG,
-                            false,
-                            move |w, cx| {
-                                act_add(SidebarAction::OpenOnboard, w, cx);
-                            },
-                        )),
+                        .text_size(theme::st(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::ink_secondary())
+                        .child("EXPLORER"),
                 ),
         )
         // Scrollable Explorer Body with draggable sections
@@ -1049,10 +1011,8 @@ fn render_tree_row(
     let act_rclick = on_action.clone();
     let act_drop = on_action.clone();
     let act_hov = on_action.clone();
-    let act_dl = on_action.clone();
-    let act_del = on_action.clone();
+    let act_win = on_action.clone();
     let act_ins = on_action.clone();
-    let act_ren = on_action.clone();
     let act_root = on_action;
 
     let row_ctx = row.clone();
@@ -1063,17 +1023,15 @@ fn render_tree_row(
     } else {
         row.parent_dir.clone()
     };
-    let path_dl = row.path.clone();
-    let path_del = row.path.clone();
+    let path_win = row.path.clone();
     let path_ins = row.path.clone();
-    let path_ren = row.path.clone();
     let path_root = row.path.clone();
     let is_dir = row.is_dir;
 
     div()
         .id(SharedString::from(format!("ft-row-{idx}")))
         .relative()
-        .h(theme::s(23.0))
+        .h(theme::s(24.0))
         .mx(theme::s(6.0))
         .pl(theme::s(4.0))
         .pr(theme::s(6.0))
@@ -1183,7 +1141,7 @@ fn render_tree_row(
                 })
                 .child(SharedString::from(row.name)),
         )
-        // Smoothly revealed inline row actions (Download, Insert Path, Delete / Open as Root)
+        // Focused inline row hover actions (2 actions max; Rename/Download/Delete live safely in right-click menu)
         .when_some(hover_entering, |row_el, seq| {
             row_el.child(
                 div()
@@ -1196,15 +1154,19 @@ fn render_tree_row(
                     .bg(hover_bg)
                     .flex()
                     .items_center()
-                    .gap(theme::s(1.0))
+                    .gap(theme::s(2.0))
                     .when(!row.is_dir, |actions| {
                         actions.child(row_action_btn(
-                            SharedString::from(format!("ft-dl-{idx}")),
-                            "Download File",
-                            icons::CLOUD_DOWNLOAD,
+                            SharedString::from(format!("ft-win-{idx}")),
+                            "Open in Separate Window",
+                            icons::OPEN_EXTERNAL,
                             theme::accent_link(),
                             move |w, cx| {
-                                act_dl(SidebarAction::DownloadFile(path_dl.clone()), w, cx);
+                                act_win(
+                                    SidebarAction::OpenFileInWindow(path_win.clone()),
+                                    w,
+                                    cx,
+                                );
                             },
                         ))
                     })
@@ -1220,15 +1182,6 @@ fn render_tree_row(
                         ))
                     })
                     .child(row_action_btn(
-                        SharedString::from(format!("ft-ren-{idx}")),
-                        "Rename",
-                        icons::EDIT,
-                        theme::ink_secondary(),
-                        move |w, cx| {
-                            act_ren(SidebarAction::PromptRenameFile(path_ren.clone()), w, cx);
-                        },
-                    ))
-                    .child(row_action_btn(
                         SharedString::from(format!("ft-ins-{idx}")),
                         "Insert Path into Terminal",
                         icons::ADD,
@@ -1237,32 +1190,11 @@ fn render_tree_row(
                             act_ins(SidebarAction::InsertPath(path_ins.clone()), w, cx);
                         },
                     ))
-                    .when(!row.is_dir, |actions| {
-                        actions.child(
-                            div()
-                                .id(SharedString::from(format!("ft-del-{idx}")))
-                                .w(theme::s(19.0))
-                                .h(theme::s(19.0))
-                                .rounded(theme::s(4.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(theme::danger_tint()))
-                                .active(|s| s.opacity(0.75))
-                                .tooltip(tooltip::tip("Delete File", None))
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    act_del(SidebarAction::DeleteFile(path_del.clone()), w, cx);
-                                })
-                                .child(icons::icon(icons::TRASH, 11.5, theme::ink_muted())),
-                        )
-                    })
                     .with_animation(
                         SharedString::from(format!("ft-act-in-{idx}-{seq}")),
-                        Animation::new(Duration::from_millis(155))
+                        Animation::new(Duration::from_millis(120))
                             .with_easing(theme::ease_out_cubic),
-                        |el, d| el.opacity(d).mr(theme::s((1.0 - d) * 4.0)),
+                        |el, d| el.opacity(d),
                     ),
             )
         })
@@ -1287,8 +1219,8 @@ fn row_action_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .w(theme::s(19.0))
-        .h(theme::s(19.0))
+        .w(theme::s(22.0))
+        .h(theme::s(22.0))
         .rounded(theme::s(4.0))
         .flex()
         .items_center()
@@ -1301,7 +1233,7 @@ fn row_action_btn(
             cx.stop_propagation();
             on_click(w, cx);
         })
-        .child(icons::icon(icon_path, 12.0, color))
+        .child(icons::icon(icon_path, 12.5, color))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1324,7 +1256,7 @@ fn section_header(
 
     div()
         .id(SharedString::from(format!("sec-hdr-{}", section.key())))
-        .h(theme::s(24.0))
+        .h(theme::s(26.0))
         .pl(theme::s(6.0))
         .pr(theme::s(6.0))
         .when(top_border, |el| {
@@ -1392,13 +1324,13 @@ fn section_header(
                         div()
                             .ml(theme::s(2.0))
                             .px(theme::s(5.0))
-                            .h(theme::s(15.0))
+                            .h(theme::s(16.0))
                             .rounded(theme::s(8.0))
                             .bg(theme::bg_badge())
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .text_size(theme::st(9.5))
+                            .text_size(theme::st(10.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::ink_bright())
                             .child(SharedString::from(n.to_string())),
@@ -1427,8 +1359,8 @@ fn sidebar_mini_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .w(theme::s(20.0))
-        .h(theme::s(20.0))
+        .w(theme::s(22.0))
+        .h(theme::s(22.0))
         .rounded(theme::s(4.0))
         .bg(if active {
             theme::bg_input()
@@ -1455,38 +1387,6 @@ fn sidebar_mini_btn(
                 theme::ink_secondary()
             },
         ))
-}
-
-fn sidebar_icon_btn(
-    id: &'static str,
-    hint: &'static str,
-    shortcut: Option<&'static str>,
-    icon_path: &'static str,
-    active: bool,
-    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .w(theme::s(23.0))
-        .h(theme::s(23.0))
-        .rounded(theme::s(5.0))
-        .bg(if active {
-            theme::bg_elevated()
-        } else {
-            theme::bg_rail()
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(|s| s.bg(theme::bg_elevated()))
-        .active(|s| s.opacity(0.74))
-        .tooltip(tooltip::tip(hint, shortcut))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-            cx.stop_propagation();
-            on_click(w, cx);
-        })
-        .child(icons::icon(icon_path, 14.5, theme::ink_primary()))
 }
 
 fn render_session_row(
@@ -1618,6 +1518,23 @@ fn render_session_row(
                         .child(SharedString::from(sub)),
                 ),
         )
+        .when(!s.exited && s.waiting, |row_el| {
+            row_el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(theme::s(5.0))
+                    .py(px(1.0))
+                    .rounded(theme::s(4.0))
+                    .bg(theme::waiting_tint())
+                    .border_1()
+                    .border_color(theme::waiting())
+                    .font_family(theme::mono_font_family())
+                    .text_size(theme::st(10.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::waiting())
+                    .child("WAIT"),
+            )
+        })
         .when_some(hover_entering, |row_el, seq| {
             row_el.child(
                 div()
@@ -1634,8 +1551,8 @@ fn render_session_row(
                     .child(
                         div()
                             .id(sid_ren_btn)
-                            .w(theme::s(20.0))
-                            .h(theme::s(20.0))
+                            .w(theme::s(22.0))
+                            .h(theme::s(22.0))
                             .rounded(theme::s(4.0))
                             .flex()
                             .items_center()
@@ -1665,35 +1582,27 @@ fn render_session_row(
                     .child(
                         div()
                             .id(sid_cls_btn)
-                            .w(theme::s(20.0))
-                            .h(theme::s(20.0))
+                            .w(theme::s(22.0))
+                            .h(theme::s(22.0))
                             .rounded(theme::s(4.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .hover(|el| el.bg(theme::danger_tint()))
                             .active(|el| el.opacity(0.75))
-                            .tooltip(tooltip::tip("Close Session", None))
+                            .tooltip(tooltip::tip("Terminate Remote Session", None))
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                 cx.stop_propagation();
                                 act_cls(SidebarAction::CloseSession(id_close.clone()), w, cx);
                             })
-                            .child(icons::icon(
-                                icons::CLOSE,
-                                12.5,
-                                if is_active {
-                                    theme::ink_bright()
-                                } else {
-                                    theme::ink_primary()
-                                },
-                            )),
+                            .child(icons::icon(icons::TRASH, 12.5, theme::danger())),
                     )
                     .with_animation(
                         SharedString::from(format!("srow-act-in-{sid_act_anim}-{seq}")),
-                        Animation::new(Duration::from_millis(155))
+                        Animation::new(Duration::from_millis(120))
                             .with_easing(theme::ease_out_cubic),
-                        |el, d| el.opacity(d).mr(theme::s((1.0 - d) * 4.0)),
+                        |el, d| el.opacity(d),
                     ),
             )
         })

@@ -56,6 +56,8 @@ pub struct DesktopSettings {
     pub agent_usage: HashMap<String, u32>,
     #[serde(default)]
     pub recent_dirs: HashMap<String, Vec<String>>,
+    #[serde(default = "default_true")]
+    pub open_files_in_window: bool,
     // Renamed key so upgrades from <=v0.8.20 (which persisted default `true`) start OFF until opted in.
     #[serde(default, rename = "follow_agent_opt_in")]
     pub follow_agent_code: bool,
@@ -103,6 +105,8 @@ pub struct DesktopSettings {
     pub arcade_lang: String,
     #[serde(default = "default_arcade_theme")]
     pub arcade_theme: String,
+    #[serde(default)]
+    pub reduced_motion: bool,
 }
 
 fn default_sidebar_width() -> f32 {
@@ -122,7 +126,7 @@ fn default_theme() -> String {
     "dark-modern".to_string()
 }
 fn default_ui_scale() -> f32 {
-    0.92
+    1.0
 }
 fn default_font_size() -> f32 {
     10.5
@@ -237,6 +241,7 @@ impl Default for DesktopSettings {
             explorer_order: default_explorer_order(),
             agent_usage: HashMap::new(),
             recent_dirs: HashMap::new(),
+            open_files_in_window: true,
             follow_agent_code: false,
             terminal_cursor_shape: default_cursor_shape(),
             terminal_line_height: default_term_line_height(),
@@ -260,6 +265,7 @@ impl Default for DesktopSettings {
             custom_release_url: String::new(),
             arcade_lang: default_arcade_lang(),
             arcade_theme: default_arcade_theme(),
+            reduced_motion: false,
         }
     }
 }
@@ -267,7 +273,7 @@ impl Default for DesktopSettings {
 impl DesktopSettings {
     pub fn clamp(&mut self) {
         self.theme = crate::theme::ThemeId::from_key(&self.theme).key().to_string();
-        self.ui_scale = self.ui_scale.clamp(0.75, 1.35);
+        self.ui_scale = self.ui_scale.clamp(0.75, 1.80);
         self.terminal_font_size = self.terminal_font_size.clamp(7.0, 20.0);
         self.editor_font_size = self.editor_font_size.clamp(7.0, 20.0);
         self.terminal_scroll_speed = self.terminal_scroll_speed.clamp(0.25, 3.0);
@@ -483,13 +489,20 @@ mod tests {
         let path = dir.join("desktop.json");
 
         let mut s = DesktopSettings::default();
+        assert_eq!(s.ui_scale, 1.0);
+        assert!(!s.reduced_motion);
+        s.ui_scale = 2.50;
+        s.clamp();
+        assert_eq!(s.ui_scale, 1.80);
         s.ui_scale = 0.50;
         s.terminal_font_size = 99.0;
         s.transfer_streams = 64;
+        s.reduced_motion = true;
         s.clamp();
         assert_eq!(s.ui_scale, 0.75);
         assert_eq!(s.terminal_font_size, 20.0);
         assert_eq!(s.transfer_streams, 16);
+        assert!(s.reduced_motion);
 
         save_atomic(&path, &s).expect("save");
         let loaded = load_or_default(&path);
@@ -499,6 +512,8 @@ mod tests {
         fs::write(&path, r#"{"theme":"deus-ex","terminal_line_height":9.0,"update_source":"BAD","notify_sound_volume":5.0,"notify_sound_preset":"NOPE"}"#).unwrap();
         let migrated = load_or_default(&path);
         assert_eq!(migrated.theme, "deus-ex");
+        assert_eq!(migrated.ui_scale, 1.0);
+        assert!(!migrated.reduced_motion);
         assert_eq!(migrated.terminal_line_height, 1.60);
         assert_eq!(migrated.update_source, "auto");
         assert!(migrated.notify_on_waiting);
@@ -506,6 +521,7 @@ mod tests {
         assert_eq!(migrated.notify_sound_preset, "chime");
         assert!(migrated.notify_on_question && migrated.notify_on_completed && migrated.notify_on_error);
         assert!(!migrated.follow_agent_code);
+        assert!(migrated.open_files_in_window);
         assert_eq!(migrated.arcade_lang, "ru");
         assert_eq!(migrated.arcade_theme, "ronin-ink");
 

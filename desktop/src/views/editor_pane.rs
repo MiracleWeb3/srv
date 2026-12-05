@@ -1,7 +1,7 @@
 use gpui::{
-    div, img, prelude::*, px, relative, uniform_list, App, Context, CursorStyle,
-    DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, LineLayout,
-    MouseButton, ObjectFit, Pixels, RenderImage, Rgba, ScrollDelta, ScrollStrategy,
+    div, img, prelude::*, px, relative, uniform_list, Animation, AnimationExt, App, Context,
+    CursorStyle, DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent,
+    LineLayout, MouseButton, ObjectFit, Pixels, RenderImage, Rgba, ScrollDelta, ScrollStrategy,
     ScrollWheelEvent, SharedString, StyledText, TextLayout, TextRun, UniformListScrollHandle,
     Window,
 };
@@ -22,6 +22,99 @@ use crate::terminal::{
 };
 use crate::theme;
 use crate::views::drag::EmptyDrag;
+use crate::views::tooltip;
+
+const TRUNCATED_READONLY_TOAST: &str = "File is truncated (read-only) — use Open on PC";
+
+fn resolve_save_expected_mod(force: bool, mod_time: i64, truncated: bool) -> Result<i64, &'static str> {
+    if truncated {
+        return Err(TRUNCATED_READONLY_TOAST);
+    }
+    Ok(if force { 0 } else { mod_time })
+}
+
+fn insert_text_into_lines(
+    lines: &mut Vec<String>,
+    cursor_line: &mut usize,
+    cursor_col: &mut usize,
+    truncated: bool,
+    txt: &str,
+) -> Result<(), &'static str> {
+    if truncated {
+        return Err(TRUNCATED_READONLY_TOAST);
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    *cursor_line = (*cursor_line).min(lines.len().saturating_sub(1));
+    let clean = txt.replace("\r\n", "\n").replace('\r', "\n");
+    let mut parts = clean.split('\n');
+    if let Some(first) = parts.next() {
+        let b_idx = EditorPane::char_to_byte(&lines[*cursor_line], *cursor_col);
+        let tail = lines[*cursor_line][b_idx..].to_string();
+        lines[*cursor_line].truncate(b_idx);
+        lines[*cursor_line].push_str(first);
+        let rest: Vec<&str> = parts.collect();
+        if rest.is_empty() {
+            *cursor_col += first.chars().count();
+            lines[*cursor_line].push_str(&tail);
+        } else {
+            for (offset, part) in rest.iter().enumerate() {
+                lines.insert(*cursor_line + 1 + offset, (*part).to_string());
+            }
+            *cursor_line += rest.len();
+            *cursor_col = lines[*cursor_line].chars().count();
+            lines[*cursor_line].push_str(&tail);
+        }
+    }
+    Ok(())
+}
+
+fn clamp_agent_badge_left(cursor_x: f32, viewport_w: f32, badge_w: f32) -> f32 {
+    let max_left = (viewport_w - badge_w - 6.0).max(4.0);
+    (cursor_x + 8.0).clamp(4.0, max_left)
+}
+
+fn should_bubble_editor_shortcut(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let norm = normalize_hotkey(&lower, key_char);
+
+    if match_tab_hotkey(&lower, key_char, ctrl, alt, shift, platform).is_some() {
+        return true;
+    }
+    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r')) {
+        return true;
+    }
+    if !ctrl && !alt && !shift && !platform && matches!(lower.as_str(), "f1" | "f11") {
+        return true;
+    }
+    if (ctrl || platform) && !alt {
+        if shift {
+            // Note: Ctrl+Shift+K is intentionally excluded so EditorPane's delete-line stays reachable.
+            if matches!(
+                norm,
+                Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm' | '\\' | '=' | '+' | '-' | '_' | '0')
+            ) || matches!(lower.as_str(), "\\" | "=" | "+" | "-" | "0")
+            {
+                return true;
+            }
+        } else if matches!(
+            norm,
+            Some('w' | 'k' | 'b' | 'd' | '\\' | 'n' | '=' | '+' | '-' | '0' | ',')
+        ) || matches!(lower.as_str(), "\\" | "," | "=" | "+" | "-" | "0")
+        {
+            return true;
+        }
+    }
+    false
+}
 
 fn tab_spaces(tab_size: usize) -> &'static str {
     match tab_size {
@@ -608,6 +701,8 @@ pub struct EditorPane {
     image_error: Option<String>,
     image_loaded_mod: i64,
     image_zoom: f32,
+    image_pan: (f32, f32),
+    image_pan_drag: Option<(f32, f32, f32, f32)>,
     show_image_source: bool,
 
     lines: Vec<String>,
@@ -645,6 +740,7 @@ pub struct EditorPane {
     scroll_handle: UniformListScrollHandle,
 
     pub search_open: bool,
+    pub search_focused: bool,
     pub search_query: String,
     pub search_matches: Vec<usize>,
     pub search_idx: usize,
@@ -657,6 +753,7 @@ pub struct EditorPane {
     pub focus_handle: FocusHandle,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
     on_toast: Option<Rc<dyn Fn(String, bool, &mut App)>>,
+    on_open_on_pc: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     tab_flags: Arc<AtomicU8>,
 }
 
@@ -688,6 +785,8 @@ impl EditorPane {
             image_error: None,
             image_loaded_mod: -1,
             image_zoom: 1.0,
+            image_pan: (0.0, 0.0),
+            image_pan_drag: None,
             show_image_source: false,
             lines: Vec::new(),
             saved_lines: Vec::new(),
@@ -722,6 +821,7 @@ impl EditorPane {
             measured_font_family: String::new(),
             scroll_handle: UniformListScrollHandle::new(),
             search_open: false,
+            search_focused: false,
             search_query: String::new(),
             search_matches: Vec::new(),
             search_idx: 0,
@@ -733,6 +833,7 @@ impl EditorPane {
             focus_handle,
             on_context_menu: None,
             on_toast: None,
+            on_open_on_pc: None,
             tab_flags: Arc::new(AtomicU8::new(0)),
         };
         cx.on_release(|pane, cx| {
@@ -850,6 +951,31 @@ impl EditorPane {
         self.on_toast = Some(Rc::new(cb));
     }
 
+    pub fn set_on_open_on_pc(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_open_on_pc = Some(Box::new(cb));
+    }
+
+    fn trigger_open_on_pc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref cb) = self.on_open_on_pc {
+            cb(window, cx);
+        } else {
+            self.set_toast(
+                "Right-click tab or Explorer row to Open on PC".into(),
+                false,
+                cx,
+            );
+        }
+    }
+
+    fn block_if_truncated(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.truncated {
+            self.set_toast(TRUNCATED_READONLY_TOAST.into(), true, cx);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn copy_all(&mut self, cx: &mut Context<Self>) {
         let content = self.lines.join("\n");
         clipboard::copy_text_to_system(content, cx);
@@ -956,6 +1082,7 @@ impl EditorPane {
 
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
         self.search_open = true;
+        self.search_focused = true;
         cx.notify();
     }
 
@@ -1160,10 +1287,17 @@ impl EditorPane {
         .detach();
     }
 
-    pub fn save(&mut self, _force: bool, cx: &mut Context<Self>) {
+    pub fn save(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.saving || self.binary {
             return;
         }
+        let expected_mod = match resolve_save_expected_mod(force, self.mod_time, self.truncated) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.set_toast(msg.into(), true, cx);
+                return;
+            }
+        };
         let content = self.lines.join("\n");
         let client = self.client.clone();
         let path = self.path.clone();
@@ -1174,7 +1308,7 @@ impl EditorPane {
         self.rt.spawn(async move {
             let _ = tx.send(
                 client
-                    .write_file(&path, &content, 0)
+                    .write_file(&path, &content, expected_mod)
                     .await
                     .map_err(|e| e.to_string()),
             );
@@ -1195,6 +1329,7 @@ impl EditorPane {
                             pane.mod_time = resp.mod_time;
                             pane.size = resp.size;
                             pane.dirty = false;
+                            pane.deleted = false;
                             pane.external_conflict = false;
                             pane.pending_remote = None;
                             pane.sync_tab_flags();
@@ -1250,6 +1385,9 @@ impl EditorPane {
     }
 
     fn undo(&mut self) -> bool {
+        if self.truncated {
+            return false;
+        }
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
@@ -1271,6 +1409,9 @@ impl EditorPane {
     }
 
     fn redo(&mut self) -> bool {
+        if self.truncated {
+            return false;
+        }
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
@@ -1292,6 +1433,9 @@ impl EditorPane {
     }
 
     fn delete_selection(&mut self) -> bool {
+        if self.truncated {
+            return false;
+        }
         let Some(((sl, sc), (el, ec))) = self.normalized_selection() else {
             return false;
         };
@@ -1320,27 +1464,19 @@ impl EditorPane {
     }
 
     fn insert_text_at_cursor(&mut self, txt: &str) {
+        if self.truncated {
+            return;
+        }
         self.delete_selection();
-        let clean = txt.replace("\r\n", "\n").replace('\r', "\n");
-        let mut parts = clean.split('\n');
-        if let Some(first) = parts.next() {
-            let b_idx = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
-            let tail = self.lines[self.cursor_line][b_idx..].to_string();
-            self.lines[self.cursor_line].truncate(b_idx);
-            self.lines[self.cursor_line].push_str(first);
-            let rest: Vec<&str> = parts.collect();
-            if rest.is_empty() {
-                self.cursor_col += first.chars().count();
-                self.lines[self.cursor_line].push_str(&tail);
-            } else {
-                for (offset, part) in rest.iter().enumerate() {
-                    self.lines
-                        .insert(self.cursor_line + 1 + offset, (*part).to_string());
-                }
-                self.cursor_line += rest.len();
-                self.cursor_col = self.lines[self.cursor_line].chars().count();
-                self.lines[self.cursor_line].push_str(&tail);
-            }
+        if insert_text_into_lines(
+            &mut self.lines,
+            &mut self.cursor_line,
+            &mut self.cursor_col,
+            self.truncated,
+            txt,
+        )
+        .is_ok()
+        {
             self.desired_col = None;
         }
     }
@@ -1652,29 +1788,15 @@ impl EditorPane {
         let mods = ks.modifiers;
         let norm = normalize_hotkey(&key, ks.key_char.as_deref());
 
-        // Let workspace-level shortcuts bubble up (including Ctrl/Cmd+W and tab switching).
-        if match_tab_hotkey(
+        // Let workspace-level shortcuts bubble up cleanly without hijacking EditorPane's Ctrl+Shift+K.
+        if should_bubble_editor_shortcut(
             &key,
             ks.key_char.as_deref(),
             mods.control,
             mods.alt,
             mods.shift,
             mods.platform,
-        )
-        .is_some()
-        {
-            return;
-        }
-        if (mods.control || mods.platform)
-            && !mods.alt
-            && matches!(
-                norm,
-                Some('w' | 'k' | 'b' | 'd' | '\\' | 'n' | '=' | '+' | '-' | '0' | ',')
-            )
-        {
-            return;
-        }
-        if key == "f1" && !mods.control && !mods.alt && !mods.shift {
+        ) {
             return;
         }
 
@@ -1685,19 +1807,25 @@ impl EditorPane {
             return;
         }
 
-        // Ctrl+F -> toggle find bar.
+        // Ctrl+F -> open or focus find bar (toggle closed if already open & focused).
         if (mods.control || mods.platform) && !mods.alt && norm == Some('f') {
             cx.stop_propagation();
-            self.search_open = !self.search_open;
-            if self.search_open {
+            if !self.search_open {
+                self.search_open = true;
+                self.search_focused = true;
                 self.recompute_search_matches();
+            } else if !self.search_focused {
+                self.search_focused = true;
+            } else {
+                self.search_open = false;
+                self.search_focused = false;
             }
             cx.notify();
             return;
         }
 
-        // Handle typing inside inline search bar when open.
-        if self.search_open {
+        // Handle typing inside inline search bar ONLY when search bar itself is focused.
+        if self.search_open && self.search_focused {
             if (mods.control || mods.platform) && !mods.alt && norm == Some('v') {
                 cx.stop_propagation();
                 let pasted = cx
@@ -1730,12 +1858,14 @@ impl EditorPane {
                 "escape" => {
                     cx.stop_propagation();
                     self.search_open = false;
+                    self.search_focused = false;
                     cx.notify();
                     return;
                 }
                 "enter" | "return" => {
                     cx.stop_propagation();
                     self.jump_search(if mods.shift { -1 } else { 1 });
+                    self.search_focused = false;
                     cx.notify();
                     return;
                 }
@@ -1752,6 +1882,10 @@ impl EditorPane {
                             .scroll_to_item(first, ScrollStrategy::Center);
                     }
                     cx.notify();
+                    return;
+                }
+                "delete" | "tab" | "backtab" => {
+                    cx.stop_propagation();
                     return;
                 }
                 _ if !mods.control && !mods.alt && !mods.platform => {
@@ -1780,6 +1914,8 @@ impl EditorPane {
                 }
                 _ => {}
             }
+            // Keep all other keys isolated while Find input is focused so they cannot edit code behind it.
+            return;
         }
 
         if self.binary || self.lines.is_empty() {
@@ -1789,6 +1925,9 @@ impl EditorPane {
         // Ctrl/Cmd+Z -> Undo; Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y -> Redo.
         if (mods.control || mods.platform) && !mods.alt && norm == Some('z') {
             cx.stop_propagation();
+            if self.block_if_truncated(cx) {
+                return;
+            }
             let changed = if mods.shift { self.redo() } else { self.undo() };
             if changed {
                 cx.notify();
@@ -1797,6 +1936,9 @@ impl EditorPane {
         }
         if (mods.control || mods.platform) && !mods.alt && !mods.shift && norm == Some('y') {
             cx.stop_propagation();
+            if self.block_if_truncated(cx) {
+                return;
+            }
             if self.redo() {
                 cx.notify();
             }
@@ -1828,6 +1970,9 @@ impl EditorPane {
         // Ctrl/Cmd+X cuts active selection (or current line when nothing selected).
         if (mods.control || mods.platform) && !mods.alt && !mods.shift && norm == Some('x') {
             cx.stop_propagation();
+            if self.block_if_truncated(cx) {
+                return;
+            }
             if let Some(sel) = self.selected_text() {
                 clipboard::copy_text_to_system(sel, cx);
                 self.push_undo(false);
@@ -1856,6 +2001,9 @@ impl EditorPane {
         // Ctrl/Cmd+Shift+K deletes current line (or all selected lines).
         if (mods.control || mods.platform) && mods.shift && !mods.alt && norm == Some('k') {
             cx.stop_propagation();
+            if self.block_if_truncated(cx) {
+                return;
+            }
             self.push_undo(false);
             let (sl, el) = self
                 .normalized_selection()
@@ -1884,6 +2032,9 @@ impl EditorPane {
             || (mods.shift && !mods.control && !mods.alt && key == "insert")
         {
             cx.stop_propagation();
+            if self.block_if_truncated(cx) {
+                return;
+            }
             let text_opt = cx
                 .read_from_clipboard()
                 .and_then(|item| item.text())
@@ -1905,6 +2056,9 @@ impl EditorPane {
         // Alt+Up / Alt+Down moves current line (or selected lines) up/down like VS Code & Zed.
         if mods.alt && !mods.control && !mods.platform && matches!(key.as_str(), "up" | "down") {
             cx.stop_propagation();
+            if self.block_if_truncated(cx) {
+                return;
+            }
             let (sl, el) = self
                 .normalized_selection()
                 .map(|((a, _), (b, _))| (a, b))
@@ -1952,6 +2106,11 @@ impl EditorPane {
                 if self.sel_anchor.is_some() {
                     cx.stop_propagation();
                     self.sel_anchor = None;
+                    cx.notify();
+                } else if self.search_open {
+                    cx.stop_propagation();
+                    self.search_open = false;
+                    self.search_focused = false;
                     cx.notify();
                 }
             }
@@ -2164,6 +2323,9 @@ impl EditorPane {
             }
             "backspace" if !mods.platform => {
                 cx.stop_propagation();
+                if self.block_if_truncated(cx) {
+                    return;
+                }
                 self.desired_col = None;
                 if self.normalized_selection().is_some() {
                     self.push_undo(false);
@@ -2207,6 +2369,9 @@ impl EditorPane {
             }
             "delete" if !mods.platform => {
                 cx.stop_propagation();
+                if self.block_if_truncated(cx) {
+                    return;
+                }
                 self.desired_col = None;
                 let len = self.lines[self.cursor_line].chars().count();
                 if self.normalized_selection().is_some() {
@@ -2245,6 +2410,9 @@ impl EditorPane {
             }
             "enter" | "return" if !mods.control && !mods.alt && !mods.platform => {
                 cx.stop_propagation();
+                if self.block_if_truncated(cx) {
+                    return;
+                }
                 self.push_undo(false);
                 self.delete_selection();
                 let b_idx = Self::char_to_byte(&self.lines[self.cursor_line], self.cursor_col);
@@ -2266,6 +2434,9 @@ impl EditorPane {
             }
             "tab" | "backtab" if !mods.control && !mods.alt && !mods.platform => {
                 cx.stop_propagation();
+                if self.block_if_truncated(cx) {
+                    return;
+                }
                 let outdent = mods.shift || key == "backtab";
                 let indent = if file_extension(&self.path) == "go" {
                     "\t"
@@ -2349,6 +2520,9 @@ impl EditorPane {
                 if let Some(txt) = text {
                     if !txt.is_empty() && !txt.chars().any(|c| c.is_control()) {
                         cx.stop_propagation();
+                        if self.block_if_truncated(cx) {
+                            return;
+                        }
                         let had_sel = self.normalized_selection().is_some();
                         self.push_undo(!had_sel);
                         self.insert_text_at_cursor(txt);
@@ -2460,6 +2634,7 @@ impl Render for EditorPane {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    this.search_focused = false;
                     this.focus_handle.focus(window);
                     cx.notify();
                 }),
@@ -2478,11 +2653,18 @@ impl Render for EditorPane {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
                     if this.selecting {
                         this.selecting = false;
                         if this.sel_anchor == Some((this.cursor_line, this.cursor_col)) {
                             this.sel_anchor = None;
                         }
+                        changed = true;
+                    }
+                    if this.image_pan_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -2495,7 +2677,7 @@ impl Render for EditorPane {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Inline Ctrl+F search widget (top-right, scaled & rounded)
+            // Inline Ctrl+F search widget
             .when(self.search_open, |el| {
                 let match_label = if self.search_query.is_empty() {
                     "Type to find...".to_string()
@@ -2504,9 +2686,12 @@ impl Render for EditorPane {
                 } else {
                     format!("{}/{}", self.search_idx + 1, self.search_matches.len())
                 };
+                let find_active = self.search_focused && focused;
+                let query_empty = self.search_query.is_empty();
+                let query_text = self.search_query.clone();
                 el.child(
                     div()
-                        .h(theme::s(32.0))
+                        .h(theme::s(34.0))
                         .px(theme::s(10.0))
                         .bg(theme::bg_surface())
                         .border_b_1()
@@ -2523,21 +2708,82 @@ impl Render for EditorPane {
                                 .child(icons::icon(icons::SEARCH, 13.0, theme::ink_secondary()))
                                 .child(
                                     div()
-                                        .min_w(theme::s(180.0))
+                                        .id("ed-find-input")
+                                        .min_w(theme::s(190.0))
+                                        .max_w(theme::s(320.0))
+                                        .h(theme::s(24.0))
                                         .px(theme::s(7.0))
-                                        .py(theme::s(2.5))
                                         .rounded(theme::s(5.0))
+                                        .overflow_hidden()
                                         .bg(theme::bg_input())
                                         .border_1()
-                                        .border_color(theme::accent())
+                                        .border_color(if find_active {
+                                            theme::accent()
+                                        } else {
+                                            theme::border_strong()
+                                        })
+                                        .cursor_text()
+                                        .flex()
+                                        .items_center()
                                         .font_family(theme::mono_font_family())
                                         .text_size(theme::st(11.0))
-                                        .text_color(theme::ink_bright())
-                                        .child(SharedString::from(if self.search_query.is_empty() {
-                                            "Find...".to_string()
-                                        } else {
-                                            self.search_query.clone()
-                                        })),
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.search_focused = true;
+                                                this.focus_handle.focus(window);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .when(query_empty, |box_el| {
+                                            box_el
+                                                .when(find_active, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .w(px(1.5))
+                                                            .h(theme::s(13.0))
+                                                            .mr(px(1.0))
+                                                            .bg(theme::accent())
+                                                            .with_animation(
+                                                                SharedString::from("ed-find-caret-empty"),
+                                                                Animation::new(Duration::from_millis(900))
+                                                                    .repeat()
+                                                                    .with_easing(gpui::pulsating_between(0.15, 1.0)),
+                                                                |c, v| c.opacity(v),
+                                                            ),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_color(theme::ink_placeholder())
+                                                        .child("Find..."),
+                                                )
+                                        })
+                                        .when(!query_empty, |box_el| {
+                                            box_el
+                                                .child(
+                                                    div()
+                                                        .text_color(theme::ink_bright())
+                                                        .child(SharedString::from(query_text)),
+                                                )
+                                                .when(find_active, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .w(px(1.5))
+                                                            .h(theme::s(13.0))
+                                                            .ml(px(1.0))
+                                                            .bg(theme::accent())
+                                                            .with_animation(
+                                                                SharedString::from("ed-find-caret"),
+                                                                Animation::new(Duration::from_millis(900))
+                                                                    .repeat()
+                                                                    .with_easing(gpui::pulsating_between(0.15, 1.0)),
+                                                                |c, v| c.opacity(v),
+                                                            ),
+                                                    )
+                                                })
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -2554,13 +2800,19 @@ impl Render for EditorPane {
                                 .gap(theme::s(4.0))
                                 .child(
                                     div()
-                                        .px(theme::s(7.0))
-                                        .py(theme::s(2.5))
+                                        .id("ed-find-prev")
+                                        .min_w(theme::s(24.0))
+                                        .h(theme::s(24.0))
+                                        .px(theme::s(8.0))
                                         .rounded(theme::s(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .hover(|s| s.bg(theme::bg_elevated()))
                                         .text_size(theme::st(10.5))
                                         .text_color(theme::ink_secondary())
                                         .cursor_pointer()
+                                        .tooltip(tooltip::tip("Previous match", Some("Shift+Enter")))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
@@ -2573,13 +2825,19 @@ impl Render for EditorPane {
                                 )
                                 .child(
                                     div()
-                                        .px(theme::s(7.0))
-                                        .py(theme::s(2.5))
+                                        .id("ed-find-next")
+                                        .min_w(theme::s(24.0))
+                                        .h(theme::s(24.0))
+                                        .px(theme::s(8.0))
                                         .rounded(theme::s(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .hover(|s| s.bg(theme::bg_elevated()))
                                         .text_size(theme::st(10.5))
                                         .text_color(theme::ink_secondary())
                                         .cursor_pointer()
+                                        .tooltip(tooltip::tip("Next match", Some("Enter")))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
@@ -2592,19 +2850,22 @@ impl Render for EditorPane {
                                 )
                                 .child(
                                     div()
-                                        .w(theme::s(20.0))
-                                        .h(theme::s(20.0))
+                                        .id("ed-find-close")
+                                        .w(theme::s(24.0))
+                                        .h(theme::s(24.0))
                                         .rounded(theme::s(5.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .hover(|s| s.bg(theme::bg_elevated()))
                                         .cursor_pointer()
+                                        .tooltip(tooltip::tip("Close Find", Some("Esc")))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.search_open = false;
+                                                this.search_focused = false;
                                                 cx.notify();
                                             }),
                                         )
@@ -2613,6 +2874,260 @@ impl Render for EditorPane {
                         ),
                 )
             })
+            // Inline top state banners (truncated preview, remote deletion, unsaved conflict)
+            .when(self.truncated && !self.loading && !showing_image, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(theme::s(12.0))
+                        .py(theme::s(6.0))
+                        .bg(theme::waiting_tint())
+                        .border_b_1()
+                        .border_color(theme::border_strong())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(8.0))
+                                .child(
+                                    div()
+                                        .w(theme::s(7.0))
+                                        .h(theme::s(7.0))
+                                        .rounded(theme::s(4.0))
+                                        .flex_shrink_0()
+                                        .bg(theme::waiting()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::st(11.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::ink_bright())
+                                        .child("Large file truncated for preview (read-only)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ed-truncated-open-pc")
+                                .flex_shrink_0()
+                                .h(theme::s(24.0))
+                                .px(theme::s(9.0))
+                                .rounded(theme::s(5.0))
+                                .bg(theme::btn_primary_bg())
+                                .hover(|s| s.bg(theme::btn_primary_hover()))
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(5.0))
+                                .text_size(theme::st(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::btn_primary_fg())
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.trigger_open_on_pc(window, cx);
+                                    }),
+                                )
+                                .child(icons::icon(icons::OPEN_EXTERNAL, 11.5, theme::btn_primary_fg()))
+                                .child("Open on PC"),
+                        ),
+                )
+            })
+            .when(self.deleted && !self.loading, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(theme::s(12.0))
+                        .py(theme::s(6.0))
+                        .bg(theme::danger_surface())
+                        .border_b_1()
+                        .border_color(theme::danger())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(8.0))
+                                .child(icons::icon(icons::TRASH, 13.0, theme::danger()))
+                                .child(
+                                    div()
+                                        .text_size(theme::st(11.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::danger_ink())
+                                        .child("File was deleted on server"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(6.0))
+                                .child(
+                                    div()
+                                        .id("ed-deleted-save-copy")
+                                        .h(theme::s(24.0))
+                                        .px(theme::s(9.0))
+                                        .rounded(theme::s(5.0))
+                                        .bg(theme::btn_primary_bg())
+                                        .hover(|s| s.bg(theme::btn_primary_hover()))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(theme::st(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::btn_primary_fg())
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.save(true, cx);
+                                            }),
+                                        )
+                                        .child("Save Copy"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ed-deleted-reload")
+                                        .h(theme::s(24.0))
+                                        .px(theme::s(9.0))
+                                        .rounded(theme::s(5.0))
+                                        .bg(theme::bg_input())
+                                        .border_1()
+                                        .border_color(theme::border_strong())
+                                        .hover(|s| s.bg(theme::bg_input_hover()))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(theme::st(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::ink_primary())
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.reload_from_remote(cx);
+                                            }),
+                                        )
+                                        .child("Reload"),
+                                ),
+                        ),
+                )
+            })
+            .when(
+                !self.deleted
+                    && !self.loading
+                    && (self.external_conflict || self.pending_remote.is_some()),
+                |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(theme::s(12.0))
+                            .py(theme::s(6.0))
+                            .bg(theme::waiting_tint())
+                            .border_b_1()
+                            .border_color(theme::border_strong())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::s(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(8.0))
+                                    .child(
+                                        div()
+                                            .w(theme::s(7.0))
+                                            .h(theme::s(7.0))
+                                            .rounded(theme::s(4.0))
+                                            .flex_shrink_0()
+                                            .bg(theme::waiting()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::st(11.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::ink_bright())
+                                            .child("File changed remotely while you have unsaved edits"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(6.0))
+                                    .child(
+                                        div()
+                                            .id("ed-conflict-reload")
+                                            .h(theme::s(24.0))
+                                            .px(theme::s(9.0))
+                                            .rounded(theme::s(5.0))
+                                            .bg(theme::btn_primary_bg())
+                                            .hover(|s| s.bg(theme::btn_primary_hover()))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(theme::st(11.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::btn_primary_fg())
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.reload_from_remote(cx);
+                                                }),
+                                            )
+                                            .child("Reload Remote"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ed-conflict-overwrite")
+                                            .h(theme::s(24.0))
+                                            .px(theme::s(9.0))
+                                            .rounded(theme::s(5.0))
+                                            .bg(theme::danger_surface())
+                                            .border_1()
+                                            .border_color(theme::danger())
+                                            .hover(|s| s.bg(theme::danger_tint()))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(theme::st(11.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::danger_ink())
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.save(true, cx);
+                                                }),
+                                            )
+                                            .child("Overwrite"),
+                                    ),
+                            ),
+                    )
+                },
+            )
             // Body: loading / inline GPU image viewer / binary / virtualized code lines
             .when(is_svg_file && self.show_image_source, |el| {
                 el.child(
@@ -2736,11 +3251,16 @@ impl Render for EditorPane {
                                             .text_size(theme::st(11.0))
                                             .text_color(theme::ink_secondary())
                                             .cursor_pointer()
+                                            .tooltip(tooltip::tip("Zoom Out", None))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.image_zoom = (this.image_zoom - 0.25).clamp(0.25, 2.0);
+                                                    if this.image_zoom <= 1.0 {
+                                                        this.image_pan = (0.0, 0.0);
+                                                        this.image_pan_drag = None;
+                                                    }
                                                     cx.notify();
                                                 }),
                                             )
@@ -2760,11 +3280,14 @@ impl Render for EditorPane {
                                             .text_size(theme::st(10.5))
                                             .text_color(theme::ink_primary())
                                             .cursor_pointer()
+                                            .tooltip(tooltip::tip("Reset Zoom & Pan", None))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.image_zoom = 1.0;
+                                                    this.image_pan = (0.0, 0.0);
+                                                    this.image_pan_drag = None;
                                                     cx.notify();
                                                 }),
                                             )
@@ -2785,6 +3308,7 @@ impl Render for EditorPane {
                                             .text_size(theme::st(11.0))
                                             .text_color(theme::ink_secondary())
                                             .cursor_pointer()
+                                            .tooltip(tooltip::tip("Zoom In", None))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -2797,9 +3321,16 @@ impl Render for EditorPane {
                                     ),
                             ),
                     )
-                    // GPU image canvas
-                    .child(
+                    // GPU image canvas (supports drag panning when zoomed > 100%)
+                    .child({
+                        let (pan_x, pan_y) = if zoom_val > 1.0 {
+                            self.image_pan
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let dragging_pan = self.image_pan_drag.is_some();
                         div()
+                            .id(SharedString::from(format!("img-canvas-{}", self.path)))
                             .flex_1()
                             .size_full()
                             .p(theme::s(16.0))
@@ -2807,8 +3338,67 @@ impl Render for EditorPane {
                             .items_center()
                             .justify_center()
                             .overflow_hidden()
+                            .when(zoom_val > 1.0, |el| {
+                                el.cursor(if dragging_pan {
+                                    CursorStyle::ClosedHand
+                                } else {
+                                    CursorStyle::OpenHand
+                                })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                                    this.focus_handle.focus(window);
+                                    if this.image_zoom > 1.0 {
+                                        cx.stop_propagation();
+                                        this.image_pan_drag = Some((
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            this.image_pan.0,
+                                            this.image_pan.1,
+                                        ));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                                if let Some((sx, sy, bx, by)) = this.image_pan_drag {
+                                    if ev.dragging() && this.image_zoom > 1.0 {
+                                        let dx = f32::from(ev.position.x) - sx;
+                                        let dy = f32::from(ev.position.y) - sy;
+                                        let limit = 1600.0 * (this.image_zoom - 1.0).max(0.25);
+                                        this.image_pan = (
+                                            (bx + dx).clamp(-limit, limit),
+                                            (by + dy).clamp(-limit, limit),
+                                        );
+                                        cx.notify();
+                                    } else {
+                                        this.image_pan_drag = None;
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.image_pan_drag.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.image_pan_drag.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }),
+                            )
                             .child(if let Some(ref image_arc) = self.image_preview {
                                 div()
+                                    .relative()
+                                    .left(px(pan_x))
+                                    .top(px(pan_y))
                                     .w(relative(zoom_val.min(1.0)))
                                     .h(relative(zoom_val.min(1.0)))
                                     .flex()
@@ -2834,28 +3424,116 @@ impl Render for EditorPane {
                                     .text_color(theme::ink_muted())
                                     .child("Loading image preview...")
                                     .into_any_element()
-                            }),
-                    )
+                            })
+                    })
                     .into_any_element()
             } else if self.loading {
+                const SKELETON_ROWS: &[(f32, f32)] = &[
+                    (0.0, 0.32),
+                    (16.0, 0.58),
+                    (16.0, 0.44),
+                    (32.0, 0.72),
+                    (32.0, 0.36),
+                    (16.0, 0.62),
+                    (0.0, 0.24),
+                ];
+                let mut skel = div()
+                    .flex_1()
+                    .size_full()
+                    .py(theme::s(12.0))
+                    .px(theme::s(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(10.0));
+                for (indent, width_frac) in SKELETON_ROWS {
+                    skel = skel.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(12.0))
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .h(theme::s(10.0))
+                                    .rounded(theme::s(3.0))
+                                    .bg(theme::bg_elevated())
+                                    .opacity(0.5),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .pl(theme::s(*indent))
+                                    .child(
+                                        div()
+                                            .w(relative(*width_frac))
+                                            .max_w(theme::s(480.0))
+                                            .h(theme::s(11.0))
+                                            .rounded(theme::s(4.0))
+                                            .bg(theme::bg_elevated()),
+                                    ),
+                            ),
+                    );
+                }
+                skel.with_animation(
+                    SharedString::from(format!("ed-loading-skel-{}", self.path)),
+                    Animation::new(Duration::from_millis(1200))
+                        .repeat()
+                        .with_easing(gpui::pulsating_between(0.45, 0.95)),
+                    |el, v| el.opacity(v),
+                )
+                .into_any_element()
+            } else if self.binary && self.image_preview.is_none() {
+                let fname = self.file_name();
+                let size_lbl = format_preview_bytes(self.size);
                 div()
                     .flex_1()
+                    .size_full()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_size(theme::st(12.0))
-                    .text_color(theme::ink_muted())
-                    .child("Loading remote file...")
-                    .into_any_element()
-            } else if self.binary {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(theme::st(12.0))
-                    .text_color(theme::ink_muted())
-                    .child("Binary file — right-click tab or Explorer row to Open on PC.")
+                    .gap(theme::s(10.0))
+                    .child(icons::icon(icons::FILE, 24.0, theme::ink_muted()))
+                    .child(
+                        div()
+                            .text_size(theme::st(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::ink_bright())
+                            .child(SharedString::from(format!("{fname} · {size_lbl}"))),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::st(11.5))
+                            .text_color(theme::ink_secondary())
+                            .child("Binary file cannot be edited inline"),
+                    )
+                    .child(
+                        div()
+                            .id("ed-binary-open-pc")
+                            .mt(theme::s(4.0))
+                            .px(theme::s(14.0))
+                            .py(theme::s(7.0))
+                            .rounded(theme::s(6.0))
+                            .bg(theme::btn_primary_bg())
+                            .hover(|s| s.bg(theme::btn_primary_hover()))
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(6.0))
+                            .text_size(theme::st(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::btn_primary_fg())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.trigger_open_on_pc(window, cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::OPEN_EXTERNAL, 13.0, theme::btn_primary_fg()))
+                            .child("Open on PC"),
+                    )
                     .into_any_element()
             } else {
                 let entity = cx.entity().clone();
@@ -3012,6 +3690,7 @@ impl Render for EditorPane {
                                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                                     cx.stop_propagation();
                                     ent.update(cx, |ed, cx| {
+                                        ed.search_focused = false;
                                         let col = ed.x_to_char_col_with_layout(
                                             idx,
                                             ev.position.x,
@@ -3105,28 +3784,39 @@ impl Render for EditorPane {
                             }
                             code_box = code_box.child(line_content);
                             if let Some(ax) = agent_x_px {
-                                code_box = code_box.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(1.0))
-                                        .bottom(px(1.0))
-                                        .left(px(ax - scroll_x))
-                                        .flex()
-                                        .items_center()
-                                        .child(div().w(px(2.0)).h_full().bg(theme::accent()))
-                                        .child(
-                                            div()
-                                                .ml(px(6.0))
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(3.0))
-                                                .bg(theme::accent())
-                                                .text_size(px(9.0))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme::accent_fg())
-                                                .child("AGENT"),
-                                        ),
-                                );
+                                let raw_left = ax - scroll_x;
+                                let badge_left =
+                                    clamp_agent_badge_left(raw_left, vp_w, theme::sf(54.0));
+                                code_box = code_box
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(1.0))
+                                            .bottom(px(1.0))
+                                            .left(px(raw_left))
+                                            .w(px(2.0))
+                                            .bg(theme::accent()),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(1.0))
+                                            .bottom(px(1.0))
+                                            .left(px(badge_left))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .px(theme::s(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(theme::s(3.0))
+                                                    .bg(theme::accent())
+                                                    .text_size(theme::st(10.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::accent_fg())
+                                                    .child("AGENT"),
+                                            ),
+                                    );
                             }
                             if let Some(cx_px) = caret_x_px {
                                 code_box = code_box.child(
@@ -3204,7 +3894,7 @@ impl Render for EditorPane {
                         row.child(
                             div()
                                 .id(SharedString::from(format!("ed-vscroll-{}", self.path)))
-                                .w(px(10.0))
+                                .w(theme::s(12.0))
                                 .h_full()
                                 .flex_shrink_0()
                                 .px(px(2.0))
@@ -3451,5 +4141,79 @@ mod tests {
         trim_undo_stack(&mut stack, 64, 1_024);
         assert_eq!(stack.len(), MIN_UNDO_ENTRIES);
         assert!(stack.last().unwrap().lines[0].starts_with("line-79:"));
+    }
+
+    #[test]
+    fn truncated_buffer_blocks_edits_and_save_while_normal_save_tracks_mod_time() {
+        // Truncated files block both save() and text insertion with the exact read-only message.
+        assert_eq!(
+            resolve_save_expected_mod(false, 1_700_000_000, true),
+            Err(TRUNCATED_READONLY_TOAST)
+        );
+        assert_eq!(
+            resolve_save_expected_mod(true, 1_700_000_000, true),
+            Err(TRUNCATED_READONLY_TOAST)
+        );
+
+        let mut lines = vec!["hello".to_string()];
+        let (mut cl, mut cc) = (0, 5);
+        assert_eq!(
+            insert_text_into_lines(&mut lines, &mut cl, &mut cc, true, " world"),
+            Err(TRUNCATED_READONLY_TOAST)
+        );
+        assert_eq!(lines, vec!["hello"]);
+        assert_eq!((cl, cc), (0, 5));
+
+        // Non-truncated saves preserve expected mod_time unless force=true.
+        assert_eq!(resolve_save_expected_mod(false, 42_000, false), Ok(42_000));
+        assert_eq!(resolve_save_expected_mod(true, 42_000, false), Ok(0));
+
+        // Non-truncated edits mutate lines cleanly.
+        assert_eq!(
+            insert_text_into_lines(&mut lines, &mut cl, &mut cc, false, " world"),
+            Ok(())
+        );
+        assert_eq!(lines, vec!["hello world"]);
+        assert_eq!((cl, cc), (0, 11));
+    }
+
+    #[test]
+    fn editor_shortcuts_bubble_without_hijacking_delete_line() {
+        // Ctrl+Shift+K must stay in EditorPane to delete lines.
+        assert!(!should_bubble_editor_shortcut("k", Some("K"), true, false, true, false));
+        // Plain Ctrl+K bubbles.
+        assert!(should_bubble_editor_shortcut("k", Some("k"), true, false, false, false));
+        // Workbench Ctrl+Shift+* shortcuts bubble cleanly.
+        for (k, ch) in [
+            ("p", "P"),
+            ("o", "O"),
+            ("b", "B"),
+            ("d", "D"),
+            ("w", "W"),
+            ("n", "N"),
+            ("m", "M"),
+        ] {
+            assert!(
+                should_bubble_editor_shortcut(k, Some(ch), true, false, true, false),
+                "expected Ctrl+Shift+{ch} to bubble"
+            );
+        }
+        assert!(should_bubble_editor_shortcut("\\", Some("\\"), true, false, false, false));
+        assert!(should_bubble_editor_shortcut(",", Some(","), true, false, false, false));
+        assert!(should_bubble_editor_shortcut("f1", None, false, false, false, false));
+        assert!(should_bubble_editor_shortcut("f11", None, false, false, false, false));
+        // Normal editor actions do NOT bubble.
+        assert!(!should_bubble_editor_shortcut("s", Some("s"), true, false, false, false));
+        assert!(!should_bubble_editor_shortcut("f", Some("f"), true, false, false, false));
+    }
+
+    #[test]
+    fn agent_badge_left_clamps_inside_viewport() {
+        // Normal position stays just right of cursor.
+        assert_eq!(clamp_agent_badge_left(100.0, 500.0, 54.0), 108.0);
+        // Near right edge clamps so the badge never clips.
+        assert_eq!(clamp_agent_badge_left(490.0, 500.0, 54.0), 440.0);
+        // Scrolled past left edge clamps inside left bound.
+        assert_eq!(clamp_agent_badge_left(-40.0, 500.0, 54.0), 4.0);
     }
 }

@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -6,11 +7,96 @@ use gpui::prelude::*;
 use gpui::TitlebarOptions;
 use gpui::{
     div, point, px, size, Animation, AnimationExt, AnyElement, App, Bounds, Context, MouseButton,
-    SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    Rgba, SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
     WindowHandle, WindowKind, WindowOptions,
 };
 
 use crate::{icons, theme};
+
+const MAX_QUEUED_CARDS: usize = 16;
+const HOVER_TICK_MS: u64 = 200;
+
+static HOVERED_TOAST_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Tracks the currently hovered toast ID so callers (including in-app stacks) can pause auto-dismiss.
+pub fn set_hovered_toast(id: Option<u64>) {
+    HOVERED_TOAST_ID.store(id.unwrap_or(0), Ordering::Relaxed);
+}
+
+pub fn clear_hovered_toast(id: u64) {
+    let _ = HOVERED_TOAST_ID.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+pub fn is_toast_hovered(id: u64) -> bool {
+    id != 0 && HOVERED_TOAST_ID.load(Ordering::Relaxed) == id
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        return prefix;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut trimmed: String = s.chars().take(keep).collect();
+    while trimmed.ends_with(char::is_whitespace) {
+        trimmed.pop();
+    }
+    trimmed.push('…');
+    trimmed
+}
+
+fn tone_tokens(tone: ToastTone) -> (Rgba, Rgba, &'static str, Rgba, Rgba) {
+    match tone {
+        ToastTone::Attention => (
+            theme::waiting(),
+            theme::waiting_tint(),
+            icons::BELL,
+            theme::bg_surface(),
+            theme::border_widget(),
+        ),
+        ToastTone::Success => (
+            theme::ready(),
+            theme::ready_tint(),
+            icons::CHECK,
+            theme::bg_surface(),
+            theme::border_widget(),
+        ),
+        ToastTone::Error => (
+            theme::danger(),
+            theme::danger_tint(),
+            icons::CLOSE,
+            theme::danger_surface(),
+            theme::danger(),
+        ),
+        ToastTone::Info => (
+            theme::accent_link(),
+            theme::accent_tint(),
+            icons::BELL,
+            theme::bg_surface(),
+            theme::border_widget(),
+        ),
+    }
+}
+
+fn render_extra_badge(extra: usize) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(theme::s(6.0))
+        .py(theme::s(1.5))
+        .rounded(theme::s(4.0))
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border_strong())
+        .text_size(theme::st(10.5))
+        .text_color(theme::ink_secondary())
+        .child(SharedString::from(format!("+{extra} more")))
+        .into_any_element()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastTone {
@@ -65,17 +151,15 @@ pub fn render_toast_card(
     let id = t.id;
     let exiting = t.exiting;
     let ttl_ms = t.ttl_ms;
-    let (rail_color, badge_bg, icon_svg) = match t.tone {
-        ToastTone::Attention => (theme::waiting(), theme::waiting_tint(), icons::BELL),
-        ToastTone::Success => (theme::ready(), theme::ready_tint(), icons::CHECK),
-        ToastTone::Error => (theme::danger(), theme::danger_tint(), icons::CLOSE),
-        ToastTone::Info => (theme::accent(), theme::accent_tint(), icons::BELL),
-    };
-    let card_bg = if matches!(t.tone, ToastTone::Error) {
-        theme::danger_surface()
-    } else {
-        theme::bg_surface()
-    };
+    let hovered = is_toast_hovered(id);
+    let (tone_color, badge_bg, icon_svg, card_bg, border_color) = tone_tokens(t.tone);
+    let title_text = truncate_chars(&t.title, 76);
+    let detail_text = t
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| truncate_chars(d, 128));
 
     let card = div()
         .id(SharedString::from(format!("{id_prefix}-card-{id}")))
@@ -84,9 +168,16 @@ pub fn render_toast_card(
         .overflow_hidden()
         .bg(card_bg)
         .border_1()
-        .border_color(theme::border_widget())
+        .border_color(border_color)
         .shadow_lg()
         .cursor_pointer()
+        .on_hover(move |&entered, _, _| {
+            if entered {
+                set_hovered_toast(Some(id));
+            } else {
+                clear_hovered_toast(id);
+            }
+        })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx);
@@ -95,86 +186,71 @@ pub fn render_toast_card(
         .flex_col()
         .child(
             div()
+                .w_full()
+                .px(theme::s(12.0))
+                .py(theme::s(10.0))
                 .flex()
-                .child(div().w(px(3.0)).flex_shrink_0().bg(rail_color))
+                .items_start()
+                .gap(theme::s(10.0))
+                .child(
+                    div()
+                        .w(theme::s(24.0))
+                        .h(theme::s(24.0))
+                        .rounded(theme::s(6.0))
+                        .flex_shrink_0()
+                        .bg(badge_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon(icon_svg, 13.0, tone_color)),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(theme::s(11.0))
-                        .py(theme::s(9.0))
+                        .flex()
+                        .flex_col()
+                        .gap(theme::s(3.0))
+                        .child(
+                            div()
+                                .text_size(theme::st(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if matches!(t.tone, ToastTone::Error) {
+                                    theme::danger_ink()
+                                } else {
+                                    theme::ink_bright()
+                                })
+                                .overflow_hidden()
+                                .child(SharedString::from(title_text)),
+                        )
+                        .when_some(detail_text, |col, d| {
+                            col.child(
+                                div()
+                                    .text_size(theme::st(11.0))
+                                    .text_color(theme::ink_secondary())
+                                    .overflow_hidden()
+                                    .child(SharedString::from(d)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-x-{id}")))
+                        .w(theme::s(24.0))
+                        .h(theme::s(24.0))
+                        .rounded(theme::s(5.0))
+                        .flex_shrink_0()
+                        .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(theme::s(10.0))
-                        .child(
-                            div()
-                                .w(theme::s(24.0))
-                                .h(theme::s(24.0))
-                                .rounded(theme::s(6.0))
-                                .flex_shrink_0()
-                                .bg(badge_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icons::icon(icon_svg, 13.0, rail_color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(theme::s(1.5))
-                                .child(
-                                    div()
-                                        .text_size(theme::st(9.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rail_color)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(SharedString::from(t.eyebrow.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme::st(12.2))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(if matches!(t.tone, ToastTone::Error) {
-                                            theme::danger_ink()
-                                        } else {
-                                            theme::ink_bright()
-                                        })
-                                        .overflow_hidden()
-                                        .child(SharedString::from(t.title.clone())),
-                                )
-                                .when_some(t.detail.clone(), |col, d| {
-                                    col.child(
-                                        div()
-                                            .text_size(theme::st(11.0))
-                                            .text_color(theme::ink_secondary())
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(SharedString::from(d)),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}-x-{id}")))
-                                .w(theme::s(20.0))
-                                .h(theme::s(20.0))
-                                .rounded(theme::s(5.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(theme::bg_elevated()))
-                                .active(|s| s.opacity(0.7))
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    on_dismiss(window, cx);
-                                })
-                                .child(icons::icon(icons::CLOSE, 11.5, theme::ink_muted())),
-                        ),
+                        .justify_center()
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .active(|s| s.opacity(0.7))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_dismiss(window, cx);
+                        })
+                        .child(icons::icon(icons::CLOSE, 12.0, theme::ink_muted())),
                 ),
         )
         .when(!exiting, |c| {
@@ -183,16 +259,24 @@ pub fn render_toast_card(
                     .h(px(2.0))
                     .w_full()
                     .bg(theme::border_subtle())
-                    .child(
+                    .child(if hovered {
                         div()
                             .h_full()
-                            .bg(rail_color)
+                            .w_full()
+                            .bg(tone_color)
+                            .opacity(0.45)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .h_full()
+                            .bg(tone_color)
                             .with_animation(
                                 SharedString::from(format!("{id_prefix}-bar-{id}")),
                                 Animation::new(Duration::from_millis(ttl_ms)),
                                 |bar, d| bar.w(gpui::relative(1.0 - d)),
-                            ),
-                    ),
+                            )
+                            .into_any_element()
+                    }),
             )
         });
 
@@ -240,22 +324,22 @@ fn overlay_physical_size(card_count: usize, scale_factor: f32) -> (u32, u32) {
 fn render_overlay_card_row(
     t: &ToastCardData,
     with_top_divider: bool,
+    is_hovered: bool,
+    extra_count: usize,
+    on_hover: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let id = t.id;
     let ttl_ms = t.ttl_ms;
-    let (rail_color, badge_bg, icon_svg) = match t.tone {
-        ToastTone::Attention => (theme::waiting(), theme::waiting_tint(), icons::BELL),
-        ToastTone::Success => (theme::ready(), theme::ready_tint(), icons::CHECK),
-        ToastTone::Error => (theme::danger(), theme::danger_tint(), icons::CLOSE),
-        ToastTone::Info => (theme::accent(), theme::accent_tint(), icons::BELL),
-    };
-    let card_bg = if matches!(t.tone, ToastTone::Error) {
-        theme::danger_surface()
-    } else {
-        theme::bg_surface()
-    };
+    let (tone_color, badge_bg, icon_svg, card_bg, _) = tone_tokens(t.tone);
+    let title_text = truncate_chars(&t.title, 44);
+    let detail_text = t
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| truncate_chars(d, 88));
 
     div()
         .id(SharedString::from(format!("sys-toast-card-{id}")))
@@ -268,6 +352,9 @@ fn render_overlay_card_row(
             d.border_t_1().border_color(theme::border_subtle())
         })
         .cursor_pointer()
+        .on_hover(move |&entered, window, cx| {
+            on_hover(entered, window, cx);
+        })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx);
@@ -278,48 +365,41 @@ fn render_overlay_card_row(
             div()
                 .flex_1()
                 .min_h_0()
+                .px(theme::s(12.0))
+                .py(theme::s(9.0))
                 .flex()
-                .child(div().w(px(3.0)).flex_shrink_0().bg(rail_color))
+                .items_start()
+                .gap(theme::s(10.0))
+                .child(
+                    div()
+                        .w(theme::s(24.0))
+                        .h(theme::s(24.0))
+                        .rounded(theme::s(6.0))
+                        .flex_shrink_0()
+                        .bg(badge_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon(icon_svg, 13.0, tone_color)),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(theme::s(11.0))
-                        .py(theme::s(8.0))
                         .flex()
-                        .items_center()
-                        .gap(theme::s(10.0))
+                        .flex_col()
+                        .gap(theme::s(3.0))
                         .child(
                             div()
-                                .w(theme::s(24.0))
-                                .h(theme::s(24.0))
-                                .rounded(theme::s(6.0))
-                                .flex_shrink_0()
-                                .bg(badge_bg)
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .child(icons::icon(icon_svg, 13.0, rail_color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
+                                .gap(theme::s(6.0))
                                 .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(theme::s(1.5))
                                 .child(
                                     div()
-                                        .text_size(theme::st(9.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rail_color)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(SharedString::from(t.eyebrow.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme::st(12.2))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(theme::st(12.5))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if matches!(t.tone, ToastTone::Error) {
                                             theme::danger_ink()
@@ -328,37 +408,40 @@ fn render_overlay_card_row(
                                         })
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .child(SharedString::from(t.title.clone())),
+                                        .child(SharedString::from(title_text)),
                                 )
-                                .when_some(t.detail.clone(), |col, d| {
-                                    col.child(
-                                        div()
-                                            .text_size(theme::st(11.0))
-                                            .text_color(theme::ink_secondary())
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(SharedString::from(d)),
-                                    )
+                                .when(extra_count > 0, |row| {
+                                    row.child(render_extra_badge(extra_count))
                                 }),
                         )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("sys-toast-x-{id}")))
-                                .w(theme::s(20.0))
-                                .h(theme::s(20.0))
-                                .rounded(theme::s(5.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(theme::bg_elevated()))
-                                .active(|s| s.opacity(0.7))
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    on_dismiss(window, cx);
-                                })
-                                .child(icons::icon(icons::CLOSE, 11.5, theme::ink_muted())),
-                        ),
+                        .when_some(detail_text, |col, d| {
+                            col.child(
+                                div()
+                                    .text_size(theme::st(11.0))
+                                    .text_color(theme::ink_secondary())
+                                    .overflow_hidden()
+                                    .child(SharedString::from(d)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("sys-toast-x-{id}")))
+                        .w(theme::s(24.0))
+                        .h(theme::s(24.0))
+                        .rounded(theme::s(5.0))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .active(|s| s.opacity(0.7))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_dismiss(window, cx);
+                        })
+                        .child(icons::icon(icons::CLOSE, 12.0, theme::ink_muted())),
                 ),
         )
         .child(
@@ -367,16 +450,24 @@ fn render_overlay_card_row(
                 .w_full()
                 .flex_shrink_0()
                 .bg(theme::border_subtle())
-                .child(
+                .child(if is_hovered {
                     div()
                         .h_full()
-                        .bg(rail_color)
+                        .w_full()
+                        .bg(tone_color)
+                        .opacity(0.45)
+                        .into_any_element()
+                } else {
+                    div()
+                        .h_full()
+                        .bg(tone_color)
                         .with_animation(
                             SharedString::from(format!("sys-toast-bar-{id}")),
                             Animation::new(Duration::from_millis(ttl_ms)),
                             |bar, d| bar.w(gpui::relative(1.0 - d)),
-                        ),
-                ),
+                        )
+                        .into_any_element()
+                }),
         )
         .into_any_element()
 }
@@ -387,31 +478,51 @@ fn render_overlay_card_row(
 /// itself once the last notification exits.
 pub struct NotificationOverlay {
     cards: Vec<ToastCardData>,
+    hovered_id: Option<u64>,
     own_handle: Option<WindowHandle<Self>>,
     on_click: Rc<dyn Fn(ToastCardData, &mut App)>,
     on_closed: Rc<dyn Fn(&mut App)>,
 }
 
 impl NotificationOverlay {
+    fn schedule_auto_dismiss(id: u64, ttl_ms: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut remaining = ttl_ms;
+            while remaining > 0 {
+                let step = remaining.min(HOVER_TICK_MS);
+                cx.background_executor()
+                    .timer(Duration::from_millis(step))
+                    .await;
+                let mut alive = false;
+                let mut paused = false;
+                let res = this.update(cx, |ov, _| {
+                    alive = ov.cards.iter().any(|c| c.id == id);
+                    paused = ov.hovered_id == Some(id);
+                });
+                if res.is_err() || !alive {
+                    return;
+                }
+                if !paused {
+                    remaining = remaining.saturating_sub(step);
+                }
+            }
+            let _ = this.update(cx, |ov, cx| {
+                ov.dismiss_card(id, cx);
+            });
+        })
+        .detach();
+    }
+
     fn new(
         first_card: ToastCardData,
         on_click: Rc<dyn Fn(ToastCardData, &mut App)>,
         on_closed: Rc<dyn Fn(&mut App)>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let id = first_card.id;
-        let ttl_ms = first_card.ttl_ms;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(ttl_ms))
-                .await;
-            let _ = this.update(cx, |ov, cx| {
-                ov.dismiss_card(id, cx);
-            });
-        })
-        .detach();
+        Self::schedule_auto_dismiss(first_card.id, first_card.ttl_ms, cx);
         Self {
             cards: vec![first_card],
+            hovered_id: None,
             own_handle: None,
             on_click,
             on_closed,
@@ -420,6 +531,22 @@ impl NotificationOverlay {
 
     pub fn set_window_handle(&mut self, handle: WindowHandle<Self>) {
         self.own_handle = Some(handle);
+    }
+
+    fn set_card_hovered(&mut self, id: u64, entered: bool, cx: &mut Context<Self>) {
+        if entered {
+            set_hovered_toast(Some(id));
+            if self.hovered_id != Some(id) {
+                self.hovered_id = Some(id);
+                cx.notify();
+            }
+        } else {
+            clear_hovered_toast(id);
+            if self.hovered_id == Some(id) {
+                self.hovered_id = None;
+                cx.notify();
+            }
+        }
     }
 
     fn sync_window_geometry(&self, window: &mut Window) {
@@ -440,26 +567,26 @@ impl NotificationOverlay {
         let id = card.id;
         let ttl_ms = card.ttl_ms;
         self.cards.push(card);
-        while self.cards.len() > 2 {
-            self.cards.remove(0);
+        while self.cards.len() > MAX_QUEUED_CARDS {
+            let dropped = self.cards.remove(0);
+            if self.hovered_id == Some(dropped.id) {
+                self.hovered_id = None;
+                clear_hovered_toast(dropped.id);
+            }
         }
         self.sync_window_geometry(window);
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(ttl_ms))
-                .await;
-            let _ = this.update(cx, |ov, cx| {
-                ov.dismiss_card(id, cx);
-            });
-        })
-        .detach();
+        Self::schedule_auto_dismiss(id, ttl_ms, cx);
     }
 
     pub fn dismiss_card(&mut self, id: u64, cx: &mut Context<Self>) {
         let prev_len = self.cards.len();
         self.cards.retain(|c| c.id != id);
+        if self.hovered_id == Some(id) {
+            self.hovered_id = None;
+            clear_hovered_toast(id);
+        }
         if self.cards.len() == prev_len {
             return;
         }
@@ -495,6 +622,10 @@ impl Render for NotificationOverlay {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity().downgrade();
         let on_click_cb = self.on_click.clone();
+        let visible_start = self.cards.len().saturating_sub(2);
+        let extra = visible_start;
+        let visible = &self.cards[visible_start..];
+        let vis_len = visible.len();
 
         div()
             .id("srv-system-notify-overlay")
@@ -505,15 +636,25 @@ impl Render for NotificationOverlay {
             .border_color(theme::border_widget())
             .flex()
             .flex_col()
-            .children(self.cards.iter().enumerate().map(|(idx, t)| {
+            .children(visible.iter().enumerate().map(|(idx, t)| {
                 let card_clone = t.clone();
                 let id = t.id;
+                let is_hovered = self.hovered_id == Some(id);
+                let extra_for_row = if idx + 1 == vis_len { extra } else { 0 };
+                let ent_hover = entity.clone();
                 let ent_click = entity.clone();
                 let ent_dismiss = entity.clone();
                 let cb = on_click_cb.clone();
                 render_overlay_card_row(
                     t,
                     idx > 0,
+                    is_hovered,
+                    extra_for_row,
+                    move |entered, _, cx| {
+                        if let Some(e) = ent_hover.upgrade() {
+                            e.update(cx, |ov, cx| ov.set_card_hovered(id, entered, cx));
+                        }
+                    },
                     move |_, cx| {
                         cb(card_clone.clone(), cx);
                         if let Some(e) = ent_click.upgrade() {
@@ -615,5 +756,27 @@ mod tests {
         let (w_hi, h_hi) = overlay_physical_size(1, 1.5);
         assert!(w_hi > w1 && h_hi > h1);
         assert!(w_hi <= 800 && h_hi <= 260);
+    }
+
+    #[test]
+    fn truncate_chars_respects_utf8_boundaries_and_ellipsis() {
+        assert_eq!(truncate_chars("hello", 10), "hello");
+        assert_eq!(truncate_chars("hello", 5), "hello");
+        assert_eq!(truncate_chars("hello world", 7), "hello…");
+        assert_eq!(truncate_chars("привет мир", 7), "привет…");
+    }
+
+    #[test]
+    fn hover_tracking_clears_only_matching_toast_id() {
+        set_hovered_toast(Some(42));
+        assert!(is_toast_hovered(42));
+        assert!(!is_toast_hovered(99));
+
+        // Stale leave from a previous toast must not wipe the newly hovered toast.
+        clear_hovered_toast(99);
+        assert!(is_toast_hovered(42));
+
+        clear_hovered_toast(42);
+        assert!(!is_toast_hovered(42));
     }
 }

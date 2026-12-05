@@ -151,6 +151,49 @@ pub fn detect_agent_file_hint(snap: &TerminalSnapshot) -> Option<(String, Option
     None
 }
 
+/// Returns true when a keystroke belongs to a non-conflicting workbench shortcut
+/// and should bubble up to `Workspace` instead of being sent to the remote PTY.
+/// Plain `Ctrl+B`/`D`/`W`/`K`/`N` are intentionally NEVER intercepted so tmux, EOF,
+/// kill-word, kill-line, and shell history work natively.
+pub(crate) fn should_bubble_terminal_shortcut(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let norm = normalize_hotkey(&lower, key_char);
+
+    if emulator::match_tab_hotkey(&lower, key_char, ctrl, alt, shift, platform).is_some() {
+        return true;
+    }
+    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r')) {
+        return true;
+    }
+    if !ctrl && !alt && !shift && !platform && matches!(lower.as_str(), "f1" | "f11") {
+        return true;
+    }
+    if (ctrl || platform)
+        && shift
+        && !alt
+        && matches!(norm, Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm'))
+    {
+        return true;
+    }
+    if (ctrl || platform)
+        && !alt
+        && (matches!(norm, Some('\\' | '=' | '+' | '-' | '_' | '0'))
+            || (!shift && norm == Some(','))
+            || matches!(lower.as_str(), "\\" | "=" | "+" | "-" | "0")
+            || (!shift && lower == ","))
+    {
+        return true;
+    }
+    false
+}
+
 pub struct TerminalPane {
     pub server_host: String,
     pub session: SessionInfo,
@@ -198,6 +241,7 @@ pub struct TerminalPane {
     on_file_hint: Option<Rc<dyn Fn(String, Option<usize>, &mut App)>>,
     on_alert: Option<Rc<dyn Fn(String, Option<String>, &mut App)>>,
     on_user_input: Option<Rc<dyn Fn(String, bool, &mut App)>>,
+    on_close_tab: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     saw_initial_frame: bool,
     ever_had_frame: bool,
     stream_gen: u64,
@@ -276,6 +320,7 @@ impl TerminalPane {
             on_file_hint: None,
             on_alert: None,
             on_user_input: None,
+            on_close_tab: None,
             saw_initial_frame: false,
             ever_had_frame: false,
             stream_gen: 0,
@@ -359,6 +404,10 @@ impl TerminalPane {
 
     pub fn set_on_user_input(&mut self, cb: impl Fn(String, bool, &mut App) + 'static) {
         self.on_user_input = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_close_tab(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_close_tab = Some(Box::new(cb));
     }
 
     fn notify_user_input(&self, submitted: bool, cx: &mut App) {
@@ -1022,35 +1071,15 @@ impl TerminalPane {
         let mods = ks.modifiers;
         let norm = normalize_hotkey(&key, ks.key_char.as_deref());
 
-        // Let workspace-level global shortcuts bubble up untouched (supporting EN + RU layout).
-        if emulator::match_tab_hotkey(
+        // Bubble ONLY safe non-conflicting workbench shortcuts; keep plain Ctrl+B/D/W/K/N in PTY.
+        if should_bubble_terminal_shortcut(
             &key,
             ks.key_char.as_deref(),
             mods.control,
             mods.alt,
             mods.shift,
             mods.platform,
-        )
-        .is_some()
-        {
-            return;
-        }
-        if (mods.control || mods.platform)
-            && !mods.alt
-            && matches!(
-                norm,
-                Some('w' | 'k' | 'b' | 'd' | '\\' | 'n' | '=' | '+' | '-' | '0' | ',')
-            )
-        {
-            return;
-        }
-        if key == "f1" && !mods.control && !mods.alt && !mods.shift {
-            return;
-        }
-        if (mods.control || mods.platform) && mods.shift && norm == Some('p') {
-            return;
-        }
-        if mods.alt && !mods.control && !mods.platform && norm == Some('r') {
+        ) {
             return;
         }
 
@@ -1341,6 +1370,49 @@ mod tests {
         // Crossing color threshold (80ms / 180ms) always updates immediately.
         assert!(should_update_displayed_latency(Some(78), 81));
         assert!(should_update_displayed_latency(Some(179), 182));
+    }
+
+    #[test]
+    fn terminal_key_passthrough_preserves_pty_ctrl_keys_and_bubbles_safe_shortcuts() {
+        // Essential shell / tmux control keys MUST NOT be intercepted.
+        for (k, ch) in [("b", "b"), ("d", "d"), ("w", "w"), ("k", "k"), ("n", "n"), ("c", "c")] {
+            assert!(
+                !should_bubble_terminal_shortcut(k, Some(ch), true, false, false, false),
+                "plain Ctrl+{ch} must pass through to remote PTY"
+            );
+        }
+
+        // Safe Ctrl+Shift workbench shortcuts bubble cleanly (EN + RU layouts).
+        for (k, ch) in [
+            ("p", "P"),
+            ("o", "O"),
+            ("b", "B"),
+            ("d", "D"),
+            ("w", "W"),
+            ("n", "N"),
+            ("m", "M"),
+            ("щ", "Щ"), // RU Ctrl+Shift+O
+            ("з", "З"), // RU Ctrl+Shift+P
+        ] {
+            assert!(
+                should_bubble_terminal_shortcut(k, Some(ch), true, false, true, false),
+                "expected Ctrl+Shift+{ch} to bubble to Workspace"
+            );
+        }
+
+        // Non-conflicting split, settings, zoom, tab, rename, and function keys bubble.
+        assert!(should_bubble_terminal_shortcut("\\", Some("\\"), true, false, false, false));
+        assert!(should_bubble_terminal_shortcut(",", Some(","), true, false, false, false));
+        assert!(should_bubble_terminal_shortcut("=", Some("="), true, false, false, false));
+        assert!(should_bubble_terminal_shortcut("-", Some("-"), true, false, false, false));
+        assert!(should_bubble_terminal_shortcut("0", Some("0"), true, false, false, false));
+        assert!(should_bubble_terminal_shortcut("tab", None, true, false, false, false));
+        assert!(should_bubble_terminal_shortcut("tab", None, true, false, true, false));
+        assert!(should_bubble_terminal_shortcut("1", Some("1"), false, true, false, false));
+        assert!(should_bubble_terminal_shortcut("9", Some("9"), false, true, false, false));
+        assert!(should_bubble_terminal_shortcut("r", Some("r"), false, true, false, false));
+        assert!(should_bubble_terminal_shortcut("f1", None, false, false, false, false));
+        assert!(should_bubble_terminal_shortcut("f11", None, false, false, false, false));
     }
 }
 
@@ -1762,284 +1834,9 @@ impl Render for TerminalPane {
             .bg(theme::bg_canvas())
             .overflow_hidden()
             .child(term_el)
-            // Scrollback indicator pill (only when scrolled up)
-            .when(scrolled > 0, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(theme::s(10.0))
-                        .right(theme::s(12.0))
-                        .px(theme::s(10.0))
-                        .py(theme::s(4.0))
-                        .rounded(theme::s(8.0))
-                        .bg(theme::bg_surface())
-                        .border_1()
-                        .border_color(theme::border_widget())
-                        .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
-                        .text_size(theme::st(11.5))
-                        .text_color(theme::ink_primary())
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.emulator.scroll_to_bottom();
-                                this.snapshot = Arc::new(this.emulator.snapshot());
-                                cx.notify();
-                            }),
-                        )
-                        .child(SharedString::from(format!(
-                            "↑ {scrolled} lines · Jump to bottom"
-                        ))),
-                )
-            })
-            // Sleek non-clipping architectural link preview chip (top-right — never covers TUI bottom status bar)
-            .when_some(hovered_link_hint, |el, (icon_svg, crumb, primary_name, is_file)| {
-                let top_offset = if self.status_toast.is_some() {
-                    68.0
-                } else if scrolled > 0 {
-                    44.0
-                } else {
-                    10.0
-                };
-                el.child(
-                    div()
-                        .id(SharedString::from(format!("term-link-chip-{link_hover_seq}")))
-                        .absolute()
-                        .top(theme::s(top_offset))
-                        .right(theme::s(12.0))
-                        .max_w(theme::s(520.0))
-                        .px(theme::s(8.0))
-                        .py(theme::s(5.0))
-                        .rounded(theme::s(7.0))
-                        .bg(theme::bg_surface())
-                        .border_1()
-                        .border_color(theme::border_widget())
-                        .shadow_lg()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(7.0))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .w(theme::s(20.0))
-                                .h(theme::s(20.0))
-                                .rounded(theme::s(5.0))
-                                .flex_shrink_0()
-                                .bg(theme::accent_tint())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icons::icon(icon_svg, 12.0, theme::accent_link())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .flex()
-                                .items_center()
-                                .when(!crumb.is_empty(), |row| {
-                                    row.child(
-                                        div()
-                                            .font_family(theme::mono_font_family())
-                                            .text_size(theme::st(10.5))
-                                            .text_color(theme::ink_muted())
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .child(SharedString::from(crumb)),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(theme::mono_font_family())
-                                        .text_size(theme::st(11.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::ink_bright())
-                                        .whitespace_nowrap()
-                                        .child(SharedString::from(primary_name)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(1.0))
-                                .h(theme::s(12.0))
-                                .flex_shrink_0()
-                                .bg(theme::border_subtle()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(theme::s(5.0))
-                                .child(
-                                    div()
-                                        .px(theme::s(5.0))
-                                        .py(theme::s(1.0))
-                                        .rounded(theme::s(4.0))
-                                        .bg(theme::bg_input())
-                                        .border_1()
-                                        .border_color(theme::border_subtle())
-                                        .text_size(theme::st(9.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::ink_primary())
-                                        .child("Click"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme::st(10.0))
-                                        .text_color(theme::ink_secondary())
-                                        .whitespace_nowrap()
-                                        .child(if is_file { "File View" } else { "Browser" }),
-                                )
-                                .when(is_file, |acts| {
-                                    acts.child(
-                                        div()
-                                            .ml(theme::s(2.0))
-                                            .px(theme::s(4.5))
-                                            .py(theme::s(1.0))
-                                            .rounded(theme::s(4.0))
-                                            .bg(theme::bg_input())
-                                            .border_1()
-                                            .border_color(theme::border_subtle())
-                                            .text_size(theme::st(9.5))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme::ink_primary())
-                                            .child("⇧"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme::st(10.0))
-                                            .text_color(theme::ink_muted())
-                                            .whitespace_nowrap()
-                                            .child("PC"),
-                                    )
-                                }),
-                        )
-                        .with_animation(
-                            SharedString::from(format!("term-link-in-{link_hover_seq}")),
-                            Animation::new(Duration::from_millis(155))
-                                .with_easing(theme::ease_out_quart),
-                            |c, d| c.opacity(d).mt(theme::s((1.0 - d) * -4.0)),
-                        ),
-                )
-            })
-            // Strict architectural floating toast (top-right inside terminal so it never collides with global stack)
-            .when_some(self.status_toast.clone(), |el, (msg, is_err, seq, exiting)| {
-                let rail_color = if is_err { theme::danger() } else { theme::accent() };
-                let badge_bg = if is_err { theme::danger_tint() } else { theme::accent_tint() };
-                let ttl_ms = if is_err { 4200 } else { 2800 };
-                let card = div()
-                    .id(SharedString::from(format!("term-toast-{seq}")))
-                    .absolute()
-                    .top(theme::s(12.0))
-                    .right(theme::s(14.0))
-                    .min_w(theme::s(220.0))
-                    .max_w(theme::s(360.0))
-                    .rounded(theme::s(8.0))
-                    .overflow_hidden()
-                    .bg(if is_err {
-                        theme::danger_surface()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .border_1()
-                    .border_color(theme::border_widget())
-                    .shadow_lg()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.dismiss_toast(cx);
-                        }),
-                    )
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .child(div().w(px(3.0)).flex_shrink_0().bg(rail_color))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(theme::s(10.0))
-                                    .py(theme::s(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme::s(9.0))
-                                    .child(
-                                        div()
-                                            .w(theme::s(22.0))
-                                            .h(theme::s(22.0))
-                                            .rounded(theme::s(6.0))
-                                            .flex_shrink_0()
-                                            .bg(badge_bg)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icons::icon(
-                                                if is_err { icons::CLOSE } else { icons::CHECK },
-                                                12.0,
-                                                rail_color,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(theme::st(12.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(if is_err {
-                                                theme::danger_ink()
-                                            } else {
-                                                theme::ink_bright()
-                                            })
-                                            .child(SharedString::from(msg)),
-                                    ),
-                            ),
-                    )
-                    .when(!exiting, |c| {
-                        c.child(
-                            div()
-                                .h(px(2.0))
-                                .w_full()
-                                .bg(theme::border_subtle())
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .bg(rail_color)
-                                        .opacity(0.65)
-                                        .with_animation(
-                                            SharedString::from(format!("term-toast-ttl-{seq}")),
-                                            Animation::new(Duration::from_millis(ttl_ms)),
-                                            |bar, d| bar.w(relative((1.0 - d).max(0.0))),
-                                        ),
-                                ),
-                        )
-                    });
-
-                el.child(if exiting {
-                    card.with_animation(
-                        SharedString::from(format!("term-toast-out-{seq}")),
-                        Animation::new(Duration::from_millis(170))
-                            .with_easing(theme::ease_out_cubic),
-                        |c, d| c.opacity(1.0 - d).right(theme::s(14.0 - d * 14.0)),
-                    )
-                } else {
-                    card.with_animation(
-                        SharedString::from(format!("term-toast-in-{seq}")),
-                        Animation::new(Duration::from_millis(230))
-                            .with_easing(theme::ease_out_quart),
-                        |c, d| c.opacity(d).right(theme::s(14.0 - (1.0 - d) * 16.0)),
-                    )
-                })
-            })
-            // Architectural connection state: centered clean card during initial connect / snapshot load,
-            // compact non-intrusive top-right chip during live reconnect or session exit.
-            .when((!self.connected || !self.ever_had_frame) && !self.exited, |el| {
+            // Architectural connection state: centered clean card ONLY during initial connect / snapshot load
+            // (live mid-session disconnects render ONLY the non-blocking top-right reconnect chip below).
+            .when(!self.ever_had_frame && !self.exited, |el| {
                 let host_lbl = self.server_host.clone();
                 let sess_lbl = format!("{} · {}", self.session.display_title(), self.session.agent);
                 let attempt = self.reconnect_attempt;
@@ -2195,16 +1992,18 @@ impl Render for TerminalPane {
                                         .child(
                                             div()
                                                 .h_full()
-                                                .w(relative(0.36))
+                                                .w_full()
                                                 .bg(dot_color)
                                                 .with_animation(
                                                     SharedString::from(format!(
                                                         "term-conn-bar-{stream_gen}"
                                                     )),
-                                                    Animation::new(Duration::from_millis(1200))
+                                                    Animation::new(Duration::from_millis(1100))
                                                         .repeat()
-                                                        .with_easing(theme::ease_out_cubic),
-                                                    |bar, d| bar.ml(relative(d * 0.64)),
+                                                        .with_easing(gpui::pulsating_between(
+                                                            0.22, 0.90,
+                                                        )),
+                                                    |bar, v| bar.opacity(v),
                                                 ),
                                         ),
                                 )
@@ -2217,99 +2016,478 @@ impl Render for TerminalPane {
                         ),
                 )
             })
-            .when(self.exited || (!self.connected && self.ever_had_frame), |el| {
-                let is_exited = self.exited;
-                let rail_col = if is_exited {
-                    theme::ink_muted()
-                } else {
-                    theme::waiting()
-                };
-                let label = if is_exited {
-                    "Session exited".to_string()
-                } else if self.reconnect_attempt > 0 {
-                    format!("Reconnecting… #{}", self.reconnect_attempt)
-                } else {
-                    "Reconnecting…".to_string()
-                };
-                let chip_top = if self.status_toast.is_some() {
-                    68.0
-                } else {
-                    10.0
-                };
-                el.child(
-                    div()
-                        .id("term-live-status-chip")
-                        .absolute()
-                        .top(theme::s(chip_top))
-                        .right(theme::s(12.0))
-                        .rounded(theme::s(7.0))
-                        .overflow_hidden()
-                        .bg(theme::bg_surface())
-                        .border_1()
-                        .border_color(theme::border_widget())
-                        .shadow_lg()
-                        .flex()
-                        .child(div().w(px(3.0)).flex_shrink_0().bg(rail_col))
-                        .child(
-                            div()
-                                .px(theme::s(10.0))
-                                .py(theme::s(5.5))
-                                .flex()
-                                .items_center()
-                                .gap(theme::s(8.0))
-                                .child(
-                                    div()
-                                        .w(theme::s(6.5))
-                                        .h(theme::s(6.5))
-                                        .rounded(theme::s(4.0))
-                                        .bg(rail_col),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme::st(11.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::ink_primary())
-                                        .child(SharedString::from(label)),
-                                )
-                                .when(!is_exited, |bar| {
-                                    bar.child(
-                                        div()
-                                            .px(theme::s(7.0))
-                                            .py(theme::s(2.0))
-                                            .rounded(theme::s(5.0))
-                                            .bg(theme::bg_input())
-                                            .border_1()
-                                            .border_color(theme::border_strong())
-                                            .hover(|s| {
-                                                s.bg(theme::bg_input_hover())
-                                                    .border_color(theme::accent())
-                                            })
-                                            .text_size(theme::st(10.5))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme::ink_primary())
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.reconnect(cx);
-                                                }),
-                                            )
-                                            .child("Retry"),
+            // Single consolidated top-right overlay stack so status toast, live status/exited chip,
+            // Read-Only pill, scrollback pill, and link preview NEVER overlap.
+            .when(
+                self.status_toast.is_some()
+                    || self.exited
+                    || (!self.connected && self.ever_had_frame)
+                    || self.session.read_only
+                    || scrolled > 0
+                    || hovered_link_hint.is_some(),
+                |el| {
+                    let show_live_chip = self.exited || (!self.connected && self.ever_had_frame);
+                    let is_read_only = self.session.read_only;
+                    let toast_state = self.status_toast.clone();
+                    let link_hint = hovered_link_hint;
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(theme::s(10.0))
+                            .right(theme::s(12.0))
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(theme::s(6.0))
+                            // 1. Floating toast (clean full border + leading icon badge)
+                            .when_some(toast_state, |stack, (msg, is_err, seq, exiting)| {
+                                let accent_col =
+                                    if is_err { theme::danger() } else { theme::accent() };
+                                let badge_bg = if is_err {
+                                    theme::danger_tint()
+                                } else {
+                                    theme::accent_tint()
+                                };
+                                let ttl_ms = if is_err { 4200 } else { 2800 };
+                                let card = div()
+                                    .id(SharedString::from(format!("term-toast-{seq}")))
+                                    .min_w(theme::s(220.0))
+                                    .max_w(theme::s(360.0))
+                                    .rounded(theme::s(8.0))
+                                    .overflow_hidden()
+                                    .bg(if is_err {
+                                        theme::danger_surface()
+                                    } else {
+                                        theme::bg_surface()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_err {
+                                        theme::danger()
+                                    } else {
+                                        theme::border_widget()
+                                    })
+                                    .shadow_lg()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.dismiss_toast(cx);
+                                        }),
                                     )
-                                }),
-                        )
-                        .with_animation(
-                            SharedString::from(format!(
-                                "term-chip-in-{}-{}",
-                                self.stream_gen, is_exited
-                            )),
-                            Animation::new(Duration::from_millis(180))
-                                .with_easing(theme::ease_out_quart),
-                            |c, d| c.opacity(d).mt(theme::s((1.0 - d) * -4.0)),
-                        ),
-                )
-            })
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .px(theme::s(10.0))
+                                            .py(theme::s(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(9.0))
+                                            .child(
+                                                div()
+                                                    .w(theme::s(22.0))
+                                                    .h(theme::s(22.0))
+                                                    .rounded(theme::s(6.0))
+                                                    .flex_shrink_0()
+                                                    .bg(badge_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icons::icon(
+                                                        if is_err {
+                                                            icons::CLOSE
+                                                        } else {
+                                                            icons::CHECK
+                                                        },
+                                                        12.0,
+                                                        accent_col,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(theme::st(12.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(if is_err {
+                                                        theme::danger_ink()
+                                                    } else {
+                                                        theme::ink_bright()
+                                                    })
+                                                    .child(SharedString::from(msg)),
+                                            ),
+                                    )
+                                    .when(!exiting, |c| {
+                                        c.child(
+                                            div()
+                                                .h(px(2.0))
+                                                .w_full()
+                                                .bg(theme::border_subtle())
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .bg(accent_col)
+                                                        .opacity(0.65)
+                                                        .with_animation(
+                                                            SharedString::from(format!(
+                                                                "term-toast-ttl-{seq}"
+                                                            )),
+                                                            Animation::new(Duration::from_millis(
+                                                                ttl_ms,
+                                                            )),
+                                                            |bar, d| {
+                                                                bar.w(relative((1.0 - d).max(0.0)))
+                                                            },
+                                                        ),
+                                                ),
+                                        )
+                                    });
+
+                                stack.child(if exiting {
+                                    card.with_animation(
+                                        SharedString::from(format!("term-toast-out-{seq}")),
+                                        Animation::new(Duration::from_millis(170))
+                                            .with_easing(theme::ease_out_cubic),
+                                        |c, d| c.opacity(1.0 - d),
+                                    )
+                                } else {
+                                    card.with_animation(
+                                        SharedString::from(format!("term-toast-in-{seq}")),
+                                        Animation::new(Duration::from_millis(210))
+                                            .with_easing(theme::ease_out_quart),
+                                        |c, d| c.opacity(d),
+                                    )
+                                })
+                            })
+                            // 2. Live status / exited / reconnect chip (clean full border + leading dot)
+                            .when(show_live_chip, |stack| {
+                                let is_exited = self.exited;
+                                let dot_col = if is_exited {
+                                    theme::ink_muted()
+                                } else {
+                                    theme::waiting()
+                                };
+                                let label = if is_exited {
+                                    "Session exited".to_string()
+                                } else if self.reconnect_attempt > 0 {
+                                    format!("Reconnecting… #{}", self.reconnect_attempt)
+                                } else {
+                                    "Reconnecting…".to_string()
+                                };
+                                stack.child(
+                                    div()
+                                        .id("term-live-status-chip")
+                                        .rounded(theme::s(7.0))
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(if is_exited {
+                                            theme::border_widget()
+                                        } else {
+                                            theme::waiting()
+                                        })
+                                        .shadow_lg()
+                                        .px(theme::s(10.0))
+                                        .py(theme::s(5.5))
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::s(8.0))
+                                        .child(
+                                            div()
+                                                .w(theme::s(7.0))
+                                                .h(theme::s(7.0))
+                                                .rounded(theme::s(4.0))
+                                                .flex_shrink_0()
+                                                .bg(dot_col),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme::st(11.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::ink_primary())
+                                                .child(SharedString::from(label)),
+                                        )
+                                        .when(!is_exited, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .id("term-chip-retry")
+                                                    .px(theme::s(7.0))
+                                                    .py(theme::s(2.0))
+                                                    .rounded(theme::s(5.0))
+                                                    .bg(theme::bg_input())
+                                                    .border_1()
+                                                    .border_color(theme::border_strong())
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_input_hover())
+                                                            .border_color(theme::accent())
+                                                    })
+                                                    .text_size(theme::st(10.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::ink_primary())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.reconnect(cx);
+                                                        }),
+                                                    )
+                                                    .child("Retry"),
+                                            )
+                                        })
+                                        .when(is_exited, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .id("term-chip-close-tab")
+                                                    .px(theme::s(8.0))
+                                                    .py(theme::s(2.5))
+                                                    .rounded(theme::s(5.0))
+                                                    .bg(theme::bg_input())
+                                                    .border_1()
+                                                    .border_color(theme::border_strong())
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_input_hover())
+                                                            .border_color(theme::accent())
+                                                    })
+                                                    .text_size(theme::st(10.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::ink_bright())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Some(ref cb) = this.on_close_tab {
+                                                                cb(window, cx);
+                                                            } else if let Some(cb) =
+                                                                this.on_exit.clone()
+                                                            {
+                                                                let sid = this.session.id.clone();
+                                                                window.defer(cx, move |_w, cx| {
+                                                                    cb(sid, cx);
+                                                                });
+                                                            }
+                                                        }),
+                                                    )
+                                                    .child("Close Tab"),
+                                            )
+                                        })
+                                        .with_animation(
+                                            SharedString::from(format!(
+                                                "term-chip-in-{}-{}",
+                                                self.stream_gen, is_exited
+                                            )),
+                                            Animation::new(Duration::from_millis(180))
+                                                .with_easing(theme::ease_out_quart),
+                                            |c, d| c.opacity(d),
+                                        ),
+                                )
+                            })
+                            // 3. Read-Only session indicator pill
+                            .when(is_read_only, |stack| {
+                                stack.child(
+                                    div()
+                                        .id("term-readonly-pill")
+                                        .px(theme::s(9.0))
+                                        .py(theme::s(4.0))
+                                        .rounded(theme::s(7.0))
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(theme::border_widget())
+                                        .shadow_md()
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::s(6.0))
+                                        .child(icons::icon(icons::EYE, 12.0, theme::waiting()))
+                                        .child(
+                                            div()
+                                                .text_size(theme::st(11.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::ink_primary())
+                                                .child("Read-Only"),
+                                        ),
+                                )
+                            })
+                            // 4. Scrollback indicator pill (only when scrolled up)
+                            .when(scrolled > 0, |stack| {
+                                stack.child(
+                                    div()
+                                        .id("term-scrollback-pill")
+                                        .px(theme::s(10.0))
+                                        .py(theme::s(4.0))
+                                        .rounded(theme::s(8.0))
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(theme::border_widget())
+                                        .hover(|s| {
+                                            s.bg(theme::bg_elevated())
+                                                .text_color(theme::ink_bright())
+                                        })
+                                        .text_size(theme::st(11.5))
+                                        .text_color(theme::ink_primary())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.emulator.scroll_to_bottom();
+                                                this.snapshot = Arc::new(this.emulator.snapshot());
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(SharedString::from(format!(
+                                            "↑ {scrolled} lines · Jump to bottom"
+                                        ))),
+                                )
+                            })
+                            // 5. Architectural link preview chip (never covers TUI bottom status bar)
+                            .when_some(
+                                link_hint,
+                                |stack, (icon_svg, crumb, primary_name, is_file)| {
+                                    stack.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "term-link-chip-{link_hover_seq}"
+                                            )))
+                                            .max_w(theme::s(620.0))
+                                            .px(theme::s(8.0))
+                                            .py(theme::s(5.0))
+                                            .rounded(theme::s(7.0))
+                                            .bg(theme::bg_surface())
+                                            .border_1()
+                                            .border_color(theme::border_widget())
+                                            .shadow_lg()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(7.0))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(theme::s(20.0))
+                                                    .h(theme::s(20.0))
+                                                    .rounded(theme::s(5.0))
+                                                    .flex_shrink_0()
+                                                    .bg(theme::accent_tint())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icons::icon(
+                                                        icon_svg,
+                                                        12.0,
+                                                        theme::accent_link(),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(!crumb.is_empty(), |row| {
+                                                        row.child(
+                                                            div()
+                                                                .font_family(
+                                                                    theme::mono_font_family(),
+                                                                )
+                                                                .text_size(theme::st(10.5))
+                                                                .text_color(theme::ink_muted())
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .child(SharedString::from(crumb)),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .font_family(theme::mono_font_family())
+                                                            .text_size(theme::st(11.0))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme::ink_bright())
+                                                            .whitespace_nowrap()
+                                                            .child(SharedString::from(
+                                                                primary_name,
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(1.0))
+                                                    .h(theme::s(12.0))
+                                                    .flex_shrink_0()
+                                                    .bg(theme::border_subtle()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(theme::s(5.0))
+                                                    .child(
+                                                        div()
+                                                            .px(theme::s(5.0))
+                                                            .py(theme::s(1.0))
+                                                            .rounded(theme::s(4.0))
+                                                            .bg(theme::bg_input())
+                                                            .border_1()
+                                                            .border_color(theme::border_subtle())
+                                                            .text_size(theme::st(9.5))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme::ink_primary())
+                                                            .child("Click"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::st(10.0))
+                                                            .text_color(theme::ink_secondary())
+                                                            .whitespace_nowrap()
+                                                            .child(if is_file {
+                                                                "File View"
+                                                            } else {
+                                                                "Browser"
+                                                            }),
+                                                    )
+                                                    .when(is_file, |acts| {
+                                                        acts.child(
+                                                            div()
+                                                                .w(px(1.0))
+                                                                .h(theme::s(10.0))
+                                                                .bg(theme::border_subtle()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px(theme::s(5.0))
+                                                                .py(theme::s(1.0))
+                                                                .rounded(theme::s(4.0))
+                                                                .bg(theme::bg_input())
+                                                                .border_1()
+                                                                .border_color(
+                                                                    theme::border_subtle(),
+                                                                )
+                                                                .text_size(theme::st(9.5))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(theme::ink_primary())
+                                                                .whitespace_nowrap()
+                                                                .child("Shift+Click: Open on PC"),
+                                                        )
+                                                    }),
+                                            )
+                                            .with_animation(
+                                                SharedString::from(format!(
+                                                    "term-link-in-{link_hover_seq}"
+                                                )),
+                                                Animation::new(Duration::from_millis(155))
+                                                    .with_easing(theme::ease_out_quart),
+                                                |c, d| c.opacity(d),
+                                            ),
+                                    )
+                                },
+                            ),
+                    )
+                },
+            )
         }
 }
 

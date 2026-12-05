@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0B0C0E"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1F1F1F"><meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="icon" href="icon.svg"><link rel="apple-touch-icon" href="icon-192.png"><link rel="manifest" href="manifest.json">
 <link rel="stylesheet" href="vendor/xterm.css"><link rel="stylesheet" href="style.css"><script defer src="viewport.js"></script><title>SRV · Workspace</title>
 <script defer src="vendor/xterm.js"></script><script defer src="vendor/addon-web-links.js"></script>
@@ -14,9 +14,9 @@
     <img src="icon.svg" width="26" height="26" alt="">
     <div class="sb-brand-text">
       <strong>SRV</strong>
-      <span id="sb-sync" class="sb-sync"><i class="sync-dot"></i><span>Connecting</span></span>
+      <span id="sb-sync" class="sb-sync"><i class="sync-dot" aria-hidden="true"></i><span>Connecting</span></span>
     </div>
-    <button id="sb-new-session" class="sb-icon-btn" aria-label="New session" title="New session" disabled><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+    <button id="sb-new-session" class="sb-icon-btn" aria-label="New session" title="New session" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
   </div>
   <div id="sidebar-fleet" class="sb-section sb-fleet" hidden></div>
   <nav class="sb-nav" aria-label="Workspace modes">
@@ -50,7 +50,7 @@
 <div class="workspace-main">
 <header class="top"><div class="top-inner">
 <button id="sessions" class="session-pill" aria-label="Open sessions list" aria-haspopup="dialog">
-  <i id="signal" class="dot"></i><span id="session-name">Sessions</span><span id="header-worker-badge" class="worker-chip" hidden></span><span id="network" role="status" hidden></span>
+  <i id="signal" class="dot" aria-hidden="true"></i><span id="session-name">Sessions</span><span id="header-worker-badge" class="worker-chip" hidden></span><span id="network" role="status" hidden></span>
   <span id="latency" hidden title="Connection latency"><svg aria-hidden="true" viewBox="0 0 12 16"><path d="M7.8 0 1.1 9.1h4.3L4.1 16l7-9.5H6.8z"/></svg><span></span></span>
   <svg class="chevron" aria-hidden="true" viewBox="0 0 12 8"><path d="m2 2 4 4 4-4"/></svg>
 </button>
@@ -60,8 +60,8 @@
 </div>
 <button id="grid-toggle" class="header-action grid-toggle" aria-label="Session grid" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span>Grid</span></button>
 <button id="access-toggle" class="header-action access-toggle" aria-label="Access control" aria-pressed="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>Access</span></button>
-<button id="new-session" class="header-action" aria-label="New session" aria-haspopup="dialog" disabled><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
-<button id="menu" class="header-action" aria-label="Session actions" aria-haspopup="dialog"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg></button></div></header>
+<button id="new-session" class="header-action" aria-label="New session" aria-haspopup="dialog" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+<button id="menu" class="header-action" aria-label="Session actions" aria-haspopup="dialog"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg></button></div></header>
 <div id="ws-tabbar" class="ws-tabbar" role="tablist" aria-label="Terminal tabs" hidden></div>
 <main id="stage">
 <section id="session-grid" aria-label="Session grid" hidden></section>
@@ -70,7 +70,7 @@
 <article id="reader" aria-label="Output stream" hidden></article>
 <div id="empty" hidden><img src="icon.svg" width="48" height="48" alt=""><h1>No active sessions</h1><button class="primary" id="first" aria-label="Launch agent">+ Launch Agent</button></div>
 <div id="pad" hidden><button id="trackpad" aria-label="Trackpad: swipe for arrows, tap for Enter, double-tap for Esc">
-  <svg class="pad-gesture" viewBox="0 0 144 96" aria-hidden="true"><defs><linearGradient id="trail" x2="1" y2=".7" gradientUnits="objectBoundingBox"><stop stop-color="#F0F2F5" stop-opacity=".45"/><stop offset="1" stop-color="#636B78" stop-opacity=".05"/></linearGradient></defs>
+  <svg class="pad-gesture" viewBox="0 0 144 96" aria-hidden="true"><defs><linearGradient id="trail" x2="1" y2=".7" gradientUnits="objectBoundingBox"><stop stop-color="#F0F2F5" stop-opacity=".45"/><stop offset="1" stop-color="#8D99AE" stop-opacity=".05"/></linearGradient></defs>
     <path d="M12 67C40 41 63 28 100 31" fill="none" stroke="url(#trail)" stroke-width="2" stroke-linecap="round"/>
     <path d="m117 93-25-12-20-18q-5-5-1-9 3-4 9-1l11 7-25-35q-4-6 1-9 5-4 9 2l24 28-6-11q-2-5 2-7 4-2 7 3l8 13-4-9q-2-5 2-7 4-1 7 4l6 11q-1-6 3-7 3-1 6 5l9 20 2 13" fill="url(#trail)"/>
   </svg><span class="pad-cross" aria-hidden="true"></span>
@@ -78,28 +78,28 @@
 </main>
 <section id="files-view" aria-label="File manager" hidden></section>
 <section id="access-view" aria-label="Access control" hidden></section>
-<button id="queue" hidden></button><footer id="composer" hidden>
+<button id="queue" aria-label="Queued messages" hidden></button><footer id="composer" hidden>
 <div id="snippets" class="popup" aria-label="Quick prompts" hidden></div>
 <div class="rail">
   <div id="mods" role="group" aria-label="Next-key modifiers"></div>
   <div id="keys" role="group" aria-label="Extra keys" hidden></div>
   <button id="interrupt" class="tool" aria-label="Interrupt (Ctrl+C)" title="Interrupt (Ctrl+C)">^C</button>
   <button id="copy-output" class="tool" aria-label="Copy output" title="Copy selection or screen (Ctrl+Shift+C)"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
-  <button id="keyboard" class="tool" aria-label="Show keyboard" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="2" y="5.5" width="20" height="13" rx="3"/><path d="M5.5 9h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M6 12h.2m3 0h.2m3 0h.2m3 0h.2m-7 3h7"/></svg></button>
+  <button id="keyboard" class="tool" aria-label="Show keyboard" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5.5" width="20" height="13" rx="3"/><path d="M5.5 9h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M6 12h.2m3 0h.2m3 0h.2m3 0h.2m-7 3h7"/></svg></button>
 </div>
 <div id="nav" hidden><div id="pad-keys" role="group" aria-label="Pad keys"></div>
-  <button id="pad-close" class="tool" aria-label="Return to message"><svg viewBox="0 0 24 24"><rect x="2" y="5.5" width="20" height="13" rx="3"/><path d="M6 10h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M7 14h10"/></svg></button>
+  <button id="pad-close" class="tool" aria-label="Return to message"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5.5" width="20" height="13" rx="3"/><path d="M6 10h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M7 14h10"/></svg></button>
 </div>
 <div id="compose-card" class="compose-card">
 <div id="slash-menu" role="group" aria-label="Agent commands" hidden></div>
 <div id="attachment" hidden><img id="thumb" alt="Attached image"><span id="filename"></span><button id="remove-file" class="icon" aria-label="Remove image">×</button></div>
 <div class="compose-line">
-<button id="upload" class="tool" aria-label="Attach image"><svg viewBox="0 0 24 24"><path d="m8 13 7-7a3 3 0 0 1 4 4l-9 9a5 5 0 0 1-7-7l9-9m-5 12 8-8"/></svg></button>
-<button id="snip-toggle" class="tool" aria-expanded="false" aria-controls="snippets" aria-label="Quick prompts"><svg viewBox="0 0 24 24"><path d="M14 2 5 14h6l-1 8 9-13h-6z"/></svg></button>
+<button id="upload" class="tool" aria-label="Attach image"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 13 7-7a3 3 0 0 1 4 4l-9 9a5 5 0 0 1-7-7l9-9m-5 12 8-8"/></svg></button>
+<button id="snip-toggle" class="tool" aria-expanded="false" aria-controls="snippets" aria-label="Quick prompts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2 5 14h6l-1 8 9-13h-6z"/></svg></button>
 <button id="slash-toggle" class="tool" aria-label="Agent commands" title="Agent commands">/</button>
 <textarea id="draft" rows="1" aria-label="Prompt" placeholder="Message agent…" autocorrect="off" autocapitalize="off" spellcheck="false" autocomplete="off"></textarea>
 <button id="live-toggle" class="tool" aria-label="Direct input (Live)" aria-pressed="false" title="Live / Draft">Live</button>
-<button id="pad-toggle" class="tool" aria-expanded="false" aria-controls="pad nav" aria-label="Touch pad"><svg viewBox="0 0 24 24"><path d="M7 6h10c2 0 3 2 4 6l1 4c0 3-3 4-5 2l-2-2H9l-2 2c-2 2-5 1-5-2l1-4c1-4 2-6 4-6Z"/><path d="M6 11h5m-2.5-2.5v5M16 11h.1m2 2h.1"/></svg></button>
+<button id="pad-toggle" class="tool" aria-expanded="false" aria-controls="pad nav" aria-label="Touch pad"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 6h10c2 0 3 2 4 6l1 4c0 3-3 4-5 2l-2-2H9l-2 2c-2 2-5 1-5-2l1-4c1-4 2-6 4-6Z"/><path d="M6 11h5m-2.5-2.5v5M16 11h.1m2 2h.1"/></svg></button>
 <button id="send" class="send" aria-label="Enter"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 17 8-17 8 3-7 7-1-7-1z"/></svg></button></div></div>
 <input id="file" type="file" hidden accept="image/*">
 </footer>

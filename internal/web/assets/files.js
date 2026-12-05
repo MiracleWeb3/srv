@@ -121,6 +121,31 @@ async function openFilePreviewModal(filePath, fileName) {
   }
 }
 
+function confirmDeleteFile(fullPath, entry) {
+  const kind = entry.is_dir ? 'folder' : 'file';
+  const desc = el('p', {
+    className: 'form-hint',
+    text: `Permanently delete ${kind} "${entry.name}" from ${filesPath}? This cannot be undone.`
+  });
+  const cancelBtn = button('Cancel', () => dialog.close());
+  cancelBtn.className = 'secondary';
+  const delBtn = button('Delete', async () => {
+    delBtn.disabled = true;
+    try {
+      await apiReq('DELETE', 'files?' + new URLSearchParams({ path: fullPath }));
+      dialog.close();
+      notice('Deleted: ' + entry.name);
+      await renderFilesView(filesPath);
+    } catch (err) {
+      delBtn.disabled = false;
+      notice(err.message || 'Failed to delete ' + kind);
+    }
+  });
+  delBtn.className = 'danger';
+  const actions = el('div', { className: 'modal-actions' }, cancelBtn, delBtn);
+  pane(`Delete ${entry.is_dir ? 'Folder' : 'File'}?`, [desc, actions], 'file-delete', 'modal');
+}
+
 async function uploadFilesToDir(dirPath, fileList) {
   if (!fileList || !fileList.length) return;
   for (const file of Array.from(fileList)) {
@@ -178,6 +203,7 @@ async function renderFilesView(pathArg) {
     const refreshBtn = button('↻', () => renderFilesView(filesPath));
     refreshBtn.className = 'secondary';
     refreshBtn.title = 'Refresh';
+    refreshBtn.setAttribute('aria-label', 'Refresh files');
 
     const head = el('div', { className: 'files-header' },
       el('div', { className: 'files-title-group' },
@@ -221,19 +247,16 @@ async function renderFilesView(pathArg) {
             className: 'wc-btn',
             href: new URL(apiPrefix() + 'files/download?' + new URLSearchParams({ path: full }), base).toString(),
             download: entry.name,
+            'aria-label': 'Download ' + entry.name,
             text: '↓'
           });
           dl.title = 'Download';
           acts.append(dl);
         }
-        const del = button('✕', async () => {
-          if (!confirm('Delete ' + entry.name + '?')) return;
-          await apiReq('DELETE', 'files?' + new URLSearchParams({ path: full }));
-          notice('Deleted: ' + entry.name);
-          await renderFilesView(filesPath);
-        });
+        const del = button('✕', () => confirmDeleteFile(full, entry));
         del.className = 'wc-btn danger';
         del.title = 'Delete';
+        del.setAttribute('aria-label', 'Delete ' + entry.name);
         acts.append(del);
         row.append(mainBtn, meta, acts);
         table.append(row);

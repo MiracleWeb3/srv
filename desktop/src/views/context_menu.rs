@@ -227,7 +227,7 @@ pub fn render_context_menu(
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .font_family(theme::mono_font_family())
-                                        .text_size(theme::st(10.0))
+                                        .text_size(theme::st(10.5))
                                         .text_color(theme::ink_muted())
                                         .child(keys),
                                 )
@@ -237,8 +237,8 @@ pub fn render_context_menu(
                 }))
                 .with_animation(
                     SharedString::from(format!("ctx-pop-{seq}")),
-                    Animation::new(Duration::from_millis(165)).with_easing(theme::ease_out_quart),
-                    |el, d| el.opacity(d).mt(theme::s((1.0 - d) * -4.0)),
+                    Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_quart),
+                    |el, d| el.opacity(0.2 + 0.8 * d),
                 ),
         )
         .into_any_element()

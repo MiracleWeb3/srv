@@ -159,29 +159,29 @@ const PALETTE_DARK_MODERN: ThemePalette = ThemePalette {
     border_strong: 0x3C3C3C,
     border_widget: 0x454545,
     accent: 0x0078D4,
-    accent_hover: 0x1686DD,
+    accent_hover: 0x026EC1,
     accent_fg: 0xFFFFFF,
-    accent_link: 0x3794FF,
+    accent_link: 0x56A8FF,
     ink_primary: 0xCCCCCC,
     ink_bright: 0xFFFFFF,
     ink_activity: 0xE0E0E0,
-    ink_secondary: 0x9D9D9D,
-    ink_muted: 0x868686,
-    ink_placeholder: 0x8E8E8E,
+    ink_secondary: 0xADADAD,
+    ink_muted: 0x939393,
+    ink_placeholder: 0x9A9A9A,
     ready: 0x23D18B,
     waiting: 0xCCA700,
-    danger: 0xF14C4C,
+    danger: 0xF76868,
     folder: 0xDCAD5A,
     cursor: 0xAEAFAD,
     selection: 0x264F78,
     active_line: 0x282828,
     diff_added: 0x23D18B,
-    diff_modified: 0x3794FF,
-    diff_deleted: 0xF14C4C,
+    diff_modified: 0x56A8FF,
+    diff_deleted: 0xF76868,
     syn_keyword: 0xC586C0,
     syn_type: 0x4EC9B0,
     syn_string: 0xCE9178,
-    syn_comment: 0x6A9955,
+    syn_comment: 0x76A960,
     syn_number: 0xB5CEA8,
     syn_func: 0xDCDCAA,
     syn_ident: 0x9CDCFE,
@@ -225,23 +225,23 @@ const PALETTE_DEUS_EX: ThemePalette = ThemePalette {
     ink_primary: 0xDFD5C3,
     ink_bright: 0xFFF7E8,
     ink_activity: 0xF4C462,
-    ink_secondary: 0xA89B84,
-    ink_muted: 0x796E5B,
-    ink_placeholder: 0x6D6250,
+    ink_secondary: 0xB4A790,
+    ink_muted: 0x90846F,
+    ink_placeholder: 0x9B8E77,
     ready: 0x4EC98A,
     waiting: 0xF2B544,
-    danger: 0xE5594B,
+    danger: 0xE96557,
     folder: 0xE4A535,
     cursor: 0xF6C96E,
     selection: 0x4A3818,
     active_line: 0x181510,
     diff_added: 0x4EC98A,
     diff_modified: 0xE4A535,
-    diff_deleted: 0xE5594B,
+    diff_deleted: 0xE96557,
     syn_keyword: 0xE4A535,
     syn_type: 0x6DC5B8,
     syn_string: 0xC99E67,
-    syn_comment: 0x6F6554,
+    syn_comment: 0x867B67,
     syn_number: 0xF2C76E,
     syn_func: 0xEFE1BE,
     syn_ident: 0xC7BBA5,
@@ -285,23 +285,23 @@ const PALETTE_FALLOUT_NV: ThemePalette = ThemePalette {
     ink_primary: 0xECCE9A,
     ink_bright: 0xFFF2D6,
     ink_activity: 0xFFB642,
-    ink_secondary: 0xB69868,
-    ink_muted: 0x846C46,
-    ink_placeholder: 0x765F3D,
+    ink_secondary: 0xBEA172,
+    ink_muted: 0x9C8259,
+    ink_placeholder: 0xA88D62,
     ready: 0x7BD66D,
     waiting: 0xFFB642,
-    danger: 0xEE5B47,
+    danger: 0xF06855,
     folder: 0xFFB642,
     cursor: 0xFFB642,
     selection: 0x543812,
     active_line: 0x1D160C,
     diff_added: 0x7BD66D,
     diff_modified: 0xFFB642,
-    diff_deleted: 0xEE5B47,
+    diff_deleted: 0xF06855,
     syn_keyword: 0xFFB642,
     syn_type: 0x9FD47A,
     syn_string: 0xE89D5A,
-    syn_comment: 0x7A6544,
+    syn_comment: 0x937B54,
     syn_number: 0xFFD479,
     syn_func: 0xF7DEB0,
     syn_ident: 0xD9BC89,
@@ -341,27 +341,27 @@ const PALETTE_KATANA_ZERO: ThemePalette = ThemePalette {
     accent: 0x2CE6FF,
     accent_hover: 0x5CEEFF,
     accent_fg: 0x080710,
-    accent_link: 0xFF4FA7,
+    accent_link: 0xFF6BB5,
     ink_primary: 0xE2DFF0,
     ink_bright: 0xFFFFFF,
     ink_activity: 0x2CE6FF,
-    ink_secondary: 0xA099BD,
-    ink_muted: 0x70698C,
-    ink_placeholder: 0x665F82,
+    ink_secondary: 0xABA4C7,
+    ink_muted: 0x8982A8,
+    ink_placeholder: 0x958DB5,
     ready: 0x35E8A8,
     waiting: 0xFFD15C,
-    danger: 0xFF427B,
+    danger: 0xFF5C8D,
     folder: 0xFF5CA8,
     cursor: 0x2CE6FF,
     selection: 0x273B5E,
     active_line: 0x171326,
     diff_added: 0x35E8A8,
     diff_modified: 0x2CE6FF,
-    diff_deleted: 0xFF427B,
+    diff_deleted: 0xFF5C8D,
     syn_keyword: 0xFF4FA7,
     syn_type: 0x2CE6FF,
     syn_string: 0xFFD15C,
-    syn_comment: 0x6B628A,
+    syn_comment: 0x847BA8,
     syn_number: 0xB88CFF,
     syn_func: 0x7EF4FF,
     syn_ident: 0xDCD7F2,
@@ -405,23 +405,23 @@ const PALETTE_BLACK_MESA: ThemePalette = ThemePalette {
     ink_primary: 0xD8DCE3,
     ink_bright: 0xF7F9FC,
     ink_activity: 0xF28C28,
-    ink_secondary: 0x969DA8,
-    ink_muted: 0x6D737F,
-    ink_placeholder: 0x666C77,
+    ink_secondary: 0xA6ADB8,
+    ink_muted: 0x8A909C,
+    ink_placeholder: 0x959CA8,
     ready: 0x42C97D,
     waiting: 0xF2B438,
-    danger: 0xEC534A,
+    danger: 0xF3685F,
     folder: 0xF28C28,
     cursor: 0xF28C28,
     selection: 0x4A331C,
     active_line: 0x1D1F24,
     diff_added: 0x42C97D,
     diff_modified: 0xF28C28,
-    diff_deleted: 0xEC534A,
+    diff_deleted: 0xF3685F,
     syn_keyword: 0xF28C28,
     syn_type: 0x6EC4B5,
     syn_string: 0xD6A96E,
-    syn_comment: 0x68707C,
+    syn_comment: 0x7F8896,
     syn_number: 0xF5BD65,
     syn_func: 0xE8DEC8,
     syn_ident: 0xBDC6D4,
@@ -465,23 +465,23 @@ const PALETTE_WARM_OBSIDIAN: ThemePalette = ThemePalette {
     ink_primary: 0xD8D1C7,
     ink_bright: 0xF2ECE4,
     ink_activity: 0xD6B48B,
-    ink_secondary: 0x9A9185,
-    ink_muted: 0x70695F,
-    ink_placeholder: 0x696259,
+    ink_secondary: 0xABA295,
+    ink_muted: 0x90887C,
+    ink_placeholder: 0x9B9286,
     ready: 0x7DAE7A,
     waiting: 0xD4A968,
-    danger: 0xD17066,
+    danger: 0xD9786E,
     folder: 0xC49E72,
     cursor: 0xC49E72,
     selection: 0x3D3327,
     active_line: 0x1B1917,
     diff_added: 0x7DAE7A,
     diff_modified: 0xC49E72,
-    diff_deleted: 0xD17066,
+    diff_deleted: 0xD9786E,
     syn_keyword: 0xC9986E,
     syn_type: 0x8CB09E,
     syn_string: 0xB8A674,
-    syn_comment: 0x6D665C,
+    syn_comment: 0x867E72,
     syn_number: 0xD4A968,
     syn_func: 0xE2D3BC,
     syn_ident: 0xC9C0B4,
@@ -505,8 +505,12 @@ const PALETTE_WARM_OBSIDIAN: ThemePalette = ThemePalette {
     ],
 };
 
+pub const MIN_UI_SCALE: f32 = 0.75;
+pub const MAX_UI_SCALE: f32 = 1.80;
+pub const DEFAULT_UI_SCALE: f32 = 1.00;
+
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(ThemeId::DarkModern as u8);
-static ACTIVE_UI_SCALE: AtomicU32 = AtomicU32::new(0x3F6B851F); // 0.92f32.to_bits()
+static ACTIVE_UI_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.00f32.to_bits()
 
 pub fn palette_for(id: ThemeId) -> &'static ThemePalette {
     match id {
@@ -534,17 +538,17 @@ pub fn set_theme_by_key(key: &str) {
 pub fn ui_scale() -> f32 {
     let v = f32::from_bits(ACTIVE_UI_SCALE.load(Ordering::Relaxed));
     if v.is_finite() {
-        v.clamp(0.75, 1.35)
+        v.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
     } else {
-        0.92
+        DEFAULT_UI_SCALE
     }
 }
 
 pub fn set_ui_scale(scale: f32) {
     let clamped = if scale.is_finite() {
-        scale.clamp(0.75, 1.35)
+        scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
     } else {
-        0.92
+        DEFAULT_UI_SCALE
     };
     ACTIVE_UI_SCALE.store(clamped.to_bits(), Ordering::Relaxed);
 }
@@ -564,7 +568,7 @@ pub fn s(base: f32) -> Pixels {
 }
 
 pub fn st(base: f32) -> Pixels {
-    px((base * ui_scale()).clamp(8.0, 26.0))
+    px((base * ui_scale()).clamp(10.0, 32.0))
 }
 
 /// Smooth cubic ease-out curve for crisp, responsive GPUI transitions.
@@ -808,7 +812,8 @@ pub fn waiting_tint() -> Rgba {
     with_alpha(pal().waiting, 0x26)
 }
 pub fn focus() -> Rgba {
-    rgb(pal().accent)
+    // High-luminance accent ring so focused controls exceed WCAG non-text contrast on bg_input.
+    rgb(pal().accent_link)
 }
 pub fn selection_tint() -> Rgba {
     rgb(pal().selection)
@@ -926,7 +931,7 @@ pub fn mono_font(bold: bool, italic: bool) -> Font {
 
 #[allow(dead_code)]
 pub fn ui_px(base: f32, scale: f32) -> Pixels {
-    px((base * scale).clamp(8.0, 26.0))
+    px((base * scale).clamp(10.0, 32.0))
 }
 
 pub fn mono_font_family() -> &'static str {
@@ -1011,13 +1016,15 @@ mod tests {
         assert_eq!(accents.len(), ALL_THEMES.len());
 
         set_ui_scale(0.5);
-        assert_eq!(ui_scale(), 0.75);
+        assert_eq!(ui_scale(), MIN_UI_SCALE);
         assert_eq!(f32::from(s(24.0)), 18.0);
+        assert_eq!(f32::from(st(8.0)), 10.0);
 
         set_ui_scale(2.0);
-        assert_eq!(ui_scale(), 1.35);
+        assert_eq!(ui_scale(), MAX_UI_SCALE);
 
-        set_ui_scale(0.92);
+        set_ui_scale(DEFAULT_UI_SCALE);
+        assert_eq!(ui_scale(), 1.0);
         set_theme(ThemeId::DarkModern);
         assert_eq!(danger_surface().a, 1.0);
         assert_eq!(danger_ink().a, 1.0);
@@ -1042,5 +1049,102 @@ mod tests {
         assert!(hc.set("b", false));
         assert!(!hc.is_hovered(&"b"));
         assert!(hc.leaving(&"b").is_some());
+    }
+
+    fn srgb_channel_to_linear(channel: u8) -> f64 {
+        let c = channel as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let (r, g, b) = hex_to_rgb_tuple(hex);
+        0.2126 * srgb_channel_to_linear(r)
+            + 0.7152 * srgb_channel_to_linear(g)
+            + 0.0722 * srgb_channel_to_linear(b)
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_themes_meet_wcag_aa_contrast_on_core_surfaces() {
+        for meta in ALL_THEMES {
+            let p = palette_for(meta.id);
+            let name = meta.key;
+
+            // Muted labels on surface, rail, canvas, and elevated panels.
+            for (surf_name, bg) in [
+                ("surface", p.surface),
+                ("chrome_bg", p.chrome_bg),
+                ("editor_bg", p.editor_bg),
+                ("elevated", p.elevated),
+            ] {
+                let cr = contrast_ratio(p.ink_muted, bg);
+                assert!(
+                    cr >= 4.5,
+                    "{name}: ink_muted (#{:06X}) on {surf_name} (#{bg:06X}) = {cr:.2}:1 (< 4.5:1)",
+                    p.ink_muted
+                );
+            }
+
+            // Placeholder text inside input boxes.
+            let cr_placeholder = contrast_ratio(p.ink_placeholder, p.input_bg);
+            assert!(
+                cr_placeholder >= 4.5,
+                "{name}: ink_placeholder on input_bg = {cr_placeholder:.2}:1 (< 4.5:1)"
+            );
+
+            // Syntax comments on editor canvas.
+            let cr_comment = contrast_ratio(p.syn_comment, p.editor_bg);
+            assert!(
+                cr_comment >= 4.5,
+                "{name}: syn_comment on editor_bg = {cr_comment:.2}:1 (< 4.5:1)"
+            );
+
+            // Danger ink on surface and elevated surfaces.
+            for (surf_name, bg) in [("surface", p.surface), ("elevated", p.elevated)] {
+                let cr = contrast_ratio(p.danger, bg);
+                assert!(
+                    cr >= 4.5,
+                    "{name}: danger on {surf_name} = {cr:.2}:1 (< 4.5:1)"
+                );
+            }
+
+            // Accent link on active list rows and standard surfaces.
+            for (surf_name, bg) in [("list_active", p.list_active), ("surface", p.surface)] {
+                let cr = contrast_ratio(p.accent_link, bg);
+                assert!(
+                    cr >= 4.5,
+                    "{name}: accent_link on {surf_name} = {cr:.2}:1 (< 4.5:1)"
+                );
+            }
+
+            // Primary button foreground on idle & hover button fills.
+            let cr_btn = contrast_ratio(p.accent_fg, p.accent);
+            assert!(
+                cr_btn >= 4.5,
+                "{name}: btn_primary_fg on btn_primary_bg = {cr_btn:.2}:1 (< 4.5:1)"
+            );
+            let cr_btn_hover = contrast_ratio(p.accent_fg, p.accent_hover);
+            assert!(
+                cr_btn_hover >= 4.5,
+                "{name}: btn_primary_fg on btn_primary_hover = {cr_btn_hover:.2}:1 (< 4.5:1)"
+            );
+
+            // Focus ring (uses accent_link) vs input background >= 3.0:1 (WCAG 1.4.11).
+            let cr_focus = contrast_ratio(p.accent_link, p.input_bg);
+            assert!(
+                cr_focus >= 3.0,
+                "{name}: focus ring on input_bg = {cr_focus:.2}:1 (< 3.0:1)"
+            );
+        }
     }
 }

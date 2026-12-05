@@ -16,6 +16,7 @@ use std::time::Instant;
 use crate::terminal::emulator::normalize_hotkey;
 use crate::theme;
 use crate::views::terminal_pane::scroll_delta_to_notches;
+use crate::views::tooltip;
 
 const MAX_STEP_DT: f32 = 0.05;
 
@@ -137,6 +138,7 @@ pub struct ArcadeView {
     theme_idx: usize,
     category: Category,
     selected_slug: &'static str,
+    lobby_drawer_open: bool,
     show_help: bool,
     font_family: String,
     last_tick: Option<Instant>,
@@ -174,6 +176,7 @@ impl ArcadeView {
             theme_idx,
             category: Category::All,
             selected_slug: default_slug,
+            lobby_drawer_open: true,
             show_help: false,
             font_family,
             last_tick: None,
@@ -280,6 +283,12 @@ impl ArcadeView {
         if self.sfx.enabled {
             self.sfx.play(SfxKind::Select);
         }
+        cx.notify();
+    }
+
+    fn toggle_lobby_drawer(&mut self, cx: &mut Context<Self>) {
+        self.lobby_drawer_open = !self.lobby_drawer_open;
+        self.sfx.play(SfxKind::Select);
         cx.notify();
     }
 
@@ -414,7 +423,7 @@ impl ArcadeView {
                 self.sfx.play(SfxKind::Select);
                 cx.notify();
             }
-            Key::Right | Key::Tab => {
+            Key::Right => {
                 let cur = Category::ALL
                     .iter()
                     .position(|&c| c == self.category)
@@ -423,6 +432,9 @@ impl ArcadeView {
                 self.ensure_selection_in_filter();
                 self.sfx.play(SfxKind::Select);
                 cx.notify();
+            }
+            Key::Tab => {
+                self.toggle_lobby_drawer(cx);
             }
             Key::Enter => {
                 let slug = self.selected_slug;
@@ -720,16 +732,33 @@ impl ArcadeView {
                             )
                             .child(
                                 div()
-                                    .px(theme::s(6.0))
-                                    .py(theme::s(2.0))
-                                    .rounded(theme::s(4.0))
-                                    .bg(rgb_to_rgba(th.accent, 0.16))
-                                    .border_1()
-                                    .border_color(rgb_to_rgba(th.accent, 0.45))
-                                    .font_family(theme::mono_font_family())
-                                    .text_size(theme::st(9.5))
-                                    .text_color(accent_col)
-                                    .child(SharedString::from(total_badge)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(5.0))
+                                    .child(
+                                        div()
+                                            .px(theme::s(6.0))
+                                            .py(theme::s(2.0))
+                                            .rounded(theme::s(4.0))
+                                            .bg(rgb_to_rgba(th.accent, 0.16))
+                                            .border_1()
+                                            .border_color(rgb_to_rgba(th.accent, 0.45))
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(10.0))
+                                            .text_color(accent_col)
+                                            .child(SharedString::from(total_badge)),
+                                    )
+                                    .child(arcade_chip_button_tip(
+                                        "arc-drawer-hide",
+                                        "‹ [Tab]".to_string(),
+                                        th,
+                                        false,
+                                        Some((
+                                            tr(lang, "Скрыть каталог игр", "Hide Game Catalog"),
+                                            Some("Tab"),
+                                        )),
+                                        cx.listener(|this, _, _, cx| this.toggle_lobby_drawer(cx)),
+                                    )),
                             ),
                     )
                     // Lang / Theme / Mute compact action bar
@@ -892,49 +921,16 @@ impl ArcadeView {
                                             .rounded(theme::s(4.0))
                                             .bg(rgb_to_rgba(badge_rgb, 0.18))
                                             .font_family(theme::mono_font_family())
-                                            .text_size(theme::st(9.0))
+                                            .text_size(theme::st(10.0))
                                             .text_color(rgb_to_rgba(badge_rgb, 1.0))
                                             .child(game_badge(meta, lang)),
                                     ),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(theme::s(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(theme::st(10.5))
-                                            .text_color(muted_col)
-                                            .child(game_hook(meta, lang)),
-                                    )
-                                    .when(is_sel, |row| {
-                                        row.child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "arc-play-inline-{slug}"
-                                                )))
-                                                .flex_shrink_0()
-                                                .px(theme::s(7.0))
-                                                .py(theme::s(2.0))
-                                                .rounded(theme::s(4.0))
-                                                .bg(accent_col)
-                                                .text_size(theme::st(10.0))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(rgb_to_rgba(th.bg, 1.0))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.launch_game(slug, window, cx);
-                                                    }),
-                                                )
-                                                .child(tr(lang, "ИГРАТЬ", "PLAY")),
-                                        )
-                                    }),
+                                    .text_size(theme::st(10.5))
+                                    .text_color(muted_col)
+                                    .child(game_hook(meta, lang)),
                             )
                     })),
             )
@@ -985,7 +981,7 @@ impl ArcadeView {
                             .bg(rgb_to_rgba(th.panel, 0.85))
                             .border_1()
                             .border_color(rgb_to_rgba(th.border, 0.55))
-                            .text_size(theme::st(9.5))
+                            .text_size(theme::st(10.0))
                             .text_color(rgb_to_rgba(th.muted, 1.0))
                             .child(SharedString::from(format!("{k}: {act}")))
                     })),
@@ -1081,7 +1077,7 @@ impl ArcadeView {
                             .rounded(theme::s(4.0))
                             .bg(rgb_to_rgba(th.accent, 0.16))
                             .font_family(theme::mono_font_family())
-                            .text_size(theme::st(9.5))
+                            .text_size(theme::st(10.0))
                             .text_color(rgb_to_rgba(th.accent, 1.0))
                             .child(badge),
                     ),
@@ -1135,20 +1131,22 @@ impl ArcadeView {
                     .flex()
                     .items_center()
                     .gap(theme::s(4.0))
-                    .child(arcade_chip_button(
+                    .child(arcade_chip_button_tip(
                         "arc-top-zout",
                         "-".to_string(),
                         th,
                         false,
+                        Some((tr(lang, "Уменьшить масштаб", "Zoom Out"), Some("-"))),
                         cx.listener(|this, _, window, cx| {
                             this.send_game_key(Key::ZoomOut, window, cx)
                         }),
                     ))
-                    .child(arcade_chip_button(
+                    .child(arcade_chip_button_tip(
                         "arc-top-zin",
                         "+".to_string(),
                         th,
                         false,
+                        Some((tr(lang, "Увеличить масштаб", "Zoom In"), Some("+"))),
                         cx.listener(|this, _, window, cx| {
                             this.send_game_key(Key::ZoomIn, window, cx)
                         }),
@@ -1174,11 +1172,12 @@ impl ArcadeView {
                         true,
                         cx.listener(|this, _, _, cx| this.toggle_lang(cx)),
                     ))
-                    .child(arcade_chip_button(
+                    .child(arcade_chip_button_tip(
                         "arc-top-help",
                         "?".to_string(),
                         th,
                         self.show_help,
+                        Some((tr(lang, "Справка и управление", "Controls & Help"), Some("F1 / ?"))),
                         cx.listener(|this, _, window, cx| {
                             this.send_game_key(Key::Help, window, cx)
                         }),
@@ -1304,6 +1303,17 @@ fn arcade_chip_button(
     highlighted: bool,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    arcade_chip_button_tip(id, label, th, highlighted, None, on_click)
+}
+
+fn arcade_chip_button_tip(
+    id: &'static str,
+    label: String,
+    th: Theme,
+    highlighted: bool,
+    tip: Option<(&'static str, Option<&'static str>)>,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     div()
         .id(id)
         .px(theme::s(7.0))
@@ -1321,6 +1331,7 @@ fn arcade_chip_button(
             rgb_to_rgba(th.border, 0.62)
         })
         .hover(|s| s.opacity(0.86))
+        .when_some(tip, |el, (hint, sc)| el.tooltip(tooltip::tip(hint, sc)))
         .cursor_pointer()
         .font_family(theme::mono_font_family())
         .text_size(theme::st(10.0))
@@ -1352,7 +1363,49 @@ impl Render for ArcadeView {
                 .size_full()
                 .overflow_hidden()
                 .child(self.render_stage_container(cx))
-                .child(self.render_lobby_drawer(cx))
+                .when(self.lobby_drawer_open, |el| {
+                    el.child(self.render_lobby_drawer(cx))
+                })
+                .when(!self.lobby_drawer_open, |el| {
+                    el.child(
+                        div()
+                            .id("arc-drawer-show")
+                            .absolute()
+                            .left(theme::s(14.0))
+                            .top(theme::s(14.0))
+                            .px(theme::s(11.0))
+                            .py(theme::s(6.0))
+                            .rounded(theme::s(8.0))
+                            .bg(rgb_to_rgba(th.bg2, 0.86))
+                            .border_1()
+                            .border_color(rgb_to_rgba(th.accent, 0.68))
+                            .hover(|s| s.opacity(0.9))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip(
+                                tr(lang, "Открыть каталог игр", "Show Game Catalog"),
+                                Some("Tab"),
+                            ))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(6.0))
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb_to_rgba(th.gold, 1.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_lobby_drawer(cx);
+                                }),
+                            )
+                            .child(SharedString::from(format!(
+                                "› {} [Tab]",
+                                tr(lang, "Каталог игр", "Games")
+                            ))),
+                    )
+                })
                 .child(
                     div()
                         .absolute()
@@ -1369,8 +1422,8 @@ impl Render for ArcadeView {
                         .text_color(rgb_to_rgba(th.muted, 0.95))
                         .child(tr(
                             lang,
-                            "Клик: Удар · Колесо: Зум · ПКМ-драг: Камера",
-                            "Click: Slash · Wheel: Zoom · Right-Drag: Pan",
+                            "Клик: Удар · Колесо: Зум · ПКМ-драг: Камера · Tab: Каталог",
+                            "Click: Slash · Wheel: Zoom · Right-Drag: Pan · Tab: Catalog",
                         )),
                 )
                 .into_any_element(),

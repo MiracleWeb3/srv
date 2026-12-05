@@ -2,6 +2,8 @@ use gpui::{
     div, prelude::*, Animation, AnimationExt, AnyElement, Context, Entity, KeyDownEvent,
     MouseButton, SharedString, Window,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::icons;
@@ -18,6 +20,7 @@ pub enum PaletteAction {
     RenameActiveSession,
     ToggleSplit,
     ToggleCodeWindow,
+    ToggleOpenFilesInWindow,
     SwapBlocks,
     ToggleSidebar,
     ToggleSidebarSide,
@@ -40,6 +43,7 @@ impl PaletteAction {
             PaletteAction::RenameActiveSession => icons::EDIT,
             PaletteAction::ToggleSplit => icons::SPLIT_HORIZONTAL,
             PaletteAction::ToggleCodeWindow => icons::OPEN_EXTERNAL,
+            PaletteAction::ToggleOpenFilesInWindow => icons::OPEN_EXTERNAL,
             PaletteAction::SwapBlocks => icons::SPLIT_HORIZONTAL,
             PaletteAction::ToggleSidebar => icons::LAYOUT_SIDEBAR_LEFT,
             PaletteAction::ToggleSidebarSide => icons::LAYOUT_SIDEBAR_RIGHT,
@@ -61,28 +65,39 @@ pub struct PaletteItem {
     pub action: PaletteAction,
 }
 
+type SubmitCallback = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
 pub struct PaletteState {
     pub open: bool,
     pub input: Entity<TextInput>,
     pub selected: usize,
+    submit_selected: Rc<RefCell<Option<SubmitCallback>>>,
 }
 
 impl PaletteState {
     pub fn new(cx: &mut Context<crate::views::workspace::Workspace>) -> Self {
         let ws = cx.entity().clone();
+        let submit_selected: Rc<RefCell<Option<SubmitCallback>>> = Rc::new(RefCell::new(None));
+        let submit_ref = submit_selected.clone();
         let input = cx.new(|cx| {
-            TextInput::new("Search servers, sessions, and commands...", cx).on_change(
-                move |_, _, cx| {
+            TextInput::new("Search servers, sessions, and commands...", cx)
+                .on_change(move |_, _, cx| {
                     ws.update(cx, |w, cx| {
                         w.palette_query_changed(cx);
                     });
-                },
-            )
+                })
+                .on_submit(move |_, window, cx| {
+                    let cb = submit_ref.borrow().clone();
+                    if let Some(cb) = cb {
+                        cb(window, cx);
+                    }
+                })
         });
         Self {
             open: false,
             input,
             selected: 0,
+            submit_selected,
         }
     }
 
@@ -110,6 +125,12 @@ pub fn render_palette(
 ) -> AnyElement {
     let selected = state.selected.min(items.len().saturating_sub(1));
     let selected_action = items.get(selected).map(|i| i.action.clone());
+    *state.submit_selected.borrow_mut() = selected_action.clone().map(|act| {
+        let cb = on_select.clone();
+        Rc::new(move |window: &mut Window, cx: &mut gpui::App| {
+            cb(act.clone(), window, cx);
+        }) as SubmitCallback
+    });
     let close_bg = on_close.clone();
     let close_esc = on_close.clone();
     let select_enter = on_select.clone();
@@ -118,7 +139,7 @@ pub fn render_palette(
         .id("palette-backdrop")
         .absolute()
         .inset_0()
-        .bg(gpui::rgba(0x00000054))
+        .bg(theme::bg_overlay())
         .flex()
         .justify_center()
         .items_start()
@@ -153,6 +174,7 @@ pub fn render_palette(
         .child(
             div()
                 .w(theme::s(600.0))
+                .max_w(gpui::relative(0.92))
                 .max_h(theme::s(450.0))
                 .bg(theme::bg_surface())
                 .border_1()
@@ -281,12 +303,15 @@ pub fn render_palette(
                                                 .bg(if is_waiting {
                                                     theme::waiting_tint()
                                                 } else if is_sel {
-                                                    gpui::rgba(0xFFFFFF18)
+                                                    theme::bg_elevated()
                                                 } else {
                                                     theme::bg_rail()
                                                 })
+                                                .when(is_sel && !is_waiting, |el| {
+                                                    el.border_1().border_color(theme::border_strong())
+                                                })
                                                 .font_family(theme::mono_font_family())
-                                                .text_size(theme::st(10.0))
+                                                .text_size(theme::st(10.5))
                                                 .text_color(if is_waiting {
                                                     theme::waiting()
                                                 } else if is_sel {
@@ -299,6 +324,21 @@ pub fn render_palette(
                                     }
                                 })
                         })),
+                )
+                // Keyboard hint footer
+                .child(
+                    div()
+                        .px(theme::s(12.0))
+                        .py(theme::s(6.0))
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .bg(theme::bg_rail())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(theme::st(10.5))
+                        .text_color(theme::ink_muted())
+                        .child("↑↓ Navigate  ·  ↵ Select  ·  Esc Close"),
                 )
                 .with_animation(
                     "palette-enter",
@@ -321,7 +361,7 @@ pub fn render_keybinding_caps(combo: &str, selected: bool) -> AnyElement {
         if i > 0 {
             row = row.child(
                 div()
-                    .text_size(theme::st(10.0))
+                    .text_size(theme::st(10.5))
                     .text_color(if selected {
                         theme::ink_primary()
                     } else {
@@ -337,13 +377,13 @@ pub fn render_keybinding_caps(combo: &str, selected: bool) -> AnyElement {
                 .py(theme::s(1.5))
                 .rounded(theme::s(5.0))
                 .bg(if selected {
-                    gpui::rgba(0xFFFFFF1F)
+                    theme::bg_elevated()
                 } else {
                     theme::bg_input()
                 })
                 .border_1()
                 .border_color(if selected {
-                    gpui::rgba(0xFFFFFF38)
+                    theme::border_widget()
                 } else {
                     theme::border_strong()
                 })

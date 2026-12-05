@@ -674,12 +674,12 @@ function createPoolEntry(id) {
     minimumContrastRatio: 4.5,
     scrollback: 2500,
     theme: {
-      background: '#0B0C0E',
+      background: '#1F1F1F',
       foreground: '#F0F2F5',
-      brightBlack: '#636B78',
+      brightBlack: '#8D99AE',
       cursor: '#ECEEF2',
-      cursorAccent: '#0B0C0E',
-      selectionBackground: 'rgba(56, 189, 248, 0.25)'
+      cursorAccent: '#1F1F1F',
+      selectionBackground: 'rgba(0, 120, 212, 0.30)'
     }
   });
   t.loadAddon(new WebLinksAddon.WebLinksAddon((_, uri) => {

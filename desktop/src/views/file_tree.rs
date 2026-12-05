@@ -244,9 +244,13 @@ impl FileTreeState {
             acc.push_str(seg);
             crumbs.push((seg.to_string(), acc.clone()));
         }
-        // Keep the last 4 segments so deep paths never overflow the narrow Explorer rail.
+        // Keep the last 4 segments so deep paths never overflow the narrow Explorer rail,
+        // prepending a clickable "…" crumb targeting the parent just above the visible tail.
         if crumbs.len() > 4 {
-            crumbs.drain(0..crumbs.len() - 4);
+            let drop_count = crumbs.len() - 4;
+            let parent_before_visible = crumbs[drop_count - 1].1.clone();
+            crumbs.drain(0..drop_count);
+            crumbs.insert(0, ("…".into(), parent_before_visible));
         }
         crumbs
     }
@@ -254,6 +258,15 @@ impl FileTreeState {
 
 /// Returns `(codicon_svg, tint_color)` matching VS Code's colorful file-type recognition.
 pub fn file_icon_and_color(name: &str, is_dir: bool, is_expanded: bool) -> (&'static str, Rgba) {
+    file_icon_and_color_for_theme(name, is_dir, is_expanded, theme::current_theme())
+}
+
+fn file_icon_and_color_for_theme(
+    name: &str,
+    is_dir: bool,
+    is_expanded: bool,
+    theme_id: theme::ThemeId,
+) -> (&'static str, Rgba) {
     if is_dir {
         let icon = if is_expanded {
             icons::FOLDER_OPENED
@@ -263,9 +276,13 @@ pub fn file_icon_and_color(name: &str, is_dir: bool, is_expanded: bool) -> (&'st
         return (icon, theme::folder_tint());
     }
 
+    let warm_obsidian = theme_id == theme::ThemeId::WarmObsidian;
     let lower = name.to_ascii_lowercase();
     if lower == "dockerfile" || lower.starts_with("dockerfile.") || lower == "makefile" {
-        return (icons::FILE_CODE, rgb(0x56C288));
+        return (
+            icons::FILE_CODE,
+            rgb(if warm_obsidian { 0x8CB09E } else { 0x56C288 }),
+        );
     }
     if lower == "cargo.toml" || lower == "go.mod" || lower == "package.json" {
         return (icons::FILE_CODE, rgb(0xE0A84B));
@@ -274,22 +291,41 @@ pub fn file_icon_and_color(name: &str, is_dir: bool, is_expanded: bool) -> (&'st
     let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     match ext {
         "rs" => (icons::FILE_CODE, rgb(0xE87E4D)),
-        "go" => (icons::FILE_CODE, rgb(0x4FC3F7)),
-        "ts" | "tsx" | "mts" => (icons::FILE_CODE, rgb(0x4B9CE8)),
+        "go" => (
+            icons::FILE_CODE,
+            rgb(if warm_obsidian { 0x8CB09E } else { 0x4FC3F7 }),
+        ),
+        "ts" | "tsx" | "mts" => (
+            icons::FILE_CODE,
+            rgb(if warm_obsidian { 0xD4A968 } else { 0x4B9CE8 }),
+        ),
         "js" | "jsx" | "mjs" | "cjs" => (icons::FILE_CODE, rgb(0xE8C958)),
         "py" | "pyi" => (icons::FILE_CODE, rgb(0x73BF69)),
-        "c" | "h" | "cpp" | "cc" | "hpp" => (icons::FILE_CODE, rgb(0x6BA4E8)),
+        "c" | "h" | "cpp" | "cc" | "hpp" => (
+            icons::FILE_CODE,
+            rgb(if warm_obsidian { 0xC9986E } else { 0x6BA4E8 }),
+        ),
         "sh" | "bash" | "zsh" | "fish" => (icons::FILE_CODE, rgb(0x55C48B)),
         "html" | "htm" => (icons::FILE_CODE, rgb(0xE67E45)),
-        "css" | "scss" | "less" => (icons::FILE_CODE, rgb(0xE06C9F)),
+        "css" | "scss" | "less" => (
+            icons::FILE_CODE,
+            rgb(if warm_obsidian { 0xC98D7E } else { 0xE06C9F }),
+        ),
         "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "env" => {
             (icons::FILE_CODE, rgb(0xD9A452))
         }
-        "sql" | "db" | "sqlite" => (icons::FILE_CODE, rgb(0xC988E8)),
-        "md" | "mdx" | "txt" | "rst" => (icons::FILE, rgb(0x7FB6D9)),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" | "bmp" => {
-            (icons::FILE_MEDIA, rgb(0xB88AE8))
-        }
+        "sql" | "db" | "sqlite" => (
+            icons::FILE_CODE,
+            rgb(if warm_obsidian { 0xC49E72 } else { 0xC988E8 }),
+        ),
+        "md" | "mdx" | "txt" | "rst" => (
+            icons::FILE,
+            rgb(if warm_obsidian { 0xC9B496 } else { 0x7FB6D9 }),
+        ),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" | "bmp" => (
+            icons::FILE_MEDIA,
+            rgb(if warm_obsidian { 0xB89B78 } else { 0xB88AE8 }),
+        ),
         "lock" | "sum" | "log" => (icons::FILE, theme::ink_muted()),
         _ => (icons::FILE, theme::ink_secondary()),
     }
@@ -399,5 +435,50 @@ mod tests {
 
         tree.selected = Some("/srv/workspace/Cargo.toml".into());
         assert_eq!(tree.selected_target_dir("/fallback"), "/srv/workspace");
+    }
+
+    #[test]
+    fn root_crumbs_prepends_clickable_ellipsis_when_truncated() {
+        let mut tree = FileTreeState::default();
+        tree.root_path = "/a/b/c/d".into();
+        assert_eq!(
+            tree.root_crumbs(),
+            vec![
+                ("a".into(), "/a".into()),
+                ("b".into(), "/a/b".into()),
+                ("c".into(), "/a/b/c".into()),
+                ("d".into(), "/a/b/c/d".into()),
+            ]
+        );
+
+        tree.root_path = "/a/b/c/d/e/f".into();
+        assert_eq!(
+            tree.root_crumbs(),
+            vec![
+                ("…".into(), "/a/b".into()),
+                ("c".into(), "/a/b/c".into()),
+                ("d".into(), "/a/b/c/d".into()),
+                ("e".into(), "/a/b/c/d/e".into()),
+                ("f".into(), "/a/b/c/d/e/f".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn warm_obsidian_file_icons_avoid_raw_blue() {
+        for sample in ["main.go", "app.ts", "index.tsx", "core.cpp", "README.md", "schema.sql", "hero.png"] {
+            let (_, warm_color) =
+                file_icon_and_color_for_theme(sample, false, false, theme::ThemeId::WarmObsidian);
+            let (_, dark_color) =
+                file_icon_and_color_for_theme(sample, false, false, theme::ThemeId::DarkModern);
+            assert_ne!(
+                warm_color, dark_color,
+                "{sample} should use warm substitution under WarmObsidian"
+            );
+            assert!(
+                warm_color.b <= warm_color.g && warm_color.b <= warm_color.r.max(warm_color.g),
+                "{sample} color under WarmObsidian must not be blue-dominant: {warm_color:?}"
+            );
+        }
     }
 }

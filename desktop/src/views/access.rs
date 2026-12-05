@@ -210,6 +210,7 @@ pub fn render_access_view(
     }
 
     let act_create = on_action.clone();
+    let act_empty_create = on_action.clone();
     let act_refresh = on_action.clone();
 
     div()
@@ -314,10 +315,13 @@ pub fn render_access_view(
                         })
                         .child(
                             div()
-                                .w(theme::s(25.0))
-                                .h(theme::s(25.0))
+                                .id("access-refresh-btn")
+                                .w(theme::s(26.0))
+                                .h(theme::s(26.0))
                                 .rounded(theme::s(6.0))
                                 .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip("Refresh workers and usage stats", None))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -365,14 +369,67 @@ pub fn render_access_view(
                 .when(grants.is_empty(), |el| {
                     el.child(
                         div()
-                            .p(theme::s(20.0))
+                            .p(theme::s(22.0))
                             .rounded(theme::s(10.0))
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::border_subtle())
-                            .text_size(theme::st(12.5))
-                            .text_color(theme::ink_secondary())
-                            .child("No worker grants on this node yet. Create one to issue isolated team access with folder & resource limits."),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::s(16.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(12.0))
+                                    .min_w_0()
+                                    .child(icons::icon(icons::SHIELD, 20.0, theme::accent_link()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(3.0))
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(13.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::ink_bright())
+                                                    .child("No worker grants on this node yet"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(12.0))
+                                                    .text_color(theme::ink_secondary())
+                                                    .child("Create a worker to issue isolated team access with folder, agent, and resource limits."),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("access-empty-create-btn")
+                                    .flex_shrink_0()
+                                    .h(theme::s(28.0))
+                                    .px(theme::s(12.0))
+                                    .rounded(theme::s(6.0))
+                                    .bg(theme::btn_primary_bg())
+                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .active(|s| s.opacity(0.78))
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(5.0))
+                                    .whitespace_nowrap()
+                                    .text_size(theme::st(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::btn_primary_fg())
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        act_empty_create(AccessAction::OpenCreate, w, cx);
+                                    })
+                                    .child(icons::icon(icons::ADD, 13.0, theme::btn_primary_fg()))
+                                    .child("Create Worker"),
+                            ),
                     )
                 })
                 .children(grants.iter().map(|gr| {
@@ -414,10 +471,11 @@ fn render_worker_card(
         .as_ref()
         .map(|s| s.cpu_usec as f64 / 1_000_000.0)
         .unwrap_or(0.0);
+    let cpu_active = gr.stats.as_ref().map(|s| s.active).unwrap_or(false);
     let cpu_cap = if gr.cpu_percent > 0 {
         format!("{}%", gr.cpu_percent)
     } else {
-        "unlim".into()
+        "unlimited".into()
     };
 
     let g_invite = gr.clone();
@@ -427,6 +485,7 @@ fn render_worker_card(
     let id_kick = gr.id.clone();
     let id_rot = gr.id.clone();
     let id_del = gr.id.clone();
+    let card_id = gr.id.clone();
     let is_paused = gr.status == "paused";
 
     let a1 = on_action.clone();
@@ -446,7 +505,7 @@ fn render_worker_card(
         .flex()
         .flex_col()
         .gap(theme::s(10.0))
-        // Card Header
+        // Card Header (3 primary actions only)
         .child(
             div()
                 .flex()
@@ -485,47 +544,55 @@ fn render_worker_card(
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("grant-acts-{}", gr.id)))
+                        .id(SharedString::from(format!("grant-acts-{card_id}")))
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(theme::s(5.0))
-                        .child(card_btn("Invite / QR", true, move |w, cx| {
-                            a1(AccessAction::OpenInvite(g_invite.clone()), w, cx);
-                        }))
-                        .child(card_btn("Edit", false, move |w, cx| {
-                            a2(AccessAction::OpenEdit(g_edit.clone()), w, cx);
-                        }))
-                        .child(card_btn("Clone", false, move |w, cx| {
-                            a3(AccessAction::OpenClone(g_clone.clone()), w, cx);
-                        }))
-                        .child(card_btn(
+                        .gap(theme::s(6.0))
+                        .child(card_btn_id(
+                            format!("grant-{card_id}-invite"),
+                            "Invite / QR",
+                            true,
+                            Some("Show invite link, CLI commands, and QR code"),
+                            move |w, cx| {
+                                a1(AccessAction::OpenInvite(g_invite.clone()), w, cx);
+                            },
+                        ))
+                        .child(card_btn_id(
+                            format!("grant-{card_id}-edit"),
+                            "Edit",
+                            false,
+                            Some("Edit permissions, folders, and resource limits"),
+                            move |w, cx| {
+                                a2(AccessAction::OpenEdit(g_edit.clone()), w, cx);
+                            },
+                        ))
+                        .child(card_btn_id(
+                            format!("grant-{card_id}-pause"),
                             if is_paused { "Resume" } else { "Pause" },
                             false,
+                            Some(if is_paused {
+                                "Re-enable access for this worker"
+                            } else {
+                                "Temporarily pause access for this worker"
+                            }),
                             move |w, cx| {
                                 a4(AccessAction::TogglePause(g_pause.clone()), w, cx);
                             },
-                        ))
-                        .child(card_btn("Kick", false, move |w, cx| {
-                            a5(AccessAction::Kick(id_kick.clone()), w, cx);
-                        }))
-                        .child(card_btn("Rotate", false, move |w, cx| {
-                            a6(AccessAction::Rotate(id_rot.clone()), w, cx);
-                        }))
-                        .child(danger_btn("Delete", move |w, cx| {
-                            a7(AccessAction::Delete(id_del.clone()), w, cx);
-                        })),
+                        )),
                 ),
         )
-        // Resource bars (RAM & CPU & Sessions)
+        // Resource summary (honest RAM bar + honest CPU time/cap readout + Sessions)
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap(theme::s(16.0))
+                .gap(theme::s(14.0))
                 .child(
                     div()
                         .flex_1()
+                        .min_w(theme::s(180.0))
                         .flex()
                         .flex_col()
                         .gap(theme::s(4.0))
@@ -562,48 +629,50 @@ fn render_worker_card(
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .px(theme::s(10.0))
+                        .py(theme::s(5.0))
+                        .rounded(theme::s(6.0))
+                        .bg(theme::bg_canvas())
+                        .border_1()
+                        .border_color(theme::border_subtle())
                         .flex()
-                        .flex_col()
-                        .gap(theme::s(4.0))
+                        .items_center()
+                        .gap(theme::s(8.0))
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.5))
                         .child(
                             div()
-                                .flex()
-                                .justify_between()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.5))
-                                .text_color(theme::ink_secondary())
-                                .child("CPU")
+                                .text_color(theme::ink_muted())
+                                .child("CPU"),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme::ink_primary())
                                 .child(SharedString::from(format!(
                                     "{cpu_sec:.1}s · cap {cpu_cap}"
                                 ))),
                         )
                         .child(
                             div()
-                                .w_full()
-                                .h(theme::s(5.0))
-                                .rounded(theme::s(3.0))
-                                .bg(theme::bg_canvas())
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui::relative(
-                                            if gr.stats.as_ref().map(|s| s.active).unwrap_or(false) {
-                                                0.45
-                                            } else {
-                                                0.05
-                                            },
-                                        ))
-                                        .bg(theme::ready()),
-                                ),
+                                .text_color(if cpu_active {
+                                    theme::ready()
+                                } else {
+                                    theme::ink_muted()
+                                })
+                                .child(if cpu_active { "active" } else { "idle" }),
                         ),
                 )
                 .child(
                     div()
+                        .px(theme::s(10.0))
+                        .py(theme::s(5.0))
+                        .rounded(theme::s(6.0))
+                        .bg(theme::bg_canvas())
+                        .border_1()
+                        .border_color(theme::border_subtle())
                         .font_family(theme::mono_font_family())
                         .whitespace_nowrap()
-                        .text_size(theme::st(11.0))
+                        .text_size(theme::st(10.5))
                         .text_color(theme::ink_secondary())
                         .child(SharedString::from(format!(
                             "Sessions: {}/{}",
@@ -650,6 +719,57 @@ fn render_worker_card(
                         .map(|a| chip(a.clone(), theme::ink_secondary()))
                         .collect(),
                 }),
+        )
+        // Secondary & destructive management row (separated from primary card actions)
+        .child(
+            div()
+                .pt(theme::s(8.0))
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(theme::s(5.0))
+                        .child(subtle_btn(
+                            format!("grant-{card_id}-clone"),
+                            "Clone",
+                            "Create a new worker from this configuration",
+                            move |w, cx| {
+                                a3(AccessAction::OpenClone(g_clone.clone()), w, cx);
+                            },
+                        ))
+                        .child(subtle_btn(
+                            format!("grant-{card_id}-disconnect"),
+                            "Disconnect",
+                            "Disconnect all active sessions for this worker",
+                            move |w, cx| {
+                                a5(AccessAction::Kick(id_kick.clone()), w, cx);
+                            },
+                        ))
+                        .child(subtle_btn(
+                            format!("grant-{card_id}-rotate"),
+                            "Rotate Key",
+                            "Invalidate the current invite key and issue a new one",
+                            move |w, cx| {
+                                a6(AccessAction::Rotate(id_rot.clone()), w, cx);
+                            },
+                        )),
+                )
+                .child(danger_btn_id(
+                    format!("grant-{card_id}-delete"),
+                    "Delete",
+                    Some("Revoke and permanently remove this worker"),
+                    move |w, cx| {
+                        a7(AccessAction::Delete(id_del.clone()), w, cx);
+                    },
+                )),
         )
         // Live named sessions inside this worker card
         .when(!worker_sessions.is_empty(), |card| {
@@ -726,22 +846,39 @@ fn render_worker_card(
                                     .id(SharedString::from(format!("grant-sess-acts-{}", sess.id)))
                                     .flex()
                                     .gap(theme::s(5.0))
-                                    .child(card_btn("Open", true, move |w, cx| {
-                                        cb1(AccessAction::OpenSession(s_open.clone()), w, cx);
-                                    }))
-                                    .child(card_btn("Rename", false, move |w, cx| {
-                                        cb2(
-                                            AccessAction::RenameSession(
-                                                s_ren.clone(),
-                                                s_name.clone(),
-                                            ),
-                                            w,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(danger_btn("Close", move |w, cx| {
-                                        cb3(AccessAction::CloseSession(s_close.clone()), w, cx);
-                                    })),
+                                    .child(card_btn_id(
+                                        format!("grant-sess-{}-open", sess.id),
+                                        "Open",
+                                        true,
+                                        None,
+                                        move |w, cx| {
+                                            cb1(AccessAction::OpenSession(s_open.clone()), w, cx);
+                                        },
+                                    ))
+                                    .child(card_btn_id(
+                                        format!("grant-sess-{}-rename", sess.id),
+                                        "Rename",
+                                        false,
+                                        None,
+                                        move |w, cx| {
+                                            cb2(
+                                                AccessAction::RenameSession(
+                                                    s_ren.clone(),
+                                                    s_name.clone(),
+                                                ),
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(danger_btn_id(
+                                        format!("grant-sess-{}-close", sess.id),
+                                        "Close",
+                                        Some("Terminate this remote session"),
+                                        move |w, cx| {
+                                            cb3(AccessAction::CloseSession(s_close.clone()), w, cx);
+                                        },
+                                    )),
                             )
                     })),
             )
@@ -838,6 +975,23 @@ pub fn render_invite_qr_modal(
                                 .child(icons::icon(icons::CLOSE, 14.0, theme::ink_primary())),
                         ),
                 )
+                .when(grant.status != "active", |el| {
+                    let status_lbl = grant.status.clone();
+                    el.child(
+                        div()
+                            .px(theme::s(16.0))
+                            .py(theme::s(8.0))
+                            .bg(theme::waiting_tint())
+                            .border_b_1()
+                            .border_color(theme::waiting())
+                            .text_size(theme::st(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::waiting())
+                            .child(SharedString::from(format!(
+                                "Worker is currently {status_lbl} — invite links will not work until access is resumed."
+                            ))),
+                    )
+                })
                 .child(
                     div()
                         .p(theme::s(18.0))
@@ -869,6 +1023,7 @@ pub fn render_invite_qr_modal(
                                 .flex_col()
                                 .gap(theme::s(11.0))
                                 .children(rows.into_iter().enumerate().map(|(ridx, (label, val))| {
+                                    let is_primary_cmd = ridx == 0;
                                     let is_copied = copied_key == Some(label);
                                     let cb_btn = on_copy.clone();
                                     let cb_box = on_copy.clone();
@@ -889,10 +1044,28 @@ pub fn render_invite_qr_modal(
                                                 .gap(theme::s(8.0))
                                                 .child(
                                                     div()
-                                                        .text_size(theme::st(11.0))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(theme::ink_secondary())
-                                                        .child(label),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(theme::s(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(theme::st(11.0))
+                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                .text_color(theme::ink_secondary())
+                                                                .child(label),
+                                                        )
+                                                        .when(is_primary_cmd, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px(theme::s(5.0))
+                                                                    .py(px(0.5))
+                                                                    .rounded(theme::s(4.0))
+                                                                    .bg(theme::accent_tint())
+                                                                    .text_size(theme::st(10.0))
+                                                                    .text_color(theme::accent_link())
+                                                                    .child("Recommended"),
+                                                            )
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
@@ -908,20 +1081,27 @@ pub fn render_invite_qr_modal(
                                                         .gap(theme::s(4.0))
                                                         .bg(if is_copied {
                                                             theme::ready_tint()
-                                                        } else {
+                                                        } else if is_primary_cmd {
                                                             theme::btn_primary_bg()
+                                                        } else {
+                                                            theme::bg_elevated()
                                                         })
                                                         .border_1()
                                                         .border_color(if is_copied {
                                                             theme::ready()
-                                                        } else {
+                                                        } else if is_primary_cmd {
                                                             theme::btn_primary_bg()
+                                                        } else {
+                                                            theme::border_strong()
                                                         })
                                                         .hover(move |s| {
                                                             if is_copied {
                                                                 s.bg(theme::ready_tint())
-                                                            } else {
+                                                            } else if is_primary_cmd {
                                                                 s.bg(theme::btn_primary_hover())
+                                                            } else {
+                                                                s.bg(theme::bg_input_hover())
+                                                                    .text_color(theme::ink_bright())
                                                             }
                                                         })
                                                         .active(|s| s.opacity(0.78))
@@ -934,8 +1114,10 @@ pub fn render_invite_qr_modal(
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(if is_copied {
                                                             theme::ready()
-                                                        } else {
+                                                        } else if is_primary_cmd {
                                                             theme::btn_primary_fg()
+                                                        } else {
+                                                            theme::ink_primary()
                                                         })
                                                         .on_mouse_down(
                                                             MouseButton::Left,
@@ -958,8 +1140,10 @@ pub fn render_invite_qr_modal(
                                                             11.5,
                                                             if is_copied {
                                                                 theme::ready()
-                                                            } else {
+                                                            } else if is_primary_cmd {
                                                                 theme::btn_primary_fg()
+                                                            } else {
+                                                                theme::ink_primary()
                                                             },
                                                         ))
                                                         .child(if is_copied {
@@ -992,11 +1176,11 @@ pub fn render_invite_qr_modal(
                                                 })
                                                 .active(|s| s.opacity(0.8))
                                                 .tooltip(tooltip::tip(
-                                                    "Click to copy command",
+                                                    "Click to copy command (scroll horizontally for full line)",
                                                     None,
                                                 ))
                                                 .cursor_pointer()
-                                                .overflow_hidden()
+                                                .overflow_x_scroll()
                                                 .whitespace_nowrap()
                                                 .font_family(theme::mono_font_family())
                                                 .text_size(theme::st(10.5))
@@ -1143,6 +1327,8 @@ pub fn render_access_modal(
     on_action: impl Fn(AccessModalAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
     let is_edit = state.editing_id.is_some();
+    let is_saving = state.saving;
+    let edit_id_badge = state.editing_id.clone();
     let a_close_bg = on_action.clone();
     let a_close_btn = on_action.clone();
     let a_cancel_btn = on_action.clone();
@@ -1161,7 +1347,9 @@ pub fn render_access_modal(
         .justify_center()
         .items_center()
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-            a_close_bg(AccessModalAction::Close, w, cx);
+            if !is_saving {
+                a_close_bg(AccessModalAction::Close, w, cx);
+            }
         })
         .child(
             div()
@@ -1206,6 +1394,7 @@ pub fn render_access_modal(
                         )
                         .child(
                             div()
+                                .id("access-modal-close-btn")
                                 .w(theme::s(24.0))
                                 .h(theme::s(24.0))
                                 .rounded(theme::s(6.0))
@@ -1213,6 +1402,8 @@ pub fn render_access_modal(
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip("Close", Some("Esc")))
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                     cx.stop_propagation();
@@ -1270,7 +1461,44 @@ pub fn render_access_modal(
                                         .flex_col()
                                         .gap(theme::s(4.0))
                                         .child(field_label("Worker ID"))
-                                        .child(state.id_input.clone()),
+                                        .child(if let Some(id_text) = edit_id_badge {
+                                            div()
+                                                .id("access-edit-id-readonly")
+                                                .h(theme::s(28.0))
+                                                .px(theme::s(9.0))
+                                                .rounded(theme::s(6.0))
+                                                .bg(theme::bg_rail())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .tooltip(tooltip::tip(
+                                                    "Worker ID cannot be renamed after creation",
+                                                    None,
+                                                ))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(theme::s(6.0))
+                                                .child(
+                                                    div()
+                                                        .font_family(theme::mono_font_family())
+                                                        .text_size(theme::st(12.0))
+                                                        .text_color(theme::ink_secondary())
+                                                        .child(SharedString::from(id_text)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(theme::s(5.0))
+                                                        .py(px(0.5))
+                                                        .rounded(theme::s(4.0))
+                                                        .bg(theme::bg_canvas())
+                                                        .text_size(theme::st(10.0))
+                                                        .text_color(theme::ink_muted())
+                                                        .child("read-only"),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            state.id_input.clone().into_any_element()
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1389,28 +1617,34 @@ pub fn render_access_modal(
                                         state.allowed_dirs.iter().enumerate().map(|(i, d)| {
                                             let cb = on_action.clone();
                                             div()
-                                                .px(theme::s(7.0))
-                                                .py(theme::s(2.5))
+                                                .pl(theme::s(8.0))
+                                                .pr(theme::s(2.0))
+                                                .py(theme::s(2.0))
                                                 .rounded(theme::s(5.0))
                                                 .bg(theme::bg_input())
                                                 .border_1()
                                                 .border_color(theme::border_strong())
                                                 .flex()
                                                 .items_center()
-                                                .gap(theme::s(6.0))
+                                                .gap(theme::s(4.0))
                                                 .font_family(theme::mono_font_family())
                                                 .text_size(theme::st(11.0))
                                                 .text_color(theme::ink_primary())
                                                 .child(SharedString::from(d.clone()))
                                                 .child(
                                                     div()
-                                                        .w(theme::s(16.0))
-                                                        .h(theme::s(16.0))
+                                                        .id(SharedString::from(format!(
+                                                            "access-rm-dir-{i}"
+                                                        )))
+                                                        .w(theme::s(24.0))
+                                                        .h(theme::s(24.0))
                                                         .rounded(theme::s(4.0))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
                                                         .hover(|s| s.bg(theme::bg_input_hover()))
+                                                        .active(|s| s.opacity(0.75))
+                                                        .tooltip(tooltip::tip("Remove folder", None))
                                                         .cursor_pointer()
                                                         .on_mouse_down(
                                                             MouseButton::Left,
@@ -1425,7 +1659,7 @@ pub fn render_access_modal(
                                                         )
                                                         .child(icons::icon(
                                                             icons::CLOSE,
-                                                            11.0,
+                                                            12.0,
                                                             theme::ink_muted(),
                                                         )),
                                                 )
@@ -1493,9 +1727,12 @@ pub fn render_access_modal(
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(theme::s(12.0))
-                                                        .h(theme::s(12.0))
-                                                        .rounded(theme::s(3.0))
+                                                        .w(theme::s(14.0))
+                                                        .h(theme::s(14.0))
+                                                        .rounded(theme::s(3.5))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
                                                         .bg(if checked {
                                                             theme::accent()
                                                         } else {
@@ -1506,6 +1743,13 @@ pub fn render_access_modal(
                                                             theme::accent_link()
                                                         } else {
                                                             theme::border_widget()
+                                                        })
+                                                        .when(checked, |bx| {
+                                                            bx.child(icons::icon(
+                                                                icons::CHECK,
+                                                                10.0,
+                                                                theme::accent_fg(),
+                                                            ))
                                                         }),
                                                 )
                                                 .child(SharedString::from(label))
@@ -1542,20 +1786,33 @@ pub fn render_access_modal(
                         }))
                         .child(
                             div()
+                                .id("access-modal-submit-btn")
                                 .px(theme::s(14.0))
                                 .py(theme::s(5.0))
                                 .rounded(theme::s(6.0))
-                                .bg(theme::btn_primary_bg())
-                                .hover(|s| s.bg(theme::btn_primary_hover()))
+                                .bg(if is_saving {
+                                    theme::bg_input()
+                                } else {
+                                    theme::btn_primary_bg()
+                                })
+                                .when(is_saving, |el| el.opacity(0.65))
+                                .when(!is_saving, |el| {
+                                    el.hover(|s| s.bg(theme::btn_primary_hover()))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            a_submit(AccessModalAction::Submit, w, cx);
+                                        })
+                                })
                                 .text_size(theme::st(12.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::btn_primary_fg())
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    a_submit(AccessModalAction::Submit, w, cx);
+                                .text_color(if is_saving {
+                                    theme::ink_muted()
+                                } else {
+                                    theme::btn_primary_fg()
                                 })
-                                .child(if state.saving {
+                                .child(if is_saving {
                                     "Saving..."
                                 } else if is_edit {
                                     "Save Changes"
@@ -1622,13 +1879,16 @@ fn render_folder_picker_box(
                         .gap(theme::s(4.0))
                         .child(
                             div()
-                                .w(theme::s(22.0))
-                                .h(theme::s(22.0))
+                                .id("access-fp-up-btn")
+                                .w(theme::s(24.0))
+                                .h(theme::s(24.0))
                                 .rounded(theme::s(5.0))
                                 .bg(theme::bg_input())
                                 .border_1()
                                 .border_color(theme::border_strong())
                                 .hover(|s| s.bg(theme::bg_input_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip("Open parent folder", None))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1647,12 +1907,12 @@ fn render_folder_picker_box(
         .child(
             div()
                 .id("access-folder-picker-list")
-                .max_h(theme::s(120.0))
+                .max_h(theme::s(140.0))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(theme::s(1.0))
-                .children(dirs.into_iter().map(|name| {
+                .gap(theme::s(2.0))
+                .children(dirs.into_iter().enumerate().map(|(didx, name)| {
                     let next = if cur.ends_with('/') {
                         format!("{cur}{name}")
                     } else {
@@ -1662,7 +1922,7 @@ fn render_folder_picker_box(
                     let cb_nav = on_action.clone();
                     let cb_pick = on_action.clone();
                     div()
-                        .h(theme::s(24.0))
+                        .h(theme::s(28.0))
                         .px(theme::s(6.0))
                         .rounded(theme::s(4.0))
                         .hover(|s| s.bg(theme::bg_elevated()))
@@ -1695,10 +1955,13 @@ fn render_folder_picker_box(
                         )
                         .child(
                             div()
-                                .w(theme::s(20.0))
-                                .h(theme::s(20.0))
+                                .id(SharedString::from(format!("access-fp-add-{didx}")))
+                                .w(theme::s(24.0))
+                                .h(theme::s(24.0))
                                 .rounded(theme::s(4.0))
                                 .hover(|s| s.bg(theme::bg_input()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip("Add folder to allowed list", None))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1780,8 +2043,18 @@ fn card_btn(
     primary: bool,
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    card_btn_id(format!("card-btn-{label}"), label, primary, None, on_click)
+}
+
+fn card_btn_id(
+    id: String,
+    label: &'static str,
+    primary: bool,
+    hint: Option<&'static str>,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
     div()
-        .id(SharedString::from(format!("card-btn-{label}")))
+        .id(SharedString::from(id))
         .px(theme::s(10.0))
         .py(theme::s(4.0))
         .rounded(theme::s(6.0))
@@ -1816,6 +2089,7 @@ fn card_btn(
             }
         })
         .active(|s| s.opacity(0.78))
+        .when_some(hint, |el, tip| el.tooltip(tooltip::tip(tip, None)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
             cx.stop_propagation();
@@ -1824,23 +2098,58 @@ fn card_btn(
         .child(label)
 }
 
-fn danger_btn(
+fn subtle_btn(
+    id: String,
     label: &'static str,
+    hint: &'static str,
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
-        .id(SharedString::from(format!("danger-btn-{label}")))
+        .id(SharedString::from(id))
+        .px(theme::s(9.0))
+        .py(theme::s(3.5))
+        .rounded(theme::s(5.0))
+        .bg(theme::bg_canvas())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .whitespace_nowrap()
+        .text_size(theme::st(11.0))
+        .text_color(theme::ink_secondary())
+        .hover(|s| {
+            s.bg(theme::bg_elevated())
+                .border_color(theme::border_strong())
+                .text_color(theme::ink_bright())
+        })
+        .active(|s| s.opacity(0.78))
+        .tooltip(tooltip::tip(hint, None))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(label)
+}
+
+fn danger_btn_id(
+    id: String,
+    label: &'static str,
+    hint: Option<&'static str>,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id))
         .px(theme::s(10.0))
-        .py(theme::s(4.0))
-        .rounded(theme::s(6.0))
+        .py(theme::s(3.5))
+        .rounded(theme::s(5.0))
         .bg(theme::danger_tint())
         .border_1()
         .border_color(theme::danger())
         .whitespace_nowrap()
-        .text_size(theme::st(11.5))
+        .text_size(theme::st(11.0))
         .text_color(theme::danger())
         .hover(|s| s.bg(theme::danger()).text_color(theme::ink_bright()))
         .active(|s| s.opacity(0.78))
+        .when_some(hint, |el, tip| el.tooltip(tooltip::tip(tip, None)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
             cx.stop_propagation();
@@ -1855,7 +2164,7 @@ mod tests {
 
     #[test]
     fn qr_metrics_enforce_iso_four_module_quiet_zone() {
-        let code = QrCode::new(b"https://srv.95.133.236.222.sslip.io/?key=0123456789abcdef0123456789abcdef").unwrap();
+        let code = QrCode::new(b"https://srv.example.com/?key=0123456789abcdef0123456789abcdef").unwrap();
         let (cell, quiet, total) = qr_layout_metrics(code.width());
         assert!(cell >= 3.0 && cell == cell.floor());
         assert_eq!(quiet, cell * 4.0);

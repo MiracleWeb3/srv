@@ -170,13 +170,37 @@ async function kickGrant(g) {
   }
 }
 
+function confirmDisconnectGrant(g) {
+  const desc = el('p', {
+    className: 'form-hint',
+    text: `All active terminal sessions and connections for "${g.label || g.id}" (@${g.id}) will be closed immediately.`
+  });
+  const cancelBtn = button('Cancel', () => dialog.close());
+  cancelBtn.className = 'secondary';
+  const disconnectBtn = button('Disconnect', async () => {
+    disconnectBtn.disabled = true;
+    try {
+      await kickGrant(g);
+      dialog.close();
+    } catch (err) {
+      disconnectBtn.disabled = false;
+      notice(err.message || 'Failed to disconnect worker');
+    }
+  });
+  disconnectBtn.className = 'danger';
+  const actions = el('div', { className: 'modal-actions' }, cancelBtn, disconnectBtn);
+  pane('Disconnect Worker?', [desc, actions], 'access-disconnect', 'modal');
+}
+
 function confirmRotateGrant(g) {
   const desc = el('p', {
     className: 'form-hint',
     text: `The previous invite link and token for "${g.label || g.id}" will stop working immediately and active connections will be dropped.`
   });
+  const cancelBtn = button('Cancel', () => dialog.close());
+  cancelBtn.className = 'secondary';
   const actions = el('div', { className: 'modal-actions' },
-    button('Cancel', () => dialog.close()),
+    cancelBtn,
     Object.assign(button('Rotate Token', async () => {
       const updated = await apiReq('POST', 'admin/grants/' + encodeURIComponent(g.id) + '/rotate', {});
       upsertLocalGrant(updated);
@@ -201,11 +225,17 @@ function confirmDeleteGrant(g) {
     text: `Worker "${g.label || g.id}" (@${g.id}) will be removed and all active sessions closed.`
   });
   const delBtn = button('Delete Access', async () => {
-    const q = purgeCheck.checked ? '?purge=1' : '';
-    await apiReq('DELETE', 'admin/grants/' + encodeURIComponent(g.id) + q);
-    removeLocalGrant(g.id);
-    dialog.close();
-    notice(`Access "${g.label || g.id}" deleted`);
+    delBtn.disabled = true;
+    try {
+      const q = purgeCheck.checked ? '?purge=1' : '';
+      await apiReq('DELETE', 'admin/grants/' + encodeURIComponent(g.id) + q);
+      removeLocalGrant(g.id);
+      dialog.close();
+      notice(`Access "${g.label || g.id}" deleted`);
+    } catch (err) {
+      delBtn.disabled = false;
+      notice(err.message || 'Failed to delete worker');
+    }
   });
   delBtn.className = 'danger';
   const cancelBtn = button('Cancel', () => dialog.close());
@@ -1015,9 +1045,9 @@ function buildWorkerCard(g) {
   const pauseBtn = button(isPaused ? 'Resume' : 'Pause', () => toggleGrantPause(g));
   pauseBtn.className = 'wc-btn ' + (isPaused ? 'ok' : 'warn');
 
-  const kickBtn = button('Kick', () => kickGrant(g));
+  const kickBtn = button('Disconnect', () => confirmDisconnectGrant(g));
   kickBtn.className = 'wc-btn';
-  kickBtn.title = 'Close all active sessions for this worker';
+  kickBtn.title = 'Disconnect all active sessions for this worker';
 
   const editBtn = button('Edit', () => openGrantFormModal(g));
   editBtn.className = 'wc-btn';

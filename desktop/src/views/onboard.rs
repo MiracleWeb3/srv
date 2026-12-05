@@ -2,6 +2,8 @@ use gpui::{
     div, prelude::*, Animation, AnimationExt, AnyElement, Context, Entity, MouseButton,
     SharedString, Window,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::icons;
@@ -23,6 +25,9 @@ pub struct OnboardState {
     pub alias_input: Entity<TextInput>,
     pub domain_input: Entity<TextInput>,
     pub mode: String,
+    pub show_advanced_mode: bool,
+    advanced_toggled: Rc<Cell<bool>>,
+    ws_entity: Entity<crate::views::workspace::Workspace>,
     pub running: bool,
     pub logs: Vec<String>,
     pub error: Option<String>,
@@ -35,6 +40,8 @@ impl OnboardState {
         let ws_invite = cx.entity().clone();
         let ws_target = cx.entity().clone();
         let ws_alias = cx.entity().clone();
+        let ws_domain = cx.entity().clone();
+        let ws_entity = cx.entity().clone();
         Self {
             open: false,
             tab: OnboardTab::Join,
@@ -68,9 +75,20 @@ impl OnboardState {
                         });
                     })
             }),
-            domain_input: cx
-                .new(|cx| TextInput::new("srv.example.com (optional)", cx).with_monospace(true)),
+            domain_input: cx.new(|cx| {
+                TextInput::new("srv.example.com (optional)", cx)
+                    .with_monospace(true)
+                    .on_submit(move |_, w, cx| {
+                        let ws = ws_domain.clone();
+                        w.defer(cx, move |_, cx| {
+                            ws.update(cx, |ws, cx| ws.start_onboard(cx));
+                        });
+                    })
+            }),
             mode: "auto".to_string(),
+            show_advanced_mode: false,
+            advanced_toggled: Rc::new(Cell::new(false)),
+            ws_entity,
             running: false,
             logs: Vec::new(),
             error: None,
@@ -79,12 +97,18 @@ impl OnboardState {
         }
     }
 
+    pub fn is_advanced_mode_open(&self) -> bool {
+        self.show_advanced_mode ^ self.advanced_toggled.get()
+    }
+
     pub fn reset(&mut self, cx: &mut gpui::App) {
         self.logs.clear();
         self.error = None;
         self.done = false;
         self.done_message = None;
         self.running = false;
+        self.show_advanced_mode = false;
+        self.advanced_toggled.set(false);
         self.invite_input.update(cx, |i, cx| i.clear(cx));
         self.target_input.update(cx, |i, cx| i.clear(cx));
         self.alias_input.update(cx, |i, cx| i.clear(cx));
@@ -161,8 +185,34 @@ pub fn render_onboard_modal(
     let close_btn = on_close.clone();
     let tab_join_cb = on_set_tab.clone();
     let tab_ssh_cb = on_set_tab;
-    let modes = ["auto", "full-node", "user-node", "ssh-only"];
+    let modes = [
+        (
+            "auto",
+            "Automatically picks the best setup based on server permissions.",
+        ),
+        (
+            "full-node",
+            "Installs the system service with root access for multi-user and direct transfers.",
+        ),
+        (
+            "user-node",
+            "Installs the background service under your user account without requiring root.",
+        ),
+        (
+            "ssh-only",
+            "Connects over standard SSH without installing a daemon on the server.",
+        ),
+    ];
     let is_join = state.tab == OnboardTab::Join;
+    let is_running = state.running;
+    let adv_open = state.is_advanced_mode_open();
+    let adv_cell = state.advanced_toggled.clone();
+    let adv_ws = state.ws_entity.clone();
+    let selected_mode_desc = modes
+        .iter()
+        .find(|(m, _)| *m == state.mode.as_str())
+        .map(|(_, desc)| *desc)
+        .unwrap_or(modes[0].1);
 
     div()
         .id("onboard-backdrop")
@@ -173,7 +223,9 @@ pub fn render_onboard_modal(
         .justify_center()
         .items_center()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            close_bg(window, cx);
+            if !is_running {
+                close_bg(window, cx);
+            }
         })
         .child(
             div()
@@ -275,7 +327,7 @@ pub fn render_onboard_modal(
                                 div()
                                     .text_size(theme::st(11.5))
                                     .text_color(theme::ink_muted())
-                                    .child("Paste an invite link or `srv join` command from your team admin — no terminal required."),
+                                    .child("Paste an invite link or srv join command from your team admin — no terminal required."),
                             )
                             .child(field_group(
                                 "Invite Link or Command",
@@ -287,6 +339,7 @@ pub fn render_onboard_modal(
                             ))
                         })
                         .when(!is_join, |body| {
+                            let mode_badge = state.mode.clone();
                             body.child(field_group(
                                 "SSH Target (user@host[:port])",
                                 state.target_input.clone(),
@@ -298,10 +351,13 @@ pub fn render_onboard_modal(
                                     .child(
                                         div()
                                             .flex_1()
-                                            .child(field_group("Alias", state.alias_input.clone())),
+                                            .child(field_group(
+                                                "Alias (optional)",
+                                                state.alias_input.clone(),
+                                            )),
                                     )
                                     .child(div().flex_1().child(field_group(
-                                        "Custom Domain",
+                                        "Custom Domain (optional)",
                                         state.domain_input.clone(),
                                     ))),
                             )
@@ -309,55 +365,142 @@ pub fn render_onboard_modal(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(theme::s(5.0))
+                                    .gap(theme::s(8.0))
                                     .child(
                                         div()
-                                            .text_size(theme::st(11.5))
-                                            .text_color(theme::ink_secondary())
-                                            .child("Deployment Mode"),
+                                            .id("onboard-adv-toggle")
+                                            .px(theme::s(8.0))
+                                            .py(theme::s(5.0))
+                                            .rounded(theme::s(6.0))
+                                            .bg(theme::bg_rail())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .hover(|s| {
+                                                s.bg(theme::bg_elevated())
+                                                    .border_color(theme::border_strong())
+                                            })
+                                            .active(|s| s.opacity(0.8))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                adv_cell.set(!adv_cell.get());
+                                                adv_ws.update(cx, |_, cx| cx.notify());
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(theme::s(6.0))
+                                                    .child(icons::icon(
+                                                        if adv_open {
+                                                            icons::CHEVRON_DOWN
+                                                        } else {
+                                                            icons::CHEVRON_RIGHT
+                                                        },
+                                                        12.5,
+                                                        theme::ink_secondary(),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::st(11.5))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme::ink_secondary())
+                                                            .child("Advanced deployment options"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(theme::s(6.0))
+                                                    .py(theme::s(1.0))
+                                                    .rounded(theme::s(4.0))
+                                                    .bg(theme::bg_canvas())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .font_family(theme::mono_font_family())
+                                                    .text_size(theme::st(10.0))
+                                                    .text_color(theme::ink_muted())
+                                                    .child(SharedString::from(format!(
+                                                        "Mode: {mode_badge}"
+                                                    ))),
+                                            ),
                                     )
-                                    .child(div().flex().gap(theme::s(6.0)).children(
-                                        modes.into_iter().map(|m| {
-                                            let active = state.mode == m;
-                                            let cb = on_set_mode.clone();
-                                            let m_str = m.to_string();
+                                    .when(adv_open, |col| {
+                                        col.child(
                                             div()
-                                                .id(SharedString::from(format!("onboard-mode-{m}")))
-                                                .px(theme::s(10.0))
-                                                .py(theme::s(4.0))
-                                                .rounded(theme::s(6.0))
-                                                .bg(if active {
-                                                    theme::bg_list_active()
-                                                } else {
-                                                    theme::bg_input()
-                                                })
+                                                .p(theme::s(10.0))
+                                                .rounded(theme::s(8.0))
+                                                .bg(theme::bg_rail())
                                                 .border_1()
-                                                .border_color(if active {
-                                                    theme::accent()
-                                                } else {
-                                                    theme::border_strong()
-                                                })
-                                                .hover(|s| {
-                                                    if active {
-                                                        s.bg(theme::bg_list_active())
-                                                    } else {
-                                                        s.bg(theme::bg_input_hover())
-                                                    }
-                                                })
-                                                .active(|s| s.opacity(0.75))
-                                                .text_size(theme::st(12.0))
-                                                .text_color(if active {
-                                                    theme::ink_bright()
-                                                } else {
-                                                    theme::ink_primary()
-                                                })
-                                                .cursor_pointer()
-                                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                    cb(m_str.clone(), w, cx);
-                                                })
-                                                .child(m)
-                                        }),
-                                    )),
+                                                .border_color(theme::border_subtle())
+                                                .flex()
+                                                .flex_col()
+                                                .gap(theme::s(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(theme::st(11.5))
+                                                        .text_color(theme::ink_secondary())
+                                                        .child("Deployment Mode"),
+                                                )
+                                                .child(div().flex().flex_wrap().gap(theme::s(6.0)).children(
+                                                    modes.into_iter().map(|(m, desc)| {
+                                                        let active = state.mode == m;
+                                                        let cb = on_set_mode.clone();
+                                                        let m_str = m.to_string();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "onboard-mode-{m}"
+                                                            )))
+                                                            .px(theme::s(10.0))
+                                                            .py(theme::s(4.0))
+                                                            .rounded(theme::s(6.0))
+                                                            .bg(if active {
+                                                                theme::bg_list_active()
+                                                            } else {
+                                                                theme::bg_input()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                theme::accent()
+                                                            } else {
+                                                                theme::border_strong()
+                                                            })
+                                                            .hover(|s| {
+                                                                if active {
+                                                                    s.bg(theme::bg_list_active())
+                                                                } else {
+                                                                    s.bg(theme::bg_input_hover())
+                                                                }
+                                                            })
+                                                            .active(|s| s.opacity(0.75))
+                                                            .tooltip(tooltip::tip(desc, None))
+                                                            .text_size(theme::st(12.0))
+                                                            .text_color(if active {
+                                                                theme::ink_bright()
+                                                            } else {
+                                                                theme::ink_primary()
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, w, cx| {
+                                                                    cx.stop_propagation();
+                                                                    cb(m_str.clone(), w, cx);
+                                                                },
+                                                            )
+                                                            .child(m)
+                                                    }),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(theme::st(11.0))
+                                                        .text_color(theme::ink_muted())
+                                                        .child(selected_mode_desc),
+                                                ),
+                                        )
+                                    }),
                             )
                         })
                         .when(!state.logs.is_empty() || state.error.is_some(), |el| {
@@ -425,9 +568,9 @@ pub fn render_onboard_modal(
                                 .text_size(theme::st(11.5))
                                 .text_color(theme::ink_muted())
                                 .child(if is_join {
-                                    "Connects directly via local `srv join`"
+                                    "Connects directly via srv join"
                                 } else {
-                                    "Delegates to local `srv add-server` CLI"
+                                    "Deploys and registers the host via srv add-server"
                                 }),
                         )
                         .child(
@@ -436,31 +579,29 @@ pub fn render_onboard_modal(
                                 .px(theme::s(14.0))
                                 .py(theme::s(5.5))
                                 .rounded(theme::s(6.0))
-                                .bg(if state.running {
+                                .bg(if is_running {
                                     theme::bg_input()
                                 } else {
                                     theme::btn_primary_bg()
                                 })
-                                .hover(|s| {
-                                    if state.running {
-                                        s.bg(theme::bg_input())
-                                    } else {
-                                        s.bg(theme::btn_primary_hover())
-                                    }
+                                .when(is_running, |el| el.opacity(0.65))
+                                .when(!is_running, |el| {
+                                    el.hover(|s| s.bg(theme::btn_primary_hover()))
+                                        .active(|s| s.opacity(0.75))
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            on_start(w, cx);
+                                        })
                                 })
-                                .active(|s| s.opacity(0.75))
                                 .text_size(theme::st(12.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if state.running {
+                                .text_color(if is_running {
                                     theme::ink_muted()
                                 } else {
                                     theme::btn_primary_fg()
                                 })
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    on_start(w, cx);
-                                })
-                                .child(if state.running {
+                                .child(if is_running {
                                     if is_join {
                                         "Joining..."
                                     } else {
