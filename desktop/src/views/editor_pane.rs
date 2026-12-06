@@ -100,8 +100,8 @@ fn should_bubble_editor_shortcut(
             // Note: Ctrl+Shift+K is intentionally excluded so EditorPane's delete-line stays reachable.
             if matches!(
                 norm,
-                Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm' | '\\' | '=' | '+' | '-' | '_' | '0')
-            ) || matches!(lower.as_str(), "\\" | "=" | "+" | "-" | "0")
+                Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm' | '\\' | '=' | '+' | '-' | '_' | '0' | ')')
+            ) || matches!(lower.as_str(), "\\" | "=" | "+" | "-" | "_" | "0" | ")")
             {
                 return true;
             }
@@ -816,7 +816,7 @@ impl EditorPane {
             last_agent_note: None,
             scroll_x: 0.0,
             max_line_cols: 0,
-            measured_char_w: (settings.editor_font_size * 0.60).max(6.0),
+            measured_char_w: (settings.editor_font_size * 0.60).max(3.5),
             measured_font_bits: 0,
             measured_font_family: String::new(),
             scroll_handle: UniformListScrollHandle::new(),
@@ -1498,11 +1498,11 @@ impl EditorPane {
     }
 
     fn char_width_px(&self) -> f32 {
-        self.measured_char_w.max(5.0)
+        self.measured_char_w.max(3.5)
     }
 
     fn row_height_px(&self) -> f32 {
-        (f32::from(self.font_size) * self.line_height_mult).round().max(14.0)
+        (f32::from(self.font_size) * self.line_height_mult).round().max(7.5)
     }
 
     fn code_viewport_width(&self) -> f32 {
@@ -2571,7 +2571,7 @@ impl Render for EditorPane {
                 &[run],
                 None,
             );
-            self.measured_char_w = (f32::from(shaped.width) / 10.0).max(5.0);
+            self.measured_char_w = (f32::from(shaped.width) / 10.0).max(3.5);
             self.measured_font_bits = font_bits;
             self.measured_font_family = self.font_family.clone();
         }
@@ -3860,7 +3860,8 @@ impl Render for EditorPane {
                                         .flex()
                                         .justify_end()
                                         .font_family(theme::mono_font_family())
-                                        .text_size(px((f32::from(font_sz) - 0.5).max(8.0)))
+                                        .text_size(px((f32::from(font_sz) - 0.5).max(5.5)))
+                                        .line_height(line_h)
                                         .text_color(if is_agent_cur {
                                             theme::accent_link()
                                         } else if is_cur {
@@ -4200,6 +4201,9 @@ mod tests {
         }
         assert!(should_bubble_editor_shortcut("\\", Some("\\"), true, false, false, false));
         assert!(should_bubble_editor_shortcut(",", Some(","), true, false, false, false));
+        assert!(should_bubble_editor_shortcut("_", Some("_"), true, false, true, false));
+        assert!(should_bubble_editor_shortcut(")", Some(")"), true, false, true, false));
+        assert!(should_bubble_editor_shortcut("+", Some("+"), true, false, true, false));
         assert!(should_bubble_editor_shortcut("f1", None, false, false, false, false));
         assert!(should_bubble_editor_shortcut("f11", None, false, false, false, false));
         // Normal editor actions do NOT bubble.

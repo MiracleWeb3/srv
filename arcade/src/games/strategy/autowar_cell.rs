@@ -243,7 +243,7 @@ impl AutowarCellGame {
                 nx: a.cos() * r,
                 ny: a.sin() * r,
                 rad: rng.range_f32(1.0, 2.5),
-                phase: rng.range_f32(0.0, 6.28),
+                phase: rng.range_f32(0.0, std::f32::consts::TAU),
             });
         }
         let mut g = Self {

@@ -26,7 +26,7 @@ use crate::games::arcade::{
     hp_hearts, shake_offset_hd, CamZoom, DeathInfo, Phase, Stage, WorldParticles,
 };
 use crate::i18n::{tr, Lang};
-use crate::input::{HitAction, HitRegion};
+use crate::input::{HeldKeys, HitAction, HitRegion};
 use crate::term::Key;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,6 +188,7 @@ pub struct SpaceBlaster {
     py: f32,
     vx: f32,
     vy: f32,
+    held: HeldKeys,
     formation: Formation,
     weapon: WeaponKind,
     weapon_lvl: i32,
@@ -238,6 +239,7 @@ impl SpaceBlaster {
             py: 81.0,
             vx: 0.0,
             vy: 0.0,
+            held: HeldKeys::default(),
             formation: Formation::Wide,
             weapon: WeaponKind::Spread,
             weapon_lvl: 1,
@@ -594,6 +596,10 @@ impl Game for SpaceBlaster {
         self.lang = lang;
     }
 
+    fn set_held_keys(&mut self, held: HeldKeys) {
+        self.held = held;
+    }
+
     fn supports_ascii_3d(&self) -> bool {
         true
     }
@@ -756,12 +762,19 @@ impl Game for SpaceBlaster {
         self.missile_cd = (self.missile_cd - dt).max(0.0);
         self.nova_t = (self.nova_t - dt).max(0.0);
 
-        // Agile velocity damping across zoomed-out arena
+        // Smooth 8-way (including diagonal!) held-key steering + agile damping
+        let (mx, my) = self.held.move_vec();
+        if mx.hypot(my) > 0.1 {
+            let accel = (dt * 15.0).clamp(0.0, 1.0);
+            self.vx += (mx * 152.0 - self.vx) * accel;
+            self.vy += (my * 98.0 - self.vy) * accel;
+        } else {
+            let damp = (1.0 - dt * 5.2).clamp(0.0, 1.0);
+            self.vx *= damp;
+            self.vy *= damp;
+        }
         self.px = (self.px + self.vx * dt).clamp(16.0, self.world_w - 16.0);
         self.py = (self.py + self.vy * dt).clamp(36.0, 90.0);
-        let damp = (1.0 - dt * 3.8).clamp(0.0, 1.0);
-        self.vx *= damp;
-        self.vy *= damp;
 
         let wings = self.wingmen_positions();
 
@@ -1574,7 +1587,7 @@ impl Game for SpaceBlaster {
                 "Управляй звёздным истребителем, меняй оружие [E] и круши Дредноутов!",
                 &[
                     ("✦ ПУШКИ [E]", rgb(104, 224, 252), "Веер (В) · Пробивной Лазер (Л) · Самонаведение (Р)"),
-                    ("⚡ НОВА-ЛУЧ", rgb(248, 208, 96), "Заряжается от фрагов — [Space] на 100% жжёт всё!"),
+                    ("★ НОВА-ЛУЧ", rgb(248, 208, 96), "Заряжается от фрагов — [Space] на 100% жжёт всё!"),
                     ("◈ ДРЕДНОУТ", rgb(234, 86, 104), "Снеси левую и правую бронеплиты, затем бей ядро!"),
                 ],
                 &[
@@ -1908,18 +1921,18 @@ impl Game for SpaceBlaster {
                 x: 0.30,
                 y: 0.088,
                 w: 0.40,
-                h: 0.020,
-                bg: rgb(18, 22, 34),
-                border: Some(th.warn),
-                alpha: 0.88,
-                radius: 4.0,
+                h: 0.016,
+                bg: rgb(22, 28, 42),
+                border: None,
+                alpha: 0.90,
+                radius: 3.0,
             });
             if frac > 0.01 {
                 scene.hud_box(HudBox {
-                    x: 0.303,
-                    y: 0.091,
-                    w: 0.394 * frac,
-                    h: 0.014,
+                    x: 0.30,
+                    y: 0.088,
+                    w: 0.40 * frac,
+                    h: 0.016,
                     bg: rgb(242, 92, 108),
                     border: None,
                     alpha: 0.96,
@@ -1947,7 +1960,7 @@ impl Game for SpaceBlaster {
             0.22,
             bh,
             if self.nova_charge >= 100.0 {
-                tr(lang, "⚡ НОВА-ЛУЧ [Space]", "⚡ NOVA BEAM [Space]")
+                tr(lang, "★ НОВА-ЛУЧ [Space]", "★ NOVA BEAM [Space]")
             } else {
                 tr(lang, "✦ ЗАЛП [Space]", "✦ FIRE [Space]")
             },
@@ -1961,9 +1974,9 @@ impl Game for SpaceBlaster {
             0.19,
             bh,
             if self.missile_cd <= 0.05 {
-                tr(lang, "💣 БОМБА/РАКЕТЫ [X]", "💣 BOMB/MISSILES [X]")
+                tr(lang, "✦ БОМБА/РАКЕТЫ [X]", "✦ BOMB/MISSILES [X]")
             } else {
-                tr(lang, "💣 ЗАРЯДКА...", "💣 RELOADING...")
+                tr(lang, "✦ ЗАРЯДКА...", "✦ RELOADING...")
             },
             HitAction::Custom(3),
             th.warn,
@@ -1974,7 +1987,7 @@ impl Game for SpaceBlaster {
             by,
             0.16,
             bh,
-            format!("⚡ {} [E]", self.weapon.label_lang(lang)),
+            format!("▸ {} [E]", self.weapon.label_lang(lang)),
             HitAction::Custom(2),
             w_col,
             false,

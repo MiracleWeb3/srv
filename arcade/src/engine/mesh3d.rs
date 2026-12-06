@@ -6,110 +6,148 @@ use crate::engine::scene::MeshPoint;
 use crate::engine::{lerp_rgb, rgb, Rgb};
 use std::f32::consts::TAU;
 
-/// Generates a dense 3D Ronin samurai matching the reference reel:
-/// wide conical woven kasa hat, flowing layered robe/sleeves, and glowing katana.
+/// Generates a sculpted 3D Ronin samurai with unmistakable silhouette:
+/// wide conical woven kasa hat, dark collar shadow, layered silver-ivory haori cloak,
+/// crimson-obsidian obi waist sash, animated striding legs, and sleek diagonal katana.
 pub fn mesh_ronin(anim_t: f32, slash_t: f32, cloak_col: Rgb, blade_col: Rgb) -> Vec<MeshPoint> {
-    let mut pts = Vec::with_capacity(560);
-    let bob = (anim_t * 3.0).sin() * 0.03;
+    let mut pts = Vec::with_capacity(520);
+    let bob = (anim_t * 4.5).sin().abs() * 0.04;
+    let stride = (anim_t * 6.5).sin() * 0.24;
 
-    // 1. Wide conical woven kasa hat (signature ring + crown from frame_06!)
-    let hat_y = 1.62 + bob;
-    for ring in 0..6 {
-        let rf = ring as f32 / 5.0;
-        let r = 0.06 + rf * 0.56;
-        let y = hat_y + (1.0 - rf) * 0.24;
-        let steps = (10 + ring * 7).max(10);
+    // 1. Wide conical woven kasa hat (iconic broad brim + crisp peaked crown!)
+    let hat_y = 1.66 + bob;
+    for ring in 0..5 {
+        let rf = ring as f32 / 4.0;
+        let r = 0.05 + rf * 0.66;
+        let y = hat_y + (1.0 - rf).powf(1.15) * 0.30;
+        let steps = (6 + ring * 4).max(6);
         for i in 0..steps {
-            let a = (i as f32 / steps as f32) * TAU + (ring as f32 * 0.3);
+            let a = (i as f32 / steps as f32) * TAU + (ring as f32 * 0.28);
             let (s, c) = a.sin_cos();
-            let normal = Vec3::new(c * 0.55, 0.82, s * 0.55).normalize();
-            let col = if ring == 5 {
-                rgb(238, 240, 248) // crisp bright woven brim
+            let normal = Vec3::new(c * 0.48, 0.87, s * 0.48).normalize();
+            let col = if ring == 4 {
+                rgb(248, 246, 236) // crisp bright woven brim rim
             } else {
-                lerp_rgb(rgb(188, 194, 210), rgb(232, 236, 246), rf)
+                lerp_rgb(rgb(206, 208, 222), rgb(242, 242, 248), rf)
             };
             pts.push(MeshPoint {
                 pos: Vec3::new(c * r, y, s * r),
                 normal,
                 color: col,
                 ramp: MaterialRamp::Cloth,
-                emissive: if ring == 5 { 0.14 } else { 0.04 },
-                scale_mul: 0.72,
+                emissive: if ring == 4 { 0.20 } else { 0.08 },
+                scale_mul: 0.74,
                 glyph_override: None,
             });
         }
     }
 
-    // 2. Layered flowing robe / haori torso (flared cylinder with cloth ripples)
-    for layer in 0..16 {
-        let t = layer as f32 / 15.0; // 0 = hem, 1 = shoulders
-        let y = 0.08 + t * 1.44 + bob;
-        let r = 0.34 - t * 0.09 + (t * 6.0 + anim_t * 2.2).sin() * 0.018 * (1.0 - t);
-        let steps = 16;
+    // 2. Dark shadow beneath hat / hooded face (clean contrast break separating hat & shoulders!)
+    for i in 0..8 {
+        let a = (i as f32 / 8.0) * TAU;
+        let (s, c) = a.sin_cos();
+        pts.push(MeshPoint {
+            pos: Vec3::new(c * 0.19, 1.48 + bob, s * 0.19),
+            normal: Vec3::new(c, 0.0, s).normalize(),
+            color: rgb(62, 66, 86),
+            ramp: MaterialRamp::Cloth,
+            emissive: 0.02,
+            scale_mul: 0.68,
+            glyph_override: None,
+        });
+    }
+
+    // 3. Broad layered haori robe / cloak + crimson-obsidian obi waist sash
+    for layer in 0..10 {
+        let t = layer as f32 / 9.0; // 0 = lower hakama hem, 1 = broad shoulders
+        let y = 0.24 + t * 1.20 + bob;
+        // Distinct warrior hourglass silhouette: flared hakama, cinched obi waist, broad shoulders!
+        let r = if t > 0.72 {
+            0.34 + (t - 0.72) * 0.22 // shoulders
+        } else if t > 0.42 {
+            0.25 + (t - 0.42) * 0.18 // waist / chest
+        } else {
+            0.38 - t * 0.26 + (t * 6.0 + anim_t * 3.0).sin() * 0.02 // flowing skirt hem
+        };
+        let is_obi = (0.43..=0.56).contains(&t);
+        let steps = 10;
         for i in 0..steps {
             let a = (i as f32 / steps as f32) * TAU;
             let (s, c) = a.sin_cos();
-            let normal = Vec3::new(c, 0.14, s).normalize();
-            let fold = ((a * 4.0 + t * 3.0).sin() * 0.5 + 0.5) * 0.16;
+            let normal = Vec3::new(c, 0.16, s).normalize();
+            let fold = ((a * 3.0 + t * 2.5).sin() * 0.5 + 0.5) * 0.14;
+            let col = if is_obi {
+                rgb(184, 54, 68) // unmistakable crimson samurai sash!
+            } else {
+                lerp_rgb(cloak_col, rgb(246, 248, 255), fold)
+            };
             pts.push(MeshPoint {
                 pos: Vec3::new(c * r, y, s * r),
                 normal,
-                color: lerp_rgb(cloak_col, rgb(242, 244, 250), fold),
+                color: col,
                 ramp: MaterialRamp::Cloth,
-                emissive: 0.02,
+                emissive: if is_obi { 0.18 } else { 0.06 },
                 scale_mul: 0.78,
                 glyph_override: None,
             });
         }
     }
 
-    // 3. Sleeves (left & right arms)
-    for side in [-1.0f32, 1.0] {
-        for k in 0..6 {
-            let kt = k as f32 / 5.0;
-            let x = side * (0.28 + kt * 0.18);
-            let y = 1.38 - kt * 0.42 + bob;
-            for j in 0..6 {
-                let a = (j as f32 / 6.0) * TAU;
-                let (s, c) = a.sin_cos();
-                let sr = 0.10 + kt * 0.05;
-                pts.push(MeshPoint {
-                    pos: Vec3::new(x + c * sr, y, s * sr),
-                    normal: Vec3::new(c, 0.2, s).normalize(),
-                    color: cloak_col,
-                    ramp: MaterialRamp::Cloth,
-                    emissive: 0.02,
-                    scale_mul: 0.72,
-                    glyph_override: None,
-                });
-            }
+    // 4. Striding warrior legs below hakama hem
+    for (side, phase) in [(-0.15f32, stride), (0.15, -stride)] {
+        for k in 0..4 {
+            let kt = k as f32 / 3.0;
+            pts.push(MeshPoint {
+                pos: Vec3::new(side, 0.28 - kt * 0.26, phase * kt),
+                normal: Vec3::new(side.signum() * 0.4, 0.3, 0.85).normalize(),
+                color: rgb(118, 126, 152),
+                ramp: MaterialRamp::Cloth,
+                emissive: 0.04,
+                scale_mul: 0.74,
+                glyph_override: None,
+            });
         }
     }
 
-    // 4. Katana blade (angles outward & swings dynamically during slash_t > 0!)
-    let swing = if slash_t > 0.0 {
-        -1.3 + (1.0 - slash_t) * 2.8
+    // 5. Sleek diagonal gleaming katana (angled naturally down-forward in stance, sweeping in slash!)
+    let (dir, hilt) = if slash_t > 0.02 {
+        let swing = -1.45 + (1.0 - slash_t) * 2.9;
+        (
+            Vec3::new(swing.cos() * 0.92, 0.12 + (slash_t - 0.5) * 0.4, swing.sin() * 0.85).normalize(),
+            Vec3::new(0.28, 1.02 + bob, 0.18),
+        )
     } else {
-        -0.45 + (anim_t * 1.6).sin() * 0.08
+        // Diagonal samurai low-ready chudan/gedan guard — crisp readable blade silhouette!
+        (
+            Vec3::new(0.76, -0.52 + (anim_t * 2.0).sin() * 0.04, 0.38).normalize(),
+            Vec3::new(0.24, 1.04 + bob, 0.18),
+        )
     };
-    let dir = Vec3::new(swing.cos() * 0.92, -0.35 + slash_t * 0.45, swing.sin() * 0.72).normalize();
-    let hilt = Vec3::new(0.32, 0.95 + bob, 0.15);
-    for seg in 0..22 {
-        let st = seg as f32 / 21.0;
-        let p = hilt.add(dir.scale(st * 1.45));
-        let hot = st > 0.15;
+    for seg in 0..16 {
+        let st = seg as f32 / 15.0;
+        let p = hilt.add(dir.scale(st * 1.48));
+        let is_hilt = seg < 3;
+        let glyph = if is_hilt {
+            b'+'
+        } else if seg == 15 {
+            b'*'
+        } else if slash_t > 0.02 {
+            b'/'
+        } else {
+            b'\\'
+        };
         pts.push(MeshPoint {
             pos: p,
             normal: Vec3::UP,
-            color: if hot {
-                lerp_rgb(blade_col, rgb(255, 240, 210), st * 0.65)
+            color: if is_hilt {
+                rgb(228, 158, 72)
             } else {
-                rgb(236, 178, 92)
+                lerp_rgb(blade_col, rgb(255, 250, 232), st * 0.72)
             },
             ramp: MaterialRamp::Emissive,
-            emissive: if hot { 0.78 } else { 0.35 },
-            scale_mul: if st > 0.85 { 0.88 } else { 0.74 },
-            glyph_override: if seg % 6 == 3 { Some(b'*') } else { None },
+            emissive: if is_hilt { 0.45 } else { 0.92 },
+            scale_mul: if seg == 15 { 0.92 } else { 0.76 },
+            glyph_override: Some(glyph),
         });
     }
 

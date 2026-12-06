@@ -505,12 +505,12 @@ const PALETTE_WARM_OBSIDIAN: ThemePalette = ThemePalette {
     ],
 };
 
-pub const MIN_UI_SCALE: f32 = 0.75;
+pub const MIN_UI_SCALE: f32 = 0.50;
 pub const MAX_UI_SCALE: f32 = 1.80;
-pub const DEFAULT_UI_SCALE: f32 = 1.00;
+pub const DEFAULT_UI_SCALE: f32 = 0.92;
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(ThemeId::DarkModern as u8);
-static ACTIVE_UI_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.00f32.to_bits()
+static ACTIVE_UI_SCALE: AtomicU32 = AtomicU32::new(0x3F6B_851F); // 0.92f32.to_bits()
 
 pub fn palette_for(id: ThemeId) -> &'static ThemePalette {
     match id {
@@ -568,7 +568,7 @@ pub fn s(base: f32) -> Pixels {
 }
 
 pub fn st(base: f32) -> Pixels {
-    px((base * ui_scale()).clamp(10.0, 32.0))
+    px((base * ui_scale()).clamp(6.5, 32.0))
 }
 
 /// Smooth cubic ease-out curve for crisp, responsive GPUI transitions.
@@ -931,7 +931,7 @@ pub fn mono_font(bold: bool, italic: bool) -> Font {
 
 #[allow(dead_code)]
 pub fn ui_px(base: f32, scale: f32) -> Pixels {
-    px((base * scale).clamp(10.0, 32.0))
+    px((base * scale).clamp(6.5, 32.0))
 }
 
 pub fn mono_font_family() -> &'static str {
@@ -1015,16 +1015,22 @@ mod tests {
         }
         assert_eq!(accents.len(), ALL_THEMES.len());
 
-        set_ui_scale(0.5);
+        set_ui_scale(0.3);
         assert_eq!(ui_scale(), MIN_UI_SCALE);
+        assert_eq!(f32::from(s(24.0)), 12.0);
+        assert_eq!(f32::from(st(12.0)), 6.5);
+
+        set_ui_scale(0.75);
+        assert_eq!(ui_scale(), 0.75);
         assert_eq!(f32::from(s(24.0)), 18.0);
-        assert_eq!(f32::from(st(8.0)), 10.0);
+        assert_eq!(f32::from(st(12.0)), 9.0);
+        assert!(f32::from(st(11.0)) < f32::from(st(12.0)));
 
         set_ui_scale(2.0);
         assert_eq!(ui_scale(), MAX_UI_SCALE);
 
         set_ui_scale(DEFAULT_UI_SCALE);
-        assert_eq!(ui_scale(), 1.0);
+        assert_eq!(ui_scale(), 0.92);
         set_theme(ThemeId::DarkModern);
         assert_eq!(danger_surface().a, 1.0);
         assert_eq!(danger_ink().a, 1.0);

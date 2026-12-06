@@ -1874,17 +1874,17 @@ impl Game for DevilsAnteGame {
             x: bar_x,
             y: 0.092,
             w: bar_w,
-            h: 0.022,
+            h: 0.018,
             bg: rgb(24, 14, 22),
-            border: Some(boss_col),
+            border: None,
             alpha: 0.90,
-            radius: 4.0,
+            radius: 3.0,
         });
         if p_frac > frac {
             scene.hud_box(HudBox {
-                x: bar_x + 0.002,
-                y: 0.094,
-                w: (bar_w - 0.004) * p_frac,
+                x: bar_x,
+                y: 0.092,
+                w: bar_w * p_frac,
                 h: 0.018,
                 bg: rgb(248, 212, 98),
                 border: None,
@@ -1894,9 +1894,9 @@ impl Game for DevilsAnteGame {
         }
         if frac > 0.005 {
             scene.hud_box(HudBox {
-                x: bar_x + 0.002,
-                y: 0.094,
-                w: (bar_w - 0.004) * frac,
+                x: bar_x,
+                y: 0.092,
+                w: bar_w * frac,
                 h: 0.018,
                 bg: boss_col,
                 border: None,

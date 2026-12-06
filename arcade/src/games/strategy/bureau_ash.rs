@@ -1361,7 +1361,7 @@ impl Game for BureauAshGame {
         if mid_h >= 7 {
             let hint_r = mid_r0 + mid_h - 4;
             if let Some((li, lclue)) = found_lie {
-                let alert = format!("⚡ ПРОТИВОРЕЧИЕ [{}]: {} — жми [ДАВИТЬ]!", li + 1, lclue.title);
+                let alert = format!("✦ ПРОТИВОРЕЧИЕ [{}]: {} — жми [ДАВИТЬ]!", li + 1, lclue.title);
                 canvas.put_text_clipped(stmt_col0 + 2, hint_r, stmt_w.saturating_sub(4), &alert, self.th.bad, Some(panel_bg), true);
             } else {
                 let stress_lbl = format!(
@@ -2108,7 +2108,7 @@ impl Game for BureauAshGame {
             by,
             0.205,
             bh,
-            tr(self.lang, "⚡ Давить!", "⚡ Pressure!"),
+            tr(self.lang, "✦ Давить!", "✦ Pressure!"),
             HitAction::Custom(11),
             self.th.bad,
             self.tactic == Tactic::Press,

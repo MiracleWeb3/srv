@@ -950,6 +950,7 @@ pub fn render_sidebar(
             div()
                 .id("sidebar-scroll")
                 .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -1031,7 +1032,7 @@ fn render_tree_row(
     div()
         .id(SharedString::from(format!("ft-row-{idx}")))
         .relative()
-        .h(theme::s(24.0))
+        .h(theme::s(23.0))
         .mx(theme::s(6.0))
         .pl(theme::s(4.0))
         .pr(theme::s(6.0))
@@ -1219,8 +1220,8 @@ fn row_action_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .w(theme::s(22.0))
-        .h(theme::s(22.0))
+        .w(theme::s(20.0))
+        .h(theme::s(20.0))
         .rounded(theme::s(4.0))
         .flex()
         .items_center()
@@ -1256,7 +1257,7 @@ fn section_header(
 
     div()
         .id(SharedString::from(format!("sec-hdr-{}", section.key())))
-        .h(theme::s(26.0))
+        .h(theme::s(24.0))
         .pl(theme::s(6.0))
         .pr(theme::s(6.0))
         .when(top_border, |el| {
@@ -1359,8 +1360,8 @@ fn sidebar_mini_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .w(theme::s(22.0))
-        .h(theme::s(22.0))
+        .w(theme::s(20.0))
+        .h(theme::s(20.0))
         .rounded(theme::s(4.0))
         .bg(if active {
             theme::bg_input()

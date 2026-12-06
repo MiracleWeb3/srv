@@ -2117,18 +2117,18 @@ impl Game for CyberRunner {
                 x: 0.30,
                 y: 0.090,
                 w: 0.40,
-                h: 0.022,
-                bg: rgb(18, 22, 34),
-                border: Some(th.bad),
-                alpha: 0.88,
-                radius: 4.0,
+                h: 0.016,
+                bg: rgb(22, 28, 42),
+                border: None,
+                alpha: 0.90,
+                radius: 3.0,
             });
             let frac = (self.boss.hp as f32 / self.boss.max_hp.max(1) as f32).clamp(0.0, 1.0);
             if frac > 0.01 {
                 scene.hud_box(HudBox {
-                    x: 0.303,
-                    y: 0.093,
-                    w: 0.394 * frac,
+                    x: 0.30,
+                    y: 0.090,
+                    w: 0.40 * frac,
                     h: 0.016,
                     bg: rgb(242, 92, 108),
                     border: None,
@@ -2177,9 +2177,9 @@ impl Game for CyberRunner {
             0.24,
             bh,
             if self.dash_cd <= 0.05 {
-                tr(lang, "⚡ ПЛАЗМА-РЫВОК [→]", "⚡ PLASMA DASH [→]")
+                tr(lang, "✦ ПЛАЗМА-РЫВОК [→]", "✦ PLASMA DASH [→]")
             } else {
-                tr(lang, "⚡ ЗАРЯДКА...", "⚡ CHARGING...")
+                tr(lang, "✦ ЗАРЯДКА...", "✦ CHARGING...")
             },
             HitAction::Custom(3),
             th.gold,

@@ -340,6 +340,8 @@ pub trait Game: Send {
     fn resize(&mut self, w: usize, h: usize);
     fn set_theme(&mut self, theme: Theme);
     fn set_lang(&mut self, _lang: Lang) {}
+    fn set_held_keys(&mut self, _held: crate::input::HeldKeys) {}
+    fn on_stage_aim(&mut self, _nx: f32, _ny: f32) {}
     fn on_key(&mut self, key: Key, sfx: &mut Sfx);
     fn on_hit(&mut self, action: HitAction, sfx: &mut Sfx) {
         if let HitAction::Key(k) = action {

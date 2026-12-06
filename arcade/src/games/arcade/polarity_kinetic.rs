@@ -21,7 +21,7 @@ use crate::games::arcade::{
     hp_hearts, shake_offset_hd, CamZoom, DeathInfo, Phase, Stage, WorldParticles,
 };
 use crate::i18n::{tr, Lang};
-use crate::input::{HitAction, HitRegion};
+use crate::input::{HeldKeys, HitAction, HitRegion};
 use crate::term::Key;
 
 const CYAN_MAIN: Rgb = rgb(88, 224, 252);
@@ -165,6 +165,7 @@ pub struct PolarityKinetic {
     py: f32,
     vx: f32,
     vy: f32,
+    held: HeldKeys,
     pol: Polarity,
     phase_window_t: f32, // recent polarity flip window for Phase-Shift Combo Burst!
     absorb_pulse: f32,
@@ -221,6 +222,7 @@ impl PolarityKinetic {
             py: 81.0,
             vx: 0.0,
             vy: 0.0,
+            held: HeldKeys::default(),
             pol: Polarity::Cyan,
             phase_window_t: 0.0,
             absorb_pulse: 0.0,
@@ -571,6 +573,10 @@ impl Game for PolarityKinetic {
         self.lang = lang;
     }
 
+    fn set_held_keys(&mut self, held: HeldKeys) {
+        self.held = held;
+    }
+
     fn supports_ascii_3d(&self) -> bool {
         true
     }
@@ -677,11 +683,18 @@ impl Game for PolarityKinetic {
         }
         self.rings.retain(|r| r.ttl > 0.0);
 
+        let (mx, my) = self.held.move_vec();
+        if mx.hypot(my) > 0.1 {
+            let accel = (dt * 15.0).clamp(0.0, 1.0);
+            self.vx += (mx * 150.0 - self.vx) * accel;
+            self.vy += (my * 96.0 - self.vy) * accel;
+        } else {
+            let damp = (1.0 - dt * 5.2).clamp(0.0, 1.0);
+            self.vx *= damp;
+            self.vy *= damp;
+        }
         self.px = (self.px + self.vx * dt).clamp(18.0, self.world_w - 18.0);
         self.py = (self.py + self.vy * dt).clamp(32.0, 90.0);
-        let damp = (1.0 - dt * 3.8).clamp(0.0, 1.0);
-        self.vx *= damp;
-        self.vy *= damp;
 
         // Auto-fire polarity twin cannons
         self.fire_cd -= dt;
@@ -1286,7 +1299,7 @@ impl Game for PolarityKinetic {
                 &[
                     ("◉ ЛЁД-ЦИАН", CYAN_MAIN, "Поглощает голубые пули и барьеры, бьёт ×2 по Янтарю"),
                     ("◉ ЯНТАРЬ", AMBER_MAIN, "Поглощает янтарные пули и барьеры, бьёт ×2 по Циану"),
-                    ("⚡ ОВЕРДРАЙВ", rgb(246, 206, 102), "Набери ≥50% энергии и жми [X / Enter] — испаряй всё!"),
+                    ("✦ ОВЕРДРАЙВ", rgb(246, 206, 102), "Набери ≥50% энергии и жми [X / Enter] — испаряй всё!"),
                 ],
                 &[
                     ("WASD / ←→↑↓", "Полёт по гиперрельсу"),
@@ -1595,35 +1608,35 @@ impl Game for PolarityKinetic {
         );
         CardHud::top_bar(scene, th, top_left, top_center, top_right);
 
-        // Overdrive Charge Bar top-left
+        // Overdrive Charge Bar top-left (borderless slim track so 1-row TTY fill stays aligned on the same row)
         scene.hud_box(HudBox {
             x: 0.02,
             y: 0.088,
             w: 0.20,
-            h: 0.018,
-            bg: rgb(16, 22, 34),
-            border: Some(pol_col),
-            alpha: 0.86,
+            h: 0.016,
+            bg: rgb(22, 28, 42),
+            border: None,
+            alpha: 0.90,
             radius: 3.0,
         });
         let efrac = (self.energy / 100.0).clamp(0.0, 1.0);
         if efrac > 0.01 {
             scene.hud_box(HudBox {
-                x: 0.022,
-                y: 0.090,
-                w: 0.196 * efrac,
-                h: 0.014,
+                x: 0.02,
+                y: 0.088,
+                w: 0.20 * efrac,
+                h: 0.016,
                 bg: if self.energy >= 50.0 { th.gold } else { pol_col },
                 border: None,
                 alpha: 0.96,
-                radius: 2.0,
+                radius: 3.0,
             });
         }
         scene.hud_text(HudText {
             x: 0.23,
             y: 0.097,
             text: if self.energy >= 50.0 {
-                tr(lang, "⚡ ОВЕРДРАЙВ ГОТОВ [X]", "⚡ OVERDRIVE READY [X]").to_string()
+                tr(lang, "✦ ОВЕРДРАЙВ ГОТОВ [X]", "✦ OVERDRIVE READY [X]").to_string()
             } else {
                 format!("{} {}%", tr(lang, "ЗАРЯД:", "CHARGE:"), self.energy as i32)
             },
@@ -1639,18 +1652,18 @@ impl Game for PolarityKinetic {
                 x: 0.54,
                 y: 0.088,
                 w: 0.34,
-                h: 0.020,
-                bg: rgb(18, 22, 34),
-                border: Some(self.boss.pol.main_rgb()),
-                alpha: 0.88,
-                radius: 4.0,
+                h: 0.016,
+                bg: rgb(22, 28, 42),
+                border: None,
+                alpha: 0.90,
+                radius: 3.0,
             });
             if bfrac > 0.01 {
                 scene.hud_box(HudBox {
-                    x: 0.543,
-                    y: 0.091,
-                    w: 0.334 * bfrac,
-                    h: 0.014,
+                    x: 0.54,
+                    y: 0.088,
+                    w: 0.34 * bfrac,
+                    h: 0.016,
                     bg: self.boss.pol.main_rgb(),
                     border: None,
                     alpha: 0.96,
@@ -1699,9 +1712,9 @@ impl Game for PolarityKinetic {
             0.29,
             bh,
             if self.energy >= 50.0 {
-                tr(lang, "⚡ ОВЕРДРАЙВ-ЛУЧ [X]", "⚡ OVERDRIVE BURST [X]")
+                tr(lang, "✦ ОВЕРДРАЙВ-ЛУЧ [X]", "✦ OVERDRIVE BURST [X]")
             } else {
-                tr(lang, "⚡ ЗАРЯД <50% [X]", "⚡ CHARGE <50% [X]")
+                tr(lang, "✦ ЗАРЯД <50% [X]", "✦ CHARGE <50% [X]")
             },
             HitAction::Custom(2),
             if self.energy >= 50.0 { th.gold } else { th.muted },

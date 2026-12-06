@@ -193,6 +193,7 @@ pub fn render_palette(
                     div()
                         .id("palette-list")
                         .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .px(theme::s(8.0))
                         .pb(theme::s(8.0))

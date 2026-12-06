@@ -361,6 +361,7 @@ pub fn render_access_view(
             div()
                 .id("access-cards-scroll")
                 .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .p(theme::s(16.0))
                 .flex()
@@ -1232,7 +1233,7 @@ fn build_native_qr_element(data: &str) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(11.0))
+            .text_size(theme::st(11.0))
             .text_color(theme::ink_muted())
             .child("Invite URL empty")
             .into_any_element();
@@ -1249,7 +1250,7 @@ fn build_native_qr_element(data: &str) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(11.0))
+            .text_size(theme::st(11.0))
             .text_color(theme::ink_muted())
             .child("QR unavailable")
             .into_any_element();
@@ -1417,6 +1418,7 @@ pub fn render_access_modal(
                     div()
                         .id("access-modal-body")
                         .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .p(theme::s(16.0))
                         .flex()

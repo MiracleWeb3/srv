@@ -120,7 +120,7 @@ impl Sym {
     fn card_glyph(self) -> &'static str {
         match self {
             Sym::Coin => "¤",
-            Sym::Key => "⚷",
+            Sym::Key => "‡",
             Sym::Chest => "▣",
             Sym::Cat => "♣",
             Sym::Milk => "◇",
@@ -1432,17 +1432,17 @@ impl Game for SymbolicDebtGame {
             x: bar_x,
             y: 0.092,
             w: bar_w,
-            h: 0.022,
+            h: 0.018,
             bg: rgb(18, 22, 36),
-            border: Some(pillar_col),
+            border: None,
             alpha: 0.90,
-            radius: 4.0,
+            radius: 3.0,
         });
         if frac > 0.005 {
             scene.hud_box(HudBox {
-                x: bar_x + 0.002,
-                y: 0.094,
-                w: (bar_w - 0.004) * frac,
+                x: bar_x,
+                y: 0.092,
+                w: bar_w * frac,
                 h: 0.018,
                 bg: if debt_cleared { th.good } else { th.gold },
                 border: None,

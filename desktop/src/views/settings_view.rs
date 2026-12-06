@@ -169,7 +169,7 @@ pub fn render_settings_view(
         vec![
             stepper_row(
                 "UI Scale",
-                "Scales panels, menus, tabs, and controls uniformly across the app",
+                "Scales panels, menus, tabs, and controls uniformly (Ctrl+Shift+=/-)",
                 format!("{}%", (settings.ui_scale * 100.0).round() as i32),
                 {
                     let cb = on_action.clone();
@@ -274,6 +274,7 @@ pub fn render_settings_view(
         ];
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         const TERM_FONTS: &[(&str, &str)] = &[
+            ("SF Mono", "SFMono Nerd Font"),
             ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
             ("DejaVu Sans Mono", "DejaVu Sans Mono"),
             ("Fira Code", "FiraCode Nerd Font Mono"),
@@ -298,6 +299,7 @@ pub fn render_settings_view(
         ];
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         const EDITOR_FONTS: &[(&str, &str)] = &[
+            ("SF Mono", "SFMono Nerd Font"),
             ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
             ("DejaVu Sans Mono", "DejaVu Sans Mono"),
             ("Fira Code", "FiraCode Nerd Font Mono"),
@@ -311,6 +313,7 @@ pub fn render_settings_view(
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         const UI_FONTS: &[(&str, &str)] = &[
             ("Inter", "Inter"),
+            ("SF Pro Text", "SF Pro Text"),
             ("Noto Sans", "Noto Sans"),
             ("DejaVu Sans", "DejaVu Sans"),
         ];
@@ -1147,14 +1150,16 @@ pub fn render_settings_view(
     let body = div()
         .id("settings-scroll")
         .flex_1()
+        .min_h_0()
         .w_full()
         .overflow_y_scroll()
-        .px(theme::s(22.0))
-        .py(theme::s(18.0))
+        .px(theme::s(18.0))
+        .py(theme::s(14.0))
         .child(animated_content);
 
     div()
         .flex_1()
+        .min_h_0()
         .h_full()
         .bg(theme::bg_canvas())
         .flex()
@@ -1163,8 +1168,8 @@ pub fn render_settings_view(
         // Settings Header
         .child(
             div()
-                .h(theme::s(42.0))
-                .px(theme::s(18.0))
+                .h(theme::s(38.0))
+                .px(theme::s(16.0))
                 .bg(theme::bg_rail())
                 .border_b_1()
                 .border_color(theme::border_subtle())
@@ -2299,32 +2304,32 @@ fn section_block(
     div()
         .w_full()
         .min_w_0()
-        .p(theme::s(16.0))
-        .rounded(theme::s(10.0))
+        .p(theme::s(13.0))
+        .rounded(theme::s(9.0))
         .bg(theme::bg_rail())
         .border_1()
         .border_color(theme::border_subtle())
         .flex()
         .flex_col()
-        .gap(theme::s(12.0))
+        .gap(theme::s(9.0))
         .child(
             div()
-                .pb(theme::s(8.0))
+                .pb(theme::s(6.0))
                 .border_b_1()
                 .border_color(theme::border_subtle())
                 .flex()
                 .flex_col()
-                .gap(theme::s(3.0))
+                .gap(theme::s(2.0))
                 .child(
                     div()
-                        .text_size(theme::st(13.5))
+                        .text_size(theme::st(13.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::ink_bright())
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_size(theme::st(11.5))
+                        .text_size(theme::st(11.0))
                         .text_color(theme::ink_muted())
                         .child(desc),
                 ),

@@ -22,7 +22,7 @@ pub use engine::lobby::RoninDiorama;
 pub use engine::particles::{Particle3D, ParticlePool3D};
 pub use engine::scene::{
     AsciiScene, Camera3D, CameraMode, GlowQuad, GlyphInstance, HudAlign, HudBox, HudText,
-    WorldCell,
+    WorldBackdrop, WorldCell,
 };
 pub use engine::tty_render::{project_scene_to_cells, render_scene_to_ansi};
 pub use engine::{
@@ -31,4 +31,4 @@ pub use engine::{
 };
 pub use games::create_game;
 pub use i18n::{game_badge, game_controls, game_hook, game_long_desc, tr, Lang};
-pub use input::{HitAction, HitRegion, Key, MouseEvent};
+pub use input::{HeldKeys, HitAction, HitRegion, Key, MouseEvent};

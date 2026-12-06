@@ -282,9 +282,9 @@ impl Element for TerminalElement {
                 &[sample_run],
                 None,
             );
-            cache.cell_width = (shaped_sample.width / 10.0).max(px(5.0));
+            cache.cell_width = (shaped_sample.width / 10.0).max(px(3.5));
             cache.line_height =
-                px((f32::from(self.font_size) * self.line_height_mult).round().max(11.0));
+                px((f32::from(self.font_size) * self.line_height_mult).round().max(7.0));
             cache.font_size_bits = font_bits;
             cache.line_height_bits = lh_bits;
             cache.font_family = self.font_family.clone();

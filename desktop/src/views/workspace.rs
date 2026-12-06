@@ -1935,10 +1935,22 @@ impl Workspace {
     }
 
     fn adjust_font_size(&mut self, delta: Option<f32>, ui_only: bool, cx: &mut Context<Self>) {
-        if ui_only {
+        // When viewing Settings, Access, or Welcome (no terminal/editor visible), plain Ctrl+=/-/0 scales the UI directly.
+        let no_open_pane =
+            self.view_mode == ViewMode::Terminal && self.active_pane().is_none() && self.active_editor().is_none();
+        let scale_ui =
+            ui_only || matches!(self.view_mode, ViewMode::Settings | ViewMode::Access) || no_open_pane;
+        if scale_ui {
             self.settings.ui_scale = match delta {
-                Some(d) => self.settings.ui_scale + d,
-                None => 0.92,
+                Some(d) => {
+                    let step = if d.abs() >= 0.25 {
+                        d.signum() * 0.05
+                    } else {
+                        d
+                    };
+                    self.settings.ui_scale + step
+                }
+                None => theme::DEFAULT_UI_SCALE,
             };
         } else if self.active_editor().is_some() {
             self.settings.editor_font_size = match delta {
@@ -1958,7 +1970,7 @@ impl Workspace {
         if ui_only {
             self.settings.ui_scale = match delta {
                 Some(d) => self.settings.ui_scale + d,
-                None => 0.92,
+                None => theme::DEFAULT_UI_SCALE,
             };
         } else {
             self.settings.editor_font_size = match delta {
@@ -2003,7 +2015,7 @@ impl Workspace {
                 }
             }
             SettingsAction::UiScaleDelta(d) => self.settings.ui_scale += d,
-            SettingsAction::UiScaleReset => self.settings.ui_scale = 0.92,
+            SettingsAction::UiScaleReset => self.settings.ui_scale = theme::DEFAULT_UI_SCALE,
             SettingsAction::TerminalSizeDelta(d) => self.settings.terminal_font_size += d,
             SettingsAction::EditorSizeDelta(d) => self.settings.editor_font_size += d,
             SettingsAction::TerminalLineHeightDelta(d) => self.settings.terminal_line_height += d,
@@ -10469,6 +10481,7 @@ impl Workspace {
                 div()
                     .id("shortcuts-body")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .p(theme::s(16.0))
                     .flex()
@@ -10687,7 +10700,9 @@ impl Render for Workspace {
             });
         let active_latency_ms = self.active_pane().and_then(|p| p.read(cx).latency_ms);
         let sidebar_right = self.settings.sidebar_right;
-        let sidebar_w = self.settings.sidebar_width;
+        let sidebar_w = theme::sf(self.settings.sidebar_width)
+            .clamp(110.0, 520.0)
+            .round();
 
         let ws_entity = cx.entity().clone();
 
@@ -11492,15 +11507,17 @@ impl Render for Workspace {
             .on_drag_move::<DragSplitter>(cx.listener(
                 |ws, ev: &DragMoveEvent<DragSplitter>, _, cx| match *ev.drag(cx) {
                     DragSplitter::Sidebar => {
-                        let new_w = if ws.settings.sidebar_right {
+                        let rendered_w = if ws.settings.sidebar_right {
                             f32::from(
                                 ev.bounds.origin.x + ev.bounds.size.width - ev.event.position.x,
                             )
                         } else {
                             f32::from(ev.event.position.x - ev.bounds.origin.x) - theme::sf(48.0)
                         }
-                        .clamp(170.0, 520.0)
-                        .round();
+                        .clamp(110.0, 520.0);
+                        let new_w = (rendered_w / theme::ui_scale().max(0.5))
+                            .clamp(130.0, 520.0)
+                            .round();
                         if (ws.settings.sidebar_width - new_w).abs() >= 1.0 {
                             ws.settings.sidebar_width = new_w;
                             cx.notify();
@@ -11760,7 +11777,7 @@ impl CodeWindow {
             });
             return;
         }
-        if (mods.control || mods.platform) && !mods.alt && key == "-" {
+        if (mods.control || mods.platform) && !mods.alt && (key == "-" || key == "_") {
             cx.stop_propagation();
             self.ws.update(cx, |ws, cx| {
                 ws.adjust_editor_font_size(
@@ -11771,7 +11788,7 @@ impl CodeWindow {
             });
             return;
         }
-        if (mods.control || mods.platform) && !mods.alt && key == "0" {
+        if (mods.control || mods.platform) && !mods.alt && (key == "0" || key == ")") {
             cx.stop_propagation();
             self.ws.update(cx, |ws, cx| {
                 ws.adjust_editor_font_size(None, mods.shift, cx);
@@ -13257,10 +13274,10 @@ fn match_workbench_hotkey(
     if cmd && !alt && (key == "=" || key == "+") {
         return Some(WorkbenchHotkey::ZoomIn { ui_only: shift });
     }
-    if cmd && !alt && key == "-" {
+    if cmd && !alt && (key == "-" || key == "_") {
         return Some(WorkbenchHotkey::ZoomOut { ui_only: shift });
     }
-    if cmd && !alt && key == "0" {
+    if cmd && !alt && (key == "0" || key == ")") {
         return Some(WorkbenchHotkey::ZoomReset { ui_only: shift });
     }
     if alt && !ctrl && !platform && !shift && norm == Some('r') {
@@ -13668,6 +13685,19 @@ mod tests {
         assert_eq!(
             match_workbench_hotkey("?", None, true, false, true, false),
             Some(WorkbenchHotkey::ToggleShortcuts)
+        );
+        // Shifted UI zoom keys produce "_" and ")" on X11/macOS/Windows.
+        assert_eq!(
+            match_workbench_hotkey("_", Some("_"), true, false, true, false),
+            Some(WorkbenchHotkey::ZoomOut { ui_only: true })
+        );
+        assert_eq!(
+            match_workbench_hotkey("+", Some("+"), true, false, true, false),
+            Some(WorkbenchHotkey::ZoomIn { ui_only: true })
+        );
+        assert_eq!(
+            match_workbench_hotkey(")", Some(")"), true, false, true, false),
+            Some(WorkbenchHotkey::ZoomReset { ui_only: true })
         );
 
         // Raw terminal control keys MUST NOT be hijacked in Main Window

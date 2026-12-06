@@ -228,7 +228,7 @@ impl AshenColonyGame {
                     pos: if k == 0 { 0.28 } else { 0.72 },
                     dir: if k == 0 { 1.0 } else { -1.0 },
                     spd: rng.range_f32(0.11, 0.21),
-                    phase: rng.range_f32(0.0, 6.28),
+                    phase: rng.range_f32(0.0, std::f32::consts::TAU),
                     carrying: deck == 2 || (deck == 1 && k == 0),
                 });
             }
@@ -1545,7 +1545,7 @@ impl Game for AshenColonyGame {
                 "Управляй паровым котлом, форсажем и указами, чтобы пережить 12 дней Стужи!",
                 &[
                     ("▲", self.th.warn, "Котёл [↑/↓]: греет 4 палубы, но сжигает уголь"),
-                    ("⚡", rgb(252, 148, 66), "Форсаж пара [X]: +22°C без угля, но копит стресс!"),
+                    ("✦", rgb(252, 148, 66), "Форсаж пара [X]: +22°C без угля, но копит стресс!"),
                     ("1-3", self.th.good, "Ежедневные указы: шахта, теплица, медблок, утепление"),
                 ],
                 &[
@@ -1990,9 +1990,9 @@ impl Game for AshenColonyGame {
             0.185,
             bh,
             if self.overdrive {
-                tr(self.lang, "⚡ Форсаж: ВКЛ", "⚡ Overclock: ON")
+                tr(self.lang, "✦ Форсаж: ВКЛ", "✦ Overclock: ON")
             } else {
-                tr(self.lang, "⚡ Форсаж [X]", "⚡ Overclock [X]")
+                tr(self.lang, "✦ Форсаж [X]", "✦ Overclock [X]")
             },
             HitAction::Custom(11),
             if self.overdrive { self.th.bad } else { rgb(246, 158, 72) },

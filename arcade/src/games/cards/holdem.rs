@@ -806,7 +806,7 @@ impl Game for HoldemGame {
         // --- OPPONENT ZONE + SPEECH ACTION PILL ---
         let d_tag = if !self.hero_is_dealer { " ◉D" } else { "" };
         let opp_name = format!(" АКУЛА ВИКТОР{} · {} ₽ ", d_tag, fmt_num(self.ai_stack));
-        let speech_txt = format!("💬 {}", self.ai_status);
+        let speech_txt = format!("» {}", self.ai_status);
         let speech_col = self.ai_speech_accent();
         let combined_opp_w = opp_name.chars().count() + 2 + 2 + speech_txt.chars().count() + 2;
         if combined_opp_w + 4 <= canvas.w {

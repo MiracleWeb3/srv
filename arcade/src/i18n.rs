@@ -75,7 +75,7 @@ pub fn game_meta_en(slug: &str) -> Option<GameMetaEn> {
                 "Slow time [X] to read golden bullet arcs, deflect shots back with a razor katana slash [Space], and watch sparks scatter across cast floor shadows.",
                 "Chain dashes and deflections to climb from rank D to S+ with dynamic combat camera zoom."
             ],
-            controls: &[("Space / Click", "Katana Slash"), ("WASD / Arrows", "Move & Jump"), ("X / C", "Chronos Slow-Mo"), ("Wheel", "Camera Zoom")],
+            controls: &[("WASD / Arrows", "8-Way Move"), ("Space / Click", "Katana Slash"), ("Shift / Enter", "Evade Dash"), ("X", "Chronos ×0.3")],
         },
         "geometry-dash" => GameMetaEn {
             badge: "RHYTHM",

@@ -5,13 +5,15 @@
 //! and a giant Reaper Boss with clear red AoE telegraph circles!
 
 use crate::audio::{Sfx, SfxKind};
-use crate::engine::builders::{CardHud, World3D};
+use crate::engine::builders::CardHud;
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::hd::{draw_hd_brazier_fire, draw_hd_icon, draw_hd_vampire_unit, HD_OUTLINE};
 use crate::engine::hd_atlas::{fill_tiled_hd, TileId};
 use crate::engine::lighting::{MaterialRamp, PointLight, ShadowCaster, Vec2, Vec3};
 use crate::engine::mesh3d::{mesh_drone, mesh_humanoid, mesh_ronin};
-use crate::engine::scene::{AsciiScene, Camera3D, HudAlign, HudBox, HudText, WorldCell};
+use crate::engine::scene::{
+    AsciiScene, Camera3D, HudAlign, HudBox, HudText, WorldBackdrop, WorldCell,
+};
 use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -24,7 +26,7 @@ use crate::games::arcade::{
     hp_hearts, shake_offset_hd, CamZoom, DeathInfo, Phase, Stage, WorldParticles,
 };
 use crate::i18n::{tr, Lang};
-use crate::input::{HitAction, HitRegion};
+use crate::input::{HeldKeys, HitAction, HitRegion};
 use crate::term::Key;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,6 +233,7 @@ pub struct VampireShell {
     py: f32,
     vx: f32,
     vy: f32,
+    held: HeldKeys,
     walk_phase: f32,
     facing: f32,
     attack_vis_t: f32,
@@ -299,6 +302,7 @@ impl VampireShell {
             py: 52.0,
             vx: 0.0,
             vy: 0.0,
+            held: HeldKeys::default(),
             walk_phase: 0.0,
             facing: 1.0,
             attack_vis_t: 0.0,
@@ -652,6 +656,10 @@ impl Game for VampireShell {
         self.lang = lang;
     }
 
+    fn set_held_keys(&mut self, held: HeldKeys) {
+        self.held = held;
+    }
+
     fn supports_ascii_3d(&self) -> bool {
         true
     }
@@ -807,16 +815,26 @@ impl Game for VampireShell {
         self.shock_cd = (self.shock_cd - dt).max(0.0);
         self.attack_vis_t = (self.attack_vis_t - dt).max(0.0);
 
-        // Agile hunter movement across zoomed-out cyber-cathedral
+        // Smooth 8-way (including diagonal!) held-key steering + agile velocity damping
+        let (mx, my) = self.held.move_vec();
+        if mx.hypot(my) > 0.1 {
+            let accel = (dt * 15.0).clamp(0.0, 1.0);
+            self.vx += (mx * 138.0 - self.vx) * accel;
+            self.vy += (my * 96.0 - self.vy) * accel;
+            if mx.abs() > 0.1 {
+                self.facing = if mx >= 0.0 { 1.0 } else { -1.0 };
+            }
+        } else {
+            let damp = (1.0 - dt * 5.2).clamp(0.0, 1.0);
+            self.vx *= damp;
+            self.vy *= damp;
+        }
         self.px = (self.px + self.vx * dt).clamp(12.0, self.world_w - 12.0);
         self.py = (self.py + self.vy * dt).clamp(12.0, 90.0);
         let spd_mag = self.vx.hypot(self.vy);
         if spd_mag > 4.0 {
             self.walk_phase += dt * 10.0;
         }
-        let damp = (1.0 - dt * 3.8).clamp(0.0, 1.0);
-        self.vx *= damp;
-        self.vy *= damp;
 
         // Effects decay
         for a in &mut self.arcs {
@@ -1704,9 +1722,15 @@ impl Game for VampireShell {
             });
         }
 
-        // 4. Stone Cathedral Floor Grid + Arcane Rune Circle + 4 Flickering Brazier Pillars
-        World3D::floor_grid(scene, 10, 7, 0.72, rgb(108, 102, 136), MaterialRamp::Stone);
-        emit_ring_3d(scene, Vec3::new(0.0, 0.06, 0.0), 2.8, 2.8, 20, b'.', rgb(98, 74, 138), 0.75, 165);
+        // 4. Edge-to-Edge Stone Cathedral Floor + Arcane Rune Circle + 4 Flickering Brazier Pillars
+        scene.backdrop = Some(WorldBackdrop::FloorPlane {
+            y: 0.0,
+            base_col: rgb(118, 112, 148),
+            accent_col: rgb(146, 134, 186),
+            ramp: MaterialRamp::Stone,
+            tile_size: 1.25,
+        });
+        emit_ring_3d(scene, Vec3::new(0.0, 0.06, 0.0), 2.8, 2.8, 20, b'.', rgb(124, 96, 168), 0.75, 175);
 
         for &(px, pz, ph) in &pillars {
             let flick = 0.85 + 0.15 * (self.t * 9.0 + ph).sin();
@@ -1913,28 +1937,28 @@ impl Game for VampireShell {
         );
         CardHud::top_bar(scene, th, top_left, top_center, top_right);
 
-        // XP Progress Bar
+        // XP Progress Bar (borderless slim track so 1-row TTY never renders stray vertical pipe edges)
         scene.hud_box(HudBox {
             x: 0.28,
-            y: 0.086,
+            y: 0.088,
             w: 0.44,
-            h: 0.016,
-            bg: rgb(22, 18, 34),
-            border: Some(rgb(76, 68, 108)),
-            alpha: 0.86,
+            h: 0.014,
+            bg: rgb(26, 22, 42),
+            border: None,
+            alpha: 0.90,
             radius: 3.0,
         });
         let xp_frac = (self.xp as f32 / self.xp_need.max(1) as f32).clamp(0.0, 1.0);
         if xp_frac > 0.01 {
             scene.hud_box(HudBox {
-                x: 0.282,
+                x: 0.28,
                 y: 0.088,
-                w: 0.436 * xp_frac,
-                h: 0.012,
+                w: 0.44 * xp_frac,
+                h: 0.014,
                 bg: rgb(104, 224, 184),
                 border: None,
                 alpha: 0.96,
-                radius: 2.0,
+                radius: 3.0,
             });
         }
 
@@ -2037,9 +2061,9 @@ impl Game for VampireShell {
             0.25,
             bh,
             if self.shock_cd <= 0.05 {
-                tr(lang, "💥 УДАРНАЯ ВОЛНА [Space]", "💥 SHOCKWAVE [Space]")
+                tr(lang, "✦ УДАРНАЯ ВОЛНА [Space]", "✦ SHOCKWAVE [Space]")
             } else {
-                tr(lang, "💥 ЗАРЯДКА...", "💥 CHARGING...")
+                tr(lang, "✦ ЗАРЯДКА...", "✦ CHARGING...")
             },
             HitAction::Custom(1),
             th.gold,

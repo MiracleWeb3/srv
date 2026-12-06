@@ -295,6 +295,7 @@ pub fn render_step1_wizard(
     if h > 2 {
         let bh = h - 2;
         scene.begin_frame(w as f32 * 9.0, bh as f32 * 18.0, th.bg);
+        scene.tty_grid = Some((w, bh));
         ronin.render(scene, *th);
         scene.finalize();
         blit_scene_to_canvas(canvas, scene, 0, 1, w, bh, Some((th.bg, 0.42)), scratch);
@@ -1084,6 +1085,7 @@ pub fn render_game_browser(
             let vw = inner_w.saturating_sub(2);
             let vh = hero_h_cells.saturating_sub(2);
             scene.begin_frame(vw as f32 * 9.0, vh as f32 * 18.0, th.bg);
+            scene.tty_grid = Some((vw, vh));
             ronin.render(scene, *th);
             scene.finalize();
             blit_scene_to_canvas(canvas, scene, pad_x + 1, hero_y + 1, vw, vh, None, scratch);

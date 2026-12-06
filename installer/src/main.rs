@@ -14,7 +14,7 @@ use crate::downloader::{
     current_username, detect_running_desktop_pids, home_dir, save_desktop_theme, spawn_download,
     spawn_manifest_probe, DownloadConfig, DownloadState, ProbeState,
 };
-use crate::term::{is_interrupted, Key, Tty};
+use crate::term::{is_interrupted, Key, KeyEvent, Tty};
 use crate::wizard::{
     browser_layout, build_receipt_lines, overlay_completion_toast, overlay_pause_modal,
     render_download_dashboard, render_game_browser, render_step1_wizard, render_step2_dialog,
@@ -22,9 +22,112 @@ use crate::wizard::{
 };
 use srv_arcade::{
     create_game, find_meta, project_scene_to_cells, render_scene_to_ansi, theme_index_by_key, tr,
-    unpack, AsciiScene, EncodedCell, Game, Lang, PixelCanvas, Rgb, Rng, RoninDiorama, Sfx, SfxKind,
-    Theme, GAMES, THEMES,
+    unpack, AsciiScene, EncodedCell, Game, HeldKeys, Lang, PixelCanvas, Rgb, Rng, RoninDiorama,
+    Sfx, SfxKind, Theme, GAMES, THEMES,
 };
+
+/// Bridges both true hardware key-release terminals (Kitty CSI u / Win32 Console) and
+/// legacy SSH/VT100 terminals into smooth simultaneous 8-way (including diagonal!) `HeldKeys`.
+#[derive(Default)]
+struct TtyHoldTracker {
+    has_hw_release: bool,
+    hw_held: HeldKeys,
+    /// Orthogonal hold timers `[up, down, left, right]` for terminals without key-up events.
+    decay: [f32; 4],
+}
+
+impl TtyHoldTracker {
+    fn clear(&mut self) {
+        self.hw_held.clear();
+        self.decay = [0.0; 4];
+    }
+
+    fn on_event(&mut self, ev: KeyEvent) {
+        if ev.released {
+            self.has_hw_release = true;
+            self.hw_held.set_key(ev.key, false);
+            match ev.key {
+                Key::Up => self.decay[0] = 0.0,
+                Key::Down => self.decay[1] = 0.0,
+                Key::Left => self.decay[2] = 0.0,
+                Key::Right => self.decay[3] = 0.0,
+                _ => {}
+            }
+            return;
+        }
+        if ev.from_csi {
+            self.hw_held.set_key(ev.key, true);
+            if self.has_hw_release {
+                return;
+            }
+        }
+        // Opposite axis cancels immediately; orthogonal axes combine cleanly into diagonals!
+        const HOLD_SECS: f32 = 0.26;
+        match ev.key {
+            Key::Up => {
+                self.decay[0] = HOLD_SECS;
+                self.decay[1] = 0.0;
+            }
+            Key::Down => {
+                self.decay[1] = HOLD_SECS;
+                self.decay[0] = 0.0;
+            }
+            Key::Left => {
+                self.decay[2] = HOLD_SECS;
+                self.decay[3] = 0.0;
+            }
+            Key::Right => {
+                self.decay[3] = HOLD_SECS;
+                self.decay[2] = 0.0;
+            }
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self, dt: f32) {
+        for t in &mut self.decay {
+            *t = (*t - dt).max(0.0);
+        }
+    }
+
+    fn held_keys(&self) -> HeldKeys {
+        if self.has_hw_release {
+            HeldKeys {
+                up: self.hw_held.up || self.decay[0] > 0.0,
+                down: self.hw_held.down || self.decay[1] > 0.0,
+                left: self.hw_held.left || self.decay[2] > 0.0,
+                right: self.hw_held.right || self.decay[3] > 0.0,
+                ..self.hw_held
+            }
+        } else {
+            HeldKeys {
+                up: self.decay[0] > 0.0,
+                down: self.decay[1] > 0.0,
+                left: self.decay[2] > 0.0,
+                right: self.decay[3] > 0.0,
+                ..Default::default()
+            }
+        }
+    }
+}
+
+fn should_suppress_game_repeat(slug: Option<&str>, key: Key) -> bool {
+    let continuous_move = matches!(
+        slug,
+        Some(
+            "katana-zero"
+                | "vampire-shell"
+                | "space-blaster"
+                | "typerunner-kinetic"
+                | "sigkill-rootkit"
+        )
+    ) && matches!(key, Key::Up | Key::Down | Key::Left | Key::Right);
+    continuous_move
+        || matches!(
+            key,
+            Key::Alt | Key::Dash | Key::Restart | Key::Theme | Key::Lang | Key::Mute | Key::Tab | Key::Esc
+        )
+}
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -155,6 +258,9 @@ fn encode_cells_to_ansi(cells: &[EncodedCell], cols: usize, rows: usize) -> Stri
         let row_off = r * cols;
         for c in 0..cols {
             let cell = cells[row_off + c];
+            if cell.ch == '\0' {
+                continue;
+            }
             if cur_bold && !cell.bold {
                 out.push_str("\x1b[22m");
                 cur_bold = false;
@@ -217,6 +323,7 @@ fn render_active_game_cells(
     let rows = rows.max(1);
     let game_rows = if rows >= 2 { rows - 1 } else { 1 };
     scene.begin_frame(cols as f32 * 9.0, game_rows as f32 * 18.0, th.bg);
+    scene.tty_grid = Some((cols, game_rows));
     game.render_scene(scene);
     scene.finalize();
     project_scene_to_cells(scene, cols, game_rows, cells);
@@ -302,6 +409,7 @@ fn run_standalone_arcade(initial_slug: Option<&str>, mut lang: Lang) {
     let mut pause_open = false;
     let mut pause_sel = 0usize;
     let mut rng = Rng::from_time();
+    let mut hold_tracker = TtyHoldTracker::default();
 
     let dl_mock = DlSummary {
         started: true,
@@ -334,8 +442,28 @@ fn run_standalone_arcade(initial_slug: Option<&str>, mut lang: Lang) {
             }
         }
 
-        let keys = tty.poll_keys(Duration::ZERO);
-        for k in keys {
+        hold_tracker.tick(dt);
+        let events = tty.poll_events(Duration::ZERO);
+        for ev in events {
+            if !browser_open && !pause_open {
+                hold_tracker.on_event(ev);
+                if let Some(ref mut g) = game {
+                    g.set_held_keys(hold_tracker.held_keys());
+                }
+            }
+            if ev.released {
+                continue;
+            }
+            let k = ev.key;
+            if ev.repeat {
+                if browser_open || pause_open {
+                    if !matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::PgUp | Key::PgDn) {
+                        continue;
+                    }
+                } else if should_suppress_game_repeat(active_slug.as_deref(), k) {
+                    continue;
+                }
+            }
             if k == Key::Mute {
                 sfx.enabled = !sfx.enabled;
                 continue;
@@ -381,6 +509,7 @@ fn run_standalone_arcade(initial_slug: Option<&str>, mut lang: Lang) {
                         theme_idx = ti;
                         active_slug = Some(pick.slug.to_string());
                         game = Some(g);
+                        hold_tracker.clear();
                         browser_open = false;
                         sfx.play(SfxKind::Confirm);
                     }
@@ -390,6 +519,7 @@ fn run_standalone_arcade(initial_slug: Option<&str>, mut lang: Lang) {
                         theme_idx = ti;
                         active_slug = Some(pick.slug.to_string());
                         game = Some(g);
+                        hold_tracker.clear();
                         browser_open = false;
                         sfx.play(SfxKind::Confirm);
                     }
@@ -426,8 +556,8 @@ fn run_standalone_arcade(initial_slug: Option<&str>, mut lang: Lang) {
                 }
             } else {
                 match k {
-                    Key::Tab | Key::Games => { browser_open = true; sfx.play(SfxKind::Select); }
-                    Key::Esc => { pause_open = true; pause_sel = 0; sfx.play(SfxKind::Select); }
+                    Key::Tab | Key::Games => { browser_open = true; hold_tracker.clear(); sfx.play(SfxKind::Select); }
+                    Key::Esc => { pause_open = true; pause_sel = 0; hold_tracker.clear(); sfx.play(SfxKind::Select); }
                     Key::Finish => return,
                     other => {
                         if let Some(ref mut g) = game {
@@ -461,6 +591,7 @@ fn run_standalone_arcade(initial_slug: Option<&str>, mut lang: Lang) {
             tty.flush_canvas(w, h, canvas.encode_cells(true));
         } else if let Some(ref mut g) = game {
             if !pause_open {
+                g.set_held_keys(hold_tracker.held_keys());
                 g.step(dt, &mut sfx);
             }
             let (cols, rows) = (tty.cols, tty.rows);
@@ -790,6 +921,7 @@ fn run_full_installer(install_mode: &str, mut lang: Lang) {
     let mut pause_sel = 0usize;
     let mut finish_requested = enter_mode == 3;
     let mut best_played: Option<(String, i64)> = None;
+    let mut hold_tracker = TtyHoldTracker::default();
 
     if enter_mode == 1 {
         let pick = &GAMES[rng.range_usize(0, GAMES.len())];
@@ -834,7 +966,27 @@ fn run_full_installer(install_mode: &str, mut lang: Lang) {
             break;
         }
 
-        for k in tty.poll_keys(Duration::ZERO) {
+        hold_tracker.tick(dt);
+        for ev in tty.poll_events(Duration::ZERO) {
+            if !browser_open && !show_dashboard && !pause_open {
+                hold_tracker.on_event(ev);
+                if let Some(ref mut g) = game {
+                    g.set_held_keys(hold_tracker.held_keys());
+                }
+            }
+            if ev.released {
+                continue;
+            }
+            let k = ev.key;
+            if ev.repeat {
+                if browser_open || pause_open || show_dashboard {
+                    if !matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::PgUp | Key::PgDn) {
+                        continue;
+                    }
+                } else if should_suppress_game_repeat(active_slug.as_deref(), k) {
+                    continue;
+                }
+            }
             if k == Key::Mute {
                 sfx.enabled = !sfx.enabled;
                 continue;
@@ -876,6 +1028,7 @@ fn run_full_installer(install_mode: &str, mut lang: Lang) {
                         theme_idx = ti;
                         active_slug = Some(pick.slug.to_string());
                         game = Some(g);
+                        hold_tracker.clear();
                         browser_open = false;
                         show_dashboard = false;
                         sfx.play(SfxKind::Confirm);
@@ -886,6 +1039,7 @@ fn run_full_installer(install_mode: &str, mut lang: Lang) {
                         theme_idx = ti;
                         active_slug = Some(pick.slug.to_string());
                         game = Some(g);
+                        hold_tracker.clear();
                         browser_open = false;
                         show_dashboard = false;
                         sfx.play(SfxKind::Confirm);
@@ -936,7 +1090,7 @@ fn run_full_installer(install_mode: &str, mut lang: Lang) {
                 }
             } else {
                 match k {
-                    Key::Tab | Key::Games => { browser_open = true; sfx.play(SfxKind::Select); }
+                    Key::Tab | Key::Games => { browser_open = true; hold_tracker.clear(); sfx.play(SfxKind::Select); }
                     Key::Theme => {
                         theme_idx = (theme_idx + 1) % THEMES.len();
                         if let Some(ref mut g) = game { g.set_theme(THEMES[theme_idx]); }
@@ -944,6 +1098,7 @@ fn run_full_installer(install_mode: &str, mut lang: Lang) {
                     }
                     Key::Esc => {
                         pause_open = true;
+                        hold_tracker.clear();
                         pause_sel = if dls.done { 3 } else { 0 };
                         sfx.play(SfxKind::Select);
                     }
@@ -995,6 +1150,7 @@ fn run_full_installer(install_mode: &str, mut lang: Lang) {
             tty.flush_canvas(cw, ch, canvas.encode_cells(true));
         } else if let Some(ref mut g) = game {
             if !pause_open {
+                g.set_held_keys(hold_tracker.held_keys());
                 g.step(dt, &mut sfx);
             }
             let (cols, rows) = (tty.cols, tty.rows);
@@ -1180,6 +1336,7 @@ fn run_benchmark(lang: Lang) {
         for _ in 0..20 {
             dio.step(1.0 / 60.0);
             scene.begin_frame(w as f32 * 9.0, h as f32 * 18.0, THEMES[0].bg);
+            scene.tty_grid = Some((w, h));
             dio.render(&mut scene, THEMES[0]);
             scene.finalize();
             project_scene_to_cells(&scene, w, h, &mut cells);
@@ -1208,6 +1365,7 @@ fn run_benchmark(lang: Lang) {
                 }
                 g.step(1.0 / 60.0, &mut sfx);
                 scene.begin_frame(w as f32 * 9.0, h as f32 * 18.0, theme.bg);
+                scene.tty_grid = Some((w, h));
                 g.render_scene(&mut scene);
                 scene.finalize();
                 project_scene_to_cells(&scene, w, h, &mut cells);
@@ -1221,6 +1379,7 @@ fn run_benchmark(lang: Lang) {
             // Test live resize through 3D ASCII pipeline
             g.resize(120, 36);
             scene.begin_frame(120.0 * 9.0, 36.0 * 18.0, theme.bg);
+            scene.tty_grid = Some((120, 36));
             g.render_scene(&mut scene);
             scene.finalize();
             project_scene_to_cells(&scene, 120, 36, &mut cells);
@@ -1287,6 +1446,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
                 dio.step(1.0 / 60.0);
             }
             scene.begin_frame(w as f32 * 9.0, h as f32 * 18.0, THEMES[0].bg);
+            scene.tty_grid = Some((w, h));
             dio.render(&mut scene, THEMES[0]);
             scene.finalize();
             render_scene_to_ansi(&scene, w, h)
@@ -1374,6 +1534,7 @@ fn dump_screenshot(target: &str, w: usize, h: usize, out_path: &str, started: bo
                 }
             }
             scene.begin_frame(w as f32 * 9.0, h as f32 * 18.0, th.bg);
+            scene.tty_grid = Some((w, h));
             g.render_scene(&mut scene);
             scene.finalize();
             render_scene_to_ansi(&scene, w, h)
@@ -1410,6 +1571,7 @@ mod tests {
         let mut scene = AsciiScene::new();
         let mut cells = Vec::new();
         scene.begin_frame(120.0 * 9.0, 36.0 * 18.0, THEMES[0].bg);
+        scene.tty_grid = Some((120, 36));
         dio.render(&mut scene, THEMES[0]);
         scene.finalize();
         project_scene_to_cells(&scene, 120, 36, &mut cells);
@@ -1524,5 +1686,59 @@ mod tests {
             let _ = fs::remove_file(&out);
         }
         let _ = fs::remove_dir(&base);
+    }
+
+    #[test]
+    fn tty_hold_tracker_supports_diagonal_hw_release_and_legacy_decay() {
+        // Legacy SSH/VT100 terminal (no release events): orthogonal axes combine into diagonals,
+        // opposite axes cancel immediately, and hold decays cleanly after release.
+        let mut legacy = TtyHoldTracker::default();
+        legacy.on_event(KeyEvent { key: Key::Up, released: false, repeat: false, from_csi: false });
+        legacy.on_event(KeyEvent { key: Key::Right, released: false, repeat: false, from_csi: false });
+        let (dx, dy) = legacy.held_keys().move_vec();
+        assert!(dx > 0.6 && dy < -0.6, "expected diagonal NE, got ({dx}, {dy})");
+        legacy.on_event(KeyEvent { key: Key::Left, released: false, repeat: false, from_csi: false });
+        let (dx2, dy2) = legacy.held_keys().move_vec();
+        assert!(dx2 < -0.6 && dy2 < -0.6, "expected Left to cancel Right -> NW, got ({dx2}, {dy2})");
+        legacy.tick(0.30);
+        assert!(!legacy.held_keys().any_move());
+
+        // Kitty / Win32 terminal (with hardware release events): exact simultaneous state!
+        let mut hw = TtyHoldTracker::default();
+        hw.on_event(KeyEvent { key: Key::Up, released: false, repeat: false, from_csi: true });
+        hw.on_event(KeyEvent { key: Key::Right, released: false, repeat: false, from_csi: true });
+        hw.on_event(KeyEvent { key: Key::Space, released: true, repeat: false, from_csi: true }); // flips has_hw_release = true
+        hw.tick(1.0); // never decays while CSI key is held
+        let (hx, hy) = hw.held_keys().move_vec();
+        assert!(hx > 0.6 && hy < -0.6);
+        hw.on_event(KeyEvent { key: Key::Up, released: true, repeat: false, from_csi: true });
+        let (hx2, hy2) = hw.held_keys().move_vec();
+        assert!((hx2 - 1.0).abs() < 1e-4 && hy2.abs() < 1e-4);
+        hw.on_event(KeyEvent { key: Key::Right, released: true, repeat: false, from_csi: true });
+        assert!(!hw.held_keys().any_move());
+
+        // Partial Kitty terminal safety: raw non-CSI byte after a CSI release still decays cleanly (never sticks!).
+        hw.on_event(KeyEvent { key: Key::Left, released: false, repeat: false, from_csi: false });
+        assert!(hw.held_keys().left);
+        hw.tick(0.30);
+        assert!(!hw.held_keys().left, "raw VT100 byte must never stick in hw_held");
+
+        // Same-batch direction reversal + legacy VT100 Enter Dash must sync held_keys immediately.
+        let mut sfx = Sfx::new(false);
+        let (mut kz, _) = spawn_arcade_game("katana-zero", 120, 36, Lang::En);
+        kz.on_key(Key::Space, &mut sfx);
+        let mut trk = TtyHoldTracker::default();
+        trk.on_event(KeyEvent { key: Key::Left, released: false, repeat: false, from_csi: false });
+        kz.set_held_keys(trk.held_keys());
+        kz.on_key(Key::Left, &mut sfx);
+        kz.step(1.0 / 60.0, &mut sfx);
+        // Same frame: reverse to Right and trigger legacy Enter Dash.
+        for key in [Key::Right, Key::Enter] {
+            let ev = KeyEvent { key, released: false, repeat: false, from_csi: false };
+            trk.on_event(ev);
+            kz.set_held_keys(trk.held_keys());
+            kz.on_key(key, &mut sfx);
+        }
+        assert!(trk.held_keys().right && !trk.held_keys().left);
     }
 }

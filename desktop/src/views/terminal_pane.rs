@@ -184,9 +184,9 @@ pub(crate) fn should_bubble_terminal_shortcut(
     }
     if (ctrl || platform)
         && !alt
-        && (matches!(norm, Some('\\' | '=' | '+' | '-' | '_' | '0'))
+        && (matches!(norm, Some('\\' | '=' | '+' | '-' | '_' | '0' | ')'))
             || (!shift && norm == Some(','))
-            || matches!(lower.as_str(), "\\" | "=" | "+" | "-" | "0")
+            || matches!(lower.as_str(), "\\" | "=" | "+" | "-" | "_" | "0" | ")")
             || (!shift && lower == ","))
     {
         return true;

@@ -1,14 +1,14 @@
 use gpui::{
     div, fill, point, prelude::*, px, quad, size, AnyElement, App, BorderStyle, Bounds,
     ContentMask, Context, Corners, Edges, Element, ElementId, Entity, FocusHandle, Focusable,
-    GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollWheelEvent,
-    SharedString, Style, TextRun, Window,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Rgba, ScrollWheelEvent, SharedString, Style, TextRun, Window,
 };
 use srv_arcade::{
     create_game, find_meta, game_badge, game_controls, game_hook, game_long_desc,
-    theme_index_by_key, tr, unpack, AsciiScene, Category, Game, GameMeta, HudAlign, HudText, Key,
-    Lang, Rgb, RoninDiorama, Sfx, SfxKind, Theme, GAMES, THEMES,
+    theme_index_by_key, tr, unpack, AsciiScene, Category, Game, GameMeta, HeldKeys, HudAlign,
+    HudText, Key, Lang, Rgb, RoninDiorama, Sfx, SfxKind, Theme, GAMES, THEMES,
 };
 use std::rc::Rc;
 use std::time::Instant;
@@ -66,6 +66,7 @@ pub fn map_gpui_key_to_arcade(
         "pagedown" => return Some(Key::PgDn),
         "f1" => return Some(Key::Help),
         "f2" => return Some(Key::Finish),
+        "shift" | "leftshift" | "rightshift" => return Some(Key::Dash),
         _ => {}
     }
 
@@ -143,6 +144,7 @@ pub struct ArcadeView {
     font_family: String,
     last_tick: Option<Instant>,
     stage_bounds: Bounds<Pixels>,
+    held_keys: HeldKeys,
     right_dragging: bool,
     last_drag_pos: Option<Point<Pixels>>,
     focus_handle: FocusHandle,
@@ -181,6 +183,7 @@ impl ArcadeView {
             font_family,
             last_tick: None,
             stage_bounds: Bounds::default(),
+            held_keys: HeldKeys::default(),
             right_dragging: false,
             last_drag_pos: None,
             focus_handle: cx.focus_handle(),
@@ -225,6 +228,7 @@ impl ArcadeView {
 
     fn release_idle_state(&mut self) {
         self.last_tick = None;
+        self.held_keys.clear();
         self.right_dragging = false;
         self.last_drag_pos = None;
         self.scene.release_memory();
@@ -302,6 +306,7 @@ impl ArcadeView {
         game.set_lang(self.lang);
         self.selected_slug = slug;
         self.show_help = false;
+        self.held_keys.clear();
         self.mode = ArcadeMode::Playing {
             slug,
             game,
@@ -316,6 +321,7 @@ impl ArcadeView {
 
     fn return_to_lobby(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_help = false;
+        self.held_keys.clear();
         self.mode = ArcadeMode::Lobby;
         self.last_tick = Some(Instant::now());
         self.sfx.play(SfxKind::Select);
@@ -369,6 +375,7 @@ impl ArcadeView {
             } else if key == Key::ZoomOut {
                 self.scene.camera.adjust_zoom(-0.14);
             }
+            game.set_held_keys(self.held_keys);
             game.on_key(key, &mut self.sfx);
             cx.notify();
         }
@@ -470,7 +477,56 @@ impl ArcadeView {
         cx.stop_propagation();
         match self.mode {
             ArcadeMode::Lobby => self.handle_lobby_key(arcade_key, window, cx),
-            ArcadeMode::Playing { .. } => self.send_game_key(arcade_key, window, cx),
+            ArcadeMode::Playing { slug, .. } => {
+                self.held_keys.set_key(arcade_key, true);
+                let continuous_move = matches!(
+                    slug,
+                    "katana-zero"
+                        | "vampire-shell"
+                        | "space-blaster"
+                        | "typerunner-kinetic"
+                        | "sigkill-rootkit"
+                ) && matches!(arcade_key, Key::Up | Key::Down | Key::Left | Key::Right);
+                // Avoid OS key-repeat pulse jitter on smooth 8-way continuous movement games;
+                // initial press + real-time `held_keys` drive silky diagonal motion!
+                if !event.is_held || !continuous_move {
+                    self.send_game_key(arcade_key, window, cx);
+                }
+            }
+        }
+    }
+
+    fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        if let Some(arcade_key) = map_gpui_key_to_arcade(
+            &ks.key,
+            ks.key_char.as_deref(),
+            false,
+            false,
+            false,
+        ) {
+            self.held_keys.set_key(arcade_key, false);
+            if let ArcadeMode::Playing { game, .. } = &mut self.mode {
+                game.set_held_keys(self.held_keys);
+            }
+        }
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shift_now = event.modifiers.shift;
+        if shift_now != self.held_keys.dash {
+            self.held_keys.dash = shift_now;
+            if let ArcadeMode::Playing { game, .. } = &mut self.mode {
+                game.set_held_keys(self.held_keys);
+            }
+            if shift_now && matches!(self.mode, ArcadeMode::Playing { .. }) && !self.show_help {
+                self.send_game_key(Key::Dash, window, cx);
+            }
         }
     }
 
@@ -497,6 +553,9 @@ impl ArcadeView {
                     return;
                 }
                 if let Some(action) = self.scene.hit_test(nx, ny) {
+                    if (0.08..=0.88).contains(&ny) {
+                        game.on_stage_aim(nx, ny);
+                    }
                     game.on_hit(action, &mut self.sfx);
                     cx.notify();
                 }
@@ -622,7 +681,10 @@ impl ArcadeView {
                     game.resize(cols, rows);
                 }
                 if !self.show_help {
+                    game.set_held_keys(self.held_keys);
                     game.step(dt, &mut self.sfx);
+                } else {
+                    self.held_keys.clear();
                 }
                 self.scene.begin_frame(w, h, th.bg);
                 game.render_scene(&mut self.scene);
@@ -1351,6 +1413,9 @@ fn arcade_chip_button_tip(
 
 impl Render for ArcadeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !window.is_window_active() || !self.focus_handle.is_focused(window) {
+            self.held_keys.clear();
+        }
         if self.active {
             window.request_animation_frame();
         }
@@ -1455,6 +1520,8 @@ impl Render for ArcadeView {
             .id("arcade-view-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .size_full()
             .bg(rgb_to_rgba(th.bg, 1.0))
             .overflow_hidden()
@@ -1545,13 +1612,28 @@ impl Element for AsciiStageElement {
                 // 1. Solid nocturnal backdrop quad.
                 window.paint_quad(fill(bounds, rgb_to_hsla(arcade.scene.bg, 1.0)));
 
-                // 2. Soft concentric layered GlowQuad radial halos (3-ring smooth bloom).
-                const RINGS: &[(f32, f32)] = &[(1.15, 0.22), (0.72, 0.34), (0.36, 0.46)];
+                // 2. Silky 14-step radial falloff GlowQuad bloom (eliminates visible ring banding).
+                const RINGS: &[(f32, f32)] = &[
+                    (1.42, 0.014),
+                    (1.30, 0.017),
+                    (1.18, 0.020),
+                    (1.06, 0.024),
+                    (0.95, 0.028),
+                    (0.84, 0.032),
+                    (0.73, 0.037),
+                    (0.63, 0.042),
+                    (0.53, 0.048),
+                    (0.44, 0.054),
+                    (0.35, 0.060),
+                    (0.27, 0.068),
+                    (0.19, 0.076),
+                    (0.12, 0.085),
+                ];
                 for glow in &arcade.scene.glows {
                     let base_r = glow.radius_px.max(2.0);
                     for &(r_mul, a_mul) in RINGS {
                         let rad = base_r * r_mul;
-                        let alpha = (glow.alpha * a_mul).clamp(0.0, 0.62);
+                        let alpha = (glow.alpha * a_mul).clamp(0.0, 0.34);
                         if alpha <= 0.004 {
                             continue;
                         }
@@ -1727,9 +1809,23 @@ mod tests {
         assert_eq!(map_gpui_key_to_arcade("=", Some("+"), false, false, false), Some(Key::ZoomIn));
         assert_eq!(map_gpui_key_to_arcade("-", Some("-"), false, false, false), Some(Key::ZoomOut));
         assert_eq!(map_gpui_key_to_arcade("5", Some("5"), false, false, false), Some(Key::Digit(5)));
+        assert_eq!(map_gpui_key_to_arcade("shift", None, false, false, false), Some(Key::Dash));
         // Global workspace Ctrl shortcuts pass through unconsumed.
         assert_eq!(map_gpui_key_to_arcade("k", Some("k"), true, false, false), None);
         assert_eq!(map_gpui_key_to_arcade("w", Some("w"), true, false, false), None);
+    }
+
+    #[test]
+    fn held_keys_diagonal_press_and_release_produces_unit_diagonal() {
+        let mut held = HeldKeys::default();
+        held.set_key(Key::Up, true);
+        held.set_key(Key::Right, true);
+        let (dx, dy) = held.move_vec();
+        assert!((dx - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+        assert!((dy + std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+        held.set_key(Key::Up, false);
+        let (dx2, dy2) = held.move_vec();
+        assert!((dx2 - 1.0).abs() < 1e-4 && dy2.abs() < 1e-4);
     }
 
     #[test]

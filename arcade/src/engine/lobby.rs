@@ -1,11 +1,10 @@
 //! Live 60-120 FPS 3D ASCII Ronin Courtyard Diorama — 1-в-1 tribute to the reference reel!
 //! Used as the Arcade Lobby hero canvas in both `srv-desktop` (GPU) and `srv-installer` (TTY).
 
-use crate::engine::builders::World3D;
-use crate::engine::lighting::{MaterialRamp, PointLight, ShadowCaster, Vec3};
+use crate::engine::lighting::{PointLight, ShadowCaster, Vec3};
 use crate::engine::mesh3d::{mesh_katana_arc, mesh_ronin, mesh_tree};
 use crate::engine::particles::ParticlePool3D;
-use crate::engine::scene::{AsciiScene, Camera3D};
+use crate::engine::scene::{AsciiScene, Camera3D, WorldBackdrop};
 use crate::engine::{rgb, Rng, Theme};
 
 pub struct RoninDiorama {
@@ -106,24 +105,39 @@ impl RoninDiorama {
         scene.light_rig.key_dir = Vec3::new(-0.74, 0.56, 0.36).normalize();
         scene.light_rig.key_color = rgb(232, 236, 248);
         scene.light_rig.key_intensity = 0.94;
-        scene.light_rig.ambient_color = rgb(78, 84, 114);
-        scene.light_rig.ambient_intensity = 0.26;
+        scene.light_rig.ambient_color = rgb(86, 94, 128);
+        scene.light_rig.ambient_intensity = 0.30;
         scene.light_rig.shadow_tint = rgb(134, 72, 74);
 
-        // Cast shadows from Ronin & flanking trees onto the coarse stone grid.
+        // Warm arched gothic window lights spilling golden pools onto the stone courtyard!
+        let bay_w = 3.35f32;
+        for bay in -3..=3 {
+            let wx = (bay as f32 + 0.5) * bay_w;
+            let flick = 0.93 + 0.07 * (self.time * 2.9 + bay as f32 * 1.7).sin();
+            let glow_pos = Vec3::new(wx, 1.55, -2.55);
+            scene.add_light(PointLight {
+                pos: glow_pos,
+                color: rgb(255, 192, 92),
+                radius: 5.4,
+                intensity: 1.30 * flick,
+            });
+            scene.emit_world_glow(glow_pos, 2.1, rgb(255, 186, 86), 0.16 * flick);
+        }
+
+        // Cast shadows from Ronin & flanking trees onto the stone courtyard grid.
         scene.add_shadow(ShadowCaster {
             pos: self.ronin_pos,
             radius: 0.95,
             height: 2.5,
         });
         scene.add_shadow(ShadowCaster {
-            pos: Vec3::new(-4.8, 0.0, -1.3),
-            radius: 1.5,
-            height: 3.0,
+            pos: Vec3::new(-4.8, 0.0, -1.45),
+            radius: 1.55,
+            height: 3.1,
         });
         scene.add_shadow(ShadowCaster {
-            pos: Vec3::new(5.6, 0.0, -1.6),
-            radius: 1.35,
+            pos: Vec3::new(5.6, 0.0, -1.65),
+            radius: 1.4,
             height: 2.8,
         });
 
@@ -131,59 +145,46 @@ impl RoninDiorama {
         let blade_light = self.ronin_pos.add(Vec3::new(0.55, 1.25, 0.25));
         scene.add_light(PointLight {
             pos: blade_light,
-            color: rgb(255, 188, 92),
-            radius: 4.2,
-            intensity: if self.slash_t > 0.0 { 1.75 } else { 1.0 },
+            color: rgb(255, 194, 96),
+            radius: 4.5,
+            intensity: if self.slash_t > 0.0 { 1.85 } else { 1.05 },
         });
         scene.emit_world_glow(
             blade_light,
-            if self.slash_t > 0.0 { 2.0 } else { 1.1 },
-            rgb(255, 178, 88),
-            if self.slash_t > 0.0 { 0.30 } else { 0.16 },
+            if self.slash_t > 0.0 { 1.6 } else { 0.85 },
+            rgb(255, 184, 92),
+            if self.slash_t > 0.0 { 0.24 } else { 0.08 },
         );
 
-        // 1. Wide edge-to-edge stone courtyard floor grid (`+<>>=` lit, `- _ ~` under cast shadow).
-        World3D::floor_grid(scene, 18, 10, 0.56, rgb(156, 162, 188), MaterialRamp::Stone);
+        // 1. Edge-to-edge Moonlit Stone Courtyard + Gothic Hall Wall + Glowing Arched Windows + Roof + Fence!
+        scene.backdrop = Some(WorldBackdrop::Courtyard {
+            z_wall: -3.05,
+            z_fence: 2.95,
+            wall_h: 3.45,
+            floor_col: rgb(164, 170, 196),
+            wall_col: rgb(126, 134, 168),
+            window_col: rgb(255, 194, 92),
+            fence_col: rgb(134, 142, 204),
+            finial_col: theme.gold,
+            pulse: self.time,
+        });
 
-        // 2. Gothic hall with warm glowing arched windows & pitched roof behind terrace.
-        World3D::gothic_hall_wall(
-            scene,
-            -3.0,
-            -16,
-            16,
-            0.56,
-            rgb(118, 124, 156),
-            rgb(255, 192, 92),
-            self.time,
-        );
-
-        // 3. Foreground wrought-iron fence with golden finials.
-        World3D::iron_fence(
-            scene,
-            2.9,
-            -16,
-            16,
-            0.56,
-            rgb(126, 132, 196),
-            theme.gold,
-        );
-
-        // 4. Swaying turquoise foliage trees flanking the terrace.
+        // 2. Swaying turquoise foliage trees flanking the terrace.
         let tree_l = mesh_tree(self.time, rgb(118, 228, 190), rgb(104, 92, 86));
-        scene.emit_mesh(&tree_l, Vec3::new(-4.8, 0.0, -1.3), 0.2, 1.22, 0.88, None);
+        scene.emit_mesh(&tree_l, Vec3::new(-4.8, 0.0, -1.45), 0.2, 1.24, 0.88, None);
         let tree_r = mesh_tree(self.time + 1.4, rgb(102, 212, 182), rgb(96, 86, 82));
-        scene.emit_mesh(&tree_r, Vec3::new(5.6, 0.0, -1.6), -0.4, 1.08, 0.84, None);
+        scene.emit_mesh(&tree_r, Vec3::new(5.6, 0.0, -1.65), -0.4, 1.10, 0.84, None);
 
-        // 5. Dense heroic sub-pixel 3D Ronin point-cloud + active slash arc!
-        let ronin = mesh_ronin(self.time, self.slash_t, rgb(228, 232, 244), rgb(255, 200, 142));
-        scene.emit_mesh(&ronin, self.ronin_pos, self.ronin_yaw, 1.38, 0.72, None);
+        // 3. Sculpted sub-pixel 3D Ronin + active slash arc!
+        let ronin = mesh_ronin(self.time, self.slash_t, rgb(232, 236, 248), rgb(255, 206, 132));
+        scene.emit_mesh(&ronin, self.ronin_pos, self.ronin_yaw, 1.38, 0.74, None);
 
         if self.slash_t > 0.01 {
-            let arc = mesh_katana_arc(self.slash_t, rgb(255, 210, 112));
+            let arc = mesh_katana_arc(self.slash_t, rgb(255, 214, 118));
             scene.emit_mesh(&arc, self.ronin_pos, self.ronin_yaw, 1.38, 0.82, None);
         }
 
-        // 6. Drifting warm embers & sparks.
+        // 4. Drifting warm embers & sparks.
         self.particles.render(scene);
     }
 }

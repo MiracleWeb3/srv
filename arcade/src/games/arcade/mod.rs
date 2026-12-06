@@ -998,6 +998,88 @@ mod tests {
     }
 
     #[test]
+    fn katana_zero_and_vampire_shell_support_true_diagonal_8way_movement() {
+        use crate::input::HeldKeys;
+        let mut sfx = Sfx::new(false);
+        let mut scene = AsciiScene::new();
+
+        // 1. Katana ZERO: holding Up+Right moves diagonally (both X and Z change cleanly).
+        let mut kz = create_katana_zero(120, 40);
+        kz.on_key(Key::Space, &mut sfx);
+        scene.begin_frame(1280.0, 720.0, THEMES[0].bg);
+        kz.render_scene(&mut scene);
+        let start_cam = scene.camera.target;
+
+        let diag = HeldKeys {
+            up: true,
+            right: true,
+            ..Default::default()
+        };
+        let (dx, dy) = diag.move_vec();
+        assert!((dx - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+        assert!((dy + std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+
+        kz.set_held_keys(diag);
+        for _ in 0..30 {
+            kz.step(1.0 / 60.0, &mut sfx);
+        }
+        scene.begin_frame(1280.0, 720.0, THEMES[0].bg);
+        kz.render_scene(&mut scene);
+        let moved_cam = scene.camera.target;
+        assert!(
+            (moved_cam.x - start_cam.x).abs() > 0.25 && (moved_cam.z - start_cam.z).abs() > 0.05,
+            "Katana ZERO should move diagonally across courtyard: {:?} -> {:?}",
+            start_cam,
+            moved_cam
+        );
+
+        // 2. Vampire Shell: holding Down+Left moves diagonally smoothly.
+        let mut vs = create_vampire_shell(120, 40);
+        vs.on_key(Key::Space, &mut sfx);
+        scene.begin_frame(1280.0, 720.0, THEMES[0].bg);
+        vs.render_scene(&mut scene);
+        let vs_start = scene.camera.target;
+
+        vs.set_held_keys(HeldKeys {
+            down: true,
+            left: true,
+            ..Default::default()
+        });
+        for _ in 0..30 {
+            vs.step(1.0 / 60.0, &mut sfx);
+        }
+        scene.begin_frame(1280.0, 720.0, THEMES[0].bg);
+        vs.render_scene(&mut scene);
+        let vs_moved = scene.camera.target;
+        assert!(
+            vs_moved.x < vs_start.x - 0.15 && vs_moved.z > vs_start.z + 0.10,
+            "Vampire Shell should move diagonally down-left: {:?} -> {:?}",
+            vs_start,
+            vs_moved
+        );
+
+        // 3. SIGKILL // Rootkit: holding Up+Right chains smoothly along diagonal fiber nodes.
+        let mut sk = create_sigkill(120, 40);
+        sk.on_key(Key::Space, &mut sfx);
+        scene.begin_frame(1280.0, 720.0, THEMES[0].bg);
+        sk.render_scene(&mut scene);
+        let sk_start = scene.camera.target;
+        sk.set_held_keys(diag);
+        for _ in 0..45 {
+            sk.step(1.0 / 60.0, &mut sfx);
+        }
+        scene.begin_frame(1280.0, 720.0, THEMES[0].bg);
+        sk.render_scene(&mut scene);
+        let sk_moved = scene.camera.target;
+        assert!(
+            (sk_moved.x - sk_start.x).abs() > 0.05 || (sk_moved.z - sk_start.z).abs() > 0.05,
+            "SIGKILL // Rootkit should traverse fiber graph while holding diagonal keys: {:?} -> {:?}",
+            sk_start,
+            sk_moved
+        );
+    }
+
+    #[test]
     fn zoom_keys_clamp_within_bounds() {
         let mut sfx = Sfx::new(false);
         let mut scene = AsciiScene::new();

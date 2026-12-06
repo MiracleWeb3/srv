@@ -1688,7 +1688,7 @@ impl Game for ChronoDiffGame {
             by,
             0.160,
             bh,
-            tr(self.lang, "⏭ След. сектор", "⏭ Next Level"),
+            tr(self.lang, "» След. сектор", "» Next Level"),
             HitAction::Custom(30),
             self.th.gold,
             false,

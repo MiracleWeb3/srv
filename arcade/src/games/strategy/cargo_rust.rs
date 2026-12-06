@@ -2164,9 +2164,9 @@ impl Game for CargoRustGame {
             0.164,
             bh,
             if self.pirate.active {
-                tr(self.lang, "⚡ ОГОНЬ ПВО [E]", "⚡ FIRE PD [E]")
+                tr(self.lang, "◆ ОГОНЬ ПВО [E]", "◆ FIRE PD [E]")
             } else {
-                tr(self.lang, "⚡ ПВО [E]", "⚡ PD Gun [E]")
+                tr(self.lang, "◆ ПВО [E]", "◆ PD Gun [E]")
             },
             HitAction::Key(Key::Action),
             if self.pirate.active { self.th.bad } else { self.th.warn },

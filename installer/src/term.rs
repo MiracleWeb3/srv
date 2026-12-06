@@ -4,6 +4,23 @@
 
 use srv_arcade::EncodedCell;
 pub use srv_arcade::Key;
+
+/// Keyboard event carrying press, repeat, and release (via Kitty CSI u / Win32 Console)
+/// so interactive games can track simultaneous multi-key diagonal movement cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub key: Key,
+    pub released: bool,
+    pub repeat: bool,
+    /// True when event originated from CSI u / modified CSI / Win32 (hardware release capable).
+    pub from_csi: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CsiDecoded {
+    Event(KeyEvent),
+    Interrupt,
+}
 #[cfg(unix)]
 use std::ffi::CString;
 #[cfg(unix)]
@@ -160,6 +177,12 @@ fn encode_cell_diff(
                     }
                 }
                 let cell = cells[row_off + c];
+                // Skip second-column sentinel emitted after width-2 Unicode glyphs (terminal cursor already advanced by 2).
+                if cell.ch == '\0' {
+                    c += 1;
+                    cur_c += 1;
+                    continue;
+                }
                 if cur_bold && !cell.bold {
                     out_buf.extend_from_slice(b"\x1b[22m");
                     cur_bold = false;
@@ -295,7 +318,10 @@ impl Tty {
             self.prev_cells.clear();
             self.prev_w = 0;
             self.prev_h = 0;
-            self.write_all(b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
+            // Enter alt-screen, clear, hide cursor, and opt into Kitty press/repeat/release
+            // reporting for ALL keys including plain WASD (`1 | 2 | 8 = 11`; silently ignored
+            // by legacy xterm/VT100 terminals).
+            self.write_all(b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[>11u");
         }
     }
 
@@ -305,7 +331,7 @@ impl Tty {
             self.prev_cells.clear();
             self.prev_w = 0;
             self.prev_h = 0;
-            self.write_all(b"\x1b[0m\x1b[?1049l\x1b[?25h");
+            self.write_all(b"\x1b[<u\x1b[0m\x1b[?1049l\x1b[?25h");
         }
     }
 
@@ -401,7 +427,7 @@ impl Tty {
         write_all_fd(self.fd, data);
     }
 
-    pub fn poll_keys(&mut self, wait: Duration) -> Vec<Key> {
+    pub fn poll_events(&mut self, wait: Duration) -> Vec<KeyEvent> {
         if self.buf.is_empty() && !wait.is_zero() {
             let ms = wait.as_millis().min(200) as libc::c_int;
             let mut pfd = libc::pollfd {
@@ -415,11 +441,32 @@ impl Tty {
             }
         }
         self.read_nonblock();
-        let raw_keys = self.parse_keys();
-        let mut out = Vec::with_capacity(raw_keys.len());
-        for k in raw_keys {
-            if out.last().copied() != Some(k) {
-                out.push(k);
+        let raw_events = self.parse_events();
+        let mut out = Vec::with_capacity(raw_events.len());
+        for ev in raw_events {
+            if out.last().copied() != Some(ev) {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    pub fn poll_keys(&mut self, wait: Duration) -> Vec<Key> {
+        let mut out = Vec::new();
+        for ev in self.poll_events(wait) {
+            if ev.released {
+                continue;
+            }
+            if ev.repeat
+                && !matches!(
+                    ev.key,
+                    Key::Up | Key::Down | Key::Left | Key::Right | Key::PgUp | Key::PgDn
+                )
+            {
+                continue;
+            }
+            if out.last().copied() != Some(ev.key) {
+                out.push(ev.key);
             }
         }
         out
@@ -442,7 +489,7 @@ impl Tty {
         }
     }
 
-    fn parse_keys(&mut self) -> Vec<Key> {
+    fn parse_events(&mut self) -> Vec<KeyEvent> {
         let mut out = Vec::new();
         let mut i = 0usize;
         while i < self.buf.len() {
@@ -451,7 +498,12 @@ impl Tty {
                 set_interrupted();
                 i += 1;
             } else if b == 0x07 {
-                out.push(Key::Finish);
+                out.push(KeyEvent {
+                    key: Key::Finish,
+                    released: false,
+                    repeat: false,
+                    from_csi: false,
+                });
                 i += 1;
             } else if b == 0x1b {
                 if i + 1 == self.buf.len() {
@@ -466,7 +518,12 @@ impl Tty {
                             continue;
                         }
                     }
-                    out.push(Key::Esc);
+                    out.push(KeyEvent {
+                        key: Key::Esc,
+                        released: false,
+                        repeat: false,
+                        from_csi: false,
+                    });
                     i += 1;
                 } else if self.buf[i + 1] == b'[' {
                     let mut end = i + 2;
@@ -495,8 +552,10 @@ impl Tty {
                     }
                     let seq = &self.buf[i..=end];
                     i = end + 1;
-                    if let Some(k) = decode_csi(seq) {
-                        out.push(k);
+                    match decode_csi_raw(seq) {
+                        Some(CsiDecoded::Interrupt) => set_interrupted(),
+                        Some(CsiDecoded::Event(ev)) => out.push(ev),
+                        None => {}
                     }
                 } else if self.buf[i + 1] == b'O' {
                     if i + 2 >= self.buf.len() {
@@ -504,31 +563,54 @@ impl Tty {
                     }
                     let seq = &self.buf[i..i + 3];
                     i += 3;
-                    match seq {
-                        b"\x1bOA" => out.push(Key::Up),
-                        b"\x1bOB" => out.push(Key::Down),
-                        b"\x1bOC" => out.push(Key::Right),
-                        b"\x1bOD" => out.push(Key::Left),
-                        b"\x1bOP" => out.push(Key::Help),
-                        b"\x1bOQ" => out.push(Key::Finish),
-                        _ => {}
+                    let key = match seq {
+                        b"\x1bOA" => Some(Key::Up),
+                        b"\x1bOB" => Some(Key::Down),
+                        b"\x1bOC" => Some(Key::Right),
+                        b"\x1bOD" => Some(Key::Left),
+                        b"\x1bOP" => Some(Key::Help),
+                        b"\x1bOQ" => Some(Key::Finish),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        out.push(KeyEvent {
+                            key,
+                            released: false,
+                            repeat: false,
+                            from_csi: false,
+                        });
                     }
                 } else {
-                    out.push(Key::Esc);
+                    out.push(KeyEvent {
+                        key: Key::Esc,
+                        released: false,
+                        repeat: false,
+                        from_csi: false,
+                    });
                     i += 1;
                 }
             } else if b < 0x80 {
                 i += 1;
-                if let Some(k) = decode_char_key(b as char) {
-                    out.push(k);
+                if let Some(key) = decode_char_key(b as char) {
+                    out.push(KeyEvent {
+                        key,
+                        released: false,
+                        repeat: false,
+                        from_csi: false,
+                    });
                 }
             } else {
                 let slice = &self.buf[i..];
                 if let Ok(s) = std::str::from_utf8(slice) {
                     if let Some(ch) = s.chars().next() {
                         i += ch.len_utf8();
-                        if let Some(k) = decode_char_key(ch) {
-                            out.push(k);
+                        if let Some(key) = decode_char_key(ch) {
+                            out.push(KeyEvent {
+                                key,
+                                released: false,
+                                repeat: false,
+                                from_csi: false,
+                            });
                         }
                         continue;
                     }
@@ -809,6 +891,7 @@ impl Tty {
             self.prev_cells.clear();
             self.prev_w = 0;
             self.prev_h = 0;
+            // Win32 reads native ReadConsoleInputW key-up events directly; no Kitty VT sequence needed.
             self.write_all(b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
         }
     }
@@ -880,7 +963,7 @@ impl Tty {
         write_all_win(self.out_h, data);
     }
 
-    pub fn poll_keys(&mut self, wait: Duration) -> Vec<Key> {
+    pub fn poll_events(&mut self, wait: Duration) -> Vec<KeyEvent> {
         let mut avail = 0u32;
         unsafe {
             let _ = win32::GetNumberOfConsoleInputEvents(self.in_h, &mut avail);
@@ -895,7 +978,7 @@ impl Tty {
         if avail == 0 {
             return Vec::new();
         }
-        let mut raw_keys = Vec::new();
+        let mut raw_events = Vec::new();
         let mut recs = [unsafe { std::mem::zeroed::<win32::InputRecord>() }; 32];
         while avail > 0 {
             let to_read = avail.min(recs.len() as u32);
@@ -911,21 +994,25 @@ impl Tty {
                     RESIZED.store(true, Ordering::Relaxed);
                 } else if rec.event_type == win32::KEY_EVENT {
                     let ke = unsafe { rec.event.key_event };
-                    if ke.b_key_down == 0 {
-                        continue;
-                    }
+                    let released = ke.b_key_down == 0;
                     let ctrl = (ke.dw_control_key_state
                         & (win32::LEFT_CTRL_PRESSED | win32::RIGHT_CTRL_PRESSED))
                         != 0;
-                    if ke.unicode_char == 0x03 || (ctrl && ke.w_virtual_key_code == 0x43) {
+                    if !released && (ke.unicode_char == 0x03 || (ctrl && ke.w_virtual_key_code == 0x43)) {
                         set_interrupted();
                         continue;
                     }
-                    if ke.unicode_char == 0x07 || (ctrl && ke.w_virtual_key_code == 0x47) {
-                        raw_keys.push(Key::Finish);
+                    if !released && (ke.unicode_char == 0x07 || (ctrl && ke.w_virtual_key_code == 0x47)) {
+                        raw_events.push(KeyEvent {
+                            key: Key::Finish,
+                            released: false,
+                            repeat: false,
+                            from_csi: true,
+                        });
                         continue;
                     }
                     let mapped = match ke.w_virtual_key_code {
+                        0x10 => Some(Key::Dash),   // VK_SHIFT
                         0x26 => Some(Key::Up),     // VK_UP
                         0x28 => Some(Key::Down),   // VK_DOWN
                         0x25 => Some(Key::Left),   // VK_LEFT
@@ -940,20 +1027,59 @@ impl Tty {
                         0x71 => Some(Key::Finish),           // VK_F2
                         0x6B | 0xBB => Some(Key::ZoomIn),    // VK_ADD / VK_OEM_PLUS
                         0x6D | 0xBD => Some(Key::ZoomOut),   // VK_SUBTRACT / VK_OEM_MINUS
-                        _ => char::from_u32(ke.unicode_char as u32).and_then(decode_char_key),
+                        vk => {
+                            let from_char = if ke.unicode_char != 0 {
+                                char::from_u32(ke.unicode_char as u32).and_then(decode_char_key)
+                            } else {
+                                None
+                            };
+                            from_char.or_else(|| match vk {
+                                // Fallback for key-up events where Win32 clears unicode_char.
+                                0x57 => Some(Key::Up),     // W
+                                0x53 => Some(Key::Down),   // S
+                                0x41 => Some(Key::Left),   // A
+                                0x44 => Some(Key::Right),  // D
+                                _ => None,
+                            })
+                        }
                     };
-                    if let Some(k) = mapped {
-                        raw_keys.push(k);
+                    if let Some(key) = mapped {
+                        raw_events.push(KeyEvent {
+                            key,
+                            released,
+                            repeat: !released && ke.w_repeat_count > 1,
+                            from_csi: true,
+                        });
                     }
                 }
             }
             avail = avail.saturating_sub(got);
         }
-        // Coalesce consecutive duplicate OS key-repeat bursts per frame.
-        let mut out = Vec::with_capacity(raw_keys.len());
-        for k in raw_keys {
-            if out.last().copied() != Some(k) {
-                out.push(k);
+        let mut out = Vec::with_capacity(raw_events.len());
+        for ev in raw_events {
+            if out.last().copied() != Some(ev) {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    pub fn poll_keys(&mut self, wait: Duration) -> Vec<Key> {
+        let mut out = Vec::new();
+        for ev in self.poll_events(wait) {
+            if ev.released {
+                continue;
+            }
+            if ev.repeat
+                && !matches!(
+                    ev.key,
+                    Key::Up | Key::Down | Key::Left | Key::Right | Key::PgUp | Key::PgDn
+                )
+            {
+                continue;
+            }
+            if out.last().copied() != Some(ev.key) {
+                out.push(ev.key);
             }
         }
         out
@@ -1008,15 +1134,36 @@ fn write_all_win(out_h: win32::Handle, data: &[u8]) {
     }
 }
 
-/// Decodes standard ANSI CSI, modified arrows (`\x1b[1;2A`), F1/F2, Shift+Tab, and Kitty `CSI u`.
+/// Decodes standard ANSI CSI, modified arrows (`\x1b[1;2A`), F1/F2, Shift+Tab,
+/// and Kitty `CSI u` press/repeat/release events (including Ctrl+C/Ctrl+G, Russian Cyrillic & Shift).
 #[allow(dead_code)]
-fn decode_csi(seq: &[u8]) -> Option<Key> {
+pub(crate) fn decode_csi_raw(seq: &[u8]) -> Option<CsiDecoded> {
     if seq.len() < 3 || seq[0] != 0x1b || seq[1] != b'[' {
         return None;
     }
     let last = *seq.last()?;
     let params = &seq[2..seq.len() - 1];
-    match last {
+    let s = std::str::from_utf8(params).ok()?;
+
+    // Parse CSI `param0;mods:event_type` (Kitty protocol: event_type 1=press, 2=repeat, 3=release).
+    let mut parts = s.split(';');
+    let p0 = parts.next().unwrap_or("");
+    let p1 = parts.next().unwrap_or("");
+    let (mods, ev_type) = if p1.is_empty() {
+        (1u32, 1u32)
+    } else {
+        let mut mp = p1.split(':');
+        let m = mp.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+        let et = mp.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+        (m, et)
+    };
+    let mod_bits = mods.saturating_sub(1);
+    let ctrl = (mod_bits & 4) != 0;
+    let alt = (mod_bits & 2) != 0;
+    let released = ev_type == 3;
+    let repeat = ev_type == 2;
+
+    let key = match last {
         b'A' => Some(Key::Up),
         b'B' => Some(Key::Down),
         b'C' => Some(Key::Right),
@@ -1024,30 +1171,71 @@ fn decode_csi(seq: &[u8]) -> Option<Key> {
         b'Z' => Some(Key::Tab),
         b'P' => Some(Key::Help),
         b'Q' => Some(Key::Finish),
-        b'~' => match params {
-            b"5" => Some(Key::PgUp),
-            b"6" => Some(Key::PgDn),
-            b"11" => Some(Key::Help),
-            b"12" => Some(Key::Finish),
-            _ => None,
-        },
-        b'u' => {
-            let s = std::str::from_utf8(params).ok()?;
-            if s.contains(":3") {
-                return None;
-            }
-            let cp: u32 = s.split([';', ':']).next()?.parse().ok()?;
-            match cp {
-                13 => Some(Key::Enter),
-                9 => Some(Key::Tab),
-                27 => Some(Key::Esc),
-                32 => Some(Key::Space),
-                b if b < 128 => decode_char_key(b as u8 as char),
+        b'~' => {
+            let first_num = p0.split(':').next().unwrap_or("");
+            match first_num {
+                "5" => Some(Key::PgUp),
+                "6" => Some(Key::PgDn),
+                "11" => Some(Key::Help),
+                "12" => Some(Key::Finish),
                 _ => None,
             }
         }
+        b'u' => {
+            let cp: u32 = p0.split(':').next()?.parse().ok()?;
+            if ctrl && !alt {
+                if matches!(cp, 99 | 67 | 1089 | 1057) {
+                    // Ctrl+C (Latin or Russian 'с') interrupts cleanly instead of firing Chronos!
+                    return if released { None } else { Some(CsiDecoded::Interrupt) };
+                }
+                if matches!(cp, 103 | 71 | 1087 | 1055) {
+                    // Ctrl+G (Latin or Russian 'п') triggers Finish.
+                    return Some(CsiDecoded::Event(KeyEvent {
+                        key: Key::Finish,
+                        released,
+                        repeat,
+                        from_csi: true,
+                    }));
+                }
+                // Never map other Ctrl+key shortcuts into gameplay movement/actions.
+                return None;
+            }
+            if alt {
+                return None;
+            }
+            match cp {
+                13 | 57414 => Some(Key::Enter),     // Enter / KP_ENTER
+                9 => Some(Key::Tab),
+                27 => Some(Key::Esc),
+                32 => Some(Key::Space),
+                57441 | 57447 => Some(Key::Dash),   // Kitty Left/Right Shift
+                57413 => Some(Key::ZoomIn),         // KP_ADD
+                57412 => Some(Key::ZoomOut),        // KP_SUBTRACT
+                57399..=57408 => Some(Key::Digit((cp - 57399) as u8)),
+                other => char::from_u32(other).and_then(decode_char_key),
+            }
+        }
+        _ => None,
+    }?;
+    Some(CsiDecoded::Event(KeyEvent {
+        key,
+        released,
+        repeat,
+        from_csi: true,
+    }))
+}
+
+#[allow(dead_code)]
+pub(crate) fn decode_csi_event(seq: &[u8]) -> Option<KeyEvent> {
+    match decode_csi_raw(seq) {
+        Some(CsiDecoded::Event(ev)) => Some(ev),
         _ => None,
     }
+}
+
+#[allow(dead_code)]
+fn decode_csi(seq: &[u8]) -> Option<Key> {
+    decode_csi_event(seq).filter(|e| !e.released).map(|e| e.key)
 }
 
 #[cfg(test)]
@@ -1077,6 +1265,36 @@ mod tests {
         assert_eq!(decode_csi(b"\x1b[43u"), Some(Key::ZoomIn));
         assert_eq!(decode_csi(b"\x1b[61u"), Some(Key::ZoomIn));
         assert_eq!(decode_csi(b"\x1b[45u"), Some(Key::ZoomOut));
+        // Kitty key-release, repeat, Shift, and Russian Cyrillic CSI u
+        assert_eq!(
+            decode_csi_event(b"\x1b[119;1:3u"),
+            Some(KeyEvent { key: Key::Up, released: true, repeat: false, from_csi: true })
+        );
+        assert_eq!(
+            decode_csi_event(b"\x1b[119;1:2u"),
+            Some(KeyEvent { key: Key::Up, released: false, repeat: true, from_csi: true })
+        );
+        assert_eq!(
+            decode_csi_event(b"\x1b[1;1:3C"),
+            Some(KeyEvent { key: Key::Right, released: true, repeat: false, from_csi: true })
+        );
+        assert_eq!(
+            decode_csi_event(b"\x1b[1094;1:1u"),
+            Some(KeyEvent { key: Key::Up, released: false, repeat: false, from_csi: true })
+        );
+        assert_eq!(
+            decode_csi_event(b"\x1b[57441;1:1u"),
+            Some(KeyEvent { key: Key::Dash, released: false, repeat: false, from_csi: true })
+        );
+        // Kitty Ctrl+C interrupts cleanly (both Latin & Cyrillic); Ctrl+G triggers Finish; other Ctrl ignored
+        assert_eq!(decode_csi_raw(b"\x1b[99;5u"), Some(CsiDecoded::Interrupt));
+        assert_eq!(decode_csi_raw(b"\x1b[1089;5:1u"), Some(CsiDecoded::Interrupt));
+        assert_eq!(decode_csi_raw(b"\x1b[99;5:3u"), None);
+        assert_eq!(
+            decode_csi_event(b"\x1b[103;5u"),
+            Some(KeyEvent { key: Key::Finish, released: false, repeat: false, from_csi: true })
+        );
+        assert_eq!(decode_csi_raw(b"\x1b[119;5u"), None);
         #[cfg(windows)]
         assert_eq!(std::mem::size_of::<win32::InputRecord>(), 20);
     }

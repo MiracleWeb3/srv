@@ -541,7 +541,7 @@ impl DepthGame {
                 self.jellies.push(Jellyfish {
                     gx: jx as f32 + 0.5,
                     gy: jy as f32 + 0.5,
-                    phase: self.rng.0.range_f32(0.0, 6.28),
+                    phase: self.rng.0.range_f32(0.0, std::f32::consts::TAU),
                     col,
                 });
             }
@@ -567,7 +567,7 @@ impl DepthGame {
                     facing_left: true,
                     stun_t: 0.0,
                     telegraph: 0.0,
-                    phase: self.rng.0.range_f32(0.0, 6.28),
+                    phase: self.rng.0.range_f32(0.0, std::f32::consts::TAU),
                 });
             }
         }

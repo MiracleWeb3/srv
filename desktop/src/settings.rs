@@ -126,7 +126,7 @@ fn default_theme() -> String {
     "dark-modern".to_string()
 }
 fn default_ui_scale() -> f32 {
-    1.0
+    crate::theme::DEFAULT_UI_SCALE
 }
 fn default_font_size() -> f32 {
     10.5
@@ -273,15 +273,17 @@ impl Default for DesktopSettings {
 impl DesktopSettings {
     pub fn clamp(&mut self) {
         self.theme = crate::theme::ThemeId::from_key(&self.theme).key().to_string();
-        self.ui_scale = self.ui_scale.clamp(0.75, 1.80);
-        self.terminal_font_size = self.terminal_font_size.clamp(7.0, 20.0);
-        self.editor_font_size = self.editor_font_size.clamp(7.0, 20.0);
+        self.ui_scale = self
+            .ui_scale
+            .clamp(crate::theme::MIN_UI_SCALE, crate::theme::MAX_UI_SCALE);
+        self.terminal_font_size = self.terminal_font_size.clamp(6.0, 24.0);
+        self.editor_font_size = self.editor_font_size.clamp(6.0, 24.0);
         self.terminal_scroll_speed = self.terminal_scroll_speed.clamp(0.25, 3.0);
         self.tui_wheel_sensitivity = self.tui_wheel_sensitivity.clamp(0.25, 3.0);
         self.editor_scroll_speed = self.editor_scroll_speed.clamp(0.25, 3.0);
         self.transfer_streams = self.transfer_streams.clamp(1, 16);
         self.transfer_chunk_mb = self.transfer_chunk_mb.clamp(1, 8);
-        self.sidebar_width = self.sidebar_width.clamp(170.0, 520.0);
+        self.sidebar_width = self.sidebar_width.clamp(130.0, 520.0);
         self.split_ratio = self.split_ratio.clamp(0.22, 0.78);
         self.composer_height = self.composer_height.clamp(88.0, 360.0);
         self.terminal_line_height = if self.terminal_line_height.is_finite() {
@@ -489,18 +491,18 @@ mod tests {
         let path = dir.join("desktop.json");
 
         let mut s = DesktopSettings::default();
-        assert_eq!(s.ui_scale, 1.0);
+        assert_eq!(s.ui_scale, crate::theme::DEFAULT_UI_SCALE);
         assert!(!s.reduced_motion);
         s.ui_scale = 2.50;
         s.clamp();
         assert_eq!(s.ui_scale, 1.80);
-        s.ui_scale = 0.50;
+        s.ui_scale = 0.25;
         s.terminal_font_size = 99.0;
         s.transfer_streams = 64;
         s.reduced_motion = true;
         s.clamp();
-        assert_eq!(s.ui_scale, 0.75);
-        assert_eq!(s.terminal_font_size, 20.0);
+        assert_eq!(s.ui_scale, 0.50);
+        assert_eq!(s.terminal_font_size, 24.0);
         assert_eq!(s.transfer_streams, 16);
         assert!(s.reduced_motion);
 
@@ -512,7 +514,7 @@ mod tests {
         fs::write(&path, r#"{"theme":"deus-ex","terminal_line_height":9.0,"update_source":"BAD","notify_sound_volume":5.0,"notify_sound_preset":"NOPE"}"#).unwrap();
         let migrated = load_or_default(&path);
         assert_eq!(migrated.theme, "deus-ex");
-        assert_eq!(migrated.ui_scale, 1.0);
+        assert_eq!(migrated.ui_scale, crate::theme::DEFAULT_UI_SCALE);
         assert!(!migrated.reduced_motion);
         assert_eq!(migrated.terminal_line_height, 1.60);
         assert_eq!(migrated.update_source, "auto");

@@ -5,12 +5,14 @@
 //! WATCHDOG volumetric scanner cone, and capture the ROOT mainframe!
 
 use crate::audio::{Sfx, SfxKind};
-use crate::engine::builders::{CardHud, World3D};
+use crate::engine::builders::CardHud;
 use crate::engine::canvas::PixelCanvas;
 use crate::engine::hd::{draw_hd_drone, HD_OUTLINE};
 use crate::engine::lighting::{MaterialRamp, PointLight, ShadowCaster, Vec2, Vec3};
 use crate::engine::mesh3d::{mesh_box, mesh_drone, mesh_humanoid};
-use crate::engine::scene::{AsciiScene, Camera3D, HudAlign, HudBox, HudText, WorldCell};
+use crate::engine::scene::{
+    AsciiScene, Camera3D, HudAlign, HudBox, HudText, WorldBackdrop, WorldCell,
+};
 use crate::engine::sprite::PopupManager;
 use crate::engine::ui::{
     draw_action_buttons, draw_gameover_card, draw_help_card, draw_here_marker, draw_start_card,
@@ -24,7 +26,7 @@ use crate::games::arcade::{
     WorldParticles,
 };
 use crate::i18n::{tr, Lang};
-use crate::input::{HitAction, HitRegion};
+use crate::input::{HeldKeys, HitAction, HitRegion};
 use crate::term::Key;
 
 const NODE_NAMES: &[&str] = &[
@@ -116,6 +118,7 @@ pub struct SigkillRootkit {
     cur_node: usize,
     prev_node: usize,
     move_t: f32,
+    held: HeldKeys,
     hp: i32,
     invuln_t: f32,
     hit_flash: f32,
@@ -165,6 +168,7 @@ impl SigkillRootkit {
             cur_node: 5,
             prev_node: 5,
             move_t: 1.0,
+            held: HeldKeys::default(),
             hp: 3,
             invuln_t: 0.0,
             hit_flash: 0.0,
@@ -680,6 +684,10 @@ impl Game for SigkillRootkit {
         self.lang = lang;
     }
 
+    fn set_held_keys(&mut self, held: HeldKeys) {
+        self.held = held;
+    }
+
     fn supports_ascii_3d(&self) -> bool {
         true
     }
@@ -810,6 +818,13 @@ impl Game for SigkillRootkit {
         self.pulse_cd = (self.pulse_cd - dt).max(0.0);
         let glide_spd = if self.exploit_mod == Some(ExploitMod::Overclock) { 9.5 } else { 7.0 };
         self.move_t = (self.move_t + dt * glide_spd).min(1.0);
+        // Continuous 8-way (including diagonal!) held-key chaining across fiber links
+        if self.move_t >= 0.96 {
+            let (mx, my) = self.held.move_vec();
+            if mx.hypot(my) > 0.1 {
+                self.move_in_dir(mx, my, sfx);
+            }
+        }
 
         for p in &mut self.pulses {
             p.ttl -= dt;
@@ -1293,8 +1308,14 @@ impl Game for SigkillRootkit {
             });
         }
 
-        // 4. Isometric Cyber-Slate Courtyard Floor & 3D Server Rack Perimeter Walls (`mesh_box`)
-        World3D::floor_grid(scene, 10, 6, 0.72, rgb(52, 72, 86), MaterialRamp::Stone);
+        // 4. Edge-to-Edge Isometric Cyber-Slate Floor & 3D Server Rack Perimeter Walls (`mesh_box`)
+        scene.backdrop = Some(WorldBackdrop::FloorPlane {
+            y: 0.0,
+            base_col: rgb(62, 84, 102),
+            accent_col: rgb(92, 134, 162),
+            ramp: MaterialRamp::Stone,
+            tile_size: 1.25,
+        });
 
         let rack_positions = [
             (-5.8f32, -4.7f32),
@@ -1550,22 +1571,22 @@ impl Game for SigkillRootkit {
             x: 0.02,
             y: 0.088,
             w: 0.18,
-            h: 0.018,
-            bg: rgb(16, 22, 34),
-            border: Some(rgb(56, 88, 122)),
-            alpha: 0.85,
+            h: 0.016,
+            bg: rgb(22, 28, 42),
+            border: None,
+            alpha: 0.90,
             radius: 3.0,
         });
         if cloak_frac > 0.01 {
             scene.hud_box(HudBox {
-                x: 0.022,
-                y: 0.090,
-                w: 0.176 * cloak_frac,
-                h: 0.014,
+                x: 0.02,
+                y: 0.088,
+                w: 0.18 * cloak_frac,
+                h: 0.016,
                 bg: if self.cloak_t > 0.0 { th.gold } else { rgb(104, 222, 248) },
                 border: None,
-                alpha: 0.95,
-                radius: 2.0,
+                alpha: 0.96,
+                radius: 3.0,
             });
         }
         scene.hud_text(HudText {
@@ -1593,7 +1614,7 @@ impl Game for SigkillRootkit {
             by,
             0.20,
             bh,
-            tr(lang, "⚡ ВЗЛОМ / EMP [Space]", "⚡ HACK / EMP [Space]"),
+            tr(lang, "✦ ВЗЛОМ / EMP [Space]", "✦ HACK / EMP [Space]"),
             HitAction::Custom(1),
             th.gold,
             true,
@@ -1604,9 +1625,9 @@ impl Game for SigkillRootkit {
             0.17,
             bh,
             if self.cloak_t > 0.0 {
-                tr(lang, "👻 НЕВИДИМ!", "👻 CLOAKED!")
+                tr(lang, "◈ НЕВИДИМ!", "◈ CLOAKED!")
             } else {
-                tr(lang, "👻 МАСКИР. [X]", "👻 CLOAK [X]")
+                tr(lang, "◈ МАСКИР. [X]", "◈ CLOAK [X]")
             },
             HitAction::Custom(2),
             rgb(104, 222, 248),
@@ -1617,7 +1638,7 @@ impl Game for SigkillRootkit {
             by,
             0.11,
             bh,
-            tr(lang, "⏸ ЖДАТЬ", "⏸ WAIT"),
+            tr(lang, "‖ ЖДАТЬ", "‖ WAIT"),
             HitAction::Custom(3),
             th.accent2,
             false,

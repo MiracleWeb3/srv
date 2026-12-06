@@ -1687,24 +1687,24 @@ impl Game for GeometryDash {
         // Sector progress bar
         scene.hud_box(HudBox {
             x: 0.28,
-            y: 0.086,
+            y: 0.088,
             w: 0.44,
             h: 0.016,
             bg: rgb(18, 22, 36),
-            border: Some(mode_acc),
-            alpha: 0.85,
+            border: None,
+            alpha: 0.88,
             radius: 3.0,
         });
         if pct > 0.5 {
             scene.hud_box(HudBox {
-                x: 0.282,
+                x: 0.28,
                 y: 0.088,
-                w: 0.436 * (pct / 100.0),
-                h: 0.012,
+                w: 0.44 * (pct / 100.0),
+                h: 0.016,
                 bg: mode_acc,
                 border: None,
                 alpha: 0.96,
-                radius: 2.0,
+                radius: 3.0,
             });
         }
 
@@ -1714,9 +1714,9 @@ impl Game for GeometryDash {
         let bh = 0.056;
         let act_label = match self.mode {
             Mode::Cube => tr(lang, "▲ ПРЫЖОК / ОРБ [Space]", "▲ JUMP / ORB [Space]"),
-            Mode::Ship => tr(lang, "🚀 ТЯГА ВВЕРХ [Space]", "🚀 THRUST UP [Space]"),
-            Mode::Ufo => tr(lang, "🛸 ПОДСКОК [Space]", "🛸 AIR HOP [Space]"),
-            Mode::Wave => tr(lang, "⚡ ЗИГЗАГ [Space]", "⚡ WAVE UP [Space]"),
+            Mode::Ship => tr(lang, "▲ ТЯГА ВВЕРХ [Space]", "▲ THRUST UP [Space]"),
+            Mode::Ufo => tr(lang, "◈ ПОДСКОК [Space]", "◈ AIR HOP [Space]"),
+            Mode::Wave => tr(lang, "✦ ЗИГЗАГ [Space]", "✦ WAVE UP [Space]"),
         };
         scene.hud_button(
             0.025,
