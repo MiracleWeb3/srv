@@ -4716,6 +4716,10 @@ impl Workspace {
                     cx,
                 );
             }
+            SidebarAction::DeleteFile(path, is_dir) => {
+                self.file_tree.selected = Some(path.clone());
+                self.prompt_delete_file(&resolved_file_host, path, is_dir, cx);
+            }
             SidebarAction::InsertPath(path) => {
                 if let Some(pane) = self.active_pane() {
                     pane.update(cx, |p, cx| p.insert_path(&path, cx));
@@ -4823,13 +4827,20 @@ impl Workspace {
             .unwrap_or("~")
             .to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let del_path = path.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(client.delete_file(&path).await.map_err(|e| e.to_string()));
+            let _ = tx.send(
+                client
+                    .delete_file(&del_path, is_dir)
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
         });
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |ws, cx| match res {
                     Ok(()) => {
+                        ws.file_tree.prune_deleted_path(&path);
                         if parent_dir == ws.file_tree.root_path {
                             ws.load_tree_root(&host, &parent_dir, cx);
                         } else {
@@ -5120,6 +5131,7 @@ impl Workspace {
             ]
         };
 
+        self.context_menu_window = Some(self.main_window);
         self.context_menu.show(pos, items);
         cx.notify();
     }
@@ -5194,6 +5206,7 @@ impl Workspace {
                 });
             }),
         ];
+        self.context_menu_window = Some(self.main_window);
         self.context_menu.show(pos, items);
         cx.notify();
     }
@@ -5347,6 +5360,7 @@ impl Workspace {
                 });
             }),
         ];
+        self.context_menu_window = Some(self.main_window);
         self.context_menu.show(pos, items);
         cx.notify();
     }
@@ -5409,6 +5423,7 @@ impl Workspace {
                 });
             }),
         ];
+        self.context_menu_window = Some(self.main_window);
         self.context_menu.show(pos, items);
         cx.notify();
     }
@@ -5784,6 +5799,7 @@ impl Workspace {
                 },
             ),
         ]);
+        self.context_menu_window = Some(self.main_window);
         self.context_menu.show(pos, items);
         cx.notify();
     }

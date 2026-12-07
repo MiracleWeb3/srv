@@ -1,6 +1,6 @@
 [package]
 name = "srv-arcade"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2021"
 description = "Shared pure-Rust 3D ASCII game engine and 37-game arcade for SRV Desktop and Installer"
 

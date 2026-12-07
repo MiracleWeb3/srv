@@ -85,6 +85,10 @@ func TestWebAssetsServedAndProtected(t *testing.T) {
 	html := w.Body.String()
 	for _, needle := range []string{
 		`id="sidebar"`,
+		`id="drawer-toggle"`,
+		`id="drawer-backdrop"`,
+		`id="files-toggle"`,
+		`id="sb-palette"`,
 		`id="access-view"`,
 		`src="access.js"`,
 		`id="terminal-view"`,

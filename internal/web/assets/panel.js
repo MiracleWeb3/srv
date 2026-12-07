@@ -11,6 +11,7 @@ let openTabs = []; // session IDs pinned in top tabbar
 let splitSessionId = '';
 let splitTermEntry = null;
 let hostStatsTimer = null;
+let tabbarSignature = '';
 
 function apiPrefix() {
   return panelMode && activeServer ? 'api/s/' + encodeURIComponent(activeServer) + '/' : 'api/';
@@ -147,6 +148,7 @@ function renderFleetSidebar() {
 
 async function switchServer(host) {
   if (!panelMode || !host || host === activeServer) return;
+  if (typeof setDrawer === 'function') setDrawer(false);
   activeServer = host;
   save('activeServer', host);
   renderFleetSidebar();
@@ -163,6 +165,7 @@ async function switchServer(host) {
   sidebarSignature = '';
   boardSignature = '';
   grantsSignature = '';
+  tabbarSignature = '';
   filesPath = '~';
 
   try {
@@ -238,10 +241,22 @@ function renderWorkspaceTabbar() {
   syncOpenTabs();
   if (appMode !== 'terminal' || sessions.length === 0) {
     bar.hidden = true;
+    tabbarSignature = '';
     return;
   }
   bar.hidden = false;
   const list = openTabs.length ? openTabs : sessions.slice(0, 8).map(s => s.id);
+  const sig = JSON.stringify([
+    active,
+    splitSessionId,
+    list.map(id => {
+      const s = sessions.find(x => x.id === id);
+      return s ? [id, title(s), status(s)] : null;
+    })
+  ]);
+  if (sig === tabbarSignature) return;
+  tabbarSignature = sig;
+  const keepScroll = bar.scrollLeft;
   const nodes = list.map(id => {
     const s = sessions.find(x => x.id === id);
     if (!s) return null;
@@ -285,6 +300,7 @@ function renderWorkspaceTabbar() {
 
   const spacer = el('div', { className: 'ws-tab-spacer' });
   bar.replaceChildren(...nodes, addBtn, spacer, splitBtn, cmdBtn);
+  bar.scrollLeft = keepScroll;
 }
 
 function closeSplitPane() {
@@ -299,13 +315,17 @@ function closeSplitPane() {
   splitSessionId = '';
   if (slot) slot.hidden = true;
   $('terminal-view')?.classList.remove('is-split');
-  if (typeof syncSize === 'function') setTimeout(() => syncSize(true), 40);
+  if (typeof scheduleSize === 'function') setTimeout(() => scheduleSize(true), 40);
 }
 
 function toggleSplitPane() {
   if (splitSessionId) {
     closeSplitPane();
     renderWorkspaceTabbar();
+    return;
+  }
+  if (!matchMedia('(min-width: 900px)').matches) {
+    notice('Split view is available on wider screens');
     return;
   }
   const other = sessions.find(s => s.id !== active);
@@ -324,8 +344,15 @@ function toggleSplitPane() {
   $('terminal-view')?.classList.add('is-split');
   if (!entry.socket || entry.socket.readyState === WebSocket.CLOSED) connectEntry(entry);
   renderWorkspaceTabbar();
-  if (typeof syncSize === 'function') setTimeout(() => syncSize(true), 60);
+  if (typeof scheduleSize === 'function') setTimeout(() => scheduleSize(true), 60);
 }
+
+matchMedia('(min-width: 900px)').addEventListener?.('change', e => {
+  if (!e.matches && splitSessionId) {
+    closeSplitPane();
+    renderWorkspaceTabbar();
+  }
+});
 
 // =====================================================================
 // Quick Command Palette (Ctrl+K / Cmd+K)

@@ -975,6 +975,33 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 			}
 		}
 	}
+	flushReplies := func() error {
+		for {
+			select {
+			case nonce := <-replies:
+				conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+				if err := conn.WriteJSON(map[string]string{"type": "pong", "text": nonce}); err != nil {
+					return err
+				}
+			default:
+				return nil
+			}
+		}
+	}
+	sendKeepalive := func() error {
+		gr, ok := grantAllowed()
+		if !ok {
+			return errors.New("grant inactive")
+		}
+		armExpire(gr)
+		if mobile {
+			conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+			if err := conn.WriteJSON(map[string]string{"type": "ping"}); err != nil {
+				return err
+			}
+		}
+		return conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(15*time.Second))
+	}
 	first := true
 	fast := desktop || r.URL.Query().Get("fps") == "60"
 	interval := 40 * time.Millisecond
@@ -984,6 +1011,16 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	for {
 		if !s.visible(p, vScope) {
 			return
+		}
+		if flushReplies() != nil {
+			return
+		}
+		select {
+		case <-ticker.C:
+			if sendKeepalive() != nil {
+				return
+			}
+		default:
 		}
 		f, next, change := p.screenFrame(seq, first, screen)
 		first = false
@@ -1025,18 +1062,7 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 				}
 				armExpire(gr)
 			case <-ticker.C:
-				gr, ok := grantAllowed()
-				if !ok {
-					return
-				}
-				armExpire(gr)
-				if mobile {
-					conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-					if conn.WriteJSON(map[string]string{"type": "ping"}) != nil {
-						return
-					}
-				}
-				if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(15*time.Second)) != nil {
+				if sendKeepalive() != nil {
 					return
 				}
 			}
@@ -1047,24 +1073,39 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 		}
 		if delay > 0 {
 			timer := time.NewTimer(delay)
-			select {
-			case <-timer.C:
-			case <-retire:
-				timer.Stop()
-				return
-			case <-grantRetire:
-				timer.Stop()
-				return
-			case <-expireCh:
-				timer.Stop()
-				gr, ok := grantAllowed()
-				if !ok {
+		waitDelay:
+			for {
+				select {
+				case <-timer.C:
+					break waitDelay
+				case nonce := <-replies:
+					conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+					if conn.WriteJSON(map[string]string{"type": "pong", "text": nonce}) != nil {
+						timer.Stop()
+						return
+					}
+				case <-ticker.C:
+					if sendKeepalive() != nil {
+						timer.Stop()
+						return
+					}
+				case <-retire:
+					timer.Stop()
+					return
+				case <-grantRetire:
+					timer.Stop()
+					return
+				case <-expireCh:
+					gr, ok := grantAllowed()
+					if !ok {
+						timer.Stop()
+						return
+					}
+					armExpire(gr)
+				case <-ctx.Done():
+					timer.Stop()
 					return
 				}
-				armExpire(gr)
-			case <-ctx.Done():
-				timer.Stop()
-				return
 			}
 		}
 		drainAcks()

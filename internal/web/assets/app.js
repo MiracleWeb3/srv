@@ -11,12 +11,14 @@ const termPool = new Map(); // id -> { id, revision, term, container, socket, li
 
 let sessions = [], catalog, active = '', socket = null, term = null, toastTimer, wakeLock, refreshSeq = 0;
 let awaitingSession = true;
-let appMode = 'terminal'; // 'terminal' | 'grid' | 'access'
+let appMode = 'terminal'; // 'terminal' | 'grid' | 'files' | 'access'
 let board = false, boardSignature = '', sidebarSignature = '', folderRequest = 0;
 let launchCatalog, teamLaunch = false, launchWorker = '';
 let view = prefs('view', 'terminal'), linkReady = false, historyLines = [];
 let recentStatus = new Map();
-let liveEnded = false, sheetKind = '', rowSignature = '', touching = false;
+let liveEnded = false, sheetKind = '', rowSignature = '';
+let authReloading = false, drawerOpen = false, backArmed = false, inPopState = false;
+let pendingSessionId = '', pendingSessionUntil = 0, gridPreviewTimer = null;
 
 // Real-time /api/events WebSocket state
 let eventsSocket = null, eventsConnected = false, eventsRetry = null, eventsBackoff = 500;
@@ -56,7 +58,7 @@ async function apiReq(method, route, body, headers = {}, signal) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(new URL(apiPrefix() + route, base), options);
-  if (response.status === 401) { location.reload(); throw Error('Sign in again'); }
+  if (response.status === 401) { if (!authReloading) { authReloading = true; location.reload(); } throw Error('Sign in again'); }
   if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Request unavailable'), { status: response.status });
   if (response.status !== 204) {
     const txt = await response.text();
@@ -69,7 +71,7 @@ async function api(route, body, png = false, headers = {}, signal) {
     ? {}
     : { method: 'POST', headers: { 'Content-Type': png ? (body?.type || 'image/png') : 'application/json', ...headers }, signal, body: png ? body : JSON.stringify(body) };
   const response = await fetch(new URL(apiPrefix() + route, base), options);
-  if (response.status === 401) { location.reload(); throw Error('Sign in again'); }
+  if (response.status === 401) { if (!authReloading) { authReloading = true; location.reload(); } throw Error('Sign in again'); }
   if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Session unavailable'), { status: response.status });
   if (response.status !== 204) return response.json();
 }
@@ -182,6 +184,17 @@ function applySessions(rawRows) {
       return s;
     });
 
+  if (pendingSessionId) {
+    if (rows.some(s => s.id === pendingSessionId)) {
+      pendingSessionId = '';
+    } else if (Date.now() < pendingSessionUntil) {
+      const pending = prevById.get(pendingSessionId);
+      if (pending) rows.push(pending);
+    } else {
+      pendingSessionId = '';
+    }
+  }
+
   const previous = current();
   const nextStatus = new Map(rows.map(s => [s.id, status(s)]));
   if (prefs('vibrate', false) && rows.some(s => recentStatus.get(s.id) === 'Running' && nextStatus.get(s.id) === 'Ready')) {
@@ -248,7 +261,7 @@ function connectEvents() {
   clearTimeout(eventsRetry);
   let ws;
   try {
-    ws = new WebSocket(wsURL('api/events'));
+    ws = new WebSocket(wsURL('api/events?preview=0'));
   } catch {
     scheduleEventsRetry();
     return;
@@ -289,18 +302,63 @@ function scheduleEventsRetry() {
 }
 
 // =====================================================================
+// Mobile Navigation Drawer & Browser Back Support
+// =====================================================================
+function armMobileBack() {
+  if (inPopState || backArmed || matchMedia('(min-width: 900px)').matches) return;
+  try {
+    history.pushState({ srvBack: true }, '');
+    backArmed = true;
+  } catch {}
+}
+
+function setDrawer(open) {
+  drawerOpen = !!open && !matchMedia('(min-width: 900px)').matches;
+  document.body.classList.toggle('drawer-open', drawerOpen);
+  const bd = $('drawer-backdrop');
+  if (bd) bd.hidden = !drawerOpen;
+  $('drawer-toggle')?.setAttribute('aria-expanded', String(drawerOpen));
+  if (drawerOpen) armMobileBack();
+}
+
+window.addEventListener('popstate', () => {
+  backArmed = false;
+  inPopState = true;
+  try {
+    if (dialog.open) {
+      dialog.close();
+    } else if (drawerOpen) {
+      setDrawer(false);
+    } else if (appMode !== 'terminal') {
+      setMode('terminal');
+    }
+  } finally {
+    inPopState = false;
+  }
+  if (dialog.open || drawerOpen || appMode !== 'terminal') armMobileBack();
+});
+
+matchMedia('(min-width: 900px)').addEventListener?.('change', e => {
+  if (e.matches && drawerOpen) setDrawer(false);
+});
+
+// =====================================================================
 // Unified View Modes ('terminal' | 'grid' | 'files' | 'access')
 // =====================================================================
 function setMode(nextMode) {
   if (nextMode === 'access' && !isOwner() && !panelMode) nextMode = 'terminal';
+  setDrawer(false);
   appMode = nextMode;
   board = nextMode === 'grid';
   boardSignature = '';
+  clearInterval(gridPreviewTimer);
+  gridPreviewTimer = null;
 
   $('nav-terminal')?.setAttribute('aria-pressed', String(nextMode === 'terminal'));
   $('nav-grid')?.setAttribute('aria-pressed', String(nextMode === 'grid'));
   $('nav-files')?.setAttribute('aria-pressed', String(nextMode === 'files'));
   $('nav-access')?.setAttribute('aria-pressed', String(nextMode === 'access'));
+  $('files-toggle')?.setAttribute('aria-pressed', String(nextMode === 'files'));
   $('grid-toggle').setAttribute('aria-pressed', String(nextMode === 'grid'));
   $('access-toggle')?.setAttribute('aria-pressed', String(nextMode === 'access'));
 
@@ -314,10 +372,14 @@ function setMode(nextMode) {
   if (nextMode !== 'terminal') {
     setPad(false);
     if (dialog.open) dialog.close();
+    armMobileBack();
   }
   if (nextMode === 'grid') {
     renderBoard();
     refresh().catch(e => notice(e.message));
+    gridPreviewTimer = setInterval(() => {
+      if (!document.hidden && appMode === 'grid') refresh().catch(() => {});
+    }, 3000);
   } else if (nextMode === 'files') {
     if (typeof renderFilesView === 'function') renderFilesView();
   } else if (nextMode === 'access') {
@@ -369,21 +431,27 @@ function renderBoard() {
   grid.scrollTop = keep;
 }
 
+$('drawer-toggle').onclick = () => setDrawer(!drawerOpen);
+$('drawer-backdrop').onclick = () => setDrawer(false);
+$('sb-close').onclick = () => setDrawer(false);
+$('files-toggle').onclick = () => setMode(appMode === 'files' ? 'terminal' : 'files');
 $('grid-toggle').onclick = () => setMode(appMode === 'grid' ? 'terminal' : 'grid');
 $('access-toggle').onclick = () => setMode(appMode === 'access' ? 'terminal' : 'access');
 $('nav-terminal').onclick = () => setMode('terminal');
 $('nav-grid').onclick = () => setMode('grid');
 $('nav-files').onclick = () => setMode('files');
 $('nav-access').onclick = () => setMode('access');
-$('sb-new-session').onclick = () => newSession(false);
-$('sb-settings').onclick = settings;
+$('sb-new-session').onclick = () => { setDrawer(false); newSession(false); };
+$('sb-palette').onclick = () => { setDrawer(false); openCommandPalette(); };
+$('sb-settings').onclick = () => { setDrawer(false); settings(); };
 
 // =====================================================================
-// Desktop Sidebar Session Tree (Personal + Team grouped by worker)
+// Desktop & Mobile Drawer Session Tree (Personal + Team grouped by worker)
 // =====================================================================
 function makeSidebarItem(s) {
   const st = status(s);
   const item = button('', () => {
+    setDrawer(false);
     if (appMode !== 'terminal') setMode('terminal');
     select(s.id);
   });
@@ -410,14 +478,24 @@ function makeSidebarItem(s) {
   const meta = document.createElement('div');
   meta.className = 'sb-item-meta';
   if (!s.read_only) {
+    const actRow = document.createElement('div');
+    actRow.className = 'sb-item-actions';
     const ren = document.createElement('span');
     ren.className = 'sb-item-rename';
     ren.textContent = '✎';
     ren.title = 'Rename session';
     ren.setAttribute('role', 'button');
     ren.setAttribute('aria-label', 'Rename session');
-    ren.onclick = e => { e.stopPropagation(); renameSessionModal(s); };
-    meta.append(ren);
+    ren.onclick = e => { e.stopPropagation(); setDrawer(false); renameSessionModal(s); };
+    const cls = document.createElement('span');
+    cls.className = 'sb-item-rename sb-item-close';
+    cls.textContent = '×';
+    cls.title = 'Close session';
+    cls.setAttribute('role', 'button');
+    cls.setAttribute('aria-label', 'Close session');
+    cls.onclick = e => { e.stopPropagation(); setDrawer(false); confirmAction('close', s); };
+    actRow.append(ren, cls);
+    meta.append(actRow);
   }
   if (s.waiting) {
     const w = document.createElement('span');
@@ -649,15 +727,19 @@ function setView(value, remember = true) {
   $('mode-reader').setAttribute('aria-pressed', String(value === 'reader'));
   $('hdr-mode-terminal')?.setAttribute('aria-pressed', String(value === 'terminal'));
   $('hdr-mode-reader')?.setAttribute('aria-pressed', String(value === 'reader'));
+  $('sb-mode-terminal')?.setAttribute('aria-pressed', String(value === 'terminal'));
+  $('sb-mode-reader')?.setAttribute('aria-pressed', String(value === 'reader'));
   if (appMode === 'terminal' && active) {
     if (value === 'reader') scheduleReader();
-    else scheduleSize();
+    else scheduleSize(remember);
   }
 }
 $('mode-reader').onclick = () => { setView('reader'); dialog.close(); };
 $('mode-terminal').onclick = () => { setView('terminal'); dialog.close(); };
 $('hdr-mode-reader').onclick = () => setView('reader');
 $('hdr-mode-terminal').onclick = () => setView('terminal');
+$('sb-mode-reader').onclick = () => { setDrawer(false); if (appMode !== 'terminal') setMode('terminal'); setView('reader'); };
+$('sb-mode-terminal').onclick = () => { setDrawer(false); if (appMode !== 'terminal') setMode('terminal'); setView('terminal'); };
 
 function createPoolEntry(id) {
   const s = sessions.find(x => x.id === id);
@@ -672,7 +754,7 @@ function createPoolEntry(id) {
     fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
     fontSize: font,
     minimumContrastRatio: 4.5,
-    scrollback: 2500,
+    scrollback: matchMedia('(pointer:coarse)').matches ? 800 : 2500,
     theme: {
       background: '#1F1F1F',
       foreground: '#F0F2F5',
@@ -752,7 +834,6 @@ function select(id, force = false) {
   awaitingSession = false;
   cancelPadTap();
   clearPress();
-  touching = false;
 
   // Park previously active terminal container cleanly (NO dispose, NO reconnect!)
   if (active && active !== id) {
@@ -864,7 +945,7 @@ function writeEntryFrame(entry, f) {
 
 function flushSelection() {
   const entry = termPool.get(active);
-  if (!entry || !term || touching || nativeSelectionIn($('terminal'))) return;
+  if (!entry || !term || pressOrigin || nativeSelectionIn($('terminal'))) return;
   if (entry.needSnapshot) {
     entry.needSnapshot = false;
     entry.deferred = [];
@@ -902,14 +983,16 @@ function clearPress() { clearTimeout(longPress); pressOrigin = null; }
 $('terminal').addEventListener('pointerdown', e => {
   if (e.pointerType !== 'touch') return;
   clearPress();
-  touching = true;
   selectedByTimer = false;
   if (!e.isPrimary) return;
   pressOrigin = { x: e.clientX, y: e.clientY };
   longPress = setTimeout(() => { selectedByTimer = selectWordAt(e.clientX, e.clientY); }, 580);
 });
 $('terminal').addEventListener('pointermove', e => {
-  if (pressOrigin && Math.hypot(e.clientX - pressOrigin.x, e.clientY - pressOrigin.y) > 9) clearPress();
+  if (pressOrigin && Math.hypot(e.clientX - pressOrigin.x, e.clientY - pressOrigin.y) > 9) {
+    clearPress();
+    flushSelection();
+  }
 });
 $('terminal').addEventListener('touchend', e => {
   if (selectedByTimer && e.cancelable) e.preventDefault();
@@ -917,10 +1000,9 @@ $('terminal').addEventListener('touchend', e => {
 }, { passive: false });
 for (const name of ['pointerup', 'pointercancel']) {
   document.addEventListener(name, () => {
-    if (!touching) return;
+    if (!pressOrigin) return;
     clearPress();
-    touching = false;
-    setTimeout(flushSelection, 180);
+    setTimeout(flushSelection, 140);
   });
 }
 $('terminal').addEventListener('mousedown', e => {
@@ -965,11 +1047,11 @@ function connectEntry(entry) {
     entry.probeAt = performance.now();
     entry.waitingNonce = crypto.randomUUID();
     ws.send(JSON.stringify({ type: 'ping', text: entry.waitingNonce }));
-    timeout(5000);
+    timeout(entry.linkReady ? 6000 : 10000);
   }
   entry.probe = probe;
 
-  timeout(5000);
+  timeout(10000);
   ws.onopen = () => { if (ws === entry.socket) probe(); };
   ws.onmessage = e => {
     if (ws !== entry.socket || !termPool.has(entry.id)) return;
@@ -977,6 +1059,7 @@ function connectEntry(entry) {
     if (f.type === 'ping') { if (entry.id === active && !entry.waitingNonce) probe(); return; }
     if (f.type === 'pong') {
       if (f.text !== entry.waitingNonce) return;
+      const wasReady = entry.linkReady;
       entry.waitingNonce = '';
       entry.linkReady = true;
       entry.backoff = 250;
@@ -991,15 +1074,15 @@ function connectEntry(entry) {
           $('latency').hidden = false;
         }
         drainQueue();
-        scheduleSize();
+        if (!wasReady) scheduleSize(true);
       }
       return;
     }
 
-    if (entry.id === active && (touching || nativeSelectionIn($('terminal')))) {
+    if (entry.id === active && (pressOrigin || nativeSelectionIn($('terminal')))) {
       if (!entry.needSnapshot) {
         entry.deferredSize += f.data.length;
-        if (entry.deferredSize <= 512 * 1024) entry.deferred.push(f);
+        if (entry.deferredSize <= 1024 * 1024) entry.deferred.push(f);
         else { entry.deferred = []; entry.needSnapshot = true; }
       }
     } else {
@@ -1045,9 +1128,7 @@ function resume() {
     if (!entry.socket || entry.socket.readyState !== WebSocket.OPEN) {
       connectEntry(entry);
     } else if (!entry.waitingNonce) {
-      entry.probeAt = performance.now();
-      entry.waitingNonce = crypto.randomUUID();
-      try { entry.socket.send(JSON.stringify({ type: 'ping', text: entry.waitingNonce })); }
+      try { entry.probe?.(); }
       catch { connectEntry(entry); }
     }
   }
@@ -1097,26 +1178,50 @@ function pane(label, items, kind = '', mode = '') {
   $('sheet-title').textContent = label;
   content.replaceChildren(...items);
   content.scrollTop = 0;
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    dialog.showModal();
+    armMobileBack();
+  }
 }
 
 function fillSessionSheet() {
   const signature = JSON.stringify(sessions.map(s => [s.id, s.worker || '', s.id === active, title(s), status(s), uptime(s), s.shared, s.read_only]));
   if (signature === rowSignature) return;
   rowSignature = signature;
+  const keepScroll = content.scrollTop;
   const items = sessions.map(s => {
     const row = button('', () => { if (appMode !== 'terminal') setMode('terminal'); select(s.id); dialog.close(); });
     row.className = 'session-row';
     row.dataset.id = s.id;
     row.setAttribute('aria-current', String(s.id === active));
     const dot = document.createElement('i'), label = document.createElement('span'), name = document.createElement('strong');
-    const detail = document.createElement('small'), tag = document.createElement('small');
+    const detail = document.createElement('small'), side = document.createElement('div'), tag = document.createElement('small');
     dot.className = dotClass(status(s));
     name.textContent = (s.worker ? '[' + s.worker + '] ' : '') + title(s);
     tag.textContent = status(s) + ' · ' + uptime(s);
     detail.textContent = s.dir + ' · ' + (s.shared ? 'Shared with team' : 'Personal');
     label.append(name, detail);
-    row.append(dot, label, tag);
+    side.className = 'session-row-side';
+    side.append(tag);
+    if (!s.read_only) {
+      const btns = document.createElement('div');
+      btns.className = 'session-row-actions';
+      const ren = document.createElement('span');
+      ren.className = 'session-row-act';
+      ren.textContent = '✎';
+      ren.setAttribute('role', 'button');
+      ren.setAttribute('aria-label', 'Rename ' + title(s));
+      ren.onclick = e => { e.stopPropagation(); renameSessionModal(s); };
+      const cls = document.createElement('span');
+      cls.className = 'session-row-act danger';
+      cls.textContent = '×';
+      cls.setAttribute('role', 'button');
+      cls.setAttribute('aria-label', 'Close ' + title(s));
+      cls.onclick = e => { e.stopPropagation(); confirmAction('close', s); };
+      btns.append(ren, cls);
+      side.append(btns);
+    }
+    row.append(dot, label, side);
     return row;
   });
   const add = button('+ Launch Agent', () => newSession(false));
@@ -1124,6 +1229,7 @@ function fillSessionSheet() {
   items.push(add);
   const focused = content.contains(document.activeElement) ? document.activeElement.dataset.id : null;
   content.replaceChildren(...items);
+  content.scrollTop = keepScroll;
   if (focused) items.find(b => b.dataset.id === focused)?.focus({ preventScroll: true });
 }
 
@@ -1280,6 +1386,8 @@ async function startSession(host, dir, id, name = '') {
     save('agent:' + key, id);
     save('recent:' + key, [dir, ...prefs('recent:' + key, []).filter(p => p !== dir)].slice(0, 8));
     ++refreshSeq;
+    pendingSessionId = s.id;
+    pendingSessionUntil = Date.now() + 4500;
     sessions.push(s);
     if (appMode !== 'terminal') setMode('terminal');
     select(s.id);
@@ -1341,18 +1449,20 @@ function copyOutput(selection) {
   copyText(text).catch(() => notice('Browser denied clipboard access'));
 }
 
-function confirmAction(op) {
-  const s = current();
+function confirmAction(op, targetSession = current()) {
+  const s = targetSession;
   if (!s) return;
   const label = op === 'close' ? 'Close' : op === 'shell' ? 'Drop to Shell' : 'Restart';
+  const confirmBtn = button(label, async () => {
+    const created = await api(target(op, s.id), {});
+    dialog.close();
+    if (op === 'close') disposePoolEntry(s.id);
+    await refresh();
+    if (created && active !== created.id) select(created.id);
+  });
+  if (op === 'close') confirmBtn.className = 'danger';
   pane(label + ' ' + title(s) + '?', [
-    button(label, async () => {
-      const created = await api(target(op, s.id), {});
-      dialog.close();
-      if (op === 'close') disposePoolEntry(s.id);
-      await refresh();
-      if (created && active !== created.id) select(created.id);
-    }),
+    confirmBtn,
     button('Cancel', () => dialog.close())
   ]);
 }
@@ -1368,8 +1478,15 @@ function settings() {
 
   const items = [row, wake, buzz, button('Quick Prompts…', editSnippets)];
 
+  if (typeof openCommandPalette === 'function') {
+    items.unshift(button('⌘K Command Palette', () => { dialog.close(); openCommandPalette(); }));
+  }
+  items.unshift(button('Files Manager', () => { dialog.close(); setMode('files'); }));
   if (isOwner()) {
     items.unshift(button('Access Control', () => { dialog.close(); setMode('access'); }));
+  }
+  if (panelMode) {
+    items.unshift(button('Switch Server (' + (activeServer || 'local') + ')', () => { dialog.close(); setDrawer(true); }));
   }
 
   const s = current();
@@ -1428,16 +1545,18 @@ async function init() {
   }
   if (owner) fetchGrants().catch(() => {});
 
-  // On desktop (>= 900px), auto-select the most recent session immediately instead of popping a sheet
+  // Restore the most recent live session immediately on both desktop and mobile
+  // so browser reloads never drop the user back into a blank modal screen.
+  awaitingSession = false;
   if (sessions.length) {
-    if (matchMedia('(min-width: 900px)').matches) {
-      select(sessions.find(s => s.id === prefs('last', ''))?.id || sessions[0].id);
-    } else {
-      showSessions();
-    }
+    select(sessions.find(s => s.id === prefs('last', ''))?.id || sessions[0].id);
   } else {
     $('empty').hidden = false;
   }
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && drawerOpen) setDrawer(false);
+  });
 
   if (activeServer !== 'local-pc') connectEvents();
   if (typeof startHostStatsPolling === 'function') startHostStatsPolling();

@@ -5,7 +5,7 @@
 
 let filesPath = '~';
 let filesShowHidden = false;
-let filesLoading = false;
+let filesReqSeq = 0;
 
 function formatFileSize(bytes) {
   if (bytes == null || bytes < 0) return '';
@@ -102,37 +102,184 @@ function openDirPickerModal(initialPath, onPick, onCancel) {
   load(curPath);
 }
 
-async function openFilePreviewModal(filePath, fileName) {
+function joinFilePath(dir, name) {
+  return (dir === '/' ? '' : dir.replace(/\/$/, '')) + '/' + name;
+}
+
+async function openFilePreviewModal(filePath, fileName, startEditing = false) {
   try {
     const res = await apiReq('GET', 'files/preview?' + new URLSearchParams({ path: filePath }));
-    const pre = el('pre', { className: 'file-preview-code', text: res.binary ? '(Binary file — use Download)' : (res.content || '(Empty file)') });
     const meta = el('div', { className: 'form-hint', text: `${res.path} · ${formatFileSize(res.size)}${res.truncated ? ' (showing first 256 KB)' : ''}` });
+    const pre = el('pre', { className: 'file-preview-code', text: res.binary ? '(Binary file — use Download)' : (res.content || '(Empty file)') });
+    const editor = el('textarea', {
+      className: 'file-editor-area',
+      rows: 14,
+      spellcheck: 'false',
+      autocapitalize: 'off',
+      autocorrect: 'off',
+      'aria-label': 'File content'
+    });
+    editor.value = res.content || '';
+    editor.hidden = true;
+
     const dl = el('a', {
-      className: 'primary btn-link',
+      className: 'secondary btn-link',
       href: new URL(apiPrefix() + 'files/download?' + new URLSearchParams({ path: filePath }), base).toString(),
       download: fileName || '',
       text: '↓ Download'
     });
     const closeBtn = button('Close', () => dialog.close());
     closeBtn.className = 'secondary';
-    pane(fileName || 'File Preview', [meta, pre, el('div', { className: 'modal-actions' }, closeBtn, dl)], 'file-preview', 'modal');
+
+    const actions = el('div', { className: 'modal-actions' }, closeBtn, dl);
+    if (!res.binary && !res.truncated) {
+      let editing = false;
+      const saveBtn = button('Save', async () => {
+        saveBtn.disabled = true;
+        try {
+          await apiReq('POST', 'files/write?' + new URLSearchParams({ path: filePath }), { content: editor.value });
+          pre.textContent = editor.value || '(Empty file)';
+          notice('Saved: ' + (fileName || filePath));
+          dialog.close();
+          await renderFilesView(filesPath);
+        } catch (err) {
+          saveBtn.disabled = false;
+          notice(err.message || 'Failed to save file');
+        }
+      });
+      saveBtn.className = 'primary';
+      saveBtn.hidden = true;
+
+      const editBtn = button('Edit', () => {
+        editing = !editing;
+        pre.hidden = editing;
+        editor.hidden = !editing;
+        saveBtn.hidden = !editing;
+        editBtn.textContent = editing ? 'Preview' : 'Edit';
+        if (editing) requestAnimationFrame(() => editor.focus());
+      });
+      editBtn.className = 'secondary';
+      actions.append(editBtn, saveBtn);
+      if (startEditing) {
+        editing = true;
+        pre.hidden = true;
+        editor.hidden = false;
+        saveBtn.hidden = false;
+        editBtn.textContent = 'Preview';
+      }
+    }
+    pane(fileName || 'File Preview', [meta, pre, editor, actions], 'file-preview', 'modal');
+    if (!editor.hidden) requestAnimationFrame(() => editor.focus());
   } catch (e) {
     notice(e.message || 'Failed to open file');
   }
+}
+
+function promptCreateFile(isDir) {
+  const input = el('input', {
+    type: 'text',
+    placeholder: isDir ? 'new-folder' : 'notes.txt',
+    autocomplete: 'off',
+    autocapitalize: 'off',
+    autocorrect: 'off',
+    spellcheck: 'false',
+    'aria-label': isDir ? 'Folder name' : 'File name'
+  });
+  const form = el('form', { className: 'modal-form' });
+  const hint = el('p', { className: 'form-hint', text: `Create in ${filesPath}` });
+  const cancelBtn = button('Cancel', () => dialog.close());
+  cancelBtn.className = 'secondary';
+  const createBtn = el('button', { type: 'submit', className: 'primary', text: isDir ? 'Create Folder' : 'Create File' });
+  form.append(hint, input, el('div', { className: 'modal-actions' }, cancelBtn, createBtn));
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const name = input.value.trim();
+    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) {
+      notice('Enter a valid name without slashes');
+      return;
+    }
+    createBtn.disabled = true;
+    const full = joinFilePath(filesPath, name);
+    try {
+      if (isDir) {
+        await apiReq('POST', 'files/mkdir', { path: full });
+        dialog.close();
+        notice('Created folder: ' + name);
+        await renderFilesView(filesPath);
+      } else {
+        await apiReq('POST', 'files/write?' + new URLSearchParams({ path: full }), { content: '' });
+        dialog.close();
+        notice('Created file: ' + name);
+        await renderFilesView(filesPath);
+        await openFilePreviewModal(full, name, true);
+      }
+    } catch (err) {
+      createBtn.disabled = false;
+      notice(err.message || 'Failed to create');
+    }
+  };
+  pane(isDir ? 'New Folder' : 'New File', [form], 'file-create', 'modal');
+  requestAnimationFrame(() => input.focus());
+}
+
+function promptRenameFile(fullPath, entry) {
+  const input = el('input', {
+    type: 'text',
+    autocomplete: 'off',
+    autocapitalize: 'off',
+    autocorrect: 'off',
+    spellcheck: 'false',
+    'aria-label': 'New name'
+  });
+  input.value = entry.name;
+  const form = el('form', { className: 'modal-form' });
+  const hint = el('p', { className: 'form-hint', text: `Rename in ${filesPath}` });
+  const cancelBtn = button('Cancel', () => dialog.close());
+  cancelBtn.className = 'secondary';
+  const saveBtn = el('button', { type: 'submit', className: 'primary', text: 'Rename' });
+  form.append(hint, input, el('div', { className: 'modal-actions' }, cancelBtn, saveBtn));
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const name = input.value.trim();
+    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) {
+      notice('Enter a valid name without slashes');
+      return;
+    }
+    if (name === entry.name) {
+      dialog.close();
+      return;
+    }
+    saveBtn.disabled = true;
+    try {
+      await apiReq('POST', 'files/rename', { from: fullPath, to: joinFilePath(filesPath, name) });
+      dialog.close();
+      notice('Renamed to: ' + name);
+      await renderFilesView(filesPath);
+    } catch (err) {
+      saveBtn.disabled = false;
+      notice(err.message || 'Failed to rename');
+    }
+  };
+  pane('Rename ' + (entry.is_dir ? 'Folder' : 'File'), [form], 'file-rename', 'modal');
+  requestAnimationFrame(() => { input.focus(); input.select(); });
 }
 
 function confirmDeleteFile(fullPath, entry) {
   const kind = entry.is_dir ? 'folder' : 'file';
   const desc = el('p', {
     className: 'form-hint',
-    text: `Permanently delete ${kind} "${entry.name}" from ${filesPath}? This cannot be undone.`
+    text: entry.is_dir
+      ? `Permanently delete folder "${entry.name}" and all of its contents from ${filesPath}? This cannot be undone.`
+      : `Permanently delete file "${entry.name}" from ${filesPath}? This cannot be undone.`
   });
   const cancelBtn = button('Cancel', () => dialog.close());
   cancelBtn.className = 'secondary';
   const delBtn = button('Delete', async () => {
     delBtn.disabled = true;
     try {
-      await apiReq('DELETE', 'files?' + new URLSearchParams({ path: fullPath }));
+      const params = new URLSearchParams({ path: fullPath });
+      if (entry.is_dir) params.set('recursive', '1');
+      await apiReq('DELETE', 'files?' + params.toString());
       dialog.close();
       notice('Deleted: ' + entry.name);
       await renderFilesView(filesPath);
@@ -163,14 +310,16 @@ async function uploadFilesToDir(dirPath, fileList) {
 async function renderFilesView(pathArg) {
   const root = $('files-view');
   if (!root) return;
+  const sameDir = pathArg === undefined || pathArg === filesPath;
+  const keepScroll = sameDir ? root.scrollTop : 0;
   if (pathArg !== undefined) filesPath = pathArg;
-  if (filesLoading) return;
-  filesLoading = true;
+  const seq = ++filesReqSeq;
 
   try {
     const q = new URLSearchParams({ path: filesPath });
     if (filesShowHidden) q.set('hidden', '1');
     const data = await apiReq('GET', 'files?' + q.toString());
+    if (seq !== filesReqSeq) return;
     filesPath = data.path || filesPath;
 
     const wrap = el('div', { className: 'files-wrap' });
@@ -178,6 +327,12 @@ async function renderFilesView(pathArg) {
     const upBtn = button('↑ Up', () => renderFilesView(data.parent || '/'));
     upBtn.className = 'secondary';
     upBtn.disabled = !data.parent || data.parent === filesPath;
+
+    const newFileBtn = button('+ File', () => promptCreateFile(false));
+    newFileBtn.className = 'secondary';
+
+    const newFolderBtn = button('+ Folder', () => promptCreateFile(true));
+    newFolderBtn.className = 'secondary';
 
     const hiddenBtn = button(filesShowHidden ? '• Hidden: on' : '• Hidden: off', () => {
       filesShowHidden = !filesShowHidden;
@@ -192,7 +347,7 @@ async function renderFilesView(pathArg) {
     const uploadBtn = button('↑ Upload', () => fileInput.click());
     uploadBtn.className = 'secondary';
 
-    const launchBtn = button('▶ Launch Agent Here', () => {
+    const launchBtn = button('▶ Agent Here', () => {
       launchCatalog = catalog;
       launchWorker = '';
       teamLaunch = false;
@@ -210,7 +365,7 @@ async function renderFilesView(pathArg) {
         el('h1', { text: 'Files' + (activeServer ? ' · ' + activeServer : '') }),
         el('code', { className: 'files-path', text: filesPath })
       ),
-      el('div', { className: 'access-header-actions' }, upBtn, hiddenBtn, uploadBtn, launchBtn, refreshBtn, fileInput)
+      el('div', { className: 'access-header-actions' }, upBtn, newFileBtn, newFolderBtn, hiddenBtn, uploadBtn, launchBtn, refreshBtn, fileInput)
     );
     wrap.append(head);
 
@@ -233,7 +388,7 @@ async function renderFilesView(pathArg) {
       table.append(el('div', { className: 'sb-empty-hint', text: 'Folder is empty' }));
     } else {
       for (const entry of entries) {
-        const full = (filesPath === '/' ? '' : filesPath.replace(/\/$/, '')) + '/' + entry.name;
+        const full = joinFilePath(filesPath, entry.name);
         const row = el('div', { className: 'file-row' });
         const mainBtn = button(entry.is_dir ? entry.name + '/' : entry.name, () => {
           if (entry.is_dir) return renderFilesView(full);
@@ -242,6 +397,11 @@ async function renderFilesView(pathArg) {
         mainBtn.className = 'file-row-name' + (entry.is_dir ? ' is-dir' : '');
         const meta = el('span', { className: 'file-row-meta', text: (entry.is_dir ? 'dir' : formatFileSize(entry.size)) + ' · ' + (entry.mode || '') });
         const acts = el('div', { className: 'file-row-actions' });
+        const ren = button('✎', () => promptRenameFile(full, entry));
+        ren.className = 'wc-btn';
+        ren.title = 'Rename';
+        ren.setAttribute('aria-label', 'Rename ' + entry.name);
+        acts.append(ren);
         if (!entry.is_dir) {
           const dl = el('a', {
             className: 'wc-btn',
@@ -264,12 +424,12 @@ async function renderFilesView(pathArg) {
     }
     wrap.append(table);
     root.replaceChildren(wrap);
+    root.scrollTop = keepScroll;
   } catch (e) {
+    if (seq !== filesReqSeq) return;
     root.replaceChildren(el('div', { className: 'access-empty' },
       el('h2', { text: 'File manager unavailable' }),
       el('p', { text: e.message || 'Update the srv binary on the server or select an HTTPS node.' })
     ));
-  } finally {
-    filesLoading = false;
   }
 }

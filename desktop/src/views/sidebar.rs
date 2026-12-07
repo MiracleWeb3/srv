@@ -68,6 +68,7 @@ pub enum SidebarAction {
     ToggleTreeHidden,
     OpenFile(String, bool),
     OpenFileInWindow(String),
+    DeleteFile(String, bool),
     InsertPath(String),
     DropFiles(Vec<PathBuf>, String),
     // Right-click (context menu) triggers
@@ -1014,6 +1015,7 @@ fn render_tree_row(
     let act_hov = on_action.clone();
     let act_win = on_action.clone();
     let act_ins = on_action.clone();
+    let act_del = on_action.clone();
     let act_root = on_action;
 
     let row_ctx = row.clone();
@@ -1026,6 +1028,7 @@ fn render_tree_row(
     };
     let path_win = row.path.clone();
     let path_ins = row.path.clone();
+    let path_del = row.path.clone();
     let path_root = row.path.clone();
     let is_dir = row.is_dir;
 
@@ -1142,8 +1145,13 @@ fn render_tree_row(
                 })
                 .child(SharedString::from(row.name)),
         )
-        // Focused inline row hover actions (2 actions max; Rename/Download/Delete live safely in right-click menu)
+        // Inline row hover actions (open/root, insert path, and confirmed delete)
         .when_some(hover_entering, |row_el, seq| {
+            let del_tip = if row.is_dir {
+                "Delete Folder"
+            } else {
+                "Delete File"
+            };
             row_el.child(
                 div()
                     .absolute()
@@ -1191,6 +1199,25 @@ fn render_tree_row(
                             act_ins(SidebarAction::InsertPath(path_ins.clone()), w, cx);
                         },
                     ))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("ft-del-{idx}")))
+                            .w(theme::s(22.0))
+                            .h(theme::s(22.0))
+                            .rounded(theme::s(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme::danger_tint()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip(del_tip, None))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                act_del(SidebarAction::DeleteFile(path_del.clone(), is_dir), w, cx);
+                            })
+                            .child(icons::icon(icons::TRASH, 12.5, theme::danger())),
+                    )
                     .with_animation(
                         SharedString::from(format!("ft-act-in-{idx}-{seq}")),
                         Animation::new(Duration::from_millis(120))

@@ -3,7 +3,9 @@
 package web
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"srv.local/launcher/internal/config"
 )
 
@@ -112,5 +115,50 @@ func TestLocalLoginHome(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(home, "proof"))
 	if err != nil || string(b) != home+"\nfrom-login" {
 		t.Fatalf("wrong HOME, cwd or login profile: %v", err)
+	}
+}
+
+func TestMobileStreamRepliesPongUnderContinuousOutput(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("/bin/bash", "-c", `i=0; while true; do i=$((i+1)); printf 'line-%d\r\n' "$i"; sleep 0.005; done`)
+	cmd.Dir = dir
+	sess, err := spawn(Launch{Host: "local", Dir: dir, Agent: "flood", Cols: 80, Rows: 24}, cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.terminate()
+
+	h := newHub(config.Config{})
+	h.mu.Lock()
+	h.sessions[sess.status().ID] = sess
+	h.mu.Unlock()
+	srv := &server{h: h, failures: map[string]attempt{}, events: newEventHub()}
+	ts := httptest.NewServer(srv.handler(true))
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/sessions/" + sess.status().ID + "/stream?v=2"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial stream: %v", err)
+	}
+	defer conn.Close()
+
+	nonce := "flood-ping-1"
+	if err := conn.WriteJSON(map[string]string{"type": "ping", "text": nonce}); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("failed to receive pong under continuous output: %v", err)
+		}
+		var msg struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(raw, &msg) == nil && msg.Type == "pong" && msg.Text == nonce {
+			return
+		}
 	}
 }

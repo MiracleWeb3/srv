@@ -947,9 +947,15 @@ impl NodeClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn delete_file(&self, path: &str) -> Result<()> {
+    pub async fn delete_file(&self, path: &str, recursive: bool) -> Result<()> {
         let mut url = Url::parse(&self.url("/api/files"))?;
-        url.query_pairs_mut().append_pair("path", path);
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("path", path);
+            if recursive {
+                pairs.append_pair("recursive", "1");
+            }
+        }
         let resp = self
             .http
             .delete(url)

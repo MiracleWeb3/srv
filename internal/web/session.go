@@ -441,17 +441,21 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 			f.History = append(f.History, ansi.Strip(s.lines[from%historyLines]))
 		}
 	} else if first || from < s.count {
-		if first && client != nil && client.desktop && s.count > from {
-			const maxDesktopInitLines = 1200
-			const maxDesktopInitBytes = 192 << 10
-			if s.count-from > maxDesktopInitLines {
-				from = s.count - maxDesktopInitLines
+		if first && client != nil && s.count > from {
+			maxInitLines := uint64(400)
+			maxInitBytes := 64 << 10
+			if client.desktop {
+				maxInitLines = 1200
+				maxInitBytes = 192 << 10
+			}
+			if s.count-from > maxInitLines {
+				from = s.count - maxInitLines
 			}
 			usedBytes := 0
 			trimmedFrom := s.count
 			for i := s.count; i > from; i-- {
 				lineBytes := len(s.lines[(i-1)%historyLines]) + 8
-				if trimmedFrom < s.count && usedBytes+lineBytes > maxDesktopInitBytes {
+				if trimmedFrom < s.count && usedBytes+lineBytes > maxInitBytes {
 					break
 				}
 				usedBytes += lineBytes
@@ -474,13 +478,13 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 		writeAltScreenDiff(&b, client.lines, lines)
 	} else {
 		for row, line := range lines {
-			if client != nil && client.desktop && !repaint && row < len(client.lines) && client.lines[row] == line {
+			if client != nil && !repaint && row < len(client.lines) && client.lines[row] == line {
 				continue
 			}
 			fmt.Fprintf(&b, "\x1b[%d;1H\x1b[2K%s", row+1, line)
 		}
 	}
-	if client != nil && client.desktop {
+	if client != nil {
 		client.lines = lines
 	}
 	p := s.vt.CursorPosition()

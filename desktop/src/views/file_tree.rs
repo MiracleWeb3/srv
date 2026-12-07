@@ -254,6 +254,31 @@ impl FileTreeState {
         }
         crumbs
     }
+
+    pub fn prune_deleted_path(&mut self, path: &str) {
+        let norm = path.trim_end_matches('/');
+        let prefix = if norm.is_empty() {
+            "/".to_string()
+        } else {
+            format!("{norm}/")
+        };
+        let matches = |p: &str| p == norm || p.starts_with(&prefix);
+        if self.selected.as_deref().is_some_and(matches) {
+            self.selected = None;
+        }
+        self.expanded.retain(|p| !matches(p));
+        self.loading.retain(|p| !matches(p));
+        self.children.retain(|p, _| !matches(p));
+        let parent = norm
+            .rsplit_once('/')
+            .map(|(p, _)| if p.is_empty() { "/" } else { p })
+            .unwrap_or(&self.root_path);
+        if let Some(name) = norm.rsplit('/').next().filter(|s| !s.is_empty()) {
+            if let Some(entries) = self.children.get_mut(parent) {
+                entries.retain(|e| e.name != name);
+            }
+        }
+    }
 }
 
 /// Returns `(codicon_svg, tint_color)` matching VS Code's colorful file-type recognition.
@@ -480,5 +505,30 @@ mod tests {
                 "{sample} color under WarmObsidian must not be blue-dominant: {warm_color:?}"
             );
         }
+    }
+
+    #[test]
+    fn prune_deleted_path_clears_selected_and_descendants() {
+        let mut tree = FileTreeState::default();
+        tree.root_path = "/srv".into();
+        tree.children.insert(
+            "/srv".into(),
+            vec![entry("docs", true), entry("keep.txt", false)],
+        );
+        tree.children
+            .insert("/srv/docs".into(), vec![entry("a.md", false)]);
+        tree.expanded.insert("/srv/docs".into());
+        tree.selected = Some("/srv/docs/a.md".into());
+
+        tree.prune_deleted_path("/srv/docs");
+
+        assert_eq!(tree.selected, None);
+        assert!(!tree.expanded.contains("/srv/docs"));
+        assert!(!tree.children.contains_key("/srv/docs"));
+        let root_names: Vec<&str> = tree.children["/srv"]
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(root_names, vec!["keep.txt"]);
     }
 }

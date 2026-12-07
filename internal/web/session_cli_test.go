@@ -209,6 +209,42 @@ func TestDesktopInitialSnapshotCapsPrimaryHistory(t *testing.T) {
 	}
 }
 
+func TestMobileStreamDiffAndSnapshotCap(t *testing.T) {
+	s := &session{
+		info: Info{Launch: Launch{Cols: 80, Rows: 10}},
+		vt:   vt.NewEmulator(80, 10),
+	}
+	for i := range historyLines {
+		s.lines[i] = fmt.Sprintf("hist-%04d-%s", i, strings.Repeat("m", 180))
+	}
+	s.count = historyLines
+	s.vt.WriteString("row1-steady\x1b[2;1Hrow2-before")
+
+	client := &streamScreen{desktop: false}
+	first, seq, _ := s.screenFrame(0, true, client)
+	if !first.Snapshot {
+		t.Fatalf("expected initial mobile snapshot")
+	}
+	if len(first.Data) > 80<<10 {
+		t.Fatalf("mobile initial snapshot too large: %d bytes", len(first.Data))
+	}
+	if !strings.Contains(first.Data, "hist-5999-") || strings.Contains(first.Data, "hist-0000-") {
+		t.Fatalf("expected trimmed recent history on mobile, got len=%d", len(first.Data))
+	}
+
+	s.vt.WriteString("\x1b[2;1Hrow2-after ")
+	next, _, _ := s.screenFrame(seq, false, client)
+	if next.Snapshot {
+		t.Fatalf("expected incremental mobile diff frame, got full snapshot")
+	}
+	if strings.Contains(next.Data, "row1-steady") {
+		t.Fatalf("unchanged row was resent to mobile: %q", next.Data)
+	}
+	if !strings.Contains(next.Data, "row2-after") {
+		t.Fatalf("changed row missing from mobile diff: %q", next.Data)
+	}
+}
+
 func TestDesktopLaunchKeepsArgumentsAndPreparesOMX(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
