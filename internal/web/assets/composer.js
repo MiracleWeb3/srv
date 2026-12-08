@@ -1,339 +1,479 @@
 'use strict';
-const defaultSnippets=['/compact','/clear','Check for errors','git diff'];
-const sending=new Set(), uploading=new Set();
-const wsEncoder=new TextEncoder();
-const fastImageTypes=new Set(['image/png','image/jpeg','image/webp']);
-const attachmentThumbUrls=new Map();
-let live=false,modelMenu=false,lastDraftVal=null;
-let draftSaveTimer=null,draftPendingId='',draftPendingVal='';
-const slashCommands={
-  claude:['/model','/compact','/clear','/resume','/status','/login','/help','/exit'],
-  codex:['/model','/compact','/clear','/resume','/status','/help','/exit'],
-  jcode:['/model','/compact','/clear','/resume','/status','/login','/help','/exit'],
-  opencode:['/models','/compact','/new','/sessions','/connect','/help','/exit']
+
+const defaultSnippets = ['/compact', '/clear', 'Check for errors', 'git status'];
+const sending = new Set();
+const uploading = new Set();
+const wsEncoder = new TextEncoder();
+const fastImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const attachmentThumbUrls = new Map();
+
+let live = false;
+let modelMenu = false;
+let lastDraftVal = null;
+let draftSaveTimer = null;
+let draftPendingId = '';
+let draftPendingVal = '';
+
+const slashCommands = {
+  agy: ['/plan', '/compact', '/goal', '/boost', '/browser', '/help', '/exit'],
+  claude: ['/model', '/compact', '/clear', '/resume', '/status', '/login', '/help', '/exit'],
+  codex: ['/model', '/compact', '/clear', '/resume', '/status', '/help', '/exit'],
+  jcode: ['/model', '/compact', '/clear', '/resume', '/status', '/login', '/help', '/exit'],
+  opencode: ['/models', '/compact', '/new', '/sessions', '/connect', '/help', '/exit'],
+  pi: ['/model', '/compact', '/clear', '/help', '/exit']
 };
-function noAutocorrect(el){
-  el.setAttribute('autocorrect','off');el.setAttribute('autocapitalize','off');
-  el.setAttribute('autocomplete','off');el.spellcheck=false;
+
+function noAutocorrect(el) {
+  el.setAttribute('autocorrect', 'off');
+  el.setAttribute('autocapitalize', 'off');
+  el.setAttribute('autocomplete', 'off');
+  el.spellcheck = false;
   return el;
 }
-function revokeThumbUrl(id){
-  const prev=attachmentThumbUrls.get(id);
-  if(prev){URL.revokeObjectURL(prev);attachmentThumbUrls.delete(id)}
-}
-function flushDraftSave(){
-  clearTimeout(draftSaveTimer);draftSaveTimer=null;
-  if(draftPendingId){
-    save('draft:'+draftPendingId,draftPendingVal);
-    draftPendingId='';
+
+function revokeThumbUrl(id) {
+  const prev = attachmentThumbUrls.get(id);
+  if (prev) {
+    URL.revokeObjectURL(prev);
+    attachmentThumbUrls.delete(id);
   }
 }
-function cancelDraftSave(id){
-  if(draftPendingId===id){
-    clearTimeout(draftSaveTimer);draftSaveTimer=null;
-    draftPendingId='';
-  }
-}
-function scheduleDraftSave(id,val){
-  if(!id)return;
-  if(draftPendingId && draftPendingId!==id)flushDraftSave();
-  draftPendingId=id;draftPendingVal=val;
+
+function flushDraftSave() {
   clearTimeout(draftSaveTimer);
-  draftSaveTimer=setTimeout(flushDraftSave,400);
-}
-window.addEventListener('pagehide',flushDraftSave);
-function agentID(){
-  const s=current();
-  if(!s || s.shell)return '';
-  return (catalog?.agents.find(a=>a.id===s.agent || a.name===s.agent)?.id||s.agent).toLowerCase();
-}
-function rawInput(text){
-  if(current()?.read_only || ended() || !linkReady || socket?.readyState!==WebSocket.OPEN||socket.bufferedAmount>262144){
-    notice('Terminal not connected');return false;
+  draftSaveTimer = null;
+  if (draftPendingId) {
+    save('draft:' + draftPendingId, draftPendingVal);
+    draftPendingId = '';
   }
-  socket.send(wsEncoder.encode(text));return true;
 }
-function sendSlash(text){
-  if(!rawInput(text+'\r'))return;
-  modelMenu=false;$('draft').value='';
-  if(active){cancelDraftSave(active);save('draft:'+active,'')}
+
+function cancelDraftSave(id) {
+  if (draftPendingId === id) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+    draftPendingId = '';
+  }
+}
+
+function scheduleDraftSave(id, val) {
+  if (!id) return;
+  if (draftPendingId && draftPendingId !== id) flushDraftSave();
+  draftPendingId = id;
+  draftPendingVal = val;
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(flushDraftSave, 350);
+}
+
+window.addEventListener('pagehide', flushDraftSave);
+
+function agentID() {
+  const s = current();
+  if (!s || s.shell) return '';
+  return (catalog?.agents.find(a => a.id === s.agent || a.name === s.agent)?.id || s.agent || '').toLowerCase();
+}
+
+function rawInput(text) {
+  if (current()?.read_only || ended() || !linkReady || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 262144) {
+    notice('Terminal not connected');
+    return false;
+  }
+  socket.send(wsEncoder.encode(text));
+  return true;
+}
+
+function sendSlash(text) {
+  if (!rawInput(text + '\r')) return;
+  modelMenu = false;
+  $('draft').value = '';
+  if (active) {
+    cancelDraftSave(active);
+    save('draft:' + active, '');
+  }
   composeState();
 }
-function showSlashMenu(){
-  const el=$('slash-menu'),draft=$('draft'),id=agentID(),token=draft.value;
-  if(live || !id || !token.startsWith('/') || token.includes('\n') || !slashCommands[id] || current()?.read_only){
-    el.hidden=true;return;
+
+function showSlashMenu() {
+  const el = $('slash-menu');
+  const draft = $('draft');
+  const id = agentID();
+  const token = draft.value;
+  if (live || !id || !token.startsWith('/') || token.includes('\n') || !slashCommands[id] || current()?.read_only) {
+    el.hidden = true;
+    return;
   }
-  let choices=[];
-  if(modelMenu || /^\/model\s/.test(token)){
-    const command=id==='opencode'?'/models':'/model';
-    choices=[button(command+' · list',()=>sendSlash(command))];
-    if(id==='claude')for(const model of ['sonnet','opus','haiku']) choices.push(button(model,()=>sendSlash(command+' '+model)));
-  }else{
-    choices=slashCommands[id].filter(c=>c.startsWith(token)).map(c=>button(c,()=>{
-      if(c==='/model' && id==='claude'){modelMenu=true;draft.value='/model ';rememberDraft()}
-      else sendSlash(c);
-    }));
+  let choices = [];
+  if (modelMenu || /^\/model\s/.test(token)) {
+    const command = id === 'opencode' ? '/models' : '/model';
+    choices = [button(command + ' · list', () => sendSlash(command))];
+    if (id === 'claude') {
+      for (const m of ['sonnet', 'opus', 'haiku']) {
+        choices.push(button(m, () => sendSlash(command + ' ' + m)));
+      }
+    }
+  } else {
+    choices = slashCommands[id]
+      .filter(c => c.startsWith(token))
+      .map(c => button(c, () => {
+        if (c === '/model' && id === 'claude') {
+          modelMenu = true;
+          draft.value = '/model ';
+          rememberDraft();
+        } else {
+          sendSlash(c);
+        }
+      }));
   }
-  el.hidden=!choices.length;el.replaceChildren(...choices);
+  el.hidden = !choices.length;
+  el.replaceChildren(...choices);
 }
-function setLive(on){
-  const d=$('draft');
+
+function setLive(on) {
+  const d = $('draft');
   flushDraftSave();
-  if(on && active)save('draft:'+active,d.value);
-  live=on;modelMenu=false;d.value=on?'':prefs('draft:'+active,'');
-  d.placeholder=on?'Type directly to terminal…':'Message agent…';
-  $('live-toggle').setAttribute('aria-pressed',String(on));
-  lastDraftVal=null;
+  if (on && active) save('draft:' + active, d.value);
+  live = on;
+  modelMenu = false;
+  d.value = on ? '' : prefs('draft:' + active, '');
+  d.placeholder = on ? 'Direct typing (Live)…' : 'Message…';
+  $('live-toggle').setAttribute('aria-pressed', String(on));
+  lastDraftVal = null;
   composeState();
 }
-function composeState(){
-  const id=active, file=id && prefs('attachment:'+id,null);
-  $('attachment').hidden=!file || live;
-  if(file){
-    const validThumb=file.thumb && (!file.thumb.startsWith('blob:') || attachmentThumbUrls.get(id)===file.thumb);
-    if(validThumb)$('thumb').src=file.thumb;
+
+function composeState() {
+  const id = active;
+  const file = id && prefs('attachment:' + id, null);
+  $('attachment').hidden = !file || live;
+  if (file) {
+    const validThumb = file.thumb && (!file.thumb.startsWith('blob:') || attachmentThumbUrls.get(id) === file.thumb);
+    if (validThumb) $('thumb').src = file.thumb;
     else $('thumb').removeAttribute('src');
-    $('filename').textContent=file.name;
-  }else $('thumb').removeAttribute('src');
-  const draft=$('draft');
-  const hasText=!!(draft.value || file);
-  $('send').setAttribute('aria-label',hasText?'Send':'Enter');
-  $('send').disabled=!id || ended() || sending.has(id) || uploading.has(id);
-  $('upload').disabled=!id || uploading.has(id) || ended() || live;
-  $('slash-toggle').hidden=!live&&!slashCommands[agentID()];
+    $('filename').textContent = file.name;
+  } else {
+    $('thumb').removeAttribute('src');
+  }
+
+  const draft = $('draft');
+  const hasText = !!(draft.value || file);
+  const sendBtn = $('send');
+  sendBtn.setAttribute('aria-label', hasText ? 'Send' : 'Enter');
+  sendBtn.classList.toggle('is-enter', !hasText);
+  sendBtn.disabled = !id || ended() || sending.has(id) || uploading.has(id);
+  $('upload').disabled = !id || uploading.has(id) || ended() || live;
+  $('slash-toggle').hidden = !live && !slashCommands[agentID()];
   showSlashMenu();
-  if(draft.value!==lastDraftVal){
-    lastDraftVal=draft.value;
-    draft.style.height='auto';draft.style.height=draft.scrollHeight+'px';
+
+  if (draft.value !== lastDraftVal) {
+    lastDraftVal = draft.value;
+    draft.style.height = 'auto';
+    draft.style.height = Math.min(112, Math.max(38, draft.scrollHeight)) + 'px';
   }
 }
-function loadComposer(){
+
+function loadComposer() {
   setLive(false);
   setPad(false);
 }
-function rememberDraft(){
-  if(active && !live) scheduleDraftSave(active,$('draft').value);
+
+function rememberDraft() {
+  if (active && !live) scheduleDraftSave(active, $('draft').value);
   composeState();
 }
-function showSnippets(open){
-  $('snip-toggle').setAttribute('aria-expanded',String(open));
-  $('snippets').hidden=!open;
-  if(!open)return;
-  const choices=prefs('snippets',defaultSnippets).map(text=>button(text,()=>{
-    const d=$('draft');
-    d.setRangeText(text,d.selectionStart,d.selectionEnd,'end');
-    rememberDraft();showSnippets(false);
+
+function showSnippets(open) {
+  $('snip-toggle').setAttribute('aria-expanded', String(open));
+  $('snippets').hidden = !open;
+  if (!open) return;
+  const choices = prefs('snippets', defaultSnippets).map(text => button(text, () => {
+    const d = $('draft');
+    d.setRangeText(text, d.selectionStart, d.selectionEnd, 'end');
+    rememberDraft();
+    showSnippets(false);
   }));
-  $('snippets').replaceChildren(...choices,button('Edit prompts…',editSnippets));
+  $('snippets').replaceChildren(...choices, button('Edit quick prompts…', editSnippets));
 }
-function editSnippets(){
+
+function editSnippets() {
   showSnippets(false);
-  const field=noAutocorrect(document.createElement('textarea'));field.rows=6;
-  field.value=prefs('snippets',defaultSnippets).join('\n');
-  field.setAttribute('aria-label','One prompt per line');
-  pane('Quick Prompts',[field,button('Save',()=>{
-    save('snippets',field.value.split('\n').map(s=>s.trim()).filter(Boolean));dialog.close();
-  })]);
-}
-async function readPicture(file){
-  if(fastImageTypes.has(file.type) && file.size<=8*1024*1024){
-    return {png:file,thumb:URL.createObjectURL(file),isBlobUrl:true};
-  }
-  const img=new Image(), reader=new FileReader();
-  const loaded=new Promise((ok,fail)=>{
-    reader.onload=()=>{img.src=reader.result};reader.onerror=fail;
-    img.onload=ok;img.onerror=()=>fail(Error('Unsupported image format'));
+  const field = noAutocorrect(document.createElement('textarea'));
+  field.rows = 6;
+  field.value = prefs('snippets', defaultSnippets).join('\n');
+  field.setAttribute('aria-label', 'One prompt per line');
+  const saveBtn = button('Save Prompts', () => {
+    save('snippets', field.value.split('\n').map(s => s.trim()).filter(Boolean));
+    dialog.close();
+    notice('Quick prompts saved');
   });
-  reader.readAsDataURL(file);await loaded;
-  function canvasAt(limit){
-    const ratio=Math.min(1,limit/Math.max(img.naturalWidth,img.naturalHeight));
-    const canvas=document.createElement('canvas');
-    canvas.width=Math.max(1,Math.round(img.naturalWidth*ratio));
-    canvas.height=Math.max(1,Math.round(img.naturalHeight*ratio));
-    canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);return canvas;
-  }
-  let png=file;
-  if(file.type!=='image/png' || file.size>12*1024*1024 || img.naturalWidth*img.naturalHeight>16000000){
-    png=await new Promise(resolve=>canvasAt(2600).toBlob(resolve,'image/png'));
-  }
-  if(!png)throw Error('Failed to prepare image');
-  return {png,thumb:canvasAt(96).toDataURL('image/jpeg',.75),isBlobUrl:false};
+  saveBtn.className = 'primary';
+  pane('Quick Prompts', [field, saveBtn]);
 }
-async function attachFile(file,id){
-  if(!file || !id || uploading.has(id))return;
-  uploading.add(id);composeState();
-  try{
-    const {png,thumb,isBlobUrl}=await readPicture(file);
-    const {path}=await api(target('png',id),png,true);
+
+async function readPicture(file) {
+  if (fastImageTypes.has(file.type) && file.size <= 8 * 1024 * 1024) {
+    return { png: file, thumb: URL.createObjectURL(file), isBlobUrl: true };
+  }
+  const img = new Image();
+  const reader = new FileReader();
+  const loaded = new Promise((ok, fail) => {
+    reader.onload = () => { img.src = reader.result; };
+    reader.onerror = fail;
+    img.onload = ok;
+    img.onerror = () => fail(Error('Unsupported image format'));
+  });
+  reader.readAsDataURL(file);
+  await loaded;
+
+  function canvasAt(limit) {
+    const ratio = Math.min(1, limit / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * ratio));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * ratio));
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  }
+
+  let png = file;
+  if (file.type !== 'image/png' || file.size > 12 * 1024 * 1024 || img.naturalWidth * img.naturalHeight > 16000000) {
+    png = await new Promise(resolve => canvasAt(2600).toBlob(resolve, 'image/png'));
+  }
+  if (!png) throw Error('Failed to prepare image');
+  return { png, thumb: canvasAt(96).toDataURL('image/jpeg', 0.75), isBlobUrl: false };
+}
+
+async function attachFile(file, id) {
+  if (!file || !id || uploading.has(id)) return;
+  uploading.add(id);
+  composeState();
+  try {
+    const { png, thumb, isBlobUrl } = await readPicture(file);
+    const { path } = await api(target('png', id), png, true);
     revokeThumbUrl(id);
-    if(isBlobUrl)attachmentThumbUrls.set(id,thumb);
-    save('attachment:'+id,{path,name:file.name||'image',thumb});
-  }finally{uploading.delete(id);composeState()}
+    if (isBlobUrl) attachmentThumbUrls.set(id, thumb);
+    save('attachment:' + id, { path, name: file.name || 'image', thumb });
+  } finally {
+    uploading.delete(id);
+    composeState();
+  }
 }
-function clipboardImage(dt){
-  if(!dt)return null;
-  if(dt.items){
-    for(const item of dt.items){
-      if(item.kind==='file' && item.type && item.type.startsWith('image/')){
-        const f=item.getAsFile();
-        if(f)return f;
+
+function clipboardImage(dt) {
+  if (!dt) return null;
+  if (dt.items) {
+    for (const item of dt.items) {
+      if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) return f;
       }
     }
   }
-  if(dt.files){
-    for(const f of dt.files){
-      if(f.type && f.type.startsWith('image/'))return f;
+  if (dt.files) {
+    for (const f of dt.files) {
+      if (f.type && f.type.startsWith('image/')) return f;
     }
   }
   return null;
 }
-async function pasteImageToTerminal(file,id){
-  if(!file || !id || uploading.has(id))return;
-  uploading.add(id);composeState();
-  const t0=performance.now();
+
+async function pasteImageToTerminal(file, id) {
+  if (!file || !id || uploading.has(id)) return;
+  uploading.add(id);
+  composeState();
+  const t0 = performance.now();
   notice('Uploading image…');
-  try{
-    const payload=(fastImageTypes.has(file.type) && file.size<=8*1024*1024)
+  try {
+    const payload = (fastImageTypes.has(file.type) && file.size <= 8 * 1024 * 1024)
       ? file
       : (await readPicture(file)).png;
-    const {path}=await api(target('png',id),payload,true);
-    const entry=typeof termPool!=='undefined' ? termPool.get(id) : null;
-    const ws=entry?.socket || (id===active ? socket : null);
-    if(!ws || ws.readyState!==WebSocket.OPEN)throw Error('Terminal not connected');
-    ws.send(wsEncoder.encode(' '+path+' '));
-    const ms=Math.max(1,Math.round(performance.now()-t0));
-    const kb=Math.max(1,Math.round((payload.size||0)/1024));
-    notice('Uploaded '+path+' ('+kb+' KB · '+ms+' ms)');
-  }finally{uploading.delete(id);composeState()}
+    const { path } = await api(target('png', id), payload, true);
+    const entry = typeof termPool !== 'undefined' ? termPool.get(id) : null;
+    const ws = entry?.socket || (id === active ? socket : null);
+    if (!ws || ws.readyState !== WebSocket.OPEN) throw Error('Terminal not connected');
+    ws.send(wsEncoder.encode(' ' + path + ' '));
+    const ms = Math.max(1, Math.round(performance.now() - t0));
+    const kb = Math.max(1, Math.round((payload.size || 0) / 1024));
+    notice('Uploaded ' + path + ' (' + kb + ' KB · ' + ms + ' ms)');
+  } finally {
+    uploading.delete(id);
+    composeState();
+  }
 }
-async function submit(){
-  const id=active,draft=$('draft').value,file=prefs('attachment:'+id,null);
-  if(!id || sending.has(id) || uploading.has(id))return;
-  if(live){rawInput('\r');return}
-  if(!file && slashCommands[agentID()] && /^\/[\w-]+(?: [^\r\n\x1b]*)?$/.test(draft)){sendSlash(draft);return}
-  if(!draft && !file){sendKey('Enter');return}
-  sending.add(id);composeState();
-  try{
-    const text=file?[draft,file.path].filter(Boolean).join(' '):draft;
-    enqueue(id,text);
+
+async function submit() {
+  const id = active;
+  const draft = $('draft').value;
+  const file = prefs('attachment:' + id, null);
+  if (!id || sending.has(id) || uploading.has(id)) return;
+  if (live) { rawInput('\r'); return; }
+  if (!file && slashCommands[agentID()] && /^\/[\w-]+(?: [^\r\n\x1b]*)?$/.test(draft)) {
+    sendSlash(draft);
+    return;
+  }
+  if (!draft && !file) {
+    sendKey('Enter');
+    return;
+  }
+  sending.add(id);
+  composeState();
+  try {
+    const text = file ? [draft, file.path].filter(Boolean).join(' ') : draft;
+    enqueue(id, text);
     cancelDraftSave(id);
-    save('draft:'+id,'');if(active===id)$('draft').value='';
-    if(file){revokeThumbUrl(id);save('attachment:'+id,null)}
+    save('draft:' + id, '');
+    if (active === id) $('draft').value = '';
+    if (file) {
+      revokeThumbUrl(id);
+      save('attachment:' + id, null);
+    }
     await drainQueue();
-  }finally{sending.delete(id);composeState()}
+  } finally {
+    sending.delete(id);
+    composeState();
+  }
 }
-function setPad(open){
-  cancelPadTap();clearModifiers();showSnippets(false);
-  if(open && document.activeElement===$('draft'))$('draft').blur();
-  $('pad').hidden=!open;
-  $('nav').hidden=!open;$('keys').hidden=!open;
-  $('compose-card').hidden=open;$('keyboard').hidden=open;
-  $('pad-toggle').setAttribute('aria-expanded',String(open));
-  if(!open)composeState();
+
+function setPad(open) {
+  cancelPadTap();
+  clearModifiers();
+  showSnippets(false);
+  if (open && document.activeElement === $('draft')) $('draft').blur();
+  $('pad').hidden = !open;
+  $('nav').hidden = !open;
+  $('compose-card').hidden = open;
+  $('keyboard').hidden = open;
+  $('pad-toggle').setAttribute('aria-expanded', String(open));
+  if (!open) composeState();
 }
-function installComposer(){
-  const draft=$('draft');
-  draft.oninput=e=>{
-    if(!live){modelMenu= /^\/model\s/.test(draft.value);rememberDraft();return}
-    if(e.isComposing)return;
-    if(draft.value)rawInput(draft.value);
-    draft.value='';composeState();
+
+function installComposer() {
+  const draft = $('draft');
+  draft.oninput = e => {
+    if (!live) {
+      modelMenu = /^\/model\s/.test(draft.value);
+      rememberDraft();
+      return;
+    }
+    if (e.isComposing) return;
+    if (draft.value) rawInput(draft.value);
+    draft.value = '';
+    composeState();
   };
-  const special={ArrowLeft:'←',ArrowRight:'→',ArrowUp:'↑',ArrowDown:'↓',Escape:'Esc',Enter:'Enter',Tab:'Tab',Backspace:'Backspace'};
-  draft.addEventListener('keydown',e=>{
-    if((!modifiers.size && !live) || e.isComposing || e.keyCode===229)return;
-    if(live && !modifiers.size){
-      if(special[e.key] && !e.ctrlKey && !e.altKey && !e.metaKey){
-        e.preventDefault();sendKey(special[e.key]);
+
+  const special = {
+    ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓',
+    Escape: 'Esc', Enter: 'Enter', Tab: 'Tab', Backspace: 'Backspace'
+  };
+
+  draft.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
+    // Desktop convenience: Enter submits draft, Shift+Enter inserts newline.
+    if (!live && !modifiers.size && e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && matchMedia('(pointer: fine)').matches) {
+      e.preventDefault();
+      submit().catch(err => notice(err.message));
+      return;
+    }
+    if (!modifiers.size && !live) return;
+    if (live && !modifiers.size) {
+      if (special[e.key] && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        sendKey(special[e.key]);
       }
       return;
     }
-    const key=special[e.key] || (e.key.length===1?e.key:'');
-    if(key){e.preventDefault();sendKey(key)}
+    const key = special[e.key] || (e.key.length === 1 ? e.key : '');
+    if (key) {
+      e.preventDefault();
+      sendKey(key);
+    }
   });
-  draft.addEventListener('beforeinput',e=>{
-    if(!e.cancelable || e.isComposing)return;
-    if(live && !modifiers.size){
-      const type=e.inputType;
-      const data=type==='deleteContentBackward'?'\x7f':type==='insertLineBreak'||type==='insertParagraph'?'\r':type==='insertText'||type==='insertReplacementText'?e.data:'';
-      if(data){e.preventDefault();rawInput(data)}
+
+  draft.addEventListener('beforeinput', e => {
+    if (!e.cancelable || e.isComposing) return;
+    if (live && !modifiers.size) {
+      const type = e.inputType;
+      const data = type === 'deleteContentBackward' ? '\x7f'
+        : (type === 'insertLineBreak' || type === 'insertParagraph') ? '\r'
+        : (type === 'insertText' || type === 'insertReplacementText') ? e.data : '';
+      if (data) {
+        e.preventDefault();
+        rawInput(data);
+      }
       return;
     }
-    if(!modifiers.size)return;
-    const key=e.inputType==='insertText' && e.data?.length===1?e.data:
-      e.inputType==='deleteContentBackward'?'Backspace':e.inputType==='insertLineBreak'?'Enter':'';
-    if(key){
+    if (!modifiers.size) return;
+    const key = (e.inputType === 'insertText' && e.data?.length === 1) ? e.data
+      : e.inputType === 'deleteContentBackward' ? 'Backspace'
+      : e.inputType === 'insertLineBreak' ? 'Enter' : '';
+    if (key) {
       e.preventDefault();
-      if(key.toLowerCase()==='c' && modifiers.has('Ctrl') && !modifiers.has('Alt'))cShortcut(modifiers.has('Shift'));
-      else sendKey(key);
+      if (key.toLowerCase() === 'c' && modifiers.has('Ctrl') && !modifiers.has('Alt')) {
+        cShortcut(modifiers.has('Shift'));
+      } else {
+        sendKey(key);
+      }
     }
   });
-  draft.addEventListener('compositionstart',clearModifiers);
-  function keyboardState(){
-    const open=document.activeElement===draft;
-    $('keyboard').setAttribute('aria-pressed',String(open));
-    $('keyboard').setAttribute('aria-label',open?'Hide keyboard':'Show keyboard');
+
+  draft.addEventListener('compositionstart', clearModifiers);
+
+  function syncKeyboardBtn() {
+    const open = document.activeElement === draft;
+    $('keyboard').setAttribute('aria-pressed', String(open));
+    $('keyboard').setAttribute('aria-label', open ? 'Hide keyboard' : 'Show keyboard');
   }
-  draft.onfocus=draft.onblur=()=>queueMicrotask(keyboardState);
-  // Android's system Back can dismiss the IME while leaving the textarea focused.
-  let keyboardRaised=false;
-  window.visualViewport?.addEventListener('resize',()=>{
-    const raised=window.innerHeight-window.visualViewport.height>140 && window.visualViewport.scale===1;
-    if(keyboardRaised && !raised && document.activeElement===draft)draft.blur();
-    keyboardRaised=raised && document.activeElement===draft;
-  });
-  $('keyboard').onclick=()=>{if(document.activeElement===draft)draft.blur();else draft.focus({preventScroll:true})};
-  // A touch immediately after a swipe can have pointerup but no compatibility
-  // click. Activate toolbar controls on release and consume the duplicate click.
-  const bar=$('composer');
-  let tap=null,lastTap=null;
-  document.addEventListener('pointerdown',()=>{lastTap=null},true);
-  bar.addEventListener('pointerdown',e=>{
-    const el=e.target.closest('button');if(!el)return;
-    e.preventDefault();
-    if(e.pointerType==='touch' && e.isPrimary && el.matches('.compose-line button,.rail>.tool,#mods button,#pad-close,#remove-file,#snippets button,#slash-menu button')){
-      tap={el,x:e.clientX,y:e.clientY,id:e.pointerId,session:active};
+  draft.onfocus = draft.onblur = () => queueMicrotask(syncKeyboardBtn);
+
+  window.addEventListener('srv:keyboard', e => {
+    if (!e.detail.open && document.activeElement === draft) {
+      draft.blur();
     }
   });
-  bar.addEventListener('pointercancel',()=>{tap=null});
-  bar.addEventListener('pointerup',e=>{
-    if(!tap || tap.id!==e.pointerId)return;
-    const press=tap;tap=null;
-    if(press.session!==active || Math.hypot(e.clientX-press.x,e.clientY-press.y)>10)return;
-    lastTap={at:performance.now()};
-    press.el.click();
-  });
-  // Opening or closing the pad replaces the button under this fingertip.
-  // The synthesized click may target the newly exposed Send button.
-  document.addEventListener('click',e=>{
-    if(e.detail && lastTap && performance.now()-lastTap.at<650){
-      e.preventDefault();e.stopImmediatePropagation();lastTap=null;
-    }
-  },true);
-  $('pad-toggle').onclick=()=>setPad(true);
-  $('pad-close').onclick=()=>{setPad(false);draft.focus({preventScroll:true})};
-  $('snip-toggle').onclick=()=>showSnippets($('snippets').hidden);
-  $('live-toggle').onclick=()=>setLive(!live);
-  $('slash-toggle').onclick=()=>{
-    if(live){rawInput('/');return}
-    modelMenu=false;draft.value='/';rememberDraft();
+
+  // Prevent toolbar buttons from stealing focus & dismissing mobile keyboard on mouse/tap.
+  for (const id of ['keyboard', 'upload', 'snip-toggle', 'slash-toggle', 'live-toggle', 'pad-toggle', 'send', 'remove-file', 'pad-close']) {
+    const btn = $(id);
+    if (btn) btn.onmousedown = e => e.preventDefault();
+  }
+
+  $('keyboard').onclick = () => {
+    if (document.activeElement === draft) draft.blur();
+    else draft.focus({ preventScroll: true });
   };
-  document.addEventListener('pointerdown',e=>{
-    if(!e.target.closest('#snippets,#snip-toggle'))showSnippets(false);
+  $('pad-toggle').onclick = () => setPad(true);
+  $('pad-close').onclick = () => { setPad(false); draft.focus({ preventScroll: true }); };
+  $('snip-toggle').onclick = () => showSnippets($('snippets').hidden);
+  $('live-toggle').onclick = () => setLive(!live);
+  $('slash-toggle').onclick = () => {
+    if (live) { rawInput('/'); return; }
+    modelMenu = false;
+    draft.value = '/';
+    rememberDraft();
+  };
+
+  document.addEventListener('pointerdown', e => {
+    if (!e.target.closest('#snippets, #snip-toggle')) showSnippets(false);
   });
-  document.addEventListener('paste',e=>{
-    if(appMode!=='terminal' || dialog.open || !active || ended() || current()?.read_only)return;
-    const img=clipboardImage(e.clipboardData);
-    if(!img)return;
+
+  document.addEventListener('paste', e => {
+    if (appMode !== 'terminal' || dialog.open || !active || ended() || current()?.read_only) return;
+    const img = clipboardImage(e.clipboardData);
+    if (!img) return;
     e.preventDefault();
-    pasteImageToTerminal(img,active).catch(err=>notice(err.message||'Image upload failed'));
+    pasteImageToTerminal(img, active).catch(err => notice(err.message || 'Image upload failed'));
   });
-  $('upload').onclick=()=>$('file').click();
-  $('file').onchange=e=>{
-    const file=e.target.files[0];e.target.value='';
-    attachFile(file,active).catch(e=>notice(e.message));
+
+  $('upload').onclick = () => $('file').click();
+  $('file').onchange = e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    attachFile(file, active).catch(err => notice(err.message));
   };
-  $('remove-file').onclick=()=>{if(active){revokeThumbUrl(active);save('attachment:'+active,null)}composeState()};
-  $('send').onclick=()=>submit().catch(e=>notice(e.message));
+  $('remove-file').onclick = () => {
+    if (active) {
+      revokeThumbUrl(active);
+      save('attachment:' + active, null);
+    }
+    composeState();
+  };
+  $('send').onclick = () => submit().catch(err => notice(err.message));
 }

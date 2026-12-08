@@ -426,12 +426,17 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 		first = true
 	}
 	if client != nil {
+		// Emit disables before enables: xterm/VT100 DECRST on 1002/1003 resets active
+		// mouse tracking to NONE even if 1000 was just enabled earlier in the frame.
 		for _, m := range []int{1000, 1002, 1003, 1006, 2004} {
-			flag := 'l'
-			if s.mouse[m] || m == 2004 && s.bracket {
-				flag = 'h'
+			if !(s.mouse[m] || m == 2004 && s.bracket) {
+				fmt.Fprintf(&b, "\x1b[?%dl", m)
 			}
-			fmt.Fprintf(&b, "\x1b[?%d%c", m, flag)
+		}
+		for _, m := range []int{1000, 1002, 1003, 1006, 2004} {
+			if s.mouse[m] || m == 2004 && s.bracket {
+				fmt.Fprintf(&b, "\x1b[?%dh", m)
+			}
 		}
 	}
 	b.WriteString("\x1b[?2026h\x1b[?25l\x1b[?7l")

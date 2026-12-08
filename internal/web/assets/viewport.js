@@ -1,37 +1,69 @@
 'use strict';
-let viewportRaf = 0;
-let lastVvh = -1;
-let lastVvt = -1;
-let lastCompact = null;
 
-function applyViewport() {
-  viewportRaf = 0;
-  const view = window.visualViewport;
-  const root = document.documentElement;
-  const height = Math.round(view?.height ?? window.innerHeight);
-  const zoomed = !!(view && view.scale > 1.02);
-  const top = zoomed ? 0 : Math.round(view?.offsetTop ?? 0);
-  const compact = height < 460;
-  if (height !== lastVvh) {
-    lastVvh = height;
-    root.style.setProperty('--vvh', height + 'px');
-  }
-  if (top !== lastVvt) {
-    lastVvt = top;
-    root.style.setProperty('--vvt', top + 'px');
-  }
-  if (compact !== lastCompact) {
-    lastCompact = compact;
-    root.toggleAttribute('data-compact', compact);
-  }
-}
+(() => {
+  let raf = 0;
+  let lastH = -1;
+  let lastT = -1;
+  let lastKb = false;
+  let lastCompact = false;
+  let fullH = Math.round(window.innerHeight);
+  let lastOrientW = Math.round(window.innerWidth);
 
-function layoutViewport() {
-  if (viewportRaf) return;
-  viewportRaf = requestAnimationFrame(applyViewport);
-}
+  function apply() {
+    raf = 0;
+    const vv = window.visualViewport;
+    const root = document.documentElement;
+    const w = Math.round(window.innerWidth);
+    const h = Math.round(vv?.height ?? window.innerHeight);
+    const zoomed = !!(vv && vv.scale > 1.02);
+    const top = zoomed ? 0 : Math.round(vv?.offsetTop ?? 0);
 
-window.visualViewport?.addEventListener('resize', layoutViewport);
-window.visualViewport?.addEventListener('scroll', layoutViewport);
-window.addEventListener('resize', layoutViewport);
-applyViewport();
+    // Reset full-height baseline on orientation / window width change.
+    if (Math.abs(w - lastOrientW) > 40) {
+      lastOrientW = w;
+      fullH = Math.max(h, Math.round(window.innerHeight));
+    } else if (!zoomed && h > fullH) {
+      fullH = h;
+    }
+
+    const kbOpen = !zoomed && (fullH - h) > 130;
+    const compact = h < 460;
+
+    if (h !== lastH) {
+      lastH = h;
+      root.style.setProperty('--vvh', h + 'px');
+    }
+    if (top !== lastT) {
+      lastT = top;
+      root.style.setProperty('--vvt', top + 'px');
+    }
+    if (kbOpen !== lastKb) {
+      lastKb = kbOpen;
+      root.dataset.kb = kbOpen ? '1' : '0';
+      if (kbOpen) {
+        const tv = document.getElementById('terminal-view');
+        if (tv) requestAnimationFrame(() => { tv.scrollTop = tv.scrollHeight; });
+      }
+      window.dispatchEvent(new CustomEvent('srv:keyboard', { detail: { open: kbOpen } }));
+    }
+    if (compact !== lastCompact) {
+      lastCompact = compact;
+      root.toggleAttribute('data-compact', compact);
+    }
+  }
+
+  function schedule() {
+    if (!raf) raf = requestAnimationFrame(apply);
+  }
+
+  window.srvViewport = {
+    isKeyboardOpen: () => lastKb,
+    fullHeight: () => fullH,
+    height: () => (lastH > 0 ? lastH : Math.round(window.innerHeight))
+  };
+
+  window.visualViewport?.addEventListener('resize', schedule);
+  window.visualViewport?.addEventListener('scroll', schedule);
+  window.addEventListener('resize', schedule);
+  apply();
+})();

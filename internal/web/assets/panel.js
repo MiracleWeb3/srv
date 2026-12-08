@@ -128,7 +128,7 @@ function renderFleetSidebar() {
     const right = el('span', { className: 'sb-server-meta', text: badge });
     btn.append(dot, name, right);
     if (isSSHOnly) {
-      const setupBtn = el('span', { className: 'sb-item-rename', text: '↗', title: 'Set up HTTPS node (Smart Onboarding)' });
+      const setupBtn = el('span', { className: 'sb-item-act', text: '↗', title: 'Set up HTTPS node (Smart Onboarding)' });
       setupBtn.onclick = e => { e.stopPropagation(); openAddServerModal(host, host); };
       btn.append(setupBtn);
     }
@@ -267,15 +267,15 @@ function renderWorkspaceTabbar() {
     const closeBtn = el('button', {
       type: 'button',
       className: 'ws-tab-x',
-      text: '×',
       title: 'Hide tab',
+      'aria-label': 'Hide tab',
       onclick(e) {
         e.stopPropagation();
         openTabs = openTabs.filter(x => x !== id);
         if (splitSessionId === id) closeSplitPane();
         renderWorkspaceTabbar();
       }
-    });
+    }, ico('close'));
     tab.append(btn, closeBtn);
     return tab;
   }).filter(Boolean);

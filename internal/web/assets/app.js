@@ -1,32 +1,82 @@
 'use strict';
 
-const $ = id => document.getElementById(id), base = new URL('./', location.href);
+const $ = id => document.getElementById(id);
+const base = new URL('./', location.href);
 const store = name => 'srv:' + base.pathname + ':' + name;
-const prefs = (name, fallback) => { try { return JSON.parse(localStorage.getItem(store(name))) ?? fallback; } catch { return fallback; } };
+const prefs = (name, fallback) => {
+  try { return JSON.parse(localStorage.getItem(store(name))) ?? fallback; }
+  catch { return fallback; }
+};
 const save = (name, value) => localStorage.setItem(store(name), JSON.stringify(value));
-const dialog = $('dialog'), content = $('content');
+
+const dialog = $('dialog');
+const content = $('content');
 
 const TERM_POOL_MAX = 4;
-const termPool = new Map(); // id -> { id, revision, term, container, socket, linkReady, liveEnded, waitingNonce, probeAt, heartbeat, retry, backoff, latencyMs, netText, historyLines, deferred, deferredSize, needSnapshot, scrollTop, atBottom, viewScrollTop, needsReconnect }
+const termPool = new Map();
 
-let sessions = [], catalog, active = '', socket = null, term = null, toastTimer, wakeLock, refreshSeq = 0;
+let sessions = [];
+let catalog = null;
+let active = '';
+let socket = null;
+let term = null;
+let toastTimer = null;
+let wakeLock = null;
+let refreshSeq = 0;
 let awaitingSession = true;
 let appMode = 'terminal'; // 'terminal' | 'grid' | 'files' | 'access'
-let board = false, boardSignature = '', sidebarSignature = '', folderRequest = 0;
-let launchCatalog, teamLaunch = false, launchWorker = '';
-let view = prefs('view', 'terminal'), linkReady = false, historyLines = [];
+let board = false;
+let boardSignature = '';
+let sidebarSignature = '';
+let view = prefs('view', 'terminal');
+let linkReady = false;
+let historyLines = [];
 let recentStatus = new Map();
-let liveEnded = false, sheetKind = '', rowSignature = '';
-let authReloading = false, drawerOpen = false, backArmed = false, inPopState = false;
-let pendingSessionId = '', pendingSessionUntil = 0, gridPreviewTimer = null;
+let liveEnded = false;
+let sheetKind = '';
+let rowSignature = '';
+let authReloading = false;
+let drawerOpen = false;
+let backArmed = false;
+let inPopState = false;
+let pendingSessionId = '';
+let pendingSessionUntil = 0;
+let gridPreviewTimer = null;
 
 // Real-time /api/events WebSocket state
-let eventsSocket = null, eventsConnected = false, eventsRetry = null, eventsBackoff = 500;
+let eventsSocket = null;
+let eventsConnected = false;
+let eventsRetry = null;
+let eventsBackoff = 500;
 
 const target = (op, id = active) => 'sessions/' + id + '/' + op;
 const current = () => sessions.find(s => s.id === active);
 const ended = () => !!(liveEnded || current()?.exited);
 const isOwner = () => !!(catalog && (catalog.isAdmin || catalog.canInvite));
+
+const ICONS = {
+  plus: ['M12 5v14', 'M5 12h14'],
+  close: ['M18 6 6 18', 'M6 6l12 12'],
+  edit: ['M12 20h9', 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z'],
+  folder: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
+  up: ['M12 19V5', 'M5 12l7-7 7 7'],
+  refresh: ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6'],
+  download: ['M12 3v12', 'M7 10l5 5 5-5', 'M5 21h14'],
+  trash: ['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6']
+};
+
+function ico(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const s = document.createElementNS(ns, 'svg');
+  s.setAttribute('viewBox', '0 0 24 24');
+  s.setAttribute('aria-hidden', 'true');
+  for (const d of (ICONS[name] || [])) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    s.append(p);
+  }
+  return s;
+}
 
 function wsURL(path) {
   const resolved = (path.startsWith('api/') && !path.startsWith('api/panel/'))
@@ -40,14 +90,17 @@ function wsURL(path) {
 function notice(message) {
   $('notice').textContent = message;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $('notice').textContent = '', 3600);
+  toastTimer = setTimeout(() => { $('notice').textContent = ''; }, 3400);
 }
 
 function button(text, action) {
   const el = document.createElement('button');
   el.type = 'button';
   el.textContent = text;
-  el.onclick = async () => { try { await action(); } catch (e) { notice(e.message); } };
+  el.onclick = async () => {
+    try { await action(); }
+    catch (e) { notice(e.message || 'Action failed'); }
+  };
   return el;
 }
 
@@ -58,8 +111,13 @@ async function apiReq(method, route, body, headers = {}, signal) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(new URL(apiPrefix() + route, base), options);
-  if (response.status === 401) { if (!authReloading) { authReloading = true; location.reload(); } throw Error('Sign in again'); }
-  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Request unavailable'), { status: response.status });
+  if (response.status === 401) {
+    if (!authReloading) { authReloading = true; location.reload(); }
+    throw Error('Sign in again');
+  }
+  if (!response.ok) {
+    throw Object.assign(Error((await response.text()).trim() || 'Request unavailable'), { status: response.status });
+  }
   if (response.status !== 204) {
     const txt = await response.text();
     return txt ? JSON.parse(txt) : null;
@@ -69,50 +127,91 @@ async function apiReq(method, route, body, headers = {}, signal) {
 async function api(route, body, png = false, headers = {}, signal) {
   const options = body === undefined
     ? {}
-    : { method: 'POST', headers: { 'Content-Type': png ? (body?.type || 'image/png') : 'application/json', ...headers }, signal, body: png ? body : JSON.stringify(body) };
+    : {
+        method: 'POST',
+        headers: { 'Content-Type': png ? (body?.type || 'image/png') : 'application/json', ...headers },
+        signal,
+        body: png ? body : JSON.stringify(body)
+      };
   const response = await fetch(new URL(apiPrefix() + route, base), options);
-  if (response.status === 401) { if (!authReloading) { authReloading = true; location.reload(); } throw Error('Sign in again'); }
-  if (!response.ok) throw Object.assign(Error((await response.text()).trim() || 'Session unavailable'), { status: response.status });
+  if (response.status === 401) {
+    if (!authReloading) { authReloading = true; location.reload(); }
+    throw Error('Sign in again');
+  }
+  if (!response.ok) {
+    throw Object.assign(Error((await response.text()).trim() || 'Session unavailable'), { status: response.status });
+  }
   if (response.status !== 204) return response.json();
 }
 
-function defaultTitle(s) {
-  return (s.dir.split('/').filter(Boolean).pop() || s.dir) + ' · ' + (catalog?.agents.find(a => a.id === s.agent)?.name || s.agent);
+function folderBase(p) {
+  if (!p) return '~';
+  return p.split('/').filter(Boolean).pop() || p;
 }
+
+function agentDisplayName(id) {
+  return catalog?.agents?.find(a => a.id === id)?.name || id;
+}
+
+function defaultTitle(s) {
+  return folderBase(s.dir) + ' · ' + agentDisplayName(s.agent);
+}
+
 function title(s) {
   return (s.name && s.name.trim()) ? s.name.trim() : defaultTitle(s);
 }
+
+function status(s) {
+  return s.exited ? 'Exited' : s.waiting ? 'Waiting' : (Date.now() - s.updated < 4000) ? 'Running' : 'Ready';
+}
+
+function uptime(s) {
+  const minutes = Math.max(0, Math.floor(((s.exited ? s.updated : Date.now()) - s.started) / 60000));
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  return days ? days + 'd ' + (hours % 24) + 'h' : hours ? hours + 'h ' + (minutes % 60) + 'm' : minutes ? minutes + 'm' : '<1m';
+}
+
+function dotClass(label) {
+  return 'dot ' + (label === 'Waiting' ? 'waiting' : label === 'Running' ? 'busy' : label === 'Ready' ? 'ready' : '');
+}
+
 function renameSessionModal(s) {
   if (!s || s.read_only) return;
   const form = document.createElement('form');
   form.className = 'modal-form';
+
   const input = document.createElement('input');
   input.type = 'text';
   input.maxLength = 80;
   input.placeholder = defaultTitle(s);
   input.value = s.name || '';
   input.autocomplete = 'off';
-  input.setAttribute('aria-label', 'Session name');
+  input.setAttribute('aria-label', 'Chat name');
+
   const hint = document.createElement('span');
   hint.className = 'form-hint';
-  hint.textContent = 'Visible to all connected clients (desktop, web, mobile, TUI). Leave empty to restore the default name.';
-  const section = document.createElement('div');
-  section.className = 'form-section';
+  hint.textContent = 'Synced across mobile, web, and desktop. Leave empty to reset.';
+
+  const sec = document.createElement('div');
+  sec.className = 'form-section';
   const lbl = document.createElement('label');
   lbl.className = 'form-label';
-  lbl.textContent = 'Instance name';
-  section.append(lbl, input, hint);
+  lbl.textContent = 'Chat name';
+  sec.append(lbl, input, hint);
+
   const cancelBtn = button('Cancel', () => dialog.close());
-  cancelBtn.type = 'button';
   cancelBtn.className = 'secondary';
   const saveBtn = document.createElement('button');
   saveBtn.type = 'submit';
   saveBtn.className = 'primary';
   saveBtn.textContent = 'Save';
+
   const actions = document.createElement('div');
   actions.className = 'modal-actions';
   actions.append(cancelBtn, saveBtn);
-  form.append(section, actions);
+  form.append(sec, actions);
+
   form.onsubmit = async e => {
     e.preventDefault();
     saveBtn.disabled = true;
@@ -125,31 +224,25 @@ function renameSessionModal(s) {
       if (appMode === 'grid') renderBoard();
       if (appMode === 'access' && isOwner()) renderAccess(true);
       renderStatus();
-      notice(updated?.name ? 'Session renamed: ' + updated.name : 'Session name reset');
+      notice(updated?.name ? 'Renamed: ' + updated.name : 'Name reset');
     } catch (err) {
       saveBtn.disabled = false;
-      notice(err.message || 'Failed to rename session');
+      notice(err.message || 'Rename failed');
     }
   };
-  pane('Rename Session', [form], 'rename', 'modal');
+
+  pane('Rename Chat', [form], 'rename', 'modal');
   requestAnimationFrame(() => { input.focus(); input.select(); });
-}
-function status(s) {
-  return s.exited ? 'Exited' : s.waiting ? 'Waiting' : Date.now() - s.updated < 4000 ? 'Running' : 'Ready';
-}
-function uptime(s) {
-  const minutes = Math.max(0, Math.floor(((s.exited ? s.updated : Date.now()) - s.started) / 60000));
-  const hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
-  return days ? days + 'd ' + hours % 24 + 'h' : hours ? hours + 'h ' + minutes % 60 + 'm' : minutes ? minutes + 'm' : '<1m';
-}
-function dotClass(label) {
-  return 'dot ' + (label === 'Waiting' ? 'waiting' : label === 'Running' ? 'busy' : label === 'Ready' ? 'ready' : '');
 }
 
 function renderStatus() {
-  const s = current(), label = s ? status(s) : '';
+  const s = current();
+  const label = s ? status(s) : '';
   $('signal').className = dotClass(label);
-  $('session-name').textContent = s ? title(s) : (appMode === 'access' ? 'Access' : appMode === 'files' ? 'Files' : 'Sessions');
+  $('session-name').textContent = s
+    ? title(s)
+    : (appMode === 'access' ? 'Access' : appMode === 'files' ? 'Files' : appMode === 'grid' ? 'Grid' : 'Chats');
+
   const wb = $('header-worker-badge');
   if (wb) {
     if (s && s.worker && appMode !== 'access') {
@@ -159,9 +252,16 @@ function renderStatus() {
       wb.hidden = true;
     }
   }
+
   const hvs = $('header-view-switch');
   if (hvs) hvs.hidden = appMode !== 'terminal' || !active;
-  $('sessions').title = s ? title(s) + ' · ' + label : 'Sessions';
+
+  const badge = $('drawer-badge');
+  if (badge) {
+    badge.hidden = !sessions.some(x => x.id !== active && x.waiting);
+  }
+
+  $('sessions').title = s ? title(s) + ' · ' + label : 'Chats';
   $('sessions').setAttribute('aria-description', label);
   if (dialog.open && sheetKind === 'sessions') fillSessionSheet();
 }
@@ -170,19 +270,14 @@ function updateSyncIndicator() {
   const el = $('sb-sync');
   if (!el) return;
   el.classList.toggle('live', eventsConnected);
-  el.lastElementChild.textContent = eventsConnected ? 'Online · Push' : (navigator.onLine ? 'Fallback Poll' : 'Offline');
+  el.lastElementChild.textContent = eventsConnected ? 'Live' : (navigator.onLine ? 'Syncing' : 'Offline');
 }
 
 function applySessions(rawRows) {
   const prevById = new Map(sessions.map(s => [s.id, s]));
   const rows = (Array.isArray(rawRows) ? rawRows : [])
     .filter(session => !session.exited)
-    .map(s => {
-      if (!s.preview && prevById.get(s.id)?.preview) {
-        return { ...s, preview: prevById.get(s.id).preview };
-      }
-      return s;
-    });
+    .map(s => (!s.preview && prevById.get(s.id)?.preview) ? { ...s, preview: prevById.get(s.id).preview } : s);
 
   if (pendingSessionId) {
     if (rows.some(s => s.id === pendingSessionId)) {
@@ -203,7 +298,6 @@ function applySessions(rawRows) {
   recentStatus = nextStatus;
   sessions = rows;
 
-  // Evict dead/exited sessions from termPool (keep active until switched/removed cleanly)
   const liveIds = new Set(rows.map(s => s.id));
   for (const id of Array.from(termPool.keys())) {
     if (!liveIds.has(id) && id !== active) disposePoolEntry(id);
@@ -213,6 +307,7 @@ function applySessions(rawRows) {
     if (active && !liveIds.has(active)) disposePoolEntry(active);
     select(rows.find(s => s.id === prefs('last', ''))?.id || rows[0]?.id || '');
   }
+
   const cur = current();
   if (previous?.id === active && cur && previous.revision !== cur.revision) select(active, true);
   if (previous?.shell !== cur?.shell) composeState();
@@ -242,10 +337,7 @@ function disconnectEvents() {
   eventsRetry = null;
   eventsConnected = false;
   if (eventsSocket) {
-    eventsSocket.onopen = null;
-    eventsSocket.onmessage = null;
-    eventsSocket.onclose = null;
-    eventsSocket.onerror = null;
+    eventsSocket.onopen = eventsSocket.onmessage = eventsSocket.onclose = eventsSocket.onerror = null;
     eventsSocket.close();
     eventsSocket = null;
   }
@@ -253,19 +345,12 @@ function disconnectEvents() {
 }
 
 function connectEvents() {
-  if (!navigator.onLine) {
-    disconnectEvents();
-    return;
-  }
+  if (!navigator.onLine) { disconnectEvents(); return; }
   if (eventsSocket && (eventsSocket.readyState === WebSocket.OPEN || eventsSocket.readyState === WebSocket.CONNECTING)) return;
   clearTimeout(eventsRetry);
   let ws;
-  try {
-    ws = new WebSocket(wsURL('api/events?preview=0'));
-  } catch {
-    scheduleEventsRetry();
-    return;
-  }
+  try { ws = new WebSocket(wsURL('api/events?preview=0')); }
+  catch { scheduleEventsRetry(); return; }
   eventsSocket = ws;
   ws.onopen = () => {
     if (ws !== eventsSocket) return;
@@ -277,11 +362,8 @@ function connectEvents() {
     if (ws !== eventsSocket) return;
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
-    if (msg.type === 'sessions' && Array.isArray(msg.sessions)) {
-      applySessions(msg.sessions);
-    } else if (msg.type === 'grants' && Array.isArray(msg.grants) && isOwner()) {
-      onGrantsUpdate(msg.grants);
-    }
+    if (msg.type === 'sessions' && Array.isArray(msg.sessions)) applySessions(msg.sessions);
+    else if (msg.type === 'grants' && Array.isArray(msg.grants) && isOwner()) onGrantsUpdate(msg.grants);
   };
   ws.onclose = () => {
     if (ws !== eventsSocket) return;
@@ -302,7 +384,7 @@ function scheduleEventsRetry() {
 }
 
 // =====================================================================
-// Mobile Navigation Drawer & Browser Back Support
+// Mobile Drawer & Browser Back Support
 // =====================================================================
 function armMobileBack() {
   if (inPopState || backArmed || matchMedia('(min-width: 900px)').matches) return;
@@ -325,13 +407,9 @@ window.addEventListener('popstate', () => {
   backArmed = false;
   inPopState = true;
   try {
-    if (dialog.open) {
-      dialog.close();
-    } else if (drawerOpen) {
-      setDrawer(false);
-    } else if (appMode !== 'terminal') {
-      setMode('terminal');
-    }
+    if (dialog.open) dialog.close();
+    else if (drawerOpen) setDrawer(false);
+    else if (appMode !== 'terminal') setMode('terminal');
   } finally {
     inPopState = false;
   }
@@ -342,8 +420,29 @@ matchMedia('(min-width: 900px)').addEventListener?.('change', e => {
   if (e.matches && drawerOpen) setDrawer(false);
 });
 
+// Swipe left on open drawer to close smoothly.
+(() => {
+  const sb = $('sidebar');
+  if (!sb) return;
+  let sx = 0, sy = 0, tracking = false;
+  sb.addEventListener('touchstart', e => {
+    if (!drawerOpen || e.touches.length !== 1) return;
+    sx = e.touches[0].clientX;
+    sy = e.touches[0].clientY;
+    tracking = true;
+  }, { passive: true });
+  sb.addEventListener('touchend', e => {
+    if (!tracking || !drawerOpen) return;
+    tracking = false;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - sx;
+    const dy = t.clientY - sy;
+    if (dx < -56 && Math.abs(dx) > Math.abs(dy) * 1.4) setDrawer(false);
+  }, { passive: true });
+})();
+
 // =====================================================================
-// Unified View Modes ('terminal' | 'grid' | 'files' | 'access')
+// View Modes ('terminal' | 'grid' | 'files' | 'access')
 // =====================================================================
 function setMode(nextMode) {
   if (nextMode === 'access' && !isOwner() && !panelMode) nextMode = 'terminal';
@@ -359,7 +458,7 @@ function setMode(nextMode) {
   $('nav-files')?.setAttribute('aria-pressed', String(nextMode === 'files'));
   $('nav-access')?.setAttribute('aria-pressed', String(nextMode === 'access'));
   $('files-toggle')?.setAttribute('aria-pressed', String(nextMode === 'files'));
-  $('grid-toggle').setAttribute('aria-pressed', String(nextMode === 'grid'));
+  $('grid-toggle')?.setAttribute('aria-pressed', String(nextMode === 'grid'));
   $('access-toggle')?.setAttribute('aria-pressed', String(nextMode === 'access'));
 
   $('stage').hidden = nextMode === 'access' || nextMode === 'files';
@@ -387,6 +486,8 @@ function setMode(nextMode) {
   } else {
     setView(view, false);
   }
+  updateScrollFab();
+  if (typeof updateWideBar === 'function') updateWideBar();
   if (typeof renderWorkspaceTabbar === 'function') renderWorkspaceTabbar();
   renderStatus();
 }
@@ -396,15 +497,17 @@ function setBoard(on) {
 }
 
 function renderBoard() {
-  const signature = JSON.stringify(sessions.map(s => [s.id, s.name || '', s.worker || '', s.updated, s.preview, s.waiting, s.shared, uptime(s)]));
-  if (signature === boardSignature) return;
-  boardSignature = signature;
+  const sig = JSON.stringify(sessions.map(s => [s.id, s.name || '', s.worker || '', s.updated, s.preview, s.waiting, s.shared, uptime(s)]));
+  if (sig === boardSignature) return;
+  boardSignature = sig;
   const grid = $('session-grid');
   const keep = grid.scrollTop;
+
   const cards = sessions.map(s => {
     const card = button('', () => { setMode('terminal'); select(s.id); });
     card.className = 'session-card' + (s.waiting ? ' is-waiting' : '');
     card.dataset.id = s.id;
+
     const head = document.createElement('div');
     head.className = 'session-card-head';
     const dot = document.createElement('i');
@@ -418,15 +521,23 @@ function renderBoard() {
       chip.textContent = s.worker;
       head.append(chip);
     }
+
     const meta = document.createElement('small');
-    const state = status(s), mark = s.waiting ? '!' : state === 'Running' ? '●' : state === 'Ready' ? '✓' : '■';
-    meta.textContent = mark + ' ' + state + ' · ' + uptime(s) + (s.shared ? ' · Team' : ' · Personal');
+    const st = status(s);
+    meta.textContent = st + ' · ' + uptime(s) + (s.shared ? ' · Team' : ' · Personal');
+
     const preview = document.createElement('pre');
-    preview.textContent = (s.preview || []).slice(-8).join('\n') || 'Output not available yet';
+    preview.textContent = (s.preview || []).slice(-8).join('\n') || 'Waiting for output…';
+
     card.append(head, meta, preview);
     return card;
   });
-  if (!cards.length) cards.push(button('+ New Session', () => newSession(false)));
+
+  if (!cards.length) {
+    const add = button('New Chat', () => newSession(false));
+    add.className = 'primary';
+    cards.push(add);
+  }
   grid.replaceChildren(...cards);
   grid.scrollTop = keep;
 }
@@ -446,7 +557,7 @@ $('sb-palette').onclick = () => { setDrawer(false); openCommandPalette(); };
 $('sb-settings').onclick = () => { setDrawer(false); settings(); };
 
 // =====================================================================
-// Desktop & Mobile Drawer Session Tree (Personal + Team grouped by worker)
+// Sidebar Session Tree
 // =====================================================================
 function makeSidebarItem(s) {
   const st = status(s);
@@ -464,48 +575,53 @@ function makeSidebarItem(s) {
 
   const body = document.createElement('div');
   body.className = 'sb-item-body';
-  const dirBase = s.dir.split('/').filter(Boolean).pop() || s.dir;
-  const agentName = catalog?.agents.find(a => a.id === s.agent)?.name || s.agent;
-  const customName = s.name ? s.name.trim() : '';
+  const dirBase = folderBase(s.dir);
+  const aName = agentDisplayName(s.agent);
+  const custom = s.name ? s.name.trim() : '';
+
   const nameEl = document.createElement('span');
   nameEl.className = 'sb-item-title';
-  nameEl.textContent = customName || dirBase;
+  nameEl.textContent = custom || dirBase;
   const subEl = document.createElement('span');
   subEl.className = 'sb-item-sub';
-  subEl.textContent = (customName ? dirBase + ' · ' : '') + agentName + (s.shared ? ' · team' : '');
+  subEl.textContent = (custom ? dirBase + ' · ' : '') + aName + (s.shared ? ' · team' : '');
   body.append(nameEl, subEl);
 
   const meta = document.createElement('div');
   meta.className = 'sb-item-meta';
-  if (!s.read_only) {
-    const actRow = document.createElement('div');
-    actRow.className = 'sb-item-actions';
-    const ren = document.createElement('span');
-    ren.className = 'sb-item-rename';
-    ren.textContent = '✎';
-    ren.title = 'Rename session';
-    ren.setAttribute('role', 'button');
-    ren.setAttribute('aria-label', 'Rename session');
-    ren.onclick = e => { e.stopPropagation(); setDrawer(false); renameSessionModal(s); };
-    const cls = document.createElement('span');
-    cls.className = 'sb-item-rename sb-item-close';
-    cls.textContent = '×';
-    cls.title = 'Close session';
-    cls.setAttribute('role', 'button');
-    cls.setAttribute('aria-label', 'Close session');
-    cls.onclick = e => { e.stopPropagation(); setDrawer(false); confirmAction('close', s); };
-    actRow.append(ren, cls);
-    meta.append(actRow);
-  }
   if (s.waiting) {
     const w = document.createElement('span');
     w.className = 'sb-wait-pill';
-    w.textContent = 'Waiting';
+    w.textContent = 'Wait';
     meta.append(w);
   }
   const up = document.createElement('span');
   up.textContent = uptime(s);
   meta.append(up);
+
+  if (!s.read_only) {
+    const actRow = document.createElement('div');
+    actRow.className = 'sb-item-actions';
+
+    const ren = document.createElement('span');
+    ren.className = 'sb-item-act';
+    ren.setAttribute('role', 'button');
+    ren.setAttribute('aria-label', 'Rename ' + title(s));
+    ren.title = 'Rename';
+    ren.append(ico('edit'));
+    ren.onclick = e => { e.stopPropagation(); setDrawer(false); renameSessionModal(s); };
+
+    const cls = document.createElement('span');
+    cls.className = 'sb-item-act danger';
+    cls.setAttribute('role', 'button');
+    cls.setAttribute('aria-label', 'Close ' + title(s));
+    cls.title = 'Close';
+    cls.append(ico('close'));
+    cls.onclick = e => { e.stopPropagation(); setDrawer(false); confirmAction('close', s); };
+
+    actRow.append(ren, cls);
+    meta.append(actRow);
+  }
 
   item.append(dot, body, meta);
   return item;
@@ -528,21 +644,21 @@ function renderSidebar() {
   const keepScroll = container.scrollTop;
   const sections = [];
 
-  // Personal sessions (owner's own sessions where !s.worker, or worker's own sessions when non-owner)
   const mine = owner ? sessions.filter(s => !s.worker) : sessions;
   const mySection = document.createElement('div');
   mySection.className = 'sb-section';
   const myHead = document.createElement('div');
   myHead.className = 'sb-section-head';
   const myTitle = document.createElement('span');
-  myTitle.textContent = owner ? 'Personal (root)' : 'My Sessions';
+  myTitle.textContent = owner ? 'Personal' : 'My Chats';
   const myCount = document.createElement('span');
   myCount.className = 'sb-section-count';
   myCount.textContent = String(mine.length);
-  const myAdd = button('+', () => newSession(false));
+  const myAdd = button('', () => { setDrawer(false); newSession(false); });
   myAdd.className = 'sb-mini-add';
-  myAdd.setAttribute('aria-label', 'New personal session');
-  myAdd.title = 'New personal session';
+  myAdd.setAttribute('aria-label', 'New personal chat');
+  myAdd.title = 'New personal chat';
+  myAdd.append(ico('plus'));
   myHead.append(myTitle, myCount, myAdd);
   mySection.append(myHead);
 
@@ -551,12 +667,11 @@ function renderSidebar() {
   } else {
     const hint = document.createElement('div');
     hint.className = 'sb-empty-hint';
-    hint.textContent = 'No active sessions';
+    hint.textContent = 'No active chats';
     mySection.append(hint);
   }
   sections.push(mySection);
 
-  // Team sessions grouped by worker (Owner view)
   if (owner) {
     const byWorker = new Map();
     for (const g of grants) byWorker.set(g.id, []);
@@ -569,18 +684,19 @@ function renderSidebar() {
     if (byWorker.size > 0 || catalog?.canInvite) {
       const teamSection = document.createElement('div');
       teamSection.className = 'sb-section';
-      const teamSessionsCount = sessions.filter(s => !!s.worker).length;
+      const teamCount = sessions.filter(s => !!s.worker).length;
       const teamHead = document.createElement('div');
       teamHead.className = 'sb-section-head';
       const tTitle = document.createElement('span');
       tTitle.textContent = 'Team';
       const tCount = document.createElement('span');
       tCount.className = 'sb-section-count';
-      tCount.textContent = String(teamSessionsCount);
-      const tAdd = button('+', () => newSession(true));
+      tCount.textContent = String(teamCount);
+      const tAdd = button('', () => { setDrawer(false); newSession(true); });
       tAdd.className = 'sb-mini-add';
-      tAdd.setAttribute('aria-label', 'Launch session for team');
-      tAdd.title = 'Launch session for team';
+      tAdd.setAttribute('aria-label', 'New team chat');
+      tAdd.title = 'New team chat';
+      tAdd.append(ico('plus'));
       teamHead.append(tTitle, tCount, tAdd);
       teamSection.append(teamHead);
 
@@ -607,10 +723,11 @@ function renderSidebar() {
             slug.textContent = workerId;
             wHead.append(slug);
           }
-          const wAdd = button('+', () => newSession(!g && workerId === 'team' ? true : workerId));
+          const wAdd = button('', () => { setDrawer(false); newSession(!g && workerId === 'team' ? true : workerId); });
           wAdd.className = 'sb-mini-add';
-          wAdd.setAttribute('aria-label', 'Launch for ' + workerId);
-          wAdd.title = 'Launch session for ' + (g?.label || workerId);
+          wAdd.setAttribute('aria-label', 'New chat for ' + workerId);
+          wAdd.title = 'New chat for ' + (g?.label || workerId);
+          wAdd.append(ico('plus'));
           wHead.append(wAdd);
           group.append(wHead);
 
@@ -619,7 +736,7 @@ function renderSidebar() {
           } else {
             const empty = document.createElement('div');
             empty.className = 'sb-empty-hint';
-            empty.textContent = g?.status === 'paused' ? 'Paused' : 'No sessions';
+            empty.textContent = g?.status === 'paused' ? 'Paused' : 'No active chats';
             group.append(empty);
           }
           teamSection.append(group);
@@ -634,7 +751,7 @@ function renderSidebar() {
 }
 
 // =====================================================================
-// Pooled xterm.Terminal Cache (0ms Session Switching, LRU up to 4)
+// Pooled xterm.Terminal Cache (Instant Switch, 2500-Line Scrollback)
 // =====================================================================
 function net(text) {
   if (text || !linkReady || ended()) $('latency').hidden = true;
@@ -655,10 +772,7 @@ function disconnectEntry(entry) {
   entry.heartbeat = null;
   entry.retry = null;
   if (entry.socket) {
-    entry.socket.onopen = null;
-    entry.socket.onmessage = null;
-    entry.socket.onclose = null;
-    entry.socket.onerror = null;
+    entry.socket.onopen = entry.socket.onmessage = entry.socket.onclose = entry.socket.onerror = null;
     entry.socket.close();
     entry.socket = null;
   }
@@ -693,28 +807,21 @@ function evictOverflowPool() {
 }
 
 function saveActiveScroll(entry) {
-  if (!entry) return;
-  const vp = entry.container.querySelector('.xterm-viewport');
-  if (vp) {
-    entry.scrollTop = vp.scrollTop;
-    entry.atBottom = vp.scrollHeight - vp.clientHeight - vp.scrollTop < 24;
-  }
+  if (!entry || !entry.term) return;
+  const buf = entry.term.buffer.active;
+  entry.viewportY = buf.viewportY;
+  entry.atBottom = (buf.baseY - buf.viewportY) <= 2;
   entry.viewScrollTop = $('terminal-view').scrollTop;
 }
 
 function restoreActiveScroll(entry) {
-  if (!entry) return;
+  if (!entry || !entry.term) return;
   requestAnimationFrame(() => {
     if (entry.id !== active) return;
-    const vp = entry.container.querySelector('.xterm-viewport');
-    if (vp) {
-      if (entry.atBottom) {
-        entry.term.scrollToBottom();
-      } else {
-        vp.scrollTop = entry.scrollTop;
-      }
-    }
+    if (entry.atBottom) entry.term.scrollToBottom();
+    else if (typeof entry.viewportY === 'number') entry.term.scrollToLine(entry.viewportY);
     $('terminal-view').scrollTop = entry.viewScrollTop || 0;
+    updateScrollFab();
   });
 }
 
@@ -733,7 +840,10 @@ function setView(value, remember = true) {
     if (value === 'reader') scheduleReader();
     else scheduleSize(remember);
   }
+  updateScrollFab();
+  if (typeof applyTerminalTransform === 'function') applyTerminalTransform();
 }
+
 $('mode-reader').onclick = () => { setView('reader'); dialog.close(); };
 $('mode-terminal').onclick = () => { setView('terminal'); dialog.close(); };
 $('hdr-mode-reader').onclick = () => setView('reader');
@@ -747,23 +857,39 @@ function createPoolEntry(id) {
   container.className = 'term-slot';
   container.dataset.session = id;
 
-  // xterm 6 uses its DOM renderer when no canvas/WebGL addon is loaded.
   const t = new Terminal({
     cols: s?.cols || 80,
     rows: s?.rows || 24,
-    fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    fontFamily: '"JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace',
     fontSize: font,
+    lineHeight: 1.22,
     minimumContrastRatio: 4.5,
-    scrollback: matchMedia('(pointer:coarse)').matches ? 800 : 2500,
+    scrollback: 2500,
     theme: {
-      background: '#1F1F1F',
-      foreground: '#F0F2F5',
-      brightBlack: '#8D99AE',
-      cursor: '#ECEEF2',
-      cursorAccent: '#1F1F1F',
-      selectionBackground: 'rgba(0, 120, 212, 0.30)'
+      background: '#0D0F12',
+      foreground: '#E8EDF5',
+      cursor: '#60A5FA',
+      cursorAccent: '#0D0F12',
+      selectionBackground: 'rgba(59, 130, 246, 0.34)',
+      black: '#1E2430',
+      red: '#F87171',
+      green: '#34D399',
+      yellow: '#FBBF24',
+      blue: '#60A5FA',
+      magenta: '#C084FC',
+      cyan: '#22D3EE',
+      white: '#E2E8F0',
+      brightBlack: '#64748B',
+      brightRed: '#FCA5A5',
+      brightGreen: '#6EE7B7',
+      brightYellow: '#FDE047',
+      brightBlue: '#93C5FD',
+      brightMagenta: '#D8B4FE',
+      brightCyan: '#67E8F9',
+      brightWhite: '#F8FAFC'
     }
   });
+
   t.loadAddon(new WebLinksAddon.WebLinksAddon((_, uri) => {
     try {
       const u = new URL(uri);
@@ -787,19 +913,30 @@ function createPoolEntry(id) {
     latencyMs: 0,
     netText: '',
     historyLines: [],
-    deferred: [],
-    deferredSize: 0,
-    needSnapshot: false,
-    scrollTop: 0,
+    viewportY: 0,
     atBottom: true,
     viewScrollTop: 0,
-    needsReconnect: false
+    needsReconnect: false,
+    sgrMouse: true,
+    altScrollUp: 0,
+    externalSize: !!(isMobileViewport() && s?.cols && s.cols > geometry().cols + 8),
+    wideZoomMode: 'readable',
+    customScale: 0,
+    panX: 0,
+    panY: 0,
+    followBottom: true,
+    takeoverUntil: 0
   };
 
   $('terminal').replaceChildren(container);
   t.open(container);
   noAutocorrect(t.textarea);
-  if (matchMedia('(pointer:coarse)').matches) t.textarea.inputMode = 'none';
+  if (matchMedia('(pointer: coarse)').matches) t.textarea.inputMode = 'none';
+
+  t.onScroll(() => {
+    if (entry.id === active) updateScrollFab();
+  });
+
   t.attachCustomKeyEventHandler(ev => {
     if (ev.type === 'keydown' && ev.key === 'Enter' && !ev.altKey && !ev.metaKey) {
       if (ev.ctrlKey) {
@@ -817,6 +954,7 @@ function createPoolEntry(id) {
     }
     return true;
   });
+
   t.onData(text => {
     if (entry.id !== active) return;
     if (!current()?.read_only && entry.socket?.readyState === WebSocket.OPEN) {
@@ -833,16 +971,14 @@ function select(id, force = false) {
   if (id === active && term && !force) return;
   awaitingSession = false;
   cancelPadTap();
-  clearPress();
+  cancelTouchInertia();
 
-  // Park previously active terminal container cleanly (NO dispose, NO reconnect!)
   if (active && active !== id) {
     const prev = termPool.get(active);
     if (prev) {
       clearTimeout(prev.heartbeat);
       clearTimeout(prev.retry);
-      prev.heartbeat = null;
-      prev.retry = null;
+      prev.heartbeat = prev.retry = null;
       if (!prev.liveEnded && (!prev.socket || prev.socket.readyState !== WebSocket.OPEN)) {
         disconnectEntry(prev);
         prev.needsReconnect = true;
@@ -872,13 +1008,13 @@ function select(id, force = false) {
     renderSidebar();
     net('');
     setView(view, false);
+    if (typeof updateWideBar === 'function') updateWideBar();
     return;
   }
 
   let entry = termPool.get(id);
   const reused = !!entry;
   if (reused) {
-    // Touch LRU order
     termPool.delete(id);
     termPool.set(id, entry);
     $('terminal').replaceChildren(entry.container);
@@ -887,7 +1023,6 @@ function select(id, force = false) {
     entry = createPoolEntry(id);
   }
 
-  // Sync globals to active pooled entry
   term = entry.term;
   socket = entry.socket;
   linkReady = entry.linkReady;
@@ -900,7 +1035,7 @@ function select(id, force = false) {
   if (typeof renderWorkspaceTabbar === 'function') renderWorkspaceTabbar();
   net(entry.netText);
   if (entry.linkReady && entry.latencyMs && !ended()) {
-    $('latency').lastElementChild.textContent = entry.latencyMs + ' ms';
+    $('latency').firstElementChild.textContent = entry.latencyMs + ' ms';
     $('latency').hidden = false;
   } else {
     $('latency').hidden = true;
@@ -923,19 +1058,69 @@ function select(id, force = false) {
   }
 }
 
+// Reorder legacy server frames that send ?1000h followed by ?1002l?1003l,
+// which causes xterm to reset active mouse protocol to NONE.
+const LEGACY_MOUSE_BLOCK = /\x1b\[\?1000([hl])\x1b\[\?1002([hl])\x1b\[\?1003([hl])\x1b\[\?1006([hl])/g;
+
+function normalizeMouseModes(entry, data) {
+  if (!data) return data;
+  const fixed = data.replace(LEGACY_MOUSE_BLOCK, (_, m0, m2, m3, m6) => {
+    const off = [];
+    const on = [];
+    for (const [code, flag] of [[1000, m0], [1002, m2], [1003, m3], [1006, m6]]) {
+      if (flag === 'h') on.push('\x1b[?' + code + 'h');
+      else off.push('\x1b[?' + code + 'l');
+    }
+    entry.mouseEnabled = (m0 === 'h' || m2 === 'h' || m3 === 'h');
+    entry.sgrMouse = (m6 === 'h');
+    return off.join('') + on.join('');
+  });
+  const on6 = fixed.lastIndexOf('\x1b[?1006h');
+  const off6 = fixed.lastIndexOf('\x1b[?1006l');
+  if (on6 > off6) entry.sgrMouse = true;
+  else if (off6 > on6) entry.sgrMouse = false;
+  return fixed;
+}
+
 function writeEntryFrame(entry, f) {
+  const payload = normalizeMouseModes(entry, f.data);
+
+  const buf = entry.term.buffer.active;
+  const wasNormal = buf.type !== 'alternate' && buf !== entry.term.buffer.alternate;
+  const wasAtBottom = (buf.baseY - buf.viewportY) <= 2;
+  const keepLine = buf.viewportY;
+
   const resized = entry.term.cols !== f.cols || entry.term.rows !== f.rows;
   if (resized) {
     entry.term.resize(f.cols, f.rows);
+    if (isMobileViewport()) {
+      const phoneCols = geometry().cols;
+      if (f.cols > phoneCols + 8 && Date.now() > (entry.takeoverUntil || 0)) {
+        entry.externalSize = true;
+      } else if (f.cols <= phoneCols + 8) {
+        entry.externalSize = false;
+        entry.customScale = 0;
+        entry.panX = 0;
+        entry.panY = 0;
+      }
+    }
     if (entry.id === active) fitFont();
   }
-  if (f.snapshot) entry.historyLines = [];
+  if (f.snapshot) {
+    entry.historyLines = [];
+    entry.altScrollUp = 0;
+  }
   if (f.history) entry.historyLines = entry.historyLines.concat(f.history).slice(-2500);
   if (entry.id === active) historyLines = entry.historyLines;
-  entry.term.write(f.data, () => {
+
+  entry.term.write(payload, () => {
+    if (wasNormal && !wasAtBottom && !f.snapshot) {
+      entry.term.scrollToLine(keepLine);
+    }
     if (entry.id === active) {
-      if (resized || widthMode) fitFont();
+      if (resized || widthMode || isWideExternalSession(entry)) fitFont();
       if (view === 'reader') scheduleReader();
+      updateScrollFab();
     }
   });
   if (f.clipboard && entry.id === active) {
@@ -943,82 +1128,15 @@ function writeEntryFrame(entry, f) {
   }
 }
 
-function flushSelection() {
-  const entry = termPool.get(active);
-  if (!entry || !term || pressOrigin || nativeSelectionIn($('terminal'))) return;
-  if (entry.needSnapshot) {
-    entry.needSnapshot = false;
-    entry.deferred = [];
-    entry.deferredSize = 0;
-    connectEntry(entry);
-  } else if (entry.deferred.length) {
-    for (const frame of entry.deferred) writeEntryFrame(entry, frame);
-    entry.deferred = [];
-    entry.deferredSize = 0;
-    scheduleReader();
-  }
-}
-
-// Touch emulation and some WebViews omit the browser's word-selection gesture.
-function selectWordAt(x, y) {
-  const rows = $('terminal').querySelector('.xterm-rows');
-  if (!rows || nativeSelectionIn(rows)) return false;
-  const caret = document.caretPositionFromPoint?.(x, y), range = document.createRange();
-  const hit = caret || document.caretRangeFromPoint?.(x, y);
-  const node = caret?.offsetNode || hit?.startContainer;
-  if (node?.nodeType !== Node.TEXT_NODE || !rows.contains(node)) return false;
-  const offset = caret?.offset ?? hit.startOffset;
-  const word = Array.from(node.textContent.matchAll(/[^\s]+/gu)).find(m => m.index <= offset && offset <= m.index + m[0].length);
-  if (!word) return false;
-  range.setStart(node, word.index);
-  range.setEnd(node, word.index + word[0].length);
-  const selection = window.getSelection();
-  selection.removeAllRanges();
-  selection.addRange(range);
-  return true;
-}
-
-let longPress, pressOrigin, selectedByTimer = false;
-function clearPress() { clearTimeout(longPress); pressOrigin = null; }
-$('terminal').addEventListener('pointerdown', e => {
-  if (e.pointerType !== 'touch') return;
-  clearPress();
-  selectedByTimer = false;
-  if (!e.isPrimary) return;
-  pressOrigin = { x: e.clientX, y: e.clientY };
-  longPress = setTimeout(() => { selectedByTimer = selectWordAt(e.clientX, e.clientY); }, 580);
-});
-$('terminal').addEventListener('pointermove', e => {
-  if (pressOrigin && Math.hypot(e.clientX - pressOrigin.x, e.clientY - pressOrigin.y) > 9) {
-    clearPress();
-    flushSelection();
-  }
-});
-$('terminal').addEventListener('touchend', e => {
-  if (selectedByTimer && e.cancelable) e.preventDefault();
-  selectedByTimer = false;
-}, { passive: false });
-for (const name of ['pointerup', 'pointercancel']) {
-  document.addEventListener(name, () => {
-    if (!pressOrigin) return;
-    clearPress();
-    setTimeout(flushSelection, 140);
-  });
-}
-$('terminal').addEventListener('mousedown', e => {
-  if (matchMedia('(pointer:coarse)').matches && e.target.closest('.xterm-rows')) e.stopPropagation();
-}, true);
-document.addEventListener('selectionchange', flushSelection);
-
 function connectEntry(entry) {
   if (!entry || !termPool.has(entry.id)) return;
   disconnectEntry(entry);
-  entry.netText = '↻ Reconnecting…';
+  entry.netText = 'Reconnecting…';
   if (entry.id === active) net(entry.netText);
 
   const url = new URL(apiPrefix() + target('stream', entry.id), base);
   url.searchParams.set('v', '2');
-  if (matchMedia('(pointer:fine)').matches) {
+  if (matchMedia('(pointer: fine)').matches) {
     url.searchParams.set('fps', '60');
     url.searchParams.set('client', 'desktop');
   }
@@ -1035,7 +1153,7 @@ function connectEntry(entry) {
     entry.heartbeat = setTimeout(() => {
       const sess = sessions.find(x => x.id === entry.id);
       if (entry.socket === ws && !entry.liveEnded && !sess?.exited && entry.id === active) {
-        entry.netText = '↻ Reconnecting…';
+        entry.netText = 'Reconnecting…';
         net(entry.netText);
         connectEntry(entry);
       }
@@ -1070,25 +1188,24 @@ function connectEntry(entry) {
         linkReady = true;
         net('');
         if (!ended()) {
-          $('latency').lastElementChild.textContent = entry.latencyMs + ' ms';
+          $('latency').firstElementChild.textContent = entry.latencyMs + ' ms';
           $('latency').hidden = false;
         }
         drainQueue();
-        if (!wasReady) scheduleSize(true);
+        if (!wasReady) {
+          const curSess = sessions.find(x => x.id === entry.id);
+          if (isMobileViewport() && (entry.externalSize || (curSess?.cols && curSess.cols > geometry().cols + 8))) {
+            entry.externalSize = true;
+            fitFont();
+          } else {
+            scheduleSize(true);
+          }
+        }
       }
       return;
     }
 
-    if (entry.id === active && (pressOrigin || nativeSelectionIn($('terminal')))) {
-      if (!entry.needSnapshot) {
-        entry.deferredSize += f.data.length;
-        if (entry.deferredSize <= 1024 * 1024) entry.deferred.push(f);
-        else { entry.deferred = []; entry.needSnapshot = true; }
-      }
-    } else {
-      if (entry.id === active) flushSelection();
-      if (entry.socket === ws) writeEntryFrame(entry, f);
-    }
+    writeEntryFrame(entry, f);
 
     if (f.exited) {
       clearTimeout(entry.heartbeat);
@@ -1106,14 +1223,13 @@ function connectEntry(entry) {
     if (ws !== entry.socket || !termPool.has(entry.id) || entry.liveEnded) return;
     entry.linkReady = false;
     clearTimeout(entry.heartbeat);
-    entry.netText = '↻ Reconnecting…';
+    entry.netText = 'Reconnecting…';
     if (entry.id === active) {
       linkReady = false;
       net(entry.netText);
       entry.retry = setTimeout(() => connectEntry(entry), entry.backoff);
       entry.backoff = Math.min(5000, entry.backoff * 2);
     } else {
-      // Parked terminal: reconnect lazily on next switch to save sockets
       entry.needsReconnect = true;
     }
   };
@@ -1125,11 +1241,9 @@ function resume() {
   connectEvents();
   const entry = termPool.get(active);
   if (entry && !ended()) {
-    if (!entry.socket || entry.socket.readyState !== WebSocket.OPEN) {
-      connectEntry(entry);
-    } else if (!entry.waitingNonce) {
-      try { entry.probe?.(); }
-      catch { connectEntry(entry); }
+    if (!entry.socket || entry.socket.readyState !== WebSocket.OPEN) connectEntry(entry);
+    else if (!entry.waitingNonce) {
+      try { entry.probe?.(); } catch { connectEntry(entry); }
     }
   }
   refresh().catch(() => {});
@@ -1148,7 +1262,7 @@ window.addEventListener('offline', () => {
   for (const entry of termPool.values()) {
     disconnectEntry(entry);
     if (entry.id === active && !ended()) {
-      entry.netText = '↻ Reconnecting…';
+      entry.netText = 'Offline';
       net(entry.netText);
     } else if (!entry.liveEnded) {
       entry.needsReconnect = true;
@@ -1164,11 +1278,11 @@ async function updateWake() {
   }
   if (wakeLock && !wakeLock.released) return;
   try { wakeLock = await navigator.wakeLock.request('screen'); }
-  catch { save('wake', false); notice('Screen wake lock is unavailable'); }
+  catch { save('wake', false); notice('Screen wake lock unavailable'); }
 }
 
 // =====================================================================
-// Bottom Sheets & Modals
+// Sheets & Modals
 // =====================================================================
 function pane(label, items, kind = '', mode = '') {
   $('view-options').hidden = kind !== 'settings';
@@ -1185,205 +1299,129 @@ function pane(label, items, kind = '', mode = '') {
 }
 
 function fillSessionSheet() {
-  const signature = JSON.stringify(sessions.map(s => [s.id, s.worker || '', s.id === active, title(s), status(s), uptime(s), s.shared, s.read_only]));
-  if (signature === rowSignature) return;
-  rowSignature = signature;
+  const sig = JSON.stringify(sessions.map(s => [s.id, s.worker || '', s.id === active, title(s), status(s), uptime(s), s.shared, s.read_only]));
+  if (sig === rowSignature) return;
+  rowSignature = sig;
   const keepScroll = content.scrollTop;
+
   const items = sessions.map(s => {
-    const row = button('', () => { if (appMode !== 'terminal') setMode('terminal'); select(s.id); dialog.close(); });
+    const row = button('', () => {
+      if (appMode !== 'terminal') setMode('terminal');
+      select(s.id);
+      dialog.close();
+    });
     row.className = 'session-row';
     row.dataset.id = s.id;
     row.setAttribute('aria-current', String(s.id === active));
-    const dot = document.createElement('i'), label = document.createElement('span'), name = document.createElement('strong');
-    const detail = document.createElement('small'), side = document.createElement('div'), tag = document.createElement('small');
+
+    const dot = document.createElement('i');
     dot.className = dotClass(status(s));
+
+    const info = document.createElement('div');
+    info.className = 'session-row-info';
+    const name = document.createElement('strong');
     name.textContent = (s.worker ? '[' + s.worker + '] ' : '') + title(s);
-    tag.textContent = status(s) + ' · ' + uptime(s);
-    detail.textContent = s.dir + ' · ' + (s.shared ? 'Shared with team' : 'Personal');
-    label.append(name, detail);
+    const detail = document.createElement('small');
+    detail.textContent = s.dir + ' · ' + status(s) + (s.shared ? ' · Team' : '');
+    info.append(name, detail);
+
+    const side = document.createElement('div');
     side.className = 'session-row-side';
-    side.append(tag);
+    const up = document.createElement('span');
+    up.className = 'session-row-time';
+    up.textContent = uptime(s);
+    side.append(up);
+
     if (!s.read_only) {
-      const btns = document.createElement('div');
-      btns.className = 'session-row-actions';
       const ren = document.createElement('span');
       ren.className = 'session-row-act';
-      ren.textContent = '✎';
       ren.setAttribute('role', 'button');
       ren.setAttribute('aria-label', 'Rename ' + title(s));
+      ren.append(ico('edit'));
       ren.onclick = e => { e.stopPropagation(); renameSessionModal(s); };
+
       const cls = document.createElement('span');
       cls.className = 'session-row-act danger';
-      cls.textContent = '×';
       cls.setAttribute('role', 'button');
       cls.setAttribute('aria-label', 'Close ' + title(s));
+      cls.append(ico('close'));
       cls.onclick = e => { e.stopPropagation(); confirmAction('close', s); };
-      btns.append(ren, cls);
-      side.append(btns);
+
+      side.append(ren, cls);
     }
-    row.append(dot, label, side);
+
+    row.append(dot, info, side);
     return row;
   });
-  const add = button('+ Launch Agent', () => newSession(false));
+
+  const add = button('New Chat', () => newSession(false));
   add.className = 'primary';
   items.push(add);
-  const focused = content.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+
   content.replaceChildren(...items);
   content.scrollTop = keepScroll;
-  if (focused) items.find(b => b.dataset.id === focused)?.focus({ preventScroll: true });
 }
 
-function showSessions() { rowSignature = ''; pane('Active Sessions', [], 'sessions'); fillSessionSheet(); }
+function showSessions() {
+  rowSignature = '';
+  pane('Chats', [], 'sessions');
+  fillSessionSheet();
+}
 $('sessions').onclick = showSessions;
-$('session-name').ondblclick = e => { const s = current(); if (s && !s.read_only) { e.stopPropagation(); renameSessionModal(s); } };
+$('session-name').ondblclick = e => {
+  const s = current();
+  if (s && !s.read_only) { e.stopPropagation(); renameSessionModal(s); }
+};
 $('dismiss').onclick = () => dialog.close();
 dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
 
-const sheet = dialog.querySelector('.sheet'), head = dialog.querySelector('.sheet-head');
-let drag = null;
-head.onpointerdown = e => {
-  if (e.target.closest('button') || !e.isPrimary || dialog.dataset.mode === 'modal') return;
-  drag = e.clientY;
-  head.setPointerCapture(e.pointerId);
-};
-head.onpointermove = e => { if (drag !== null) sheet.style.transform = 'translateY(' + Math.max(0, e.clientY - drag) + 'px)'; };
-head.onpointerup = e => { if (drag !== null && e.clientY - drag > 52) dialog.close(); drag = null; sheet.style.transform = ''; };
-head.onpointercancel = dialog.onclose = () => { drag = null; sheet.style.transform = ''; delete dialog.dataset.mode; };
+// Swipe down sheet header to close on mobile.
+(() => {
+  const sheetEl = dialog.querySelector('.sheet');
+  const headEl = dialog.querySelector('.sheet-head');
+  let dragY = null;
+  headEl.onpointerdown = e => {
+    if (e.target.closest('button') || !e.isPrimary || dialog.dataset.mode === 'modal') return;
+    dragY = e.clientY;
+    headEl.setPointerCapture(e.pointerId);
+  };
+  headEl.onpointermove = e => {
+    if (dragY !== null) sheetEl.style.transform = 'translateY(' + Math.max(0, e.clientY - dragY) + 'px)';
+  };
+  headEl.onpointerup = e => {
+    if (dragY !== null && e.clientY - dragY > 56) dialog.close();
+    dragY = null;
+    sheetEl.style.transform = '';
+  };
+  headEl.onpointercancel = dialog.onclose = () => {
+    dragY = null;
+    sheetEl.style.transform = '';
+    delete dialog.dataset.mode;
+  };
+})();
 
 // =====================================================================
-// Session Launch Flow (Owner personal, Team, or Specific Worker)
+// 1-Screen New Chat Sheet (Installed Agents First + Inline Folder Picker)
 // =====================================================================
-function launchQuery() {
-  if (launchWorker) return 'worker=' + encodeURIComponent(launchWorker);
-  if (teamLaunch) return 'execution=team';
-  return '';
-}
-
-async function newSession(targetOpt = false) {
-  if (!catalog) return;
-  if (typeof targetOpt === 'string' && targetOpt) {
-    launchWorker = targetOpt;
-    teamLaunch = false;
-  } else {
-    launchWorker = '';
-    teamLaunch = targetOpt === true;
-  }
-  const q = launchQuery();
-  launchCatalog = q ? await api('catalog?' + q) : catalog;
-  const items = Object.keys(launchCatalog.hosts).map(h => button(h === 'local' ? 'This Server' : h, () => pickDir(h)));
-  if (isOwner() && !teamLaunch && !launchWorker) {
-    items.push(button('Launch for Team', () => newSession(true)));
-  }
-  const heading = launchWorker
-    ? 'Launch for @' + launchWorker
-    : teamLaunch ? 'Launch for Team' : '1 · Server';
-  pane(heading, items);
-}
-$('first').onclick = $('new-session').onclick = () => newSession(false);
-
-async function pickDir(host, path = '') {
-  if (!path) path = launchCatalog?.hosts?.[host]?.[0] || '~';
-  const ticket = ++folderRequest;
-  const field = noAutocorrect(document.createElement('input'));
-  field.placeholder = '~/projects/my-app';
-  field.setAttribute('aria-label', 'Folder path');
-  const next = () => { if (field.value.trim()) pickDir(host, field.value.trim()); };
-  field.onkeydown = e => { if (e.key === 'Enter') next(); };
-  const saved = prefs('recent:' + launchKey(host), []);
-  const recent = [...new Set([...saved, ...sessions.filter(s => s.host === host && !s.read_only && !teamLaunch && !launchWorker && !s.worker).slice().reverse().map(s => s.dir)])].slice(0, 8);
-  const chips = document.createElement('section');
-  chips.className = 'recent-projects';
-  if (recent.length) {
-    const label = document.createElement('strong');
-    label.textContent = 'Recent Projects';
-    chips.append(label, ...recent.map(dir => button(dir, () => startWithDefault(host, dir))));
-  }
-  const folders = document.createElement('section');
-  folders.className = 'folder-list';
-  const currentPath = document.createElement('strong');
-  currentPath.textContent = path;
-  const actions = document.createElement('div');
-  actions.className = 'folder-actions';
-  const open = button('Open Here', () => startWithDefault(host, currentPath.textContent));
-  open.className = 'primary';
-  actions.append(open, button('Choose Agent', () => pickAgent(host, currentPath.textContent)));
-  const manual = document.createElement('details'), summary = document.createElement('summary');
-  summary.textContent = 'Go to path';
-  manual.append(summary, field, button('Go', next));
-  const roots = document.createElement('div');
-  roots.className = 'folder-actions';
-  const rootChoices = isOwner() && !launchWorker && !teamLaunch
-    ? ['/', '~', '/opt', '/var/www']
-    : (launchCatalog?.hosts?.[host]?.length ? launchCatalog.hosts[host] : ['~']);
-  roots.append(...rootChoices.map(dir => button(dir, () => pickDir(host, dir))));
-  pane('2 · Project Folder', [
-    chips, roots, currentPath, actions, folders,
-    ...(launchCatalog.hosts[host] || []).filter(dir => !recent.includes(dir)).map(dir => button(dir, () => pickAgent(host, dir))),
-    manual,
-    button('← Servers', () => newSession(launchWorker || teamLaunch))
-  ], 'folders');
-  try {
-    const params = { host, path };
-    if (launchWorker) params.worker = launchWorker;
-    else if (teamLaunch) params.execution = 'team';
-    const result = await api('dirs?' + new URLSearchParams(params));
-    if (ticket !== folderRequest || sheetKind !== 'folders' || !dialog.open) return;
-    currentPath.textContent = result.path;
-    if (result.missing) {
-      actions.hidden = true;
-      const items = [];
-      const info = document.createElement('p');
-      info.textContent = 'Folder not found: ' + result.path;
-      items.push(info);
-      if (result.suggestion) {
-        const hint = document.createElement('p');
-        hint.textContent = 'Did you mean:';
-        const sugBtn = button('▸ ' + result.suggestion, () => pickDir(host, result.suggestion));
-        sugBtn.className = 'primary';
-        items.push(hint, sugBtn);
-      }
-      if (result.can_create) {
-        const createBtn = button('+ Create Folder', async () => {
-          createBtn.disabled = true;
-          try {
-            const q = launchQuery();
-            const created = await api(q ? 'dirs?' + q : 'dirs', { host, path: result.path });
-            notice('Created folder: ' + created.path);
-            pickDir(host, created.path);
-          } catch (err) {
-            createBtn.disabled = false;
-            notice(err.message || 'Failed to create folder');
-          }
-        });
-        if (!result.suggestion) createBtn.className = 'primary';
-        items.push(createBtn);
-      }
-      folders.replaceChildren(...items);
-      return;
-    }
-    actions.hidden = false;
-    folders.replaceChildren(
-      ...(result.parent !== result.path ? [button('↑ ' + result.parent, () => pickDir(host, result.parent))] : []),
-      ...result.dirs.map(dir => button('▸ ' + dir, () => pickDir(host, result.path.replace(/\/$/, '') + '/' + dir)))
-    );
-  } catch (e) {
-    if (ticket === folderRequest && sheetKind === 'folders' && dialog.open) folders.textContent = e.message;
-  }
-}
-
 let starting = false;
-function launchKey(host) { return (launchWorker ? 'w:' + launchWorker + ':' : teamLaunch ? 'team:' : '') + host; }
-async function startSession(host, dir, id, name = '') {
+
+function launchKey(host, targetVal) {
+  return (targetVal && targetVal !== 'personal' ? targetVal + ':' : '') + host;
+}
+
+async function startSession(host, dir, agentId, name = '', targetVal = 'personal') {
   if (starting) return;
   starting = true;
   try {
     const { cols, rows } = geometry();
-    const q = launchQuery();
-    const body = { host, dir, agent: id, cols, rows };
+    const q = targetVal === 'team'
+      ? 'execution=team'
+      : (targetVal && targetVal !== 'personal' ? 'worker=' + encodeURIComponent(targetVal) : '');
+    const body = { host, dir, agent: agentId, cols, rows };
     if (name && name.trim()) body.name = name.trim();
     const s = await api(q ? 'sessions?' + q : 'sessions', body);
-    const key = launchKey(host);
-    save('agent:' + key, id);
+    const key = launchKey(host, targetVal);
+    save('agent:' + key, agentId);
     save('recent:' + key, [dir, ...prefs('recent:' + key, []).filter(p => p !== dir)].slice(0, 8));
     ++refreshSeq;
     pendingSessionId = s.id;
@@ -1397,28 +1435,382 @@ async function startSession(host, dir, id, name = '') {
     starting = false;
   }
 }
-function startWithDefault(host, dir) {
-  const id = prefs('agent:' + launchKey(host), '');
-  if (id && launchCatalog.agents.some(a => a.id === id)) return startSession(host, dir, id);
-  if (launchCatalog.agents.length) return startSession(host, dir, launchCatalog.agents[0].id);
-  notice('No available agents');
-}
-function pickAgent(host, dir) {
+
+async function newSession(targetOpt = false, presetDir = '') {
+  if (!catalog) return;
+  let targetVal = 'personal';
+  if (typeof targetOpt === 'string' && targetOpt) targetVal = targetOpt;
+  else if (targetOpt === true) targetVal = 'team';
+
+  const state = {
+    target: targetVal,
+    cat: catalog,
+    host: 'local',
+    agent: '',
+    dir: presetDir || '',
+    name: '',
+    showAllAgents: false,
+    browserOpen: false,
+    browseTicket: 0,
+    loading: false,
+    error: ''
+  };
+
+  async function loadTargetCatalog() {
+    const q = state.target === 'team'
+      ? 'execution=team'
+      : (state.target !== 'personal' ? 'worker=' + encodeURIComponent(state.target) : '');
+    state.cat = q ? await api('catalog?' + q) : catalog;
+    const hostList = Object.keys(state.cat.hosts || { local: ['~'] });
+    if (!hostList.includes(state.host)) state.host = hostList[0] || 'local';
+
+    const allAgents = state.cat.agents || [];
+    const installed = allAgents.filter(a => a.installed !== false);
+    const preferred = prefs('agent:' + launchKey(state.host, state.target), '');
+    const pool = installed.length ? installed : allAgents;
+    if (!state.agent || !allAgents.some(a => a.id === state.agent)) {
+      state.agent = pool.find(a => a.id === preferred)?.id || pool[0]?.id || '';
+    }
+
+    if (!state.dir) {
+      const saved = prefs('recent:' + launchKey(state.host, state.target), []);
+      const curDir = (state.target === 'personal' && current() && !current().worker && current().host === state.host)
+        ? current().dir
+        : '';
+      state.dir = curDir || saved[0] || state.cat.hosts?.[state.host]?.[0] || '~';
+    }
+  }
+
+  try {
+    await loadTargetCatalog();
+  } catch (e) {
+    notice(e.message || 'Failed to load catalog');
+    return;
+  }
+
+  const form = document.createElement('form');
+  form.className = 'nc-form';
+
+  const errBox = document.createElement('div');
+  errBox.className = 'form-error';
+  errBox.hidden = true;
+
+  const targetSection = document.createElement('div');
+  targetSection.className = 'nc-section';
+  const hostSection = document.createElement('div');
+  hostSection.className = 'nc-section';
+  const agentSection = document.createElement('div');
+  agentSection.className = 'nc-section';
+  const dirSection = document.createElement('div');
+  dirSection.className = 'nc-section';
+  const browserBox = document.createElement('div');
+  browserBox.className = 'nc-browser';
+  browserBox.hidden = true;
+
   const nameInput = document.createElement('input');
   nameInput.type = 'text';
   nameInput.maxLength = 80;
-  nameInput.placeholder = 'Instance name (optional, e.g. auth-refactor)';
+  nameInput.placeholder = 'Optional chat name (e.g. fix-scroll)';
   nameInput.autocomplete = 'off';
-  nameInput.setAttribute('aria-label', 'Instance name');
-  pane('3 · Agent', [
-    nameInput,
-    ...launchCatalog.agents.map(a => button(a.name, () => startSession(host, dir, a.id, nameInput.value))),
-    button('← Folders', () => pickDir(host, dir))
-  ]);
+  nameInput.setAttribute('aria-label', 'Chat name');
+  nameInput.oninput = () => { state.name = nameInput.value; };
+
+  const nameSection = document.createElement('div');
+  nameSection.className = 'nc-section';
+  const nameLbl = document.createElement('span');
+  nameLbl.className = 'nc-label';
+  nameLbl.textContent = 'Name (optional)';
+  nameSection.append(nameLbl, nameInput);
+
+  const startBtn = document.createElement('button');
+  startBtn.type = 'submit';
+  startBtn.className = 'primary nc-start-btn';
+
+  function showErr(msg) {
+    state.error = msg || '';
+    errBox.textContent = state.error;
+    errBox.hidden = !state.error;
+  }
+
+  function updateStartBtn() {
+    const aName = (state.cat.agents || []).find(a => a.id === state.agent)?.name || state.agent || 'Agent';
+    const dName = folderBase(state.dir);
+    startBtn.disabled = state.loading || !state.agent;
+    startBtn.textContent = state.loading ? 'Starting…' : ('Start ' + aName + ' in ' + dName);
+  }
+
+  function renderTargetRow() {
+    if (!isOwner() || (!catalog?.canInvite && grants.length === 0)) {
+      targetSection.hidden = true;
+      return;
+    }
+    targetSection.hidden = false;
+    const lbl = document.createElement('span');
+    lbl.className = 'nc-label';
+    lbl.textContent = 'Workspace';
+    const row = document.createElement('div');
+    row.className = 'nc-agent-grid';
+    const opts = [['personal', 'Personal'], ['team', 'Team'], ...grants.map(g => [g.id, '@' + (g.label || g.id)])];
+    for (const [val, label] of opts) {
+      const chip = button(label, async () => {
+        if (state.target === val) return;
+        state.target = val;
+        state.dir = '';
+        state.browserOpen = false;
+        browserBox.hidden = true;
+        showErr('');
+        await loadTargetCatalog();
+        renderAll();
+      });
+      chip.className = 'nc-chip';
+      chip.setAttribute('aria-pressed', String(state.target === val));
+      row.append(chip);
+    }
+    targetSection.replaceChildren(lbl, row);
+  }
+
+  function renderHostRow() {
+    const hosts = Object.keys(state.cat.hosts || { local: ['~'] });
+    if (hosts.length <= 1) {
+      hostSection.hidden = true;
+      return;
+    }
+    hostSection.hidden = false;
+    const lbl = document.createElement('span');
+    lbl.className = 'nc-label';
+    lbl.textContent = 'Server';
+    const row = document.createElement('div');
+    row.className = 'nc-agent-grid';
+    for (const h of hosts) {
+      const chip = button(h === 'local' ? 'This Server' : h, () => {
+        state.host = h;
+        state.dir = state.cat.hosts[h]?.[0] || '~';
+        renderAll();
+      });
+      chip.className = 'nc-chip';
+      chip.setAttribute('aria-pressed', String(state.host === h));
+      row.append(chip);
+    }
+    hostSection.replaceChildren(lbl, row);
+  }
+
+  function renderAgents() {
+    const all = state.cat.agents || [];
+    const installed = all.filter(a => a.installed !== false);
+    const unavailable = all.filter(a => a.installed === false);
+    const visible = state.showAllAgents ? all : (installed.length ? installed : all);
+
+    const head = document.createElement('div');
+    head.className = 'nc-label-row';
+    const lbl = document.createElement('span');
+    lbl.className = 'nc-label';
+    lbl.textContent = 'Agent';
+    head.append(lbl);
+    if (unavailable.length && installed.length) {
+      const toggle = button(
+        state.showAllAgents ? 'Hide unavailable' : ('Show all (' + all.length + ')'),
+        () => { state.showAllAgents = !state.showAllAgents; renderAgents(); }
+      );
+      toggle.className = 'nc-link';
+      head.append(toggle);
+    }
+
+    const grid = document.createElement('div');
+    grid.className = 'nc-agent-grid';
+    for (const a of visible) {
+      const chip = button(a.name || a.id, () => {
+        state.agent = a.id;
+        showErr('');
+        renderAgents();
+        updateStartBtn();
+      });
+      chip.className = 'nc-chip' + (a.installed === false ? ' is-dim' : '');
+      chip.setAttribute('aria-pressed', String(state.agent === a.id));
+      grid.append(chip);
+    }
+    agentSection.replaceChildren(head, grid);
+  }
+
+  async function loadFolderBrowser(pathToLoad) {
+    const ticket = ++state.browseTicket;
+    browserBox.hidden = false;
+    browserBox.replaceChildren(Object.assign(document.createElement('div'), { className: 'sb-empty-hint', textContent: 'Loading folders…' }));
+
+    try {
+      const params = { host: state.host, path: pathToLoad };
+      if (state.target === 'team') params.execution = 'team';
+      else if (state.target !== 'personal') params.worker = state.target;
+      const res = await api('dirs?' + new URLSearchParams(params));
+      if (ticket !== state.browseTicket || !dialog.open) return;
+
+      state.dir = res.path || pathToLoad;
+      renderDirSection(false);
+
+      const roots = document.createElement('div');
+      roots.className = 'nc-browser-roots';
+      const rootChoices = (isOwner() && state.target === 'personal')
+        ? ['~', '/root', '/', '/opt', '/srv', '/var/www']
+        : (state.cat.hosts?.[state.host]?.length ? state.cat.hosts[state.host] : ['~']);
+      for (const r of rootChoices) {
+        roots.append(button(r, () => loadFolderBrowser(r)));
+      }
+
+      const pathInput = noAutocorrect(document.createElement('input'));
+      pathInput.type = 'text';
+      pathInput.placeholder = '/path/to/project';
+      pathInput.value = state.dir;
+      pathInput.setAttribute('aria-label', 'Folder path');
+      const go = () => { if (pathInput.value.trim()) loadFolderBrowser(pathInput.value.trim()); };
+      pathInput.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); go(); } };
+      const goBtn = button('Go', go);
+      goBtn.className = 'secondary';
+      const pathRow = document.createElement('div');
+      pathRow.className = 'dir-add-row';
+      pathRow.append(pathInput, goBtn);
+
+      const list = document.createElement('div');
+      list.className = 'nc-browser-list';
+
+      if (res.missing) {
+        const msg = document.createElement('div');
+        msg.className = 'sb-empty-hint';
+        msg.textContent = 'Folder does not exist: ' + res.path;
+        list.append(msg);
+        if (res.suggestion) {
+          const sug = button('Use ' + res.suggestion, () => loadFolderBrowser(res.suggestion));
+          sug.className = 'secondary';
+          list.append(sug);
+        }
+        if (res.can_create) {
+          const mk = button('Create folder ' + res.path, async () => {
+            mk.disabled = true;
+            const q = state.target === 'team'
+              ? 'execution=team'
+              : (state.target !== 'personal' ? 'worker=' + encodeURIComponent(state.target) : '');
+            const created = await api(q ? 'dirs?' + q : 'dirs', { host: state.host, path: res.path });
+            notice('Created ' + created.path);
+            loadFolderBrowser(created.path);
+          });
+          mk.className = 'primary';
+          list.append(mk);
+        }
+      } else {
+        if (res.parent && res.parent !== res.path) {
+          const upBtn = button('', () => loadFolderBrowser(res.parent));
+          upBtn.append(ico('up'), document.createTextNode('.. (' + folderBase(res.parent) + ')'));
+          list.append(upBtn);
+        }
+        for (const d of (res.dirs || [])) {
+          const full = (res.path === '/' ? '' : res.path.replace(/\/$/, '')) + '/' + d;
+          const b = button('', () => loadFolderBrowser(full));
+          b.append(ico('folder'), document.createTextNode(d));
+          list.append(b);
+        }
+        if (!res.dirs?.length) {
+          const empty = document.createElement('div');
+          empty.className = 'sb-empty-hint';
+          empty.textContent = 'No subfolders here';
+          list.append(empty);
+        }
+      }
+
+      browserBox.replaceChildren(roots, pathRow, list);
+    } catch (e) {
+      if (ticket !== state.browseTicket) return;
+      browserBox.replaceChildren(Object.assign(document.createElement('div'), { className: 'form-error', textContent: e.message || 'Cannot read folder' }));
+    }
+  }
+
+  function renderDirSection(syncBrowser = true) {
+    const saved = prefs('recent:' + launchKey(state.host, state.target), []);
+    const fromSessions = sessions
+      .filter(s => s.host === state.host && !s.read_only && (state.target === 'personal' ? !s.worker : s.worker === state.target))
+      .slice()
+      .reverse()
+      .map(s => s.dir);
+    const configured = state.cat.hosts?.[state.host] || [];
+    const recent = [...new Set([...saved, ...fromSessions, ...configured])].slice(0, 6);
+
+    const head = document.createElement('div');
+    head.className = 'nc-label-row';
+    const lbl = document.createElement('span');
+    lbl.className = 'nc-label';
+    lbl.textContent = 'Project folder';
+    head.append(lbl);
+
+    const pathBar = document.createElement('div');
+    pathBar.className = 'nc-path-bar';
+    const pathText = document.createElement('span');
+    pathText.className = 'nc-path-text';
+    pathText.textContent = state.dir;
+    pathText.title = state.dir;
+
+    const browseBtn = button(state.browserOpen ? 'Done' : 'Browse', () => {
+      state.browserOpen = !state.browserOpen;
+      if (state.browserOpen) loadFolderBrowser(state.dir);
+      else browserBox.hidden = true;
+      renderDirSection(false);
+    });
+    browseBtn.className = 'secondary nc-browse-btn';
+    pathBar.append(pathText, browseBtn);
+
+    const parts = [head, pathBar];
+    if (recent.length) {
+      const chips = document.createElement('div');
+      chips.className = 'nc-agent-grid';
+      for (const dir of recent) {
+        const chip = button(folderBase(dir) === '~' ? '~' : folderBase(dir), () => {
+          state.dir = dir;
+          showErr('');
+          renderDirSection(false);
+          if (state.browserOpen) loadFolderBrowser(dir);
+          updateStartBtn();
+        });
+        chip.title = dir;
+        chip.className = 'nc-chip nc-chip-mono';
+        chip.setAttribute('aria-pressed', String(state.dir === dir));
+        chips.append(chip);
+      }
+      parts.push(chips);
+    }
+    if (syncBrowser && !state.browserOpen) browserBox.hidden = true;
+    parts.push(browserBox);
+    dirSection.replaceChildren(...parts);
+    updateStartBtn();
+  }
+
+  function renderAll() {
+    renderTargetRow();
+    renderHostRow();
+    renderAgents();
+    renderDirSection();
+    updateStartBtn();
+  }
+
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (!state.agent || state.loading) return;
+    showErr('');
+    state.loading = true;
+    updateStartBtn();
+    try {
+      await startSession(state.host, state.dir, state.agent, state.name, state.target);
+    } catch (err) {
+      state.loading = false;
+      showErr(err.message || 'Failed to start chat');
+      updateStartBtn();
+    }
+  };
+
+  renderAll();
+  form.append(errBox, agentSection, dirSection, targetSection, hostSection, nameSection, startBtn);
+  pane('New Chat', [form], 'new-chat');
 }
 
+$('first').onclick = $('new-session').onclick = () => newSession(false);
+
 // =====================================================================
-// Clipboard & Actions Menu
+// Clipboard & Actions Sheet
 // =====================================================================
 async function copyText(text) {
   if (navigator.clipboard?.writeText) {
@@ -1439,49 +1831,54 @@ async function copyText(text) {
 function outputSelection() {
   const area = $(view === 'reader' ? 'reader' : 'terminal');
   if (nativeSelectionIn(area)) return window.getSelection().toString();
-  return view === 'terminal' ? term?.getSelection() || '' : '';
+  return view === 'terminal' ? (term?.getSelection() || '') : '';
 }
 
 function copyOutput(selection) {
   clearModifiers();
   const text = selection || (term && bufferLines(term, true).join('\n'));
   if (!text) { notice('No text on screen'); return; }
-  copyText(text).catch(() => notice('Browser denied clipboard access'));
+  copyText(text).catch(() => notice('Clipboard permission denied'));
 }
 
 function confirmAction(op, targetSession = current()) {
   const s = targetSession;
   if (!s) return;
-  const label = op === 'close' ? 'Close' : op === 'shell' ? 'Drop to Shell' : 'Restart';
+  const label = op === 'close' ? 'Close Chat' : op === 'shell' ? 'Drop to Shell' : 'Restart Agent';
   const confirmBtn = button(label, async () => {
+    confirmBtn.disabled = true;
     const created = await api(target(op, s.id), {});
     dialog.close();
     if (op === 'close') disposePoolEntry(s.id);
     await refresh();
     if (created && active !== created.id) select(created.id);
   });
-  if (op === 'close') confirmBtn.className = 'danger';
-  pane(label + ' ' + title(s) + '?', [
-    confirmBtn,
-    button('Cancel', () => dialog.close())
-  ]);
+  confirmBtn.className = op === 'close' ? 'danger' : 'primary';
+  const cancelBtn = button('Cancel', () => dialog.close());
+  cancelBtn.className = 'secondary';
+  pane(label + ' · ' + title(s), [confirmBtn, cancelBtn]);
 }
 
 function settings() {
   const row = fontRow();
+
   const wake = button('', async () => { save('wake', !prefs('wake', false)); await updateWake(); wakeLabel(); });
-  const wakeLabel = () => wake.textContent = 'Keep screen awake · ' + (prefs('wake', false) ? 'on' : 'off');
+  const wakeLabel = () => { wake.textContent = 'Keep screen awake · ' + (prefs('wake', false) ? 'On' : 'Off'); };
   wakeLabel();
+
   const buzz = button('', () => { save('vibrate', !prefs('vibrate', false)); buzzLabel(); });
-  const buzzLabel = () => buzz.textContent = 'Vibrate when ready · ' + (prefs('vibrate', false) ? 'on' : 'off');
+  const buzzLabel = () => { buzz.textContent = 'Vibrate when ready · ' + (prefs('vibrate', false) ? 'On' : 'Off'); };
   buzzLabel();
 
   const items = [row, wake, buzz, button('Quick Prompts…', editSnippets)];
 
   if (typeof openCommandPalette === 'function') {
-    items.unshift(button('⌘K Command Palette', () => { dialog.close(); openCommandPalette(); }));
+    items.unshift(button('Command Palette', () => { dialog.close(); openCommandPalette(); }));
   }
-  items.unshift(button('Files Manager', () => { dialog.close(); setMode('files'); }));
+  items.unshift(
+    button('Files', () => { dialog.close(); setMode('files'); }),
+    button('Session Grid', () => { dialog.close(); setMode('grid'); })
+  );
   if (isOwner()) {
     items.unshift(button('Access Control', () => { dialog.close(); setMode('access'); }));
   }
@@ -1491,23 +1888,34 @@ function settings() {
 
   const s = current();
   if (s?.can_share) {
-    items.unshift(button(s.shared ? 'Shared with team' : 'Personal only', () => {
-      pane('Session Visibility', [
+    items.unshift(button(s.shared ? 'Visibility: Shared with team' : 'Visibility: Personal only', () => {
+      pane('Chat Visibility', [
         button('Personal only', () => changeVisibility(s.id, false)),
         button('Shared with team' + (s.share_read_only ? ' · read-only' : ''), () => changeVisibility(s.id, true))
       ]);
     }));
   }
   if (s && !s.read_only) {
-    items.unshift(button('✎ Rename session', () => renameSessionModal(s)));
-    items.push(button('↻ Redraw screen', async () => { await api(target('redraw'), {}); dialog.close(); }));
-    if (!s.shell && !s.exited) items.push(button('↩ Drop to shell', () => confirmAction('shell')));
-    items.push(button('Restart agent', () => confirmAction('restart')), button('Close session', () => confirmAction('close')));
+    items.unshift(button('Rename chat', () => renameSessionModal(s)));
+    items.push(button('Redraw screen', async () => { await api(target('redraw'), {}); dialog.close(); }));
+    if (!s.shell && !s.exited) items.push(button('Drop to shell', () => confirmAction('shell')));
+    items.push(button('Restart agent', () => confirmAction('restart')));
+    const closeBtn = button('Close chat', () => confirmAction('close'));
+    closeBtn.className = 'danger';
+    items.push(closeBtn);
   }
-  if (active && term) items.push(button('Copy entire screen', () => copyText(bufferLines(term, true).join('\n'))));
-  pane('Actions', items, 'settings');
+  if (active && term) {
+    items.push(button('Copy visible screen', () => { copyText(bufferLines(term, true).join('\n')); dialog.close(); }));
+  }
+
+  pane('Actions & Display', items, 'settings');
 }
-async function changeVisibility(id, shared) { await api(target('visibility', id), { shared }); dialog.close(); await refresh(); }
+
+async function changeVisibility(id, shared) {
+  await api(target('visibility', id), { shared });
+  dialog.close();
+  await refresh();
+}
 $('menu').onclick = settings;
 
 // =====================================================================
@@ -1531,6 +1939,7 @@ async function init() {
     catalog = { agents: [], hosts: {} };
     notice('Server ' + (activeServer || '') + ': ' + (e.message || 'unreachable'));
   }
+
   $('new-session').disabled = false;
   $('sb-new-session').disabled = false;
 
@@ -1545,8 +1954,6 @@ async function init() {
   }
   if (owner) fetchGrants().catch(() => {});
 
-  // Restore the most recent live session immediately on both desktop and mobile
-  // so browser reloads never drop the user back into a blank modal screen.
   awaitingSession = false;
   if (sessions.length) {
     select(sessions.find(s => s.id === prefs('last', ''))?.id || sessions[0].id);
@@ -1561,7 +1968,6 @@ async function init() {
   if (activeServer !== 'local-pc') connectEvents();
   if (typeof startHostStatsPolling === 'function') startHostStatsPolling();
 
-  // Slow fallback poll ONLY when /api/events WebSocket is disconnected
   setInterval(() => {
     if (!document.hidden && !eventsConnected && activeServer !== 'local-pc') {
       refresh().catch(() => {});
@@ -1569,7 +1975,6 @@ async function init() {
     }
   }, 4000);
 
-  // Local clock tick for relative uptimes & busy->ready transitions (zero network)
   setInterval(() => {
     if (document.hidden) return;
     renderStatus();

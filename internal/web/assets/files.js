@@ -347,18 +347,14 @@ async function renderFilesView(pathArg) {
     const uploadBtn = button('↑ Upload', () => fileInput.click());
     uploadBtn.className = 'secondary';
 
-    const launchBtn = button('▶ Agent Here', () => {
-      launchCatalog = catalog;
-      launchWorker = '';
-      teamLaunch = false;
-      pickAgent('local', filesPath);
-    });
+    const launchBtn = button('New Chat Here', () => newSession(false, filesPath));
     launchBtn.className = 'primary';
 
-    const refreshBtn = button('↻', () => renderFilesView(filesPath));
+    const refreshBtn = button('', () => renderFilesView(filesPath));
     refreshBtn.className = 'secondary';
     refreshBtn.title = 'Refresh';
     refreshBtn.setAttribute('aria-label', 'Refresh files');
+    refreshBtn.append(ico('refresh'));
 
     const head = el('div', { className: 'files-header' },
       el('div', { className: 'files-title-group' },
@@ -397,26 +393,27 @@ async function renderFilesView(pathArg) {
         mainBtn.className = 'file-row-name' + (entry.is_dir ? ' is-dir' : '');
         const meta = el('span', { className: 'file-row-meta', text: (entry.is_dir ? 'dir' : formatFileSize(entry.size)) + ' · ' + (entry.mode || '') });
         const acts = el('div', { className: 'file-row-actions' });
-        const ren = button('✎', () => promptRenameFile(full, entry));
+        const ren = button('', () => promptRenameFile(full, entry));
         ren.className = 'wc-btn';
         ren.title = 'Rename';
         ren.setAttribute('aria-label', 'Rename ' + entry.name);
+        ren.append(ico('edit'));
         acts.append(ren);
         if (!entry.is_dir) {
           const dl = el('a', {
             className: 'wc-btn',
             href: new URL(apiPrefix() + 'files/download?' + new URLSearchParams({ path: full }), base).toString(),
             download: entry.name,
-            'aria-label': 'Download ' + entry.name,
-            text: '↓'
-          });
+            'aria-label': 'Download ' + entry.name
+          }, ico('download'));
           dl.title = 'Download';
           acts.append(dl);
         }
-        const del = button('✕', () => confirmDeleteFile(full, entry));
+        const del = button('', () => confirmDeleteFile(full, entry));
         del.className = 'wc-btn danger';
         del.title = 'Delete';
         del.setAttribute('aria-label', 'Delete ' + entry.name);
+        del.append(ico('trash'));
         acts.append(del);
         row.append(mainBtn, meta, acts);
         table.append(row);

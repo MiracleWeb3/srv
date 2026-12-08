@@ -1025,16 +1025,16 @@ function buildWorkerCard(g) {
         el('span', { className: 'wc-live-name', text: title(s) }),
         el('small', { text: s.dir.split('/').filter(Boolean).pop() || s.dir })
       );
-      const renBtn = button('✎', () => renameSessionModal(s));
+      const renBtn = button('', () => renameSessionModal(s));
       renBtn.className = 'wc-btn';
-      renBtn.title = 'Rename session';
-      const killBtn = button('✕', async () => {
-        await api(target('close', s.id), {});
-        disposePoolEntry(s.id);
-        await refresh();
-      });
+      renBtn.title = 'Rename chat';
+      renBtn.setAttribute('aria-label', 'Rename ' + title(s));
+      renBtn.append(ico('edit'));
+      const killBtn = button('', () => confirmAction('close', s));
       killBtn.className = 'wc-btn danger';
-      killBtn.title = 'Close session';
+      killBtn.title = 'Close chat';
+      killBtn.setAttribute('aria-label', 'Close ' + title(s));
+      killBtn.append(ico('close'));
       liveBox.append(el('div', { className: 'wc-live-row' }, openRow, renBtn, killBtn));
     }
     card.append(liveBox);

@@ -3,30 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#1F1F1F">
+<meta name="theme-color" content="#0D0F12">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="icon" href="icon.svg">
 <link rel="apple-touch-icon" href="icon-192.png">
 <link rel="manifest" href="manifest.json">
 <link rel="stylesheet" href="style.css">
 <script defer src="viewport.js"></script>
+<script defer src="login.js"></script>
 <title>Sign in · SRV</title>
-<script src="login.js" defer></script>
 </head>
 <body class="login">
 <main class="login-box">
-<img src="icon.svg" width="52" height="52" alt="">
-<h1>Sign in to SRV</h1>
-<form id="login">
-<label for="key">Access key</label>
-<div class="login-field">
-<input id="key" type="password" required autocomplete="current-password" aria-describedby="key-hint message">
-<button id="toggle-key" type="button" class="pw-toggle" aria-label="Show access key" aria-pressed="false">Show</button>
-</div>
-<p id="key-hint" class="login-hint">Use the access key from srv pair or your server administrator.</p>
-<p id="message" role="alert" aria-live="polite"></p>
-<button type="submit" class="primary">Open Workspace</button>
-</form>
+  <div class="login-brand">
+    <img src="icon.svg" width="40" height="40" alt="">
+    <h1>Sign in to SRV</h1>
+  </div>
+  <form id="login">
+    <label for="key">Access key</label>
+    <div class="login-field">
+      <input id="key" type="password" required autocomplete="current-password" aria-describedby="key-hint message" placeholder="Paste access key">
+      <button id="toggle-key" type="button" class="secondary pw-toggle" aria-label="Show access key" aria-pressed="false">Show</button>
+    </div>
+    <p id="key-hint" class="login-hint">Paste the access key from <code>srv pair</code> or your server administrator.</p>
+    <p id="message" role="alert" aria-live="polite"></p>
+    <button type="submit" class="primary login-submit">Open Workspace</button>
+  </form>
 </main>
 </body>
 </html>

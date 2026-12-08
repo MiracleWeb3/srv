@@ -1065,7 +1065,16 @@ impl TerminalPane {
         .detach();
     }
 
+    fn clear_stale_resize(&self) {
+        if let Ok(mut guard) = self.pending_resize.lock() {
+            if guard.is_some_and(|(c, r)| c != self.snapshot.cols || r != self.snapshot.rows) {
+                *guard = None;
+            }
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_stale_resize();
         let ks = &event.keystroke;
         let key = ks.key.to_ascii_lowercase();
         let mods = ks.modifiers;
@@ -1432,10 +1441,13 @@ impl Focusable for TerminalPane {
 
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.visible.store(true, Ordering::Relaxed);
+        let was_visible = self.visible.swap(true, Ordering::Relaxed);
         if self.snapshot_dirty {
             self.snapshot = Arc::new(self.emulator.snapshot());
             self.snapshot_dirty = false;
+        }
+        if !was_visible {
+            self.clear_stale_resize();
         }
         let focused = self.focus_handle.is_focused(window);
         let resize_tx = self.resize_tx.clone();
@@ -1488,6 +1500,7 @@ impl Render for TerminalPane {
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
                     this.focus_handle.focus(window);
+                    this.clear_stale_resize();
                     let (col, row, side) = this.row_cache.borrow().cell_coords_and_side(
                         ev.position,
                         this.snapshot.cols,

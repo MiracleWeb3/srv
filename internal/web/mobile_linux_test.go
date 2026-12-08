@@ -43,6 +43,11 @@ cat > captured`
 					t.Fatalf("missing replay %q", mode)
 				}
 			}
+			head := f.Data[:strings.Index(f.Data, "MOBILE READY")]
+			if strings.Index(head, "\x1b[?1002l") > strings.Index(head, "\x1b[?1000h") ||
+				strings.Index(head, "\x1b[?1003l") > strings.Index(head, "\x1b[?1000h") {
+				t.Fatalf("DECRST 1002/1003 emitted after DECSET 1000h resets xterm mouse protocol: %q", head)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
