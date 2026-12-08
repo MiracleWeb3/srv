@@ -209,6 +209,10 @@ if [ "$#" -gt 0 ]; then
 fi
 if [ "${SRV_NO_FALLBACK_SHELL:-}" = 1 ]; then exit 1; fi
 finish_shell`
+	if l.Host == "local" && os.Geteuid() == 0 {
+		// srv-personal.service runs with UMask=0077 for daemon sockets; restore 022 so global npm/claude updates stay readable by workers.
+		program = "case \"$(umask)\" in 077|0077) umask 022;; esac\n" + program
+	}
 	desktopMode := "no"
 	if desktop != nil || exitOnAgent {
 		desktopMode = "yes"

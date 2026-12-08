@@ -228,6 +228,17 @@ func TestRegisteredCommands(t *testing.T) {
 	if _, e := h.command(Launch{Host: "unknown", Dir: "~", Agent: "claude"}, nil); e == nil {
 		t.Fatal("unconfigured host")
 	}
+	if cmd, e := h.command(Launch{Host: "local", Dir: "~", Agent: "claude"}, nil); e != nil {
+		t.Fatal(e)
+	} else if got, want := strings.Contains(cmd.Args[2], "umask 022"), os.Geteuid() == 0; got != want {
+		t.Fatalf("local umask restore = %v, want %v", got, want)
+	}
+	hRemote := newHub(config.Config{Servers: []config.Server{{Host: "srv2"}}})
+	if cmd, e := hRemote.command(Launch{Host: "srv2", Dir: "~", Agent: "claude"}, nil); e != nil {
+		t.Fatal(e)
+	} else if strings.Contains(cmd.Args[len(cmd.Args)-1], "umask 022") {
+		t.Fatal("remote ssh command should not inject local umask override")
+	}
 	for _, bad := range []string{"0.0.0.0:8787", "[::]:8787", "localhost:8787", "127.0.0.1:0"} {
 		if loopback(bad) == nil {
 			t.Fatal(bad)

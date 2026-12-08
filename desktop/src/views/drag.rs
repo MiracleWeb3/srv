@@ -32,11 +32,20 @@ pub struct DragExplorerSection {
     pub title: String,
 }
 
+/// Drag payload for reordering sessions in the SESSIONS block or dropping into Split View.
+#[derive(Clone, Debug)]
+pub struct DragSession {
+    pub server_host: String,
+    pub session_id: String,
+    pub title: String,
+}
+
 /// Drag payload for 60fps mouse-driven resize splitters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragSplitter {
     Sidebar,
     CenterSplit,
+    ChromeSplit(usize),
     Composer,
 }
 

@@ -56,6 +56,8 @@ pub struct DesktopSettings {
     pub agent_usage: HashMap<String, u32>,
     #[serde(default)]
     pub recent_dirs: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub session_order: HashMap<String, Vec<String>>,
     #[serde(default = "default_true")]
     pub open_files_in_window: bool,
     // Renamed key so upgrades from <=v0.8.20 (which persisted default `true`) start OFF until opted in.
@@ -241,6 +243,7 @@ impl Default for DesktopSettings {
             explorer_order: default_explorer_order(),
             agent_usage: HashMap::new(),
             recent_dirs: HashMap::new(),
+            session_order: HashMap::new(),
             open_files_in_window: true,
             follow_agent_code: false,
             terminal_cursor_shape: default_cursor_shape(),
@@ -374,6 +377,23 @@ impl DesktopSettings {
             }
             *dirs = clean;
             !dirs.is_empty()
+        });
+        self.session_order.retain(|host, ids| {
+            if host.trim().is_empty() {
+                return false;
+            }
+            let mut clean = Vec::new();
+            for id in ids.iter() {
+                let t = id.trim();
+                if !t.is_empty() && !clean.iter().any(|x| x == t) {
+                    clean.push(t.to_string());
+                    if clean.len() >= 200 {
+                        break;
+                    }
+                }
+            }
+            *ids = clean;
+            !ids.is_empty()
         });
     }
 
@@ -534,8 +554,16 @@ mod tests {
         // Explicit opt-in persists across reloads.
         let mut opted_in = DesktopSettings::default();
         opted_in.follow_agent_code = true;
+        opted_in.session_order.insert(
+            "srv1".into(),
+            vec!["b".into(), "".into(), "a".into(), "b".into()],
+        );
+        opted_in.clamp();
+        assert_eq!(opted_in.session_order.get("srv1"), Some(&vec!["b".into(), "a".into()]));
         save_atomic(&path, &opted_in).expect("save opted_in");
-        assert!(load_or_default(&path).follow_agent_code);
+        let reloaded = load_or_default(&path);
+        assert!(reloaded.follow_agent_code);
+        assert_eq!(reloaded.session_order.get("srv1"), Some(&vec!["b".into(), "a".into()]));
         let _ = fs::remove_dir_all(&dir);
     }
 

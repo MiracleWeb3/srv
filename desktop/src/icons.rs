@@ -17,6 +17,7 @@ pub const CLOSE: &str = "icons/close.svg";
 pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 pub const SPLIT_HORIZONTAL: &str = "icons/split-horizontal.svg";
+pub const SPLIT_VERTICAL: &str = "icons/split-vertical.svg";
 pub const LAYOUT_SIDEBAR_LEFT: &str = "icons/layout-sidebar-left.svg";
 pub const LAYOUT_SIDEBAR_LEFT_OFF: &str = "icons/layout-sidebar-left-off.svg";
 pub const LAYOUT_PANEL: &str = "icons/layout-panel.svg";
@@ -62,6 +63,7 @@ pub const ALL_ICONS: &[&str] = &[
     CHEVRON_DOWN,
     CHEVRON_RIGHT,
     SPLIT_HORIZONTAL,
+    SPLIT_VERTICAL,
     LAYOUT_SIDEBAR_LEFT,
     LAYOUT_SIDEBAR_LEFT_OFF,
     LAYOUT_PANEL,
@@ -180,6 +182,12 @@ pub fn lookup_svg(path: &str) -> Option<&'static [u8]> {
         SPLIT_HORIZONTAL => Some(
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
   <path fill-rule="evenodd" clip-rule="evenodd" d="M14 2H2l-.5.5v11l.5.5h12l.5-.5v-11L14 2zM7.5 13H2.5V3h5v10zm6 0h-5V3h5v10z"/>
+</svg>"##,
+        ),
+        // Codicon: split-vertical
+        SPLIT_VERTICAL => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M14 2H2l-.5.5v11l.5.5h12l.5-.5v-11L14 2zM13.5 7.5h-11V3h11v4.5zm0 5.5h-11V8.5h11V13z"/>
 </svg>"##,
         ),
         // Codicon: layout-sidebar-left (filled)

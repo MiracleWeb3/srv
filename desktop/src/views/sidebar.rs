@@ -10,7 +10,7 @@ use crate::client::SessionInfo;
 use crate::config::Server;
 use crate::icons;
 use crate::theme;
-use crate::views::drag::{DragExplorerSection, DragGhost, DragSidebar};
+use crate::views::drag::{DragExplorerSection, DragGhost, DragSession, DragSidebar};
 use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
 use crate::views::text_input::TextInput;
 use crate::views::tooltip;
@@ -56,6 +56,11 @@ pub enum SidebarAction {
         from: SidebarSection,
         to: SidebarSection,
     },
+    ReorderSession {
+        from_id: String,
+        to_id: Option<String>,
+    },
+    SessionDragStarted,
     // VS Code File Explorer actions
     ToggleTreeDir(String),
     SetTreeRoot(String),
@@ -87,7 +92,9 @@ pub struct SidebarProps<'a> {
     pub active_server: &'a str,
     pub online_map: &'a HashMap<String, bool>,
     pub sessions_by_server: &'a HashMap<String, Vec<SessionInfo>>,
+    pub session_order: Option<&'a [String]>,
     pub active_session_id: Option<&'a str>,
+    pub split_session_ids: &'a [String],
     pub active_latency_ms: Option<u32>,
     pub servers_expanded: bool,
     pub personal_expanded: bool,
@@ -105,6 +112,18 @@ pub struct SidebarProps<'a> {
     pub file_hover: &'a theme::HoverCrossfade<String>,
 }
 
+pub fn sort_sessions_by_order(list: &mut [SessionInfo], order: &[String]) {
+    if order.is_empty() || list.len() < 2 {
+        return;
+    }
+    list.sort_by_key(|s| {
+        order
+            .iter()
+            .position(|id| id == &s.id)
+            .unwrap_or(usize::MAX)
+    });
+}
+
 pub fn render_srv_mark(size_px: f32, color: gpui::Rgba) -> impl IntoElement {
     icons::icon(icons::SRV_MARK, size_px, color)
 }
@@ -119,11 +138,14 @@ pub fn render_sidebar(
         .cloned()
         .unwrap_or_default();
 
-    let personal: Vec<SessionInfo> = active_sessions
+    let mut personal: Vec<SessionInfo> = active_sessions
         .iter()
         .filter(|s| s.worker.is_empty())
         .cloned()
         .collect();
+    if let Some(order) = props.session_order {
+        sort_sessions_by_order(&mut personal, order);
+    }
 
     let mut team_groups: BTreeMap<String, Vec<SessionInfo>> = BTreeMap::new();
     for s in active_sessions.iter().filter(|s| !s.worker.is_empty()) {
@@ -131,6 +153,11 @@ pub fn render_sidebar(
             .entry(s.worker.clone())
             .or_default()
             .push(s.clone());
+    }
+    if let Some(order) = props.session_order {
+        for list in team_groups.values_mut() {
+            sort_sessions_by_order(list, order);
+        }
     }
     let team_total: usize = team_groups.values().map(|v| v.len()).sum();
 
@@ -442,14 +469,49 @@ pub fn render_sidebar(
                                     )
                                 })
                                 .children(personal.iter().map(|s| {
+                                    let is_act = props.active_session_id == Some(s.id.as_str());
+                                    let is_split =
+                                        !is_act && props.split_session_ids.iter().any(|id| id == &s.id);
                                     render_session_row(
+                                        props.active_server,
                                         s,
-                                        props.active_session_id == Some(s.id.as_str()),
+                                        is_act,
+                                        is_split,
                                         8.0,
                                         props.session_hover,
                                         on_action.clone(),
                                     )
-                                })),
+                                }))
+                                .when(!personal.is_empty(), |el| {
+                                    let act_end = on_action.clone();
+                                    let host_end = props.active_server.to_string();
+                                    el.child(
+                                        div()
+                                            .id("srow-drop-end")
+                                            .mx(theme::s(6.0))
+                                            .h(theme::s(10.0))
+                                            .rounded(theme::s(4.0))
+                                            .drag_over::<DragSession>(|s, _, _, _| {
+                                                s.h(theme::s(14.0))
+                                                    .border_t_2()
+                                                    .border_color(theme::accent())
+                                                    .bg(theme::bg_elevated())
+                                            })
+                                            .on_drop(move |dragged: &DragSession, w, cx| {
+                                                cx.stop_propagation();
+                                                if dragged.server_host == host_end {
+                                                    act_end(
+                                                        SidebarAction::ReorderSession {
+                                                            from_id: dragged.session_id.clone(),
+                                                            to_id: None,
+                                                        },
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                    )
+                                }),
                         )
                     })
                     .when(!team_groups.is_empty(), |col| {
@@ -514,9 +576,14 @@ pub fn render_sidebar(
                                                     ),
                                             )
                                             .children(list.iter().map(|s| {
+                                                let is_act = props.active_session_id == Some(s.id.as_str());
+                                                let is_split = !is_act
+                                                    && props.split_session_ids.iter().any(|id| id == &s.id);
                                                 render_session_row(
+                                                    props.active_server,
                                                     s,
-                                                    props.active_session_id == Some(s.id.as_str()),
+                                                    is_act,
+                                                    is_split,
                                                     16.0,
                                                     props.session_hover,
                                                     on_action.clone(),
@@ -1418,8 +1485,10 @@ fn sidebar_mini_btn(
 }
 
 fn render_session_row(
+    server_host: &str,
     s: &SessionInfo,
     is_active: bool,
+    is_split_partner: bool,
     pad_left: f32,
     session_hover: &theme::HoverCrossfade<String>,
     on_action: impl Fn(SidebarAction, &mut Window, &mut gpui::App) + 'static + Clone,
@@ -1434,13 +1503,18 @@ fn render_session_row(
     let id_open = s.id.clone();
     let id_hov = s.id.clone();
     let id_ren = s.id.clone();
+    let id_drop = s.id.clone();
     let cur_name = s.name.clone();
     let id_close = s.id.clone();
     let sess_ctx = s.clone();
     let title = s.display_title();
+    let drag_title = title.clone();
+    let drag_host = server_host.to_string();
+    let drop_host = server_host.to_string();
     let sub = format!("{} · {}", s.agent, s.short_dir());
     let hover_entering = session_hover.entering(&s.id);
     let hover_leaving = session_hover.leaving(&s.id);
+    let highlighted = is_active || is_split_partner;
     let hover_bg = if is_active {
         theme::bg_list_active()
     } else {
@@ -1461,6 +1535,8 @@ fn render_session_row(
     let act_hov = on_action.clone();
     let act_rclick = on_action.clone();
     let act_ren = on_action.clone();
+    let act_drag = on_action.clone();
+    let act_drop = on_action.clone();
     let act_cls = on_action;
     let sid_ren_btn = SharedString::from(format!("srow-ren-{}", s.id));
     let sid_cls_btn = SharedString::from(format!("srow-cls-{}", s.id));
@@ -1476,8 +1552,13 @@ fn render_session_row(
         .rounded(theme::s(6.0))
         .bg(if is_active {
             theme::bg_list_active()
+        } else if is_split_partner {
+            theme::bg_elevated()
         } else {
             theme::bg_rail()
+        })
+        .when(is_split_partner, |el| {
+            el.border_l_2().border_color(theme::accent())
         })
         .on_hover(move |&entered, w, cx| {
             act_hov(SidebarAction::HoverSession(id_hov.clone(), entered), w, cx);
@@ -1488,7 +1569,40 @@ fn render_session_row(
         .items_center()
         .gap(theme::s(6.0))
         .when_some(row_hov_backdrop, |el, b| el.child(b))
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+        .drag_over::<DragSession>(|s, _, _, _| {
+            s.border_t_2()
+                .border_color(theme::accent())
+                .bg(theme::bg_elevated())
+        })
+        .on_drag(
+            DragSession {
+                server_host: drag_host,
+                session_id: s.id.clone(),
+                title: drag_title,
+            },
+            move |d, _, w, cx| {
+                act_drag(SidebarAction::SessionDragStarted, w, cx);
+                let lbl = d.title.clone();
+                cx.new(|_| DragGhost {
+                    icon: icons::TERMINAL,
+                    label: lbl,
+                })
+            },
+        )
+        .on_drop(move |dragged: &DragSession, w, cx| {
+            cx.stop_propagation();
+            if dragged.server_host == drop_host && dragged.session_id != id_drop {
+                act_drop(
+                    SidebarAction::ReorderSession {
+                        from_id: dragged.session_id.clone(),
+                        to_id: Some(id_drop.clone()),
+                    },
+                    w,
+                    cx,
+                );
+            }
+        })
+        .on_click(move |_, w, cx| {
             cx.stop_propagation();
             act_open(SidebarAction::OpenSession(id_open.clone()), w, cx);
         })
@@ -1497,10 +1611,16 @@ fn render_session_row(
             act_rclick(SidebarAction::ContextSession(sess_ctx.clone(), ev.position), w, cx);
         })
         .child(icons::icon(
-            icons::TERMINAL,
+            if is_split_partner {
+                icons::SPLIT_HORIZONTAL
+            } else {
+                icons::TERMINAL
+            },
             13.5,
             if is_active {
                 theme::ink_bright()
+            } else if is_split_partner {
+                theme::accent_link()
             } else {
                 theme::ink_secondary()
             },
@@ -1524,7 +1644,7 @@ fn render_session_row(
                     div()
                         .whitespace_nowrap()
                         .text_size(theme::st(12.5))
-                        .text_color(if is_active {
+                        .text_color(if highlighted {
                             theme::ink_bright()
                         } else {
                             theme::ink_primary()
@@ -1537,7 +1657,7 @@ fn render_session_row(
                         .whitespace_nowrap()
                         .font_family(theme::mono_font_family())
                         .text_size(theme::st(10.0))
-                        .text_color(if is_active {
+                        .text_color(if highlighted {
                             theme::ink_primary()
                         } else {
                             theme::ink_muted()
