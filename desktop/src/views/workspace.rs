@@ -33,6 +33,7 @@ use crate::views::access::{
     self, AccessAction, AccessModalAction, AccessModalState,
 };
 use crate::views::arcade_view::ArcadeView;
+use crate::views::browser_window::BrowserWindow;
 use crate::views::context_menu::{self, ContextEntry, ContextMenuState};
 use crate::views::drag::{
     DragBlock, DragGhost, DragSession, DragSidebar, DragSplitter, DragTab, EmptyDrag,
@@ -720,6 +721,8 @@ pub struct Workspace {
     main_window: AnyWindowHandle,
     code_window: Option<WindowHandle<CodeWindow>>,
     code_window_opening: bool,
+    browser_window: Option<WindowHandle<BrowserWindow>>,
+    browser_window_opening: bool,
     overlay_window: Option<WindowHandle<NotificationOverlay>>,
     toasts: Vec<ToastCardData>,
     toast_seq: u64,
@@ -1038,6 +1041,8 @@ impl Workspace {
             main_window: window.window_handle(),
             code_window: None,
             code_window_opening: false,
+            browser_window: None,
+            browser_window_opening: false,
             overlay_window: None,
             toasts: Vec::new(),
             toast_seq: 0,
@@ -3419,7 +3424,21 @@ impl Workspace {
     ) {
         match kind {
             TerminalLinkKind::Url(uri) => {
-                cx.open_url(&uri);
+                let lower = uri.to_ascii_lowercase();
+                let is_loopback = lower.starts_with("http://localhost")
+                    || lower.starts_with("https://localhost")
+                    || lower.starts_with("http://127.0.0.1")
+                    || lower.starts_with("https://127.0.0.1")
+                    || lower.starts_with("http://[::1]")
+                    || lower.starts_with("https://[::1]");
+                if (is_loopback || self.browser_window.is_some())
+                    && self.clients.contains_key(server_host)
+                {
+                    self.active_server = server_host.to_string();
+                    self.open_browser_window(Some(uri), cx);
+                } else {
+                    cx.open_url(&uri);
+                }
             }
             TerminalLinkKind::File { path, line } => {
                 let open_on_pc = prefer_pc || should_open_on_pc_by_ext(&path);
@@ -5286,6 +5305,111 @@ impl Workspace {
         }
     }
 
+    fn focus_browser_window(&self, cx: &mut Context<Self>) {
+        let Some(handle) = self.browser_window else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                let _ = handle.update(cx, |bw, window, _| {
+                    window.activate_window();
+                    bw.focus_page(window);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn open_browser_window(&mut self, initial_url: Option<String>, cx: &mut Context<Self>) {
+        let host = self.active_server.clone();
+        if let Some(handle) = self.browser_window {
+            let nav_url = initial_url;
+            cx.spawn(async move |_, cx| {
+                let _ = cx.update(|cx| {
+                    let _ = handle.update(cx, |bw, window, cx| {
+                        window.activate_window();
+                        if let Some(ref u) = nav_url {
+                            bw.navigate(u, cx);
+                        }
+                        bw.focus_page(window);
+                    });
+                });
+            })
+            .detach();
+            return;
+        }
+        if self.browser_window_opening {
+            return;
+        }
+        let Some(client) = self.clients.get(&host).cloned() else {
+            self.show_toast("Connect to an SRV HTTPS node first to open Remote Browser", true, cx);
+            return;
+        };
+        self.browser_window_opening = true;
+        let rt_handle = self.rt.handle().clone();
+        let ws_for_close = cx.entity().downgrade();
+        let title = format!("SRV — Browser ({host})");
+        cx.spawn(async move |this, cx| {
+            let _ = cx.update(|cx| {
+                let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
+                let opened = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Maximized(bounds)),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some(title.into()),
+                            appears_transparent: false,
+                            traffic_light_position: None,
+                        }),
+                        app_id: Some("srv-desktop".into()),
+                        focus: true,
+                        show: true,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let ws_c = ws_for_close.clone();
+                        window.on_window_should_close(cx, move |_, cx| {
+                            if let Some(ent) = ws_c.upgrade() {
+                                ent.update(cx, |ws, cx| {
+                                    ws.browser_window = None;
+                                    ws.browser_window_opening = false;
+                                    cx.notify();
+                                });
+                            }
+                            true
+                        });
+                        let view = cx.new(|cx| {
+                            BrowserWindow::new(host, client, rt_handle, initial_url, cx)
+                        });
+                        view.read(cx).focus_page(window);
+                        view
+                    },
+                );
+                if let Ok(handle) = opened {
+                    crate::window_icon::apply();
+                    if let Some(ent) = this.upgrade() {
+                        ent.update(cx, |ws, cx| {
+                            ws.browser_window_opening = false;
+                            ws.browser_window = Some(handle);
+                            cx.notify();
+                        });
+                    }
+                } else if let Some(ent) = this.upgrade() {
+                    ent.update(cx, |ws, _| ws.browser_window_opening = false);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_browser_window(&mut self, cx: &mut Context<Self>) {
+        if self.browser_window.is_some() {
+            self.focus_browser_window(cx);
+        } else {
+            self.open_browser_window(None, cx);
+        }
+    }
+
     fn load_tree_root(&mut self, server_host: &str, path: &str, cx: &mut Context<Self>) {
         self.load_tree_root_inner(server_host, path, false, false, cx);
     }
@@ -6554,12 +6678,24 @@ impl Workspace {
         if let Some(lk) = link_hit {
             match lk {
                 TerminalLinkKind::Url(uri) => {
+                    let u_srv = uri.clone();
+                    let w_srv = ws.clone();
                     let u_open = uri.clone();
                     let u_copy = uri;
                     let w_copy = ws.clone();
                     items.push(ContextEntry::item(
+                        icons::GLOBE,
+                        "Open in Remote Browser",
+                        Some("Ctrl+Shift+U"),
+                        move |_, cx| {
+                            w_srv.update(cx, |ws, cx| {
+                                ws.open_browser_window(Some(u_srv.clone()), cx);
+                            });
+                        },
+                    ));
+                    items.push(ContextEntry::item(
                         icons::FILE_CODE,
-                        "Open Link in Browser",
+                        "Open Link in Local Browser",
                         None,
                         move |_, cx| {
                             cx.open_url(&u_open);
@@ -7766,6 +7902,16 @@ impl Workspace {
                 action: PaletteAction::ToggleCodeWindow,
             },
             PaletteItem {
+                title: if self.browser_window.is_some() {
+                    "Focus Remote Browser Window".into()
+                } else {
+                    "Open Remote Browser (Live Chrome + /browser)".into()
+                },
+                subtitle: "Interactive Chrome window on server — live view of /browser & localhost".into(),
+                badge: "Ctrl+Shift+U".into(),
+                action: PaletteAction::ToggleBrowserWindow,
+            },
+            PaletteItem {
                 title: if self.settings.open_files_in_window {
                     "Open Files in Separate Window: ON (switch to inline split)".into()
                 } else {
@@ -7888,6 +8034,7 @@ impl Workspace {
                 self.restore_focus(window, cx);
             }
             PaletteAction::ToggleCodeWindow => self.toggle_code_window(cx),
+            PaletteAction::ToggleBrowserWindow => self.toggle_browser_window(cx),
             PaletteAction::ToggleOpenFilesInWindow => {
                 self.settings.open_files_in_window = !self.settings.open_files_in_window;
                 self.persist_layout();
@@ -8195,6 +8342,7 @@ impl Workspace {
             WorkbenchHotkey::ToggleSidebar => self.toggle_sidebar(cx),
             WorkbenchHotkey::ToggleSplit => self.toggle_split(cx),
             WorkbenchHotkey::ToggleCodeWindow => self.toggle_code_window(cx),
+            WorkbenchHotkey::ToggleBrowserWindow => self.toggle_browser_window(cx),
             WorkbenchHotkey::NewSession => self.open_new_session_modal(window, cx),
             WorkbenchHotkey::ToggleSettings => {
                 let next = if self.view_mode == ViewMode::Settings {
@@ -8825,6 +8973,49 @@ impl Workspace {
                         self.sidebar_open,
                         cx.listener(|ws, _, _, cx| ws.toggle_sidebar(cx)),
                     ))
+                    .child(if self.browser_window.is_some() {
+                        div()
+                            .id("tb-browser-win-pill")
+                            .h(theme::s(22.0))
+                            .px(theme::s(8.0))
+                            .mx(theme::s(2.0))
+                            .rounded(theme::s(6.0))
+                            .bg(theme::bg_list_active())
+                            .border_1()
+                            .border_color(theme::accent())
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip(
+                                "Focus Remote Browser Window (Live Chrome + /browser)",
+                                Some("Ctrl+Shift+U"),
+                            ))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(4.0))
+                            .text_size(theme::st(10.5))
+                            .text_color(theme::accent_link())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.focus_browser_window(cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::GLOBE, 11.5, theme::accent_link()))
+                            .child("Browser")
+                            .into_any_element()
+                    } else {
+                        titlebar_icon_btn(
+                            "tb-browser-win",
+                            "Open Remote Browser (Live Chrome + /browser)",
+                            Some("Ctrl+Shift+U"),
+                            icons::GLOBE,
+                            false,
+                            cx.listener(|ws, _, _, cx| ws.open_browser_window(None, cx)),
+                        )
+                        .into_any_element()
+                    })
                     .child(if self.code_window.is_some() {
                         div()
                             .id("tb-code-win-pill")
@@ -12266,6 +12457,7 @@ impl Workspace {
                                             ("Split View", "Ctrl+\\"),
                                             ("Split View (alt)", "Ctrl+Shift+D · Alt+Shift+N"),
                                             ("Pop Out / Dock Files", "Ctrl+Shift+O"),
+                                            ("Remote Browser Window", "Ctrl+Shift+U"),
                                             ("Prompt Composer", "Ctrl+Shift+M"),
                                             ("Settings & Themes", "Ctrl+,"),
                                             ("Keyboard Shortcuts", "Ctrl+Shift+?"),
@@ -15013,6 +15205,7 @@ enum WorkbenchHotkey {
     ToggleSidebar,
     ToggleSplit,
     ToggleCodeWindow,
+    ToggleBrowserWindow,
     NewSession,
     ToggleSettings,
     ZoomIn { ui_only: bool },
@@ -15045,6 +15238,7 @@ fn match_workbench_hotkey(
             Some('w') => return Some(WorkbenchHotkey::CloseTab),
             Some('n') => return Some(WorkbenchHotkey::NewSession),
             Some('o') => return Some(WorkbenchHotkey::ToggleCodeWindow),
+            Some('u') => return Some(WorkbenchHotkey::ToggleBrowserWindow),
             _ => {}
         }
         if key == "?" || key == "/" {
@@ -15474,6 +15668,10 @@ mod tests {
         assert_eq!(
             match_workbench_hotkey("o", None, true, false, true, false),
             Some(WorkbenchHotkey::ToggleCodeWindow)
+        );
+        assert_eq!(
+            match_workbench_hotkey("u", None, true, false, true, false),
+            Some(WorkbenchHotkey::ToggleBrowserWindow)
         );
         assert_eq!(
             match_workbench_hotkey("?", None, true, false, true, false),

@@ -1527,6 +1527,222 @@ impl NodeClient {
 
         (stop_tx, ev_rx)
     }
+
+    /// Spawns a persistent `/api/browser/stream` WebSocket for live interactive CDP
+    /// Chrome screencast + mouse/keyboard/navigation forwarding.
+    pub fn spawn_browser_stream(
+        &self,
+        rt: &tokio::runtime::Handle,
+        width: i32,
+        height: i32,
+        initial_url: Option<String>,
+    ) -> (
+        mpsc::UnboundedSender<BrowserOutbound>,
+        mpsc::UnboundedReceiver<BrowserStreamEvent>,
+    ) {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<BrowserOutbound>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<BrowserStreamEvent>();
+        let mut ws_url = match Url::parse(&self.ws_url("/api/browser/stream")) {
+            Ok(u) => u,
+            Err(e) => {
+                let _ = ev_tx.send(BrowserStreamEvent::Disconnected(e.to_string()));
+                return (out_tx, ev_rx);
+            }
+        };
+        {
+            let mut qp = ws_url.query_pairs_mut();
+            qp.append_pair("w", &width.clamp(320, 2560).to_string());
+            qp.append_pair("h", &height.clamp(240, 1600).to_string());
+            if let Some(ref u) = initial_url {
+                let t = u.trim();
+                if !t.is_empty() {
+                    qp.append_pair("url", t);
+                }
+            }
+        }
+        let ws_url_str = ws_url.to_string();
+        let auth = self.auth_header();
+
+        rt.spawn(async move {
+            let mut backoff_ms = 500u64;
+            let mut first_connect = true;
+            loop {
+                let url_for_conn = if first_connect {
+                    ws_url_str.clone()
+                } else {
+                    // Do not re-navigate on automatic reconnects.
+                    let mut u = Url::parse(&ws_url_str).unwrap_or_else(|_| ws_url.clone());
+                    let pairs: Vec<(String, String)> = u
+                        .query_pairs()
+                        .filter(|(k, _)| k != "url")
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect();
+                    u.query_pairs_mut().clear().extend_pairs(pairs);
+                    u.to_string()
+                };
+                let req = url_for_conn.into_client_request().ok().map(|mut r| {
+                    if let Ok(hv) = HeaderValue::from_str(&auth) {
+                        r.headers_mut().insert("Authorization", hv);
+                    }
+                    r
+                });
+                let Some(req) = req else {
+                    let _ = ev_tx.send(BrowserStreamEvent::Disconnected("invalid ws url".into()));
+                    return;
+                };
+
+                match tokio::time::timeout(
+                    Duration::from_secs(12),
+                    tokio_tungstenite::connect_async_with_config(req, None, true),
+                )
+                .await
+                {
+                    Ok(Ok((ws_stream, _))) => {
+                        backoff_ms = 500;
+                        first_connect = false;
+                        if ev_tx.send(BrowserStreamEvent::Connected).is_err() {
+                            return;
+                        }
+                        let (mut write, mut read) = ws_stream.split();
+                        let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+                        ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        ping_iv.tick().await;
+                        loop {
+                            tokio::select! {
+                                outbound = out_rx.recv() => {
+                                    match outbound {
+                                        Some(BrowserOutbound::Close) | None => {
+                                            let _ = write.send(Message::Close(None)).await;
+                                            return;
+                                        }
+                                        Some(BrowserOutbound::Json(payload)) => {
+                                            if write.send(Message::Text(payload.into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ = ping_iv.tick() => {
+                                    if write.send(Message::Text(r#"{"type":"ping"}"#.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                incoming = read.next() => {
+                                    match incoming {
+                                        Some(Ok(Message::Binary(bin))) => {
+                                            if bin.len() > 1 && bin[0] == 1 {
+                                                if ev_tx.send(BrowserStreamEvent::Frame(bin[1..].to_vec())).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Text(txt))) => {
+                                            if let Ok(st) = serde_json::from_str::<BrowserStateEvent>(&txt) {
+                                                if st.kind == "state" {
+                                                    if ev_tx.send(BrowserStreamEvent::State(st)).is_err() {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(p))) => {
+                                            let _ = write.send(Message::Pong(p)).await;
+                                        }
+                                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        if ev_tx
+                            .send(BrowserStreamEvent::Disconnected("reconnecting".into()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if ev_tx
+                            .send(BrowserStreamEvent::Disconnected(e.to_string()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        if ev_tx
+                            .send(BrowserStreamEvent::Disconnected("connection timed out".into()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+
+                let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        _ = &mut sleep => break,
+                        outbound = out_rx.recv() => {
+                            if matches!(outbound, Some(BrowserOutbound::Close) | None) {
+                                return;
+                            }
+                        }
+                    }
+                }
+                backoff_ms = (backoff_ms * 2).min(4000);
+            }
+        });
+
+        (out_tx, ev_rx)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BrowserTab {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BrowserStateEvent {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub tabs: Vec<BrowserTab>,
+    #[serde(default)]
+    pub active_tab_id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum BrowserOutbound {
+    Json(String),
+    Close,
+}
+
+#[derive(Debug)]
+pub enum BrowserStreamEvent {
+    Connected,
+    State(BrowserStateEvent),
+    Frame(Vec<u8>),
+    Disconnected(String),
 }
 
 pub fn find_srv_binary() -> PathBuf {

@@ -366,6 +366,9 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 		if primary == nil {
 			primary = s.proxy
 		}
+		if parts[0] == "browser" && s.browserProxy != nil {
+			primary = s.browserProxy
+		}
 		workerQuery := r.URL.Query().Get("worker")
 		canTarget := route == "catalog" || route == "dirs" || parts[0] == "files" || (route == "sessions" && r.Method == http.MethodPost)
 		if workerQuery != "" && canTarget {

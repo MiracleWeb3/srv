@@ -174,6 +174,8 @@ func Run(args []string) error {
 	f.StringVar(&zone.ownerUpstream, "owner-upstream", "", "Unix socket of personal PTYs")
 	f.StringVar(&zone.adminSocket, "admin-socket", "", "Unix socket for worker provisioning")
 	f.StringVar(&zone.adminUpstream, "admin-upstream", "", "Unix socket of worker admin daemon")
+	f.StringVar(&zone.browserSocket, "browser-socket", "", "Unix socket for standalone owner CDP browser daemon")
+	f.StringVar(&zone.browserUpstream, "browser-upstream", "", "Unix socket of owner CDP browser daemon")
 	f.BoolVar(&zone.personal, "personal", false, "personal worker")
 
 	if e := f.Parse(args); e != nil {
@@ -181,6 +183,11 @@ func Run(args []string) error {
 	}
 	if f.NArg() != 0 {
 		return errors.New("srv web [setup | new | ls | attach | close]")
+	}
+	if zone.browserSocket != "" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return serveBrowserSocket(ctx, zone.browserSocket)
 	}
 	if zone.upstream == "" && zone.ownerUpstream == "" {
 		loadLoginPaths()
@@ -319,6 +326,9 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 		if z.adminUpstream != "" {
 			s.adminClient = newAdminClient(z.adminUpstream)
 		}
+		if z.browserUpstream != "" {
+			s.browserProxy = workerProxy(z.browserUpstream)
+		}
 		return s
 	}
 	current.Store(makeServer(c))
@@ -362,7 +372,7 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 				return
 			}
 			if !private && z.workerSocket != "" {
-				if r.URL.Path == "/api/catalog" || r.URL.Path == "/api/dirs" || r.URL.Path == "/api/files" || strings.HasPrefix(r.URL.Path, "/api/files/") || r.URL.Path == "/api/system/stats" || r.URL.Path == "/api/sessions" || r.URL.Path == "/api/visible-sessions" || strings.HasPrefix(r.URL.Path, "/api/sessions/") || strings.HasPrefix(r.URL.Path, "/api/session-access/") {
+				if r.URL.Path == "/api/catalog" || r.URL.Path == "/api/dirs" || r.URL.Path == "/api/files" || strings.HasPrefix(r.URL.Path, "/api/files/") || r.URL.Path == "/api/browser" || strings.HasPrefix(r.URL.Path, "/api/browser/") || r.URL.Path == "/api/system/stats" || r.URL.Path == "/api/sessions" || r.URL.Path == "/api/visible-sessions" || strings.HasPrefix(r.URL.Path, "/api/sessions/") || strings.HasPrefix(r.URL.Path, "/api/session-access/") {
 					v := workerViewer(r)
 					r = withViewer(r, v)
 					if !z.personal && v.role == "owner" && r.Header.Get("X-Srv-Share") == "1" {

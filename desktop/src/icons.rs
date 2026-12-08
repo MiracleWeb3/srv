@@ -49,6 +49,9 @@ pub const COPY: &str = "icons/copy.svg";
 pub const OPEN_EXTERNAL: &str = "icons/open-external.svg";
 pub const SCREEN_FULL: &str = "icons/screen-full.svg";
 pub const GAMEPAD: &str = "icons/gamepad.svg";
+pub const GLOBE: &str = "icons/globe.svg";
+pub const ARROW_LEFT: &str = "icons/arrow-left.svg";
+pub const ARROW_RIGHT: &str = "icons/arrow-right.svg";
 
 pub const ALL_ICONS: &[&str] = &[
     SRV_MARK,
@@ -95,6 +98,9 @@ pub const ALL_ICONS: &[&str] = &[
     OPEN_EXTERNAL,
     SCREEN_FULL,
     GAMEPAD,
+    GLOBE,
+    ARROW_LEFT,
+    ARROW_RIGHT,
 ];
 
 pub fn icon(path: &'static str, size_px: f32, color: Rgba) -> Svg {
@@ -377,6 +383,24 @@ pub fn lookup_svg(path: &str) -> Option<&'static [u8]> {
         GAMEPAD => Some(
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
   <path fill-rule="evenodd" clip-rule="evenodd" d="M3.5 3.5h9a2.5 2.5 0 0 1 2.45 2.02l.95 4.76A2.25 2.25 0 0 1 13.7 13c-.86 0-1.65-.49-2.03-1.26L10.8 10H5.2l-.87 1.74A2.26 2.26 0 0 1 2.3 13a2.25 2.25 0 0 1-2.2-2.72l.95-4.76A2.5 2.5 0 0 1 3.5 3.5zm0 1a1.5 1.5 0 0 0-1.47 1.21l-.95 4.76A1.25 1.25 0 0 0 2.3 12c.48 0 .92-.27 1.13-.7L4.58 9h6.84l1.15 2.3c.21.43.65.7 1.13.7a1.25 1.25 0 0 0 1.22-1.53l-.95-4.76A1.5 1.5 0 0 0 12.5 4.5h-9zM4.5 5.5h1v1h1v1h-1v1h-1v-1h-1v-1h1v-1zm5.75.75a.75.75 0 1 1 0 1.5.75.75 0 0 1 0-1.5zm1.75 1a.75.75 0 1 1 0 1.5.75.75 0 0 1 0-1.5z"/>
+</svg>"##,
+        ),
+        // Codicon: globe
+        GLOBE => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm0 1a6 6 0 0 1 5.65 4H10.9c-.24-1.56-.8-2.93-1.56-3.85A5.99 5.99 0 0 1 8 2zM6.66 2.15C5.9 3.07 5.34 4.44 5.1 6H2.35A6.01 6.01 0 0 1 6.66 2.15zM2.08 7h2.94c-.06.33-.09.66-.09 1s.03.67.09 1H2.08A5.9 5.9 0 0 1 2 8c0-.34.03-.67.08-1zm.27 3H5.1c.24 1.56.8 2.93 1.56 3.85A6.01 6.01 0 0 1 2.35 10zM8 14c-.98 0-1.88-1.5-2.16-4h4.32c-.28 2.5-1.18 4-2.16 4zm-2.2-5c-.06-.33-.1-.66-.1-1s.04-.67.1-1h4.4c.06.33.1.66.1 1s-.04.67-.1 1H5.8zm.04-3C6.12 3.5 7.02 2 8 2s1.88 1.5 2.16 4H5.84zm3.5 7.85c.76-.92 1.32-2.29 1.56-3.85h2.75a6.01 6.01 0 0 1-4.31 3.85zM13.92 9h-2.94c.06-.33.09-.66.09-1s-.03-.67-.09-1h2.94c.05.33.08.66.08 1s-.03.67-.08 1z"/>
+</svg>"##,
+        ),
+        // Codicon: arrow-left
+        ARROW_LEFT => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M7.03 3.47l-.7-.7-4 4v.7l4 4 .7-.7-3.15-3.15H13.5v-1H3.88L7.03 3.47z"/>
+</svg>"##,
+        ),
+        // Codicon: arrow-right
+        ARROW_RIGHT => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M8.97 3.47l.7-.7 4 4v.7l-4 4-.7-.7 3.15-3.15H2.5v-1h9.62L8.97 3.47z"/>
 </svg>"##,
         ),
         _ => None,

@@ -1,5 +1,6 @@
 pub mod access;
 pub mod arcade_view;
+pub mod browser_window;
 pub mod context_menu;
 pub mod drag;
 pub mod editor_pane;

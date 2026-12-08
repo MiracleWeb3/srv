@@ -23,6 +23,7 @@ type zones struct {
 	upstream, workerSocket, ownerUpstream string
 	sessionUpstream                       string
 	adminUpstream, adminSocket            string
+	browserUpstream, browserSocket        string
 	personal                              bool
 	localOnly                             bool
 }

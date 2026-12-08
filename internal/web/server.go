@@ -51,6 +51,7 @@ type server struct {
 	personal      bool
 	worker        bool
 	ownerProxy    *httputil.ReverseProxy
+	browserProxy  *httputil.ReverseProxy
 	cfg           settings
 	h             *hub
 	grants        *GrantStore
@@ -450,7 +451,10 @@ func (s *server) handler(private bool) http.Handler {
 				(parts[1] == "upload-chunk" && r.Method == http.MethodPut) ||
 				(parts[1] == "upload-abort" && r.Method == http.MethodDelete)))
 		isStatsRoute := route == "system/stats" && r.Method == http.MethodGet && role == "owner"
-		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isStatsRoute || isAdminRoute(r, parts)
+		isBrowserRoute := parts[0] == "browser" && role == "owner" && (len(parts) == 1 && r.Method == http.MethodGet ||
+			len(parts) == 2 && (((parts[1] == "status" || parts[1] == "stream") && r.Method == http.MethodGet) ||
+				((parts[1] == "start" || parts[1] == "navigate") && r.Method == http.MethodPost)))
+		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream":
@@ -566,6 +570,10 @@ func (s *server) handler(private bool) http.Handler {
 		}
 		if route == "system/stats" && role == "owner" {
 			jsonOut(w, readSystemStats())
+			return
+		}
+		if parts[0] == "browser" && role == "owner" {
+			s.handleBrowser(w, r, parts)
 			return
 		}
 		if route == "sessions" {
