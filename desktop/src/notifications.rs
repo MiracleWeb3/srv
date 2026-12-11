@@ -866,7 +866,28 @@ fn hash_str(s: &str) -> u64 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundCategory {
+    Apple,
+    Game,
+    Classic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundPreset {
+    // Apple-inspired studio series
+    Glass,
+    Marimba,
+    TriTone,
+    AiryTap,
+    // Game-inspired synthesized series
+    Cyberpunk,
+    HalfLife,
+    Portal,
+    PsTrophy,
+    MinecraftXp,
+    ZeldaRpg,
+    PipBoy,
+    // Classic SRV presets (backward-compatible)
     Chime,
     Bell,
     Ping,
@@ -875,18 +896,60 @@ pub enum SoundPreset {
 }
 
 impl SoundPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Glass,
+        Self::Marimba,
+        Self::TriTone,
+        Self::AiryTap,
+        Self::Cyberpunk,
+        Self::HalfLife,
+        Self::Portal,
+        Self::PsTrophy,
+        Self::MinecraftXp,
+        Self::ZeldaRpg,
+        Self::PipBoy,
+        Self::Chime,
+        Self::Bell,
+        Self::Ping,
+        Self::Retro,
+        Self::Subtle,
+    ];
+
     pub fn from_key(key: &str) -> Self {
         match key.trim().to_ascii_lowercase().as_str() {
+            "glass" => Self::Glass,
+            "marimba" => Self::Marimba,
+            "tri-tone" | "tritone" => Self::TriTone,
+            "airy-tap" | "airytap" => Self::AiryTap,
+            "cyberpunk" | "deus-ex" => Self::Cyberpunk,
+            "half-life" | "halflife" | "hev" => Self::HalfLife,
+            "portal" | "aperture" => Self::Portal,
+            "ps-trophy" | "pstrophy" | "trophy" => Self::PsTrophy,
+            "minecraft-xp" | "minecraft" | "xp" => Self::MinecraftXp,
+            "zelda-rpg" | "zelda" | "rpg" => Self::ZeldaRpg,
+            "pip-boy" | "pipboy" | "fallout" => Self::PipBoy,
+            "chime" => Self::Chime,
             "bell" => Self::Bell,
             "ping" => Self::Ping,
             "retro" => Self::Retro,
             "subtle" => Self::Subtle,
-            _ => Self::Chime,
+            _ => Self::Glass,
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
+            Self::Glass => "glass",
+            Self::Marimba => "marimba",
+            Self::TriTone => "tri-tone",
+            Self::AiryTap => "airy-tap",
+            Self::Cyberpunk => "cyberpunk",
+            Self::HalfLife => "half-life",
+            Self::Portal => "portal",
+            Self::PsTrophy => "ps-trophy",
+            Self::MinecraftXp => "minecraft-xp",
+            Self::ZeldaRpg => "zelda-rpg",
+            Self::PipBoy => "pip-boy",
             Self::Chime => "chime",
             Self::Bell => "bell",
             Self::Ping => "ping",
@@ -894,12 +957,141 @@ impl SoundPreset {
             Self::Subtle => "subtle",
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Glass => "Glass",
+            Self::Marimba => "Marimba",
+            Self::TriTone => "Tri-Tone",
+            Self::AiryTap => "Airy Tap",
+            Self::Cyberpunk => "Cyberpunk",
+            Self::HalfLife => "Half-Life HEV",
+            Self::Portal => "Portal",
+            Self::PsTrophy => "PS Trophy",
+            Self::MinecraftXp => "Minecraft XP",
+            Self::ZeldaRpg => "Zelda / RPG",
+            Self::PipBoy => "Pip-Boy",
+            Self::Chime => "Warm Chime",
+            Self::Bell => "Soft Bell",
+            Self::Ping => "Glass Ping",
+            Self::Retro => "Arcade 8-Bit",
+            Self::Subtle => "Quiet Tick",
+        }
+    }
+
+    pub fn tagline(self) -> &'static str {
+        match self {
+            Self::Glass => "macOS crystal shimmer",
+            Self::Marimba => "Warm wooden mallet",
+            Self::TriTone => "Crisp three-note chime",
+            Self::AiryTap => "Soft focus tap",
+            Self::Cyberpunk => "Neon synth arpeggio",
+            Self::HalfLife => "HEV suit telemetry",
+            Self::Portal => "Aperture lab ping",
+            Self::PsTrophy => "Major-7th achievement",
+            Self::MinecraftXp => "Crystal orb cascade",
+            Self::ZeldaRpg => "Quest clear fanfare",
+            Self::PipBoy => "CRT click & tube chime",
+            Self::Chime => "Harmonic triad",
+            Self::Bell => "Metallic resonance",
+            Self::Ping => "Bright crystal ping",
+            Self::Retro => "Classic chiptune",
+            Self::Subtle => "Minimal quiet tick",
+        }
+    }
+
+    pub fn category(self) -> SoundCategory {
+        match self {
+            Self::Glass | Self::Marimba | Self::TriTone | Self::AiryTap => SoundCategory::Apple,
+            Self::Cyberpunk
+            | Self::HalfLife
+            | Self::Portal
+            | Self::PsTrophy
+            | Self::MinecraftXp
+            | Self::ZeldaRpg
+            | Self::PipBoy => SoundCategory::Game,
+            Self::Chime | Self::Bell | Self::Ping | Self::Retro | Self::Subtle => {
+                SoundCategory::Classic
+            }
+        }
+    }
 }
 
-/// Synthesizes a clean 16-bit PCM mono WAV (44.1 kHz) alert in the chosen preset & volume.
-/// Zero audio crate dependencies required.
+#[derive(Debug, Clone, Copy)]
+enum Timbre {
+    CrystalGlass,
+    WoodMallet,
+    AiryPluck,
+    WarmSynth,
+    SciFiChirp,
+    TrophyPad,
+    XpOrb,
+    ChipLead,
+    PipTube,
+    MetallicBell,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SynthVoice {
+    start: f32,
+    dur: f32,
+    freq_start: f32,
+    freq_end: f32,
+    vol: f32,
+    attack: f32,
+    decay: f32,
+    timbre: Timbre,
+}
+
+impl SynthVoice {
+    const fn tone(
+        start: f32,
+        dur: f32,
+        freq: f32,
+        vol: f32,
+        attack: f32,
+        decay: f32,
+        timbre: Timbre,
+    ) -> Self {
+        Self {
+            start,
+            dur,
+            freq_start: freq,
+            freq_end: freq,
+            vol,
+            attack,
+            decay,
+            timbre,
+        }
+    }
+
+    const fn glide(
+        start: f32,
+        dur: f32,
+        freq_start: f32,
+        freq_end: f32,
+        vol: f32,
+        attack: f32,
+        decay: f32,
+        timbre: Timbre,
+    ) -> Self {
+        Self {
+            start,
+            dur,
+            freq_start,
+            freq_end,
+            vol,
+            attack,
+            decay,
+            timbre,
+        }
+    }
+}
+
+/// Synthesizes a 16-bit PCM mono WAV (44.1 kHz) alert in the default Apple Glass preset.
+/// Zero external audio crate dependencies required.
 pub fn synthesize_chime_wav(kind: NotificationKind) -> Vec<u8> {
-    synthesize_chime_wav_with(kind, SoundPreset::Chime, 0.75)
+    synthesize_chime_wav_with(kind, SoundPreset::Glass, 0.75)
 }
 
 pub fn synthesize_chime_wav_with(
@@ -907,118 +1099,590 @@ pub fn synthesize_chime_wav_with(
     preset: SoundPreset,
     volume: f32,
 ) -> Vec<u8> {
+    use NotificationKind as K;
+    use SoundPreset as P;
+    use Timbre::*;
     const SAMPLE_RATE: u32 = 44_100;
+    const TWO_PI: f32 = std::f32::consts::TAU;
+    let dt = 1.0 / SAMPLE_RATE as f32;
     let gain = volume.clamp(0.0, 1.0);
-    // (start_sec, duration_sec, freq_hz, rel_vol)
-    let notes: &[(f32, f32, f32, f32)] = match (preset, kind) {
-        (SoundPreset::Chime, NotificationKind::Question) => &[
-            (0.00, 0.16, 659.25, 0.50),
-            (0.12, 0.30, 987.77, 0.56),
-        ],
-        (SoundPreset::Chime, NotificationKind::Completed) => &[
-            (0.00, 0.16, 523.25, 0.44),
-            (0.09, 0.18, 659.25, 0.46),
-            (0.18, 0.34, 783.99, 0.52),
-        ],
-        (SoundPreset::Chime, NotificationKind::Stalled | NotificationKind::Exited) => &[
-            (0.00, 0.18, 392.00, 0.48),
-            (0.14, 0.30, 293.66, 0.50),
-        ],
-        (SoundPreset::Chime, NotificationKind::Bell) => &[
-            (0.00, 0.22, 880.00, 0.42),
-            (0.02, 0.18, 1318.51, 0.18),
-        ],
-        (SoundPreset::Bell, NotificationKind::Question) => &[
-            (0.00, 0.34, 1046.50, 0.48),
-            (0.06, 0.36, 1318.51, 0.38),
-        ],
-        (SoundPreset::Bell, NotificationKind::Completed) => &[
-            (0.00, 0.38, 880.00, 0.46),
-            (0.08, 0.42, 1318.51, 0.44),
-        ],
-        (SoundPreset::Bell, _) => &[
-            (0.00, 0.28, 587.33, 0.46),
-            (0.12, 0.32, 440.00, 0.42),
-        ],
-        (SoundPreset::Ping, NotificationKind::Question) => &[(0.00, 0.18, 1174.66, 0.50)],
-        (SoundPreset::Ping, NotificationKind::Completed) => &[
-            (0.00, 0.12, 987.77, 0.44),
-            (0.08, 0.20, 1479.98, 0.46),
-        ],
-        (SoundPreset::Ping, _) => &[
-            (0.00, 0.12, 523.25, 0.46),
-            (0.10, 0.18, 392.00, 0.46),
-        ],
-        (SoundPreset::Retro, NotificationKind::Question) => &[
-            (0.00, 0.08, 587.33, 0.42),
-            (0.08, 0.08, 880.00, 0.44),
-            (0.16, 0.14, 1174.66, 0.46),
-        ],
-        (SoundPreset::Retro, NotificationKind::Completed) => &[
-            (0.00, 0.07, 523.25, 0.40),
-            (0.07, 0.07, 659.25, 0.42),
-            (0.14, 0.07, 783.99, 0.44),
-            (0.21, 0.16, 1046.50, 0.46),
-        ],
-        (SoundPreset::Retro, _) => &[
-            (0.00, 0.09, 392.00, 0.44),
-            (0.09, 0.18, 261.63, 0.44),
-        ],
-        (SoundPreset::Subtle, NotificationKind::Question) => &[
-            (0.00, 0.07, 740.00, 0.30),
-            (0.07, 0.09, 987.77, 0.28),
-        ],
-        (SoundPreset::Subtle, NotificationKind::Completed) => &[
-            (0.00, 0.08, 660.00, 0.28),
-        ],
-        (SoundPreset::Subtle, _) => &[
-            (0.00, 0.08, 440.00, 0.30),
-            (0.08, 0.10, 349.23, 0.28),
-        ],
+
+    let (voices, reverb_wet): (&[SynthVoice], f32) = match (preset, kind) {
+        // ── Apple Studio Series ──────────────────────────────────────────
+        (P::Glass, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.24, 659.25, 0.28, 0.004, 4.8, CrystalGlass),
+                SynthVoice::tone(0.00, 0.24, 1318.51, 0.42, 0.003, 5.2, CrystalGlass),
+                SynthVoice::tone(0.09, 0.34, 1975.53, 0.44, 0.003, 4.4, CrystalGlass),
+            ],
+            0.24,
+        ),
+        (P::Glass, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.30, 783.99, 0.36, 0.004, 4.6, CrystalGlass),
+                SynthVoice::tone(0.045, 0.34, 1174.66, 0.38, 0.004, 4.2, CrystalGlass),
+                SynthVoice::tone(0.095, 0.42, 1567.98, 0.42, 0.004, 3.8, CrystalGlass),
+            ],
+            0.26,
+        ),
+        (P::Glass, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::tone(0.00, 0.20, 880.00, 0.38, 0.004, 5.2, CrystalGlass),
+                SynthVoice::tone(0.09, 0.22, 698.46, 0.38, 0.004, 5.0, CrystalGlass),
+                SynthVoice::tone(0.18, 0.32, 587.33, 0.42, 0.005, 4.4, CrystalGlass),
+            ],
+            0.20,
+        ),
+        (P::Glass, K::Bell) => (
+            &[SynthVoice::tone(0.00, 0.24, 1760.00, 0.36, 0.003, 5.8, CrystalGlass)],
+            0.22,
+        ),
+
+        (P::Marimba, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.18, 523.25, 0.48, 0.002, 7.2, WoodMallet),
+                SynthVoice::tone(0.10, 0.24, 783.99, 0.54, 0.002, 6.4, WoodMallet),
+            ],
+            0.16,
+        ),
+        (P::Marimba, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.16, 523.25, 0.44, 0.002, 7.5, WoodMallet),
+                SynthVoice::tone(0.07, 0.16, 659.25, 0.46, 0.002, 7.2, WoodMallet),
+                SynthVoice::tone(0.14, 0.18, 783.99, 0.48, 0.002, 6.8, WoodMallet),
+                SynthVoice::tone(0.21, 0.28, 1046.50, 0.52, 0.002, 5.6, WoodMallet),
+            ],
+            0.18,
+        ),
+        (P::Marimba, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::tone(0.00, 0.18, 659.25, 0.46, 0.002, 7.2, WoodMallet),
+                SynthVoice::tone(0.09, 0.18, 523.25, 0.46, 0.002, 7.0, WoodMallet),
+                SynthVoice::tone(0.18, 0.26, 440.00, 0.48, 0.002, 6.2, WoodMallet),
+            ],
+            0.14,
+        ),
+        (P::Marimba, K::Bell) => (
+            &[SynthVoice::tone(0.00, 0.20, 783.99, 0.46, 0.002, 7.0, WoodMallet)],
+            0.14,
+        ),
+
+        (P::TriTone, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.14, 1174.66, 0.40, 0.003, 6.2, CrystalGlass),
+                SynthVoice::tone(0.095, 0.14, 1567.98, 0.42, 0.003, 6.0, CrystalGlass),
+                SynthVoice::tone(0.19, 0.28, 1760.00, 0.46, 0.003, 4.8, CrystalGlass),
+            ],
+            0.20,
+        ),
+        (P::TriTone, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.14, 1046.50, 0.40, 0.003, 6.0, CrystalGlass),
+                SynthVoice::tone(0.10, 0.14, 1318.51, 0.42, 0.003, 5.8, CrystalGlass),
+                SynthVoice::tone(0.20, 0.30, 1567.98, 0.46, 0.003, 4.6, CrystalGlass),
+            ],
+            0.22,
+        ),
+        (P::TriTone, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::tone(0.00, 0.14, 783.99, 0.42, 0.003, 6.0, CrystalGlass),
+                SynthVoice::tone(0.10, 0.14, 698.46, 0.40, 0.003, 6.0, CrystalGlass),
+                SynthVoice::tone(0.20, 0.26, 587.33, 0.44, 0.003, 5.0, CrystalGlass),
+            ],
+            0.18,
+        ),
+        (P::TriTone, K::Bell) => (
+            &[SynthVoice::tone(0.00, 0.20, 1318.51, 0.38, 0.003, 6.2, CrystalGlass)],
+            0.18,
+        ),
+
+        (P::AiryTap, K::Question) => (
+            &[
+                SynthVoice::glide(0.00, 0.09, 620.0, 760.0, 0.34, 0.003, 10.5, AiryPluck),
+                SynthVoice::tone(0.075, 0.14, 932.33, 0.36, 0.003, 9.2, AiryPluck),
+            ],
+            0.10,
+        ),
+        (P::AiryTap, K::Completed) => (
+            &[
+                SynthVoice::glide(0.00, 0.11, 520.0, 680.0, 0.36, 0.003, 9.8, AiryPluck),
+                SynthVoice::tone(0.03, 0.13, 1020.0, 0.22, 0.004, 10.5, AiryPluck),
+            ],
+            0.12,
+        ),
+        (P::AiryTap, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::glide(0.00, 0.10, 440.0, 340.0, 0.38, 0.003, 9.5, AiryPluck),
+                SynthVoice::glide(0.09, 0.12, 340.0, 270.0, 0.34, 0.003, 9.0, AiryPluck),
+            ],
+            0.08,
+        ),
+        (P::AiryTap, K::Bell) => (
+            &[SynthVoice::glide(0.00, 0.09, 700.0, 760.0, 0.32, 0.002, 11.0, AiryPluck)],
+            0.08,
+        ),
+
+        // ── Game-Inspired Packs ──────────────────────────────────────────
+        (P::Cyberpunk, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.28, 146.83, 0.26, 0.008, 4.5, WarmSynth),
+                SynthVoice::glide(0.00, 0.14, 293.66, 440.00, 0.36, 0.004, 5.2, WarmSynth),
+                SynthVoice::tone(0.09, 0.18, 587.33, 0.36, 0.004, 5.0, WarmSynth),
+                SynthVoice::tone(0.16, 0.28, 739.99, 0.38, 0.005, 4.2, CrystalGlass),
+            ],
+            0.30,
+        ),
+        (P::Cyberpunk, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.44, 110.00, 0.28, 0.010, 3.6, WarmSynth),
+                SynthVoice::tone(0.00, 0.22, 440.00, 0.32, 0.005, 4.4, WarmSynth),
+                SynthVoice::tone(0.065, 0.24, 554.37, 0.32, 0.005, 4.2, WarmSynth),
+                SynthVoice::tone(0.13, 0.28, 659.25, 0.34, 0.005, 3.8, WarmSynth),
+                SynthVoice::tone(0.19, 0.38, 987.77, 0.36, 0.006, 3.4, CrystalGlass),
+            ],
+            0.32,
+        ),
+        (P::Cyberpunk, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::tone(0.00, 0.28, 98.00, 0.30, 0.006, 4.5, WarmSynth),
+                SynthVoice::glide(0.00, 0.15, 659.25, 493.88, 0.36, 0.003, 5.6, WarmSynth),
+                SynthVoice::glide(0.13, 0.26, 440.00, 220.00, 0.40, 0.004, 4.6, WarmSynth),
+            ],
+            0.24,
+        ),
+        (P::Cyberpunk, K::Bell) => (
+            &[SynthVoice::glide(0.00, 0.16, 880.0, 1174.66, 0.34, 0.003, 6.4, WarmSynth)],
+            0.24,
+        ),
+
+        (P::HalfLife, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.075, 1396.91, 0.44, 0.002, 5.5, SciFiChirp),
+                SynthVoice::tone(0.095, 0.095, 1760.00, 0.48, 0.002, 5.0, SciFiChirp),
+            ],
+            0.08,
+        ),
+        (P::HalfLife, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.065, 1174.66, 0.40, 0.002, 5.8, SciFiChirp),
+                SynthVoice::tone(0.075, 0.065, 1567.98, 0.42, 0.002, 5.5, SciFiChirp),
+                SynthVoice::tone(0.15, 0.135, 2093.00, 0.46, 0.002, 4.8, SciFiChirp),
+                SynthVoice::tone(0.15, 0.145, 587.33, 0.20, 0.003, 5.2, SciFiChirp),
+            ],
+            0.09,
+        ),
+        (P::HalfLife, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::tone(0.00, 0.085, 987.77, 0.44, 0.002, 5.0, SciFiChirp),
+                SynthVoice::tone(0.095, 0.085, 659.25, 0.44, 0.002, 5.0, SciFiChirp),
+                SynthVoice::tone(0.19, 0.085, 987.77, 0.42, 0.002, 5.0, SciFiChirp),
+                SynthVoice::tone(0.285, 0.14, 659.25, 0.46, 0.002, 4.5, SciFiChirp),
+            ],
+            0.07,
+        ),
+        (P::HalfLife, K::Bell) => (
+            &[SynthVoice::tone(0.00, 0.085, 1567.98, 0.42, 0.002, 6.2, SciFiChirp)],
+            0.08,
+        ),
+
+        (P::Portal, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.16, 659.25, 0.38, 0.003, 5.5, SciFiChirp),
+                SynthVoice::glide(0.07, 0.22, 987.77, 1318.51, 0.42, 0.003, 4.8, CrystalGlass),
+            ],
+            0.26,
+        ),
+        (P::Portal, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.20, 880.00, 0.36, 0.003, 5.0, SciFiChirp),
+                SynthVoice::tone(0.065, 0.24, 1108.73, 0.38, 0.003, 4.6, CrystalGlass),
+                SynthVoice::tone(0.13, 0.32, 1318.51, 0.42, 0.003, 4.0, CrystalGlass),
+                SynthVoice::tone(0.19, 0.34, 1760.00, 0.28, 0.006, 4.2, CrystalGlass),
+            ],
+            0.28,
+        ),
+        (P::Portal, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::glide(0.00, 0.20, 880.00, 440.00, 0.40, 0.004, 4.8, SciFiChirp),
+                SynthVoice::glide(0.16, 0.26, 659.25, 329.63, 0.42, 0.004, 4.4, SciFiChirp),
+            ],
+            0.24,
+        ),
+        (P::Portal, K::Bell) => (
+            &[SynthVoice::tone(0.00, 0.18, 1046.50, 0.38, 0.003, 6.0, SciFiChirp)],
+            0.24,
+        ),
+
+        (P::PsTrophy, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.30, 739.99, 0.34, 0.006, 4.0, TrophyPad),
+                SynthVoice::tone(0.08, 0.38, 1108.73, 0.38, 0.006, 3.6, TrophyPad),
+                SynthVoice::tone(0.10, 0.28, 1479.98, 0.24, 0.004, 5.2, CrystalGlass),
+            ],
+            0.34,
+        ),
+        (P::PsTrophy, K::Completed) => (
+            &[
+                // Crisp initial trophy ping + radiant B-major-7th glassy bloom
+                SynthVoice::tone(0.00, 0.24, 987.77, 0.34, 0.003, 5.4, CrystalGlass),
+                SynthVoice::tone(0.025, 0.30, 1479.98, 0.34, 0.003, 4.8, CrystalGlass),
+                SynthVoice::tone(0.04, 0.54, 493.88, 0.24, 0.016, 3.2, TrophyPad),
+                SynthVoice::tone(0.05, 0.54, 622.25, 0.22, 0.018, 3.2, TrophyPad),
+                SynthVoice::tone(0.06, 0.56, 739.99, 0.24, 0.018, 3.0, TrophyPad),
+                SynthVoice::tone(0.075, 0.58, 932.33, 0.22, 0.020, 3.0, TrophyPad),
+                SynthVoice::tone(0.09, 0.58, 987.77, 0.26, 0.018, 2.9, TrophyPad),
+            ],
+            0.36,
+        ),
+        (P::PsTrophy, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::tone(0.00, 0.24, 587.33, 0.32, 0.008, 4.4, TrophyPad),
+                SynthVoice::tone(0.06, 0.26, 493.88, 0.32, 0.008, 4.2, TrophyPad),
+                SynthVoice::tone(0.14, 0.34, 440.00, 0.36, 0.010, 3.8, TrophyPad),
+            ],
+            0.28,
+        ),
+        (P::PsTrophy, K::Bell) => (
+            &[SynthVoice::tone(0.00, 0.28, 1479.98, 0.36, 0.004, 4.6, CrystalGlass)],
+            0.30,
+        ),
+
+        (P::MinecraftXp, K::Question) => (
+            &[
+                SynthVoice::glide(0.00, 0.17, 1046.50, 1072.0, 0.42, 0.002, 6.2, XpOrb),
+                SynthVoice::glide(0.085, 0.22, 1396.91, 1430.0, 0.46, 0.002, 5.4, XpOrb),
+            ],
+            0.22,
+        ),
+        (P::MinecraftXp, K::Completed) => (
+            &[
+                SynthVoice::glide(0.00, 0.16, 987.77, 1008.0, 0.38, 0.002, 6.4, XpOrb),
+                SynthVoice::glide(0.058, 0.17, 1174.66, 1198.0, 0.40, 0.002, 6.0, XpOrb),
+                SynthVoice::glide(0.116, 0.20, 1479.98, 1510.0, 0.42, 0.002, 5.6, XpOrb),
+                SynthVoice::glide(0.174, 0.28, 1975.53, 2015.0, 0.46, 0.002, 4.8, XpOrb),
+            ],
+            0.24,
+        ),
+        (P::MinecraftXp, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::glide(0.00, 0.15, 440.0, 320.0, 0.44, 0.002, 7.2, WoodMallet),
+                SynthVoice::glide(0.10, 0.22, 320.0, 196.0, 0.46, 0.003, 6.4, WoodMallet),
+            ],
+            0.14,
+        ),
+        (P::MinecraftXp, K::Bell) => (
+            &[SynthVoice::glide(0.00, 0.18, 1479.98, 1510.0, 0.40, 0.002, 6.2, XpOrb)],
+            0.20,
+        ),
+
+        (P::ZeldaRpg, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.09, 880.00, 0.36, 0.003, 6.8, ChipLead),
+                SynthVoice::tone(0.06, 0.09, 1174.66, 0.38, 0.003, 6.4, ChipLead),
+                SynthVoice::tone(0.12, 0.20, 1479.98, 0.42, 0.003, 5.0, CrystalGlass),
+            ],
+            0.18,
+        ),
+        (P::ZeldaRpg, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.09, 587.33, 0.36, 0.003, 6.4, ChipLead),
+                SynthVoice::tone(0.075, 0.09, 739.99, 0.38, 0.003, 6.2, ChipLead),
+                SynthVoice::tone(0.15, 0.09, 880.00, 0.40, 0.003, 6.0, ChipLead),
+                SynthVoice::tone(0.225, 0.32, 1174.66, 0.44, 0.003, 4.2, ChipLead),
+                SynthVoice::tone(0.23, 0.34, 1479.98, 0.28, 0.004, 4.4, CrystalGlass),
+            ],
+            0.20,
+        ),
+        (P::ZeldaRpg, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::tone(0.00, 0.09, 659.25, 0.38, 0.003, 6.5, ChipLead),
+                SynthVoice::tone(0.08, 0.09, 622.25, 0.38, 0.003, 6.5, ChipLead),
+                SynthVoice::tone(0.16, 0.09, 587.33, 0.38, 0.003, 6.2, ChipLead),
+                SynthVoice::tone(0.24, 0.24, 493.88, 0.42, 0.003, 4.8, ChipLead),
+            ],
+            0.14,
+        ),
+        (P::ZeldaRpg, K::Bell) => (
+            &[SynthVoice::tone(0.00, 0.16, 987.77, 0.38, 0.002, 6.6, ChipLead)],
+            0.16,
+        ),
+
+        (P::PipBoy, K::Question) => (
+            &[
+                SynthVoice::glide(0.00, 0.12, 587.33, 698.46, 0.44, 0.002, 7.0, PipTube),
+                SynthVoice::tone(0.095, 0.18, 880.00, 0.46, 0.002, 6.0, PipTube),
+            ],
+            0.12,
+        ),
+        (P::PipBoy, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.13, 523.25, 0.42, 0.002, 6.8, PipTube),
+                SynthVoice::tone(0.09, 0.15, 783.99, 0.44, 0.002, 6.2, PipTube),
+                SynthVoice::tone(0.17, 0.24, 1046.50, 0.46, 0.002, 5.2, PipTube),
+            ],
+            0.14,
+        ),
+        (P::PipBoy, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::glide(0.00, 0.14, 466.16, 392.00, 0.44, 0.002, 6.8, PipTube),
+                SynthVoice::glide(0.12, 0.24, 349.23, 246.94, 0.46, 0.003, 5.4, PipTube),
+            ],
+            0.10,
+        ),
+        (P::PipBoy, K::Bell) => (
+            &[SynthVoice::tone(0.00, 0.14, 659.25, 0.42, 0.002, 7.2, PipTube)],
+            0.10,
+        ),
+
+        // ── Classic SRV Series (refreshed through new DSP bus) ───────────
+        (P::Chime, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.18, 659.25, 0.44, 0.004, 4.8, CrystalGlass),
+                SynthVoice::tone(0.11, 0.30, 987.77, 0.50, 0.004, 4.2, CrystalGlass),
+            ],
+            0.20,
+        ),
+        (P::Chime, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.18, 523.25, 0.40, 0.004, 4.8, CrystalGlass),
+                SynthVoice::tone(0.085, 0.20, 659.25, 0.42, 0.004, 4.5, CrystalGlass),
+                SynthVoice::tone(0.17, 0.34, 783.99, 0.48, 0.004, 4.0, CrystalGlass),
+            ],
+            0.22,
+        ),
+        (P::Chime, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::tone(0.00, 0.18, 392.00, 0.44, 0.004, 4.8, CrystalGlass),
+                SynthVoice::tone(0.13, 0.30, 293.66, 0.46, 0.005, 4.2, CrystalGlass),
+            ],
+            0.16,
+        ),
+        (P::Chime, K::Bell) => (
+            &[
+                SynthVoice::tone(0.00, 0.22, 880.00, 0.40, 0.004, 5.2, CrystalGlass),
+                SynthVoice::tone(0.02, 0.18, 1318.51, 0.18, 0.004, 6.0, CrystalGlass),
+            ],
+            0.18,
+        ),
+
+        (P::Bell, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.34, 1046.50, 0.44, 0.003, 3.2, MetallicBell),
+                SynthVoice::tone(0.06, 0.36, 1318.51, 0.34, 0.003, 3.2, MetallicBell),
+            ],
+            0.22,
+        ),
+        (P::Bell, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.38, 880.00, 0.42, 0.003, 3.0, MetallicBell),
+                SynthVoice::tone(0.08, 0.42, 1318.51, 0.40, 0.003, 3.0, MetallicBell),
+            ],
+            0.24,
+        ),
+        (P::Bell, _) => (
+            &[
+                SynthVoice::tone(0.00, 0.28, 587.33, 0.44, 0.003, 3.4, MetallicBell),
+                SynthVoice::tone(0.12, 0.32, 440.00, 0.40, 0.003, 3.4, MetallicBell),
+            ],
+            0.18,
+        ),
+
+        (P::Ping, K::Question) => (
+            &[SynthVoice::tone(0.00, 0.20, 1174.66, 0.46, 0.003, 6.4, CrystalGlass)],
+            0.18,
+        ),
+        (P::Ping, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.14, 987.77, 0.42, 0.003, 6.8, CrystalGlass),
+                SynthVoice::tone(0.08, 0.22, 1479.98, 0.44, 0.003, 6.0, CrystalGlass),
+            ],
+            0.20,
+        ),
+        (P::Ping, _) => (
+            &[
+                SynthVoice::tone(0.00, 0.14, 523.25, 0.44, 0.003, 6.8, CrystalGlass),
+                SynthVoice::tone(0.10, 0.20, 392.00, 0.44, 0.003, 6.2, CrystalGlass),
+            ],
+            0.16,
+        ),
+
+        (P::Retro, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.08, 587.33, 0.40, 0.002, 5.5, ChipLead),
+                SynthVoice::tone(0.075, 0.08, 880.00, 0.42, 0.002, 5.5, ChipLead),
+                SynthVoice::tone(0.15, 0.16, 1174.66, 0.44, 0.002, 4.8, ChipLead),
+            ],
+            0.10,
+        ),
+        (P::Retro, K::Completed) => (
+            &[
+                SynthVoice::tone(0.00, 0.07, 523.25, 0.38, 0.002, 5.6, ChipLead),
+                SynthVoice::tone(0.068, 0.07, 659.25, 0.40, 0.002, 5.6, ChipLead),
+                SynthVoice::tone(0.136, 0.07, 783.99, 0.42, 0.002, 5.6, ChipLead),
+                SynthVoice::tone(0.204, 0.18, 1046.50, 0.44, 0.002, 4.8, ChipLead),
+            ],
+            0.12,
+        ),
+        (P::Retro, _) => (
+            &[
+                SynthVoice::tone(0.00, 0.09, 392.00, 0.42, 0.002, 5.6, ChipLead),
+                SynthVoice::tone(0.09, 0.18, 261.63, 0.42, 0.002, 4.8, ChipLead),
+            ],
+            0.08,
+        ),
+
+        (P::Subtle, K::Question) => (
+            &[
+                SynthVoice::tone(0.00, 0.08, 740.00, 0.30, 0.003, 9.5, AiryPluck),
+                SynthVoice::tone(0.07, 0.10, 987.77, 0.28, 0.003, 9.2, AiryPluck),
+            ],
+            0.08,
+        ),
+        (P::Subtle, K::Completed) => (
+            &[SynthVoice::tone(0.00, 0.09, 660.00, 0.28, 0.003, 9.5, AiryPluck)],
+            0.08,
+        ),
+        (P::Subtle, _) => (
+            &[
+                SynthVoice::tone(0.00, 0.09, 440.00, 0.30, 0.003, 9.5, AiryPluck),
+                SynthVoice::tone(0.08, 0.11, 349.23, 0.28, 0.003, 9.2, AiryPluck),
+            ],
+            0.06,
+        ),
     };
 
-    let total_sec = notes
+    let tail_sec = if reverb_wet > 0.15 { 0.14 } else { 0.06 };
+    let total_sec = voices
         .iter()
-        .map(|(s, d, _, _)| s + d)
+        .map(|v| v.start + v.dur)
         .fold(0.0f32, f32::max)
-        + 0.04;
-    let num_samples = (total_sec * SAMPLE_RATE as f32) as usize;
-    let mut mix = vec![0.0f32; num_samples];
-    let decay_k = match preset {
-        SoundPreset::Bell => 3.0,
-        SoundPreset::Ping => 6.8,
-        SoundPreset::Subtle => 9.5,
-        _ => 4.2,
-    };
+        + tail_sec;
+    let num_samples = (total_sec * SAMPLE_RATE as f32).ceil().max(1.0) as usize;
+    let mut dry = vec![0.0f32; num_samples];
 
-    for &(start, dur, freq, vol) in notes {
-        let start_idx = (start * SAMPLE_RATE as f32) as usize;
-        let len = (dur * SAMPLE_RATE as f32) as usize;
-        let attack = (0.005 * SAMPLE_RATE as f32).max(1.0);
+    for v in voices {
+        let start_idx = (v.start * SAMPLE_RATE as f32) as usize;
+        let len = (v.dur * SAMPLE_RATE as f32).max(1.0) as usize;
+        let attack = (v.attack * SAMPLE_RATE as f32).max(1.0);
+        let mut phase = 0.0f32;
+        let mut detune_phase = 0.0f32;
+        let mut lp = 0.0f32;
+
         for i in 0..len {
             let idx = start_idx + i;
             if idx >= num_samples {
                 break;
             }
-            let t = i as f32 / SAMPLE_RATE as f32;
+            let u = i as f32 / len as f32;
+            let freq = if (v.freq_start - v.freq_end).abs() < 0.05 {
+                v.freq_start
+            } else {
+                v.freq_start * (v.freq_end / v.freq_start).powf(u)
+            };
+            phase += TWO_PI * freq * dt;
+            detune_phase += TWO_PI * (freq * 1.0045) * dt;
+
             let env = if (i as f32) < attack {
-                (i as f32) / attack
+                let a = (i as f32) / attack;
+                a * a * (3.0 - 2.0 * a) // smoothstep attack eliminates clicks
             } else {
                 let p = (i as f32 - attack) / (len as f32 - attack).max(1.0);
-                (-decay_k * p).exp() * (1.0 - p * 0.15)
+                let tail_fade = if p > 0.85 {
+                    ((1.0 - p) / 0.15).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                (-v.decay * p).exp() * tail_fade
             };
-            let w = 2.0 * std::f32::consts::PI * freq * t;
-            let wave = match preset {
-                SoundPreset::Retro => {
-                    let sq = if w.sin() >= 0.0 { 0.65 } else { -0.65 };
-                    0.55 * sq + 0.45 * w.sin()
+
+            let bright_decay = (-v.decay * 2.8 * u).exp();
+            let raw = match v.timbre {
+                Timbre::CrystalGlass => {
+                    let fm = 0.24 * bright_decay * (2.0 * phase).sin();
+                    0.70 * (phase + fm).sin()
+                        + 0.18 * detune_phase.sin()
+                        + 0.20 * bright_decay * (2.0 * phase).sin()
+                        + 0.09 * bright_decay * (3.005 * phase).sin()
                 }
-                SoundPreset::Bell => w.sin() + 0.35 * (2.76 * w).sin() + 0.14 * (5.40 * w).sin(),
-                SoundPreset::Ping => w.sin() + 0.12 * (2.0 * w).sin(),
-                SoundPreset::Subtle => w.sin(),
-                SoundPreset::Chime => w.sin() + 0.28 * (2.0 * w).sin() + 0.10 * (3.0 * w).sin(),
+                Timbre::WoodMallet => {
+                    let strike = (-45.0 * u).exp() * (6.2 * phase).sin() * 0.22;
+                    let over = (-14.0 * u).exp() * (3.98 * phase).sin() * 0.34;
+                    0.82 * phase.sin() + over + strike
+                }
+                Timbre::AiryPluck => {
+                    0.86 * phase.sin() + 0.14 * bright_decay * (2.0 * phase).sin()
+                }
+                Timbre::WarmSynth => {
+                    // Warm dual-detuned triangle/saw hybrid through single-pole LP sweep
+                    let saw1 = 2.0 * ((phase / TWO_PI).fract()) - 1.0;
+                    let saw2 = 2.0 * ((detune_phase / TWO_PI).fract()) - 1.0;
+                    let tri = 2.0 / std::f32::consts::PI * phase.sin().asin();
+                    let src = 0.42 * tri + 0.30 * saw1 + 0.28 * saw2;
+                    let cutoff = 0.08 + 0.34 * bright_decay;
+                    lp += cutoff * (src - lp);
+                    lp + 0.22 * (0.5 * phase).sin()
+                }
+                Timbre::SciFiChirp => {
+                    let fm = 0.32 * bright_decay * (1.5 * phase).sin();
+                    0.78 * (phase + fm).sin() + 0.22 * (2.0 * phase).sin()
+                }
+                Timbre::TrophyPad => {
+                    let vib = 0.015 * (TWO_PI * 5.2 * (i as f32 * dt)).sin();
+                    let fm = 0.18 * bright_decay * (3.0 * phase).sin();
+                    0.62 * (phase + fm + vib).sin()
+                        + 0.26 * detune_phase.sin()
+                        + 0.16 * bright_decay * (2.0 * phase).sin()
+                }
+                Timbre::XpOrb => {
+                    let fm = 0.48 * bright_decay * (2.0 * phase).sin();
+                    0.74 * (phase + fm).sin()
+                        + 0.22 * bright_decay * (3.0 * phase).sin()
+                        + 0.12 * detune_phase.sin()
+                }
+                Timbre::ChipLead => {
+                    // Smooth 25% duty pulse + warm triangle sub
+                    let frac = (phase / TWO_PI).fract();
+                    let pulse = if frac < 0.25 { 0.85 } else { -0.45 };
+                    lp += 0.32 * (pulse - lp);
+                    0.65 * lp + 0.35 * phase.sin()
+                }
+                Timbre::PipTube => {
+                    // Subtle vintage CRT relay click in first 3ms + tube-warm saturated triangle
+                    let click = if i < 110 {
+                        let c = 1.0 - (i as f32 / 110.0);
+                        c * c * ((i as f32 * 0.93).sin() * 0.45)
+                    } else {
+                        0.0
+                    };
+                    let tri = 2.0 / std::f32::consts::PI * phase.sin().asin();
+                    let warm = (tri * 1.35 + 0.25 * (2.0 * phase).sin()).tanh();
+                    0.84 * warm + click
+                }
+                Timbre::MetallicBell => {
+                    0.68 * phase.sin()
+                        + 0.26 * (2.76 * phase).sin()
+                        + 0.12 * bright_decay * (5.40 * phase).sin()
+                }
             };
-            mix[idx] += wave * env * vol * gain * 0.85;
+
+            dry[idx] += raw * env * v.vol;
+        }
+    }
+
+    // Studio micro-reverb: 3 mutually prime early-reflection taps with gentle HF damping.
+    let mut wet = vec![0.0f32; num_samples];
+    if reverb_wet > 0.01 {
+        const TAPS: &[(usize, f32)] = &[(751, 0.46), (1283, 0.31), (2069, 0.20)];
+        let mut damp = 0.0f32;
+        for i in 0..num_samples {
+            let mut acc = 0.0f32;
+            for &(delay, amp) in TAPS {
+                if i >= delay {
+                    acc += (dry[i - delay] + 0.28 * wet[i - delay]) * amp;
+                }
+            }
+            damp += 0.42 * (acc - damp);
+            wet[i] = damp;
         }
     }
 
@@ -1038,9 +1702,17 @@ pub fn synthesize_chime_wav_with(
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
 
-    for s in mix {
-        let clamped = s.clamp(-0.98, 0.98);
-        let pcm = (clamped * i16::MAX as f32) as i16;
+    let fade_out = 180usize.min(num_samples);
+    for i in 0..num_samples {
+        let end_env = if i + fade_out >= num_samples {
+            (num_samples - 1 - i) as f32 / fade_out.max(1) as f32
+        } else {
+            1.0
+        };
+        let mixed = (dry[i] + wet[i] * reverb_wet) * gain * 0.92 * end_env;
+        // Soft limiter prevents digital clipping on dense chords (e.g. PS Trophy / Cyberpunk)
+        let limited = mixed.tanh().clamp(-0.98, 0.98);
+        let pcm = (limited * i16::MAX as f32) as i16;
         wav.extend_from_slice(&pcm.to_le_bytes());
     }
     wav
@@ -1055,7 +1727,7 @@ fn cached_chime_path(kind: NotificationKind, preset: SoundPreset, volume: f32) -
     };
     let vol_pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
     let path = std::env::temp_dir().join(format!(
-        "srv-sfx-{slug}-{}-{vol_pct}-v2.wav",
+        "srv-sfx-{slug}-{}-{vol_pct}-v3.wav",
         preset.key()
     ));
     if path.is_file() {
@@ -1771,26 +2443,47 @@ mod tests {
 
     #[test]
     fn synthesizes_all_sound_presets_and_respects_volume() {
-        for preset in [
-            SoundPreset::Chime,
-            SoundPreset::Bell,
-            SoundPreset::Ping,
-            SoundPreset::Retro,
-            SoundPreset::Subtle,
-        ] {
-            let loud = synthesize_chime_wav_with(NotificationKind::Completed, preset, 1.0);
-            let quiet = synthesize_chime_wav_with(NotificationKind::Completed, preset, 0.2);
-            let muted = synthesize_chime_wav_with(NotificationKind::Completed, preset, 0.0);
-            let peak = |wav: &[u8]| {
-                wav[44..]
-                    .chunks_exact(2)
-                    .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
-                    .max()
-                    .unwrap_or(0)
-            };
-            assert!(peak(&loud) > peak(&quiet), "preset {preset:?} loud <= quiet");
-            assert!(peak(&quiet) > 100, "preset {preset:?} quiet too silent");
-            assert_eq!(peak(&muted), 0, "preset {preset:?} muted not silent");
+        let peak = |wav: &[u8]| {
+            wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        };
+        for &preset in SoundPreset::ALL {
+            assert_eq!(SoundPreset::from_key(preset.key()), preset);
+            assert!(!preset.label().is_empty());
+            assert!(!preset.tagline().is_empty());
+            for kind in [
+                NotificationKind::Question,
+                NotificationKind::Completed,
+                NotificationKind::Stalled,
+                NotificationKind::Bell,
+            ] {
+                let loud = synthesize_chime_wav_with(kind, preset, 1.0);
+                let quiet = synthesize_chime_wav_with(kind, preset, 0.2);
+                let muted = synthesize_chime_wav_with(kind, preset, 0.0);
+                assert_eq!(&loud[0..4], b"RIFF");
+                assert!(
+                    peak(&loud) > peak(&quiet),
+                    "preset {preset:?} kind {kind:?} loud <= quiet"
+                );
+                assert!(
+                    peak(&quiet) > 100,
+                    "preset {preset:?} kind {kind:?} quiet too silent"
+                );
+                assert_eq!(
+                    peak(&muted),
+                    0,
+                    "preset {preset:?} kind {kind:?} muted not silent"
+                );
+            }
         }
+        // Legacy and alias keys resolve cleanly.
+        assert_eq!(SoundPreset::from_key("deus-ex"), SoundPreset::Cyberpunk);
+        assert_eq!(SoundPreset::from_key("hev"), SoundPreset::HalfLife);
+        assert_eq!(SoundPreset::from_key("fallout"), SoundPreset::PipBoy);
+        assert_eq!(SoundPreset::from_key("chime"), SoundPreset::Chime);
+        assert_eq!(SoundPreset::from_key("unknown-key"), SoundPreset::Glass);
     }
 }

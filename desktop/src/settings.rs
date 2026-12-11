@@ -209,7 +209,7 @@ fn default_notify_volume() -> f32 {
     0.75
 }
 fn default_sound_preset() -> String {
-    "chime".to_string()
+    "glass".to_string()
 }
 fn default_arcade_lang() -> String {
     "ru".to_string()
@@ -552,7 +552,7 @@ mod tests {
         assert_eq!(migrated.update_source, "auto");
         assert!(migrated.notify_on_waiting);
         assert_eq!(migrated.notify_sound_volume, 1.0);
-        assert_eq!(migrated.notify_sound_preset, "chime");
+        assert_eq!(migrated.notify_sound_preset, "glass");
         assert!(migrated.notify_on_question && migrated.notify_on_completed && migrated.notify_on_error);
         assert!(!migrated.follow_agent_code);
         assert!(migrated.open_files_in_window);

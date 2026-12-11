@@ -1534,18 +1534,12 @@ fn render_notifications_pane(
     ui_state: &SettingsUiState,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> Vec<AnyElement> {
-    use crate::notifications::NotificationKind;
-    const SOUND_STYLES: &[(&str, &str)] = &[
-        ("Warm Chime", "chime"),
-        ("Soft Bell", "bell"),
-        ("Glass Ping", "ping"),
-        ("Arcade Blip", "retro"),
-        ("Quiet Tick", "subtle"),
-    ];
+    use crate::notifications::{NotificationKind, SoundCategory, SoundPreset};
 
     let notif_disabled = !settings.notify_on_waiting;
     let sound_disabled = !settings.notify_sound;
     let vol_non_default = (settings.notify_sound_volume - 0.75).abs() > 0.01;
+    let active_preset = settings.sound_preset();
 
     let delivery_card = ui::inset_group(
         Some("Delivery"),
@@ -1645,8 +1639,183 @@ fn render_notifications_pane(
         ],
     );
 
+    let render_sound_group = |title: &'static str, cat: SoundCategory| -> AnyElement {
+        let presets: Vec<SoundPreset> = SoundPreset::ALL
+            .iter()
+            .copied()
+            .filter(|p| p.category() == cat)
+            .collect();
+        let rows: Vec<AnyElement> = presets
+            .chunks(2)
+            .map(|pair| {
+                let mut row = div().w_full().flex().gap(theme::s(6.0));
+                for &preset in pair {
+                    let selected = preset == active_preset;
+                    let key = preset.key().to_string();
+                    let cb = on_action.clone();
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("sound-pack-{}", preset.key())))
+                            .flex_1()
+                            .min_w_0()
+                            .px(theme::s(10.0))
+                            .py(theme::s(7.5))
+                            .rounded(theme::s(8.0))
+                            .bg(if selected {
+                                theme::accent_tint()
+                            } else {
+                                theme::bg_surface()
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                theme::accent_link()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .when(!sound_disabled, |el| {
+                                el.tab_index(0)
+                                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(if selected {
+                                            theme::accent_tint()
+                                        } else {
+                                            theme::bg_elevated()
+                                        })
+                                    })
+                                    .active(|s| s.opacity(0.8))
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        cb(
+                                            SettingsAction::SetNotifySoundPreset(key.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                    })
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .w(theme::s(15.0))
+                                    .h(theme::s(15.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(if selected {
+                                        theme::accent_link()
+                                    } else {
+                                        theme::bg_elevated()
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme::accent_link()
+                                    } else {
+                                        theme::border_strong()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(selected, |el| {
+                                        el.child(icons::icon(
+                                            icons::CHECK,
+                                            9.5,
+                                            theme::btn_primary_fg(),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(theme::st(12.5))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if selected {
+                                                theme::ink_bright()
+                                            } else {
+                                                theme::ink_primary()
+                                            })
+                                            .child(preset.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(theme::st(10.5))
+                                            .text_color(theme::ink_secondary())
+                                            .child(preset.tagline()),
+                                    ),
+                            ),
+                    );
+                }
+                if pair.len() == 1 {
+                    row = row.child(div().flex_1());
+                }
+                row.into_any_element()
+            })
+            .collect();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(theme::s(6.0))
+            .child(
+                div()
+                    .text_size(theme::st(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink_secondary())
+                    .child(title),
+            )
+            .children(rows)
+            .into_any_element()
+    };
+
+    let sound_gallery_row = div()
+        .w_full()
+        .px(theme::s(14.0))
+        .py(theme::s(12.0))
+        .when(sound_disabled, |el| el.opacity(0.45))
+        .flex()
+        .flex_col()
+        .gap(theme::s(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(8.0))
+                .child(
+                    div()
+                        .text_size(theme::st(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::ink_bright())
+                        .child("Alert Sound"),
+                )
+                .child(
+                    div()
+                        .text_size(theme::st(11.5))
+                        .text_color(theme::ink_secondary())
+                        .child("Click any pack to select and preview"),
+                ),
+        )
+        .child(render_sound_group("Apple Studio", SoundCategory::Apple))
+        .child(render_sound_group("Game Packs", SoundCategory::Game))
+        .child(render_sound_group("Classic SRV", SoundCategory::Classic))
+        .into_any_element();
+
     let cb_q = on_action.clone();
     let cb_d = on_action.clone();
+    let cb_e = on_action.clone();
     let cb_card = on_action.clone();
 
     let sounds_card = ui::inset_group(
@@ -1663,25 +1832,6 @@ fn render_notifications_pane(
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::ToggleNotifySound, w, cx)
-                },
-            ),
-            ui::popup_row(
-                "popup-sound-style",
-                "Alert Sound",
-                None,
-                label_for_option(SOUND_STYLES, &settings.notify_sound_preset),
-                sound_disabled,
-                {
-                    let cb = on_action.clone();
-                    let cur = settings.notify_sound_preset.clone();
-                    let opts = static_pairs_owned(SOUND_STYLES);
-                    move |pos, w, cx| {
-                        let pick_cb = cb.clone();
-                        let menu_opts = make_popup_options(&opts, &cur, move |val, w, cx| {
-                            pick_cb(SettingsAction::SetNotifySoundPreset(val), w, cx);
-                        });
-                        cb(SettingsAction::OpenPopup(pos, menu_opts), w, cx);
-                    }
                 },
             ),
             ui::stepper_row(
@@ -1703,9 +1853,10 @@ fn render_notifications_pane(
                     move |w, cx| cb(SettingsAction::NotifyVolumeReset, w, cx)
                 },
             ),
+            sound_gallery_row,
             ui::form_row(
                 "Preview",
-                Some("Audition chimes or show a sample alert"),
+                Some("Test event tones or banner"),
                 sound_disabled && notif_disabled,
                 div()
                     .flex()
@@ -1738,8 +1889,21 @@ fn render_notifications_pane(
                         },
                     ))
                     .child(ui::push_button(
+                        "test-snd-error",
+                        "Error",
+                        ButtonStyle::Secondary,
+                        sound_disabled,
+                        move |w, cx| {
+                            cb_e(
+                                SettingsAction::TestNotificationSound(NotificationKind::Stalled),
+                                w,
+                                cx,
+                            );
+                        },
+                    ))
+                    .child(ui::push_button(
                         "settings-test-notification-btn",
-                        "Test Card",
+                        "Test Banner",
                         ButtonStyle::Secondary,
                         notif_disabled,
                         move |w, cx| cb_card(SettingsAction::TestNotification, w, cx),

@@ -50,20 +50,25 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn tone_tokens(tone: ToastTone) -> (Rgba, Rgba, &'static str, Rgba, Rgba) {
+    let surface = if theme::is_light_theme() {
+        theme::bg_surface()
+    } else {
+        theme::bg_elevated()
+    };
     match tone {
         ToastTone::Attention => (
             theme::waiting(),
             theme::waiting_tint(),
             icons::BELL,
-            theme::bg_surface(),
-            theme::border_widget(),
+            surface,
+            theme::glass_rim(),
         ),
         ToastTone::Success => (
             theme::ready(),
             theme::ready_tint(),
             icons::CHECK,
-            theme::bg_surface(),
-            theme::border_widget(),
+            surface,
+            theme::glass_rim(),
         ),
         ToastTone::Error => (
             theme::danger(),
@@ -75,9 +80,9 @@ fn tone_tokens(tone: ToastTone) -> (Rgba, Rgba, &'static str, Rgba, Rgba) {
         ToastTone::Info => (
             theme::accent_link(),
             theme::accent_tint(),
-            icons::BELL,
-            theme::bg_surface(),
-            theme::border_widget(),
+            icons::SRV_MARK,
+            surface,
+            theme::glass_rim(),
         ),
     }
 }
@@ -86,16 +91,89 @@ fn render_extra_badge(extra: usize) -> AnyElement {
     div()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(theme::s(6.0))
+        .px(theme::s(6.5))
         .py(theme::s(1.5))
-        .rounded(theme::s(4.0))
-        .bg(theme::bg_elevated())
+        .rounded_full()
+        .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_strong())
         .text_size(theme::st(10.5))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme::ink_secondary())
-        .child(SharedString::from(format!("+{extra} more")))
+        .child(SharedString::from(format!("+{extra}")))
         .into_any_element()
+}
+
+/// Communication-style 36×36 leading squircle avatar (Apple HIG `notifications.md` +
+/// `accessibility.md › Vision`: brand vector + corner status pip with distinct glyph, never color alone).
+fn render_notification_avatar(
+    agent: Option<&str>,
+    tone: ToastTone,
+    tone_color: Rgba,
+    badge_bg: Rgba,
+    icon_svg: &'static str,
+    ring_bg: Rgba,
+) -> AnyElement {
+    let agent_clean = agent.map(str::trim).filter(|a| !a.is_empty());
+    if let Some(agent_id) = agent_clean {
+        let (brand_bg, brand_fg) = theme::agent_semantic_colors(agent_id);
+        let pip_fg = if matches!(tone, ToastTone::Attention | ToastTone::Success)
+            && !theme::is_light_theme()
+        {
+            gpui::rgb(0x111113)
+        } else {
+            gpui::rgb(0xFFFFFF)
+        };
+        let pip_icon = match tone {
+            ToastTone::Success => icons::CHECK,
+            ToastTone::Error => icons::CLOSE,
+            ToastTone::Attention | ToastTone::Info => icons::BELL,
+        };
+        div()
+            .relative()
+            .w(theme::s(36.0))
+            .h(theme::s(36.0))
+            .rounded(theme::s(9.5))
+            .flex_shrink_0()
+            .bg(brand_bg)
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icons::icon(icons::agent_icon(agent_id), 19.0, brand_fg))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-3.0))
+                    .bottom(px(-3.0))
+                    .w(theme::s(16.0))
+                    .h(theme::s(16.0))
+                    .rounded_full()
+                    .bg(tone_color)
+                    .border(px(2.0))
+                    .border_color(ring_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon(pip_icon, 8.5, pip_fg)),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .w(theme::s(34.0))
+            .h(theme::s(34.0))
+            .rounded(theme::s(9.0))
+            .flex_shrink_0()
+            .bg(badge_bg)
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icons::icon(icon_svg, 16.0, tone_color))
+            .into_any_element()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +188,7 @@ pub enum ToastTone {
 pub struct ToastCardData {
     pub id: u64,
     pub tone: ToastTone,
+    pub agent: Option<String>,
     pub eyebrow: String,
     pub title: String,
     pub detail: Option<String>,
@@ -140,31 +219,51 @@ pub fn supports_system_overlay() -> bool {
     }
 }
 
-/// Shared architectural notification card renderer used both inside the main SRV window
-/// and inside the floating system-wide `NotificationOverlay` popup window.
+/// Apple HIG macOS Communication Notification banner used inside the main SRV window
+/// and Code Window: concentric 16px squircle geometry, 36×36 agent avatar with status pip,
+/// 13pt macOS title + compact metadata, hover-revealed circular macOS close pill, and no
+/// distracting linear countdown bar (`notifications.md`, `accessibility.md › Cognitive`).
 pub fn render_toast_card(
     t: &ToastCardData,
     id_prefix: &str,
+    on_hover: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let id = t.id;
     let exiting = t.exiting;
-    let ttl_ms = t.ttl_ms;
     let hovered = is_toast_hovered(id);
     let (tone_color, badge_bg, icon_svg, card_bg, border_color) = tone_tokens(t.tone);
-    let title_text = truncate_chars(&t.title, 76);
+    let title_text = truncate_chars(&t.title, 46);
+    let meta_text = t.eyebrow.trim();
+    let meta_str = if meta_text.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(meta_text, 24))
+    };
     let detail_text = t
         .detail
         .as_deref()
         .map(str::trim)
         .filter(|d| !d.is_empty())
-        .map(|d| truncate_chars(d, 128));
+        .map(|d| truncate_chars(d, 118));
+    let meta_color = match t.tone {
+        ToastTone::Error => theme::danger_ink(),
+        ToastTone::Attention => theme::waiting(),
+        _ => theme::ink_secondary(),
+    };
+    let action_hint = if t.restart_on_click {
+        Some("Restart")
+    } else if t.target_session.is_some() {
+        Some("Open")
+    } else {
+        None
+    };
 
-    let card = div()
+    let banner = div()
         .id(SharedString::from(format!("{id_prefix}-card-{id}")))
-        .w(theme::s(336.0))
-        .rounded(theme::s(8.0))
+        .w(theme::s(348.0))
+        .rounded(theme::s(16.0))
         .overflow_hidden()
         .bg(card_bg)
         .border_1()
@@ -173,114 +272,134 @@ pub fn render_toast_card(
         .cursor_pointer()
         .occlude()
         .active(|s| s.opacity(0.92))
-        .on_hover(move |&entered, _, _| {
-            if entered {
-                set_hovered_toast(Some(id));
-            } else {
-                clear_hovered_toast(id);
-            }
-        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx);
         })
+        .px(theme::s(12.0))
+        .py(theme::s(11.0))
         .flex()
-        .flex_col()
+        .items_center()
+        .gap(theme::s(11.0))
+        .child(render_notification_avatar(
+            t.agent.as_deref(),
+            t.tone,
+            tone_color,
+            badge_bg,
+            icon_svg,
+            card_bg,
+        ))
         .child(
             div()
-                .w_full()
-                .px(theme::s(12.0))
-                .py(theme::s(10.0))
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .items_start()
-                .gap(theme::s(10.0))
+                .flex_col()
+                .gap(theme::s(2.5))
                 .child(
                     div()
-                        .w(theme::s(24.0))
-                        .h(theme::s(24.0))
-                        .rounded(theme::s(6.0))
-                        .flex_shrink_0()
-                        .bg(badge_bg)
+                        .w_full()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .child(icons::icon(icon_svg, 13.0, tone_color)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::s(3.0))
+                        .justify_between()
+                        .gap(theme::s(8.0))
                         .child(
                             div()
-                                .text_size(theme::st(12.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_size(theme::st(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if matches!(t.tone, ToastTone::Error) {
                                     theme::danger_ink()
                                 } else {
                                     theme::ink_bright()
                                 })
-                                .overflow_hidden()
                                 .child(SharedString::from(title_text)),
                         )
-                        .when_some(detail_text, |col, d| {
-                            col.child(
-                                div()
-                                    .text_size(theme::st(11.0))
-                                    .text_color(theme::ink_secondary())
-                                    .overflow_hidden()
-                                    .child(SharedString::from(d)),
-                            )
-                        }),
+                        .when_some(
+                            if hovered {
+                                action_hint.map(String::from).or(meta_str.clone())
+                            } else {
+                                meta_str
+                            },
+                            |row, m| {
+                                let is_action = hovered && action_hint.is_some();
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .when(is_action, |el| {
+                                            el.px(theme::s(7.0))
+                                                .py(theme::s(1.5))
+                                                .rounded_full()
+                                                .bg(theme::accent_tint())
+                                                .text_color(theme::accent_link())
+                                        })
+                                        .when(!is_action, |el| el.text_color(meta_color))
+                                        .text_size(theme::st(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(SharedString::from(m)),
+                                )
+                            },
+                        ),
                 )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-x-{id}")))
-                        .w(theme::s(24.0))
-                        .h(theme::s(24.0))
-                        .rounded(theme::s(5.0))
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::bg_elevated()))
-                        .active(|s| s.opacity(0.7))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_dismiss(window, cx);
-                        })
-                        .child(icons::icon(icons::CLOSE, 12.0, theme::ink_muted())),
-                ),
-        )
-        .when(!exiting, |c| {
-            c.child(
+                .when_some(detail_text, |col, d| {
+                    col.child(
+                        div()
+                            .text_size(theme::st(12.0))
+                            .line_height(theme::st(16.0))
+                            .text_color(theme::ink_secondary())
+                            .overflow_hidden()
+                            .child(SharedString::from(d)),
+                    )
+                }),
+        );
+
+    // Outer relative wrapper allows the macOS-style circular close pill to sit cleanly on the
+    // top-left corner on hover without being clipped by the banner's concentric rounded bounds.
+    let card = div()
+        .id(SharedString::from(format!("{id_prefix}-wrap-{id}")))
+        .relative()
+        .pt(theme::s(6.0))
+        .pl(theme::s(6.0))
+        .on_hover(move |&entered, window, cx| {
+            if entered {
+                set_hovered_toast(Some(id));
+            } else {
+                clear_hovered_toast(id);
+            }
+            on_hover(entered, window, cx);
+        })
+        .child(banner)
+        .when(hovered && !exiting, |wrap| {
+            wrap.child(
                 div()
-                    .h(px(2.0))
-                    .w_full()
-                    .bg(theme::border_subtle())
-                    .child(if hovered || theme::reduced_motion() {
-                        div()
-                            .h_full()
-                            .w_full()
-                            .bg(tone_color)
-                            .opacity(0.45)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .h_full()
-                            .bg(tone_color)
-                            .with_animation(
-                                SharedString::from(format!("{id_prefix}-bar-{id}")),
-                                Animation::new(Duration::from_millis(ttl_ms)),
-                                |bar, d| bar.w(gpui::relative(1.0 - d)),
-                            )
-                            .into_any_element()
-                    }),
+                    .id(SharedString::from(format!("{id_prefix}-x-{id}")))
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w(theme::s(22.0))
+                    .h(theme::s(22.0))
+                    .rounded_full()
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .shadow_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme::bg_surface()))
+                    .active(|s| s.opacity(0.75))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_dismiss(window, cx);
+                    })
+                    .child(icons::icon(icons::CLOSE, 10.5, theme::ink_primary())),
             )
         });
 
@@ -295,22 +414,23 @@ pub fn render_toast_card(
     if exiting {
         card.with_animation(
             SharedString::from(format!("{id_prefix}-out-{id}")),
-            Animation::new(Duration::from_millis(175)).with_easing(theme::ease_out_cubic),
+            Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
             |c, d| c.opacity(1.0 - d).mr(theme::s(-d * 18.0)),
         )
         .into_any_element()
     } else {
         card.with_animation(
             SharedString::from(format!("{id_prefix}-in-{id}")),
-            Animation::new(Duration::from_millis(240)).with_easing(theme::ease_out_quart),
-            |c, d| c.opacity(d).mr(theme::s((1.0 - d) * -22.0)),
+            Animation::new(Duration::from_millis(220))
+                .with_easing(theme::ease_spring_critically_damped),
+            |c, d| c.opacity(d).mr(theme::s((1.0 - d) * -20.0)),
         )
         .into_any_element()
     }
 }
 
-pub const OVERLAY_CARD_W: f32 = 340.0;
-pub const OVERLAY_CARD_H: f32 = 82.0;
+pub const OVERLAY_CARD_W: f32 = 352.0;
+pub const OVERLAY_CARD_H: f32 = 84.0;
 
 pub fn overlay_logical_size(card_count: usize) -> (gpui::Pixels, gpui::Pixels) {
     let n = card_count.clamp(1, 2) as f32;
@@ -332,7 +452,9 @@ fn overlay_physical_size(card_count: usize, scale_factor: f32) -> (u32, u32) {
 
 /// Full-bleed opaque card row used inside the floating system-wide `NotificationOverlay` window.
 /// Zero transparent margins or rounded cutouts guarantees X11 compositors (Picom, KWin, Compiz)
-/// never apply backdrop blur or capture clicks outside the card itself.
+/// never apply backdrop blur or capture clicks outside the card itself, while preserving the
+/// exact macOS Communication Notification interior anatomy (36×36 agent squircle + status pip,
+/// 13pt Semibold title + metadata, hover close pill, zero countdown bar clutter).
 fn render_overlay_card_row(
     t: &ToastCardData,
     with_top_divider: bool,
@@ -343,15 +465,25 @@ fn render_overlay_card_row(
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let id = t.id;
-    let ttl_ms = t.ttl_ms;
     let (tone_color, badge_bg, icon_svg, card_bg, _) = tone_tokens(t.tone);
-    let title_text = truncate_chars(&t.title, 44);
+    let title_text = truncate_chars(&t.title, 34);
+    let meta_text = t.eyebrow.trim();
+    let meta_str = if meta_text.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(meta_text, 20))
+    };
     let detail_text = t
         .detail
         .as_deref()
         .map(str::trim)
         .filter(|d| !d.is_empty())
-        .map(|d| truncate_chars(d, 88));
+        .map(|d| truncate_chars(d, 86));
+    let meta_color = match t.tone {
+        ToastTone::Error => theme::danger_ink(),
+        ToastTone::Attention => theme::waiting(),
+        _ => theme::ink_secondary(),
+    };
 
     div()
         .id(SharedString::from(format!("sys-toast-card-{id}")))
@@ -372,117 +504,98 @@ fn render_overlay_card_row(
             cx.stop_propagation();
             on_click(window, cx);
         })
+        .px(theme::s(12.0))
+        .py(theme::s(10.0))
         .flex()
-        .flex_col()
+        .items_center()
+        .gap(theme::s(11.0))
+        .child(render_notification_avatar(
+            t.agent.as_deref(),
+            t.tone,
+            tone_color,
+            badge_bg,
+            icon_svg,
+            card_bg,
+        ))
         .child(
             div()
                 .flex_1()
-                .min_h_0()
-                .px(theme::s(12.0))
-                .py(theme::s(9.0))
+                .min_w_0()
                 .flex()
-                .items_start()
-                .gap(theme::s(10.0))
+                .flex_col()
+                .gap(theme::s(2.5))
                 .child(
                     div()
-                        .w(theme::s(24.0))
-                        .h(theme::s(24.0))
-                        .rounded(theme::s(6.0))
-                        .flex_shrink_0()
-                        .bg(badge_bg)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .child(icons::icon(icon_svg, 13.0, tone_color)),
-                )
-                .child(
-                    div()
-                        .flex_1()
+                        .gap(theme::s(6.0))
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::s(3.0))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(theme::s(6.0))
+                                .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(theme::st(12.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(if matches!(t.tone, ToastTone::Error) {
-                                            theme::danger_ink()
-                                        } else {
-                                            theme::ink_bright()
-                                        })
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(SharedString::from(title_text)),
-                                )
-                                .when(extra_count > 0, |row| {
-                                    row.child(render_extra_badge(extra_count))
-                                }),
+                                .text_size(theme::st(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if matches!(t.tone, ToastTone::Error) {
+                                    theme::danger_ink()
+                                } else {
+                                    theme::ink_bright()
+                                })
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(SharedString::from(title_text)),
                         )
-                        .when_some(detail_text, |col, d| {
-                            col.child(
+                        .when_some(meta_str, |row, m| {
+                            row.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_size(theme::st(11.0))
-                                    .text_color(theme::ink_secondary())
-                                    .overflow_hidden()
-                                    .child(SharedString::from(d)),
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(meta_color)
+                                    .child(SharedString::from(m)),
                             )
+                        })
+                        .when(extra_count > 0, |row| {
+                            row.child(render_extra_badge(extra_count))
                         }),
                 )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("sys-toast-x-{id}")))
-                        .w(theme::s(24.0))
-                        .h(theme::s(24.0))
-                        .rounded(theme::s(5.0))
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::bg_elevated()))
-                        .active(|s| s.opacity(0.7))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_dismiss(window, cx);
-                        })
-                        .child(icons::icon(icons::CLOSE, 12.0, theme::ink_muted())),
-                ),
-        )
-        .child(
-            div()
-                .h(px(2.0))
-                .w_full()
-                .flex_shrink_0()
-                .bg(theme::border_subtle())
-                .child(if is_hovered || theme::reduced_motion() {
-                    div()
-                        .h_full()
-                        .w_full()
-                        .bg(tone_color)
-                        .opacity(0.45)
-                        .into_any_element()
-                } else {
-                    div()
-                        .h_full()
-                        .bg(tone_color)
-                        .with_animation(
-                            SharedString::from(format!("sys-toast-bar-{id}")),
-                            Animation::new(Duration::from_millis(ttl_ms)),
-                            |bar, d| bar.w(gpui::relative(1.0 - d)),
-                        )
-                        .into_any_element()
+                .when_some(detail_text, |col, d| {
+                    col.child(
+                        div()
+                            .text_size(theme::st(12.0))
+                            .line_height(theme::st(15.5))
+                            .text_color(theme::ink_secondary())
+                            .overflow_hidden()
+                            .child(SharedString::from(d)),
+                    )
                 }),
         )
+        .when(is_hovered, |row| {
+            row.child(
+                div()
+                    .id(SharedString::from(format!("sys-toast-x-{id}")))
+                    .w(theme::s(22.0))
+                    .h(theme::s(22.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme::bg_elevated()))
+                    .active(|s| s.opacity(0.75))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_dismiss(window, cx);
+                    })
+                    .child(icons::icon(icons::CLOSE, 10.5, theme::ink_primary())),
+            )
+        })
         .into_any_element()
 }
 
@@ -641,13 +754,18 @@ impl Render for NotificationOverlay {
         let visible = &self.cards[visible_start..];
         let vis_len = visible.len();
 
+        let outer_bg = if theme::is_light_theme() {
+            theme::bg_surface()
+        } else {
+            theme::bg_elevated()
+        };
         div()
             .id("srv-system-notify-overlay")
             .size_full()
             .overflow_hidden()
-            .bg(theme::bg_surface())
+            .bg(outer_bg)
             .border_1()
-            .border_color(theme::border_widget())
+            .border_color(theme::glass_rim())
             .flex()
             .flex_col()
             .children(visible.iter().enumerate().map(|(idx, t)| {

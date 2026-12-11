@@ -94,6 +94,7 @@ const ICONS = {
   contrast: ['M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z', 'M12 2v20'],
   textSize: ['M4 7V5h16v2', 'M12 5v14', 'M9 19h6'],
   chevron: ['M9 18l6-6-6-6'],
+  check: ['M20 6L9 17l-5-5'],
   agentPi: ['M5 7h14', 'M9 7v11', 'M15 7v8a3 3 0 0 0 3 3'],
   agentGeneric: ['M12 3l8 4.5v9L12 21l-8-4.5v-9z', 'M9 12h6']
 };
@@ -277,6 +278,205 @@ function notice(message) {
   $('notice').textContent = message;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { $('notice').textContent = ''; }, 3400);
+}
+
+// ── Apple & Game Web Audio Sound Engine + iOS Communication Banner ────────
+const WEB_SOUND_PACKS = [
+  { id: 'glass',        label: 'Glass',         sub: 'macOS crystal shimmer',  cat: 'Apple Studio' },
+  { id: 'marimba',      label: 'Marimba',       sub: 'Warm wooden mallet',     cat: 'Apple Studio' },
+  { id: 'tri-tone',     label: 'Tri-Tone',      sub: 'Crisp three-note chime', cat: 'Apple Studio' },
+  { id: 'airy-tap',     label: 'Airy Tap',      sub: 'Soft focus tap',         cat: 'Apple Studio' },
+  { id: 'cyberpunk',    label: 'Cyberpunk',     sub: 'Neon synth arpeggio',    cat: 'Game Packs' },
+  { id: 'half-life',    label: 'Half-Life HEV', sub: 'HEV suit telemetry',     cat: 'Game Packs' },
+  { id: 'portal',       label: 'Portal',        sub: 'Aperture lab ping',      cat: 'Game Packs' },
+  { id: 'ps-trophy',    label: 'PS Trophy',     sub: 'Major-7th achievement',  cat: 'Game Packs' },
+  { id: 'minecraft-xp', label: 'Minecraft XP',  sub: 'Crystal orb cascade',    cat: 'Game Packs' },
+  { id: 'zelda-rpg',    label: 'Zelda / RPG',   sub: 'Quest clear fanfare',    cat: 'Game Packs' },
+  { id: 'pip-boy',      label: 'Pip-Boy',       sub: 'CRT click & tube chime', cat: 'Game Packs' },
+  { id: 'retro',        label: 'Arcade 8-Bit',  sub: 'Classic chiptune',       cat: 'Classic' }
+];
+
+let webAudioCtx = null;
+let notifBannerTimer = null;
+let notifBannerHover = false;
+let notifBannerTouchY = null;
+
+function ensureWebAudio() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  if (!webAudioCtx) webAudioCtx = new Ctx();
+  if (webAudioCtx.state === 'suspended') webAudioCtx.resume().catch(() => {});
+  return webAudioCtx;
+}
+
+function webSoundLabel(id) {
+  return WEB_SOUND_PACKS.find(p => p.id === id)?.label || 'Glass';
+}
+
+// Each voice: [startSec, durSec, freqStart, freqEnd, gain, waveType]
+function webSoundNotes(preset, kind) {
+  const q = kind === 'question';
+  const e = kind === 'error';
+  switch (preset) {
+    case 'marimba':
+      return q ? [[0, .16, 523.3, 523.3, .28, 'sine'], [.10, .22, 784, 784, .32, 'sine']]
+        : e ? [[0, .16, 659.3, 659.3, .28, 'sine'], [.09, .16, 523.3, 523.3, .28, 'sine'], [.18, .22, 440, 440, .28, 'sine']]
+        : [[0, .14, 523.3, 523.3, .24, 'sine'], [.07, .14, 659.3, 659.3, .26, 'sine'], [.14, .16, 784, 784, .28, 'sine'], [.21, .24, 1046.5, 1046.5, .30, 'sine']];
+    case 'tri-tone':
+      return q ? [[0, .13, 1174.7, 1174.7, .22, 'sine'], [.095, .13, 1568, 1568, .24, 'sine'], [.19, .24, 1760, 1760, .26, 'sine']]
+        : e ? [[0, .13, 784, 784, .24, 'sine'], [.10, .13, 698.5, 698.5, .24, 'sine'], [.20, .22, 587.3, 587.3, .26, 'sine']]
+        : [[0, .13, 1046.5, 1046.5, .22, 'sine'], [.10, .13, 1318.5, 1318.5, .24, 'sine'], [.20, .26, 1568, 1568, .26, 'sine']];
+    case 'airy-tap':
+      return q ? [[0, .09, 620, 760, .20, 'sine'], [.075, .13, 932.3, 932.3, .20, 'sine']]
+        : e ? [[0, .10, 440, 340, .22, 'sine'], [.09, .12, 340, 270, .20, 'sine']]
+        : [[0, .11, 520, 680, .22, 'sine']];
+    case 'cyberpunk':
+      return q ? [[0, .24, 146.8, 146.8, .18, 'triangle'], [0, .14, 293.7, 440, .20, 'sawtooth'], [.09, .18, 587.3, 587.3, .18, 'sawtooth'], [.16, .24, 740, 740, .22, 'sine']]
+        : e ? [[0, .24, 98, 98, .22, 'triangle'], [0, .15, 659.3, 493.9, .18, 'sawtooth'], [.13, .24, 440, 220, .20, 'sawtooth']]
+        : [[0, .38, 110, 110, .20, 'triangle'], [0, .20, 440, 440, .16, 'sawtooth'], [.065, .22, 554.4, 554.4, .16, 'sawtooth'], [.13, .26, 659.3, 659.3, .18, 'sawtooth'], [.19, .34, 987.8, 987.8, .22, 'sine']];
+    case 'half-life':
+      return q ? [[0, .07, 1396.9, 1396.9, .24, 'sine'], [.095, .09, 1760, 1760, .26, 'sine']]
+        : e ? [[0, .08, 987.8, 987.8, .24, 'sine'], [.095, .08, 659.3, 659.3, .24, 'sine'], [.19, .08, 987.8, 987.8, .24, 'sine'], [.285, .13, 659.3, 659.3, .26, 'sine']]
+        : [[0, .06, 1174.7, 1174.7, .22, 'sine'], [.075, .06, 1568, 1568, .24, 'sine'], [.15, .13, 2093, 2093, .26, 'sine']];
+    case 'portal':
+      return q ? [[0, .15, 659.3, 659.3, .22, 'sine'], [.07, .22, 987.8, 1318.5, .24, 'sine']]
+        : e ? [[0, .20, 880, 440, .24, 'sine'], [.16, .24, 659.3, 329.6, .24, 'sine']]
+        : [[0, .18, 880, 880, .20, 'sine'], [.065, .22, 1108.7, 1108.7, .22, 'sine'], [.13, .28, 1318.5, 1318.5, .24, 'sine'], [.19, .30, 1760, 1760, .16, 'sine']];
+    case 'ps-trophy':
+      return q ? [[0, .28, 740, 740, .22, 'sine'], [.08, .34, 1108.7, 1108.7, .24, 'sine']]
+        : e ? [[0, .22, 587.3, 587.3, .22, 'triangle'], [.07, .24, 493.9, 493.9, .22, 'triangle'], [.14, .30, 440, 440, .24, 'sine']]
+        : [[0, .22, 987.8, 987.8, .20, 'sine'], [.025, .26, 1480, 1480, .20, 'sine'], [.04, .48, 493.9, 493.9, .14, 'sine'], [.05, .48, 622.3, 622.3, .13, 'sine'], [.06, .50, 740, 740, .14, 'sine'], [.075, .52, 932.3, 932.3, .13, 'sine'], [.09, .52, 987.8, 987.8, .16, 'sine']];
+    case 'minecraft-xp':
+      return q ? [[0, .16, 1046.5, 1072, .24, 'sine'], [.085, .21, 1396.9, 1430, .26, 'sine']]
+        : e ? [[0, .14, 440, 320, .24, 'triangle'], [.10, .20, 320, 196, .26, 'triangle']]
+        : [[0, .15, 987.8, 1008, .22, 'sine'], [.058, .16, 1174.7, 1198, .24, 'sine'], [.116, .18, 1480, 1510, .25, 'sine'], [.174, .26, 1975.5, 2015, .26, 'sine']];
+    case 'zelda-rpg':
+      return q ? [[0, .08, 880, 880, .16, 'square'], [.06, .08, 1174.7, 1174.7, .17, 'square'], [.12, .18, 1480, 1480, .22, 'sine']]
+        : e ? [[0, .08, 659.3, 659.3, .16, 'square'], [.08, .08, 622.3, 622.3, .16, 'square'], [.16, .08, 587.3, 587.3, .16, 'square'], [.24, .22, 493.9, 493.9, .18, 'square']]
+        : [[0, .08, 587.3, 587.3, .16, 'square'], [.075, .08, 740, 740, .16, 'square'], [.15, .08, 880, 880, .17, 'square'], [.225, .28, 1174.7, 1174.7, .18, 'square'], [.23, .30, 1480, 1480, .18, 'sine']];
+    case 'pip-boy':
+      return q ? [[0, .12, 587.3, 698.5, .26, 'triangle'], [.095, .18, 880, 880, .26, 'triangle']]
+        : e ? [[0, .13, 466.2, 392, .26, 'triangle'], [.12, .22, 349.2, 246.9, .26, 'triangle']]
+        : [[0, .12, 523.3, 523.3, .24, 'triangle'], [.09, .14, 784, 784, .26, 'triangle'], [.17, .22, 1046.5, 1046.5, .28, 'triangle']];
+    case 'retro':
+      return q ? [[0, .07, 587.3, 587.3, .16, 'square'], [.075, .07, 880, 880, .17, 'square'], [.15, .14, 1174.7, 1174.7, .18, 'square']]
+        : e ? [[0, .09, 392, 392, .18, 'square'], [.09, .16, 261.6, 261.6, .18, 'square']]
+        : [[0, .065, 523.3, 523.3, .15, 'square'], [.068, .065, 659.3, 659.3, .16, 'square'], [.136, .065, 784, 784, .17, 'square'], [.204, .16, 1046.5, 1046.5, .18, 'square']];
+    default: // Apple Glass
+      return q ? [[0, .22, 659.3, 659.3, .16, 'sine'], [0, .22, 1318.5, 1318.5, .24, 'sine'], [.09, .30, 1975.5, 1975.5, .24, 'sine']]
+        : e ? [[0, .18, 880, 880, .22, 'sine'], [.09, .20, 698.5, 698.5, .22, 'sine'], [.18, .28, 587.3, 587.3, .24, 'sine']]
+        : [[0, .28, 784, 784, .22, 'sine'], [.045, .32, 1174.7, 1174.7, .24, 'sine'], [.095, .38, 1568, 1568, .26, 'sine']];
+  }
+}
+
+function playWebSound(kind = 'completed', presetOverride = null) {
+  const ctx = ensureWebAudio();
+  if (!ctx) return;
+  const preset = presetOverride || prefs('soundPreset', 'glass');
+  const voices = webSoundNotes(preset, kind);
+  const now = ctx.currentTime + 0.01;
+  const master = ctx.createGain();
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = preset === 'cyberpunk' ? 2400 : (preset === 'zelda-rpg' || preset === 'retro') ? 3200 : 6400;
+  master.gain.value = 0.85;
+  filter.connect(master);
+  master.connect(ctx.destination);
+
+  for (const [start, dur, f0, f1, vol, type] of voices) {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(f0, now + start);
+    if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(Math.max(40, f1), now + start + dur);
+    g.gain.setValueAtTime(0.0001, now + start);
+    g.gain.linearRampToValueAtTime(vol, now + start + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + start + dur);
+    osc.connect(g);
+    g.connect(filter);
+    osc.start(now + start);
+    osc.stop(now + start + dur + 0.02);
+  }
+}
+
+function dismissNotifBanner() {
+  const host = $('notif-banner');
+  if (!host) return;
+  clearTimeout(notifBannerTimer);
+  host.classList.remove('open');
+  setTimeout(() => {
+    if (!host.classList.contains('open')) {
+      host.hidden = true;
+      host.textContent = '';
+    }
+  }, 240);
+}
+
+function showNotifBanner({ session = null, kind = 'completed', titleText = '', detailText = '', agent = '' }) {
+  const host = $('notif-banner');
+  if (!host) return;
+  clearTimeout(notifBannerTimer);
+  host.textContent = '';
+  const agentKey = agentBrandKey(agent || session?.agent || '');
+  const pipIcon = kind === 'question' ? 'bell' : kind === 'error' ? 'close' : 'check';
+  const metaText = kind === 'question' ? 'Question' : kind === 'error' ? 'Stopped' : 'Done';
+  const avatar = el('div', { className: 'notif-avatar', dataset: { agent: agentKey } },
+    agentIcon(agent || session?.agent || ''),
+    el('span', { className: 'notif-pip ' + kind, ariaHidden: 'true' }, ico(pipIcon))
+  );
+  const resolvedTitle = titleText || (session ? title(session) : 'SRV Notification');
+  const resolvedDetail = detailText || (session?.preview ? String(session.preview).trim().split('\n').filter(Boolean).pop() : '') || (kind === 'question' ? 'Waiting for your input' : 'Finished working');
+  const body = el('div', { className: 'notif-body' },
+    el('div', { className: 'notif-head' },
+      el('span', { className: 'notif-title' }, resolvedTitle),
+      el('span', { className: 'notif-meta ' + kind }, metaText)
+    ),
+    el('div', { className: 'notif-detail' }, resolvedDetail)
+  );
+  const closeBtn = el('button', {
+    type: 'button',
+    className: 'notif-close',
+    ariaLabel: 'Dismiss notification',
+    onclick: e => { e.stopPropagation(); dismissNotifBanner(); }
+  }, ico('close'));
+  host.append(avatar, body, closeBtn);
+  host.onclick = () => {
+    dismissNotifBanner();
+    if (session?.id) {
+      if (appMode !== 'terminal') setAppMode('terminal');
+      mobileInChat = true;
+      select(session.id);
+      syncMobileShell();
+    }
+  };
+  host.onpointerenter = () => { notifBannerHover = true; clearTimeout(notifBannerTimer); };
+  host.onpointerleave = () => {
+    notifBannerHover = false;
+    notifBannerTimer = setTimeout(dismissNotifBanner, 2800);
+  };
+  host.ontouchstart = e => { notifBannerTouchY = e.touches?.[0]?.clientY ?? null; };
+  host.ontouchend = e => {
+    const endY = e.changedTouches?.[0]?.clientY ?? null;
+    if (notifBannerTouchY != null && endY != null && notifBannerTouchY - endY > 24) {
+      dismissNotifBanner();
+    }
+    notifBannerTouchY = null;
+  };
+  host.hidden = false;
+  requestAnimationFrame(() => host.classList.add('open'));
+  const ttl = kind === 'question' ? 5600 : 4200;
+  notifBannerTimer = setTimeout(() => { if (!notifBannerHover) dismissNotifBanner(); }, ttl);
+}
+
+function triggerSessionAlert(session, kind) {
+  const viewingSame = appMode === 'terminal' && session.id === active && (!isMobileViewport() || mobileInChat) && !document.hidden;
+  if (prefs('notifySound', true)) playWebSound(kind);
+  if (prefs('vibrate', false)) {
+    navigator.vibrate?.(kind === 'question' ? [18, 35, 24] : kind === 'error' ? [45, 35, 45] : 38);
+  }
+  if (prefs('notifyBanner', true) && !viewingSame) {
+    showNotifBanner({ session, kind });
+  }
 }
 
 function button(text, action) {
@@ -480,8 +680,11 @@ function applySessions(rawRows) {
 
   const previous = current();
   const nextStatus = new Map(rows.map(s => [s.id, status(s)]));
-  if (prefs('vibrate', false) && rows.some(s => recentStatus.get(s.id) === 'Running' && nextStatus.get(s.id) === 'Ready')) {
-    navigator.vibrate?.(45);
+  if (recentStatus.size > 0) {
+    const waitingNow = rows.find(s => recentStatus.get(s.id) && recentStatus.get(s.id) !== 'Waiting' && nextStatus.get(s.id) === 'Waiting');
+    const doneNow = !waitingNow && rows.find(s => recentStatus.get(s.id) === 'Running' && nextStatus.get(s.id) === 'Ready');
+    if (waitingNow) triggerSessionAlert(waitingNow, 'question');
+    else if (doneNow) triggerSessionAlert(doneNow, 'completed');
   }
   recentStatus = nextStatus;
   sessions = rows;
@@ -2745,15 +2948,68 @@ function settings(opts = {}) {
     makeSwitchRow('sun', 'Keep Screen Awake', prefs('wake', false), async on => {
       save('wake', on);
       await updateWake();
-    }),
-    makeSwitchRow('bell', 'Vibrate When Ready', prefs('vibrate', false), on => {
-      save('vibrate', on);
     })
   ];
   sections.push(makeSheetGroup(
     'Appearance & Display',
     displayRows,
     'Auto follows your device Light or Dark appearance.'
+  ));
+
+  let soundPackRow = null;
+  const openSoundPackPicker = () => {
+    const groups = [];
+    const curPack = prefs('soundPreset', 'glass');
+    for (const cat of ['Apple Studio', 'Game Packs', 'Classic']) {
+      const catRows = WEB_SOUND_PACKS.filter(p => p.cat === cat).map(p =>
+        makeSheetRow(
+          p.id === curPack ? 'check' : 'bell',
+          p.label,
+          () => {
+            save('soundPreset', p.id);
+            playWebSound('completed', p.id);
+            const hintEl = soundPackRow?.querySelector('.ui-row-hint');
+            if (hintEl) hintEl.textContent = p.label;
+            openSoundPackPicker();
+          },
+          { hint: p.sub, selected: p.id === curPack }
+        )
+      );
+      groups.push(makeSheetGroup(cat, catRows));
+    }
+    groups.push(makeSheetGroup('Audition', [
+      makeSheetRow('bell', 'Preview Question Tone', () => playWebSound('question')),
+      makeSheetRow('check', 'Preview Done Tone', () => playWebSound('completed')),
+      makeSheetRow('bolt', 'Test Notification Banner', () => {
+        dialog.close();
+        if (prefs('notifySound', true)) playWebSound('question');
+        showNotifBanner({
+          kind: 'question',
+          agent: current()?.agent || 'claude',
+          titleText: 'Ready to apply changes?',
+          detailText: webSoundLabel(prefs('soundPreset', 'glass')) + ' sound pack · tap to jump or swipe up'
+        });
+      })
+    ]));
+    pane('Alert Sound', groups, 'sound-packs');
+  };
+
+  soundPackRow = makeSheetRow('bell', 'Sound Pack', openSoundPackPicker, { hint: webSoundLabel(prefs('soundPreset', 'glass')) });
+  sections.push(makeSheetGroup(
+    'Notifications',
+    [
+      makeSwitchRow('bell', 'Alert Banners', prefs('notifyBanner', true), on => save('notifyBanner', on)),
+      makeSwitchRow('bolt', 'Alert Sounds', prefs('notifySound', true), on => {
+        save('notifySound', on);
+        if (on) playWebSound('completed');
+      }),
+      soundPackRow,
+      makeSwitchRow('bell', 'Vibrate When Ready', prefs('vibrate', false), on => {
+        save('vibrate', on);
+        if (on) navigator.vibrate?.(30);
+      })
+    ],
+    'Apple Studio and game-inspired alert sounds synthesized live with Web Audio.'
   ));
 
   // Only non-tab utilities live here — Files, Grid, and Access live in the Tab Bar / Sidebar.

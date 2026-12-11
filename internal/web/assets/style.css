@@ -1585,6 +1585,136 @@ html[data-kb="1"] #composer { padding-bottom: 5px; }
 }
 #notice:empty { display: none; }
 
+/* Apple iOS / macOS Communication Notification Banner (HIG notifications.md + live-activities.md concentric radii) */
+.notif-banner {
+  position: fixed;
+  left: 50%;
+  top: calc(10px + env(safe-area-inset-top));
+  transform: translate(-50%, -14px) scale(0.97);
+  opacity: 0;
+  width: min(384px, calc(100vw - 20px));
+  padding: 10px 12px;
+  border-radius: 20px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  color: var(--text);
+  background: var(--glass-heavy);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  backdrop-filter: blur(24px) saturate(185%);
+  border: 0.5px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 16px 38px rgba(0, 0, 0, 0.44);
+  z-index: 45;
+  cursor: pointer;
+  touch-action: pan-y;
+  transition: transform 280ms cubic-bezier(0.32, 0.72, 0, 1), opacity 220ms ease;
+}
+.notif-banner[hidden] { display: none; }
+.notif-banner.open {
+  transform: translate(-50%, 0) scale(1);
+  opacity: 1;
+}
+.notif-banner:active { opacity: 0.92; }
+.notif-avatar {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--agent-bg, var(--sheet-fill));
+  color: var(--agent-fg, var(--text));
+  border: 0.5px solid var(--border);
+}
+.notif-avatar svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
+.notif-avatar svg.agent-mark-fill { fill: currentColor; stroke: none; }
+.notif-pip {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-fg);
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+.notif-pip svg { width: 9px; height: 9px; stroke: currentColor; fill: none; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+.notif-pip.question { background: var(--amber); color: var(--wait-pill-fg); }
+.notif-pip.completed { background: var(--green); color: var(--wait-pill-fg); }
+.notif-pip.error { background: var(--red-fill); color: #ffffff; }
+.notif-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.notif-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.notif-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notif-meta {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.notif-meta.question { color: var(--amber); }
+.notif-meta.error { color: var(--red-sheet); }
+.notif-detail {
+  font-size: 0.8125rem;
+  line-height: 1.32;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notif-close {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--sheet-fill);
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.notif-close svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2.1; stroke-linecap: round; }
+@media (hover: hover) {
+  .notif-close:hover { background: var(--hover); color: var(--text); }
+}
+html[data-theme="apple-light"] .notif-banner {
+  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 12px 32px rgba(0, 0, 0, 0.14);
+}
+@media (prefers-reduced-motion: reduce) {
+  .notif-banner {
+    transform: translate(-50%, 0);
+    transition: opacity 150ms ease;
+  }
+  .notif-banner.open { transform: translate(-50%, 0); }
+}
+
 /* Sheets & Modals — Apple Liquid Glass Presentation */
 dialog {
   position: fixed;
@@ -3624,12 +3754,12 @@ html[data-theme="warm-obsidian"] .m-tab-compose {
 
 /* Apple HIG Reduce Transparency fallback (liquid-glass.md #5) */
 @media (prefers-reduced-transparency: reduce) {
-  .top, .wide-bar, .sidebar, .sheet, .scroll-fab, #composer, #notice, .popup, .slash-popup, .dialog-scrim, .mobile-tab-pill, .hub-circle-btn {
+  .top, .wide-bar, .sidebar, .sheet, .scroll-fab, #composer, #notice, .notif-banner, .popup, .slash-popup, .dialog-scrim, .mobile-tab-pill, .hub-circle-btn {
     -webkit-backdrop-filter: none !important;
     backdrop-filter: none !important;
   }
   .top, .wide-bar, #composer { background: var(--chrome); }
-  .sidebar, .scroll-fab, #notice, .popup, .slash-popup, .mobile-tab-pill, .hub-circle-btn { background: var(--surface); }
+  .sidebar, .scroll-fab, #notice, .notif-banner, .popup, .slash-popup, .mobile-tab-pill, .hub-circle-btn { background: var(--surface); }
   .sheet { background: var(--sheet-bg); }
 }
 

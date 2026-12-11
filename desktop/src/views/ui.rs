@@ -604,7 +604,8 @@ pub fn render_popup_menu(
     on_close: impl Fn(&mut Window, &mut App) + 'static + Clone,
 ) -> AnyElement {
     let menu_w = theme::sf(216.0);
-    let est_h = (state.options.len() as f32) * theme::sf(28.0) + theme::sf(12.0);
+    let max_menu_h = (f32::from(viewport.height) - 24.0).clamp(160.0, theme::sf(360.0));
+    let est_h = ((state.options.len() as f32) * theme::sf(28.0) + theme::sf(12.0)).min(max_menu_h);
     let (x, y) = clamp_menu_origin(state.anchor, menu_w, est_h, viewport);
     let close_bg = on_close.clone();
     let close_r = on_close.clone();
@@ -622,6 +623,8 @@ pub fn render_popup_menu(
         .left(px(x))
         .top(px(y))
         .w(px(menu_w))
+        .max_h(px(max_menu_h))
+        .overflow_y_scroll()
         .p(theme::s(4.0))
         .rounded(theme::s(10.0))
         .bg(panel_bg)

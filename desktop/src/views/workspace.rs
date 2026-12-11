@@ -1992,9 +1992,10 @@ impl Workspace {
                                 }
                                 ws.push_toast_inner(
                                     ToastTone::Success,
-                                    format!("UPDATE READY · v{newer_ver}"),
-                                    format!("SRV v{newer_ver} уже установлена на диск"),
-                                    Some("Нажми, чтобы закрыть старую и перезапустить SRV".into()),
+                                    None,
+                                    format!("v{newer_ver}"),
+                                    format!("SRV v{newer_ver} ready to restart"),
+                                    Some("Click to restart into the installed release".into()),
                                     None,
                                     true,
                                     12000,
@@ -2045,29 +2046,28 @@ impl Workspace {
         }
 
         let (tone, tag, ttl) = match ev.kind {
-            NotificationKind::Question => (ToastTone::Attention, "QUESTION", 6200),
-            NotificationKind::Completed => (ToastTone::Success, "DONE", 4600),
-            NotificationKind::Stalled => (ToastTone::Error, "STOPPED", 6200),
-            NotificationKind::Exited => (ToastTone::Error, "STOPPED", 5000),
-            NotificationKind::Bell => (ToastTone::Info, "CHECKPOINT", 3600),
+            NotificationKind::Question => (ToastTone::Attention, "Question", 6400),
+            NotificationKind::Completed => (ToastTone::Success, "Done", 4800),
+            NotificationKind::Stalled => (ToastTone::Error, "Stopped", 6400),
+            NotificationKind::Exited => (ToastTone::Error, "Exited", 5200),
+            NotificationKind::Bell => (ToastTone::Info, "Checkpoint", 3800),
         };
         let label = if ev.title.is_empty() {
             ev.agent.clone()
-        } else if ev.agent.is_empty() || ev.title.eq_ignore_ascii_case(&ev.agent) {
-            ev.title.clone()
         } else {
-            format!("{} · {}", ev.title, ev.agent)
+            ev.title.clone()
         };
+        let agent = (!ev.agent.trim().is_empty()).then(|| ev.agent.clone());
         let target = if matches!(ev.kind, NotificationKind::Exited) {
             None
         } else {
             Some((ev.server_host.clone(), ev.session_id.clone()))
         };
-        let eyebrow = format!("{tag} · {}", ev.server_host.to_uppercase());
+        let eyebrow = format!("{tag} · {}", ev.server_host);
 
         if app_focused {
-            // Inside focused SRV: ALWAYS show our clean architectural in-app card for every
-            // sound-worthy event (never play a phantom chime with no visible card!), and show
+            // Inside focused SRV: ALWAYS show our Apple Communication Notification banner for every
+            // sound-worthy event (never play a phantom chime with no visible banner!), and show
             // silent checkpoints only for background tabs.
             let is_active_tab = self
                 .active_tab()
@@ -2077,18 +2077,28 @@ impl Workspace {
                 })
                 .unwrap_or(false);
             if important || !is_active_tab {
-                self.push_toast(tone, eyebrow, label, ev.detail.clone(), target, ttl, cx);
+                self.push_toast_with_agent(
+                    tone,
+                    agent,
+                    eyebrow,
+                    label,
+                    ev.detail.clone(),
+                    target,
+                    ttl,
+                    cx,
+                );
             }
         } else if !self.settings.notify_system_overlay {
             // User disabled floating desktop overlay / OS push — keep quiet when unfocused.
         } else if notification_overlay::supports_system_overlay() {
-            // Background on X11/Windows: render our own gorgeous floating system-wide GPUI overlay card
+            // Background on X11/Windows: render our own floating system-wide GPUI overlay banner
             // directly on the desktop instead of the plain OS notification daemon (with automatic
             // OS fallback if the WM/GPU refuses to open a popup window).
             self.toast_seq = self.toast_seq.wrapping_add(1);
             let card = ToastCardData {
                 id: self.toast_seq,
                 tone,
+                agent,
                 eyebrow,
                 title: label,
                 detail: ev.detail.clone(),
@@ -2176,8 +2186,9 @@ impl Workspace {
                     notifications::dispatch_os_fallback(&ev, suppress_os_sound);
                 } else if let Some(ws_ent) = this.upgrade() {
                     ws_ent.update(cx, |ws, cx| {
-                        ws.push_toast(
+                        ws.push_toast_with_agent(
                             card.tone,
+                            card.agent,
                             card.eyebrow,
                             card.title,
                             card.detail,
@@ -3463,39 +3474,47 @@ impl Workspace {
                 return;
             }
             SettingsAction::TestNotification => {
+                let preset = self.settings.sound_preset();
+                let preview_agent = if self.settings.default_agent.is_empty()
+                    || self.settings.default_agent.eq_ignore_ascii_case("auto")
+                {
+                    "claude".to_string()
+                } else {
+                    self.settings.default_agent.clone()
+                };
                 if self.settings.notify_sound && self.settings.notify_sound_volume > 0.01 {
                     notifications::play_notification_sound_with(
                         NotificationKind::Question,
-                        self.settings.sound_preset(),
+                        preset,
                         self.settings.notify_sound_volume,
                         true,
                     );
                 }
+                let detail = format!("{} sound pack · hover to pause or dismiss", preset.label());
                 if self.settings.notify_system_overlay && notification_overlay::supports_system_overlay() {
                     self.toast_seq = self.toast_seq.wrapping_add(1);
                     let card = ToastCardData {
                         id: self.toast_seq,
                         tone: ToastTone::Attention,
-                        eyebrow: "SRV OVERLAY · TEST".into(),
-                        title: "Sound & system overlay ready".into(),
-                        detail: Some(
-                            "Floats over all apps when SRV is in background (no OS double push)"
-                                .into(),
-                        ),
-                        ttl_ms: 4800,
+                        agent: Some(preview_agent),
+                        eyebrow: "Question · local".into(),
+                        title: "Ready to apply changes?".into(),
+                        detail: Some(detail),
+                        ttl_ms: 5200,
                         exiting: false,
                         target_session: None,
                         restart_on_click: false,
                     };
                     self.push_system_overlay_card(card, None, self.settings.notify_sound, cx);
                 } else {
-                    self.push_toast(
+                    self.push_toast_with_agent(
                         ToastTone::Attention,
-                        "TEST ALERT · SRV".into(),
-                        "Sound & architectural alerts ready".into(),
-                        Some("Only important events play chimes; checkpoints stay silent".into()),
+                        Some(preview_agent),
+                        "Question · local".into(),
+                        "Ready to apply changes?".into(),
+                        Some(detail),
                         None,
-                        4500,
+                        5000,
                         cx,
                     );
                 }
@@ -5330,7 +5349,7 @@ impl Workspace {
         } else {
             ToastTone::Success
         };
-        let eyebrow = if is_err { "ERROR" } else { "SRV" };
+        let eyebrow = if is_err { "Error" } else { "now" };
         let ttl = if is_err { 4400 } else { 2900 };
         self.push_toast(tone, eyebrow.into(), msg.into(), None, None, ttl, cx);
     }
@@ -5346,13 +5365,49 @@ impl Workspace {
         ttl_ms: u64,
         cx: &mut Context<Self>,
     ) {
-        self.push_toast_inner(tone, eyebrow, title, detail, target_session, false, ttl_ms, cx);
+        self.push_toast_inner(
+            tone,
+            None,
+            eyebrow,
+            title,
+            detail,
+            target_session,
+            false,
+            ttl_ms,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_toast_with_agent(
+        &mut self,
+        tone: ToastTone,
+        agent: Option<String>,
+        eyebrow: String,
+        title: String,
+        detail: Option<String>,
+        target_session: Option<(String, String)>,
+        ttl_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast_inner(
+            tone,
+            agent,
+            eyebrow,
+            title,
+            detail,
+            target_session,
+            false,
+            ttl_ms,
+            cx,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
     fn push_toast_inner(
         &mut self,
         tone: ToastTone,
+        agent: Option<String>,
         eyebrow: String,
         title: String,
         detail: Option<String>,
@@ -5366,6 +5421,7 @@ impl Workspace {
         self.toasts.push(ToastCardData {
             id,
             tone,
+            agent,
             eyebrow,
             title,
             detail,
@@ -13462,16 +13518,22 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .items_end()
-                .gap(theme::s(8.0))
+                .gap(theme::s(2.0))
                 .children(self.toasts.iter().map(|t| {
                     let id = t.id;
                     let target = t.target_session.clone();
                     let restart_on_click = t.restart_on_click;
+                    let ws_h = ws_ent.clone();
                     let ws_c = ws_ent.clone();
                     let ws_d = ws_ent.clone();
                     notification_overlay::render_toast_card(
                         t,
                         "toast",
+                        move |_, _, cx| {
+                            if let Some(ent) = ws_h.upgrade() {
+                                ent.update(cx, |_, cx| cx.notify());
+                            }
+                        },
                         move |window, cx| {
                             if let Some(ent) = ws_c.upgrade() {
                                 ent.update(cx, |ws, cx| {
@@ -15869,14 +15931,20 @@ impl Render for CodeWindow {
                     .flex()
                     .flex_col()
                     .items_end()
-                    .gap(theme::s(8.0))
+                    .gap(theme::s(2.0))
                     .children(toasts_snap.into_iter().map(|t| {
                         let id = t.id;
+                        let w0 = ws_weak.clone();
                         let w1 = ws_weak.clone();
                         let w2 = ws_weak.clone();
                         notification_overlay::render_toast_card(
                             &t,
                             "cw-toast",
+                            move |_, _, cx| {
+                                if let Some(ent) = w0.upgrade() {
+                                    ent.update(cx, |_, cx| cx.notify());
+                                }
+                            },
                             move |_, cx| {
                                 if let Some(ent) = w1.upgrade() {
                                     ent.update(cx, |ws, cx| ws.dismiss_toast(id, cx));
