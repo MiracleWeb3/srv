@@ -1693,8 +1693,15 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
         assert!(!is_dev_build_path(Path::new(
             "/Applications/SRV.app/Contents/MacOS/srv-desktop"
         )));
-        // Under cargo test (debug_assertions), is_dev_build_exe blocks self-replacement.
-        assert!(is_dev_build_exe(Path::new("/usr/local/bin/srv-desktop")));
+        // Under debug_assertions, is_dev_build_exe blocks self-replacement even on installed paths;
+        // under --release it must allow installed paths while still blocking target/ paths.
+        assert_eq!(
+            is_dev_build_exe(Path::new("/usr/local/bin/srv-desktop")),
+            cfg!(debug_assertions)
+        );
+        assert!(is_dev_build_exe(Path::new(
+            "/root/srv/desktop/target/release/srv-desktop"
+        )));
     }
 
     #[test]
