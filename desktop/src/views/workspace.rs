@@ -9502,14 +9502,38 @@ impl Workspace {
         )
     }
 
-    /// True macOS Tahoe Unified Toolbar (HIG toolbars.md, search-fields.md, settings.md):
-    /// - Leading: quiet borderless sidebar toggle + subtle status dot & window title
-    /// - Center: open breathing room + native macOS titlebar drag region
-    /// - Trailing: live transfer/update/waiting status pills + quiet search trigger + grouped icon cluster + New Session pill
+    /// Returns the active single tab group slot when tabs should be hosted directly inside
+    /// the unified 40px Apple Tahoe top bar (Safari Compact / Ghostty style) instead of
+    /// stacking a redundant empty title bar above a separate tab strip.
+    fn unified_tabs_slot(&self) -> Option<usize> {
+        if self.view_mode != ViewMode::Terminal {
+            return None;
+        }
+        let show_both = self.split_open && self.code_window.is_none();
+        if show_both {
+            return None;
+        }
+        let slot = self.visible_single_slot();
+        if self.groups[slot].is_empty() {
+            None
+        } else {
+            Some(slot)
+        }
+    }
+
+    /// True macOS Tahoe Unified Tab & Toolbar (Safari Compact / Ghostty / HIG `toolbars.md`):
+    /// - Leading (aligned over sidebar): sidebar toggle + live server badge
+    /// - Center (fills space directly above terminal): live pill tabs + inline `+` + drag zone
+    /// - Trailing: live status pills + compact search + grouped Browser/Split pill (zero duplicates)
     fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_macos_chrome = cfg!(target_os = "macos") && !window.is_fullscreen();
         let window_active = window.is_window_active();
         let in_access = self.view_mode == ViewMode::Access;
+        let in_settings = self.view_mode == ViewMode::Settings;
+        let unified_slot = self.unified_tabs_slot();
+        let show_sidebar_left = self.sidebar_open
+            && !self.settings.sidebar_right
+            && !matches!(self.view_mode, ViewMode::Arcade | ViewMode::Settings);
         let online_state = self.online_map.get(&self.active_server).copied();
         let active_srv = self.config.server_by_host(&self.active_server);
         let (_, conn_label, conn_state) =
@@ -9567,33 +9591,139 @@ impl Workspace {
             "Split View"
         };
         let browser_active = self.browser_window.is_some();
-
-        let in_settings = self.view_mode == ViewMode::Settings;
         let server_offline = conn_state == ServerConnState::Offline;
+        let sidebar_w = theme::sf(self.settings.sidebar_width)
+            .clamp(110.0, 520.0)
+            .round();
+        let leading_pad_px = if is_macos_chrome { 78.0 } else { theme::sf(12.0) };
+        let bar_gap_px = theme::sf(8.0);
+        let leading_min_w = if show_sidebar_left && unified_slot.is_some() {
+            (sidebar_w + 10.0 - leading_pad_px - bar_gap_px).max(theme::sf(100.0))
+        } else {
+            0.0
+        };
+
+        let center_el: AnyElement = if let Some(slot) = unified_slot {
+            let tab_elements = self.render_group_tab_items(slot, true, cx);
+            div()
+                .id(SharedString::from(format!("unified-tabs-scroll-{slot}")))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(theme::s(4.0))
+                .overflow_x_scroll()
+                .children(tab_elements)
+                .when(!self.config.servers.is_empty() && !server_offline, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("tab-add-{slot}")))
+                            .w(theme::s(26.0))
+                            .h(theme::s(26.0))
+                            .rounded(theme::s(7.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip("New Session", Some("Ctrl+Shift+N")))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    ws.open_new_session_modal(window, cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::ADD, 13.5, theme::ink_secondary())),
+                    )
+                })
+                // Remaining empty bar space: drag window on macOS + drop target for tabs/sessions
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tab-trail-{slot}")))
+                        .flex_1()
+                        .min_w(theme::s(20.0))
+                        .h_full()
+                        .when(cfg!(target_os = "macos"), |el| {
+                            el.window_control_area(WindowControlArea::Drag)
+                                .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                    if ev.click_count == 2 {
+                                        window.titlebar_double_click();
+                                    }
+                                })
+                        })
+                        .drag_over::<DragTab>(|s, _, _, _| s.bg(theme::bg_elevated()))
+                        .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
+                            cx.stop_propagation();
+                            ws.split_drag_active = false;
+                            ws.move_tab(dragged.from_group, dragged.tab_idx, slot, None, w, cx);
+                        }))
+                        .drag_over::<DragSession>(|s, _, _, _| s.bg(theme::bg_elevated()))
+                        .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
+                            cx.stop_propagation();
+                            ws.split_drag_active = false;
+                            if let Some(sess) = ws
+                                .sessions_by_server
+                                .get(&dragged.server_host)
+                                .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
+                                .cloned()
+                            {
+                                ws.open_session_tab_into_slot(
+                                    &dragged.server_host,
+                                    sess,
+                                    slot,
+                                    cx,
+                                );
+                                if let Some(tab) = ws.groups[slot].active_tab() {
+                                    tab.focus(w, cx);
+                                }
+                            }
+                        })),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .h_full()
+                .min_w(theme::s(16.0))
+                .when(cfg!(target_os = "macos"), |el| {
+                    el.window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                            if ev.click_count == 2 {
+                                window.titlebar_double_click();
+                            }
+                        })
+                })
+                .into_any_element()
+        };
 
         div()
             .id("ws-titlebar")
-            .h(theme::s(if cfg!(target_os = "macos") { 38.0 } else { 46.0 }))
+            .h(theme::s(if cfg!(target_os = "macos") { 38.0 } else { 40.0 }))
             .pl(if is_macos_chrome {
                 px(78.0)
             } else {
-                theme::s(14.0)
+                theme::s(12.0)
             })
-            .pr(theme::s(14.0))
+            .pr(theme::s(12.0))
             .bg(theme::bg_titlebar_vibrant())
             .when(!window_active, |el| el.opacity(0.62))
             .flex()
             .items_center()
             .justify_between()
-            .gap(theme::s(12.0))
+            .gap(theme::s(8.0))
             .overflow_hidden()
-            // Leading edge: quiet borderless sidebar toggle + subtle server status dot & window title
+            // Leading edge: sidebar toggle + subtle server status dot & title (aligned over sidebar)
             .child(
                 div()
                     .flex_shrink_0()
+                    .when(leading_min_w > 0.0, |el| el.min_w(px(leading_min_w)))
                     .flex()
                     .items_center()
-                    .gap(theme::s(8.0))
+                    .gap(theme::s(6.0))
                     .overflow_hidden()
                     .when(!in_settings, |row| {
                         row.child(titlebar_icon_btn(
@@ -9633,13 +9763,13 @@ impl Workspace {
                             })
                             .flex()
                             .items_center()
-                            .gap(theme::s(7.0))
+                            .gap(theme::s(6.0))
                             .when(show_server_dot, |el| {
                                 el.child(
                                     div()
                                         .w(theme::s(6.5))
                                         .h(theme::s(6.5))
-                                        .rounded(theme::s(4.0))
+                                        .rounded_full()
                                         .flex_shrink_0()
                                         .bg(srv_dot),
                                 )
@@ -9647,28 +9777,15 @@ impl Workspace {
                             .child(
                                 div()
                                     .whitespace_nowrap()
-                                    .text_size(theme::st(13.5))
+                                    .text_size(theme::st(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::ink_bright())
                                     .child(SharedString::from(window_title)),
                             ),
                     ),
             )
-            // Center: open breathing room + native macOS titlebar drag & double-click zoom region
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .min_w(theme::s(16.0))
-                    .when(cfg!(target_os = "macos"), |el| {
-                        el.window_control_area(WindowControlArea::Drag)
-                            .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                                if ev.click_count == 2 {
-                                    window.titlebar_double_click();
-                                }
-                            })
-                    }),
-            )
+            // Center: live pill tabs (when in single-group workspace) OR open drag region
+            .child(center_el)
             // Trailing edge: hidden when Settings is active so workspace chrome never leaks above Settings
             .when(!in_settings, |bar| {
                 bar.child(
@@ -9687,13 +9804,13 @@ impl Workspace {
                         .when_some(self.render_titlebar_notify_pill(cx), |el, pill| {
                             el.child(pill)
                         })
-                        // Borderless quiet trailing search trigger (HIG search-fields.md)
+                        // Quiet compact Search trigger (shortcut lives in tooltip — zero wasted width)
                         .child(
                             div()
                                 .id("tb-search-trigger")
                                 .h(theme::s(28.0))
-                                .px(theme::s(10.0))
-                                .rounded(theme::s(14.0))
+                                .px(theme::s(9.0))
+                                .rounded_full()
                                 .bg(theme::bg_surface())
                                 .when(theme::is_light_theme(), |el| el.shadow_sm())
                                 .hover(|s| s.bg(theme::bg_elevated()))
@@ -9705,7 +9822,7 @@ impl Workspace {
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap(theme::s(6.0))
+                                .gap(theme::s(5.0))
                                 .on_click(cx.listener(|ws, _, window, cx| {
                                     cx.stop_propagation();
                                     ws.open_palette(window, cx);
@@ -9717,15 +9834,6 @@ impl Workspace {
                                         .text_size(theme::st(12.0))
                                         .text_color(theme::ink_secondary())
                                         .child("Search"),
-                                )
-                                .child(
-                                    div()
-                                        .ml(theme::s(4.0))
-                                        .whitespace_nowrap()
-                                        .font_family(theme::mono_font_family())
-                                        .text_size(theme::st(10.0))
-                                        .text_color(theme::ink_muted())
-                                        .child(search_shortcut),
                                 ),
                         )
                         // Active popped-out Files window pill (only visible when detached)
@@ -9735,7 +9843,7 @@ impl Workspace {
                                     .id("tb-code-win-pill")
                                     .h(theme::s(28.0))
                                     .px(theme::s(10.0))
-                                    .rounded(theme::s(14.0))
+                                    .rounded_full()
                                     .bg(theme::bg_list_active())
                                     .hover(|s| s.bg(theme::bg_elevated()))
                                     .active(|s| s.opacity(0.75))
@@ -9762,12 +9870,12 @@ impl Workspace {
                                     .child("Files"),
                             )
                         })
-                        // Borderless grouped icon cluster (Browser + Split)
+                        // Borderless grouped icon cluster (Browser + Split — single source of truth)
                         .child(
                             div()
                                 .h(theme::s(28.0))
                                 .px(theme::s(3.0))
-                                .rounded(theme::s(14.0))
+                                .rounded_full()
                                 .bg(theme::bg_surface())
                                 .when(theme::is_light_theme(), |el| el.shadow_sm())
                                 .flex()
@@ -9778,7 +9886,7 @@ impl Workspace {
                                         .id("tb-browser-win")
                                         .w(theme::s(26.0))
                                         .h(theme::s(22.0))
-                                        .rounded(theme::s(11.0))
+                                        .rounded_full()
                                         .when(browser_active, |el| el.bg(theme::bg_list_active()))
                                         .hover(|s| s.bg(theme::bg_elevated()))
                                         .active(|s| s.opacity(0.75))
@@ -9823,7 +9931,7 @@ impl Workspace {
                                         .id("tb-toggle-split")
                                         .w(theme::s(26.0))
                                         .h(theme::s(22.0))
-                                        .rounded(theme::s(11.0))
+                                        .rounded_full()
                                         .when(split_active, |el| el.bg(theme::bg_list_active()))
                                         .hover(|s| s.bg(theme::bg_elevated()))
                                         .active(|s| s.opacity(0.75))
@@ -9865,38 +9973,47 @@ impl Workspace {
                                         )),
                                 ),
                         )
-                        // Single prominent trailing primary action (hidden when active server is Offline)
-                        .when(!self.config.servers.is_empty() && !server_offline, |el| {
-                            el.child(
-                                div()
-                                    .id("tb-new-session")
-                                    .ml(theme::s(2.0))
-                                    .h(theme::s(28.0))
-                                    .px(theme::s(12.0))
-                                    .rounded(theme::s(14.0))
-                                    .bg(theme::btn_primary_bg())
-                                    .hover(|s| s.bg(theme::btn_primary_hover()))
-                                    .active(|s| s.opacity(0.8))
-                                    .tooltip(tooltip::tip("New Session", Some("Ctrl+Shift+N")))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme::s(5.0))
-                                    .on_click(cx.listener(|ws, _, window, cx| {
-                                        cx.stop_propagation();
-                                        ws.open_new_session_modal(window, cx);
-                                    }))
-                                    .child(icons::icon(icons::ADD, 13.0, theme::btn_primary_fg()))
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(theme::st(12.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme::btn_primary_fg())
-                                            .child("New Session"),
-                                    ),
-                            )
-                        }),
+                        // Prominent primary CTA ONLY when tabs aren't already hosting the inline `+` button
+                        .when(
+                            unified_slot.is_none()
+                                && !self.config.servers.is_empty()
+                                && !server_offline,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("tb-new-session")
+                                        .ml(theme::s(2.0))
+                                        .h(theme::s(28.0))
+                                        .px(theme::s(12.0))
+                                        .rounded_full()
+                                        .bg(theme::btn_primary_bg())
+                                        .hover(|s| s.bg(theme::btn_primary_hover()))
+                                        .active(|s| s.opacity(0.8))
+                                        .tooltip(tooltip::tip("New Session", Some("Ctrl+Shift+N")))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::s(5.0))
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            cx.stop_propagation();
+                                            ws.open_new_session_modal(window, cx);
+                                        }))
+                                        .child(icons::icon(
+                                            icons::ADD,
+                                            13.0,
+                                            theme::btn_primary_fg(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(theme::st(12.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::btn_primary_fg())
+                                                .child("New Session"),
+                                        ),
+                                )
+                            },
+                        ),
                 )
             })
     }
@@ -10099,6 +10216,7 @@ impl Workspace {
         idx: usize,
         in_split_capsule: bool,
         split_focused: bool,
+        unified_pill: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group = &self.groups[slot];
@@ -10180,6 +10298,11 @@ impl Workspace {
         let tab_hov_in = self.tab_hover.entering(&tab_key);
         let tab_hov_out = self.tab_hover.leaving(&tab_key);
         let tab_is_hovered = self.tab_hover.is_hovered(&tab_key);
+        let pill_radius = if unified_pill && !in_split_capsule {
+            theme::s(8.0)
+        } else {
+            px(0.0)
+        };
         let tab_hov_bg = if is_active {
             None
         } else {
@@ -10187,189 +10310,222 @@ impl Workspace {
                 &format!("tab-hov-{slot}-{idx}"),
                 tab_hov_in,
                 tab_hov_out,
-                theme::bg_canvas(),
-                px(0.0),
+                if unified_pill {
+                    theme::bg_elevated()
+                } else {
+                    theme::bg_canvas()
+                },
+                pill_radius,
             )
         };
 
-        div()
+        let mut chip = div()
             .id(SharedString::from(format!("tab-{slot}-{idx}")))
             .relative()
-            .h_full()
-            .flex_shrink_0()
-            .px(theme::s(if in_split_capsule { 9.0 } else { 11.0 }))
-            .bg(if is_active {
-                theme::bg_canvas()
-            } else if in_split_capsule && split_focused {
-                theme::bg_elevated()
-            } else {
-                theme::bg_rail()
-            })
-            .when(!in_split_capsule, |el| {
-                el.border_r_1()
-                    .when(!is_active, |e| e.border_b_1())
-                    .border_color(theme::border_subtle())
-            })
-            .on_hover(cx.listener(move |ws, &entered, _, cx| {
-                if ws.tab_hover.set((slot, idx), entered) {
-                    cx.notify();
-                }
-            }))
-            .when_some(tab_hov_bg, |el, b| el.child(b))
-            .when(!is_active && !in_split_capsule, |el| {
-                el.when_some(tab_hov_in, |el, hseq| {
-                    el.child(ui::maybe_animate(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .h(px(1.5))
-                            .bg(theme::border_strong()),
-                        SharedString::from(format!("tab-htop-{slot}-{idx}-{hseq}")),
-                        Animation::new(Duration::from_millis(160))
-                            .with_easing(theme::ease_out_cubic),
-                        |bar, d| bar.w(relative(0.2 + 0.8 * d)).opacity(0.65 * d),
-                    ))
-                })
-            })
-            .drag_over::<DragTab>(|s, _, _, _| s.border_l_2().border_color(theme::accent()))
-            .on_drag(
-                DragTab {
-                    from_group: slot,
-                    tab_idx: idx,
-                    title: drag_title,
-                    icon: tab_icon,
-                },
-                move |d, _, _, cx| {
-                    ws_drag.update(cx, |ws, cx| {
-                        ws.split_drag_active = true;
-                        cx.notify();
-                    });
-                    let lbl = d.title.clone();
-                    let ic = d.icon;
-                    cx.new(|_| DragGhost {
-                        icon: ic,
-                        label: lbl,
+            .flex_shrink_0();
+
+        if unified_pill {
+            chip = chip
+                .h(theme::s(28.0))
+                .px(theme::s(if in_split_capsule { 8.0 } else { 10.0 }))
+                .when(!in_split_capsule, |el| el.rounded(theme::s(8.0)))
+                .when(is_active, |el| {
+                    el.bg(if theme::is_light_theme() {
+                        theme::bg_surface()
+                    } else {
+                        theme::bg_elevated()
                     })
-                },
-            )
-            .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
-                cx.stop_propagation();
-                ws.move_tab(dragged.from_group, dragged.tab_idx, slot, Some(idx), w, cx);
-            }))
-            .drag_over::<DragBlock>(|s, _, _, _| s.bg(theme::bg_list_active()))
-            .on_drop(cx.listener(move |ws, dragged: &DragBlock, _, cx| {
-                cx.stop_propagation();
-                if dragged.from_slot != slot {
-                    ws.swap_blocks(cx);
-                }
-            }))
-            .flex()
-            .items_center()
-            .gap(theme::s(6.0))
-            .cursor_pointer()
-            .on_click(cx.listener(move |ws, _, window, cx| {
-                cx.stop_propagation();
-                ws.activate_tab_in_group(slot, idx, Some(window), cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(move |ws, _, window, cx| {
-                    cx.stop_propagation();
-                    ws.close_tab(slot, idx, Some(window), cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |ws, ev: &gpui::MouseDownEvent, w, cx| {
-                    cx.stop_propagation();
-                    ws.show_tab_menu(slot, idx, ev.position, w, cx);
-                }),
-            )
-            .when(is_active, |el| {
+                    .when(!in_split_capsule, |e| {
+                        e.border_1()
+                            .border_color(theme::glass_rim())
+                            .when(theme::is_light_theme(), |l| l.shadow_sm())
+                    })
+                })
+                .when(!is_active && in_split_capsule && split_focused, |el| {
+                    el.bg(theme::bg_surface())
+                });
+        } else {
+            chip = chip
+                .h_full()
+                .px(theme::s(if in_split_capsule { 9.0 } else { 11.0 }))
+                .bg(if is_active {
+                    theme::bg_canvas()
+                } else if in_split_capsule && split_focused {
+                    theme::bg_elevated()
+                } else {
+                    theme::bg_rail()
+                })
+                .when(!in_split_capsule, |el| {
+                    el.border_r_1()
+                        .when(!is_active, |e| e.border_b_1())
+                        .border_color(theme::border_subtle())
+                });
+        }
+
+        chip.on_hover(cx.listener(move |ws, &entered, _, cx| {
+            if ws.tab_hover.set((slot, idx), entered) {
+                cx.notify();
+            }
+        }))
+        .when_some(tab_hov_bg, |el, b| el.child(b))
+        .when(!unified_pill && !is_active && !in_split_capsule, |el| {
+            el.when_some(tab_hov_in, |el, hseq| {
                 el.child(ui::maybe_animate(
                     div()
                         .absolute()
                         .top_0()
                         .left_0()
-                        .h(px(2.0))
-                        .bg(if is_focused_group {
-                            theme::accent()
-                        } else {
-                            theme::border_widget()
-                        }),
-                    SharedString::from(format!("tab-bar-{slot}-{idx}-{tab_seq}")),
-                    Animation::new(Duration::from_millis(185))
+                        .h(px(1.5))
+                        .bg(theme::border_strong()),
+                    SharedString::from(format!("tab-htop-{slot}-{idx}-{hseq}")),
+                    Animation::new(Duration::from_millis(160))
                         .with_easing(theme::ease_out_cubic),
-                    |bar, d| bar.w(relative(0.25 + 0.75 * d)).opacity(0.2 + 0.8 * d),
+                    |bar, d| bar.w(relative(0.2 + 0.8 * d)).opacity(0.65 * d),
                 ))
             })
-            .child(icons::icon(
-                tab_icon,
-                13.0,
-                tab_icon_color.unwrap_or_else(|| {
-                    if is_active && is_focused_group {
-                        theme::accent_link()
-                    } else if is_active || (in_split_capsule && split_focused) {
-                        theme::ink_primary()
+        })
+        .drag_over::<DragTab>(|s, _, _, _| s.border_l_2().border_color(theme::accent()))
+        .on_drag(
+            DragTab {
+                from_group: slot,
+                tab_idx: idx,
+                title: drag_title,
+                icon: tab_icon,
+            },
+            move |d, _, _, cx| {
+                ws_drag.update(cx, |ws, cx| {
+                    ws.split_drag_active = true;
+                    cx.notify();
+                });
+                let lbl = d.title.clone();
+                let ic = d.icon;
+                cx.new(|_| DragGhost {
+                    icon: ic,
+                    label: lbl,
+                })
+            },
+        )
+        .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
+            cx.stop_propagation();
+            ws.move_tab(dragged.from_group, dragged.tab_idx, slot, Some(idx), w, cx);
+        }))
+        .drag_over::<DragBlock>(|s, _, _, _| s.bg(theme::bg_list_active()))
+        .on_drop(cx.listener(move |ws, dragged: &DragBlock, _, cx| {
+            cx.stop_propagation();
+            if dragged.from_slot != slot {
+                ws.swap_blocks(cx);
+            }
+        }))
+        .flex()
+        .items_center()
+        .gap(theme::s(6.0))
+        .cursor_pointer()
+        .on_click(cx.listener(move |ws, _, window, cx| {
+            cx.stop_propagation();
+            ws.activate_tab_in_group(slot, idx, Some(window), cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |ws, _, window, cx| {
+                cx.stop_propagation();
+                ws.close_tab(slot, idx, Some(window), cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |ws, ev: &gpui::MouseDownEvent, w, cx| {
+                cx.stop_propagation();
+                ws.show_tab_menu(slot, idx, ev.position, w, cx);
+            }),
+        )
+        .when(!unified_pill && is_active, |el| {
+            el.child(ui::maybe_animate(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .h(px(2.0))
+                    .bg(if is_focused_group {
+                        theme::accent()
                     } else {
-                        theme::ink_muted()
-                    }
-                }),
+                        theme::border_widget()
+                    }),
+                SharedString::from(format!("tab-bar-{slot}-{idx}-{tab_seq}")),
+                Animation::new(Duration::from_millis(185)).with_easing(theme::ease_out_cubic),
+                |bar, d| bar.w(relative(0.25 + 0.75 * d)).opacity(0.2 + 0.8 * d),
             ))
-            .child(
+        })
+        .child(icons::icon(
+            tab_icon,
+            13.0,
+            tab_icon_color.unwrap_or_else(|| {
+                if is_active && is_focused_group {
+                    theme::accent_link()
+                } else if is_active || (in_split_capsule && split_focused) {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_muted()
+                }
+            }),
+        ))
+        .child(
+            div()
+                .whitespace_nowrap()
+                .text_size(theme::st(12.0))
+                .font_weight(if is_active && unified_pill {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if is_active || tab_is_hovered || (in_split_capsule && split_focused) {
+                    theme::ink_bright()
+                } else {
+                    theme::ink_secondary()
+                })
+                .child(SharedString::from(title)),
+        )
+        .when_some(dot, |el, dot_color| {
+            el.child(
                 div()
-                    .whitespace_nowrap()
-                    .text_size(theme::st(12.0))
-                    .text_color(if is_active || tab_is_hovered || (in_split_capsule && split_focused) {
-                        theme::ink_bright()
-                    } else {
-                        theme::ink_secondary()
-                    })
-                    .child(SharedString::from(title)),
+                    .w(theme::s(6.0))
+                    .h(theme::s(6.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(dot_color),
             )
-            .when_some(dot, |el, dot_color| {
-                el.child(
+        })
+        .child(
+            div()
+                .ml(theme::s(1.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
                     div()
-                        .w(theme::s(6.0))
-                        .h(theme::s(6.0))
-                        .rounded(theme::s(3.0))
-                        .flex_shrink_0()
-                        .bg(dot_color),
-                )
-            })
-            .child(
-                div()
-                    .ml(theme::s(2.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("tab-close-{slot}-{idx}")))
-                            .w(theme::s(22.0))
-                            .h(theme::s(22.0))
-                            .rounded(theme::s(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(theme::bg_elevated()))
-                            .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip("Close Tab", Some("Ctrl+Shift+W")))
-                            .on_click(cx.listener(move |ws, _, window, cx| {
-                                cx.stop_propagation();
-                                ws.close_tab(slot, idx, Some(window), cx);
-                            }))
-                            .child(icons::icon(
-                                icons::CLOSE,
-                                12.0,
-                                if is_active {
-                                    theme::ink_primary()
-                                } else {
-                                    theme::ink_muted()
-                                },
-                            )),
-                    ),
-            )
-            .into_any_element()
+                        .id(SharedString::from(format!("tab-close-{slot}-{idx}")))
+                        .w(theme::s(20.0))
+                        .h(theme::s(20.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(theme::bg_surface()))
+                        .active(|s| s.opacity(0.75))
+                        .tooltip(tooltip::tip("Close Tab", Some("Ctrl+Shift+W")))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            cx.stop_propagation();
+                            ws.close_tab(slot, idx, Some(window), cx);
+                        }))
+                        .child(icons::icon(
+                            icons::CLOSE,
+                            10.5,
+                            if is_active {
+                                theme::ink_primary()
+                            } else {
+                                theme::ink_muted()
+                            },
+                        )),
+                ),
+        )
+        .into_any_element()
     }
 
     fn render_pending_split_picker(
@@ -10726,7 +10882,87 @@ impl Workspace {
             .collect()
     }
 
-    /// Renders one independent dockable VS Code Block Group (Code or Agent) with:
+    /// Builds tab elements for a group (grouping Chrome Split View pairs into one capsule),
+    /// shared cleanly between the unified 40px Apple top bar and legacy 2-group side-by-side splits.
+    fn render_group_tab_items(
+        &self,
+        slot: usize,
+        unified_pill: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let group = &self.groups[slot];
+        let active_idx = group.active_idx;
+        let mut tab_elements: Vec<AnyElement> = Vec::new();
+        let mut idx = 0;
+        while idx < group.tabs.len() {
+            if let Some(sid) = group.tabs[idx].split_id {
+                if idx + 1 < group.tabs.len() && group.tabs[idx + 1].split_id == Some(sid) {
+                    let pair_active = active_idx == Some(idx) || active_idx == Some(idx + 1);
+                    let first_el =
+                        self.render_single_tab_chip(slot, idx, true, pair_active, unified_pill, cx);
+                    let second_el = self.render_single_tab_chip(
+                        slot,
+                        idx + 1,
+                        true,
+                        pair_active,
+                        unified_pill,
+                        cx,
+                    );
+                    let capsule = div()
+                        .id(SharedString::from(format!("split-pill-{slot}-{sid}")))
+                        .h(theme::s(if unified_pill { 28.0 } else { 29.0 }))
+                        .when(!unified_pill, |el| el.my(theme::s(3.0)).mx(theme::s(3.0)))
+                        .flex_shrink_0()
+                        .rounded(theme::s(8.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(if pair_active && self.active_group == slot {
+                            theme::accent()
+                        } else if pair_active {
+                            theme::border_strong()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .bg(if pair_active {
+                            if unified_pill {
+                                theme::bg_elevated()
+                            } else {
+                                theme::bg_canvas()
+                            }
+                        } else {
+                            theme::bg_rail()
+                        })
+                        .flex()
+                        .items_center()
+                        .child(first_el)
+                        .child(
+                            div()
+                                .w(px(1.0))
+                                .h(theme::s(15.0))
+                                .flex_shrink_0()
+                                .bg(theme::border_strong()),
+                        )
+                        .child(second_el)
+                        .into_any_element();
+                    tab_elements.push(capsule);
+                    idx += 2;
+                    continue;
+                }
+            }
+            tab_elements.push(self.render_single_tab_chip(
+                slot,
+                idx,
+                false,
+                false,
+                unified_pill,
+                cx,
+            ));
+            idx += 1;
+        }
+        tab_elements
+    }
+
+    /// Renders one independent dockable Block Group (Code or Agent) with:
     /// - Google Chrome 1-to-1 Split View (paired tab capsules, side-by-side / stacked panes,
     ///   draggable resize bar with double-click 50/50 reset, Left/Right/Bottom drag-to-split)
     /// - Draggable block role handle (drag onto other block to swap Left <-> Right)
@@ -10746,6 +10982,7 @@ impl Workspace {
             .pending_split
             .filter(|ps| ps.slot == slot && active_idx == Some(ps.anchor_idx));
         let show_drop_zones = self.split_drag_active && cx.has_active_drag() && !group.is_empty();
+        let tabs_in_titlebar = !show_both && self.unified_tabs_slot() == Some(slot);
 
         let role_label = role.label();
         let role_icon = role.icon();
@@ -10758,58 +10995,11 @@ impl Workspace {
             None
         };
 
-        // Build tab elements, grouping Chrome Split View pairs inside one unified rounded capsule.
-        let mut tab_elements: Vec<AnyElement> = Vec::new();
-        let mut idx = 0;
-        while idx < group.tabs.len() {
-            if let Some(sid) = group.tabs[idx].split_id {
-                if idx + 1 < group.tabs.len() && group.tabs[idx + 1].split_id == Some(sid) {
-                    let pair_active = active_idx == Some(idx) || active_idx == Some(idx + 1);
-                    let first_el =
-                        self.render_single_tab_chip(slot, idx, true, pair_active, cx);
-                    let second_el =
-                        self.render_single_tab_chip(slot, idx + 1, true, pair_active, cx);
-                    let capsule = div()
-                        .id(SharedString::from(format!("split-pill-{slot}-{sid}")))
-                        .h(theme::s(29.0))
-                        .my(theme::s(3.0))
-                        .mx(theme::s(3.0))
-                        .flex_shrink_0()
-                        .rounded(theme::s(7.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(if pair_active && self.active_group == slot {
-                            theme::accent()
-                        } else if pair_active {
-                            theme::border_strong()
-                        } else {
-                            theme::border_subtle()
-                        })
-                        .bg(if pair_active {
-                            theme::bg_canvas()
-                        } else {
-                            theme::bg_rail()
-                        })
-                        .flex()
-                        .items_center()
-                        .child(first_el)
-                        .child(
-                            div()
-                                .w(px(1.0))
-                                .h(theme::s(16.0))
-                                .flex_shrink_0()
-                                .bg(theme::border_strong()),
-                        )
-                        .child(second_el)
-                        .into_any_element();
-                    tab_elements.push(capsule);
-                    idx += 2;
-                    continue;
-                }
-            }
-            tab_elements.push(self.render_single_tab_chip(slot, idx, false, false, cx));
-            idx += 1;
-        }
+        let tab_elements = if tabs_in_titlebar {
+            Vec::new()
+        } else {
+            self.render_group_tab_items(slot, false, cx)
+        };
 
         // Block Header / Tab Strip (clean 1:1 VS Code + Chrome Split View capsules)
         let tab_strip = div()
@@ -10945,14 +11135,6 @@ impl Workspace {
                     .gap(theme::s(2.0))
                     .when(role == GroupRole::Agent, |row| {
                         row.child(titlebar_icon_btn(
-                            SharedString::from(format!("blk-add-{slot}")),
-                            "New Session",
-                            Some("Ctrl+Shift+N"),
-                            icons::ADD,
-                            false,
-                            cx.listener(|ws, _, window, cx| ws.open_new_session_modal(window, cx)),
-                        ))
-                        .child(titlebar_icon_btn(
                             SharedString::from(format!("blk-paste-{slot}")),
                             "Paste Clipboard (Image or Text)",
                             Some("Ctrl+V"),
@@ -11466,13 +11648,19 @@ impl Workspace {
                 el.children(self.render_chrome_split_drop_zones(slot, cx))
             });
 
-        div()
+        let inner_stage = div()
             .h_full()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
             .overflow_hidden()
+            .when(tabs_in_titlebar, |el| {
+                el.rounded(theme::s(12.0))
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .bg(theme::bg_canvas())
+            })
             .capture_any_mouse_down(cx.listener(move |ws, _, _, cx| {
                 if ws.active_group != slot {
                     ws.active_group = slot;
@@ -11480,10 +11668,27 @@ impl Workspace {
                     cx.notify();
                 }
             }))
-            .child(tab_strip)
+            .when(!tabs_in_titlebar, |col| col.child(tab_strip))
             .when_some(breadcrumbs, |col, bc| col.child(bc))
-            .child(body)
-            .into_any_element()
+            .child(body);
+
+        if tabs_in_titlebar {
+            div()
+                .h_full()
+                .w_full()
+                .min_w_0()
+                .pb(theme::s(10.0))
+                .when(!self.settings.sidebar_right, |el| el.pr(theme::s(10.0)))
+                .when(self.settings.sidebar_right, |el| el.pl(theme::s(10.0)))
+                .when(!self.sidebar_open, |el| {
+                    el.pl(theme::s(10.0)).pr(theme::s(10.0))
+                })
+                .bg(theme::bg_window_root())
+                .child(inner_stage)
+                .into_any_element()
+        } else {
+            inner_stage.into_any_element()
+        }
     }
 
     /// Scoped VS Code Breadcrumbs Bar for a specific Editor or Terminal tab inside its block.
@@ -11937,7 +12142,59 @@ impl Workspace {
                             "Send interrupt signal",
                             Some(if cfg!(target_os = "macos") { "⌃C" } else { "Ctrl+C" }),
                             cx.listener(|ws, _, _, cx| ws.send_quick_action("^C", cx)),
-                        )),
+                        ))
+                        .child(
+                            div()
+                                .mx(theme::s(3.0))
+                                .w(px(1.0))
+                                .h(theme::s(12.0))
+                                .bg(theme::border_subtle()),
+                        )
+                        .child(
+                            div()
+                                .id("bc-paste")
+                                .w(theme::s(22.0))
+                                .h(theme::s(20.0))
+                                .rounded(theme::s(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip(
+                                    "Paste Clipboard (Image or Text)",
+                                    Some("Ctrl+V"),
+                                ))
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(pane) = ws.active_pane() {
+                                        pane.update(cx, |p, cx| p.paste_from_clipboard(cx));
+                                    }
+                                }))
+                                .child(icons::icon(icons::CLIPPY, 12.0, theme::ink_muted())),
+                        )
+                        .child(
+                            div()
+                                .id("bc-rename")
+                                .w(theme::s(22.0))
+                                .h(theme::s(20.0))
+                                .rounded(theme::s(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip("Rename Active Session", Some("Alt+R")))
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some((host, s, _)) = ws.active_session_info(cx) {
+                                        ws.open_rename_modal(host, s.id, s.name, window, cx);
+                                    }
+                                }))
+                                .child(icons::icon(icons::EDIT, 12.0, theme::ink_muted())),
+                        ),
                 )
                 .into_any_element(),
         )
