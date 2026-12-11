@@ -291,7 +291,12 @@ impl WaylandWindow {
             toplevel.set_parent(parent.as_ref());
         }
 
-        if let Some(size) = params.window_min_size {
+        if !params.is_resizable {
+            let w = params.bounds.size.width.0.round().max(1.0) as i32;
+            let h = params.bounds.size.height.0.round().max(1.0) as i32;
+            toplevel.set_min_size(w, h);
+            toplevel.set_max_size(w, h);
+        } else if let Some(size) = params.window_min_size {
             toplevel.set_min_size(size.width.0 as i32, size.height.0 as i32);
         }
 

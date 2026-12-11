@@ -1295,15 +1295,19 @@ impl Workspace {
         let initial_title = self.settings_tab.normalized().label().to_string();
         cx.spawn(async move |this, cx| {
             let _ = cx.update(|cx| {
-                let bounds = Bounds::centered(None, size(px(760.0), px(580.0)), cx);
+                let w = theme::sf(760.0).clamp(680.0, 920.0).round();
+                let h = theme::sf(580.0).clamp(500.0, 720.0).round();
+                let win_size = size(px(w), px(h));
+                let bounds = Bounds::centered(None, win_size, cx);
                 let opened = cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         titlebar: Some(crate::window_titlebar_options(initial_title)),
                         window_background: theme::preferred_window_background(),
+                        kind: gpui::WindowKind::Floating,
                         is_minimizable: false,
-                        is_resizable: true,
-                        window_min_size: Some(size(px(640.0), px(440.0))),
+                        is_resizable: false,
+                        window_min_size: Some(win_size),
                         app_id: Some("srv-desktop".into()),
                         focus: true,
                         show: true,

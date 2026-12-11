@@ -1546,6 +1546,7 @@ impl LinuxClient for X11Client {
         let parent_window = state
             .keyboard_focused_window
             .and_then(|focused_window| state.windows.get(&focused_window))
+            .or_else(|| state.windows.values().next())
             .map(|window| window.window.x_window);
         let x_window = state
             .xcb_connection

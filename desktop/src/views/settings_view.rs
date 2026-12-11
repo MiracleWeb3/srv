@@ -571,6 +571,9 @@ impl Render for SettingsWindow {
             .size_full()
             .relative()
             .bg(theme::bg_window_root())
+            .when(!cfg!(target_os = "macos"), |el| {
+                el.border_1().border_color(theme::border_strong())
+            })
             .text_color(theme::ink_primary())
             .font_family(settings.ui_font_family.clone())
             .track_focus(&self.focus_handle)

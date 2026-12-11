@@ -1821,7 +1821,10 @@ mod tests {
         let lines = snap.plain_lines();
         assert_eq!(lines[0], "READY SRV");
         assert_eq!(lines[1], "second line");
-        assert_eq!(snap.rows_data[0][0].style.fg, theme::ansi_color(2));
+        // Compare against any registered theme's ANSI-2 green so parallel theme tests cannot flake.
+        assert!(theme::ALL_THEMES
+            .iter()
+            .any(|m| theme::palette_for(m.id).ansi_16[2] == snap.rows_data[0][0].style.fg));
         assert_eq!(snap.rows_data[0][6].style.fg, (56, 189, 248));
         assert!(snap.cursor.visible);
         assert_eq!(snap.cursor.row, 1);

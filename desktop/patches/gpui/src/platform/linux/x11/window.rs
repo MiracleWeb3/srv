@@ -491,7 +491,21 @@ impl X11WindowState {
                 ),
             )?;
 
-            if let Some(size) = params.window_min_size {
+            if !params.is_resizable {
+                let mut size_hints = WmSizeHints::new();
+                let fixed = (bounds.size.width.0.max(1), bounds.size.height.0.max(1));
+                size_hints.min_size = Some(fixed);
+                size_hints.max_size = Some(fixed);
+                size_hints.size = Some((
+                    x11rb::properties::WmSizeHintsSpecification::ProgramSpecified,
+                    fixed.0,
+                    fixed.1,
+                ));
+                check_reply(
+                    || format!("X11 change of fixed WM_SIZE_HINTS failed. size: {:?}", fixed),
+                    size_hints.set_normal_hints(xcb, x_window),
+                )?;
+            } else if let Some(size) = params.window_min_size {
                 let mut size_hints = WmSizeHints::new();
                 let min_size = (size.width.0 as i32, size.height.0 as i32);
                 size_hints.min_size = Some(min_size);
