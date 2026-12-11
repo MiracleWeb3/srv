@@ -3,6 +3,7 @@ use gpui::{
     FontWeight, KeyDownEvent, MouseButton, Pixels, Point, SharedString, Subscription, Window,
 };
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::icons;
 use crate::settings::DesktopSettings;
@@ -175,6 +176,10 @@ pub struct SettingsUiState {
     pub updates_advanced_open: bool,
     pub toggle_anim_seq: u64,
     pub last_toggled_key: Option<&'static str>,
+    pub toggle_anim_at: Option<Instant>,
+    pub disclosure_anim_seq: u64,
+    pub last_opened_disclosure: Option<DisclosureSection>,
+    pub disclosure_anim_at: Option<Instant>,
 }
 
 impl SettingsUiState {
@@ -187,33 +192,70 @@ impl SettingsUiState {
     }
 
     pub fn toggle_disclosure(&mut self, sec: DisclosureSection) {
-        match sec {
-            DisclosureSection::CustomThemes => self.custom_themes_open = !self.custom_themes_open,
+        // Clear any stale toggle animation so expanding a section never replays an unrelated knob.
+        self.last_toggled_key = None;
+        self.toggle_anim_at = None;
+        let now_open = match sec {
+            DisclosureSection::CustomThemes => {
+                self.custom_themes_open = !self.custom_themes_open;
+                self.custom_themes_open
+            }
             DisclosureSection::TypographyAdvanced => {
-                self.typography_advanced_open = !self.typography_advanced_open
+                self.typography_advanced_open = !self.typography_advanced_open;
+                self.typography_advanced_open
             }
             DisclosureSection::TerminalAdvanced => {
-                self.terminal_advanced_open = !self.terminal_advanced_open
+                self.terminal_advanced_open = !self.terminal_advanced_open;
+                self.terminal_advanced_open
             }
             DisclosureSection::EditorAdvanced => {
-                self.editor_advanced_open = !self.editor_advanced_open
+                self.editor_advanced_open = !self.editor_advanced_open;
+                self.editor_advanced_open
             }
             DisclosureSection::TransfersAdvanced => {
-                self.transfers_advanced_open = !self.transfers_advanced_open
+                self.transfers_advanced_open = !self.transfers_advanced_open;
+                self.transfers_advanced_open
             }
             DisclosureSection::UpdatesAdvanced => {
-                self.updates_advanced_open = !self.updates_advanced_open
+                self.updates_advanced_open = !self.updates_advanced_open;
+                self.updates_advanced_open
             }
+        };
+        if now_open {
+            self.disclosure_anim_seq = self.disclosure_anim_seq.wrapping_add(1);
+            self.last_opened_disclosure = Some(sec);
+            self.disclosure_anim_at = Some(Instant::now());
+        } else if self.last_opened_disclosure == Some(sec) {
+            self.last_opened_disclosure = None;
+            self.disclosure_anim_at = None;
         }
+    }
+
+    pub fn clear_transient_anims(&mut self) {
+        self.last_toggled_key = None;
+        self.toggle_anim_at = None;
+        self.last_opened_disclosure = None;
+        self.disclosure_anim_at = None;
     }
 
     pub fn note_toggle(&mut self, key: &'static str) {
         self.toggle_anim_seq = self.toggle_anim_seq.wrapping_add(1);
         self.last_toggled_key = Some(key);
+        self.toggle_anim_at = Some(Instant::now());
     }
 
     fn anim_seq_for(&self, key: &'static str) -> Option<u64> {
-        (self.last_toggled_key == Some(key)).then_some(self.toggle_anim_seq)
+        let fresh = self
+            .toggle_anim_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(240));
+        (fresh && self.last_toggled_key == Some(key)).then_some(self.toggle_anim_seq)
+    }
+
+    fn disclosure_anim_seq_for(&self, sec: DisclosureSection) -> Option<u64> {
+        let fresh = self
+            .disclosure_anim_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(220));
+        (fresh && self.last_opened_disclosure == Some(sec)).then_some(self.disclosure_anim_seq)
     }
 }
 
@@ -235,10 +277,15 @@ pub struct SettingsWindow {
     focus_handle: FocusHandle,
     last_title: String,
     ui_state: SettingsUiState,
+    tab_hover: theme::HoverCrossfade<SettingsTab>,
+    last_settings: DesktopSettings,
+    last_tab: SettingsTab,
+    last_update_status: UpdateStatus,
+    last_confirm_open: bool,
+    last_agent_count: usize,
     _ws_sub: Subscription,
     _appearance_sub: Subscription,
     _activation_sub: Subscription,
-    _focus_lost_sub: Subscription,
 }
 
 impl SettingsWindow {
@@ -247,9 +294,40 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_tab = ws.read(cx).settings_tab.normalized();
-        let ui_state = SettingsUiState::for_settings(&ws.read(cx).settings);
-        let _ws_sub = cx.observe(&ws, |_, _, cx| cx.notify());
+        let win_handle = window.window_handle();
+        let (initial_settings, initial_tab, initial_update, initial_confirm, initial_agents) = {
+            let ws_r = ws.read(cx);
+            (
+                ws_r.settings.clone(),
+                ws_r.settings_tab.normalized(),
+                ws_r.update_status.clone(),
+                ws_r.confirm_modal.is_some() && ws_r.confirm_modal_window == Some(win_handle),
+                ws_r.available_agents(&ws_r.active_server).len(),
+            )
+        };
+        let ui_state = SettingsUiState::for_settings(&initial_settings);
+        // Only repaint Settings when Settings-visible workspace state actually changes
+        // (ignores 60fps background terminal output & host stats ticks in the main window).
+        let _ws_sub = cx.observe(&ws, move |sw, ws_ent, cx| {
+            let ws_r = ws_ent.read(cx);
+            let tab = ws_r.settings_tab.normalized();
+            let confirm_open =
+                ws_r.confirm_modal.is_some() && ws_r.confirm_modal_window == Some(win_handle);
+            let agent_count = ws_r.available_agents(&ws_r.active_server).len();
+            let changed = ws_r.settings != sw.last_settings
+                || tab != sw.last_tab
+                || ws_r.update_status != sw.last_update_status
+                || confirm_open != sw.last_confirm_open
+                || agent_count != sw.last_agent_count;
+            if changed {
+                sw.last_settings = ws_r.settings.clone();
+                sw.last_tab = tab;
+                sw.last_update_status = ws_r.update_status.clone();
+                sw.last_confirm_open = confirm_open;
+                sw.last_agent_count = agent_count;
+                cx.notify();
+            }
+        });
         let ws_app = ws.downgrade();
         let _appearance_sub = window.observe_window_appearance(move |window, cx| {
             let appearance = window.appearance();
@@ -261,9 +339,6 @@ impl SettingsWindow {
             window.set_background_appearance(theme::preferred_window_background());
             cx.notify();
         });
-        let _focus_lost_sub = cx.on_focus_lost(window, |sw, window, _| {
-            sw.focus_handle.focus(window);
-        });
         let focus_handle = cx.focus_handle();
         ws.update(cx, |ws, _| {
             ws.set_settings_window_focus(Some(focus_handle.clone()));
@@ -274,10 +349,15 @@ impl SettingsWindow {
             focus_handle,
             last_title: initial_tab.label().to_string(),
             ui_state,
+            tab_hover: theme::HoverCrossfade::default(),
+            last_settings: initial_settings,
+            last_tab: initial_tab,
+            last_update_status: initial_update,
+            last_confirm_open: initial_confirm,
+            last_agent_count: initial_agents,
             _ws_sub,
             _appearance_sub,
             _activation_sub,
-            _focus_lost_sub,
         }
     }
 
@@ -299,6 +379,18 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         match act {
+            SettingsAction::HoverTab(tab, entered) => {
+                // Keep sidebar hover strictly local so mouse motion never repaints the terminal window.
+                if self.tab_hover.set(tab, entered) {
+                    cx.notify();
+                }
+            }
+            SettingsAction::SelectTab(tab) => {
+                self.ui_state.clear_transient_anims();
+                self.ui_state.popup_menu.close();
+                self.ws
+                    .update(cx, |ws, cx| ws.handle_settings_action(SettingsAction::SelectTab(tab), window, cx));
+            }
             SettingsAction::OpenPopup(pos, opts) => {
                 self.ui_state.popup_menu.show(pos, opts);
                 cx.notify();
@@ -478,7 +570,6 @@ impl Render for SettingsWindow {
         let (
             settings,
             active_tab,
-            tab_hover,
             update_status,
             agent_choices,
             download_input,
@@ -490,7 +581,6 @@ impl Render for SettingsWindow {
             (
                 ws_r.settings.clone(),
                 ws_r.settings_tab.normalized(),
-                ws_r.settings_tab_hover.clone(),
                 ws_r.update_status.clone(),
                 ws_r.available_agents(&ws_r.active_server),
                 ws_r.settings_download_input.clone(),
@@ -517,7 +607,7 @@ impl Render for SettingsWindow {
         let body = render_settings_view(
             &settings,
             active_tab,
-            &tab_hover,
+            &self.tab_hover,
             &update_status,
             &agent_choices,
             &download_input,
@@ -717,11 +807,12 @@ pub fn render_settings_view(
                         .on_hover(move |&entered, w, cx| {
                             cb_hov(SettingsAction::HoverTab(tab, entered), w, cx);
                         })
-                        .active(|s| s.opacity(0.78))
+                        .active(|s| s.opacity(0.82))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .gap(theme::s(9.0))
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(move |_, w, cx| {
                             cx.stop_propagation();
                             cb_sel(SettingsAction::SelectTab(tab), w, cx);
@@ -745,11 +836,7 @@ pub fn render_settings_view(
                                 .min_w_0()
                                 .truncate()
                                 .text_size(theme::st(13.0))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(if selected || hovered {
                                     theme::ink_bright()
                                 } else {
@@ -1115,6 +1202,8 @@ fn render_appearance_pane(
         "Custom Color Palettes",
         "Warm Obsidian, Dark Modern, and specialty studio themes",
         ui_state.custom_themes_open,
+        ui_state.disclosure_anim_seq_for(DisclosureSection::CustomThemes),
+        settings.reduced_motion,
         {
             let cb = on_action.clone();
             move |w, cx| {
@@ -1138,6 +1227,8 @@ fn render_appearance_pane(
         "Line Spacing",
         "Fine-tune terminal and code editor row density",
         ui_state.typography_advanced_open,
+        ui_state.disclosure_anim_seq_for(DisclosureSection::TypographyAdvanced),
+        settings.reduced_motion,
         {
             let cb = on_action.clone();
             move |w, cx| {
@@ -1274,6 +1365,8 @@ fn render_terminal_pane(
         "Input & Scroll Tuning",
         "Predictive local echo and wheel sensitivity",
         ui_state.terminal_advanced_open,
+        ui_state.disclosure_anim_seq_for(DisclosureSection::TerminalAdvanced),
+        settings.reduced_motion,
         {
             let cb = on_action.clone();
             move |w, cx| {
@@ -1398,6 +1491,8 @@ fn render_editor_pane(
         "Scroll Tuning",
         "Adjust wheel speed in code tabs",
         ui_state.editor_advanced_open,
+        ui_state.disclosure_anim_seq_for(DisclosureSection::EditorAdvanced),
+        settings.reduced_motion,
         {
             let cb = on_action.clone();
             move |w, cx| {
@@ -1687,7 +1782,10 @@ fn render_notifications_pane(
                                             theme::bg_elevated()
                                         })
                                     })
-                                    .active(|s| s.opacity(0.8))
+                                    .active(|s| s.opacity(0.82))
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
                                     .on_click(move |_, w, cx| {
                                         cx.stop_propagation();
                                         cb(
@@ -1739,11 +1837,7 @@ fn render_notifications_pane(
                                         div()
                                             .truncate()
                                             .text_size(theme::st(12.5))
-                                            .font_weight(if selected {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(if selected {
                                                 theme::ink_bright()
                                             } else {
@@ -2021,6 +2115,8 @@ fn render_transfers_pane(
         "Advanced Transfer Tuning",
         "QUIC direct fast-path, parallel streams, and chunk sizing",
         ui_state.transfers_advanced_open,
+        ui_state.disclosure_anim_seq_for(DisclosureSection::TransfersAdvanced),
+        settings.reduced_motion,
         {
             let cb = on_action.clone();
             move |w, cx| {
@@ -2265,6 +2361,8 @@ fn render_updates_pane(
         "Advanced & Diagnostics",
         "Release source, custom mirror, config file, and manual installer",
         ui_state.updates_advanced_open,
+        ui_state.disclosure_anim_seq_for(DisclosureSection::UpdatesAdvanced),
+        settings.reduced_motion,
         {
             let cb = on_action.clone();
             move |w, cx| {
@@ -2529,6 +2627,7 @@ fn render_primary_appearance_picker(
             .cursor_pointer()
             .active(|s| s.opacity(0.84))
             .tooltip(tooltip::tip(tip, None))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(move |_, w, cx| {
                 cx.stop_propagation();
                 cb(SettingsAction::SetTheme(key.to_string()), w, cx);
@@ -2543,22 +2642,22 @@ fn render_primary_appearance_picker(
                     .h(theme::s(72.0))
                     .rounded(theme::s(10.0))
                     .overflow_hidden()
-                    .when(selected, |el| el.border_2().border_color(theme::accent()))
+                    // Constant 2px border prevents 1px interior shift on selection change.
+                    .border_2()
+                    .border_color(if selected {
+                        theme::accent()
+                    } else {
+                        theme::border_subtle()
+                    })
                     .when(!selected, |el| {
-                        el.border_1()
-                            .border_color(theme::border_subtle())
-                            .hover(|s| s.border_color(theme::border_widget()))
+                        el.hover(|s| s.border_color(theme::border_widget()))
                     })
                     .child(preview),
             )
             .child(
                 div()
                     .text_size(theme::st(12.0))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if selected {
                         theme::ink_bright()
                     } else {
@@ -2570,11 +2669,13 @@ fn render_primary_appearance_picker(
 
     let auto_preview = div()
         .size_full()
+        .rounded(theme::s(8.0))
         .flex()
         .child(
             div()
                 .flex_1()
                 .h_full()
+                .rounded_l(theme::s(8.0))
                 .bg(rgb(light_p.editor_bg))
                 .p(theme::s(7.0))
                 .flex()
@@ -2601,6 +2702,7 @@ fn render_primary_appearance_picker(
             div()
                 .flex_1()
                 .h_full()
+                .rounded_r(theme::s(8.0))
                 .bg(rgb(dark_p.editor_bg))
                 .p(theme::s(7.0))
                 .flex()
@@ -2627,12 +2729,14 @@ fn render_primary_appearance_picker(
     let single_preview = |p: &theme::ThemePalette| -> AnyElement {
         div()
             .size_full()
+            .rounded(theme::s(8.0))
             .bg(rgb(p.editor_bg))
             .flex()
             .child(
                 div()
                     .w(theme::s(40.0))
                     .h_full()
+                    .rounded_l(theme::s(8.0))
                     .bg(rgb(p.chrome_bg))
                     .p(theme::s(6.0))
                     .flex()
@@ -2805,11 +2909,15 @@ fn render_custom_theme_grid(
                         .rounded(theme::s(8.0))
                         .overflow_hidden()
                         .bg(rgb(p.editor_bg))
-                        .when(is_sel, |el| el.border_2().border_color(theme::accent()))
+                        // Constant 2px border prevents 1px interior jump when switching themes.
+                        .border_2()
+                        .border_color(if is_sel {
+                            theme::accent()
+                        } else {
+                            theme::border_subtle()
+                        })
                         .when(!is_sel, |el| {
-                            el.border_1()
-                                .border_color(theme::border_subtle())
-                                .hover(|s| s.border_color(theme::border_widget()))
+                            el.hover(|s| s.border_color(theme::border_widget()))
                         })
                         .tab_index(0)
                         .focus(|s| s.shadow(ui::focus_ring_shadow()))
@@ -2821,6 +2929,7 @@ fn render_custom_theme_grid(
                         .cursor_pointer()
                         .flex()
                         .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(move |_, w, cx| {
                             cx.stop_propagation();
                             cb(SettingsAction::SetTheme(key.clone()), w, cx);
@@ -2860,6 +2969,7 @@ fn render_custom_theme_grid(
                             div()
                                 .h(theme::s(22.0))
                                 .px(theme::s(8.0))
+                                .rounded_b(theme::s(6.0))
                                 .bg(rgb(p.chrome_bg))
                                 .flex()
                                 .items_center()
@@ -2879,4 +2989,33 @@ fn render_custom_theme_grid(
                 }))
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_state_disclosure_and_tab_switch_clear_stale_toggle_animations() {
+        let mut st = SettingsUiState::default();
+        st.note_toggle("Direct Fast-Path (QUIC)");
+        assert!(st.anim_seq_for("Direct Fast-Path (QUIC)").is_some());
+
+        // Expanding a disclosure clears any previous toggle animation and arms only disclosure reveal.
+        st.toggle_disclosure(DisclosureSection::TransfersAdvanced);
+        assert!(st.transfers_advanced_open);
+        assert!(st.anim_seq_for("Direct Fast-Path (QUIC)").is_none());
+        assert!(st.disclosure_anim_seq_for(DisclosureSection::TransfersAdvanced).is_some());
+
+        // Collapsing disarms the disclosure reveal; switching tabs clears all transient animations.
+        st.toggle_disclosure(DisclosureSection::TransfersAdvanced);
+        assert!(!st.transfers_advanced_open);
+        assert!(st.disclosure_anim_seq_for(DisclosureSection::TransfersAdvanced).is_none());
+
+        st.note_toggle("Reduced Motion");
+        st.toggle_disclosure(DisclosureSection::TypographyAdvanced);
+        st.clear_transient_anims();
+        assert!(st.anim_seq_for("Reduced Motion").is_none());
+        assert!(st.disclosure_anim_seq_for(DisclosureSection::TypographyAdvanced).is_none());
+    }
 }

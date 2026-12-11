@@ -116,8 +116,10 @@ pub fn push_button(
         .when(!disabled, |el| {
             el.tab_index(0)
                 .focus(|s| s.shadow(focus_ring_shadow()))
-                .active(|s| s.opacity(0.75))
+                .active(|s| s.opacity(0.78))
                 .cursor_pointer()
+                // Apple HIG: pointer clicks trigger immediate :active press without sticking a keyboard focus ring.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(move |_, w, cx| {
                     cx.stop_propagation();
                     on_click(w, cx);
@@ -310,7 +312,7 @@ pub fn toggle_row(
                         s.bg(theme::bg_elevated())
                     }
                 })
-                .active(|s| s.opacity(0.8))
+                .active(|s| s.opacity(0.82))
                 .tooltip(tooltip::tip(
                     if enabled {
                         "On — click to turn off"
@@ -320,6 +322,7 @@ pub fn toggle_row(
                     None,
                 ))
                 .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(move |_, w, cx| {
                     cx.stop_propagation();
                     on_toggle(w, cx);
@@ -356,26 +359,33 @@ pub fn segmented_row(
                 .px(theme::s(10.0))
                 .py(theme::s(4.0))
                 .rounded(theme::s(6.0))
-                .when(active, |el| el.bg(active_segment_bg()).shadow_sm())
+                .border_1()
+                .border_color(if active {
+                    theme::glass_rim()
+                } else {
+                    gpui::rgba(0x00000000)
+                })
+                .when(active, |el| {
+                    el.bg(active_segment_bg())
+                        .when(theme::is_light_theme(), |l| l.shadow_sm())
+                })
                 .when(!active, |el| {
                     el.hover(|s| s.text_color(theme::ink_primary()))
                 })
                 .tab_index(0)
                 .focus(|s| s.shadow(focus_ring_shadow()))
-                .active(|s| s.opacity(0.75))
+                .active(|s| s.opacity(0.78))
                 .cursor_pointer()
                 .whitespace_nowrap()
                 .text_size(theme::st(12.0))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
+                // Keep constant weight across active/inactive segments so switching never reflows widths.
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(if active {
                     theme::ink_bright()
                 } else {
                     theme::ink_secondary()
                 })
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(move |_, w, cx| {
                     cx.stop_propagation();
                     cb(val_s.clone(), w, cx);
@@ -417,8 +427,9 @@ pub fn stepper_row(
                 el.tab_index(0)
                     .focus(|s| s.shadow(focus_ring_shadow()))
                     .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
-                    .active(|s| s.opacity(0.7))
+                    .active(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(move |_, w, cx| {
                         cx.stop_propagation();
                         cb(w, cx);
@@ -454,7 +465,7 @@ pub fn stepper_row(
                 .child(div().w(px(1.0)).h(theme::s(12.0)).bg(theme::border_subtle()))
                 .child(
                     div()
-                        .min_w(theme::s(52.0))
+                        .min_w(theme::s(58.0))
                         .px(theme::s(8.0))
                         .flex()
                         .items_center()
@@ -569,8 +580,9 @@ pub fn popup_row(
             el.tab_index(0)
                 .focus(|s| s.shadow(focus_ring_shadow()))
                 .hover(|s| s.bg(theme::bg_elevated()))
-                .active(|s| s.opacity(0.78))
+                .active(|s| s.bg(theme::bg_input_hover()))
                 .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(move |ev, w, cx| {
                     cx.stop_propagation();
                     on_open(ev.position(), w, cx);
@@ -738,23 +750,32 @@ pub fn disclosure_card(
     title: &'static str,
     sub: &'static str,
     expanded: bool,
+    reveal_anim_seq: Option<u64>,
+    reduced_motion: bool,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     rows: Vec<AnyElement>,
 ) -> AnyElement {
+    let header_radius = theme::s(12.0);
     let header = div()
         .id(id)
         .px(theme::s(14.0))
         .py(theme::s(10.0))
         .min_h(theme::s(40.0))
+        // GPUI clips overflow_hidden by axis-aligned rects, so header MUST carry the card's
+        // corner radius explicitly (all corners when collapsed, top corners when expanded).
+        .when(!expanded, |el| el.rounded(header_radius))
+        .when(expanded, |el| el.rounded_t(header_radius))
         .tab_index(0)
-        .focus(|s| s.bg(theme::bg_elevated()).border_1().border_color(theme::focus()))
+        // Zero-reflow keyboard focus ring (never add border_1() on :focus, which shifts height by 2px).
+        .focus(|s| s.shadow(focus_ring_shadow()))
         .hover(|s| s.bg(theme::bg_elevated()))
-        .active(|s| s.opacity(0.8))
+        .active(|s| s.bg(theme::bg_input_hover()))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_between()
         .gap(theme::s(10.0))
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(move |_, w, cx| {
             cx.stop_propagation();
             on_toggle(w, cx);
@@ -791,13 +812,47 @@ pub fn disclosure_card(
         ))
         .into_any_element();
 
-    let mut all_rows = Vec::with_capacity(1 + if expanded { rows.len() } else { 0 });
-    all_rows.push(header);
-    if expanded {
-        all_rows.extend(rows);
+    let mut card = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .rounded(header_radius)
+        .bg(theme::bg_surface())
+        .when(theme::is_light_theme(), |el| el.shadow_sm())
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(div().w_full().min_w_0().child(header));
+
+    if expanded && !rows.is_empty() {
+        let mut body = div().w_full().min_w_0().flex().flex_col();
+        for row in rows {
+            body = body
+                .child(
+                    div()
+                        .w_full()
+                        .px(theme::s(14.0))
+                        .child(div().w_full().h(px(1.0)).bg(theme::border_subtle())),
+                )
+                .child(div().w_full().min_w_0().child(row));
+        }
+        let body_el: AnyElement = if let (Some(seq), false) =
+            (reveal_anim_seq, reduced_motion || theme::reduced_motion())
+        {
+            body.with_animation(
+                SharedString::from(format!("disc-reveal-{id}-{seq}")),
+                Animation::new(Duration::from_millis(145))
+                    .with_easing(theme::ease_spring_critically_damped),
+                |el, d| el.opacity(0.15 + 0.85 * d),
+            )
+            .into_any_element()
+        } else {
+            body.into_any_element()
+        };
+        card = card.child(body_el);
     }
 
-    inset_group(None, None, all_rows)
+    card.into_any_element()
 }
 
 /// Clean Apple macOS empty / offline state component (no dishonest ghost actions).

@@ -501,6 +501,9 @@ pub fn load_or_default(path: &Path) -> DesktopSettings {
 }
 
 pub fn save_atomic(path: &Path, settings: &DesktopSettings) -> Result<()> {
+    // Serialize background atomic writes so rapid clicks never race on the shared `.json.tmp` path.
+    static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create {}", parent.display()))?;

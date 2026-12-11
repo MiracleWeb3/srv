@@ -3247,13 +3247,25 @@ impl Workspace {
 
     fn save_and_apply_settings(&mut self, cx: &mut Context<Self>) {
         let prev_theme = theme::current_theme();
+        let prev_scale = theme::ui_scale();
+        let prev_reduced = theme::reduced_motion();
         self.settings.clamp();
         theme::apply_settings(&self.settings);
         let theme_changed = theme::current_theme() != prev_theme;
+        let global_visual_changed = theme_changed
+            || (theme::ui_scale() - prev_scale).abs() > 0.001
+            || theme::reduced_motion() != prev_reduced;
         if theme_changed {
             self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
         }
-        let _ = settings::save_atomic(&self.settings_path, &self.settings);
+        // Persist settings asynchronously so every toggle/stepper click stays 0ms-latency on the UI thread.
+        let path = self.settings_path.clone();
+        let snap = self.settings.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = settings::save_atomic(&path, &snap);
+            })
+            .detach();
         for group in &self.groups {
             for tab in &group.tabs {
                 tab.apply_settings(&self.settings, theme_changed, cx);
@@ -3263,7 +3275,9 @@ impl Workspace {
             let font_family = self.settings.terminal_font_family.clone();
             arcade.update(cx, |v, cx| v.apply_font_family(font_family, cx));
         }
-        cx.refresh_windows();
+        if global_visual_changed {
+            cx.refresh_windows();
+        }
         cx.notify();
     }
 
@@ -3330,6 +3344,7 @@ impl Workspace {
                     };
                     self.settings_tab = tab;
                     self.settings_tab_anim_seq = self.settings_tab_anim_seq.wrapping_add(1);
+                    self.settings_ui_state.clear_transient_anims();
                     cx.notify();
                 }
                 return;
@@ -14193,11 +14208,14 @@ impl Render for Workspace {
                     })
                     // Online Hub: calm, focused, zero competing 10-row double cards
                     .when(is_ready, |stage| {
+                        let dir_count = quick_dirs.len();
                         let dir_rows: Vec<AnyElement> = quick_dirs
                             .into_iter()
                             .enumerate()
                             .map(|(idx, dir)| {
                                 let d_c = dir.clone();
+                                let is_first = idx == 0;
+                                let is_last = idx + 1 == dir_count;
                                 let short = dir
                                     .trim_end_matches('/')
                                     .rsplit('/')
@@ -14210,8 +14228,10 @@ impl Render for Workspace {
                                     .w_full()
                                     .px(theme::s(16.0))
                                     .py(theme::s(11.0))
+                                    .when(is_first, |el| el.rounded_t(theme::s(12.0)))
+                                    .when(is_last, |el| el.rounded_b(theme::s(12.0)))
                                     .hover(|s| s.bg(theme::bg_elevated()))
-                                    .active(|s| s.opacity(0.8))
+                                    .active(|s| s.bg(theme::bg_input_hover()))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
