@@ -1,5 +1,5 @@
 use gpui::{
-    div, prelude::*, px, relative, Animation, AnimationExt, App, Context,
+    div, prelude::*, px, Animation, AnimationExt, App, Context,
     CursorStyle, ExternalPaths, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels,
     ScrollDelta, ScrollWheelEvent, SharedString, Window,
 };
@@ -1866,11 +1866,13 @@ impl Render for TerminalPane {
             .bg(theme::bg_canvas())
             .overflow_hidden()
             .child(term_el)
-            // Architectural connection state: centered clean card ONLY during initial connect / snapshot load
-            // (live mid-session disconnects render ONLY the non-blocking top-right reconnect chip below).
+            // Apple HIG connection card: shown ONLY during initial connect / snapshot load
+            // (live mid-session disconnects render ONLY the non-blocking top-right reconnect pill).
             .when(!self.ever_had_frame && !self.exited, |el| {
                 let host_lbl = self.server_host.clone();
-                let sess_lbl = format!("{} · {}", self.session.display_title(), self.session.agent);
+                let sess_lbl = self.session.display_title();
+                let agent_id = self.session.agent.clone();
+                let (brand_bg, brand_fg) = theme::agent_semantic_colors(&agent_id);
                 let attempt = self.reconnect_attempt;
                 let reason = self.disconnect_reason.clone();
                 let title = if self.connected {
@@ -1885,6 +1887,11 @@ impl Render for TerminalPane {
                 } else {
                     theme::accent()
                 };
+                let card_bg = if theme::is_light_theme() {
+                    theme::bg_surface()
+                } else {
+                    theme::bg_elevated()
+                };
                 let stream_gen = self.stream_gen;
                 el.child(
                     div()
@@ -1896,47 +1903,72 @@ impl Render for TerminalPane {
                         .child(ui::maybe_animate(
                             div()
                                 .id(SharedString::from(format!("term-conn-card-{stream_gen}")))
-                                .w(theme::s(320.0))
-                                .rounded(theme::s(10.0))
+                                .w(theme::s(344.0))
+                                .rounded(theme::s(16.0))
                                 .overflow_hidden()
-                                .bg(theme::bg_surface())
+                                .bg(card_bg)
                                 .border_1()
-                                .border_color(theme::border_widget())
+                                .border_color(theme::glass_rim())
                                 .shadow_lg()
                                 .flex()
                                 .flex_col()
                                 .child(
                                     div()
-                                        .px(theme::s(14.0))
-                                        .py(theme::s(12.0))
+                                        .px(theme::s(12.0))
+                                        .py(theme::s(11.0))
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(theme::s(10.0))
+                                        .gap(theme::s(11.0))
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .flex()
                                                 .items_center()
-                                                .gap(theme::s(10.0))
-                                                .child(ui::maybe_animate(
+                                                .gap(theme::s(11.0))
+                                                .child(
                                                     div()
-                                                        .w(theme::s(8.0))
-                                                        .h(theme::s(8.0))
-                                                        .rounded(theme::s(4.0))
+                                                        .relative()
+                                                        .w(theme::s(36.0))
+                                                        .h(theme::s(36.0))
+                                                        .rounded(theme::s(9.5))
                                                         .flex_shrink_0()
-                                                        .bg(dot_color),
-                                                    SharedString::from(format!(
-                                                        "term-conn-dot-{stream_gen}"
-                                                    )),
-                                                    Animation::new(Duration::from_millis(950))
-                                                        .repeat()
-                                                        .with_easing(gpui::pulsating_between(
-                                                            0.30, 1.0,
+                                                        .bg(brand_bg)
+                                                        .border_1()
+                                                        .border_color(theme::border_subtle())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(icons::icon(
+                                                            icons::agent_icon(&agent_id),
+                                                            19.0,
+                                                            brand_fg,
+                                                        ))
+                                                        .child(ui::maybe_animate(
+                                                            div()
+                                                                .absolute()
+                                                                .right(px(-3.0))
+                                                                .bottom(px(-3.0))
+                                                                .w(theme::s(11.0))
+                                                                .h(theme::s(11.0))
+                                                                .rounded_full()
+                                                                .bg(dot_color)
+                                                                .border(px(2.0))
+                                                                .border_color(card_bg),
+                                                            SharedString::from(format!(
+                                                                "term-conn-dot-{stream_gen}"
+                                                            )),
+                                                            Animation::new(Duration::from_millis(
+                                                                950,
+                                                            ))
+                                                            .repeat()
+                                                            .with_easing(gpui::pulsating_between(
+                                                                0.35, 1.0,
+                                                            )),
+                                                            |d_el, v| d_el.opacity(v),
                                                         )),
-                                                    |d_el, v| d_el.opacity(v),
-                                                ))
+                                                )
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -1946,9 +1978,9 @@ impl Render for TerminalPane {
                                                         .gap(theme::s(2.0))
                                                         .child(
                                                             div()
-                                                                .text_size(theme::st(12.2))
+                                                                .text_size(theme::st(13.0))
                                                                 .font_weight(
-                                                                    gpui::FontWeight::MEDIUM,
+                                                                    gpui::FontWeight::SEMIBOLD,
                                                                 )
                                                                 .text_color(theme::ink_bright())
                                                                 .whitespace_nowrap()
@@ -1957,11 +1989,8 @@ impl Render for TerminalPane {
                                                         )
                                                         .child(
                                                             div()
-                                                                .font_family(
-                                                                    theme::mono_font_family(),
-                                                                )
-                                                                .text_size(theme::st(10.5))
-                                                                .text_color(theme::ink_muted())
+                                                                .text_size(theme::st(11.5))
+                                                                .text_color(theme::ink_secondary())
                                                                 .whitespace_nowrap()
                                                                 .overflow_hidden()
                                                                 .child(SharedString::from(
@@ -1974,20 +2003,20 @@ impl Render for TerminalPane {
                                             div()
                                                 .id("term-conn-retry")
                                                 .flex_shrink_0()
-                                                .px(theme::s(9.0))
-                                                .py(theme::s(4.0))
-                                                .rounded(theme::s(6.0))
-                                                .bg(theme::bg_input())
+                                                .px(theme::s(11.0))
+                                                .py(theme::s(5.0))
+                                                .rounded_full()
+                                                .bg(theme::bg_surface())
                                                 .border_1()
                                                 .border_color(theme::border_strong())
                                                 .hover(|s| {
-                                                    s.bg(theme::bg_input_hover())
-                                                        .border_color(theme::accent())
+                                                    s.bg(theme::bg_elevated())
+                                                        .border_color(theme::accent_link())
                                                 })
                                                 .active(|s| s.opacity(0.75))
-                                                .text_size(theme::st(11.0))
+                                                .text_size(theme::st(11.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::ink_primary())
+                                                .text_color(theme::ink_bright())
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
@@ -1999,35 +2028,18 @@ impl Render for TerminalPane {
                                 .when_some(reason, |card, err| {
                                     card.child(
                                         div()
-                                            .px(theme::s(14.0))
+                                            .px(theme::s(12.0))
                                             .pb(theme::s(10.0))
-                                            .text_size(theme::st(10.5))
+                                            .text_size(theme::st(11.0))
                                             .text_color(theme::waiting())
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .child(SharedString::from(err)),
                                     )
-                                })
-                                .child(
-                                    div()
-                                        .h(px(2.0))
-                                        .w_full()
-                                        .bg(theme::border_subtle())
-                                        .overflow_hidden()
-                                        .child(ui::maybe_animate(
-                                            div().h_full().w_full().bg(dot_color),
-                                            SharedString::from(format!(
-                                                "term-conn-bar-{stream_gen}"
-                                            )),
-                                            Animation::new(Duration::from_millis(1100))
-                                                .repeat()
-                                                .with_easing(gpui::pulsating_between(0.22, 0.90)),
-                                            |bar, v| bar.opacity(v),
-                                        )),
-                                ),
+                                }),
                             SharedString::from(format!("term-conn-in-{stream_gen}")),
                             Animation::new(Duration::from_millis(200))
-                                .with_easing(theme::ease_out_quart),
+                                .with_easing(theme::ease_spring_critically_damped),
                             |c, d| c.opacity(d).mt(theme::s((1.0 - d) * 6.0)),
                         )),
                 )
@@ -2046,6 +2058,11 @@ impl Render for TerminalPane {
                     let is_read_only = self.session.read_only;
                     let toast_state = self.status_toast.clone();
                     let link_hint = hovered_link_hint;
+                    let pill_surface = if theme::is_light_theme() {
+                        theme::bg_surface()
+                    } else {
+                        theme::bg_elevated()
+                    };
                     el.child(
                         div()
                             .absolute()
@@ -2055,32 +2072,33 @@ impl Render for TerminalPane {
                             .flex_col()
                             .items_end()
                             .gap(theme::s(6.0))
-                            // 1. Floating toast (clean full border + leading icon badge)
+                            // 1. Floating Apple capsule toast (zero countdown-bar clutter)
                             .when_some(toast_state, |stack, (msg, is_err, seq, exiting)| {
-                                let accent_col =
-                                    if is_err { theme::danger() } else { theme::accent() };
+                                let accent_col = if is_err {
+                                    theme::danger()
+                                } else {
+                                    theme::ready()
+                                };
                                 let badge_bg = if is_err {
                                     theme::danger_tint()
                                 } else {
-                                    theme::accent_tint()
+                                    theme::ready_tint()
                                 };
-                                let ttl_ms = if is_err { 4200 } else { 2800 };
                                 let card = div()
                                     .id(SharedString::from(format!("term-toast-{seq}")))
-                                    .min_w(theme::s(220.0))
                                     .max_w(theme::s(360.0))
-                                    .rounded(theme::s(8.0))
+                                    .rounded_full()
                                     .overflow_hidden()
                                     .bg(if is_err {
                                         theme::danger_surface()
                                     } else {
-                                        theme::bg_surface()
+                                        pill_surface
                                     })
                                     .border_1()
                                     .border_color(if is_err {
                                         theme::danger()
                                     } else {
-                                        theme::border_widget()
+                                        theme::glass_rim()
                                     })
                                     .shadow_lg()
                                     .cursor_pointer()
@@ -2091,82 +2109,43 @@ impl Render for TerminalPane {
                                             this.dismiss_toast(cx);
                                         }),
                                     )
+                                    .px(theme::s(11.0))
+                                    .py(theme::s(7.0))
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap(theme::s(8.0))
                                     .child(
                                         div()
-                                            .px(theme::s(10.0))
-                                            .py(theme::s(8.0))
+                                            .w(theme::s(20.0))
+                                            .h(theme::s(20.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(badge_bg)
                                             .flex()
                                             .items_center()
-                                            .gap(theme::s(9.0))
-                                            .child(
-                                                div()
-                                                    .w(theme::s(22.0))
-                                                    .h(theme::s(22.0))
-                                                    .rounded(theme::s(6.0))
-                                                    .flex_shrink_0()
-                                                    .bg(badge_bg)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(icons::icon(
-                                                        if is_err {
-                                                            icons::CLOSE
-                                                        } else {
-                                                            icons::CHECK
-                                                        },
-                                                        12.0,
-                                                        accent_col,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_size(theme::st(12.0))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(if is_err {
-                                                        theme::danger_ink()
-                                                    } else {
-                                                        theme::ink_bright()
-                                                    })
-                                                    .child(SharedString::from(msg)),
-                                            ),
-                                    )
-                                    .when(!exiting, |c| {
-                                        c.child(
-                                            div()
-                                                .h(px(2.0))
-                                                .w_full()
-                                                .bg(theme::border_subtle())
-                                                .child(if theme::reduced_motion() {
-                                                    div()
-                                                        .h_full()
-                                                        .w_full()
-                                                        .bg(accent_col)
-                                                        .opacity(0.65)
-                                                        .into_any_element()
+                                            .justify_center()
+                                            .child(icons::icon(
+                                                if is_err {
+                                                    icons::CLOSE
                                                 } else {
-                                                    div()
-                                                        .h_full()
-                                                        .bg(accent_col)
-                                                        .opacity(0.65)
-                                                        .with_animation(
-                                                            SharedString::from(format!(
-                                                                "term-toast-ttl-{seq}"
-                                                            )),
-                                                            Animation::new(Duration::from_millis(
-                                                                ttl_ms,
-                                                            )),
-                                                            |bar, d| {
-                                                                bar.w(relative((1.0 - d).max(0.0)))
-                                                            },
-                                                        )
-                                                        .into_any_element()
-                                                }),
-                                        )
-                                    });
+                                                    icons::CHECK
+                                                },
+                                                11.0,
+                                                accent_col,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(theme::st(12.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if is_err {
+                                                theme::danger_ink()
+                                            } else {
+                                                theme::ink_bright()
+                                            })
+                                            .child(SharedString::from(msg)),
+                                    );
 
                                 stack.child(if theme::reduced_motion() {
                                     if exiting {
@@ -2177,7 +2156,7 @@ impl Render for TerminalPane {
                                 } else if exiting {
                                     card.with_animation(
                                         SharedString::from(format!("term-toast-out-{seq}")),
-                                        Animation::new(Duration::from_millis(170))
+                                        Animation::new(Duration::from_millis(160))
                                             .with_easing(theme::ease_out_cubic),
                                         |c, d| c.opacity(1.0 - d),
                                     )
@@ -2185,14 +2164,14 @@ impl Render for TerminalPane {
                                 } else {
                                     card.with_animation(
                                         SharedString::from(format!("term-toast-in-{seq}")),
-                                        Animation::new(Duration::from_millis(210))
-                                            .with_easing(theme::ease_out_quart),
+                                        Animation::new(Duration::from_millis(200))
+                                            .with_easing(theme::ease_spring_critically_damped),
                                         |c, d| c.opacity(d),
                                     )
                                     .into_any_element()
                                 })
                             })
-                            // 2. Live status / exited / reconnect chip (clean full border + leading dot)
+                            // 2. Live status / exited / reconnect capsule
                             .when(show_live_chip, |stack| {
                                 let is_exited = self.exited;
                                 let dot_col = if is_exited {
@@ -2210,16 +2189,16 @@ impl Render for TerminalPane {
                                 stack.child(ui::maybe_animate(
                                     div()
                                         .id("term-live-status-chip")
-                                        .rounded(theme::s(7.0))
-                                        .bg(theme::bg_surface())
+                                        .rounded_full()
+                                        .bg(pill_surface)
                                         .border_1()
                                         .border_color(if is_exited {
-                                            theme::border_widget()
+                                            theme::glass_rim()
                                         } else {
                                             theme::waiting()
                                         })
                                         .shadow_lg()
-                                        .px(theme::s(10.0))
+                                        .px(theme::s(11.0))
                                         .py(theme::s(5.5))
                                         .flex()
                                         .items_center()
@@ -2228,34 +2207,34 @@ impl Render for TerminalPane {
                                             div()
                                                 .w(theme::s(7.0))
                                                 .h(theme::s(7.0))
-                                                .rounded(theme::s(4.0))
+                                                .rounded_full()
                                                 .flex_shrink_0()
                                                 .bg(dot_col),
                                         )
                                         .child(
                                             div()
-                                                .text_size(theme::st(11.5))
+                                                .text_size(theme::st(12.0))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::ink_primary())
+                                                .text_color(theme::ink_bright())
                                                 .child(SharedString::from(label)),
                                         )
                                         .when(!is_exited, |bar| {
                                             bar.child(
                                                 div()
                                                     .id("term-chip-retry")
-                                                    .px(theme::s(7.0))
-                                                    .py(theme::s(2.0))
-                                                    .rounded(theme::s(5.0))
-                                                    .bg(theme::bg_input())
+                                                    .px(theme::s(9.0))
+                                                    .py(theme::s(2.5))
+                                                    .rounded_full()
+                                                    .bg(theme::bg_surface())
                                                     .border_1()
                                                     .border_color(theme::border_strong())
                                                     .hover(|s| {
-                                                        s.bg(theme::bg_input_hover())
-                                                            .border_color(theme::accent())
+                                                        s.bg(theme::bg_elevated())
+                                                            .border_color(theme::accent_link())
                                                     })
-                                                    .text_size(theme::st(10.5))
+                                                    .text_size(theme::st(11.0))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme::ink_primary())
+                                                    .text_color(theme::ink_bright())
                                                     .cursor_pointer()
                                                     .on_mouse_down(
                                                         MouseButton::Left,
@@ -2271,17 +2250,17 @@ impl Render for TerminalPane {
                                             bar.child(
                                                 div()
                                                     .id("term-chip-close-tab")
-                                                    .px(theme::s(8.0))
+                                                    .px(theme::s(9.0))
                                                     .py(theme::s(2.5))
-                                                    .rounded(theme::s(5.0))
-                                                    .bg(theme::bg_input())
+                                                    .rounded_full()
+                                                    .bg(theme::bg_surface())
                                                     .border_1()
                                                     .border_color(theme::border_strong())
                                                     .hover(|s| {
-                                                        s.bg(theme::bg_input_hover())
-                                                            .border_color(theme::accent())
+                                                        s.bg(theme::bg_elevated())
+                                                            .border_color(theme::accent_link())
                                                     })
-                                                    .text_size(theme::st(10.5))
+                                                    .text_size(theme::st(11.0))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::ink_bright())
                                                     .cursor_pointer()
@@ -2306,7 +2285,7 @@ impl Render for TerminalPane {
                                         self.stream_gen, is_exited
                                     )),
                                     Animation::new(Duration::from_millis(180))
-                                        .with_easing(theme::ease_out_quart),
+                                        .with_easing(theme::ease_spring_critically_damped),
                                     |c, d| c.opacity(d),
                                 ))
                             })
@@ -2315,12 +2294,12 @@ impl Render for TerminalPane {
                                 stack.child(
                                     div()
                                         .id("term-readonly-pill")
-                                        .px(theme::s(9.0))
-                                        .py(theme::s(4.0))
-                                        .rounded(theme::s(7.0))
-                                        .bg(theme::bg_surface())
+                                        .px(theme::s(10.0))
+                                        .py(theme::s(4.5))
+                                        .rounded_full()
+                                        .bg(pill_surface)
                                         .border_1()
-                                        .border_color(theme::border_widget())
+                                        .border_color(theme::glass_rim())
                                         .shadow_md()
                                         .flex()
                                         .items_center()
@@ -2328,7 +2307,7 @@ impl Render for TerminalPane {
                                         .child(icons::icon(icons::EYE, 12.0, theme::waiting()))
                                         .child(
                                             div()
-                                                .text_size(theme::st(11.0))
+                                                .text_size(theme::st(11.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme::ink_primary())
                                                 .child("Read-Only"),
@@ -2340,17 +2319,19 @@ impl Render for TerminalPane {
                                 stack.child(
                                     div()
                                         .id("term-scrollback-pill")
-                                        .px(theme::s(10.0))
-                                        .py(theme::s(4.0))
-                                        .rounded(theme::s(8.0))
-                                        .bg(theme::bg_surface())
+                                        .px(theme::s(11.0))
+                                        .py(theme::s(4.5))
+                                        .rounded_full()
+                                        .bg(pill_surface)
                                         .border_1()
-                                        .border_color(theme::border_widget())
+                                        .border_color(theme::glass_rim())
+                                        .shadow_md()
                                         .hover(|s| {
-                                            s.bg(theme::bg_elevated())
+                                            s.bg(theme::bg_surface())
                                                 .text_color(theme::ink_bright())
                                         })
                                         .text_size(theme::st(11.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::ink_primary())
                                         .cursor_pointer()
                                         .on_mouse_down(

@@ -5204,11 +5204,11 @@ dependencies = [
 
 [[package]]
 name = "srv-arcade"
-version = "0.9.10"
+version = "0.9.11"
 
 [[package]]
 name = "srv-desktop"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
