@@ -1090,6 +1090,7 @@ impl SynthVoice {
 
 /// Synthesizes a 16-bit PCM mono WAV (44.1 kHz) alert in the default Apple Glass preset.
 /// Zero external audio crate dependencies required.
+#[cfg(test)]
 pub fn synthesize_chime_wav(kind: NotificationKind) -> Vec<u8> {
     synthesize_chime_wav_with(kind, SoundPreset::Glass, 0.75)
 }

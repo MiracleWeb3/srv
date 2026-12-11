@@ -584,6 +584,7 @@ impl Render for SettingsWindow {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .min_h_0()
                     .h_full()
                     .flex()
                     .when(!window_active, |el| el.opacity(0.84))
@@ -813,13 +814,15 @@ pub fn render_settings_view(
         .overflow_y_scroll()
         .px(theme::s(24.0))
         .pt(theme::s(4.0))
-        .pb(theme::s(28.0))
         .flex()
-        .justify_center()
+        .flex_col()
+        .items_center()
         .child(
             div()
                 .w_full()
                 .max_w(theme::s(540.0))
+                .flex_shrink_0()
+                .pb(theme::s(28.0))
                 .flex()
                 .flex_col()
                 .gap(theme::s(18.0))
@@ -1657,6 +1660,7 @@ fn render_notifications_pane(
                         div()
                             .id(SharedString::from(format!("sound-pack-{}", preset.key())))
                             .flex_1()
+                            .w_full()
                             .min_w_0()
                             .px(theme::s(10.0))
                             .py(theme::s(7.5))
@@ -1758,7 +1762,7 @@ fn render_notifications_pane(
                     );
                 }
                 if pair.len() == 1 {
-                    row = row.child(div().flex_1());
+                    row = row.child(div().flex_1().w_full().min_w_0());
                 }
                 row.into_any_element()
             })
@@ -1913,7 +1917,7 @@ fn render_notifications_pane(
         ],
     );
 
-    vec![delivery_card, events_card, sounds_card]
+    vec![delivery_card, sounds_card, events_card]
 }
 
 fn render_transfers_pane(

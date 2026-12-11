@@ -147,6 +147,7 @@ pub fn inset_group_with_inset(
     let mut card = div()
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .rounded(theme::s(12.0))
         .bg(theme::bg_surface())
         .when(theme::is_light_theme(), |el| el.shadow_sm())
@@ -170,6 +171,7 @@ pub fn inset_group_with_inset(
     let mut wrap = div()
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(theme::s(6.0));
