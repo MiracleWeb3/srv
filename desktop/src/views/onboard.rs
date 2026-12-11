@@ -1,6 +1,5 @@
 use gpui::{
-    div, prelude::*, Animation, AnimationExt, AnyElement, Context, Entity, MouseButton,
-    SharedString, Window,
+    div, prelude::*, Animation, AnyElement, Context, Entity, MouseButton, SharedString, Window,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -10,6 +9,7 @@ use crate::icons;
 use crate::theme;
 use crate::views::text_input::TextInput;
 use crate::views::tooltip;
+use crate::views::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardTab {
@@ -223,11 +223,12 @@ pub fn render_onboard_modal(
         .justify_center()
         .items_center()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
             if !is_running {
                 close_bg(window, cx);
             }
         })
-        .child(
+        .child(ui::maybe_animate(
             div()
                 .w(theme::s(560.0))
                 .max_h(theme::s(600.0))
@@ -277,11 +278,16 @@ pub fn render_onboard_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .tab_index(0)
+                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                 .hover(|s| s.bg(theme::bg_elevated()))
                                 .active(|s| s.opacity(0.75))
                                 .tooltip(tooltip::tip("Close", Some("Esc")))
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| close_btn(w, cx))
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    close_btn(w, cx);
+                                })
                                 .child(icons::icon(icons::CLOSE, 14.0, theme::ink_primary())),
                         ),
                 )
@@ -375,6 +381,8 @@ pub fn render_onboard_modal(
                                             .bg(theme::bg_rail())
                                             .border_1()
                                             .border_color(theme::border_subtle())
+                                            .tab_index(0)
+                                            .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                             .hover(|s| {
                                                 s.bg(theme::bg_elevated())
                                                     .border_color(theme::border_strong())
@@ -384,7 +392,7 @@ pub fn render_onboard_modal(
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 adv_cell.set(!adv_cell.get());
                                                 adv_ws.update(cx, |_, cx| cx.notify());
@@ -467,6 +475,10 @@ pub fn render_onboard_modal(
                                                             } else {
                                                                 theme::border_strong()
                                                             })
+                                                            .tab_index(0)
+                                                            .focus(|s| {
+                                                                s.shadow(ui::focus_ring_shadow())
+                                                            })
                                                             .hover(|s| {
                                                                 if active {
                                                                     s.bg(theme::bg_list_active())
@@ -483,13 +495,10 @@ pub fn render_onboard_modal(
                                                                 theme::ink_primary()
                                                             })
                                                             .cursor_pointer()
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, w, cx| {
-                                                                    cx.stop_propagation();
-                                                                    cb(m_str.clone(), w, cx);
-                                                                },
-                                                            )
+                                                            .on_click(move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb(m_str.clone(), w, cx);
+                                                            })
                                                             .child(m)
                                                     }),
                                                 ))
@@ -586,10 +595,12 @@ pub fn render_onboard_modal(
                                 })
                                 .when(is_running, |el| el.opacity(0.65))
                                 .when(!is_running, |el| {
-                                    el.hover(|s| s.bg(theme::btn_primary_hover()))
+                                    el.tab_index(0)
+                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                        .hover(|s| s.bg(theme::btn_primary_hover()))
                                         .active(|s| s.opacity(0.75))
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        .on_click(move |_, w, cx| {
                                             cx.stop_propagation();
                                             on_start(w, cx);
                                         })
@@ -613,13 +624,11 @@ pub fn render_onboard_modal(
                                     "Connect & Install"
                                 }),
                         ),
-                )
-                .with_animation(
-                    "onboard-enter",
-                    Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_cubic),
-                    |el, delta| el.opacity(0.25 + 0.75 * delta),
                 ),
-        )
+            "onboard-enter",
+            Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_cubic),
+            |el, delta| el.opacity(0.25 + 0.75 * delta),
+        ))
         .into_any_element()
 }
 
@@ -647,6 +656,8 @@ fn segmented_tab(
         } else {
             gpui::rgba(0x00000000)
         })
+        .tab_index(0)
+        .focus(|s| s.shadow(ui::focus_ring_shadow()))
         .hover(move |s| {
             if active {
                 s.bg(theme::bg_elevated())
@@ -660,7 +671,7 @@ fn segmented_tab(
         .justify_center()
         .gap(theme::s(6.0))
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+        .on_click(move |_, w, cx| {
             cx.stop_propagation();
             on_click(w, cx);
         })

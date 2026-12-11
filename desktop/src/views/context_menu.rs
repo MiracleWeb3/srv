@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::icons;
 use crate::theme;
+use crate::views::tooltip;
 
 #[derive(Clone)]
 pub enum ContextEntry {
@@ -118,6 +119,122 @@ pub fn render_context_menu(
     let close_r = on_close.clone();
     let seq = state.anim_seq;
 
+    let card = div()
+        .id("ctx-menu-card")
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(menu_w))
+        .py(theme::s(4.0))
+        .px(theme::s(4.0))
+        .rounded(theme::s(8.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_widget())
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .children(state.items.iter().enumerate().map(|(idx, entry)| match entry {
+            ContextEntry::Divider => div()
+                .my(theme::s(3.0))
+                .mx(theme::s(6.0))
+                .h(px(1.0))
+                .bg(theme::border_subtle())
+                .into_any_element(),
+            ContextEntry::Item {
+                icon,
+                label,
+                shortcut,
+                danger,
+                on_select,
+            } => {
+                let cb = on_select.clone();
+                let cls = on_close.clone();
+                let is_danger = *danger;
+                let ic = *icon;
+                let lbl = label.clone();
+                let sc = *shortcut;
+                div()
+                    .id(SharedString::from(format!("ctx-item-{seq}-{idx}")))
+                    .h(theme::s(26.0))
+                    .px(theme::s(8.0))
+                    .rounded(theme::s(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if is_danger {
+                            s.bg(theme::danger_tint()).text_color(theme::danger())
+                        } else {
+                            s.bg(theme::bg_list_active()).text_color(theme::ink_bright())
+                        }
+                    })
+                    .active(|s| s.opacity(0.78))
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        cls(w, cx);
+                        cb(w, cx);
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(8.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(icons::icon(
+                                ic,
+                                13.0,
+                                if is_danger {
+                                    theme::danger()
+                                } else {
+                                    theme::ink_secondary()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_size(theme::st(12.0))
+                                    .text_color(if is_danger {
+                                        theme::danger()
+                                    } else {
+                                        theme::ink_primary()
+                                    })
+                                    .child(SharedString::from(lbl)),
+                            ),
+                    )
+                    .when_some(sc, |el, keys| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(11.0))
+                                .text_color(theme::ink_muted())
+                                .child(SharedString::from(tooltip::format_shortcut(keys))),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }));
+
+    let animated_card: AnyElement = if theme::reduced_motion() {
+        card.into_any_element()
+    } else {
+        card.with_animation(
+            SharedString::from(format!("ctx-pop-{seq}")),
+            Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_quart),
+            |el, d| el.opacity(0.2 + 0.8 * d),
+        )
+        .into_any_element()
+    };
+
     div()
         .id("ctx-menu-backdrop")
         .absolute()
@@ -130,117 +247,7 @@ pub fn render_context_menu(
             cx.stop_propagation();
             close_r(w, cx);
         })
-        .child(
-            div()
-                .id("ctx-menu-card")
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(menu_w))
-                .py(theme::s(4.0))
-                .px(theme::s(4.0))
-                .rounded(theme::s(8.0))
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border_widget())
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .children(state.items.iter().enumerate().map(|(idx, entry)| match entry {
-                    ContextEntry::Divider => div()
-                        .my(theme::s(3.0))
-                        .mx(theme::s(6.0))
-                        .h(px(1.0))
-                        .bg(theme::border_subtle())
-                        .into_any_element(),
-                    ContextEntry::Item {
-                        icon,
-                        label,
-                        shortcut,
-                        danger,
-                        on_select,
-                    } => {
-                        let cb = on_select.clone();
-                        let cls = on_close.clone();
-                        let is_danger = *danger;
-                        let ic = *icon;
-                        let lbl = label.clone();
-                        let sc = *shortcut;
-                        div()
-                            .id(SharedString::from(format!("ctx-item-{seq}-{idx}")))
-                            .h(theme::s(26.0))
-                            .px(theme::s(8.0))
-                            .rounded(theme::s(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(theme::s(8.0))
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                if is_danger {
-                                    s.bg(theme::danger_tint()).text_color(theme::danger())
-                                } else {
-                                    s.bg(theme::bg_list_active()).text_color(theme::ink_bright())
-                                }
-                            })
-                            .active(|s| s.opacity(0.78))
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cx.stop_propagation();
-                                cls(w, cx);
-                                cb(w, cx);
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme::s(8.0))
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(icons::icon(
-                                        ic,
-                                        13.0,
-                                        if is_danger {
-                                            theme::danger()
-                                        } else {
-                                            theme::ink_secondary()
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_size(theme::st(12.0))
-                                            .text_color(if is_danger {
-                                                theme::danger()
-                                            } else {
-                                                theme::ink_primary()
-                                            })
-                                            .child(SharedString::from(lbl)),
-                                    ),
-                            )
-                            .when_some(sc, |el, keys| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .font_family(theme::mono_font_family())
-                                        .text_size(theme::st(10.5))
-                                        .text_color(theme::ink_muted())
-                                        .child(keys),
-                                )
-                            })
-                            .into_any_element()
-                    }
-                }))
-                .with_animation(
-                    SharedString::from(format!("ctx-pop-{seq}")),
-                    Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_quart),
-                    |el, d| el.opacity(0.2 + 0.8 * d),
-                ),
-        )
+        .child(animated_card)
         .into_any_element()
 }
 

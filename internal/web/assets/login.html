@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0D0F12">
+<meta name="theme-color" content="#000000">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="icon" href="icon.svg">
@@ -17,14 +17,18 @@
 <body class="login">
 <main class="login-box">
   <div class="login-brand">
-    <img src="icon.svg" width="40" height="40" alt="">
-    <h1>Sign in to SRV</h1>
+    <div class="login-mark"><img src="icon.svg" width="44" height="44" alt=""></div>
+    <div class="login-brand-copy">
+      <h1>Sign in to SRV</h1>
+      <p>Remote agent &amp; terminal workspace</p>
+    </div>
   </div>
   <form id="login">
     <label for="key">Access key</label>
     <div class="login-field">
       <input id="key" type="password" required autocomplete="current-password" aria-describedby="key-hint message" placeholder="Paste access key">
-      <button id="toggle-key" type="button" class="secondary pw-toggle" aria-label="Show access key" aria-pressed="false">Show</button>
+      <button id="paste-key" type="button" class="login-inline-btn" aria-label="Paste access key from clipboard" hidden>Paste</button>
+      <button id="toggle-key" type="button" class="login-inline-btn" aria-label="Show access key" aria-pressed="false">Show</button>
     </div>
     <p id="key-hint" class="login-hint">Paste the access key from <code>srv pair</code> or your server administrator.</p>
     <p id="message" role="alert" aria-live="polite"></p>

@@ -48,7 +48,7 @@ function enqueue(session, text) {
 
 function showQueue() {
   const rows = queued().map(item => button(item.text, () => copyText(item.text)));
-  pane('Queued Messages · tap to copy', rows);
+  pane('Queued Messages', rows, 'queue');
 }
 
 async function drainQueue() {

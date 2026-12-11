@@ -1,8 +1,8 @@
 use gpui::{
     div, prelude::*, px, relative, size, Animation, AnimationExt, AnyElement, AnyWindowHandle, App,
     Bounds, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, Pixels, Point, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions,
+    MouseButton, Pixels, Point, SharedString, Subscription, Window, WindowAppearance,
+    WindowBounds, WindowControlArea, WindowHandle, WindowOptions,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -43,11 +43,14 @@ use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
 use crate::views::notification_overlay::{self, NotificationOverlay, ToastCardData, ToastTone};
 use crate::views::onboard::{self, OnboardState, OnboardTab};
 use crate::views::palette::{self, PaletteAction, PaletteItem, PaletteState};
-use crate::views::settings_view::{self, SettingsAction, SettingsTab};
+use crate::views::settings_view::{
+    self, SettingsAction, SettingsTab, SettingsUiState, SettingsWindow,
+};
 use crate::views::sidebar::{self, SidebarAction, SidebarProps, SidebarSection};
 use crate::views::terminal_pane::TerminalPane;
 use crate::views::text_input::TextInput;
 use crate::views::tooltip;
+use crate::views::ui::{self, ButtonStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -634,8 +637,19 @@ enum ConfirmAction {
     RestartForUpdate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveBlockingModal {
+    Shortcuts,
+    FilePrompt,
+    Rename,
+    NewSession,
+    Access,
+    Invite,
+    Onboard,
+}
+
 #[derive(Clone)]
-struct ConfirmModal {
+pub(crate) struct ConfirmModal {
     title: String,
     detail: String,
     confirm_label: &'static str,
@@ -650,7 +664,7 @@ pub struct Workspace {
     rt: Arc<Runtime>,
     clients: HashMap<String, NodeClient>,
     event_stops: HashMap<String, mpsc::UnboundedSender<()>>,
-    active_server: String,
+    pub(crate) active_server: String,
     online_map: HashMap<String, bool>,
     catalog_by_server: HashMap<String, CatalogResponse>,
     sessions_by_server: HashMap<String, Vec<SessionInfo>>,
@@ -670,20 +684,24 @@ pub struct Workspace {
     next_split_id: u64,
     pending_split: Option<PendingSplit>,
     split_drag_active: bool,
-    settings: DesktopSettings,
+    pub(crate) settings: DesktopSettings,
     settings_path: PathBuf,
-    settings_tab: SettingsTab,
+    pub(crate) settings_tab: SettingsTab,
     settings_tab_anim_seq: u64,
     settings_tab_dir: i8,
-    settings_download_input: Entity<TextInput>,
-    settings_mirror_input: Entity<TextInput>,
+    pub(crate) settings_download_input: Entity<TextInput>,
+    pub(crate) settings_mirror_input: Entity<TextInput>,
+    settings_ui_state: SettingsUiState,
+    settings_window: Option<WindowHandle<SettingsWindow>>,
+    settings_window_focus: Option<FocusHandle>,
+    settings_window_opening: bool,
     transfers: Vec<TransferItem>,
     next_transfer_id: u64,
     transfer_tx: mpsc::UnboundedSender<TransferUpdate>,
     transfers_open: bool,
     transfers_anim_seq: u64,
     pending_open_transfers: HashSet<u64>,
-    update_status: UpdateStatus,
+    pub(crate) update_status: UpdateStatus,
     update_cancel: Option<Arc<AtomicBool>>,
     update_auto_restart: bool,
     update_restart_countdown: Option<u8>,
@@ -720,6 +738,7 @@ pub struct Workspace {
     access_toast: Option<String>,
     main_window: AnyWindowHandle,
     code_window: Option<WindowHandle<CodeWindow>>,
+    code_window_focus: Option<FocusHandle>,
     code_window_opening: bool,
     browser_window: Option<WindowHandle<BrowserWindow>>,
     browser_window_opening: bool,
@@ -731,15 +750,24 @@ pub struct Workspace {
     session_hover: theme::HoverCrossfade<String>,
     file_hover: theme::HoverCrossfade<String>,
     tab_hover: theme::HoverCrossfade<(usize, usize)>,
-    settings_tab_hover: theme::HoverCrossfade<SettingsTab>,
+    pub(crate) settings_tab_hover: theme::HoverCrossfade<SettingsTab>,
 
     new_session_modal: NewSessionModal,
     rename_modal: RenameModal,
-    confirm_modal: Option<ConfirmModal>,
-    confirm_modal_window: Option<AnyWindowHandle>,
+    pub(crate) confirm_modal: Option<ConfirmModal>,
+    pub(crate) confirm_modal_window: Option<AnyWindowHandle>,
+    confirm_modal_focus_touched: bool,
+    confirm_cancel_focus: FocusHandle,
+    confirm_secondary_focus: FocusHandle,
+    confirm_primary_focus: FocusHandle,
+    modal_trap_focus: FocusHandle,
     shortcuts_modal: bool,
     arcade_view: Option<Entity<ArcadeView>>,
     root_focus: FocusHandle,
+    last_menu_fullscreen: bool,
+    _appearance_sub: Subscription,
+    _activation_sub: Subscription,
+    _focus_lost_sub: Subscription,
 }
 
 impl Workspace {
@@ -833,8 +861,8 @@ impl Workspace {
             session_id: String::new(),
             input: cx.new(|cx| {
                 TextInput::new("Session name...", cx)
-                    .on_submit(move |_, _, cx| {
-                        ws_ren.update(cx, |ws, cx| ws.submit_rename(cx));
+                    .on_submit(move |_, w, cx| {
+                        ws_ren.update(cx, |ws, cx| ws.submit_rename(w, cx));
                     })
                     .on_escape(move |w, cx| {
                         ws_ren_esc.update(cx, |ws, cx| {
@@ -918,7 +946,52 @@ impl Workspace {
         let root_focus = cx.focus_handle();
         let settings_path = settings::default_path();
         let desktop_settings = settings::load_or_default(&settings_path);
+        theme::set_system_appearance(window.appearance());
         theme::apply_settings(&desktop_settings);
+        let settings_ui_state = SettingsUiState::for_settings(&desktop_settings);
+        let ws_app = cx.entity().downgrade();
+        let _appearance_sub = window.observe_window_appearance(move |window, cx| {
+            let appearance = window.appearance();
+            if let Some(ent) = ws_app.upgrade() {
+                ent.update(cx, |ws, cx| ws.on_system_appearance_changed(appearance, cx));
+            }
+        });
+        let _activation_sub = cx.observe_window_activation(window, |_, window, cx| {
+            let win_handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                let prev_rt = theme::reduced_transparency();
+                cx.background_executor()
+                    .spawn(async {
+                        theme::refresh_os_accessibility();
+                    })
+                    .await;
+                let bg_changed = theme::reduced_transparency() != prev_rt;
+                let bg = theme::preferred_window_background();
+                if bg_changed {
+                    let _ = win_handle.update(cx, |_, w, _| w.set_background_appearance(bg));
+                }
+                let _ = this.update(cx, |ws, cx| {
+                    if bg_changed {
+                        ws.sync_secondary_window_backgrounds(bg, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+        });
+        let _focus_lost_sub = cx.on_focus_lost(window, |ws, window, cx| {
+            if ws.confirm_modal_in_window(window) {
+                ws.root_focus.focus(window);
+            } else if ws.active_non_confirm_modal().is_some() {
+                ws.modal_trap_focus.focus(window);
+            } else if ws.palette.open {
+                ws.palette.input.read(cx).focus_handle.focus(window);
+            } else {
+                ws.restore_focus(window, cx);
+            }
+        });
+        let last_menu_fullscreen = window.is_fullscreen();
 
         let ws_dl_sub = cx.entity().clone();
         let ws_dl_esc = cx.entity().clone();
@@ -933,7 +1006,7 @@ impl Workspace {
                 })
                 .on_escape(move |w, cx| {
                     ws_dl_esc.update(cx, |ws, cx| {
-                        ws.root_focus.focus(w);
+                        ws.restore_focus(w, cx);
                         cx.notify();
                     });
                 });
@@ -954,7 +1027,7 @@ impl Workspace {
                 })
                 .on_escape(move |w, cx| {
                     ws_mir_esc.update(cx, |ws, cx| {
-                        ws.root_focus.focus(w);
+                        ws.restore_focus(w, cx);
                         cx.notify();
                     });
                 });
@@ -1001,6 +1074,10 @@ impl Workspace {
             settings_tab_dir: 1,
             settings_download_input,
             settings_mirror_input,
+            settings_ui_state,
+            settings_window: None,
+            settings_window_focus: None,
+            settings_window_opening: false,
             transfers: Vec::new(),
             next_transfer_id: 1,
             transfer_tx,
@@ -1040,6 +1117,7 @@ impl Workspace {
             access_toast: None,
             main_window: window.window_handle(),
             code_window: None,
+            code_window_focus: None,
             code_window_opening: false,
             browser_window: None,
             browser_window_opening: false,
@@ -1056,9 +1134,18 @@ impl Workspace {
             rename_modal,
             confirm_modal: None,
             confirm_modal_window: None,
+            confirm_modal_focus_touched: false,
+            confirm_cancel_focus: cx.focus_handle().tab_stop(true),
+            confirm_secondary_focus: cx.focus_handle().tab_stop(true),
+            confirm_primary_focus: cx.focus_handle().tab_stop(true),
+            modal_trap_focus: cx.focus_handle(),
             shortcuts_modal: false,
             arcade_view: None,
             root_focus,
+            last_menu_fullscreen,
+            _appearance_sub,
+            _activation_sub,
+            _focus_lost_sub,
         };
 
         cx.spawn(async move |this, cx| {
@@ -1149,16 +1236,478 @@ impl Workspace {
         }
         let ws_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let code_win = ws_close.upgrade().and_then(|ent| {
-                ent.update(cx, |ws, _| ws.code_window.take())
-            });
-            if let Some(handle) = code_win {
-                let _ = handle.update(cx, |_, w, _| w.remove_window());
+            if let Some(ent) = ws_close.upgrade() {
+                ent.update(cx, |ws, cx| ws.close_child_windows(cx));
             }
             true
         });
         ws.root_focus.focus(window);
         ws
+    }
+
+    pub(crate) fn on_system_appearance_changed(
+        &mut self,
+        appearance: WindowAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        if !theme::set_system_appearance(appearance) {
+            return;
+        }
+        self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+        for group in &self.groups {
+            for tab in &group.tabs {
+                tab.apply_settings(&self.settings, true, cx);
+            }
+        }
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings_window(
+        &mut self,
+        tab: Option<SettingsTab>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = tab {
+            self.settings_tab = t;
+        } else if self.settings_tab == SettingsTab::All {
+            self.settings_tab = SettingsTab::Appearance;
+        }
+        if let Some(handle) = self.settings_window {
+            let focus_res = cx.spawn(async move |_, cx| {
+                let _ = cx.update(|cx| {
+                    let _ = handle.update(cx, |sw, window, _| {
+                        window.activate_window();
+                        sw.focus_window(window);
+                    });
+                });
+            });
+            focus_res.detach();
+            cx.notify();
+            return;
+        }
+        if self.settings_window_opening {
+            return;
+        }
+        self.settings_window_opening = true;
+        let ws_ent = cx.entity().clone();
+        let ws_close = cx.entity().downgrade();
+        let initial_title = self.settings_tab.normalized().label().to_string();
+        cx.spawn(async move |this, cx| {
+            let _ = cx.update(|cx| {
+                let bounds = Bounds::centered(None, size(px(760.0), px(580.0)), cx);
+                let opened = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: Some(crate::window_titlebar_options(initial_title)),
+                        window_background: theme::preferred_window_background(),
+                        is_minimizable: false,
+                        is_resizable: true,
+                        window_min_size: Some(size(px(640.0), px(440.0))),
+                        app_id: Some("srv-desktop".into()),
+                        focus: true,
+                        show: true,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let ws_c = ws_close.clone();
+                        window.on_window_should_close(cx, move |_, cx| {
+                            if let Some(ent) = ws_c.upgrade() {
+                                ent.update(cx, |ws, cx| ws.on_settings_window_closed(cx));
+                            }
+                            true
+                        });
+                        cx.new(|cx| SettingsWindow::new(ws_ent, window, cx))
+                    },
+                );
+                if let Ok(handle) = opened {
+                    crate::window_icon::apply();
+                    if let Some(ent) = this.upgrade() {
+                        ent.update(cx, |ws, cx| {
+                            ws.settings_window_opening = false;
+                            ws.settings_window = Some(handle);
+                            cx.notify();
+                        });
+                    }
+                } else if let Some(ent) = this.upgrade() {
+                    ent.update(cx, |ws, cx| {
+                        ws.settings_window_opening = false;
+                        // Graceful single-sidebar fallback if OS refuses a second window.
+                        ws.set_view_mode(ViewMode::Settings, None, cx);
+                    });
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn set_settings_window_focus(&mut self, handle: Option<FocusHandle>) {
+        self.settings_window_focus = handle;
+    }
+
+    pub(crate) fn on_settings_window_closed(&mut self, cx: &mut Context<Self>) {
+        let closed_win = self.settings_window.take().map(Into::into);
+        self.settings_window_opening = false;
+        self.settings_window_focus = None;
+        if closed_win.is_some() && self.confirm_modal_window == closed_win {
+            self.confirm_modal = None;
+            self.confirm_modal_window = None;
+        }
+        crate::trim_process_memory();
+        cx.notify();
+    }
+
+    fn close_settings_window_if_open(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(handle) = self.settings_window.take() {
+            let closed_win: AnyWindowHandle = handle.into();
+            self.settings_window_opening = false;
+            self.settings_window_focus = None;
+            if self.confirm_modal_window == Some(closed_win) {
+                self.confirm_modal = None;
+                self.confirm_modal_window = None;
+            }
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+            crate::trim_process_memory();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
+        self.check_for_updates(true, cx);
+    }
+
+    pub(crate) fn menu_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay(window) {
+            return;
+        }
+        self.open_new_session_modal(window, cx);
+    }
+
+    pub(crate) fn menu_open_onboard(
+        &mut self,
+        tab: OnboardTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_blocking_overlay(window) {
+            return;
+        }
+        self.open_onboard_modal(tab, window, cx);
+    }
+
+    pub(crate) fn menu_close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay(window) {
+            return;
+        }
+        self.close_focused_tab(window, cx);
+    }
+
+    pub(crate) fn menu_toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay(window) {
+            return;
+        }
+        self.toggle_sidebar(cx);
+    }
+
+    pub(crate) fn menu_open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay(window)
+            && !(self.palette.open && !self.confirm_modal_in_window(window))
+        {
+            return;
+        }
+        self.open_palette(window, cx);
+    }
+
+    pub(crate) fn menu_toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay(window) {
+            return;
+        }
+        self.toggle_split(cx);
+    }
+
+    pub(crate) fn menu_toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay(window) {
+            return;
+        }
+        self.toggle_browser_window(cx);
+    }
+
+    pub(crate) fn is_sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    pub(crate) fn sync_native_menu_fullscreen(&mut self, is_fullscreen: bool, cx: &mut Context<Self>) {
+        if self.last_menu_fullscreen != is_fullscreen {
+            self.last_menu_fullscreen = is_fullscreen;
+            crate::update_native_menus(self.sidebar_open, is_fullscreen, cx);
+        }
+    }
+
+    fn sync_secondary_window_backgrounds(
+        &self,
+        bg: gpui::WindowBackgroundAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(h) = self.settings_window {
+            let _ = h.update(cx, |_, w, _| w.set_background_appearance(bg));
+        }
+        if let Some(h) = self.code_window {
+            let _ = h.update(cx, |_, w, _| w.set_background_appearance(bg));
+        }
+        if let Some(h) = self.browser_window {
+            let _ = h.update(cx, |_, w, _| w.set_background_appearance(bg));
+        }
+    }
+
+    pub(crate) fn confirm_modal_focus_handles(&self) -> (&FocusHandle, &FocusHandle, &FocusHandle) {
+        (
+            &self.confirm_cancel_focus,
+            &self.confirm_secondary_focus,
+            &self.confirm_primary_focus,
+        )
+    }
+
+    fn active_non_confirm_modal(&self) -> Option<ActiveBlockingModal> {
+        active_non_confirm_modal_from_flags(
+            self.shortcuts_modal,
+            self.file_prompt_modal.open,
+            self.rename_modal.open,
+            self.new_session_modal.open,
+            self.access_modal.open,
+            self.invite_modal.is_some(),
+            self.onboard.open,
+        )
+    }
+
+    fn wrap_modal_focus_trap(&self, modal: AnyElement) -> AnyElement {
+        div()
+            .id("active-modal-focus-trap")
+            .absolute()
+            .inset_0()
+            .track_focus(&self.modal_trap_focus)
+            .child(modal)
+            .into_any_element()
+    }
+
+    /// Strict keyboard focus trap cycling exclusively among tab stops inside the active
+    /// non-confirm blocking modal so Tab / Shift+Tab never leaks to background controls.
+    fn cycle_active_modal_focus(&self, reverse: bool, window: &mut Window, cx: &App) {
+        let trap = &self.modal_trap_focus;
+        step_trapped_focus(
+            window,
+            reverse,
+            4096,
+            |w| w.focused(cx),
+            |w| trap.contains_focused(w, cx) && !trap.is_focused(w),
+            |w| trap.focus(w),
+            |w, rev| {
+                if rev {
+                    w.focus_prev();
+                } else {
+                    w.focus_next();
+                }
+            },
+        );
+    }
+
+    /// Strict keyboard focus trap cycling exclusively among active confirm modal buttons
+    /// (Cancel -> [Secondary] -> Primary) so Tab never escapes into the occluded background window.
+    pub(crate) fn cycle_confirm_modal_focus(&mut self, reverse: bool, window: &mut Window) {
+        let Some(modal) = &self.confirm_modal else {
+            return;
+        };
+        let mut handles: Vec<&FocusHandle> = vec![&self.confirm_cancel_focus];
+        if modal.secondary_label.is_some() {
+            handles.push(&self.confirm_secondary_focus);
+        }
+        handles.push(&self.confirm_primary_focus);
+        let cur = handles.iter().position(|h| h.is_focused(window));
+        let next = next_modal_focus_index(cur, handles.len(), reverse);
+        handles[next].focus(window);
+        self.confirm_modal_focus_touched = true;
+    }
+
+    fn close_child_windows(&mut self, cx: &mut Context<Self>) {
+        let code_win = self.code_window.take();
+        let settings_win = self.settings_window.take();
+        let browser_win = self.browser_window.take();
+        let overlay_win = self.overlay_window.take();
+        self.code_window_opening = false;
+        self.code_window_focus = None;
+        self.settings_window_opening = false;
+        self.settings_window_focus = None;
+        self.browser_window_opening = false;
+        if let Some(handle) = code_win {
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        }
+        if let Some(handle) = settings_win {
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        }
+        if let Some(handle) = browser_win {
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        }
+        if let Some(handle) = overlay_win {
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        }
+    }
+
+    pub(crate) fn menu_close_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_child_windows(cx);
+        window.remove_window();
+    }
+
+    pub(crate) fn menu_close_window_secondary(
+        &mut self,
+        secondary_window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = secondary_window.window_handle();
+        if self
+            .settings_window
+            .is_some_and(|h| AnyWindowHandle::from(h) == active)
+        {
+            self.on_settings_window_closed(cx);
+            secondary_window.remove_window();
+            return;
+        }
+        if let Some(handle) = self.code_window {
+            if AnyWindowHandle::from(handle) == active {
+                let dock_tabs = !self.settings.open_files_in_window;
+                self.on_code_window_closed(dock_tabs, cx);
+                secondary_window.remove_window();
+                return;
+            }
+        }
+        if let Some(handle) = self.browser_window {
+            if AnyWindowHandle::from(handle) == active {
+                self.browser_window = None;
+                self.browser_window_opening = false;
+                secondary_window.remove_window();
+                cx.notify();
+                return;
+            }
+        }
+        secondary_window.remove_window();
+    }
+
+    pub(crate) fn menu_close_active_secondary(
+        &mut self,
+        secondary_window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirm_modal_in_window(secondary_window) {
+            return;
+        }
+        let active = secondary_window.window_handle();
+        if self
+            .settings_window
+            .is_some_and(|h| AnyWindowHandle::from(h) == active)
+        {
+            self.on_settings_window_closed(cx);
+            secondary_window.remove_window();
+            return;
+        }
+        if let Some(handle) = self.code_window {
+            if AnyWindowHandle::from(handle) == active {
+                let slot = self.group_slot(GroupRole::Code);
+                if let Some(idx) = self.groups[slot].active_idx {
+                    self.close_tab(slot, idx, Some(secondary_window), cx);
+                } else {
+                    self.on_code_window_closed(false, cx);
+                    secondary_window.remove_window();
+                }
+                return;
+            }
+        }
+        if let Some(handle) = self.browser_window {
+            if AnyWindowHandle::from(handle) == active {
+                self.browser_window = None;
+                self.browser_window_opening = false;
+                secondary_window.remove_window();
+                cx.notify();
+                return;
+            }
+        }
+        secondary_window.remove_window();
+    }
+
+    pub(crate) fn menu_toggle_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay(window) {
+            return;
+        }
+        self.toggle_composer(window, cx);
+    }
+
+    pub(crate) fn menu_show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_modal_in_window(window) {
+            return;
+        }
+        self.shortcuts_modal = !self.shortcuts_modal;
+        if self.shortcuts_modal {
+            self.modal_trap_focus.focus(window);
+        } else {
+            self.restore_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn menu_open_releases(&mut self, cx: &mut Context<Self>) {
+        cx.open_url(updater::RELEASE_PAGE_URL);
+    }
+
+    pub(crate) fn menu_toggle_view_mode(
+        &mut self,
+        target: ViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_blocking_overlay(window) {
+            return;
+        }
+        if self.view_mode == target {
+            self.set_view_mode(ViewMode::Terminal, Some(window), cx);
+        } else {
+            if target == ViewMode::Access {
+                self.access_server = self.active_server.clone();
+                self.refresh_grants(self.access_server.clone(), cx);
+            }
+            self.set_view_mode(target, Some(window), cx);
+        }
+    }
+
+    fn is_active_server_offline(&self) -> bool {
+        self.config
+            .server_by_host(&self.active_server)
+            .is_some_and(|s| s.is_node() && !self.online_map.get(&s.host).copied().unwrap_or(false))
+    }
+
+    fn reconnect_server(&mut self, host: &str, cx: &mut Context<Self>) {
+        let Some(srv) = self.config.server_by_host(host).cloned() else {
+            return;
+        };
+        if !srv.is_node() {
+            return;
+        }
+        if let Some(stop_tx) = self.event_stops.remove(host) {
+            let _ = stop_tx.send(());
+        }
+        self.online_map.remove(host);
+        self.stats_by_server.remove(host);
+        if !self.connect_node(&srv, cx) {
+            self.online_map.insert(host.to_string(), false);
+        } else if self.settings.show_files_in_explorer && self.active_server == srv.host {
+            let dir = if self.file_tree.root_path.is_empty() {
+                srv.default_dir()
+            } else {
+                self.file_tree.root_path.clone()
+            };
+            self.load_tree_root(&srv.host, &dir, cx);
+        }
+        cx.notify();
     }
 
     fn connect_all_nodes(&mut self, cx: &mut Context<Self>) {
@@ -1172,183 +1721,190 @@ impl Workspace {
             if !srv.is_node() {
                 continue;
             }
-            let Ok(client) = NodeClient::new(&srv) else {
-                continue;
-            };
-            let host = srv.host.clone();
-            self.clients.insert(host.clone(), client.clone());
+            let _ = self.connect_node(&srv, cx);
+        }
+    }
 
-            // Fetch initial catalog & system stats.
-            let cat_client = client.clone();
-            let cat_host = host.clone();
-            let (cat_tx, cat_rx) = tokio::sync::oneshot::channel();
-            self.rt.spawn(async move {
-                let cat = cat_client.catalog().await.ok();
-                let stats = cat_client.system_stats().await.ok();
-                let _ = cat_tx.send((cat, stats));
-            });
-            cx.spawn(async move |this, cx| {
-                if let Ok((cat, stats)) = cat_rx.await {
-                    let _ = this.update(cx, |ws, cx| {
-                        if let Some(c) = cat {
-                            ws.catalog_by_server.insert(cat_host.clone(), c);
-                            ws.probe_agents_if_needed(&cat_host, cx);
+    /// Connects a single node server (catalog, stats, and full `/api/events` stream with
+    /// notifications, vanished-tab cleanup, closing filter, and auto-open support).
+    fn connect_node(&mut self, srv: &Server, cx: &mut Context<Self>) -> bool {
+        let Ok(client) = NodeClient::new(srv) else {
+            return false;
+        };
+        let host = srv.host.clone();
+        self.clients.insert(host.clone(), client.clone());
+
+        // Fetch initial catalog & system stats.
+        let cat_client = client.clone();
+        let cat_host = host.clone();
+        let (cat_tx, cat_rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let cat = cat_client.catalog().await.ok();
+            let stats = cat_client.system_stats().await.ok();
+            let _ = cat_tx.send((cat, stats));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((cat, stats)) = cat_rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    if let Some(c) = cat {
+                        ws.catalog_by_server.insert(cat_host.clone(), c);
+                        ws.probe_agents_if_needed(&cat_host, cx);
+                    }
+                    if let Some(st) = stats {
+                        ws.stats_by_server.insert(cat_host.clone(), st);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        // Subscribe to live `/api/events` WebSocket stream.
+        let (stop_tx, mut ev_rx) = client.spawn_events_stream(self.rt.handle());
+        self.event_stops.insert(host.clone(), stop_tx);
+        let ev_host = host;
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = ev_rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    match ev {
+                        NodeEvent::Connected => {
+                            ws.online_map.insert(ev_host.clone(), true);
                         }
-                        if let Some(st) = stats {
-                            ws.stats_by_server.insert(cat_host.clone(), st);
+                        NodeEvent::Disconnected(_) => {
+                            ws.online_map.insert(ev_host.clone(), false);
                         }
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
+                        NodeEvent::Sessions(list) => {
+                            let was_online = ws.online_map.insert(ev_host.clone(), true);
 
-            // Subscribe to live `/api/events` WebSocket stream.
-            let (stop_tx, mut ev_rx) = client.spawn_events_stream(self.rt.handle());
-            self.event_stops.insert(host.clone(), stop_tx);
-            let ev_host = host.clone();
-            cx.spawn(async move |this, cx| {
-                while let Some(ev) = ev_rx.recv().await {
-                    let alive = this.update(cx, |ws, cx| {
-                        match ev {
-                            NodeEvent::Connected => {
-                                ws.online_map.insert(ev_host.clone(), true);
+                            // Retire closing markers once the server confirms the session is gone
+                            // (or after 10s so a failed close never hides a live remote session forever).
+                            let live_ids: HashSet<String> =
+                                list.iter().map(|s| s.id.clone()).collect();
+                            let now_close = std::time::Instant::now();
+                            ws.closing_sessions.retain(|(h, sid), ts| {
+                                h != &ev_host
+                                    || (live_ids.contains(sid)
+                                        && now_close.duration_since(*ts)
+                                            < Duration::from_secs(10))
+                            });
+
+                            let list: Vec<SessionInfo> = list
+                                .into_iter()
+                                .filter(|s| {
+                                    !ws.closing_sessions
+                                        .contains_key(&(ev_host.clone(), s.id.clone()))
+                                })
+                                .collect();
+
+                            // Detect question/approval, exit, and work activity across all sessions.
+                            let notif_events = ws.session_notifier.update(
+                                &ev_host,
+                                &list,
+                                std::time::Instant::now(),
+                            );
+                            for nev in notif_events {
+                                ws.emit_session_notification(&nev, cx);
                             }
-                            NodeEvent::Disconnected(_) => {
-                                ws.online_map.insert(ev_host.clone(), false);
-                            }
-                            NodeEvent::Sessions(list) => {
-                                let was_online = ws.online_map.insert(ev_host.clone(), true);
 
-                                // Retire closing markers once the server confirms the session is gone
-                                // (or after 10s so a failed close never hides a live remote session forever).
-                                let live_ids: HashSet<String> =
-                                    list.iter().map(|s| s.id.clone()).collect();
-                                let now_close = std::time::Instant::now();
-                                ws.closing_sessions.retain(|(h, sid), ts| {
-                                    h != &ev_host
-                                        || (live_ids.contains(sid)
-                                            && now_close.duration_since(*ts)
-                                                < Duration::from_secs(10))
-                                });
-
-                                let list: Vec<SessionInfo> = list
-                                    .into_iter()
-                                    .filter(|s| {
-                                        !ws.closing_sessions
-                                            .contains_key(&(ev_host.clone(), s.id.clone()))
-                                    })
-                                    .collect();
-
-                                // Detect question/approval, exit, and work activity across all sessions.
-                                let notif_events = ws.session_notifier.update(
-                                    &ev_host,
-                                    &list,
-                                    std::time::Instant::now(),
-                                );
-                                for nev in notif_events {
-                                    ws.emit_session_notification(&nev, cx);
-                                }
-
-                                // Update metadata in open panes and remove tabs whose session closed on server.
-                                let mut vanished: Vec<String> = Vec::new();
-                                for group in &ws.groups {
-                                    for tab in &group.tabs {
-                                        if tab.server_host == ev_host {
-                                            if let (Some(sid), Some(pane)) =
-                                                (tab.session_id(), tab.terminal_pane())
+                            // Update metadata in open panes and remove tabs whose session closed on server.
+                            let mut vanished: Vec<String> = Vec::new();
+                            for group in &ws.groups {
+                                for tab in &group.tabs {
+                                    if tab.server_host == ev_host {
+                                        if let (Some(sid), Some(pane)) =
+                                            (tab.session_id(), tab.terminal_pane())
+                                        {
+                                            if let Some(updated) =
+                                                list.iter().find(|s| s.id == sid)
                                             {
-                                                if let Some(updated) =
-                                                    list.iter().find(|s| s.id == sid)
-                                                {
-                                                    let u = updated.clone();
-                                                    pane.update(cx, |p, cx| {
-                                                        p.seen_in_server_list = true;
-                                                        p.update_session_meta(u, cx);
-                                                    });
-                                                } else {
-                                                    let (seen, keep_open, age) = {
-                                                        let p = pane.read(cx);
-                                                        (
-                                                            p.seen_in_server_list,
-                                                            p.keep_open_on_exit,
-                                                            p.opened_at.elapsed(),
-                                                        )
-                                                    };
-                                                    if should_close_vanished_tab(
-                                                        was_online == Some(true),
-                                                        seen,
-                                                        keep_open,
-                                                        age,
-                                                    ) {
-                                                        vanished.push(sid.to_string());
-                                                    }
+                                                let u = updated.clone();
+                                                pane.update(cx, |p, cx| {
+                                                    p.seen_in_server_list = true;
+                                                    p.update_session_meta(u, cx);
+                                                });
+                                            } else {
+                                                let (seen, keep_open, age) = {
+                                                    let p = pane.read(cx);
+                                                    (
+                                                        p.seen_in_server_list,
+                                                        p.keep_open_on_exit,
+                                                        p.opened_at.elapsed(),
+                                                    )
+                                                };
+                                                if should_close_vanished_tab(
+                                                    was_online == Some(true),
+                                                    seen,
+                                                    keep_open,
+                                                    age,
+                                                ) {
+                                                    vanished.push(sid.to_string());
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                for sid in vanished {
-                                    ws.close_tabs_for_remote_exit(&ev_host, &sid, cx);
-                                }
+                            }
+                            for sid in vanished {
+                                ws.close_tabs_for_remote_exit(&ev_host, &sid, cx);
+                            }
 
-                                // Skip full Workspace re-render if nothing visible in sidebar/tabs changed
-                                // (ignores rapidly changing `updated` timestamps and `preview` lines).
-                                let visible_changed = was_online != Some(true)
-                                    || ws
-                                        .sessions_by_server
-                                        .get(&ev_host)
-                                        .map(|prev| {
-                                            prev.len() != list.len()
-                                                || prev.iter().zip(list.iter()).any(|(a, b)| {
-                                                    a.id != b.id
-                                                        || a.name != b.name
-                                                        || a.dir != b.dir
-                                                        || a.agent != b.agent
-                                                        || a.worker != b.worker
-                                                        || a.exited != b.exited
-                                                        || a.waiting != b.waiting
-                                                        || a.read_only != b.read_only
-                                                })
-                                        })
-                                        .unwrap_or(true);
+                            // Skip full Workspace re-render if nothing visible in sidebar/tabs changed
+                            // (ignores rapidly changing `updated` timestamps and `preview` lines).
+                            let visible_changed = was_online != Some(true)
+                                || ws
+                                    .sessions_by_server
+                                    .get(&ev_host)
+                                    .map(|prev| {
+                                        prev.len() != list.len()
+                                            || prev.iter().zip(list.iter()).any(|(a, b)| {
+                                                a.id != b.id
+                                                    || a.name != b.name
+                                                    || a.dir != b.dir
+                                                    || a.agent != b.agent
+                                                    || a.worker != b.worker
+                                                    || a.exited != b.exited
+                                                    || a.waiting != b.waiting
+                                                    || a.read_only != b.read_only
+                                            })
+                                    })
+                                    .unwrap_or(true);
 
-                                // Auto-open the first live session ONCE per server connection (never reopen closed last tab).
-                                let can_auto_open = ws.settings.auto_open_session
-                                    && ev_host == ws.active_server
-                                    && !ws.auto_opened_servers.contains(&ev_host)
-                                    && ws.total_tabs() == 0;
-                                let first_live = list
-                                    .iter()
-                                    .find(|s| !s.exited)
-                                    .or_else(|| list.first())
-                                    .cloned();
-                                ws.sessions_by_server.insert(ev_host.clone(), list);
-                                let mut did_auto_open = false;
-                                if can_auto_open {
-                                    if let Some(sess) = first_live {
-                                        ws.auto_opened_servers.insert(ev_host.clone());
-                                        ws.open_session_tab(&ev_host, sess, false, cx);
-                                        did_auto_open = true;
-                                    }
-                                }
-                                if !visible_changed && !did_auto_open {
-                                    return;
+                            // Auto-open the first live session ONCE per server connection (never reopen closed last tab).
+                            let can_auto_open = ws.settings.auto_open_session
+                                && ev_host == ws.active_server
+                                && !ws.auto_opened_servers.contains(&ev_host)
+                                && ws.total_tabs() == 0;
+                            let first_live = list
+                                .iter()
+                                .find(|s| !s.exited)
+                                .or_else(|| list.first())
+                                .cloned();
+                            ws.sessions_by_server.insert(ev_host.clone(), list);
+                            let mut did_auto_open = false;
+                            if can_auto_open {
+                                if let Some(sess) = first_live {
+                                    ws.auto_opened_servers.insert(ev_host.clone());
+                                    ws.open_session_tab(&ev_host, sess, false, cx);
+                                    did_auto_open = true;
                                 }
                             }
-                            NodeEvent::Grants(grants) => {
-                                ws.grants_by_server.insert(ev_host.clone(), grants);
+                            if !visible_changed && !did_auto_open {
+                                return;
                             }
                         }
-                        cx.notify();
-                    });
-                    if alive.is_err() {
-                        break;
+                        NodeEvent::Grants(grants) => {
+                            ws.grants_by_server.insert(ev_host.clone(), grants);
+                        }
                     }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
                 }
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
+        true
     }
 
     fn start_stats_loop(&mut self, cx: &mut Context<Self>) {
@@ -2302,8 +2858,13 @@ impl Workspace {
     fn transition_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         let was_arcade = self.view_mode == ViewMode::Arcade;
         if self.view_mode != mode {
+            let leaving_terminal = self.view_mode == ViewMode::Terminal && mode != ViewMode::Terminal;
             self.view_mode = mode;
             self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+            if leaving_terminal {
+                self.release_hidden_tab_caches(cx);
+                crate::trim_process_memory();
+            }
         }
         if was_arcade && mode != ViewMode::Arcade {
             if let Some(ref arcade) = self.arcade_view {
@@ -2342,6 +2903,7 @@ impl Workspace {
         if self.sidebar_open {
             self.sidebar_anim_seq = self.sidebar_anim_seq.wrapping_add(1);
         }
+        crate::update_native_menus(self.sidebar_open, self.last_menu_fullscreen, cx);
         cx.notify();
     }
 
@@ -2414,7 +2976,7 @@ impl Workspace {
         .detach();
     }
 
-    fn available_agents(&self, server_host: &str) -> Vec<(String, String)> {
+    pub(crate) fn available_agents(&self, server_host: &str) -> Vec<(String, String)> {
         let raw = self
             .catalog_by_server
             .get(server_host)
@@ -2686,6 +3248,7 @@ impl Workspace {
             let font_family = self.settings.terminal_font_family.clone();
             arcade.update(cx, |v, cx| v.apply_font_family(font_family, cx));
         }
+        cx.refresh_windows();
         cx.notify();
     }
 
@@ -2736,7 +3299,7 @@ impl Workspace {
         self.save_and_apply_settings(cx);
     }
 
-    fn handle_settings_action(
+    pub(crate) fn handle_settings_action(
         &mut self,
         act: SettingsAction,
         window: &mut Window,
@@ -2950,7 +3513,7 @@ impl Workspace {
                 let val = self.settings_download_input.read(cx).value.trim().to_string();
                 if !val.is_empty() {
                     self.settings.download_dir = val;
-                    self.root_focus.focus(window);
+                    self.restore_focus(window, cx);
                     self.show_toast("Saved download folder", false, cx);
                 }
             }
@@ -2958,13 +3521,13 @@ impl Workspace {
                 self.settings.download_dir = dir.clone();
                 self.settings_download_input
                     .update(cx, |i, cx| i.set_value(dir, cx));
-                self.root_focus.focus(window);
+                self.restore_focus(window, cx);
             }
             SettingsAction::SetUpdateSource(src) => self.settings.update_source = src,
             SettingsAction::ApplyCustomReleaseUrl => {
                 let val = self.settings_mirror_input.read(cx).value.trim().to_string();
                 self.settings.custom_release_url = val;
-                self.root_focus.focus(window);
+                self.restore_focus(window, cx);
                 self.show_toast("Saved custom update URL", false, cx);
             }
             SettingsAction::ToggleAutoUpdate => {
@@ -3011,7 +3574,19 @@ impl Workspace {
                 return;
             }
             SettingsAction::Close => {
-                self.set_view_mode(ViewMode::Terminal, Some(window), cx);
+                if !self.close_settings_window_if_open(cx) {
+                    self.set_view_mode(ViewMode::Terminal, Some(window), cx);
+                }
+                return;
+            }
+            SettingsAction::OpenPopup(pos, opts) => {
+                self.settings_ui_state.popup_menu.show(pos, opts);
+                cx.notify();
+                return;
+            }
+            SettingsAction::ToggleDisclosure(sec) => {
+                self.settings_ui_state.toggle_disclosure(sec);
+                cx.notify();
                 return;
             }
         }
@@ -3043,7 +3618,7 @@ impl Workspace {
     }
 
     fn start_auto_update_loop(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.auto_update {
+        if !self.settings.auto_update || updater::is_running_dev_build() {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -3625,7 +4200,38 @@ impl Workspace {
     }
 
     fn restore_focus(&self, window: &mut Window, cx: &App) {
-        if self.view_mode == ViewMode::Terminal {
+        if self
+            .settings_window
+            .is_some_and(|h| AnyWindowHandle::from(h) == window.window_handle())
+        {
+            if let Some(ref fh) = self.settings_window_focus {
+                fh.focus(window);
+                return;
+            }
+        }
+        if self
+            .code_window
+            .is_some_and(|h| AnyWindowHandle::from(h) == window.window_handle())
+        {
+            let code_slot = self.group_slot(GroupRole::Code);
+            if let Some(tab) = self.groups[code_slot].active_tab() {
+                tab.focus(window, cx);
+            } else if let Some(ref fh) = self.code_window_focus {
+                fh.focus(window);
+            }
+            return;
+        }
+        if self.active_non_confirm_modal().is_some() {
+            self.modal_trap_focus.focus(window);
+            return;
+        }
+        if self.palette.open {
+            self.palette.input.read(cx).focus_handle.focus(window);
+            return;
+        }
+        if self.view_mode == ViewMode::Terminal
+            && (self.code_window.is_none() || self.active_group != self.group_slot(GroupRole::Code))
+        {
             if let Some(tab) = self.active_tab() {
                 tab.focus(window, cx);
                 return;
@@ -3860,6 +4466,7 @@ impl Workspace {
             self.split_open = true;
         }
         self.sync_explorer_to_session_tab(target, idx, cx);
+        self.release_hidden_tab_caches(cx);
         self.tab_anim_seqs[target] = self.tab_anim_seqs[target].wrapping_add(1);
         self.sync_dir_activity_watch(cx);
         cx.notify();
@@ -4144,10 +4751,11 @@ impl Workspace {
         self.context_menu_window = None;
         self.confirm_modal = Some(modal);
         self.confirm_modal_window = window.map(|w| w.window_handle());
+        self.confirm_modal_focus_touched = false;
         cx.notify();
     }
 
-    fn dismiss_confirm_modal(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss_confirm_modal(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.confirm_modal = None;
         self.confirm_modal_window = None;
         if let Some(w) = window {
@@ -4278,7 +4886,7 @@ impl Workspace {
         .detach();
     }
 
-    fn confirm_modal_primary(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_modal_primary(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(modal) = self.confirm_modal.take() else {
             return;
         };
@@ -4328,7 +4936,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn confirm_modal_secondary(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_modal_secondary(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(modal) = self.confirm_modal.take() else {
             return;
         };
@@ -4637,6 +5245,23 @@ impl Workspace {
         }
     }
 
+    /// Frees shaped-line caches on terminal tabs that are not currently visible.
+    fn release_hidden_tab_caches(&self, cx: &mut Context<Self>) {
+        let single_slot = self.visible_single_slot();
+        for (slot, group) in self.groups.iter().enumerate() {
+            let slot_visible = self.view_mode == ViewMode::Terminal
+                && (self.split_open || slot == single_slot);
+            for (idx, tab) in group.tabs.iter().enumerate() {
+                if slot_visible && group.active_idx == Some(idx) {
+                    continue;
+                }
+                if let TabKind::Terminal { pane, .. } = &tab.kind {
+                    pane.update(cx, |p, _| p.clear_render_cache());
+                }
+            }
+        }
+    }
+
     fn activate_tab_in_group(
         &mut self,
         slot: usize,
@@ -4653,6 +5278,7 @@ impl Workspace {
         self.groups[slot].active_idx = Some(idx);
         self.clear_pending_split_if_invalid();
         self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
+        self.release_hidden_tab_caches(cx);
         if let Some(w) = window {
             self.groups[slot].tabs[idx].focus(w, cx);
         }
@@ -5014,6 +5640,7 @@ impl Workspace {
                 if new_path == old_path {
                     self.file_prompt_modal.submitting = false;
                     self.file_prompt_modal.open = false;
+                    self.restore_focus(window, cx);
                     cx.notify();
                     return;
                 }
@@ -5199,11 +5826,8 @@ impl Workspace {
                 let opened = cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Maximized(bounds)),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(title.into()),
-                            appears_transparent: false,
-                            traffic_light_position: None,
-                        }),
+                        titlebar: Some(crate::window_titlebar_options(title)),
+                        window_background: theme::preferred_window_background(),
                         app_id: Some("srv-desktop".into()),
                         focus: true,
                         show: true,
@@ -5219,7 +5843,8 @@ impl Workspace {
                             }
                             true
                         });
-                        let view = cx.new(|cx| CodeWindow::new(ws_for_view.clone(), title_for_view, cx));
+                        let view =
+                            cx.new(|cx| CodeWindow::new(ws_for_view.clone(), title_for_view, window, cx));
                         let active_ed = {
                             let r = ws_for_view.read(cx);
                             let slot = r.group_slot(GroupRole::Code);
@@ -5252,7 +5877,7 @@ impl Workspace {
     }
 
     fn dock_code_window(&mut self, cx: &mut Context<Self>) {
-        let handle = self.code_window.take();
+        let handle = self.code_window;
         self.on_code_window_closed(true, cx);
         if let Some(h) = handle {
             cx.spawn(async move |_, cx| {
@@ -5265,8 +5890,13 @@ impl Workspace {
     }
 
     fn on_code_window_closed(&mut self, dock_tabs: bool, cx: &mut Context<Self>) {
-        self.code_window = None;
+        let closed_win = self.code_window.take().map(Into::into);
         self.code_window_opening = false;
+        self.code_window_focus = None;
+        if closed_win.is_some() && self.confirm_modal_window == closed_win {
+            self.confirm_modal = None;
+            self.confirm_modal_window = None;
+        }
         if self.context_menu_window != Some(self.main_window) {
             self.context_menu.close();
             self.context_menu_window = None;
@@ -5355,11 +5985,8 @@ impl Workspace {
                 let opened = cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Maximized(bounds)),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(title.into()),
-                            appears_transparent: false,
-                            traffic_light_position: None,
-                        }),
+                        titlebar: Some(crate::window_titlebar_options(title)),
+                        window_background: theme::preferred_window_background(),
                         app_id: Some("srv-desktop".into()),
                         focus: true,
                         show: true,
@@ -5378,7 +6005,7 @@ impl Workspace {
                             true
                         });
                         let view = cx.new(|cx| {
-                            BrowserWindow::new(host, client, rt_handle, initial_url, cx)
+                            BrowserWindow::new(host, client, rt_handle, initial_url, window, cx)
                         });
                         view.read(cx).focus_page(window);
                         view
@@ -5822,12 +6449,33 @@ impl Workspace {
         self.open_new_session_modal_in_dir(default_dir, window, cx);
     }
 
+    fn open_new_session_modal_for_agent(
+        &mut self,
+        agent_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let default_dir = self.preferred_dir_for_server(&self.active_server);
+        self.open_new_session_modal_in_dir(default_dir, window, cx);
+        self.new_session_modal.selected_agent = agent_id;
+        cx.notify();
+    }
+
     fn open_new_session_modal_in_dir(
         &mut self,
         dir: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_active_server_offline() {
+            let host = self.active_server.clone();
+            self.show_toast(
+                format!("{host} is offline — reconnect or switch server first"),
+                true,
+                cx,
+            );
+            return;
+        }
         self.new_session_modal.open = true;
         self.new_session_modal.creating = false;
         self.new_session_modal.error = None;
@@ -6829,7 +7477,7 @@ impl Workspace {
             ContextEntry::item(
                 icons::TERMINAL,
                 "Send Ctrl+C",
-                Some("Ctrl+C"),
+                Some(if cfg!(target_os = "macos") { "⌃C" } else { "Ctrl+C" }),
                 move |_, cx| {
                     p3.update(cx, |p, cx| p.send_ctrl_c(cx));
                 },
@@ -6837,7 +7485,7 @@ impl Workspace {
             ContextEntry::item(
                 icons::REFRESH,
                 "Redraw Terminal",
-                Some("Ctrl+L"),
+                Some(if cfg!(target_os = "macos") { "⌃L" } else { "Ctrl+L" }),
                 move |_, cx| {
                     p4.update(cx, |p, cx| p.clear_redraw(cx));
                 },
@@ -7057,11 +7705,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn submit_rename(&mut self, cx: &mut Context<Self>) {
+    fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let host = self.rename_modal.server_host.clone();
         let sid = self.rename_modal.session_id.clone();
         let new_name = self.rename_modal.input.read(cx).value.trim().to_string();
         self.rename_modal.open = false;
+        self.restore_focus(window, cx);
         cx.notify();
 
         let Some(client) = self.clients.get(&host).cloned() else {
@@ -7383,14 +8032,25 @@ impl Workspace {
             }
             AccessAction::OpenEdit(gr) => {
                 self.access_modal.load_from_grant(&gr, false, &host, cx);
+                self.access_modal
+                    .label_input
+                    .read(cx)
+                    .focus_handle
+                    .focus(window);
                 cx.notify();
             }
             AccessAction::OpenClone(gr) => {
                 self.access_modal.load_from_grant(&gr, true, &host, cx);
+                self.access_modal
+                    .id_input
+                    .read(cx)
+                    .focus_handle
+                    .focus(window);
                 cx.notify();
             }
             AccessAction::OpenInvite(gr) => {
                 self.invite_modal = Some(gr);
+                self.modal_trap_focus.focus(window);
                 cx.notify();
             }
             AccessAction::TogglePause(gr) => {
@@ -7525,6 +8185,10 @@ impl Workspace {
                 let _ = this.update(cx, |ws, cx| match res {
                     Ok(gr) => {
                         ws.invite_modal = Some(gr);
+                        let trap = ws.modal_trap_focus.clone();
+                        let _ = ws.main_window.update(cx, |_, window, _| {
+                            trap.focus(window);
+                        });
                         ws.set_access_toast(format!("Rotated token for {id}"), cx);
                         ws.refresh_grants(h, cx);
                     }
@@ -7559,7 +8223,12 @@ impl Workspace {
         .detach();
     }
 
-    fn handle_access_modal_action(&mut self, action: AccessModalAction, cx: &mut Context<Self>) {
+    fn handle_access_modal_action(
+        &mut self,
+        action: AccessModalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let host = if self.access_server.is_empty() {
             self.active_server.clone()
         } else {
@@ -7629,6 +8298,7 @@ impl Workspace {
             AccessModalAction::Close => {
                 if !self.access_modal.saving {
                     self.access_modal.open = false;
+                    self.restore_focus(window, cx);
                 }
             }
             AccessModalAction::Submit => {
@@ -7811,6 +8481,12 @@ impl Workspace {
                             Ok(created) => {
                                 ws.access_modal.open = false;
                                 ws.invite_modal = created;
+                                if ws.invite_modal.is_some() {
+                                    let trap = ws.modal_trap_focus.clone();
+                                    let _ = ws.main_window.update(cx, |_, window, _| {
+                                        trap.focus(window);
+                                    });
+                                }
                                 ws.set_access_toast("Worker created".into(), cx);
                                 ws.refresh_grants(host, cx);
                             }
@@ -7970,6 +8646,16 @@ impl Workspace {
                 action: PaletteAction::OpenOnboard,
             },
             PaletteItem {
+                title: "Settings…".into(),
+                subtitle: "Appearance, typography, notifications & updates".into(),
+                badge: if cfg!(target_os = "macos") {
+                    "⌘,".into()
+                } else {
+                    "Ctrl+,".into()
+                },
+                action: PaletteAction::OpenSettings,
+            },
+            PaletteItem {
                 title: "Check & Install Updates".into(),
                 subtitle: "1-click check, download, verify SHA-256 and relaunch".into(),
                 badge: "UPDATE".into(),
@@ -8011,6 +8697,7 @@ impl Workspace {
         match action {
             PaletteAction::SwitchServer(host) if host == SHORTCUTS_PALETTE_SENTINEL => {
                 self.shortcuts_modal = true;
+                self.modal_trap_focus.focus(window);
             }
             PaletteAction::SwitchServer(host) => {
                 self.active_server = host;
@@ -8090,6 +8777,9 @@ impl Workspace {
             PaletteAction::OpenOnboard => {
                 self.open_onboard_modal(OnboardTab::Join, window, cx);
             }
+            PaletteAction::OpenSettings => {
+                self.open_settings_window(None, cx);
+            }
             PaletteAction::CheckUpdates => {
                 self.check_for_updates(true, cx);
                 self.restore_focus(window, cx);
@@ -8144,9 +8834,21 @@ impl Workspace {
         cx.notify();
     }
 
-    fn has_blocking_overlay(&self) -> bool {
+    fn confirm_modal_in_window(&self, window: &Window) -> bool {
+        self.confirm_modal.is_some()
+            && self
+                .confirm_modal_window
+                .is_none_or(|h| h == window.window_handle())
+    }
+
+    pub(crate) fn confirm_modal_allows_enter(&self, window: &Window) -> bool {
+        self.confirm_modal_in_window(window)
+            && confirm_modal_should_accept_enter(self.confirm_modal.as_ref())
+    }
+
+    fn has_blocking_overlay(&self, window: &Window) -> bool {
         should_block_background_hotkeys(
-            self.confirm_modal.is_some(),
+            self.confirm_modal_in_window(window),
             self.shortcuts_modal,
             self.palette.open,
             self.new_session_modal.open,
@@ -8160,12 +8862,15 @@ impl Workspace {
         )
     }
 
-    fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.context_menu.open {
+    fn dismiss_top_overlay(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.settings_ui_state.popup_menu.open {
+            self.settings_ui_state.popup_menu.close();
+            true
+        } else if self.context_menu.open {
             self.context_menu.close();
             self.context_menu_window = None;
             true
-        } else if self.confirm_modal.is_some() {
+        } else if self.confirm_modal_in_window(window) {
             self.confirm_modal = None;
             self.confirm_modal_window = None;
             true
@@ -8241,24 +8946,64 @@ impl Workspace {
             && !mods.alt
             && !mods.platform
             && ks.key.eq_ignore_ascii_case("escape")
-            && self.dismiss_top_overlay(cx)
+            && self.dismiss_top_overlay(window, cx)
         {
             cx.stop_propagation();
             self.restore_focus(window, cx);
             cx.notify();
             return;
         }
-        if self.confirm_modal.is_some()
+        if self.confirm_modal_in_window(window)
             && !mods.control
             && !mods.alt
             && !mods.platform
             && (ks.key.eq_ignore_ascii_case("enter") || ks.key.eq_ignore_ascii_case("return"))
         {
             cx.stop_propagation();
-            self.confirm_modal_primary(Some(window), cx);
+            // Apple HIG alerts.md: never auto-confirm destructive modals on Return, and
+            // never override an explicitly Tab-focused modal button (such as Cancel).
+            if self.confirm_modal_allows_enter(window) && !self.confirm_modal_focus_touched {
+                self.confirm_modal_primary(Some(window), cx);
+            }
             return;
         }
-        let modal_open = self.has_blocking_overlay();
+        // Full Keyboard Access: Tab / Shift+Tab navigates controls inside dialogs, Settings, and Access views
+        // without ever stealing Tab completion from active Terminal or Editor panes, and stays trapped
+        // inside active modals / Command Palette instead of leaking behind backdrops.
+        let confirm_open = self.confirm_modal_in_window(window);
+        let active_modal = self.active_non_confirm_modal();
+        let tab_target = tab_nav_target(confirm_open, self.palette.open, active_modal, self.view_mode);
+        if let Some(target) = tab_target {
+            if !mods.control
+                && !mods.alt
+                && !mods.platform
+                && ks.key.eq_ignore_ascii_case("tab")
+            {
+                cx.stop_propagation();
+                window.prevent_default();
+                match target {
+                    TabNavTarget::ConfirmModal => {
+                        self.cycle_confirm_modal_focus(mods.shift, window);
+                    }
+                    TabNavTarget::BlockingModal => {
+                        self.cycle_active_modal_focus(mods.shift, window, cx);
+                    }
+                    TabNavTarget::Palette => {
+                        self.palette.input.read(cx).focus_handle.focus(window);
+                    }
+                    TabNavTarget::FullKeyboardView => {
+                        if mods.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
+        let modal_open = self.has_blocking_overlay(window);
         if !modal_open {
             if let Some(tab_cmd) = crate::terminal::emulator::match_tab_hotkey(
                 &ks.key,
@@ -8294,8 +9039,16 @@ impl Workspace {
         let key = ks.key.to_ascii_lowercase();
         let mods = ks.modifiers;
 
-        if self.new_session_modal.open
-            && !mods.control
+        // Only submit New Session on Enter when it is the topmost modal and focus is not already
+        // on a focused modal button/chip (TextInputs submit via on_submit; focused controls activate via on_click).
+        let modal_control_focused = self.modal_trap_focus.contains_focused(window, cx)
+            && !self.modal_trap_focus.is_focused(window);
+        if can_submit_new_session_on_enter(
+            self.confirm_modal_in_window(window),
+            self.palette.open,
+            self.active_non_confirm_modal(),
+            modal_control_focused,
+        ) && !mods.control
             && !mods.alt
             && !mods.platform
             && (key == "enter" || key == "return")
@@ -8305,7 +9058,7 @@ impl Workspace {
             return;
         }
 
-        if key == "escape" && self.dismiss_top_overlay(cx) {
+        if key == "escape" && self.dismiss_top_overlay(window, cx) {
             cx.stop_propagation();
             self.restore_focus(window, cx);
             cx.notify();
@@ -8325,10 +9078,14 @@ impl Workspace {
 
         // Block background workbench shortcuts whenever a modal/popover is active
         // (except toggling Command Palette itself or Shortcuts modal itself).
-        let blocking = self.has_blocking_overlay();
+        let blocking = self.has_blocking_overlay(window);
         if blocking {
-            let allow_self_toggle = (cmd == WorkbenchHotkey::TogglePalette && self.palette.open && self.confirm_modal.is_none())
-                || (cmd == WorkbenchHotkey::ToggleShortcuts && self.shortcuts_modal && self.confirm_modal.is_none());
+            let allow_self_toggle = (cmd == WorkbenchHotkey::TogglePalette
+                && self.palette.open
+                && !self.confirm_modal_in_window(window))
+                || (cmd == WorkbenchHotkey::ToggleShortcuts
+                    && self.shortcuts_modal
+                    && !self.confirm_modal_in_window(window));
             if !allow_self_toggle {
                 return;
             }
@@ -8345,12 +9102,9 @@ impl Workspace {
             WorkbenchHotkey::ToggleBrowserWindow => self.toggle_browser_window(cx),
             WorkbenchHotkey::NewSession => self.open_new_session_modal(window, cx),
             WorkbenchHotkey::ToggleSettings => {
-                let next = if self.view_mode == ViewMode::Settings {
-                    ViewMode::Terminal
-                } else {
-                    ViewMode::Settings
-                };
-                self.set_view_mode(next, Some(window), cx);
+                if !self.close_settings_window_if_open(cx) {
+                    self.open_settings_window(None, cx);
+                }
             }
             WorkbenchHotkey::ZoomIn { ui_only } => {
                 self.adjust_font_size(Some(if ui_only { 0.05 } else { 0.5 }), ui_only, cx);
@@ -8368,7 +9122,9 @@ impl Workspace {
             }
             WorkbenchHotkey::ToggleShortcuts => {
                 self.shortcuts_modal = !self.shortcuts_modal;
-                if !self.shortcuts_modal {
+                if self.shortcuts_modal {
+                    self.modal_trap_focus.focus(window);
+                } else {
                     self.restore_focus(window, cx);
                 }
                 cx.notify();
@@ -8396,751 +9152,700 @@ impl Workspace {
             .count()
     }
 
-    /// Scaled, rounded VS Code Title Bar with SRV logo, menubar, Command Center pill, and Layout Controls.
-    fn render_titlebar_update_pill(&self, cx: &mut Context<Self>) -> AnyElement {
-        let cur_ver = updater::app_version();
-        let countdown = self.update_restart_countdown;
-
+    /// macOS Tahoe toolbar update pill: surfaces live download/verify progress and ready-to-restart state.
+    fn render_titlebar_update_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match &self.update_status {
-            UpdateStatus::Checking => {
-                let pill = div()
-                    .id("tb-update-pill")
-                    .h(theme::s(24.0))
-                    .pl(theme::s(9.0))
-                    .pr(theme::s(4.0))
-                    .rounded(theme::s(7.0))
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::accent())
-                    .hover(|s| s.bg(theme::bg_elevated()))
-                    .active(|s| s.opacity(0.75))
-                    .tooltip(tooltip::tip(
-                        "Checking Mirror & GitHub — Click to view Updates settings",
-                        None,
-                    ))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(theme::s(5.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|ws, _, window, cx| {
-                            cx.stop_propagation();
-                            ws.settings_tab = SettingsTab::Updates;
-                            ws.set_view_mode(ViewMode::Settings, Some(window), cx);
-                        }),
-                    )
-                    .child(icons::icon(icons::REFRESH, 12.0, theme::accent_link()))
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(10.5))
-                            .text_color(theme::accent_link())
-                            .child("Checking…"),
-                    )
-                    .child(
-                        div()
-                            .id("tb-update-cancel-check")
-                            .w(theme::s(18.0))
-                            .h(theme::s(18.0))
-                            .rounded(theme::s(4.0))
-                            .hover(|s| s.bg(theme::bg_canvas()))
-                            .tooltip(tooltip::tip("Cancel update check", None))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|ws, _, _, cx| {
-                                    cx.stop_propagation();
-                                    ws.cancel_update(cx);
-                                }),
-                            )
-                            .child(icons::icon(icons::CLOSE, 10.5, theme::ink_secondary())),
-                    );
-                if self.settings.reduced_motion {
-                    pill.into_any_element()
-                } else {
-                    pill.with_animation(
-                        "tb-upd-check-pulse",
-                        Animation::new(Duration::from_millis(900))
-                            .repeat()
-                            .with_easing(gpui::pulsating_between(0.65, 1.0)),
-                        |el, v| el.opacity(v),
-                    )
-                    .into_any_element()
-                }
-            }
-
             UpdateStatus::Downloading {
-                version,
                 bytes_done,
                 bytes_total,
-                speed_bps,
-                source,
                 ..
             } => {
-                let tot = (*bytes_total).max(*bytes_done).max(1);
-                let frac = ((*bytes_done as f64) / (tot as f64)).clamp(0.0, 1.0) as f32;
-                let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
-                let spd = format_update_speed(*speed_bps);
-                let ver_s = version.as_deref().unwrap_or("update");
-                let tip_text = format!(
-                    "Downloading {ver_s} via {source} ({spd}) — Click to view Updates settings"
+                let pct = if *bytes_total > 0 {
+                    ((*bytes_done as f64 / *bytes_total as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round() as i32
+                } else {
+                    0
+                };
+                return Some(
+                    div()
+                        .id("tb-update-progress-pill")
+                        .h(theme::s(28.0))
+                        .px(theme::s(10.0))
+                        .rounded(theme::s(14.0))
+                        .bg(theme::bg_surface())
+                        .when(theme::is_light_theme(), |el| el.shadow_sm())
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .active(|s| s.opacity(0.78))
+                        .tooltip(tooltip::tip("Downloading update — click to inspect", None))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(5.0))
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.open_settings_window(Some(SettingsTab::Updates), cx);
+                        }))
+                        .child(icons::icon(icons::CLOUD_DOWNLOAD, 12.5, theme::accent_link()))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(11.0))
+                                .text_color(theme::ink_primary())
+                                .child(SharedString::from(format!("Updating {pct}%"))),
+                        )
+                        .into_any_element(),
                 );
-                div()
-                    .id("tb-update-pill")
-                    .relative()
-                    .h(theme::s(24.0))
-                    .pl(theme::s(9.0))
-                    .pr(theme::s(4.0))
-                    .rounded(theme::s(7.0))
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::accent())
-                    .overflow_hidden()
-                    .hover(|s| s.border_color(theme::accent_link()))
-                    .active(|s| s.opacity(0.8))
-                    .tooltip(tooltip::tip(tip_text, None))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(theme::s(5.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|ws, _, window, cx| {
-                            cx.stop_propagation();
-                            ws.settings_tab = SettingsTab::Updates;
-                            ws.set_view_mode(ViewMode::Settings, Some(window), cx);
-                        }),
-                    )
-                    // Smooth inline progress fill behind text
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left_0()
-                            .w(relative(frac))
-                            .bg(theme::selection_tint()),
-                    )
-                    .child(icons::icon(icons::CLOUD_DOWNLOAD, 12.0, theme::accent_link()))
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(10.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::ink_bright())
-                            .child(SharedString::from(format!("{pct}% · {spd}"))),
-                    )
-                    .child(
-                        div()
-                            .id("tb-update-cancel-dl")
-                            .w(theme::s(18.0))
-                            .h(theme::s(18.0))
-                            .rounded(theme::s(4.0))
-                            .hover(|s| s.bg(theme::bg_elevated()))
-                            .tooltip(tooltip::tip("Cancel download", None))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|ws, _, _, cx| {
-                                    cx.stop_propagation();
-                                    ws.cancel_update(cx);
-                                }),
-                            )
-                            .child(icons::icon(icons::CLOSE, 10.5, theme::ink_secondary())),
-                    )
-                    .into_any_element()
             }
-
-            UpdateStatus::Verifying { version, .. } => {
-                let ver_s = version.as_deref().unwrap_or("update");
-                div()
-                    .id("tb-update-pill")
-                    .h(theme::s(24.0))
-                    .px(theme::s(9.0))
-                    .rounded(theme::s(7.0))
-                    .bg(theme::selection_tint())
-                    .border_1()
-                    .border_color(theme::accent())
-                    .hover(|s| s.border_color(theme::accent_link()))
-                    .tooltip(tooltip::tip(
-                        format!("Verifying SHA-256 for {ver_s} — Click to view Updates settings"),
-                        None,
-                    ))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(theme::s(5.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|ws, _, window, cx| {
+            UpdateStatus::Verifying { .. } => {
+                return Some(
+                    div()
+                        .id("tb-update-verify-pill")
+                        .h(theme::s(28.0))
+                        .px(theme::s(10.0))
+                        .rounded(theme::s(14.0))
+                        .bg(theme::bg_surface())
+                        .when(theme::is_light_theme(), |el| el.shadow_sm())
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .tooltip(tooltip::tip("Verifying downloaded update", None))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(5.0))
+                        .on_click(cx.listener(|ws, _, _, cx| {
                             cx.stop_propagation();
-                            ws.settings_tab = SettingsTab::Updates;
-                            ws.set_view_mode(ViewMode::Settings, Some(window), cx);
-                        }),
-                    )
-                    .child(icons::icon(icons::CHECK, 12.0, theme::accent_link()))
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(10.5))
-                            .text_color(theme::ink_bright())
-                            .child("Verifying…"),
-                    )
-                    .into_any_element()
+                            ws.open_settings_window(Some(SettingsTab::Updates), cx);
+                        }))
+                        .child(icons::icon(icons::CLOUD_DOWNLOAD, 12.5, theme::accent_link()))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(theme::st(11.0))
+                                .text_color(theme::ink_primary())
+                                .child("Verifying…"),
+                        )
+                        .into_any_element(),
+                );
             }
-
             UpdateStatus::Applied { version, .. } => {
+                let countdown = self.update_restart_countdown;
                 let ver_tag = version.as_deref().unwrap_or("new build");
                 let label = if let Some(secs) = countdown {
-                    format!("{ver_tag} · Restart {secs}s")
+                    format!("Restart {secs}s")
                 } else {
-                    "Update Ready — Restart".to_string()
+                    "Restart to Update".to_string()
                 };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme::s(3.0))
-                    .child(
-                        div()
-                            .id("tb-update-pill")
-                            .h(theme::s(24.0))
-                            .px(theme::s(9.0))
-                            .rounded(theme::s(7.0))
-                            .bg(theme::ready_tint())
-                            .border_1()
-                            .border_color(theme::ready())
-                            .hover(|s| s.bg(theme::bg_elevated()))
-                            .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip(
-                                format!("SRV {ver_tag} installed — Click to restart now"),
-                                None,
-                            ))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(theme::s(5.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|ws, _, _, cx| {
-                                    cx.stop_propagation();
-                                    ws.restart_for_update(cx);
-                                }),
-                            )
-                            .child(icons::icon(icons::ARROW_UP, 12.0, theme::ready()))
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .font_family(theme::mono_font_family())
-                                    .text_size(theme::st(10.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::ready())
-                                    .child(SharedString::from(label)),
-                            ),
-                    )
-                    .when(countdown.is_some(), |row| {
-                        row.child(
+                return Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(3.0))
+                        .child(
                             div()
-                                .id("tb-update-cancel-restart")
-                                .w(theme::s(20.0))
-                                .h(theme::s(24.0))
-                                .rounded(theme::s(6.0))
+                                .id("tb-update-pill")
+                                .h(theme::s(28.0))
+                                .px(theme::s(10.0))
+                                .rounded(theme::s(14.0))
+                                .bg(theme::ready_tint())
+                                .border_1()
+                                .border_color(theme::ready())
                                 .hover(|s| s.bg(theme::bg_elevated()))
-                                .tooltip(tooltip::tip("Cancel auto-restart", None))
+                                .active(|s| s.opacity(0.78))
+                                .tooltip(tooltip::tip(
+                                    format!("SRV {ver_tag} downloaded — click to restart now"),
+                                    None,
+                                ))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|ws, _, _, cx| {
+                                .gap(theme::s(5.0))
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.restart_for_update(cx);
+                                }))
+                                .child(icons::icon(icons::ARROW_UP, 12.0, theme::ready()))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_size(theme::st(11.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::ready())
+                                        .child(SharedString::from(label)),
+                                ),
+                        )
+                        .when(countdown.is_some(), |row| {
+                            row.child(
+                                div()
+                                    .id("tb-update-cancel-restart")
+                                    .w(theme::s(22.0))
+                                    .h(theme::s(24.0))
+                                    .rounded(theme::s(6.0))
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .tooltip(tooltip::tip("Cancel auto-restart", None))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|ws, _, _, cx| {
                                         cx.stop_propagation();
                                         ws.cancel_update(cx);
-                                    }),
-                                )
-                                .child(icons::icon(icons::CLOSE, 11.0, theme::ink_secondary())),
-                        )
-                    })
-                    .into_any_element()
+                                    }))
+                                    .child(icons::icon(
+                                        icons::CLOSE,
+                                        11.0,
+                                        theme::ink_secondary(),
+                                    )),
+                            )
+                        })
+                        .into_any_element(),
+                );
             }
-
-            UpdateStatus::UpToDate { latest } => {
-                let ver_label = latest
-                    .as_deref()
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| format!("v{cur_ver}"));
-                div()
-                    .id("tb-update-pill")
-                    .h(theme::s(24.0))
-                    .px(theme::s(8.0))
-                    .rounded(theme::s(7.0))
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::border_strong()))
-                    .active(|s| s.opacity(0.75))
-                    .tooltip(tooltip::tip(
-                        format!("Up to date ({ver_label}) — Click to check again"),
-                        None,
-                    ))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(theme::s(4.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|ws, _, _, cx| {
-                            cx.stop_propagation();
-                            ws.check_for_updates(true, cx);
-                        }),
-                    )
-                    .child(icons::icon(icons::CHECK, 11.5, theme::ready()))
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(10.5))
-                            .text_color(theme::ink_secondary())
-                            .child(SharedString::from(ver_label)),
-                    )
-                    .into_any_element()
-            }
-
-            UpdateStatus::ManualAction { message, .. } => div()
-                .id("tb-update-pill")
-                .h(theme::s(24.0))
-                .px(theme::s(8.0))
-                .rounded(theme::s(7.0))
-                .bg(theme::waiting_tint())
-                .border_1()
-                .border_color(theme::waiting())
-                .hover(|s| s.bg(theme::bg_elevated()))
-                .active(|s| s.opacity(0.75))
-                .tooltip(tooltip::tip(message.clone(), None))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(theme::s(5.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|ws, _, window, cx| {
-                        cx.stop_propagation();
-                        ws.settings_tab = SettingsTab::Updates;
-                        ws.set_view_mode(ViewMode::Settings, Some(window), cx);
-                    }),
-                )
-                .child(icons::icon(icons::CLOUD_DOWNLOAD, 12.0, theme::waiting()))
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(10.5))
-                        .text_color(theme::waiting())
-                        .child("Update"),
-                )
-                .into_any_element(),
-
-            UpdateStatus::Error(err) => div()
-                .id("tb-update-pill")
-                .h(theme::s(24.0))
-                .px(theme::s(8.0))
-                .rounded(theme::s(7.0))
-                .bg(theme::danger_tint())
-                .border_1()
-                .border_color(theme::danger())
-                .hover(|s| s.bg(theme::bg_elevated()))
-                .active(|s| s.opacity(0.75))
-                .tooltip(tooltip::tip(
-                    format!("Update failed: {err} — Click to retry"),
-                    None,
-                ))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(theme::s(5.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|ws, _, _, cx| {
-                        cx.stop_propagation();
-                        ws.check_for_updates(true, cx);
-                    }),
-                )
-                .child(icons::icon(icons::REFRESH, 11.5, theme::danger()))
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(10.5))
-                        .text_color(theme::danger())
-                        .child("Retry Update"),
-                )
-                .into_any_element(),
-
-            UpdateStatus::Idle => div()
-                .id("tb-update-pill")
-                .h(theme::s(24.0))
-                .px(theme::s(8.0))
-                .rounded(theme::s(7.0))
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border_subtle())
-                .hover(|s| {
-                    s.bg(theme::bg_elevated())
-                        .border_color(theme::border_strong())
-                        .text_color(theme::ink_bright())
-                })
-                .active(|s| s.opacity(0.75))
-                .tooltip(tooltip::tip(
-                    format!("SRV v{cur_ver} — Click to check & install updates in 1 click"),
-                    None,
-                ))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(theme::s(5.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|ws, _, _, cx| {
-                        cx.stop_propagation();
-                        ws.check_for_updates(true, cx);
-                    }),
-                )
-                .child(icons::icon(icons::REFRESH, 11.5, theme::ink_secondary()))
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(10.5))
-                        .text_color(theme::ink_primary())
-                        .child("Update"),
-                )
-                .into_any_element(),
+            _ => return None,
         }
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_meta = self.active_session_info(cx);
-        let cmd_center_label = match &active_meta {
-            Some((host, sess, _)) => format!("{} — {}", host, sess.display_title()),
-            None => {
-                if self.active_server.is_empty() {
-                    "SRV — Search servers, sessions, commands".to_string()
+    /// Toolbar live transfer pill: surfaces running file transfers without needing a bottom status bar.
+    fn render_titlebar_transfer_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let running = self
+            .transfers
+            .iter()
+            .find(|t| t.state == TransferState::Running)?;
+        let arrow = if running.direction == TransferDir::Download {
+            "↓"
+        } else {
+            "↑"
+        };
+        let label = format!(
+            "{arrow} {:.0}% · {}",
+            running.progress() * 100.0,
+            transfer_engine::format_speed(running.speed_bps)
+        );
+        let tip = format!("{} ({}) — click to inspect transfers", running.name, running.transport);
+        let pill = div()
+            .id("tb-transfer-pill")
+            .h(theme::s(28.0))
+            .px(theme::s(10.0))
+            .rounded(theme::s(14.0))
+            .bg(theme::accent_tint())
+            .border_1()
+            .border_color(theme::accent())
+            .hover(|s| s.bg(theme::bg_elevated()))
+            .active(|s| s.opacity(0.78))
+            .tooltip(tooltip::tip(tip, None))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(theme::s(5.0))
+            .on_click(cx.listener(|ws, _, _, cx| {
+                cx.stop_propagation();
+                ws.transfers_open = !ws.transfers_open;
+                if ws.transfers_open {
+                    ws.transfers_anim_seq = ws.transfers_anim_seq.wrapping_add(1);
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .font_family(theme::mono_font_family())
+                    .text_size(theme::st(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::accent_link())
+                    .child(SharedString::from(label)),
+            );
+        Some(ui::maybe_animate(
+            pill,
+            "tb-xfer-live-pulse",
+            Animation::new(Duration::from_millis(950))
+                .repeat()
+                .with_easing(gpui::pulsating_between(0.7, 1.0)),
+            |p, d| p.opacity(d),
+        ))
+    }
+
+    /// Toolbar waiting / muted notifications pill (shown only when sessions need input, or muted on macOS).
+    fn render_titlebar_notify_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let waiting_cnt = self.waiting_sessions_count();
+        let muted = !self.settings.notify_on_waiting || !self.settings.notify_sound;
+        if waiting_cnt == 0 && !(cfg!(target_os = "macos") && muted) {
+            return None;
+        }
+        let tip = if waiting_cnt > 0 {
+            format!("{waiting_cnt} session(s) waiting for input — click for Notification Settings · right-click to toggle sound")
+        } else if !self.settings.notify_on_waiting {
+            "Notifications muted — click for Settings · right-click to toggle sound".to_string()
+        } else {
+            "Alert sounds muted — click for Settings · right-click to unmute".to_string()
+        };
+        Some(
+            div()
+                .id("tb-notify-pill")
+                .h(theme::s(28.0))
+                .px(theme::s(9.0))
+                .rounded(theme::s(14.0))
+                .bg(if waiting_cnt > 0 {
+                    theme::waiting_tint()
                 } else {
-                    format!("{} — Search sessions, commands", self.active_server)
+                    theme::bg_surface()
+                })
+                .when(waiting_cnt > 0, |el| {
+                    el.border_1().border_color(theme::waiting())
+                })
+                .when(waiting_cnt == 0 && theme::is_light_theme(), |el| el.shadow_sm())
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .active(|s| s.opacity(0.78))
+                .tooltip(tooltip::tip(tip, None))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(theme::s(5.0))
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    cx.stop_propagation();
+                    ws.open_settings_window(Some(SettingsTab::Notifications), cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.settings.notify_sound = !ws.settings.notify_sound;
+                        let _ = settings::save_atomic(&ws.settings_path, &ws.settings);
+                        let msg = if ws.settings.notify_sound {
+                            "Alert sounds enabled"
+                        } else {
+                            "Alert sounds muted"
+                        };
+                        ws.show_toast(msg, false, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(icons::icon(
+                    icons::BELL,
+                    13.0,
+                    if waiting_cnt > 0 {
+                        theme::waiting()
+                    } else {
+                        theme::ink_muted()
+                    },
+                ))
+                .when(waiting_cnt > 0, |el| {
+                    el.child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(theme::st(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::waiting())
+                            .child(SharedString::from(waiting_cnt.to_string())),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// True macOS Tahoe Unified Toolbar (HIG toolbars.md, search-fields.md, settings.md):
+    /// - Leading: quiet borderless sidebar toggle + subtle status dot & window title
+    /// - Center: open breathing room + native macOS titlebar drag region
+    /// - Trailing: live transfer/update/waiting status pills + quiet search trigger + grouped icon cluster + New Session pill
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_macos_chrome = cfg!(target_os = "macos") && !window.is_fullscreen();
+        let window_active = window.is_window_active();
+        let in_access = self.view_mode == ViewMode::Access;
+        let online_state = self.online_map.get(&self.active_server).copied();
+        let active_srv = self.config.server_by_host(&self.active_server);
+        let (_, conn_label, conn_state) =
+            status_bar_server_badge(&self.active_server, active_srv, online_state);
+        let srv_dot = match conn_state {
+            ServerConnState::Connected => theme::ready(),
+            ServerConnState::SshReady => theme::accent_link(),
+            ServerConnState::Offline => theme::danger(),
+            ServerConnState::Connecting | ServerConnState::None => theme::waiting(),
+        };
+        let search_shortcut = if cfg!(target_os = "macos") {
+            "⇧⌘P"
+        } else {
+            "Ctrl+Shift+P"
+        };
+        let show_server_dot =
+            self.view_mode == ViewMode::Terminal && !self.active_server.is_empty();
+        let window_title = match self.view_mode {
+            ViewMode::Settings => "Settings".to_string(),
+            ViewMode::Access => "Access Control".to_string(),
+            ViewMode::Arcade => "Arcade".to_string(),
+            ViewMode::Terminal => {
+                if self.active_server.is_empty() {
+                    "Workspace".to_string()
+                } else {
+                    self.active_server.clone()
                 }
             }
         };
-        let in_access = self.view_mode == ViewMode::Access;
+        let title_tooltip = if show_server_dot {
+            format!("{window_title} ({conn_label}) — click to switch server")
+        } else {
+            format!("{window_title} — click to open Spotlight")
+        };
+
+        let main_slot = if self.split_open && self.code_window.is_none() {
+            self.active_group
+        } else {
+            self.visible_single_slot()
+        };
+        let active_cs = self.groups[main_slot].active_split();
+        let pending_here = self.pending_split.is_some_and(|p| p.slot == main_slot);
+        let split_active = !in_access && (active_cs.is_some() || pending_here || self.split_open);
+        let split_icon = match active_cs {
+            Some((_, _, _, m)) if m.orientation == SplitOrientation::Vertical => {
+                icons::SPLIT_VERTICAL
+            }
+            _ => icons::SPLIT_HORIZONTAL,
+        };
+        let split_tip = if active_cs.is_some() {
+            "Split View Options (Reverse · Stacked · Separate · Close)"
+        } else if pending_here {
+            "Cancel Split View"
+        } else {
+            "Split View"
+        };
+        let browser_active = self.browser_window.is_some();
+
+        let in_settings = self.view_mode == ViewMode::Settings;
+        let server_offline = conn_state == ServerConnState::Offline;
 
         div()
-            .h(theme::s(36.0))
-            .px(theme::s(10.0))
-            .bg(theme::bg_rail())
-            .border_b_1()
-            .border_color(theme::border_subtle())
+            .id("ws-titlebar")
+            .h(theme::s(if cfg!(target_os = "macos") { 38.0 } else { 46.0 }))
+            .pl(if is_macos_chrome {
+                px(78.0)
+            } else {
+                theme::s(14.0)
+            })
+            .pr(theme::s(14.0))
+            .bg(theme::bg_titlebar_vibrant())
+            .when(!window_active, |el| el.opacity(0.62))
             .flex()
             .items_center()
             .justify_between()
-            .gap(theme::s(10.0))
+            .gap(theme::s(12.0))
             .overflow_hidden()
-            // Left: Calm Brand mark + wordmark
+            // Leading edge: quiet borderless sidebar toggle + subtle server status dot & window title
             .child(
                 div()
-                    .flex_1()
-                    .min_w(theme::s(120.0))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(theme::s(6.0))
+                    .gap(theme::s(8.0))
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .w(theme::s(26.0))
-                            .h(theme::s(24.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(sidebar::render_srv_mark(17.0, theme::accent())),
-                    )
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .text_size(theme::st(12.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::ink_secondary())
-                            .child("SRV"),
-                    ),
-            )
-            // Center: Rounded Command Center pill
-            .child(
-                div()
-                    .id("vscode-command-center")
-                    .flex_1()
-                    .min_w(theme::s(150.0))
-                    .max_w(theme::s(460.0))
-                    .h(theme::s(24.0))
-                    .px(theme::s(11.0))
-                    .rounded(theme::s(8.0))
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(if self.palette.open {
-                        theme::accent()
-                    } else {
-                        theme::border_strong()
-                    })
-                    .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::border_widget()))
-                    .active(|s| s.opacity(0.75))
-                    .tooltip(tooltip::tip(
-                        "Search servers, sessions & commands",
-                        Some("Ctrl+Shift+P"),
-                    ))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(theme::s(6.0))
-                    .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|ws, _, window, cx| {
-                            cx.stop_propagation();
-                            ws.open_palette(window, cx);
-                        }),
-                    )
-                    .child(icons::icon(icons::SEARCH, 13.0, theme::ink_secondary()))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .text_size(theme::st(12.0))
-                            .text_color(theme::ink_primary())
-                            .overflow_hidden()
-                            .child(SharedString::from(cmd_center_label)),
-                    )
-                    .child(
-                        div()
-                            .ml(theme::s(4.0))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(10.0))
-                            .text_color(theme::ink_muted())
-                            .child("Ctrl+Shift+P"),
-                    ),
-            )
-            // Right: Update Pill + Focused Layout Controls (Sidebar, Files Window, Split)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(theme::s(180.0))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(theme::s(2.0))
-                    .child(self.render_titlebar_update_pill(cx))
-                    .child(
-                        div()
-                            .w(px(1.0))
-                            .h(theme::s(14.0))
-                            .mx(theme::s(4.0))
-                            .flex_shrink_0()
-                            .bg(theme::border_subtle()),
-                    )
-                    .child(titlebar_icon_btn(
-                        "tb-toggle-sidebar",
-                        "Toggle Primary Side Bar",
-                        Some("Ctrl+Shift+B"),
-                        if self.settings.sidebar_right {
-                            if self.sidebar_open {
-                                icons::LAYOUT_SIDEBAR_RIGHT
-                            } else {
-                                icons::LAYOUT_SIDEBAR_RIGHT_OFF
-                            }
-                        } else if self.sidebar_open {
-                            icons::LAYOUT_SIDEBAR_LEFT
-                        } else {
-                            icons::LAYOUT_SIDEBAR_LEFT_OFF
-                        },
-                        self.sidebar_open,
-                        cx.listener(|ws, _, _, cx| ws.toggle_sidebar(cx)),
-                    ))
-                    .child(if self.browser_window.is_some() {
-                        div()
-                            .id("tb-browser-win-pill")
-                            .h(theme::s(22.0))
-                            .px(theme::s(8.0))
-                            .mx(theme::s(2.0))
-                            .rounded(theme::s(6.0))
-                            .bg(theme::bg_list_active())
-                            .border_1()
-                            .border_color(theme::accent())
-                            .hover(|s| s.bg(theme::bg_elevated()))
-                            .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip(
-                                "Focus Remote Browser Window (Live Chrome + /browser)",
-                                Some("Ctrl+Shift+U"),
-                            ))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(theme::s(4.0))
-                            .text_size(theme::st(10.5))
-                            .text_color(theme::accent_link())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|ws, _, _, cx| {
-                                    cx.stop_propagation();
-                                    ws.focus_browser_window(cx);
-                                }),
-                            )
-                            .child(icons::icon(icons::GLOBE, 11.5, theme::accent_link()))
-                            .child("Browser")
-                            .into_any_element()
-                    } else {
-                        titlebar_icon_btn(
-                            "tb-browser-win",
-                            "Open Remote Browser (Live Chrome + /browser)",
-                            Some("Ctrl+Shift+U"),
-                            icons::GLOBE,
-                            false,
-                            cx.listener(|ws, _, _, cx| ws.open_browser_window(None, cx)),
-                        )
-                        .into_any_element()
-                    })
-                    .child(if self.code_window.is_some() {
-                        div()
-                            .id("tb-code-win-pill")
-                            .h(theme::s(22.0))
-                            .px(theme::s(8.0))
-                            .mx(theme::s(2.0))
-                            .rounded(theme::s(6.0))
-                            .bg(theme::bg_list_active())
-                            .border_1()
-                            .border_color(theme::accent())
-                            .hover(|s| s.bg(theme::bg_elevated()))
-                            .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip(
-                                "Focus Pop-Out File View Window (Ctrl+Shift+O to dock)",
-                                Some("Ctrl+Shift+O"),
-                            ))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(theme::s(4.0))
-                            .text_size(theme::st(10.5))
-                            .text_color(theme::accent_link())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|ws, _, _, cx| {
-                                    cx.stop_propagation();
-                                    ws.focus_code_window(cx);
-                                }),
-                            )
-                            .child(icons::icon(icons::OPEN_EXTERNAL, 11.5, theme::accent_link()))
-                            .child("Files")
-                            .into_any_element()
-                    } else {
-                        titlebar_icon_btn(
-                            "tb-code-win",
-                            "Pop Out Files Window",
-                            Some("Ctrl+Shift+O"),
-                            icons::OPEN_EXTERNAL,
-                            false,
-                            cx.listener(|ws, _, _, cx| ws.toggle_code_window(cx)),
-                        )
-                        .into_any_element()
-                    })
-                    .child({
-                        let main_slot = if self.split_open && self.code_window.is_none() {
-                            self.active_group
-                        } else {
-                            self.visible_single_slot()
-                        };
-                        let active_cs = self.groups[main_slot].active_split();
-                        let pending_here = self.pending_split.is_some_and(|p| p.slot == main_slot);
-                        let split_active =
-                            !in_access && (active_cs.is_some() || pending_here || self.split_open);
-                        let split_icon = match active_cs {
-                            Some((_, _, _, m)) if m.orientation == SplitOrientation::Vertical => {
-                                icons::SPLIT_VERTICAL
-                            }
-                            _ => icons::SPLIT_HORIZONTAL,
-                        };
-                        let tip_label = if active_cs.is_some() {
-                            "Split View Options (Reverse · Stacked · Separate · Close)"
-                        } else if pending_here {
-                            "Cancel Split View"
-                        } else {
-                            "New Split View"
-                        };
-                        div()
-                            .id("tb-toggle-split")
-                            .w(theme::s(26.0))
-                            .h(theme::s(26.0))
-                            .rounded(theme::s(6.0))
-                            .bg(if split_active {
-                                theme::bg_elevated()
-                            } else {
-                                theme::bg_rail()
-                            })
-                            .hover(|s| s.bg(theme::bg_elevated()))
-                            .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip(tip_label, Some("Ctrl+\\")))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |ws, ev: &gpui::MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
-                                    if let Some((sid, _, _, _)) = ws.groups[main_slot].active_split()
-                                    {
-                                        ws.show_split_view_menu(
-                                            main_slot,
-                                            sid,
-                                            ev.position,
-                                            window,
-                                            cx,
-                                        );
-                                    } else {
-                                        ws.start_or_toggle_chrome_split(
-                                            main_slot,
-                                            false,
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            )
-                            .child(icons::icon(
-                                split_icon,
-                                14.5,
-                                if split_active {
-                                    theme::accent_link()
+                    .when(!in_settings, |row| {
+                        row.child(titlebar_icon_btn(
+                            "tb-toggle-sidebar",
+                            "Toggle Sidebar",
+                            Some("Ctrl+Shift+B"),
+                            if self.settings.sidebar_right {
+                                if self.sidebar_open {
+                                    icons::LAYOUT_SIDEBAR_RIGHT
                                 } else {
-                                    theme::ink_primary()
-                                },
-                            ))
+                                    icons::LAYOUT_SIDEBAR_RIGHT_OFF
+                                }
+                            } else if self.sidebar_open {
+                                icons::LAYOUT_SIDEBAR_LEFT
+                            } else {
+                                icons::LAYOUT_SIDEBAR_LEFT_OFF
+                            },
+                            false,
+                            cx.listener(|ws, _, _, cx| ws.toggle_sidebar(cx)),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .id("tb-node-title")
+                            .px(theme::s(6.0))
+                            .py(theme::s(4.0))
+                            .rounded(theme::s(7.0))
+                            .when(!in_settings, |el| {
+                                el.hover(|s| s.bg(theme::bg_elevated()))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip(title_tooltip, Some(search_shortcut)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        cx.stop_propagation();
+                                        ws.open_palette(window, cx);
+                                    }))
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(7.0))
+                            .when(show_server_dot, |el| {
+                                el.child(
+                                    div()
+                                        .w(theme::s(6.5))
+                                        .h(theme::s(6.5))
+                                        .rounded(theme::s(4.0))
+                                        .flex_shrink_0()
+                                        .bg(srv_dot),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(theme::st(13.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink_bright())
+                                    .child(SharedString::from(window_title)),
+                            ),
+                    ),
+            )
+            // Center: open breathing room + native macOS titlebar drag & double-click zoom region
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_w(theme::s(16.0))
+                    .when(cfg!(target_os = "macos"), |el| {
+                        el.window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                if ev.click_count == 2 {
+                                    window.titlebar_double_click();
+                                }
+                            })
                     }),
             )
+            // Trailing edge: hidden when Settings is active so workspace chrome never leaks above Settings
+            .when(!in_settings, |bar| {
+                bar.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(theme::s(6.0))
+                        .when_some(self.render_titlebar_transfer_pill(cx), |el, pill| {
+                            el.child(pill)
+                        })
+                        .when_some(self.render_titlebar_update_pill(cx), |el, pill| {
+                            el.child(pill)
+                        })
+                        .when_some(self.render_titlebar_notify_pill(cx), |el, pill| {
+                            el.child(pill)
+                        })
+                        // Borderless quiet trailing search trigger (HIG search-fields.md)
+                        .child(
+                            div()
+                                .id("tb-search-trigger")
+                                .h(theme::s(28.0))
+                                .px(theme::s(10.0))
+                                .rounded(theme::s(14.0))
+                                .bg(theme::bg_surface())
+                                .when(theme::is_light_theme(), |el| el.shadow_sm())
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.78))
+                                .tooltip(tooltip::tip(
+                                    "Search servers, sessions, files & commands",
+                                    Some(search_shortcut),
+                                ))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(6.0))
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    ws.open_palette(window, cx);
+                                }))
+                                .child(icons::icon(icons::SEARCH, 12.5, theme::ink_muted()))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_size(theme::st(12.0))
+                                        .text_color(theme::ink_secondary())
+                                        .child("Search"),
+                                )
+                                .child(
+                                    div()
+                                        .ml(theme::s(4.0))
+                                        .whitespace_nowrap()
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(theme::st(10.0))
+                                        .text_color(theme::ink_muted())
+                                        .child(search_shortcut),
+                                ),
+                        )
+                        // Active popped-out Files window pill (only visible when detached)
+                        .when(self.code_window.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .id("tb-code-win-pill")
+                                    .h(theme::s(28.0))
+                                    .px(theme::s(10.0))
+                                    .rounded(theme::s(14.0))
+                                    .bg(theme::bg_list_active())
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip(
+                                        if cfg!(target_os = "macos") {
+                                            "Focus Pop-Out File View Window (⇧⌘O to dock)"
+                                        } else {
+                                            "Focus Pop-Out File View Window (Ctrl+Shift+O to dock)"
+                                        },
+                                        Some("Ctrl+Shift+O"),
+                                    ))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(5.0))
+                                    .text_size(theme::st(11.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::accent_link())
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        cx.stop_propagation();
+                                        ws.focus_code_window(cx);
+                                    }))
+                                    .child(icons::icon(icons::OPEN_EXTERNAL, 13.0, theme::accent_link()))
+                                    .child("Files"),
+                            )
+                        })
+                        // Borderless grouped icon cluster (Browser + Split)
+                        .child(
+                            div()
+                                .h(theme::s(28.0))
+                                .px(theme::s(3.0))
+                                .rounded(theme::s(14.0))
+                                .bg(theme::bg_surface())
+                                .when(theme::is_light_theme(), |el| el.shadow_sm())
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(2.0))
+                                .child(
+                                    div()
+                                        .id("tb-browser-win")
+                                        .w(theme::s(26.0))
+                                        .h(theme::s(22.0))
+                                        .rounded(theme::s(11.0))
+                                        .when(browser_active, |el| el.bg(theme::bg_list_active()))
+                                        .hover(|s| s.bg(theme::bg_elevated()))
+                                        .active(|s| s.opacity(0.75))
+                                        .tooltip(tooltip::tip(
+                                            if browser_active {
+                                                "Focus Remote Browser Window"
+                                            } else {
+                                                "Open Remote Browser (Live Chrome + /browser)"
+                                            },
+                                            Some("Ctrl+Shift+U"),
+                                        ))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |ws, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if ws.browser_window.is_some() {
+                                                ws.focus_browser_window(cx);
+                                            } else {
+                                                ws.open_browser_window(None, cx);
+                                            }
+                                        }))
+                                        .child(icons::icon(
+                                            icons::GLOBE,
+                                            14.0,
+                                            if browser_active {
+                                                theme::accent_link()
+                                            } else {
+                                                theme::ink_secondary()
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(1.0))
+                                        .h(theme::s(14.0))
+                                        .bg(theme::border_subtle()),
+                                )
+                                .child(
+                                    div()
+                                        .id("tb-toggle-split")
+                                        .w(theme::s(26.0))
+                                        .h(theme::s(22.0))
+                                        .rounded(theme::s(11.0))
+                                        .when(split_active, |el| el.bg(theme::bg_list_active()))
+                                        .hover(|s| s.bg(theme::bg_elevated()))
+                                        .active(|s| s.opacity(0.75))
+                                        .tooltip(tooltip::tip(split_tip, Some("Ctrl+\\")))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
+                                            if let Some((sid, _, _, _)) =
+                                                ws.groups[main_slot].active_split()
+                                            {
+                                                ws.show_split_view_menu(
+                                                    main_slot,
+                                                    sid,
+                                                    ev.position(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                ws.start_or_toggle_chrome_split(
+                                                    main_slot,
+                                                    false,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(icons::icon(
+                                            split_icon,
+                                            14.0,
+                                            if split_active {
+                                                theme::accent_link()
+                                            } else {
+                                                theme::ink_secondary()
+                                            },
+                                        )),
+                                ),
+                        )
+                        // Single prominent trailing primary action (hidden when active server is Offline)
+                        .when(!self.config.servers.is_empty() && !server_offline, |el| {
+                            el.child(
+                                div()
+                                    .id("tb-new-session")
+                                    .ml(theme::s(2.0))
+                                    .h(theme::s(28.0))
+                                    .px(theme::s(12.0))
+                                    .rounded(theme::s(14.0))
+                                    .bg(theme::btn_primary_bg())
+                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .active(|s| s.opacity(0.8))
+                                    .tooltip(tooltip::tip("New Session", Some("Ctrl+Shift+N")))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(5.0))
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        cx.stop_propagation();
+                                        ws.open_new_session_modal(window, cx);
+                                    }))
+                                    .child(icons::icon(icons::ADD, 13.0, theme::btn_primary_fg()))
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(theme::st(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::btn_primary_fg())
+                                            .child("New Session"),
+                                    ),
+                            )
+                        }),
+                )
+            })
     }
 
-    /// Scaled VS Code Activity Bar with rounded active pill & left accent indicator.
-    fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Authentic macOS Source-List Primary Navigation Rows (Workspace & Access Control only).
+    /// Arcade lives in the View menu and Command Palette so the primary working sidebar stays focused.
+    fn render_sidebar_mode_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let in_work = self.view_mode == ViewMode::Terminal;
         let in_access = self.view_mode == ViewMode::Access;
-        let in_settings = self.view_mode == ViewMode::Settings;
-        let in_arcade = self.view_mode == ViewMode::Arcade;
         let waiting_cnt = self.waiting_sessions_count();
         let grants_cnt = self
             .grants_by_server
@@ -9148,118 +9853,183 @@ impl Workspace {
             .map(|g| g.len())
             .unwrap_or(0);
 
+        let make_row = |id: &'static str,
+                        label: &'static str,
+                        icon_path: &'static str,
+                        active: bool,
+                        badge: Option<usize>,
+                        on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>| {
+            div()
+                .id(id)
+                .w_full()
+                .h(theme::s(30.0))
+                .px(theme::s(10.0))
+                .rounded(theme::s(8.0))
+                .when(active, |el| el.bg(theme::bg_list_active()))
+                .when(!active, |el| el.hover(|s| s.bg(theme::bg_elevated())))
+                .active(|s| s.opacity(0.78))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(8.0))
+                .on_click(move |ev, w, cx| {
+                    cx.stop_propagation();
+                    on_click(ev, w, cx);
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(9.0))
+                        .min_w_0()
+                        .child(icons::icon(icon_path, 14.5, theme::accent_link()))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(theme::st(13.0))
+                                .font_weight(if active {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if active {
+                                    theme::ink_bright()
+                                } else {
+                                    theme::ink_primary()
+                                })
+                                .child(label),
+                        ),
+                )
+                .when_some(badge, |el, n| {
+                    el.child(
+                        div()
+                            .text_size(theme::st(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::ink_muted())
+                            .child(SharedString::from(n.to_string())),
+                    )
+                })
+        };
+
         div()
-            .id("activity-bar")
-            .w(theme::s(48.0))
-            .h_full()
-            .bg(theme::bg_rail())
-            .border_r_1()
+            .id("sidebar-nav-drag")
+            .px(theme::s(8.0))
+            .pt(theme::s(10.0))
+            .pb(theme::s(8.0))
+            .border_b_1()
             .border_color(theme::border_subtle())
-            .drag_over::<DragSidebar>(|s, _, _, _| {
-                s.border_r_2().border_color(theme::accent())
+            .on_drag(DragSidebar, |_, _, _, cx| {
+                cx.new(|_| DragGhost {
+                    icon: icons::FILES,
+                    label: "Sidebar".into(),
+                })
             })
-            .on_drop(cx.listener(|ws, _: &DragSidebar, _, cx| {
-                ws.dock_sidebar(false, cx);
-            }))
-            .py(theme::s(4.0))
             .flex()
             .flex_col()
-            .justify_between()
-            .items_center()
-            // Top core views: Explorer, Access, Arcade
+            .gap(theme::s(2.0))
+            .child(make_row(
+                "sb-nav-work",
+                "Workspace",
+                icons::TERMINAL,
+                in_work,
+                (waiting_cnt > 0).then_some(waiting_cnt),
+                Box::new(cx.listener(|ws, _, window, cx| {
+                    ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
+                })),
+            ))
+            .child(make_row(
+                "sb-nav-access",
+                "Access Control",
+                icons::SHIELD,
+                in_access,
+                (grants_cnt > 0).then_some(grants_cnt),
+                Box::new(cx.listener(|ws, _, window, cx| {
+                    if ws.view_mode == ViewMode::Access {
+                        ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
+                    } else {
+                        ws.access_server = ws.active_server.clone();
+                        ws.refresh_grants(ws.access_server.clone(), cx);
+                        ws.set_view_mode(ViewMode::Access, Some(window), cx);
+                    }
+                })),
+            ))
+    }
+
+    /// Quiet Settings trigger opening the dedicated macOS Settings window (⌘, / Ctrl+,).
+    fn render_sidebar_settings_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let in_settings = self.settings_window.is_some() || self.view_mode == ViewMode::Settings;
+        let shortcut_hint = if cfg!(target_os = "macos") {
+            "⌘,"
+        } else {
+            "Ctrl+,"
+        };
+        div()
+            .flex_shrink_0()
+            .px(theme::s(8.0))
+            .py(theme::s(8.0))
+            .border_t_1()
+            .border_color(theme::border_subtle())
             .child(
                 div()
+                    .id("sb-nav-settings")
                     .w_full()
+                    .h(theme::s(30.0))
+                    .px(theme::s(10.0))
+                    .rounded(theme::s(8.0))
+                    .when(in_settings, |el| el.bg(theme::bg_list_active()))
+                    .when(!in_settings, |el| el.hover(|s| s.bg(theme::bg_elevated())))
+                    .active(|s| s.opacity(0.78))
+                    .tooltip(tooltip::tip("Open Settings Window", Some(shortcut_hint)))
+                    .cursor_pointer()
                     .flex()
-                    .flex_col()
-                    .gap(theme::s(2.0))
-                    .child(activity_bar_item(
-                        "act-explorer",
-                        "Explorer",
-                        Some("Ctrl+Shift+B"),
-                        icons::FILES,
-                        !in_access && !in_settings && !in_arcade && self.sidebar_open,
-                        true,
-                        if waiting_cnt > 0 {
-                            Some(waiting_cnt)
-                        } else {
-                            None
-                        },
-                        cx.listener(|ws, _, window, cx| {
-                            if ws.view_mode != ViewMode::Terminal {
-                                ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
-                                if !ws.sidebar_open {
-                                    ws.toggle_sidebar(cx);
-                                }
-                            } else {
-                                ws.toggle_sidebar(cx);
-                            }
-                        }),
-                    ))
-                    .child(activity_bar_item(
-                        "act-access",
-                        "Access Control & Team Invites",
-                        None,
-                        icons::SHIELD,
-                        in_access,
-                        true,
-                        if grants_cnt > 0 {
-                            Some(grants_cnt)
-                        } else {
-                            None
-                        },
-                        cx.listener(|ws, _, window, cx| {
-                            if ws.view_mode == ViewMode::Access {
-                                ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
-                            } else {
-                                ws.access_server = ws.active_server.clone();
-                                ws.refresh_grants(ws.access_server.clone(), cx);
-                                ws.set_view_mode(ViewMode::Access, Some(window), cx);
-                            }
-                        }),
-                    ))
-                    .child(activity_bar_item(
-                        "act-arcade",
-                        "SRV Arcade 3D",
-                        None,
-                        icons::GAMEPAD,
-                        in_arcade,
-                        true,
-                        None,
-                        cx.listener(|ws, _, window, cx| {
-                            let next = if ws.view_mode == ViewMode::Arcade {
-                                ViewMode::Terminal
-                            } else {
-                                ViewMode::Arcade
-                            };
-                            ws.set_view_mode(next, Some(window), cx);
-                        }),
-                    )),
-            )
-            // Bottom settings icon
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(theme::s(2.0))
-                    .child(activity_bar_item(
-                        "act-settings",
-                        "Settings & Themes",
-                        Some("Ctrl+,"),
-                        icons::SETTINGS_GEAR,
-                        in_settings,
-                        true,
-                        None,
-                        cx.listener(|ws, _, window, cx| {
-                            let next = if ws.view_mode == ViewMode::Settings {
-                                ViewMode::Terminal
-                            } else {
-                                ViewMode::Settings
-                            };
-                            ws.set_view_mode(next, Some(window), cx);
-                        }),
-                    )),
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(8.0))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.open_settings_window(None, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(9.0))
+                            .min_w_0()
+                            .child(icons::icon(
+                                icons::SETTINGS_GEAR,
+                                14.0,
+                                if in_settings {
+                                    theme::accent_link()
+                                } else {
+                                    theme::ink_secondary()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(theme::st(13.0))
+                                    .font_weight(if in_settings {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if in_settings {
+                                        theme::ink_bright()
+                                    } else {
+                                        theme::ink_primary()
+                                    })
+                                    .child("Settings"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(10.5))
+                            .text_color(theme::ink_muted())
+                            .child(shortcut_hint),
+                    ),
             )
     }
 
@@ -9278,7 +10048,7 @@ impl Workspace {
         let tab_seq = self.tab_anim_seqs[slot];
         let ws_drag = cx.entity().clone();
 
-        let (tab_icon, dot, title) = match &tab.kind {
+        let (tab_icon, tab_icon_color, dot, title) = match &tab.kind {
             TabKind::Terminal {
                 session_id,
                 pane,
@@ -9291,22 +10061,29 @@ impl Workspace {
                     .sessions_by_server
                     .get(&tab.server_host)
                     .and_then(|list| list.iter().find(|s| s.id == *session_id));
-                let (exited, waiting, title) = if let Some(s) = live_sess {
-                    (s.exited, s.waiting, s.display_title())
+                let (exited, waiting, title, agent_id) = if let Some(s) = live_sess {
+                    (s.exited, s.waiting, s.display_title(), s.agent.clone())
                 } else if is_active || split_focused {
                     let p = pane.read(cx);
-                    (p.exited, p.session.waiting, p.session.display_title())
+                    (
+                        p.exited,
+                        p.session.waiting,
+                        p.session.display_title(),
+                        p.session.agent.clone(),
+                    )
                 } else {
-                    (false, false, fallback_title.clone())
+                    (false, false, fallback_title.clone(), String::new())
                 };
+                // Only show a trailing status dot when attention/exited is needed; avoid icon+dot clutter on healthy tabs.
                 let dot = if exited {
-                    theme::ink_muted()
+                    Some(theme::ink_muted())
                 } else if waiting {
-                    theme::waiting()
+                    Some(theme::waiting())
                 } else {
-                    theme::ready()
+                    None
                 };
-                (icons::TERMINAL, Some(dot), title)
+                let (_, brand_fg) = theme::agent_semantic_colors(&agent_id);
+                (icons::agent_icon(&agent_id), Some(brand_fg), dot, title)
             }
             TabKind::Editor {
                 path,
@@ -9335,7 +10112,7 @@ impl Workspace {
                 } else {
                     None
                 };
-                (icons::FILE_CODE, dot, fname)
+                (icons::FILE_CODE, None, dot, fname)
             }
         };
         let drag_title = title.clone();
@@ -9381,20 +10158,18 @@ impl Workspace {
             .when_some(tab_hov_bg, |el, b| el.child(b))
             .when(!is_active && !in_split_capsule, |el| {
                 el.when_some(tab_hov_in, |el, hseq| {
-                    el.child(
+                    el.child(ui::maybe_animate(
                         div()
                             .absolute()
                             .top_0()
                             .left_0()
                             .h(px(1.5))
-                            .bg(theme::border_strong())
-                            .with_animation(
-                                SharedString::from(format!("tab-htop-{slot}-{idx}-{hseq}")),
-                                Animation::new(Duration::from_millis(160))
-                                    .with_easing(theme::ease_out_cubic),
-                                |bar, d| bar.w(relative(0.2 + 0.8 * d)).opacity(0.65 * d),
-                            ),
-                    )
+                            .bg(theme::border_strong()),
+                        SharedString::from(format!("tab-htop-{slot}-{idx}-{hseq}")),
+                        Animation::new(Duration::from_millis(160))
+                            .with_easing(theme::ease_out_cubic),
+                        |bar, d| bar.w(relative(0.2 + 0.8 * d)).opacity(0.65 * d),
+                    ))
                 })
             })
             .drag_over::<DragTab>(|s, _, _, _| s.border_l_2().border_color(theme::accent()))
@@ -9452,7 +10227,7 @@ impl Workspace {
                 }),
             )
             .when(is_active, |el| {
-                el.child(
+                el.child(ui::maybe_animate(
                     div()
                         .absolute()
                         .top_0()
@@ -9462,26 +10237,37 @@ impl Workspace {
                             theme::accent()
                         } else {
                             theme::border_widget()
-                        })
-                        .with_animation(
-                            SharedString::from(format!("tab-bar-{slot}-{idx}-{tab_seq}")),
-                            Animation::new(Duration::from_millis(185))
-                                .with_easing(theme::ease_out_cubic),
-                            |bar, d| bar.w(relative(0.25 + 0.75 * d)).opacity(0.2 + 0.8 * d),
-                        ),
-                )
+                        }),
+                    SharedString::from(format!("tab-bar-{slot}-{idx}-{tab_seq}")),
+                    Animation::new(Duration::from_millis(185))
+                        .with_easing(theme::ease_out_cubic),
+                    |bar, d| bar.w(relative(0.25 + 0.75 * d)).opacity(0.2 + 0.8 * d),
+                ))
             })
             .child(icons::icon(
                 tab_icon,
                 13.0,
-                if is_active && is_focused_group {
-                    theme::accent_link()
-                } else if is_active || (in_split_capsule && split_focused) {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_muted()
-                },
+                tab_icon_color.unwrap_or_else(|| {
+                    if is_active && is_focused_group {
+                        theme::accent_link()
+                    } else if is_active || (in_split_capsule && split_focused) {
+                        theme::ink_primary()
+                    } else {
+                        theme::ink_muted()
+                    }
+                }),
             ))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(theme::st(12.0))
+                    .text_color(if is_active || tab_is_hovered || (in_split_capsule && split_focused) {
+                        theme::ink_bright()
+                    } else {
+                        theme::ink_secondary()
+                    })
+                    .child(SharedString::from(title)),
+            )
             .when_some(dot, |el, dot_color| {
                 el.child(
                     div()
@@ -9494,44 +10280,34 @@ impl Workspace {
             })
             .child(
                 div()
-                    .whitespace_nowrap()
-                    .text_size(theme::st(12.0))
-                    .text_color(if is_active || tab_is_hovered || (in_split_capsule && split_focused) {
-                        theme::ink_bright()
-                    } else {
-                        theme::ink_secondary()
-                    })
-                    .child(SharedString::from(title)),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("tab-close-{slot}-{idx}")))
-                    .ml(theme::s(3.0))
-                    .w(theme::s(19.0))
-                    .h(theme::s(19.0))
-                    .rounded(theme::s(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme::bg_elevated()))
-                    .active(|s| s.opacity(0.75))
-                    .tooltip(tooltip::tip("Close Tab", Some("Ctrl+Shift+W")))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |ws, _, window, cx| {
-                            cx.stop_propagation();
-                            ws.close_tab(slot, idx, Some(window), cx);
-                        }),
-                    )
-                    .child(icons::icon(
-                        icons::CLOSE,
-                        12.0,
-                        if is_active {
-                            theme::ink_primary()
-                        } else {
-                            theme::ink_muted()
-                        },
-                    )),
+                    .ml(theme::s(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tab-close-{slot}-{idx}")))
+                            .w(theme::s(22.0))
+                            .h(theme::s(22.0))
+                            .rounded(theme::s(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip(tooltip::tip("Close Tab", Some("Ctrl+Shift+W")))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                cx.stop_propagation();
+                                ws.close_tab(slot, idx, Some(window), cx);
+                            }))
+                            .child(icons::icon(
+                                icons::CLOSE,
+                                12.0,
+                                if is_active {
+                                    theme::ink_primary()
+                                } else {
+                                    theme::ink_muted()
+                                },
+                            )),
+                    ),
             )
             .into_any_element()
     }
@@ -10666,6 +11442,11 @@ impl Workspace {
             let dirty = ed.dirty;
             let saving = ed.saving;
             let conflict = ed.external_conflict;
+            let cursor_pos_label = if cfg!(target_os = "macos") && !ed.binary {
+                Some(format!("Ln {}, Col {}", ed.cursor_line + 1, ed.cursor_col + 1))
+            } else {
+                None
+            };
             let host_pc = host.clone();
             let path_pc = path.clone();
             let ed_follow = editor.clone();
@@ -10674,7 +11455,7 @@ impl Workspace {
 
             return Some(
                 div()
-                    .h(theme::s(24.0))
+                    .h(theme::s(28.0))
                     .px(theme::s(12.0))
                     .bg(theme::bg_canvas())
                     .border_b_1()
@@ -10720,7 +11501,7 @@ impl Workspace {
                                     .rounded(theme::s(4.0))
                                     .bg(theme::ready_tint())
                                     .font_family(theme::mono_font_family())
-                                    .text_size(theme::st(9.5))
+                                    .text_size(theme::st(10.5))
                                     .text_color(theme::ready())
                                     .child(SharedString::from(format!("● {live_badge}"))),
                             )
@@ -10732,7 +11513,7 @@ impl Workspace {
                                         .rounded(theme::s(4.0))
                                         .bg(theme::accent())
                                         .font_family(theme::mono_font_family())
-                                        .text_size(theme::st(9.5))
+                                        .text_size(theme::st(10.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::accent_fg())
                                         .child(SharedString::from(note)),
@@ -10767,6 +11548,17 @@ impl Workspace {
                                         .text_color(theme::diff_deleted_bar())
                                         .child(SharedString::from(format!("-{deleted}"))),
                                 )
+                            })
+                            .when_some(cursor_pos_label, |el, pos| {
+                                el.child(
+                                    div()
+                                        .ml(theme::s(6.0))
+                                        .flex_shrink_0()
+                                        .font_family(theme::mono_font_family())
+                                        .text_size(theme::st(10.5))
+                                        .text_color(theme::ink_muted())
+                                        .child(SharedString::from(pos)),
+                                )
                             }),
                     )
                     .child(
@@ -10778,7 +11570,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .id("ed-follow-agent")
-                                    .h(theme::s(19.0))
+                                    .h(theme::s(22.0))
                                     .px(theme::s(7.0))
                                     .rounded(theme::s(5.0))
                                     .bg(if follow_agent {
@@ -10802,20 +11594,17 @@ impl Workspace {
                                     } else {
                                         theme::ink_muted()
                                     })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|ws, _, _, cx| {
-                                            cx.stop_propagation();
-                                            ws.settings.follow_agent_code =
-                                                !ws.settings.follow_agent_code;
-                                            if !ws.settings.follow_agent_code {
-                                                ws.agent_follow_tab = None;
-                                            }
-                                            ws.persist_layout();
-                                            ws.sync_dir_activity_watch(cx);
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        cx.stop_propagation();
+                                        ws.settings.follow_agent_code =
+                                            !ws.settings.follow_agent_code;
+                                        if !ws.settings.follow_agent_code {
+                                            ws.agent_follow_tab = None;
+                                        }
+                                        ws.persist_layout();
+                                        ws.sync_dir_activity_watch(cx);
+                                        cx.notify();
+                                    }))
                                     .child(if follow_agent {
                                         "Auto-Open Files: ON"
                                     } else {
@@ -10825,7 +11614,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .id("ed-follow-edits")
-                                    .h(theme::s(19.0))
+                                    .h(theme::s(22.0))
                                     .px(theme::s(7.0))
                                     .rounded(theme::s(5.0))
                                     .bg(if follow {
@@ -10849,7 +11638,7 @@ impl Workspace {
                                     } else {
                                         theme::ink_muted()
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         ed_follow.update(cx, |e, cx| e.toggle_follow_edits(cx));
                                     })
@@ -10882,7 +11671,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .id("ed-save-btn")
-                                    .h(theme::s(19.0))
+                                    .h(theme::s(22.0))
                                     .px(theme::s(8.0))
                                     .rounded(theme::s(5.0))
                                     .bg(if saving {
@@ -10919,7 +11708,7 @@ impl Workspace {
                                     } else {
                                         theme::ink_muted()
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         if !saving {
                                             ed_save.update(cx, |e, cx| e.save(false, cx));
@@ -10930,7 +11719,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .id("ed-popout-window")
-                                    .h(theme::s(19.0))
+                                    .h(theme::s(22.0))
                                     .px(theme::s(7.0))
                                     .rounded(theme::s(5.0))
                                     .bg(theme::bg_surface())
@@ -10939,7 +11728,7 @@ impl Workspace {
                                     .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::accent()))
                                     .active(|s| s.opacity(0.75))
                                     .tooltip(tooltip::tip(
-                                        "Open in Separate Full-Size Window (Alt+Tab)",
+                                        "Open in Separate Full-Size Window",
                                         Some("Ctrl+Shift+O"),
                                     ))
                                     .cursor_pointer()
@@ -10949,13 +11738,10 @@ impl Workspace {
                                     .font_family(theme::mono_font_family())
                                     .text_size(theme::st(10.0))
                                     .text_color(theme::ink_primary())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|ws, _, _, cx| {
-                                            cx.stop_propagation();
-                                            ws.pop_out_code_window(cx);
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        cx.stop_propagation();
+                                        ws.pop_out_code_window(cx);
+                                    }))
                                     .child(icons::icon(
                                         icons::OPEN_EXTERNAL,
                                         11.0,
@@ -10980,7 +11766,7 @@ impl Workspace {
         let show_agent_cmds = is_ai_coding_agent(&agent);
         Some(
             div()
-                .h(theme::s(24.0))
+                .h(theme::s(28.0))
                 .px(theme::s(12.0))
                 .bg(theme::bg_canvas())
                 .border_b_1()
@@ -11040,7 +11826,7 @@ impl Workspace {
                                 .border_1()
                                 .border_color(theme::border_subtle())
                                 .font_family(theme::mono_font_family())
-                                .text_size(theme::st(9.5))
+                                .text_size(theme::st(10.5))
                                 .text_color(theme::ink_muted())
                                 .child(SharedString::from(agent)),
                         )
@@ -11089,7 +11875,7 @@ impl Workspace {
                             "bc-ctrlc",
                             "^C",
                             "Send interrupt signal",
-                            Some("Ctrl+C"),
+                            Some(if cfg!(target_os = "macos") { "⌃C" } else { "Ctrl+C" }),
                             cx.listener(|ws, _, _, cx| ws.send_quick_action("^C", cx)),
                         )),
                 )
@@ -11157,7 +11943,11 @@ impl Workspace {
                                     .font_family(theme::mono_font_family())
                                     .text_size(theme::st(10.0))
                                     .text_color(theme::ink_muted())
-                                    .child("Enter to send · Shift+Enter newline · Ctrl+V image"),
+                                    .child(if cfg!(target_os = "macos") {
+                                        "Return to send · ⇧Return newline · ⌘V image"
+                                    } else {
+                                        "Enter to send · Shift+Enter newline · Ctrl+V image"
+                                    }),
                             ),
                     )
                     .child(
@@ -11212,16 +12002,14 @@ impl Workspace {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::btn_primary_fg())
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|ws, _, window, cx| {
-                                    ws.send_composer(window, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                cx.stop_propagation();
+                                ws.send_composer(window, cx);
+                            }))
                             .child("Send"),
                     ),
             );
-        if self.settings.reduced_motion {
+        if self.settings.reduced_motion || theme::reduced_motion() {
             panel.into_any_element()
         } else {
             panel
@@ -11241,24 +12029,39 @@ impl Workspace {
         let (remote_label, conn_label, conn_state) =
             status_bar_server_badge(&self.active_server, active_srv, online_state);
         let active_meta = self.active_session_info(cx);
-        let (session_status, latency_label) = match &active_meta {
+        let (session_status, session_agent, latency_label) = match &active_meta {
             Some((_, sess, lat)) => (
                 format!("{} · {}", sess.agent, sess.display_title()),
+                sess.agent.clone(),
                 lat.map(|ms| format!("{ms} ms")).unwrap_or_default(),
             ),
-            None => (String::new(), String::new()),
+            None => (String::new(), String::new(), String::new()),
         };
-        let telemetry_text = match self.stats_by_server.get(&self.active_server) {
-            Some(st) => {
-                let mem_used_g = st.mem_used_mb as f64 / 1024.0;
-                let mem_tot_g = (st.mem_total_mb as f64 / 1024.0).max(0.1);
-                format!(
-                    "CPU {:.2}/{}  RAM {:.1}/{:.0}G  Disk {:.0}/{:.0}G",
-                    st.load1, st.cpu_cores, mem_used_g, mem_tot_g, st.disk_used_gb, st.disk_total_gb
-                )
-            }
-            None => String::new(),
-        };
+        let telemetry_stats = self.stats_by_server.get(&self.active_server).map(|st| {
+            let cpu_pct = if st.cpu_cores > 0 {
+                (st.load1 / st.cpu_cores as f64) * 100.0
+            } else {
+                0.0
+            };
+            let ram_pct = if st.mem_total_mb > 0 {
+                (st.mem_used_mb as f64 / st.mem_total_mb as f64) * 100.0
+            } else {
+                0.0
+            };
+            let disk_pct = if st.disk_total_gb > 0.0 {
+                (st.disk_used_gb / st.disk_total_gb) * 100.0
+            } else {
+                0.0
+            };
+            (
+                format!("{:.1}/{}", st.load1, st.cpu_cores),
+                cpu_pct,
+                format!("{:.0}%", ram_pct.clamp(0.0, 100.0)),
+                ram_pct,
+                format!("{:.0}%", disk_pct.clamp(0.0, 100.0)),
+                disk_pct,
+            )
+        });
         let waiting_cnt = self.waiting_sessions_count();
         let editor_pos = self.active_editor().map(|ed| {
             let e = ed.read(cx);
@@ -11319,9 +12122,9 @@ impl Workspace {
             });
 
         div()
-            .h(theme::s(24.0))
+            .h(theme::s(22.0))
             .w_full()
-            .bg(theme::bg_rail())
+            .bg(theme::bg_canvas())
             .border_t_1()
             .border_color(theme::border_subtle())
             .flex()
@@ -11342,12 +12145,10 @@ impl Workspace {
                             .h_full()
                             .flex_shrink_0()
                             .px(theme::s(10.0))
-                            .rounded_r(theme::s(5.0))
-                            .bg(theme::accent())
-                            .hover(|s| s.bg(theme::accent_hover()))
+                            .hover(|s| s.bg(theme::bg_elevated()))
                             .active(|s| s.opacity(0.75))
                             .tooltip(tooltip::tip(
-                                "Switch server or open command palette",
+                                "Switch server or open Spotlight",
                                 Some("Ctrl+Shift+P"),
                             ))
                             .cursor_pointer()
@@ -11361,13 +12162,13 @@ impl Workspace {
                                     ws.open_palette(window, cx);
                                 }),
                             )
-                            .child(icons::icon(icons::REMOTE, 13.0, theme::accent_fg()))
+                            .child(icons::icon(icons::REMOTE, 12.0, theme::accent_link()))
                             .child(
                                 div()
                                     .whitespace_nowrap()
-                                    .text_size(theme::st(11.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::accent_fg())
+                                    .text_size(theme::st(10.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::ink_secondary())
                                     .child(SharedString::from(remote_label)),
                             ),
                     )
@@ -11419,7 +12220,11 @@ impl Workspace {
                                 .items_center()
                                 .gap(theme::s(5.0))
                                 .overflow_hidden()
-                                .child(icons::icon(icons::TERMINAL, 12.0, theme::ink_secondary()))
+                                .child(icons::icon(
+                                    icons::agent_icon(&session_agent),
+                                    12.0,
+                                    theme::agent_semantic_colors(&session_agent).1,
+                                ))
                                 .child(
                                     div()
                                         .whitespace_nowrap()
@@ -11512,13 +12317,12 @@ impl Workspace {
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |ws, _, window, cx| {
+                                        cx.listener(move |ws, _, _, cx| {
                                             cx.stop_propagation();
                                             if can_restart {
                                                 ws.restart_for_update(cx);
                                             } else {
-                                                ws.settings_tab = SettingsTab::Updates;
-                                                ws.set_view_mode(ViewMode::Settings, Some(window), cx);
+                                                ws.open_settings_window(Some(SettingsTab::Updates), cx);
                                             }
                                         }),
                                     )
@@ -11558,7 +12362,7 @@ impl Workspace {
                                 }),
                             )
                             .child(SharedString::from(xfer_txt));
-                        if any_running_xfer && !self.settings.reduced_motion {
+                        if any_running_xfer && !self.settings.reduced_motion && !theme::reduced_motion() {
                             el.child(pill.with_animation(
                                 "xfer-live-pulse",
                                 Animation::new(Duration::from_millis(950))
@@ -11601,14 +12405,9 @@ impl Workspace {
                             .text_color(theme::ink_secondary())
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|ws, _, window, cx| {
+                                cx.listener(|ws, _, _, cx| {
                                     cx.stop_propagation();
-                                    let next = if ws.view_mode == ViewMode::Settings {
-                                        ViewMode::Terminal
-                                    } else {
-                                        ViewMode::Settings
-                                    };
-                                    ws.set_view_mode(next, Some(window), cx);
+                                    ws.open_settings_window(None, cx);
                                 }),
                             )
                             .child(SharedString::from(font_label)),
@@ -11630,11 +12429,10 @@ impl Workspace {
                             .text_color(theme::ink_muted())
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|ws, _, window, cx| {
+                                cx.listener(|ws, _, _, cx| {
                                     cx.stop_propagation();
                                     if matches!(ws.update_status, UpdateStatus::ManualAction { .. }) {
-                                        ws.settings_tab = SettingsTab::Updates;
-                                        ws.set_view_mode(ViewMode::Settings, Some(window), cx);
+                                        ws.open_settings_window(Some(SettingsTab::Updates), cx);
                                     } else {
                                         ws.check_for_updates(true, cx);
                                     }
@@ -11642,18 +12440,17 @@ impl Workspace {
                             )
                             .child(SharedString::from(format!("v{}", updater::app_version()))),
                     )
-                    .when(!telemetry_text.is_empty(), |el| {
+                    .when_some(telemetry_stats, |el, (cpu_s, cpu_p, ram_s, ram_p, disk_s, disk_p)| {
                         el.child(
                             div()
                                 .h_full()
-                                .px(theme::s(8.0))
+                                .px(theme::s(7.0))
                                 .flex()
                                 .items_center()
-                                .whitespace_nowrap()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.0))
-                                .text_color(theme::ink_secondary())
-                                .child(SharedString::from(telemetry_text)),
+                                .gap(theme::s(9.0))
+                                .child(status_stat_meter("CPU", cpu_s, cpu_p))
+                                .child(status_stat_meter("RAM", ram_s, ram_p))
+                                .child(status_stat_meter("Disk", disk_s, disk_p)),
                         )
                     })
                     .child(
@@ -11712,9 +12509,14 @@ impl Workspace {
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|ws, _, _, cx| {
+                                cx.listener(|ws, _, w, cx| {
                                     cx.stop_propagation();
                                     ws.shortcuts_modal = !ws.shortcuts_modal;
+                                    if ws.shortcuts_modal {
+                                        ws.modal_trap_focus.focus(w);
+                                    } else {
+                                        ws.restore_focus(w, cx);
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -11743,10 +12545,9 @@ impl Workspace {
                             .gap(theme::s(4.0))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|ws, _, window, cx| {
+                                cx.listener(|ws, _, _, cx| {
                                     cx.stop_propagation();
-                                    ws.settings_tab = SettingsTab::Notifications;
-                                    ws.set_view_mode(ViewMode::Settings, Some(window), cx);
+                                    ws.open_settings_window(Some(SettingsTab::Notifications), cx);
                                 }),
                             )
                             .on_mouse_down(
@@ -11778,7 +12579,7 @@ impl Workspace {
                             .when(!self.settings.notify_on_waiting && !self.settings.notify_sound, |el| {
                                 el.child(
                                     div()
-                                        .text_size(theme::st(9.5))
+                                        .text_size(theme::st(10.5))
                                         .text_color(theme::ink_muted())
                                         .child("OFF"),
                                 )
@@ -11786,7 +12587,7 @@ impl Workspace {
                             .when(self.settings.notify_on_waiting && !self.settings.notify_sound, |el| {
                                 el.child(
                                     div()
-                                        .text_size(theme::st(9.5))
+                                        .text_size(theme::st(10.5))
                                         .text_color(theme::ink_muted())
                                         .child("MUTE"),
                                 )
@@ -11827,6 +12628,13 @@ impl Workspace {
             .unwrap_or(&[]);
         let quick_dirs = collect_quick_dirs(current_root, recent_dirs, live_sessions, pinned_dirs);
 
+        let selected_agent_label = agents
+            .iter()
+            .find(|(id, _)| *id == self.new_session_modal.selected_agent)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "Session".to_string());
+        let current_dir_val = self.new_session_modal.dir_input.read(cx).value.trim().to_string();
+
         div()
             .id("new-sess-backdrop")
             .absolute()
@@ -11837,29 +12645,31 @@ impl Workspace {
             .items_center()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|ws, _, _, cx| {
+                cx.listener(|ws, _, w, cx| {
                     cx.stop_propagation();
                     if ws.new_session_modal.creating {
                         return;
                     }
                     ws.new_session_modal.open = false;
+                    ws.restore_focus(w, cx);
                     cx.notify();
                 }),
             )
-            .child(
+            .child(ui::maybe_animate(
                 div()
-                    .w(theme::s(500.0))
-                    .bg(theme::bg_canvas())
+                    .w(theme::s(530.0))
+                    .bg(theme::glass_surface())
                     .border_1()
                     .border_color(theme::border_widget())
-                    .rounded(theme::s(12.0))
+                    .rounded(theme::s(16.0))
+                    .shadow_lg()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .h(theme::s(40.0))
+                            .h(theme::s(44.0))
                             .px(theme::s(16.0))
                             .bg(theme::bg_rail())
                             .border_b_1()
@@ -11871,15 +12681,15 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(theme::s(8.0))
-                                    .child(icons::icon(icons::TERMINAL, 15.0, theme::accent_link()))
+                                    .gap(theme::s(9.0))
+                                    .child(sidebar::render_srv_brand_badge(20.0))
                                     .child(
                                         div()
                                             .text_size(theme::st(13.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::ink_bright())
                                             .child(SharedString::from(format!(
-                                                "New Terminal Session — {}",
+                                                "New Session — {}",
                                                 self.active_server
                                             ))),
                                     ),
@@ -11890,8 +12700,9 @@ impl Workspace {
                                 Some("Esc"),
                                 icons::CLOSE,
                                 false,
-                                cx.listener(|ws, _, _, cx| {
+                                cx.listener(|ws, _, w, cx| {
                                     ws.new_session_modal.open = false;
+                                    ws.restore_focus(w, cx);
                                     cx.notify();
                                 }),
                             )),
@@ -11901,26 +12712,29 @@ impl Workspace {
                             .p(theme::s(16.0))
                             .flex()
                             .flex_col()
-                            .gap(theme::s(12.0))
+                            .gap(theme::s(14.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(theme::s(5.0))
+                                    .gap(theme::s(6.0))
                                     .child(
                                         div()
-                                            .text_size(theme::st(11.5))
-                                            .text_color(theme::ink_secondary())
-                                            .child("Agent / Shell Profile"),
+                                            .text_size(theme::st(10.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink_muted())
+                                            .child("AGENT / SHELL PROFILE"),
                                     )
                                     .child(div().flex().flex_wrap().gap(theme::s(6.0)).children(
                                         agents.into_iter().map(|(id, name)| {
                                             let active = self.new_session_modal.selected_agent == id;
                                             let id_c = id.clone();
+                                            let ico_path = icons::agent_icon(&id);
                                             div()
-                                                .px(theme::s(10.0))
-                                                .py(theme::s(4.0))
-                                                .rounded(theme::s(6.0))
+                                                .id(SharedString::from(format!("ns-agent-{id}")))
+                                                .px(theme::s(11.0))
+                                                .py(theme::s(6.0))
+                                                .rounded(theme::s(9.0))
                                                 .bg(if active {
                                                     theme::bg_list_active()
                                                 } else {
@@ -11932,6 +12746,8 @@ impl Workspace {
                                                 } else {
                                                     theme::border_strong()
                                                 })
+                                                .tab_index(0)
+                                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                                 .hover(|s| {
                                                     if active {
                                                         s.bg(theme::bg_list_active())
@@ -11939,21 +12755,33 @@ impl Workspace {
                                                         s.bg(theme::bg_input_hover())
                                                     }
                                                 })
+                                                .active(|s| s.opacity(0.78))
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::s(6.0))
                                                 .text_size(theme::st(12.0))
+                                                .font_weight(if active {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
                                                 .text_color(if active {
                                                     theme::ink_bright()
                                                 } else {
                                                     theme::ink_primary()
                                                 })
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |ws, _, _, cx| {
-                                                        ws.new_session_modal.selected_agent =
-                                                            id_c.clone();
-                                                        cx.notify();
-                                                    }),
-                                                )
+                                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    ws.new_session_modal.selected_agent =
+                                                        id_c.clone();
+                                                    cx.notify();
+                                                }))
+                                                .child(icons::icon(
+                                                    ico_path,
+                                                    13.0,
+                                                    theme::agent_semantic_colors(&id).1,
+                                                ))
                                                 .child(SharedString::from(name))
                                         }),
                                     )),
@@ -11962,38 +12790,68 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(theme::s(5.0))
+                                    .gap(theme::s(6.0))
                                     .child(
                                         div()
-                                            .text_size(theme::st(11.5))
-                                            .text_color(theme::ink_secondary())
-                                            .child("Working Directory"),
+                                            .text_size(theme::st(10.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink_muted())
+                                            .child("WORKING DIRECTORY"),
                                     )
                                     .child(self.new_session_modal.dir_input.clone())
-                                    .child(div().flex().flex_wrap().gap(theme::s(4.0)).children(
-                                        quick_dirs.into_iter().map(|d| {
+                                    .child(div().flex().flex_wrap().gap(theme::s(5.0)).children(
+                                        quick_dirs.into_iter().enumerate().map(|(qidx, d)| {
+                                            let is_cur = current_dir_val == d;
                                             let d_c = d.clone();
                                             div()
-                                                .px(theme::s(7.0))
-                                                .py(theme::s(2.5))
-                                                .rounded(theme::s(5.0))
-                                                .bg(theme::bg_input())
+                                                .id(SharedString::from(format!("ns-qdir-{qidx}")))
+                                                .px(theme::s(8.0))
+                                                .py(theme::s(3.0))
+                                                .rounded(theme::s(6.0))
+                                                .bg(if is_cur {
+                                                    theme::bg_list_active()
+                                                } else {
+                                                    theme::bg_input()
+                                                })
                                                 .border_1()
-                                                .border_color(theme::border_strong())
-                                                .hover(|s| s.bg(theme::bg_input_hover()))
+                                                .border_color(if is_cur {
+                                                    theme::accent()
+                                                } else {
+                                                    theme::border_strong()
+                                                })
+                                                .tab_index(0)
+                                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                                .hover(|s| {
+                                                    if is_cur {
+                                                        s.bg(theme::bg_list_active())
+                                                    } else {
+                                                        s.bg(theme::bg_input_hover())
+                                                    }
+                                                })
+                                                .active(|s| s.opacity(0.78))
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::s(5.0))
                                                 .font_family(theme::mono_font_family())
                                                 .text_size(theme::st(11.0))
-                                                .text_color(theme::ink_primary())
+                                                .text_color(if is_cur {
+                                                    theme::ink_bright()
+                                                } else {
+                                                    theme::ink_primary()
+                                                })
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |ws, _, _, cx| {
-                                                        ws.new_session_modal.dir_input.update(
-                                                            cx,
-                                                            |i, cx| i.set_value(d_c.clone(), cx),
-                                                        );
-                                                    }),
-                                                )
+                                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    ws.new_session_modal.dir_input.update(
+                                                        cx,
+                                                        |i, cx| i.set_value(d_c.clone(), cx),
+                                                    );
+                                                }))
+                                                .child(icons::icon(
+                                                    icons::FOLDER,
+                                                    11.5,
+                                                    theme::folder_tint(),
+                                                ))
                                                 .child(SharedString::from(d))
                                         }),
                                     )),
@@ -12002,12 +12860,13 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(theme::s(5.0))
+                                    .gap(theme::s(6.0))
                                     .child(
                                         div()
-                                            .text_size(theme::st(11.5))
-                                            .text_color(theme::ink_secondary())
-                                            .child("Session Name (optional)"),
+                                            .text_size(theme::st(10.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink_muted())
+                                            .child("SESSION NAME (OPTIONAL)"),
                                     )
                                     .child(self.new_session_modal.name_input.clone()),
                             )
@@ -12038,41 +12897,41 @@ impl Workspace {
                             .gap(theme::s(8.0))
                             .child(secondary_btn(
                                 "Cancel",
-                                cx.listener(|ws, _, _, cx| {
+                                cx.listener(|ws, _, w, cx| {
                                     ws.new_session_modal.open = false;
+                                    ws.restore_focus(w, cx);
                                     cx.notify();
                                 }),
                             ))
                             .child(
                                 div()
-                                    .px(theme::s(14.0))
-                                    .py(theme::s(5.0))
-                                    .rounded(theme::s(6.0))
+                                    .id("new-sess-launch-btn")
+                                    .px(theme::s(16.0))
+                                    .py(theme::s(6.0))
+                                    .rounded(theme::s(8.0))
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .tab_index(0)
+                                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                     .text_size(theme::st(12.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::btn_primary_fg())
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|ws, _, window, cx| {
-                                            ws.submit_new_session(window, cx);
-                                        }),
-                                    )
-                                    .child(if self.new_session_modal.creating {
-                                        "Launching..."
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        cx.stop_propagation();
+                                        ws.submit_new_session(window, cx);
+                                    }))
+                                    .child(SharedString::from(if self.new_session_modal.creating {
+                                        "Launching...".to_string()
                                     } else {
-                                        "Launch Session"
-                                    }),
+                                        format!("Launch {selected_agent_label}")
+                                    })),
                             ),
-                    )
-                    .with_animation(
-                        "new-sess-enter",
-                        Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
-                        |el, d| el.opacity(0.25 + 0.75 * d),
                     ),
-            )
+                "new-sess-enter",
+                Animation::new(Duration::from_millis(210)).with_easing(theme::ease_apple_spring),
+                |el, d| el.opacity(0.15 + 0.85 * d).mt(theme::s((1.0 - d) * 6.0)),
+            ))
             .into_any_element()
     }
 
@@ -12087,12 +12946,14 @@ impl Workspace {
             .items_center()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|ws, _, _, cx| {
+                cx.listener(|ws, _, w, cx| {
+                    cx.stop_propagation();
                     ws.rename_modal.open = false;
+                    ws.restore_focus(w, cx);
                     cx.notify();
                 }),
             )
-            .child(
+            .child(ui::maybe_animate(
                 div()
                     .w(theme::s(420.0))
                     .bg(theme::bg_canvas())
@@ -12126,8 +12987,9 @@ impl Workspace {
                                 Some("Esc"),
                                 icons::CLOSE,
                                 false,
-                                cx.listener(|ws, _, _, cx| {
+                                cx.listener(|ws, _, w, cx| {
                                     ws.rename_modal.open = false;
+                                    ws.restore_focus(w, cx);
                                     cx.notify();
                                 }),
                             )),
@@ -12145,8 +13007,9 @@ impl Workspace {
                             .gap(theme::s(8.0))
                             .child(secondary_btn(
                                 "Cancel",
-                                cx.listener(|ws, _, _, cx| {
+                                cx.listener(|ws, _, w, cx| {
                                     ws.rename_modal.open = false;
+                                    ws.restore_focus(w, cx);
                                     cx.notify();
                                 }),
                             ))
@@ -12159,23 +13022,23 @@ impl Workspace {
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
                                     .active(|s| s.opacity(0.75))
+                                    .tab_index(0)
+                                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                     .text_size(theme::st(12.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::btn_primary_fg())
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|ws, _, _, cx| ws.submit_rename(cx)),
-                                    )
+                                    .on_click(cx.listener(|ws, _, w, cx| {
+                                        cx.stop_propagation();
+                                        ws.submit_rename(w, cx);
+                                    }))
                                     .child("Save"),
                             ),
-                    )
-                    .with_animation(
-                        "rename-enter",
-                        Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
-                        |el, d| el.opacity(0.25 + 0.75 * d),
                     ),
-            )
+                "rename-enter",
+                Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
+                |el, d| el.opacity(0.25 + 0.75 * d),
+            ))
             .into_any_element()
     }
 
@@ -12235,7 +13098,7 @@ impl Workspace {
                     cx.notify();
                 }),
             )
-            .child(
+            .child(ui::maybe_animate(
                 div()
                     .w(theme::s(440.0))
                     .bg(theme::bg_canvas())
@@ -12341,39 +13204,40 @@ impl Workspace {
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
                                     .active(|s| s.opacity(0.75))
+                                    .tab_index(0)
+                                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                     .text_size(theme::st(12.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::btn_primary_fg())
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|ws, _, w, cx| ws.submit_file_prompt(w, cx)),
-                                    )
+                                    .on_click(cx.listener(|ws, _, w, cx| {
+                                        cx.stop_propagation();
+                                        ws.submit_file_prompt(w, cx);
+                                    }))
                                     .child(if self.file_prompt_modal.submitting {
                                         "Working..."
                                     } else {
                                         submit_lbl
                                     }),
                             ),
-                    )
-                    .with_animation(
-                        "fp-enter",
-                        Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
-                        |el, d| el.opacity(0.25 + 0.75 * d),
                     ),
-            )
+                "fp-enter",
+                Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
+                |el, d| el.opacity(0.25 + 0.75 * d),
+            ))
             .into_any_element()
     }
 
-    fn render_confirm_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let modal = self.confirm_modal.as_ref()?;
-        if self.confirm_modal_window == self.code_window.map(Into::into) && self.code_window.is_some() {
+    fn render_confirm_modal(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.confirm_modal_in_window(window) {
             return None;
         }
+        let modal = self.confirm_modal.as_ref()?;
         Some(render_confirm_modal_view(
             modal,
             self.settings.reduced_motion,
             cx.entity().clone(),
+            self.confirm_modal_focus_handles(),
         ))
     }
 
@@ -12473,14 +13337,25 @@ impl Workspace {
                                     .gap(theme::s(14.0))
                                     .child(shortcut_group(
                                         "Tabs & Navigation",
-                                        &[
-                                            ("Next Tab", "Ctrl+Tab"),
-                                            ("Previous Tab", "Ctrl+Shift+Tab"),
-                                            ("Jump to Tab 1–9", "Alt+1"),
-                                            ("Close Tab (Main)", "Ctrl+Shift+W"),
-                                            ("Close Tab (Files Window)", "Ctrl+W"),
-                                            ("Rename Session", "Alt+R"),
-                                        ],
+                                        if cfg!(target_os = "macos") {
+                                            &[
+                                                ("Next Tab", "Ctrl+Tab"),
+                                                ("Previous Tab", "Ctrl+Shift+Tab"),
+                                                ("Jump to Tab 1–9", "Alt+1"),
+                                                ("Close Tab", "Ctrl+W"),
+                                                ("Close Window", "Ctrl+Shift+W"),
+                                                ("Rename Session", "Alt+R"),
+                                            ]
+                                        } else {
+                                            &[
+                                                ("Next Tab", "Ctrl+Tab"),
+                                                ("Previous Tab", "Ctrl+Shift+Tab"),
+                                                ("Jump to Tab 1–9", "Alt+1"),
+                                                ("Close Tab (Main)", "Ctrl+Shift+W"),
+                                                ("Close Tab (Files Window)", "Ctrl+W"),
+                                                ("Rename Session", "Alt+R"),
+                                            ]
+                                        },
                                     ))
                                     .child(shortcut_group(
                                         "Editor & Terminal",
@@ -12505,7 +13380,11 @@ impl Workspace {
                             .border_color(theme::border_subtle())
                             .text_size(theme::st(11.0))
                             .text_color(theme::ink_secondary())
-                            .child("Raw terminal keys (Ctrl+C, Ctrl+D, Ctrl+W, Ctrl+B, Ctrl+K, Ctrl+N) pass directly to bash, vim, and tmux."),
+                            .child(if cfg!(target_os = "macos") {
+                                "App commands use ⌘; raw terminal keys (⌃C, ⌃D, ⌃W, ⌃B, ⌃K, ⌃N) pass directly to bash, vim, and tmux."
+                            } else {
+                                "Raw terminal keys (Ctrl+C, Ctrl+D, Ctrl+W, Ctrl+B, Ctrl+K, Ctrl+N) pass directly to bash, vim, and tmux."
+                            }),
                     ),
             )
             .child(
@@ -12527,7 +13406,7 @@ impl Workspace {
                     )),
             );
 
-        let card_el = if self.settings.reduced_motion {
+        let card_el = if self.settings.reduced_motion || theme::reduced_motion() {
             card.into_any_element()
         } else {
             card.with_animation(
@@ -12623,6 +13502,11 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cur_fs = window.is_fullscreen();
+        if cur_fs != self.last_menu_fullscreen {
+            self.last_menu_fullscreen = cur_fs;
+            crate::update_native_menus(self.sidebar_open, cur_fs, cx);
+        }
         if self.split_drag_active && !cx.has_active_drag() {
             self.split_drag_active = false;
         }
@@ -12678,9 +13562,10 @@ impl Render for Workspace {
 
         let ws_entity = cx.entity().clone();
 
-        // Sidebar with zero-reflow opacity transition (closed or Arcade hides Explorer for full-bleed stage).
+        // Floating Inset macOS Tahoe Source-List Sidebar (hidden in Arcade and fallback Settings)
         let sb_ent = ws_entity.clone();
-        let show_sidebar = self.sidebar_open && self.view_mode != ViewMode::Arcade;
+        let show_sidebar = self.sidebar_open
+            && !matches!(self.view_mode, ViewMode::Arcade | ViewMode::Settings);
         let sidebar_el = if show_sidebar {
             let inner = sidebar::render_sidebar(
                 SidebarProps {
@@ -12715,26 +13600,36 @@ impl Render for Workspace {
                     sb_ent.update(cx, |ws, cx| ws.handle_sidebar_action(act, w, cx));
                 },
             );
-            let seq = self.sidebar_anim_seq;
-            if seq == 0 {
-                Some(inner)
-            } else {
-                Some(
+            let floating_card = div()
+                .w(px(sidebar_w))
+                .h_full()
+                .flex_shrink_0()
+                .pb(theme::s(10.0))
+                .when(!sidebar_right, |el| el.pl(theme::s(10.0)))
+                .when(sidebar_right, |el| el.pr(theme::s(10.0)))
+                .drag_over::<DragSidebar>(|s, _, _, _| s.opacity(0.9))
+                .on_drop(cx.listener(move |ws, _: &DragSidebar, _, cx| {
+                    ws.dock_sidebar(sidebar_right, cx);
+                }))
+                .child(
                     div()
-                        .h_full()
-                        .w(px(sidebar_w))
-                        .flex_shrink_0()
+                        .size_full()
+                        .rounded(theme::s(16.0))
+                        .bg(if cfg!(target_os = "macos") {
+                            theme::bg_rail_vibrant()
+                        } else {
+                            theme::bg_rail()
+                        })
+                        .when(theme::is_light_theme(), |el| el.shadow_sm())
                         .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_sidebar_mode_strip(cx))
                         .child(inner)
-                        .with_animation(
-                            SharedString::from(format!("sb-fade-{seq}")),
-                            Animation::new(Duration::from_millis(175))
-                                .with_easing(theme::ease_out_cubic),
-                            move |el, d| el.opacity(0.20 + 0.80 * d),
-                        )
-                        .into_any_element(),
+                        .child(self.render_sidebar_settings_footer(cx)),
                 )
-            }
+                .into_any_element();
+            Some(floating_card)
         } else {
             None
         };
@@ -12743,11 +13638,10 @@ impl Render for Workspace {
             Some(
                 div()
                     .id("sidebar-resize-handle")
-                    .w(px(5.0))
+                    .w(px(10.0))
                     .h_full()
                     .flex_shrink_0()
-                    .bg(theme::bg_rail())
-                    .hover(|s| s.bg(theme::accent()))
+                    .bg(theme::bg_window_root())
                     .cursor(CursorStyle::ResizeLeftRight)
                     .on_drag(DragSplitter::Sidebar, |_, _, _, cx| cx.new(|_| EmptyDrag)),
             )
@@ -12755,20 +13649,21 @@ impl Render for Workspace {
             None
         };
 
-        // Main center content: Settings OR Access Control OR Draggable Code + Agent Workbench Stage
+        // Main center content: fallback single-sidebar Settings OR Access Control OR Workbench Stage
         let main_area: AnyElement = if self.view_mode == ViewMode::Settings {
             let es = ws_entity.clone();
             let agent_choices = self.available_agents(&self.active_server);
             settings_view::render_settings_view(
                 &self.settings,
                 self.settings_tab,
-                self.settings_tab_anim_seq,
-                self.settings_tab_dir,
                 &self.settings_tab_hover,
                 &self.update_status,
                 &agent_choices,
                 &self.settings_download_input,
                 &self.settings_mirror_input,
+                &self.settings_ui_state,
+                true,
+                false,
                 move |act, w, cx| {
                     es.update(cx, |ws, cx| ws.handle_settings_action(act, w, cx));
                 },
@@ -12810,140 +13705,424 @@ impl Render for Workspace {
                 !self.split_open && self.total_tabs() == 0
             };
             let blocks_area: AnyElement = if show_watermark {
-                // Iconic Empty Editor Watermark / Calm First-Run Welcome
                 let no_servers = self.config.servers.is_empty();
+                let online_state = self.online_map.get(&self.active_server).copied();
+                let active_srv = self.config.server_by_host(&self.active_server);
+                let (_, _, conn_state) =
+                    status_bar_server_badge(&self.active_server, active_srv, online_state);
+                let is_offline = !no_servers && conn_state == ServerConnState::Offline;
+                let is_connecting = !no_servers && conn_state == ServerConnState::Connecting;
+                let is_ready = !no_servers && !is_offline && !is_connecting;
+
+                let hub_agents: Vec<(String, String)> = if is_ready {
+                    self.available_agents(&self.active_server)
+                        .into_iter()
+                        .take(4)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let recent_dirs = self
+                    .settings
+                    .recent_dirs
+                    .get(&self.active_server)
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                let live_sessions = self
+                    .sessions_by_server
+                    .get(&self.active_server)
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                let pinned_dirs = self
+                    .config
+                    .server_by_host(&self.active_server)
+                    .map(|s| s.pinned_dirs.as_slice())
+                    .unwrap_or(&[]);
+                let quick_dirs: Vec<String> = if is_ready {
+                    collect_quick_dirs(
+                        (!self.file_tree.root_path.is_empty())
+                            .then_some(self.file_tree.root_path.as_str()),
+                        recent_dirs,
+                        live_sessions,
+                        pinned_dirs,
+                    )
+                    .into_iter()
+                    .take(5)
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+                let hub_stats = self.stats_by_server.get(&self.active_server).cloned();
+                let hub_status_line = match &hub_stats {
+                    Some(st) => {
+                        let ram_pct = if st.mem_total_mb > 0 {
+                            ((st.mem_used_mb as f64 / st.mem_total_mb as f64) * 100.0)
+                                .clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        let disk_pct = if st.disk_total_gb > 0.0 {
+                            ((st.disk_used_gb / st.disk_total_gb) * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        format!(
+                            "CPU {:.1}/{} · RAM {:.0}% · Disk {:.0}%",
+                            st.load1, st.cpu_cores, ram_pct, disk_pct
+                        )
+                    }
+                    None => "Connected · Choose a recent project or start a session".to_string(),
+                };
+                let active_host_display = if self.active_server.is_empty() {
+                    "Server".to_string()
+                } else {
+                    self.active_server.clone()
+                };
+                let has_other_servers = self.config.servers.len() > 1;
+
                 div()
+                    .id("workspace-hub-scroll")
                     .flex_1()
                     .h_full()
                     .bg(theme::bg_canvas())
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .justify_center()
-                    .gap(theme::s(if no_servers { 18.0 } else { 24.0 }))
-                    .child(sidebar::render_srv_mark(
-                        if no_servers { 96.0 } else { 132.0 },
-                        if no_servers { theme::accent() } else { theme::bg_watermark() },
-                    ))
-                    .when(!no_servers, |col| {
-                        col.child(
+                    .when(no_servers || is_offline || is_connecting, |el| {
+                        el.justify_center()
+                    })
+                    .px(theme::s(32.0))
+                    .py(theme::s(30.0))
+                    // Honest Offline State: zero clickable agent rows or ghost workspace folders!
+                    .when(is_offline, |stage| {
+                        let host_reconn = self.active_server.clone();
+                        let ws_reconn = ws_entity.clone();
+                        let ws_switch = ws_entity.clone();
+                        let switch_label = if has_other_servers {
+                            "Switch Server"
+                        } else {
+                            "Add Server"
+                        };
+                        let icon_badge = div()
+                            .w(theme::s(56.0))
+                            .h(theme::s(56.0))
+                            .rounded(theme::s(16.0))
+                            .bg(theme::danger_tint())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icons::icon(icons::SERVER_OFFLINE, 26.0, theme::danger()))
+                            .into_any_element();
+                        stage.child(ui::empty_state(
+                            icon_badge,
+                            format!("{active_host_display} is Offline"),
+                            "Reconnect to start sessions and browse remote files, or switch to another server.",
+                            vec![
+                                ui::push_button(
+                                    "hub-offline-reconnect",
+                                    "Reconnect",
+                                    ButtonStyle::Prominent,
+                                    false,
+                                    move |_, cx| {
+                                        ws_reconn.update(cx, |ws, cx| {
+                                            ws.reconnect_server(&host_reconn, cx);
+                                        });
+                                    },
+                                ),
+                                ui::push_button(
+                                    "hub-offline-switch",
+                                    switch_label,
+                                    ButtonStyle::Secondary,
+                                    false,
+                                    move |w, cx| {
+                                        ws_switch.update(cx, |ws, cx| {
+                                            if has_other_servers {
+                                                ws.open_palette(w, cx);
+                                            } else {
+                                                ws.open_onboard_modal(OnboardTab::Ssh, w, cx);
+                                            }
+                                        });
+                                    },
+                                ),
+                            ],
+                        ))
+                    })
+                    // Honest Connecting State
+                    .when(is_connecting, |stage| {
+                        let icon_badge = div()
+                            .w(theme::s(56.0))
+                            .h(theme::s(56.0))
+                            .rounded(theme::s(16.0))
+                            .bg(theme::bg_surface())
+                            .when(theme::is_light_theme(), |el| el.shadow_sm())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icons::icon(icons::SERVER, 24.0, theme::waiting()))
+                            .into_any_element();
+                        stage.child(ui::empty_state(
+                            icon_badge,
+                            format!("Connecting to {active_host_display}…"),
+                            "Establishing a live session stream and loading your workspace.",
+                            vec![],
+                        ))
+                    })
+                    // Online Hub: calm, focused, zero competing 10-row double cards
+                    .when(is_ready, |stage| {
+                        let dir_rows: Vec<AnyElement> = quick_dirs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, dir)| {
+                                let d_c = dir.clone();
+                                let short = dir
+                                    .trim_end_matches('/')
+                                    .rsplit('/')
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(dir.as_str())
+                                    .to_string();
+                                div()
+                                    .id(SharedString::from(format!("hub-dir-{idx}")))
+                                    .w_full()
+                                    .px(theme::s(16.0))
+                                    .py(theme::s(11.0))
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .active(|s| s.opacity(0.8))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme::s(12.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, _, window, cx| {
+                                            cx.stop_propagation();
+                                            ws.open_new_session_modal_in_dir(
+                                                d_c.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(10.0))
+                                            .min_w_0()
+                                            .child(icons::icon(
+                                                icons::FOLDER,
+                                                16.0,
+                                                theme::folder_tint(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(theme::st(13.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::ink_bright())
+                                                    .child(SharedString::from(short)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(12.0))
+                                                    .text_color(theme::ink_muted())
+                                                    .child(SharedString::from(dir)),
+                                            )
+                                            .child(icons::icon(
+                                                icons::CHEVRON_RIGHT,
+                                                13.0,
+                                                theme::ink_muted(),
+                                            )),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+
+                        stage.child(
                             div()
+                                .w_full()
+                                .max_w(theme::s(600.0))
                                 .flex()
                                 .flex_col()
-                                .gap(theme::s(10.0))
-                                .child(watermark_row("Show All Commands", "Ctrl+Shift+P"))
-                                .child(watermark_row("New Session", "Ctrl+Shift+N"))
-                                .child(watermark_row("Split View", "Ctrl+\\"))
-                                .child(watermark_row("Toggle Explorer", "Ctrl+Shift+B"))
-                                .child(watermark_row("Toggle Prompt Panel", "Ctrl+Shift+M")),
+                                .gap(theme::s(24.0))
+                                // Calm editorial macOS Hub header
+                                .child(
+                                    div()
+                                        .px(theme::s(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::s(14.0))
+                                        .child(sidebar::render_srv_brand_badge(40.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(theme::s(2.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(theme::st(21.0))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(theme::ink_bright())
+                                                        .child("Workspace"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(theme::st(12.5))
+                                                        .text_color(theme::ink_muted())
+                                                        .child(SharedString::from(hub_status_line)),
+                                                ),
+                                        ),
+                                )
+                                // Single compact horizontal Quick Start agent bar (no 6-row competing stack)
+                                .when(!hub_agents.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(8.0))
+                                            .child(
+                                                div()
+                                                    .px(theme::s(12.0))
+                                                    .text_size(theme::st(12.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::ink_secondary())
+                                                    .child("Quick Start"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .gap(theme::s(10.0))
+                                                    .children(hub_agents.into_iter().enumerate().map(
+                                                        |(idx, (id, name))| {
+                                                            let id_c = id.clone();
+                                                            let ico_path = icons::agent_icon(&id);
+                                                            let (badge_bg, icon_fg) =
+                                                                theme::agent_semantic_colors(&id);
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "hub-ag-{idx}"
+                                                                )))
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .px(theme::s(12.0))
+                                                                .py(theme::s(11.0))
+                                                                .rounded(theme::s(12.0))
+                                                                .bg(theme::bg_surface())
+                                                                .when(theme::is_light_theme(), |el| {
+                                                                    el.shadow_sm()
+                                                                })
+                                                                .hover(|s| s.bg(theme::bg_elevated()))
+                                                                .active(|s| s.opacity(0.8))
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(theme::s(9.0))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |ws, _, window, cx| {
+                                                                            cx.stop_propagation();
+                                                                            ws.open_new_session_modal_for_agent(
+                                                                                id_c.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .w(theme::s(26.0))
+                                                                        .h(theme::s(26.0))
+                                                                        .rounded(theme::s(7.0))
+                                                                        .bg(badge_bg)
+                                                                        .flex_shrink_0()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .child(icons::icon(
+                                                                            ico_path, 14.0, icon_fg,
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_size(theme::st(13.0))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme::ink_bright(),
+                                                                        )
+                                                                        .child(SharedString::from(
+                                                                            name,
+                                                                        )),
+                                                                )
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                })
+                                // Borderless Recent Workspaces card (shared ui::inset_group_with_inset)
+                                .when(!dir_rows.is_empty(), |col| {
+                                    col.child(ui::inset_group_with_inset(
+                                        Some("Recent Workspaces"),
+                                        None,
+                                        42.0,
+                                        dir_rows,
+                                    ))
+                                }),
                         )
                     })
-                    .when(no_servers, |col| {
-                        col.child(
+                    .when(no_servers, |stage| {
+                        let ws_ssh = ws_entity.clone();
+                        let ws_join = ws_entity.clone();
+                        stage.child(ui::empty_state(
                             div()
-                                .text_size(theme::st(18.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::ink_bright())
-                                .child("Welcome to SRV"),
-                        )
-                        .child(
-                            div()
-                                .max_w(theme::s(420.0))
-                                .text_size(theme::st(12.5))
-                                .text_color(theme::ink_secondary())
-                                .child("Connect a Linux server over SSH or join a team node with an invite link."),
-                        )
-                        .child(
-                            div()
-                                .mt(theme::s(6.0))
-                                .flex()
-                                .items_center()
-                                .gap(theme::s(10.0))
-                                .child(
-                                    div()
-                                        .id("wm-add-ssh-btn")
-                                        .px(theme::s(16.0))
-                                        .py(theme::s(7.5))
-                                        .rounded(theme::s(8.0))
-                                        .bg(theme::btn_primary_bg())
-                                        .hover(|s| s.bg(theme::btn_primary_hover()))
-                                        .active(|s| s.opacity(0.75))
-                                        .tooltip(tooltip::tip("Deploy SRV to a Linux host via SSH", None))
-                                        .flex()
-                                        .items_center()
-                                        .gap(theme::s(7.0))
-                                        .text_size(theme::st(12.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::btn_primary_fg())
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|ws, _, window, cx| {
-                                                cx.stop_propagation();
-                                                ws.open_onboard_modal(OnboardTab::Ssh, window, cx);
-                                            }),
-                                        )
-                                        .child(icons::icon(icons::SERVER, 14.0, theme::btn_primary_fg()))
-                                        .child("Add Server"),
-                                )
-                                .child(
-                                    div()
-                                        .id("wm-join-invite-btn")
-                                        .px(theme::s(16.0))
-                                        .py(theme::s(7.5))
-                                        .rounded(theme::s(8.0))
-                                        .bg(theme::bg_input())
-                                        .border_1()
-                                        .border_color(theme::border_strong())
-                                        .hover(|s| {
-                                            s.bg(theme::bg_input_hover())
-                                                .text_color(theme::ink_bright())
-                                        })
-                                        .active(|s| s.opacity(0.75))
-                                        .tooltip(tooltip::tip("Paste an invite link or `srv join` command", None))
-                                        .flex()
-                                        .items_center()
-                                        .gap(theme::s(7.0))
-                                        .text_size(theme::st(12.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::ink_primary())
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|ws, _, window, cx| {
-                                                cx.stop_propagation();
-                                                ws.open_onboard_modal(OnboardTab::Join, window, cx);
-                                            }),
-                                        )
-                                        .child(icons::icon(icons::PLUG, 14.0, theme::ink_primary()))
-                                        .child("Join via Invite"),
+                                .rounded(theme::s(18.0))
+                                .shadow_lg()
+                                .child(sidebar::render_srv_brand_badge(68.0))
+                                .into_any_element(),
+                            "Welcome to SRV",
+                            "Connect a Linux server over SSH or join a team node with an invite link.",
+                            vec![
+                                ui::push_button(
+                                    "wm-add-ssh-btn",
+                                    "Add Server",
+                                    ButtonStyle::Prominent,
+                                    false,
+                                    move |w, cx| {
+                                        ws_ssh.update(cx, |ws, cx| {
+                                            ws.open_onboard_modal(OnboardTab::Ssh, w, cx);
+                                        });
+                                    },
                                 ),
-                        )
-                    })
-                    .when(!no_servers, |col| {
-                        col.child(
-                            div()
-                                .id("wm-new-session-btn")
-                                .mt(theme::s(4.0))
-                                .px(theme::s(16.0))
-                                .py(theme::s(6.5))
-                                .rounded(theme::s(8.0))
-                                .bg(theme::btn_primary_bg())
-                                .hover(|s| s.bg(theme::btn_primary_hover()))
-                                .active(|s| s.opacity(0.75))
-                                .text_size(theme::st(12.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::btn_primary_fg())
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|ws, _, window, cx| {
-                                        cx.stop_propagation();
-                                        ws.open_new_session_modal(window, cx);
-                                    }),
-                                )
-                                .child("New Terminal Session"),
-                        )
+                                ui::push_button(
+                                    "wm-join-invite-btn",
+                                    "Join via Invite",
+                                    ButtonStyle::Secondary,
+                                    false,
+                                    move |w, cx| {
+                                        ws_join.update(cx, |ws, cx| {
+                                            ws.open_onboard_modal(OnboardTab::Join, w, cx);
+                                        });
+                                    },
+                                ),
+                            ],
+                        ))
                     })
                     .into_any_element()
             } else if self.split_open && self.code_window.is_none() {
@@ -13034,12 +14213,13 @@ impl Render for Workspace {
         };
 
         // Modals
+        let active_trap = self.active_non_confirm_modal();
         let onboard_modal = if self.onboard.open {
             let e_tab = ws_entity.clone();
             let e_mode = ws_entity.clone();
             let e_start = ws_entity.clone();
             let e_cls = ws_entity.clone();
-            Some(onboard::render_onboard_modal(
+            let el = onboard::render_onboard_modal(
                 &self.onboard,
                 move |tab, w, cx| {
                     e_tab.update(cx, |ws, cx| {
@@ -13055,23 +14235,30 @@ impl Render for Workspace {
                         cx.notify();
                     });
                 },
-                move |_, cx| {
+                move |w, cx| {
                     e_start.update(cx, |ws, cx| {
                         if ws.onboard.done {
                             ws.onboard.open = false;
+                            ws.restore_focus(w, cx);
                             cx.notify();
                         } else {
                             ws.start_onboard(cx);
                         }
                     });
                 },
-                move |_, cx| {
+                move |w, cx| {
                     e_cls.update(cx, |ws, cx| {
                         ws.onboard.open = false;
+                        ws.restore_focus(w, cx);
                         cx.notify();
                     });
                 },
-            ))
+            );
+            Some(if active_trap == Some(ActiveBlockingModal::Onboard) {
+                self.wrap_modal_focus_trap(el)
+            } else {
+                el
+            })
         } else {
             None
         };
@@ -13079,7 +14266,7 @@ impl Render for Workspace {
         let invite_modal = self.invite_modal.as_ref().map(|gr| {
             let e_copy = ws_entity.clone();
             let e_cls = ws_entity.clone();
-            access::render_invite_qr_modal(
+            let el = access::render_invite_qr_modal(
                 gr,
                 self.qr_copied_key.as_deref(),
                 move |label, val, _, cx| {
@@ -13095,14 +14282,20 @@ impl Render for Workspace {
                         }
                     });
                 },
-                move |_, cx| {
+                move |w, cx| {
                     e_cls.update(cx, |ws, cx| {
                         ws.invite_modal = None;
                         ws.qr_copied_key = None;
+                        ws.restore_focus(w, cx);
                         cx.notify();
                     });
                 },
-            )
+            );
+            if active_trap == Some(ActiveBlockingModal::Invite) {
+                self.wrap_modal_focus_trap(el)
+            } else {
+                el
+            }
         });
 
         let access_modal = if self.access_modal.open {
@@ -13114,13 +14307,18 @@ impl Render for Workspace {
                 .cloned()
                 .collect();
             let e_act = ws_entity.clone();
-            Some(access::render_access_modal(
+            let el = access::render_access_modal(
                 &self.access_modal,
                 &node_servers,
-                move |act, _, cx| {
-                    e_act.update(cx, |ws, cx| ws.handle_access_modal_action(act, cx));
+                move |act, w, cx| {
+                    e_act.update(cx, |ws, cx| ws.handle_access_modal_action(act, w, cx));
                 },
-            ))
+            );
+            Some(if active_trap == Some(ActiveBlockingModal::Access) {
+                self.wrap_modal_focus_trap(el)
+            } else {
+                el
+            })
         } else {
             None
         };
@@ -13160,32 +14358,77 @@ impl Render for Workspace {
         };
 
         let new_session_modal = if self.new_session_modal.open {
-            Some(self.render_new_session_modal(cx))
+            let el = self.render_new_session_modal(cx);
+            Some(if active_trap == Some(ActiveBlockingModal::NewSession) {
+                self.wrap_modal_focus_trap(el)
+            } else {
+                el
+            })
         } else {
             None
         };
 
         let rename_modal = if self.rename_modal.open {
-            Some(self.render_rename_modal(cx))
+            let el = self.render_rename_modal(cx);
+            Some(if active_trap == Some(ActiveBlockingModal::Rename) {
+                self.wrap_modal_focus_trap(el)
+            } else {
+                el
+            })
         } else {
             None
         };
 
         let file_prompt_modal = if self.file_prompt_modal.open {
-            Some(self.render_file_prompt_modal(cx))
+            let el = self.render_file_prompt_modal(cx);
+            Some(if active_trap == Some(ActiveBlockingModal::FilePrompt) {
+                self.wrap_modal_focus_trap(el)
+            } else {
+                el
+            })
         } else {
             None
         };
 
         let shortcuts_modal = if self.shortcuts_modal {
-            Some(self.render_shortcuts_modal(cx))
+            let el = self.render_shortcuts_modal(cx);
+            Some(if active_trap == Some(ActiveBlockingModal::Shortcuts) {
+                self.wrap_modal_focus_trap(el)
+            } else {
+                el
+            })
         } else {
             None
         };
 
-        let confirm_modal = self.render_confirm_modal(cx);
+        let confirm_modal = self.render_confirm_modal(window, cx);
 
         let global_toast_el = self.render_global_toast(cx);
+
+        let settings_popup_el = if self.settings_ui_state.popup_menu.open {
+            let e_sh = ws_entity.clone();
+            let e_sp = ws_entity.clone();
+            Some(ui::render_popup_menu(
+                &self.settings_ui_state.popup_menu,
+                window.viewport_size(),
+                self.settings.reduced_motion,
+                move |idx, _, cx| {
+                    e_sh.update(cx, |ws, cx| {
+                        if ws.settings_ui_state.popup_menu.set_highlighted(idx) {
+                            cx.notify();
+                        }
+                    });
+                },
+                move |_, cx| {
+                    e_sp.update(cx, |ws, cx| {
+                        ws.settings_ui_state.popup_menu.close();
+                        cx.notify();
+                    });
+                },
+            ))
+        } else {
+            None
+        };
 
         let context_menu_el = if self.context_menu.open
             && self.context_menu_window != self.code_window.map(Into::into)
@@ -13210,7 +14453,8 @@ impl Render for Workspace {
             let items = self.transfers.clone();
             let popover = div()
                 .absolute()
-                .bottom(theme::s(30.0))
+                .when(cfg!(target_os = "macos"), |el| el.top(theme::s(44.0)))
+                .when(!cfg!(target_os = "macos"), |el| el.bottom(theme::s(30.0)))
                 .right(theme::s(12.0))
                 .w(theme::s(400.0))
                 .max_h(theme::s(320.0))
@@ -13240,20 +14484,26 @@ impl Render for Workspace {
                             )
                             .child(
                                 div()
+                                    .id("transfers-close-btn")
                                     .px(theme::s(6.0))
                                     .py(theme::s(2.0))
                                     .rounded(theme::s(4.0))
-                                    .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_primary()))
+                                    .tab_index(0)
+                                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                    .hover(|s| {
+                                        s.bg(theme::bg_elevated())
+                                            .text_color(theme::ink_primary())
+                                    })
+                                    .active(|s| s.opacity(0.75))
                                     .text_size(theme::st(10.5))
                                     .text_color(theme::ink_muted())
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|ws, _, _, cx| {
-                                            ws.transfers_open = false;
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|ws, _, w, cx| {
+                                        cx.stop_propagation();
+                                        ws.transfers_open = false;
+                                        ws.restore_focus(w, cx);
+                                        cx.notify();
+                                    }))
                                     .child("Close"),
                             ),
                     )
@@ -13318,48 +14568,60 @@ impl Render for Workspace {
                                                     ))),
                                             )
                                             .when(is_running, |row| {
+                                                let tid = t.id;
                                                 row.child(
                                                     div()
+                                                        .id(SharedString::from(format!(
+                                                            "transfer-cancel-{tid}"
+                                                        )))
                                                         .px(theme::s(6.0))
                                                         .py(theme::s(1.5))
                                                         .rounded(theme::s(4.0))
                                                         .bg(theme::danger_tint())
+                                                        .tab_index(0)
+                                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                                        .hover(|s| s.opacity(0.88))
+                                                        .active(|s| s.opacity(0.72))
                                                         .text_size(theme::st(10.0))
                                                         .text_color(theme::danger())
                                                         .cursor_pointer()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            move |_, _, _| {
-                                                                cf.store(
-                                                                    true,
-                                                                    std::sync::atomic::Ordering::Relaxed,
-                                                                );
-                                                            },
-                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cf.store(
+                                                                true,
+                                                                std::sync::atomic::Ordering::Relaxed,
+                                                            );
+                                                        })
                                                         .child("Cancel"),
                                                 )
                                             })
                                             .when(is_done_local, |row| {
+                                                let tid = t.id;
                                                 row.child(
                                                     div()
+                                                        .id(SharedString::from(format!(
+                                                            "transfer-open-{tid}"
+                                                        )))
                                                         .px(theme::s(7.0))
                                                         .py(theme::s(1.5))
                                                         .rounded(theme::s(4.0))
                                                         .bg(theme::ready_tint())
+                                                        .tab_index(0)
+                                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                                        .hover(|s| s.opacity(0.88))
+                                                        .active(|s| s.opacity(0.72))
                                                         .text_size(theme::st(10.0))
                                                         .text_color(theme::ready())
                                                         .cursor_pointer()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            move |_, _, cx| {
-                                                                if let Err(e) = updater::open_local_path(&open_path) {
-                                                                    let msg = e.to_string();
-                                                                    open_ws.update(cx, |ws, cx| {
-                                                                        ws.show_toast(format!("Failed to open: {msg}"), true, cx);
-                                                                    });
-                                                                }
-                                                            },
-                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Err(e) = updater::open_local_path(&open_path) {
+                                                                let msg = e.to_string();
+                                                                open_ws.update(cx, |ws, cx| {
+                                                                    ws.show_toast(format!("Failed to open: {msg}"), true, cx);
+                                                                });
+                                                            }
+                                                        })
                                                         .child("Open"),
                                                 )
                                             }),
@@ -13382,13 +14644,13 @@ impl Render for Workspace {
                                     .child(
                                         div()
                                             .font_family(theme::mono_font_family())
-                                            .text_size(theme::st(9.5))
+                                            .text_size(theme::st(10.5))
                                             .text_color(theme::ink_muted())
                                             .child(SharedString::from(sub)),
                                     )
                             })),
                     );
-            let popover_el = if self.settings.reduced_motion {
+            let popover_el = if self.settings.reduced_motion || theme::reduced_motion() {
                 popover.into_any_element()
             } else {
                 popover
@@ -13428,6 +14690,7 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .h_full()
+            .bg(theme::bg_canvas())
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -13444,27 +14707,19 @@ impl Render for Workspace {
             }))
             .child(main_area);
 
-        let animated_main = if view_seq == 0 || self.settings.reduced_motion {
-            main_stage_dock.into_any_element()
-        } else {
-            main_stage_dock
-                .with_animation(
-                    SharedString::from(format!("main-view-{view_seq}")),
-                    Animation::new(Duration::from_millis(185)).with_easing(theme::ease_out_cubic),
-                    |el, d| el.opacity(0.18 + 0.82 * d),
-                )
-                .into_any_element()
-        };
+        // Emil remove-animations: core view switches (Workspace/Settings/Access) are instant (0ms)
+        let _ = view_seq;
+        let animated_main = main_stage_dock.into_any_element();
 
         let workbench_body = {
             let row = div()
                 .flex_1()
                 .w_full()
                 .min_h_0()
+                .bg(theme::bg_window_root())
                 .flex()
                 .flex_row()
-                .overflow_hidden()
-                .child(self.render_activity_bar(cx));
+                .overflow_hidden();
             if sidebar_right {
                 row.child(animated_main)
                     .when_some(sidebar_splitter, |r, sp| r.child(sp))
@@ -13490,9 +14745,9 @@ impl Render for Workspace {
                                 ev.bounds.origin.x + ev.bounds.size.width - ev.event.position.x,
                             )
                         } else {
-                            f32::from(ev.event.position.x - ev.bounds.origin.x) - theme::sf(48.0)
+                            f32::from(ev.event.position.x - ev.bounds.origin.x)
                         }
-                        .clamp(110.0, 520.0);
+                        .clamp(160.0, 520.0);
                         let new_w = (rendered_w / theme::ui_scale().max(0.5))
                             .clamp(130.0, 520.0)
                             .round();
@@ -13522,15 +14777,21 @@ impl Render for Workspace {
             }))
             .relative()
             .size_full()
-            .bg(theme::bg_rail())
+            .bg(theme::bg_window_root())
             .text_color(theme::ink_primary())
             .font_family(ui_font_fam)
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(window, cx))
             .child(workbench_body)
-            .child(self.render_status_bar(cx))
+            // Apple HIG windows.md: macOS omits VS Code-style bottom status bars (status pills live in the unified toolbar).
+            .when(
+                !cfg!(target_os = "macos")
+                    && ((self.view_mode == ViewMode::Terminal && self.total_tabs() > 0)
+                        || self.transfers.iter().any(|t| t.state == TransferState::Running)),
+                |root| root.child(self.render_status_bar(cx)),
+            )
             .when_some(transfers_popover, |root, p| root.child(p))
             .when_some(onboard_modal, |root, m| root.child(m))
             .when_some(invite_modal, |root, m| root.child(m))
@@ -13542,6 +14803,7 @@ impl Render for Workspace {
             .when_some(shortcuts_modal, |root, m| root.child(m))
             .when_some(confirm_modal, |root, m| root.child(m))
             .when_some(global_toast_el, |root, t| root.child(t))
+            .when_some(settings_popup_el, |root, p| root.child(p))
             .when_some(context_menu_el, |root, cm| root.child(cm))
     }
 }
@@ -13559,17 +14821,51 @@ pub struct CodeWindow {
     ws: Entity<Workspace>,
     focus_handle: FocusHandle,
     last_title: String,
+    confirm_focus_touched: bool,
     _ws_sub: Subscription,
+    _activation_sub: Subscription,
+    _focus_lost_sub: Subscription,
 }
 
 impl CodeWindow {
-    fn new(ws: Entity<Workspace>, initial_title: String, cx: &mut Context<Self>) -> Self {
+    fn new(
+        ws: Entity<Workspace>,
+        initial_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let _ws_sub = cx.observe(&ws, |_, _, cx| cx.notify());
+        let _activation_sub = cx.observe_window_activation(window, |_, window, cx| {
+            window.set_background_appearance(theme::preferred_window_background());
+            cx.notify();
+        });
+        let _focus_lost_sub = cx.on_focus_lost(window, |cw, window, cx| {
+            let ws_r = cw.ws.read(cx);
+            let has_confirm = ws_r.confirm_modal.is_some()
+                && ws_r.confirm_modal_window == Some(window.window_handle());
+            if has_confirm {
+                cw.focus_handle.focus(window);
+                return;
+            }
+            let slot = ws_r.group_slot(GroupRole::Code);
+            if let Some(tab) = ws_r.groups[slot].active_tab() {
+                tab.focus(window, cx);
+            } else {
+                cw.focus_handle.focus(window);
+            }
+        });
+        let focus_handle = cx.focus_handle();
+        ws.update(cx, |ws, _| {
+            ws.code_window_focus = Some(focus_handle.clone());
+        });
         Self {
             ws,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             last_title: initial_title,
+            confirm_focus_touched: false,
             _ws_sub,
+            _activation_sub,
+            _focus_lost_sub,
         }
     }
 
@@ -13667,6 +14963,23 @@ impl CodeWindow {
                 return;
             }
         }
+        if !has_confirm {
+            self.confirm_focus_touched = false;
+        }
+        if has_confirm
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && ks.key.eq_ignore_ascii_case("tab")
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            self.confirm_focus_touched = true;
+            self.ws
+                .update(cx, |ws, _| ws.cycle_confirm_modal_focus(mods.shift, window));
+            cx.notify();
+            return;
+        }
         if has_confirm
             && !mods.control
             && !mods.alt
@@ -13674,9 +14987,12 @@ impl CodeWindow {
             && (ks.key.eq_ignore_ascii_case("enter") || ks.key.eq_ignore_ascii_case("return"))
         {
             cx.stop_propagation();
-            self.ws.update(cx, |ws, cx| {
-                ws.confirm_modal_primary(Some(window), cx);
-            });
+            let allow = self.ws.read(cx).confirm_modal_allows_enter(window);
+            if allow && !self.confirm_focus_touched {
+                self.ws.update(cx, |ws, cx| {
+                    ws.confirm_modal_primary(Some(window), cx);
+                });
+            }
             return;
         }
         if has_cm || has_confirm {
@@ -13907,9 +15223,14 @@ impl Render for CodeWindow {
         };
 
         let ws_entity = self.ws.clone();
+        let is_macos_chrome = cfg!(target_os = "macos") && !window.is_fullscreen();
+        let window_active = window.is_window_active();
         let tab_strip = div()
-            .h(theme::s(36.0))
+            .id("cw-titlebar")
+            .h(theme::s(if cfg!(target_os = "macos") { 38.0 } else { 36.0 }))
             .w_full()
+            .when(is_macos_chrome, |el| el.pl(px(78.0)))
+            .when(!window_active, |el| el.opacity(0.62))
             .flex_shrink_0()
             .bg(theme::bg_rail())
             .flex()
@@ -13956,7 +15277,7 @@ impl Render for CodeWindow {
                             .items_center()
                             .gap(theme::s(7.0))
                             .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 ws_click.update(cx, |ws, cx| {
                                     let slot = ws.group_slot(GroupRole::Code);
@@ -14034,9 +15355,9 @@ impl Render for CodeWindow {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("cw-tab-close-{idx}")))
-                                    .ml(theme::s(3.0))
-                                    .w(theme::s(19.0))
-                                    .h(theme::s(19.0))
+                                    .ml(theme::s(2.0))
+                                    .w(theme::s(22.0))
+                                    .h(theme::s(22.0))
                                     .rounded(theme::s(5.0))
                                     .flex()
                                     .items_center()
@@ -14044,7 +15365,7 @@ impl Render for CodeWindow {
                                     .hover(|s| s.bg(theme::bg_elevated()))
                                     .active(|s| s.opacity(0.75))
                                     .tooltip(tooltip::tip("Close Tab", Some("Ctrl+W")))
-                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
                                         ws_close.update(cx, |ws, cx| {
                                             let slot = ws.group_slot(GroupRole::Code);
@@ -14067,7 +15388,15 @@ impl Render for CodeWindow {
                             .flex_1()
                             .h_full()
                             .border_b_1()
-                            .border_color(theme::border_subtle()),
+                            .border_color(theme::border_subtle())
+                            .when(cfg!(target_os = "macos"), |el| {
+                                el.window_control_area(WindowControlArea::Drag)
+                                    .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                        if ev.click_count == 2 {
+                                            window.titlebar_double_click();
+                                        }
+                                    })
+                            }),
                     ),
             )
             .child(
@@ -14108,13 +15437,10 @@ impl Render for CodeWindow {
                             .gap(theme::s(5.0))
                             .text_size(theme::st(11.0))
                             .text_color(theme::ink_primary())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.dock_back(window, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.dock_back(window, cx);
+                            }))
                             .child(icons::icon(
                                 icons::SPLIT_HORIZONTAL,
                                 12.5,
@@ -14149,6 +15475,11 @@ impl Render for CodeWindow {
             let dirty = ed.dirty;
             let saving = ed.saving;
             let conflict = ed.external_conflict;
+            let cw_cursor_pos = if cfg!(target_os = "macos") && !ed.binary {
+                Some(format!("Ln {}, Col {}", ed.cursor_line + 1, ed.cursor_col + 1))
+            } else {
+                None
+            };
             let ed_follow = editor.clone();
             let ed_reload = editor.clone();
             let ed_save = editor.clone();
@@ -14158,7 +15489,7 @@ impl Render for CodeWindow {
             let path_pc = path.clone();
 
             div()
-                .h(theme::s(24.0))
+                .h(theme::s(28.0))
                 .px(theme::s(12.0))
                 .bg(theme::bg_canvas())
                 .border_b_1()
@@ -14204,7 +15535,7 @@ impl Render for CodeWindow {
                                 .rounded(theme::s(4.0))
                                 .bg(theme::ready_tint())
                                 .font_family(theme::mono_font_family())
-                                .text_size(theme::st(9.5))
+                                .text_size(theme::st(10.5))
                                 .text_color(theme::ready())
                                 .child(SharedString::from(format!("● {live_badge}"))),
                         )
@@ -14216,7 +15547,7 @@ impl Render for CodeWindow {
                                     .rounded(theme::s(4.0))
                                     .bg(theme::accent())
                                     .font_family(theme::mono_font_family())
-                                    .text_size(theme::st(9.5))
+                                    .text_size(theme::st(10.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::accent_fg())
                                     .child(SharedString::from(note)),
@@ -14251,6 +15582,17 @@ impl Render for CodeWindow {
                                     .text_color(theme::diff_deleted_bar())
                                     .child(SharedString::from(format!("-{deleted}"))),
                             )
+                        })
+                        .when_some(cw_cursor_pos, |el, pos| {
+                            el.child(
+                                div()
+                                    .ml(theme::s(6.0))
+                                    .flex_shrink_0()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(10.5))
+                                    .text_color(theme::ink_muted())
+                                    .child(SharedString::from(pos)),
+                            )
                         }),
                 )
                 .child(
@@ -14262,7 +15604,7 @@ impl Render for CodeWindow {
                         .child(
                             div()
                                 .id("cw-follow-agent")
-                                .h(theme::s(19.0))
+                                .h(theme::s(22.0))
                                 .px(theme::s(7.0))
                                 .rounded(theme::s(5.0))
                                 .bg(if follow_agent {
@@ -14286,7 +15628,7 @@ impl Render for CodeWindow {
                                 } else {
                                     theme::ink_muted()
                                 })
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     ws_fa.update(cx, |ws, cx| {
                                         ws.settings.follow_agent_code =
@@ -14308,7 +15650,7 @@ impl Render for CodeWindow {
                         .child(
                             div()
                                 .id("cw-follow-edits")
-                                .h(theme::s(19.0))
+                                .h(theme::s(22.0))
                                 .px(theme::s(7.0))
                                 .rounded(theme::s(5.0))
                                 .bg(if follow {
@@ -14332,7 +15674,7 @@ impl Render for CodeWindow {
                                 } else {
                                     theme::ink_muted()
                                 })
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     ed_follow.update(cx, |e, cx| e.toggle_follow_edits(cx));
                                 })
@@ -14367,7 +15709,7 @@ impl Render for CodeWindow {
                         .child(
                             div()
                                 .id("cw-ed-save")
-                                .h(theme::s(19.0))
+                                .h(theme::s(22.0))
                                 .px(theme::s(8.0))
                                 .rounded(theme::s(5.0))
                                 .bg(if saving {
@@ -14408,7 +15750,7 @@ impl Render for CodeWindow {
                                 } else {
                                     theme::ink_muted()
                                 })
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     if !saving {
                                         ed_save.update(cx, |e, cx| e.save(false, cx));
@@ -14504,9 +15846,11 @@ impl Render for CodeWindow {
                 )
         };
 
-        let confirm_modal_el = confirm_snap
-            .as_ref()
-            .map(|m| render_confirm_modal_view(m, reduced_motion, self.ws.clone()));
+        let confirm_modal_el = confirm_snap.as_ref().map(|m| {
+            let ws_r = self.ws.read(cx);
+            let handles = ws_r.confirm_modal_focus_handles();
+            render_confirm_modal_view(m, reduced_motion, self.ws.clone(), handles)
+        });
 
         let toast_el = if toasts_snap.is_empty() {
             None
@@ -14567,23 +15911,145 @@ impl Render for CodeWindow {
                     .overflow_hidden()
                     .when_some(active_el, |el, pane| el.child(pane)),
             )
-            .child(cw_status_bar)
+            .when(!cfg!(target_os = "macos"), |col| col.child(cw_status_bar))
             .when_some(confirm_modal_el, |root, m| root.child(m))
             .when_some(toast_el, |root, t| root.child(t))
             .when_some(context_menu_el, |root, cm| root.child(cm))
     }
 }
 
-fn render_confirm_modal_view(
+/// Pure decision rule for whether pressing Return/Enter may trigger the primary confirm action.
+/// Apple HIG `alerts.md`: destructive confirmations must NEVER auto-confirm on Return.
+pub(crate) fn confirm_modal_should_accept_enter(modal: Option<&ConfirmModal>) -> bool {
+    modal.is_some_and(|m| !m.danger)
+}
+
+pub(crate) fn next_modal_focus_index(cur: Option<usize>, len: usize, reverse: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    match (cur, reverse) {
+        (None, false) => 0,
+        (None, true) => len - 1,
+        (Some(i), false) => (i + 1) % len,
+        (Some(i), true) => (i + len - 1) % len,
+    }
+}
+
+fn active_non_confirm_modal_from_flags(
+    shortcuts: bool,
+    file_prompt: bool,
+    rename: bool,
+    new_session: bool,
+    access: bool,
+    invite: bool,
+    onboard: bool,
+) -> Option<ActiveBlockingModal> {
+    if shortcuts {
+        Some(ActiveBlockingModal::Shortcuts)
+    } else if file_prompt {
+        Some(ActiveBlockingModal::FilePrompt)
+    } else if rename {
+        Some(ActiveBlockingModal::Rename)
+    } else if new_session {
+        Some(ActiveBlockingModal::NewSession)
+    } else if access {
+        Some(ActiveBlockingModal::Access)
+    } else if invite {
+        Some(ActiveBlockingModal::Invite)
+    } else if onboard {
+        Some(ActiveBlockingModal::Onboard)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabNavTarget {
+    ConfirmModal,
+    BlockingModal,
+    Palette,
+    FullKeyboardView,
+}
+
+fn tab_nav_target(
+    confirm_open: bool,
+    palette_open: bool,
+    active_modal: Option<ActiveBlockingModal>,
+    view_mode: ViewMode,
+) -> Option<TabNavTarget> {
+    if confirm_open {
+        Some(TabNavTarget::ConfirmModal)
+    } else if active_modal == Some(ActiveBlockingModal::Shortcuts) {
+        Some(TabNavTarget::BlockingModal)
+    } else if palette_open {
+        Some(TabNavTarget::Palette)
+    } else if active_modal.is_some() {
+        Some(TabNavTarget::BlockingModal)
+    } else if matches!(view_mode, ViewMode::Settings | ViewMode::Access) {
+        Some(TabNavTarget::FullKeyboardView)
+    } else {
+        None
+    }
+}
+
+fn can_submit_new_session_on_enter(
+    confirm_open: bool,
+    palette_open: bool,
+    active_modal: Option<ActiveBlockingModal>,
+    modal_control_focused: bool,
+) -> bool {
+    !confirm_open
+        && !palette_open
+        && active_modal == Some(ActiveBlockingModal::NewSession)
+        && !modal_control_focused
+}
+
+/// Steps focus forward or backward strictly inside a focus-trap container, skipping any
+/// background tab stops and preventing focus from leaking outside the active modal.
+fn step_trapped_focus<S, Id: PartialEq>(
+    state: &mut S,
+    reverse: bool,
+    max_steps: usize,
+    mut current: impl FnMut(&S) -> Option<Id>,
+    mut is_in_trap: impl FnMut(&S) -> bool,
+    mut focus_trap: impl FnMut(&mut S),
+    mut step: impl FnMut(&mut S, bool),
+) -> bool {
+    if !is_in_trap(state) {
+        focus_trap(state);
+    }
+    let mut first_outside: Option<Id> = None;
+    for _ in 0..max_steps {
+        step(state, reverse);
+        if is_in_trap(state) {
+            return true;
+        }
+        let cur = current(state);
+        match (&first_outside, cur) {
+            (_, None) => break,
+            (Some(first), Some(ref id)) if first == id => break,
+            (None, Some(id)) => first_outside = Some(id),
+            _ => {}
+        }
+    }
+    focus_trap(state);
+    false
+}
+
+pub(crate) fn render_confirm_modal_view(
     modal: &ConfirmModal,
     reduced_motion: bool,
     ws: Entity<Workspace>,
+    focus_handles: (&FocusHandle, &FocusHandle, &FocusHandle),
 ) -> AnyElement {
+    let (cancel_focus, secondary_focus, primary_focus) = focus_handles;
     let ws_cancel_x = ws.clone();
     let ws_cancel = ws.clone();
     let ws_secondary = ws.clone();
     let ws_primary = ws;
     let danger = modal.danger;
+    let no_motion = reduced_motion || theme::reduced_motion();
     let icon_path = if danger { icons::TRASH } else { icons::FILE_CODE };
     let icon_color = if danger { theme::danger() } else { theme::waiting() };
 
@@ -14660,10 +16126,38 @@ fn render_confirm_modal_view(
                 .items_center()
                 .justify_end()
                 .gap(theme::s(8.0))
-                .child(secondary_btn("Cancel", move |_, w, cx| {
-                    cx.stop_propagation();
-                    ws_cancel.update(cx, |ws, cx| ws.dismiss_confirm_modal(Some(w), cx));
-                }))
+                .child(
+                    div()
+                        .id("confirm-cancel-btn")
+                        .px(theme::s(12.0))
+                        .py(theme::s(5.0))
+                        .rounded(theme::s(6.0))
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .track_focus(cancel_focus)
+                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                        .hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
+                        .active(|s| s.opacity(0.75))
+                        .tooltip(tooltip::tip("Cancel", Some("Esc")))
+                        .text_size(theme::st(12.0))
+                        .font_weight(if danger {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if danger {
+                            theme::ink_bright()
+                        } else {
+                            theme::ink_primary()
+                        })
+                        .cursor_pointer()
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            ws_cancel.update(cx, |ws, cx| ws.dismiss_confirm_modal(Some(w), cx));
+                        })
+                        .child("Cancel"),
+                )
                 .when_some(modal.secondary_label, |row, sec_lbl| {
                     row.child(
                         div()
@@ -14674,13 +16168,15 @@ fn render_confirm_modal_view(
                             .bg(theme::danger_tint())
                             .border_1()
                             .border_color(theme::danger())
+                            .track_focus(secondary_focus)
+                            .focus(|s| s.shadow(ui::focus_ring_shadow()))
                             .hover(|s| s.bg(theme::bg_elevated()))
                             .active(|s| s.opacity(0.75))
                             .text_size(theme::st(12.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::danger())
                             .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            .on_click(move |_, w, cx| {
                                 cx.stop_propagation();
                                 ws_secondary
                                     .update(cx, |ws, cx| ws.confirm_modal_secondary(Some(w), cx));
@@ -14695,28 +16191,33 @@ fn render_confirm_modal_view(
                         .py(theme::s(5.0))
                         .rounded(theme::s(6.0))
                         .bg(if danger {
-                            theme::danger()
+                            theme::danger_btn_bg()
                         } else {
                             theme::btn_primary_bg()
                         })
+                        .track_focus(primary_focus)
+                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
                         .hover(|s| {
                             if danger {
-                                s.opacity(0.88)
+                                s.bg(theme::danger_btn_hover())
                             } else {
                                 s.bg(theme::btn_primary_hover())
                             }
                         })
                         .active(|s| s.opacity(0.75))
-                        .tooltip(tooltip::tip("Confirm", Some("Enter")))
+                        .tooltip(tooltip::tip(
+                            modal.confirm_label,
+                            (!danger).then_some("Enter"),
+                        ))
                         .text_size(theme::st(12.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(if danger {
-                            theme::ink_bright()
+                            theme::danger_btn_fg()
                         } else {
                             theme::btn_primary_fg()
                         })
                         .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        .on_click(move |_, w, cx| {
                             cx.stop_propagation();
                             ws_primary.update(cx, |ws, cx| ws.confirm_modal_primary(Some(w), cx));
                         })
@@ -14724,7 +16225,7 @@ fn render_confirm_modal_view(
                 ),
         );
 
-    let card_el = if reduced_motion {
+    let card_el = if no_motion {
         card.into_any_element()
     } else {
         card.with_animation(
@@ -14783,7 +16284,7 @@ fn titlebar_icon_btn(
     shortcut: Option<&'static str>,
     icon_path: &'static str,
     active: bool,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -14791,11 +16292,7 @@ fn titlebar_icon_btn(
         .h(theme::s(25.0))
         .flex_shrink_0()
         .rounded(theme::s(6.0))
-        .bg(if active {
-            theme::bg_elevated()
-        } else {
-            theme::bg_rail()
-        })
+        .when(active, |el| el.bg(theme::bg_elevated()))
         .hover(|s| s.bg(theme::bg_elevated()))
         .active(|s| s.opacity(0.75))
         .tooltip(tooltip::tip(tip_label, shortcut))
@@ -14803,7 +16300,7 @@ fn titlebar_icon_btn(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+        .on_click(move |ev, w, cx| {
             cx.stop_propagation();
             on_click(ev, w, cx);
         })
@@ -14818,100 +16315,16 @@ fn titlebar_icon_btn(
         ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn activity_bar_item(
-    id: &'static str,
-    tip_label: &'static str,
-    shortcut: Option<&'static str>,
-    icon_path: &'static str,
-    active: bool,
-    show_indicator: bool,
-    badge: Option<usize>,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .relative()
-        .w(theme::s(48.0))
-        .h(theme::s(42.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .active(|s| s.opacity(0.75))
-        .tooltip(tooltip::tip(tip_label, shortcut))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
-            cx.stop_propagation();
-            on_click(ev, w, cx);
-        })
-        .when(active && show_indicator, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(theme::s(8.0))
-                    .bottom(theme::s(8.0))
-                    .w(px(3.0))
-                    .rounded_r(px(3.0))
-                    .bg(theme::accent()),
-            )
-        })
-        .child(
-            div()
-                .w(theme::s(34.0))
-                .h(theme::s(34.0))
-                .rounded(theme::s(8.0))
-                .bg(if active {
-                    theme::bg_elevated()
-                } else {
-                    theme::bg_rail()
-                })
-                .hover(|s| s.bg(theme::bg_elevated()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icons::icon(
-                    icon_path,
-                    21.0,
-                    if active {
-                        theme::ink_activity()
-                    } else {
-                        theme::ink_muted()
-                    },
-                )),
-        )
-        .when_some(badge, |el, n| {
-            el.child(
-                div()
-                    .absolute()
-                    .right(theme::s(6.0))
-                    .bottom(theme::s(5.0))
-                    .min_w(theme::s(16.0))
-                    .h(theme::s(16.0))
-                    .px(theme::s(4.0))
-                    .rounded(theme::s(8.0))
-                    .bg(theme::accent())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(theme::st(9.0))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::accent_fg())
-                    .child(SharedString::from(n.to_string())),
-            )
-        })
-}
-
 fn breadcrumb_action(
     id: &'static str,
     label: &'static str,
     tip_label: &'static str,
     shortcut: Option<&'static str>,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .h(theme::s(19.0))
+        .h(theme::s(22.0))
         .px(theme::s(7.0))
         .rounded(theme::s(5.0))
         .flex_shrink_0()
@@ -14925,7 +16338,7 @@ fn breadcrumb_action(
         .active(|s| s.opacity(0.75))
         .tooltip(tooltip::tip(tip_label, shortcut))
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+        .on_click(move |ev, w, cx| {
             cx.stop_propagation();
             on_click(ev, w, cx);
         })
@@ -14934,7 +16347,7 @@ fn breadcrumb_action(
 
 fn secondary_btn(
     label: &'static str,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("sec-btn-{label}")))
@@ -14944,37 +16357,64 @@ fn secondary_btn(
         .bg(theme::bg_input())
         .border_1()
         .border_color(theme::border_strong())
+        .tab_index(0)
+        .focus(|s| s.shadow(ui::focus_ring_shadow()))
         .hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
         .active(|s| s.opacity(0.75))
         .text_size(theme::st(12.0))
         .text_color(theme::ink_primary())
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, on_click)
+        .on_click(move |ev, w, cx| {
+            cx.stop_propagation();
+            on_click(ev, w, cx);
+        })
         .child(label)
 }
 
-fn watermark_row(label: &'static str, keys: &'static str) -> impl IntoElement {
+fn status_stat_meter(label: &'static str, value: String, pct: f64) -> impl IntoElement {
+    let clamped = pct.clamp(0.0, 100.0);
+    let bar_w = 24.0_f32;
+    let fill_w = (bar_w * (clamped as f32 / 100.0)).max(if clamped > 0.5 { 2.0 } else { 0.0 });
+    let fill_color = if clamped >= 85.0 {
+        theme::danger()
+    } else if clamped >= 65.0 {
+        theme::waiting()
+    } else {
+        theme::accent()
+    };
     div()
-        .w(theme::s(360.0))
         .flex()
         .items_center()
-        .gap(theme::s(14.0))
+        .gap(theme::s(4.0))
         .child(
             div()
-                .flex_1()
-                .flex()
-                .justify_end()
-                .whitespace_nowrap()
-                .text_size(theme::st(12.5))
-                .text_color(theme::ink_secondary())
+                .font_family(theme::mono_font_family())
+                .text_size(theme::st(10.5))
+                .text_color(theme::ink_muted())
                 .child(label),
         )
         .child(
             div()
-                .w(theme::s(150.0))
-                .flex()
-                .items_center()
-                .child(palette::render_keybinding_caps(keys, false)),
+                .w(theme::s(bar_w))
+                .h(theme::s(3.5))
+                .rounded(theme::s(2.0))
+                .bg(theme::bg_elevated())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(theme::s(fill_w))
+                        .h_full()
+                        .rounded(theme::s(2.0))
+                        .bg(fill_color),
+                ),
+        )
+        .child(
+            div()
+                .whitespace_nowrap()
+                .font_family(theme::mono_font_family())
+                .text_size(theme::st(10.0))
+                .text_color(theme::ink_secondary())
+                .child(SharedString::from(value)),
         )
 }
 
@@ -15100,16 +16540,6 @@ fn local_existing_path(raw: &str) -> Option<PathBuf> {
         PathBuf::from(clean)
     };
     candidate.exists().then_some(candidate)
-}
-
-fn format_update_speed(bps: f64) -> String {
-    if bps >= 1024.0 * 1024.0 {
-        format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
-    } else if bps >= 1024.0 {
-        format!("{:.0} KB/s", bps / 1024.0)
-    } else {
-        format!("{:.0} B/s", bps.max(0.0))
-    }
 }
 
 /// Avoids closing a newly created tab when an in-flight `/api/events` snapshot arrives
@@ -15373,6 +16803,29 @@ fn status_bar_server_badge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destructive_confirm_modal_blocks_enter_confirmation() {
+        let destructive = ConfirmModal {
+            title: "Delete File".into(),
+            detail: "Permanently delete README.md?".into(),
+            confirm_label: "Delete",
+            secondary_label: None,
+            danger: true,
+            action: ConfirmAction::ResetSettings,
+        };
+        let non_destructive = ConfirmModal {
+            title: "Save Changes".into(),
+            detail: "Save before closing?".into(),
+            confirm_label: "Save",
+            secondary_label: Some("Don't Save"),
+            danger: false,
+            action: ConfirmAction::ResetSettings,
+        };
+        assert!(!confirm_modal_should_accept_enter(Some(&destructive)));
+        assert!(confirm_modal_should_accept_enter(Some(&non_destructive)));
+        assert!(!confirm_modal_should_accept_enter(None));
+    }
 
     #[test]
     fn drag_move_and_reorder_tabs_across_blocks() {
@@ -15852,5 +17305,243 @@ mod tests {
         sidebar::sort_sessions_by_order(&mut infos, &order);
         let ids: Vec<&str> = infos.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["s3", "s2", "s1", "s4_new"]);
+    }
+
+    #[test]
+    fn confirm_modal_focus_cycle_traps_strictly_within_modal_buttons() {
+        // 2-button destructive modal: [Cancel (0), Delete (1)]
+        assert_eq!(next_modal_focus_index(None, 2, false), 0);
+        assert_eq!(next_modal_focus_index(Some(0), 2, false), 1);
+        assert_eq!(next_modal_focus_index(Some(1), 2, false), 0); // wraps strictly inside modal
+        assert_eq!(next_modal_focus_index(None, 2, true), 1);
+        assert_eq!(next_modal_focus_index(Some(0), 2, true), 1);
+        assert_eq!(next_modal_focus_index(Some(1), 2, true), 0);
+
+        // 3-button unsaved-changes modal: [Cancel (0), Don't Save (1), Save & Close (2)]
+        assert_eq!(next_modal_focus_index(None, 3, false), 0);
+        assert_eq!(next_modal_focus_index(Some(0), 3, false), 1);
+        assert_eq!(next_modal_focus_index(Some(1), 3, false), 2);
+        assert_eq!(next_modal_focus_index(Some(2), 3, false), 0);
+        assert_eq!(next_modal_focus_index(Some(0), 3, true), 2);
+    }
+
+    #[test]
+    fn active_non_confirm_modal_priority_matches_overlay_stack() {
+        assert_eq!(
+            active_non_confirm_modal_from_flags(false, false, false, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            active_non_confirm_modal_from_flags(false, false, false, false, false, false, true),
+            Some(ActiveBlockingModal::Onboard)
+        );
+        assert_eq!(
+            active_non_confirm_modal_from_flags(false, false, false, false, false, true, true),
+            Some(ActiveBlockingModal::Invite)
+        );
+        assert_eq!(
+            active_non_confirm_modal_from_flags(false, false, false, false, true, true, true),
+            Some(ActiveBlockingModal::Access)
+        );
+        assert_eq!(
+            active_non_confirm_modal_from_flags(false, false, false, true, true, true, true),
+            Some(ActiveBlockingModal::NewSession)
+        );
+        assert_eq!(
+            active_non_confirm_modal_from_flags(false, false, true, true, true, true, true),
+            Some(ActiveBlockingModal::Rename)
+        );
+        assert_eq!(
+            active_non_confirm_modal_from_flags(false, true, true, true, true, true, true),
+            Some(ActiveBlockingModal::FilePrompt)
+        );
+        assert_eq!(
+            active_non_confirm_modal_from_flags(true, true, true, true, true, true, true),
+            Some(ActiveBlockingModal::Shortcuts)
+        );
+    }
+
+    #[test]
+    fn non_confirm_modal_focus_trap_stays_strictly_inside_modal_subtree() {
+        // Simulate GPUI TabStopMap order:
+        // [B0(stop), B1(stop), B2(stop), Trap(non-stop), M0(stop), M1(stop), M2(stop)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Node {
+            Bg(usize),
+            Trap,
+            Modal(usize),
+        }
+
+        fn run_step(
+            order: &[Node],
+            focused: &mut Option<Node>,
+            reverse: bool,
+        ) -> bool {
+            let is_stop = |n: Node| !matches!(n, Node::Trap);
+            step_trapped_focus(
+                focused,
+                reverse,
+                128,
+                |cur| *cur,
+                |cur| matches!(*cur, Some(Node::Modal(_))),
+                |cur| *cur = Some(Node::Trap),
+                |cur, rev| {
+                    let stops: Vec<(usize, Node)> = order
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, n)| is_stop(*n))
+                        .collect();
+                    if stops.is_empty() {
+                        return;
+                    }
+                    let next = match (*cur).and_then(|c| order.iter().position(|x| *x == c)) {
+                        None => {
+                            if rev {
+                                stops.last().unwrap().1
+                            } else {
+                                stops.first().unwrap().1
+                            }
+                        }
+                        Some(pos) => {
+                            if rev {
+                                stops
+                                    .iter()
+                                    .rev()
+                                    .find(|(idx, _)| *idx < pos)
+                                    .unwrap_or_else(|| stops.last().unwrap())
+                                    .1
+                            } else {
+                                stops
+                                    .iter()
+                                    .find(|(idx, _)| *idx > pos)
+                                    .unwrap_or_else(|| stops.first().unwrap())
+                                    .1
+                            }
+                        }
+                    };
+                    *cur = Some(next);
+                },
+            )
+        }
+
+        let order = [
+            Node::Bg(0),
+            Node::Bg(1),
+            Node::Bg(2),
+            Node::Trap,
+            Node::Modal(0),
+            Node::Modal(1),
+            Node::Modal(2),
+        ];
+
+        // Starting outside modal (background focused): Tab enters first modal control; Shift+Tab enters last.
+        let mut focus = Some(Node::Bg(1));
+        assert!(run_step(&order, &mut focus, false));
+        assert_eq!(focus, Some(Node::Modal(0)));
+
+        let mut focus_rev = Some(Node::Bg(1));
+        assert!(run_step(&order, &mut focus_rev, true));
+        assert_eq!(focus_rev, Some(Node::Modal(2)));
+
+        // Forward cycling strictly wraps M0 -> M1 -> M2 -> M0 (never lands on Bg).
+        assert!(run_step(&order, &mut focus, false));
+        assert_eq!(focus, Some(Node::Modal(1)));
+        assert!(run_step(&order, &mut focus, false));
+        assert_eq!(focus, Some(Node::Modal(2)));
+        assert!(run_step(&order, &mut focus, false));
+        assert_eq!(focus, Some(Node::Modal(0)));
+
+        // Reverse cycling strictly wraps M0 -> M2 -> M1 -> M0 (never lands on Bg).
+        assert!(run_step(&order, &mut focus, true));
+        assert_eq!(focus, Some(Node::Modal(2)));
+        assert!(run_step(&order, &mut focus, true));
+        assert_eq!(focus, Some(Node::Modal(1)));
+
+        // Single-control modal (e.g. Shortcuts Close button): stays trapped on M0.
+        let single_modal = [Node::Bg(0), Node::Bg(1), Node::Trap, Node::Modal(0)];
+        let mut single_focus = Some(Node::Modal(0));
+        assert!(run_step(&single_modal, &mut single_focus, false));
+        assert_eq!(single_focus, Some(Node::Modal(0)));
+        assert!(run_step(&single_modal, &mut single_focus, true));
+        assert_eq!(single_focus, Some(Node::Modal(0)));
+
+        // Zero-control modal (e.g. pre-first-paint frame): parks on Trap, never leaks to Bg.
+        let empty_modal = [Node::Bg(0), Node::Bg(1), Node::Trap];
+        let mut empty_focus = Some(Node::Bg(0));
+        assert!(!run_step(&empty_modal, &mut empty_focus, false));
+        assert_eq!(empty_focus, Some(Node::Trap));
+
+        // Window with zero tab stops anywhere: terminates cleanly on Trap.
+        let no_stops = [Node::Trap];
+        let mut none_focus = None;
+        assert!(!run_step(&no_stops, &mut none_focus, false));
+        assert_eq!(none_focus, Some(Node::Trap));
+    }
+
+    #[test]
+    fn tab_nav_target_respects_overlay_stack_and_traps_palette() {
+        assert_eq!(tab_nav_target(false, false, None, ViewMode::Terminal), None);
+        assert_eq!(
+            tab_nav_target(false, false, None, ViewMode::Settings),
+            Some(TabNavTarget::FullKeyboardView)
+        );
+        assert_eq!(
+            tab_nav_target(false, false, None, ViewMode::Access),
+            Some(TabNavTarget::FullKeyboardView)
+        );
+        // Command Palette must trap Tab even when Settings or Access view is underneath.
+        assert_eq!(
+            tab_nav_target(false, true, None, ViewMode::Settings),
+            Some(TabNavTarget::Palette)
+        );
+        assert_eq!(
+            tab_nav_target(false, true, Some(ActiveBlockingModal::Access), ViewMode::Access),
+            Some(TabNavTarget::Palette)
+        );
+        // Shortcuts and Confirm modals sit above Command Palette in Workspace::render.
+        assert_eq!(
+            tab_nav_target(false, true, Some(ActiveBlockingModal::Shortcuts), ViewMode::Terminal),
+            Some(TabNavTarget::BlockingModal)
+        );
+        assert_eq!(
+            tab_nav_target(true, true, Some(ActiveBlockingModal::Shortcuts), ViewMode::Terminal),
+            Some(TabNavTarget::ConfirmModal)
+        );
+    }
+
+    #[test]
+    fn new_session_enter_submit_requires_topmost_modal_and_unfocused_controls() {
+        assert!(can_submit_new_session_on_enter(
+            false,
+            false,
+            Some(ActiveBlockingModal::NewSession),
+            false
+        ));
+        assert!(!can_submit_new_session_on_enter(
+            false,
+            false,
+            Some(ActiveBlockingModal::NewSession),
+            true
+        ));
+        // Higher modals (Shortcuts, Palette, Confirm) must block background NewSession Enter submit.
+        assert!(!can_submit_new_session_on_enter(
+            false,
+            false,
+            Some(ActiveBlockingModal::Shortcuts),
+            false
+        ));
+        assert!(!can_submit_new_session_on_enter(
+            false,
+            true,
+            Some(ActiveBlockingModal::NewSession),
+            false
+        ));
+        assert!(!can_submit_new_session_on_enter(
+            true,
+            false,
+            Some(ActiveBlockingModal::NewSession),
+            false
+        ));
     }
 }

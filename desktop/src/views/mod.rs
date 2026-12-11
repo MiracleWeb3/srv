@@ -13,4 +13,5 @@ pub mod sidebar;
 pub mod terminal_pane;
 pub mod text_input;
 pub mod tooltip;
+pub mod ui;
 pub mod workspace;

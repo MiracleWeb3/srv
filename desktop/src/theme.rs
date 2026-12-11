@@ -1,11 +1,14 @@
 use gpui::{
     div, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement, Font, FontFallbacks,
-    FontStyle, FontWeight, Hsla, Pixels, Rgba, SharedString,
+    FontStyle, FontWeight, Hsla, Pixels, Rgba, SharedString, WindowAppearance,
+    WindowBackgroundAppearance,
 };
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::time::Duration;
 
-/// Built-in color themes: VS Code classic + iconic video game & warm matte palettes.
+pub const AUTO_THEME_KEY: &str = "auto";
+
+/// Built-in color themes: Apple Liquid Glass, Warm Obsidian, VS Code classic & iconic game palettes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ThemeId {
@@ -15,6 +18,8 @@ pub enum ThemeId {
     KatanaZero = 3,
     BlackMesa = 4,
     WarmObsidian = 5,
+    AppleGlass = 6,
+    AppleLight = 7,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +67,18 @@ pub const ALL_THEMES: &[ThemeMeta] = &[
         name: "Warm Obsidian",
         subtitle: "Matte charcoal & sandstone, zero blue",
     },
+    ThemeMeta {
+        id: ThemeId::AppleGlass,
+        key: "apple-glass",
+        name: "Apple Dark",
+        subtitle: "macOS Tahoe dark surfaces & system blue",
+    },
+    ThemeMeta {
+        id: ThemeId::AppleLight,
+        key: "apple-light",
+        name: "Apple Light",
+        subtitle: "macOS Tahoe light surfaces & system blue",
+    },
 ];
 
 impl ThemeId {
@@ -72,6 +89,8 @@ impl ThemeId {
             "katana-zero" | "katana" => Self::KatanaZero,
             "black-mesa" | "half-life" | "halflife" => Self::BlackMesa,
             "warm-obsidian" | "obsidian" => Self::WarmObsidian,
+            "apple-glass" | "apple" | "apple-dark" | "liquid-glass" | "glass" => Self::AppleGlass,
+            "apple-light" | "light" => Self::AppleLight,
             _ => Self::DarkModern,
         }
     }
@@ -83,6 +102,8 @@ impl ThemeId {
             3 => Self::KatanaZero,
             4 => Self::BlackMesa,
             5 => Self::WarmObsidian,
+            6 => Self::AppleGlass,
+            7 => Self::AppleLight,
             _ => Self::DarkModern,
         }
     }
@@ -105,7 +126,6 @@ pub struct ThemePalette {
     pub input_bg: u32,
     pub input_hover: u32,
     pub list_active: u32,
-    pub badge_bg: u32,
 
     pub border_subtle: u32,
     pub border_strong: u32,
@@ -118,6 +138,7 @@ pub struct ThemePalette {
 
     pub ink_primary: u32,
     pub ink_bright: u32,
+    #[allow(dead_code)]
     pub ink_activity: u32,
     pub ink_secondary: u32,
     pub ink_muted: u32,
@@ -126,6 +147,9 @@ pub struct ThemePalette {
     pub ready: u32,
     pub waiting: u32,
     pub danger: u32,
+    pub danger_btn_bg: u32,
+    pub danger_btn_hover: u32,
+    pub danger_btn_fg: u32,
     pub folder: u32,
     pub cursor: u32,
     pub selection: u32,
@@ -154,7 +178,6 @@ const PALETTE_DARK_MODERN: ThemePalette = ThemePalette {
     input_bg: 0x313131,
     input_hover: 0x3C3C3C,
     list_active: 0x04395E,
-    badge_bg: 0x4E4E4E,
     border_subtle: 0x2B2B2B,
     border_strong: 0x3C3C3C,
     border_widget: 0x454545,
@@ -171,6 +194,9 @@ const PALETTE_DARK_MODERN: ThemePalette = ThemePalette {
     ready: 0x23D18B,
     waiting: 0xCCA700,
     danger: 0xF76868,
+    danger_btn_bg: 0xC62828,
+    danger_btn_hover: 0xAD2020,
+    danger_btn_fg: 0xFFFFFF,
     folder: 0xDCAD5A,
     cursor: 0xAEAFAD,
     selection: 0x264F78,
@@ -214,7 +240,6 @@ const PALETTE_DEUS_EX: ThemePalette = ThemePalette {
     input_bg: 0x262118,
     input_hover: 0x332B1E,
     list_active: 0x3D2D12,
-    badge_bg: 0x3B301E,
     border_subtle: 0x241F16,
     border_strong: 0x3A301F,
     border_widget: 0x524228,
@@ -231,6 +256,9 @@ const PALETTE_DEUS_EX: ThemePalette = ThemePalette {
     ready: 0x4EC98A,
     waiting: 0xF2B544,
     danger: 0xE96557,
+    danger_btn_bg: 0xBA2F24,
+    danger_btn_hover: 0xA1261D,
+    danger_btn_fg: 0xFFFFFF,
     folder: 0xE4A535,
     cursor: 0xF6C96E,
     selection: 0x4A3818,
@@ -274,7 +302,6 @@ const PALETTE_FALLOUT_NV: ThemePalette = ThemePalette {
     input_bg: 0x2C2012,
     input_hover: 0x3B2B17,
     list_active: 0x47300F,
-    badge_bg: 0x443117,
     border_subtle: 0x2C2011,
     border_strong: 0x47341A,
     border_widget: 0x624722,
@@ -291,6 +318,9 @@ const PALETTE_FALLOUT_NV: ThemePalette = ThemePalette {
     ready: 0x7BD66D,
     waiting: 0xFFB642,
     danger: 0xF06855,
+    danger_btn_bg: 0xC23121,
+    danger_btn_hover: 0xA8281A,
+    danger_btn_fg: 0xFFFFFF,
     folder: 0xFFB642,
     cursor: 0xFFB642,
     selection: 0x543812,
@@ -334,7 +364,6 @@ const PALETTE_KATANA_ZERO: ThemePalette = ThemePalette {
     input_bg: 0x261F3D,
     input_hover: 0x342B52,
     list_active: 0x183850,
-    badge_bg: 0x352954,
     border_subtle: 0x231D38,
     border_strong: 0x382E58,
     border_widget: 0x4C3F76,
@@ -351,6 +380,9 @@ const PALETTE_KATANA_ZERO: ThemePalette = ThemePalette {
     ready: 0x35E8A8,
     waiting: 0xFFD15C,
     danger: 0xFF5C8D,
+    danger_btn_bg: 0xC41E54,
+    danger_btn_hover: 0xA81746,
+    danger_btn_fg: 0xFFFFFF,
     folder: 0xFF5CA8,
     cursor: 0x2CE6FF,
     selection: 0x273B5E,
@@ -394,7 +426,6 @@ const PALETTE_BLACK_MESA: ThemePalette = ThemePalette {
     input_bg: 0x2B2F36,
     input_hover: 0x373C45,
     list_active: 0x422A14,
-    badge_bg: 0x3D414A,
     border_subtle: 0x25282E,
     border_strong: 0x3A3F48,
     border_widget: 0x4E5460,
@@ -411,6 +442,9 @@ const PALETTE_BLACK_MESA: ThemePalette = ThemePalette {
     ready: 0x42C97D,
     waiting: 0xF2B438,
     danger: 0xF3685F,
+    danger_btn_bg: 0xC22C24,
+    danger_btn_hover: 0xA8231C,
+    danger_btn_fg: 0xFFFFFF,
     folder: 0xF28C28,
     cursor: 0xF28C28,
     selection: 0x4A331C,
@@ -454,7 +488,6 @@ const PALETTE_WARM_OBSIDIAN: ThemePalette = ThemePalette {
     input_bg: 0x292623,
     input_hover: 0x34302C,
     list_active: 0x352C21,
-    badge_bg: 0x3A352F,
     border_subtle: 0x252320,
     border_strong: 0x36332E,
     border_widget: 0x47423B,
@@ -471,6 +504,9 @@ const PALETTE_WARM_OBSIDIAN: ThemePalette = ThemePalette {
     ready: 0x7DAE7A,
     waiting: 0xD4A968,
     danger: 0xD9786E,
+    danger_btn_bg: 0xB33830,
+    danger_btn_hover: 0x9B2E27,
+    danger_btn_fg: 0xFFFFFF,
     folder: 0xC49E72,
     cursor: 0xC49E72,
     selection: 0x3D3327,
@@ -505,12 +541,305 @@ const PALETTE_WARM_OBSIDIAN: ThemePalette = ThemePalette {
     ],
 };
 
+// Apple Dark — macOS Tahoe Dark Graphite (#1E1E1E canvas, #252528 floating sidebar, #2A2A2E grouped cards, WCAG AA verified)
+const PALETTE_APPLE_GLASS: ThemePalette = ThemePalette {
+    editor_bg: 0x1E1E1E,
+    chrome_bg: 0x252528,
+    surface: 0x2A2A2E,
+    elevated: 0x313135,
+    input_bg: 0x2C2C30,
+    input_hover: 0x38383D,
+    list_active: 0x203552,
+    border_subtle: 0x38383C,
+    border_strong: 0x45454A,
+    border_widget: 0x525258,
+    accent: 0x0A74E6,
+    accent_hover: 0x0864CC,
+    accent_fg: 0xFFFFFF,
+    accent_link: 0x52A8FF,
+    ink_primary: 0xF5F5F7,
+    ink_bright: 0xFFFFFF,
+    ink_activity: 0x52A8FF,
+    ink_secondary: 0xAEAEB2,
+    ink_muted: 0x98989D,
+    ink_placeholder: 0x98989D,
+    ready: 0x30D158,
+    waiting: 0xFF9F0A,
+    danger: 0xFF7068,
+    danger_btn_bg: 0xC92A22,
+    danger_btn_hover: 0xB3221B,
+    danger_btn_fg: 0xFFFFFF,
+    folder: 0x52A8FF,
+    cursor: 0x0A84FF,
+    selection: 0x26446B,
+    active_line: 0x262629,
+    diff_added: 0x30D158,
+    diff_modified: 0x52A8FF,
+    diff_deleted: 0xFF7068,
+    syn_keyword: 0xFF7AB2,
+    syn_type: 0x6BDFFF,
+    syn_string: 0xFF8170,
+    syn_comment: 0x8E8E94,
+    syn_number: 0xD9C97C,
+    syn_func: 0x4EB0CC,
+    syn_ident: 0xF5F5F7,
+    ansi_16: [
+        (0x1E, 0x1E, 0x1E),
+        (0xFF, 0x45, 0x3A),
+        (0x30, 0xD1, 0x58),
+        (0xFF, 0xD6, 0x0A),
+        (0x0A, 0x84, 0xFF),
+        (0xBF, 0x5A, 0xF2),
+        (0x64, 0xD2, 0xFF),
+        (0xF5, 0xF5, 0xF7),
+        (0x6E, 0x6E, 0x73),
+        (0xFF, 0x69, 0x61),
+        (0x4C, 0xE0, 0x70),
+        (0xFF, 0xE1, 0x4D),
+        (0x40, 0x9C, 0xFF),
+        (0xDA, 0x8F, 0xFF),
+        (0x70, 0xD7, 0xFF),
+        (0xFF, 0xFF, 0xFF),
+    ],
+};
+
+// Apple Light — macOS Tahoe Light (#F5F5F7 canvas, #EAEAEF floating sidebar, #FFFFFF grouped cards, WCAG AA verified)
+const PALETTE_APPLE_LIGHT: ThemePalette = ThemePalette {
+    editor_bg: 0xF5F5F7,
+    chrome_bg: 0xEAEAEF,
+    surface: 0xFFFFFF,
+    elevated: 0xE8E8ED,
+    input_bg: 0xE5E5EA,
+    input_hover: 0xD8D8DF,
+    list_active: 0xD9EBFF,
+    border_subtle: 0xE2E2E7,
+    border_strong: 0xD2D2D8,
+    border_widget: 0xB8B8C2,
+    accent: 0x0071EC,
+    accent_hover: 0x005EC4,
+    accent_fg: 0xFFFFFF,
+    accent_link: 0x0052B4,
+    ink_primary: 0x1D1D1F,
+    ink_bright: 0x000000,
+    ink_activity: 0x0052B4,
+    ink_secondary: 0x424247,
+    ink_muted: 0x525258,
+    ink_placeholder: 0x525258,
+    ready: 0x1F8A3B,
+    waiting: 0xC46500,
+    danger: 0xBE1622,
+    danger_btn_bg: 0xBE1622,
+    danger_btn_hover: 0xA3121C,
+    danger_btn_fg: 0xFFFFFF,
+    folder: 0x007AFF,
+    cursor: 0x007AFF,
+    selection: 0xB8D8FF,
+    active_line: 0xEFEFF4,
+    diff_added: 0x1F8A3B,
+    diff_modified: 0x0071EC,
+    diff_deleted: 0xBE1622,
+    syn_keyword: 0xAD3DA4,
+    syn_type: 0x0B4F79,
+    syn_string: 0xC41A16,
+    syn_comment: 0x56606B,
+    syn_number: 0x1C00CF,
+    syn_func: 0x326D74,
+    syn_ident: 0x1D1D1F,
+    ansi_16: [
+        (0x1D, 0x1D, 0x1F),
+        (0xC4, 0x1A, 0x16),
+        (0x1F, 0x8A, 0x3B),
+        (0x9C, 0x62, 0x00),
+        (0x00, 0x58, 0xBD),
+        (0x89, 0x44, 0xAB),
+        (0x00, 0x71, 0xA4),
+        (0x8E, 0x8E, 0x93),
+        (0x63, 0x63, 0x66),
+        (0xD7, 0x00, 0x15),
+        (0x24, 0x8A, 0x3D),
+        (0xB2, 0x50, 0x00),
+        (0x00, 0x71, 0xEC),
+        (0xAD, 0x3D, 0xA4),
+        (0x0B, 0x7A, 0xB3),
+        (0x00, 0x00, 0x00),
+    ],
+};
+
 pub const MIN_UI_SCALE: f32 = 0.50;
 pub const MAX_UI_SCALE: f32 = 1.80;
-pub const DEFAULT_UI_SCALE: f32 = 0.92;
+pub const DEFAULT_UI_SCALE: f32 = 1.0;
 
-static ACTIVE_THEME: AtomicU8 = AtomicU8::new(ThemeId::DarkModern as u8);
-static ACTIVE_UI_SCALE: AtomicU32 = AtomicU32::new(0x3F6B_851F); // 0.92f32.to_bits()
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(ThemeId::AppleGlass as u8);
+static ACTIVE_UI_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32.to_bits()
+static SYSTEM_DARK: AtomicBool = AtomicBool::new(true);
+static THEME_PREF_AUTO: AtomicBool = AtomicBool::new(true);
+static USER_REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+static OS_REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+static OS_REDUCED_TRANSPARENCY: AtomicBool = AtomicBool::new(false);
+static OS_INCREASED_CONTRAST: AtomicBool = AtomicBool::new(false);
+static MACOS_HAS_SF_MONO: AtomicBool = AtomicBool::new(false);
+
+/// Detects whether Apple's optional `SF Mono` font family is installed on the system;
+/// otherwise macOS monospace defaults safely to `/System/Library/Fonts/Menlo.ttc` so GPUI
+/// never falls back to proportional Helvetica when SF Mono is absent.
+pub fn init_platform_fonts(available_fonts: &[String]) {
+    let has_sf_mono = available_fonts
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("SF Mono"));
+    MACOS_HAS_SF_MONO.store(has_sf_mono, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub(crate) fn macos_mono_font_for(has_sf_mono: bool) -> &'static str {
+    if has_sf_mono {
+        "SF Mono"
+    } else {
+        "Menlo"
+    }
+}
+
+pub fn reduced_motion() -> bool {
+    USER_REDUCED_MOTION.load(Ordering::Relaxed) || OS_REDUCED_MOTION.load(Ordering::Relaxed)
+}
+
+pub fn reduced_transparency() -> bool {
+    OS_REDUCED_TRANSPARENCY.load(Ordering::Relaxed)
+}
+
+pub fn increased_contrast() -> bool {
+    OS_INCREASED_CONTRAST.load(Ordering::Relaxed)
+}
+
+pub fn set_user_reduced_motion(enabled: bool) {
+    USER_REDUCED_MOTION.store(enabled, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub fn set_os_accessibility(
+    reduce_motion: bool,
+    reduce_transparency: bool,
+    increase_contrast: bool,
+) {
+    OS_REDUCED_MOTION.store(reduce_motion, Ordering::Relaxed);
+    OS_REDUCED_TRANSPARENCY.store(reduce_transparency, Ordering::Relaxed);
+    OS_INCREASED_CONTRAST.store(increase_contrast, Ordering::Relaxed);
+}
+
+/// Reads OS accessibility display preferences (Reduce Motion, Reduce Transparency, Increase Contrast)
+/// so macOS and desktop sessions honor system accessibility settings automatically at startup.
+pub fn refresh_os_accessibility() {
+    #[cfg(target_os = "macos")]
+    {
+        fn read_ua_bool(key: &str) -> bool {
+            std::process::Command::new("defaults")
+                .args(["read", "com.apple.universalaccess", key])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| matches!(s.trim(), "1" | "true" | "YES"))
+                .unwrap_or(false)
+        }
+        set_os_accessibility(
+            read_ua_bool("reduceMotion"),
+            read_ua_bool("reduceTransparency"),
+            read_ua_bool("increaseContrast"),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let reduce_motion = std::env::var("GTK_ENABLE_ANIMATIONS")
+            .ok()
+            .is_some_and(|v| v.trim() == "0")
+            || std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .is_some_and(|s| s.trim() == "false");
+        let high_contrast = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.a11y.interface", "high-contrast"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|s| s.trim() == "true");
+        set_os_accessibility(reduce_motion, false, high_contrast);
+    }
+}
+
+/// Returns native blurred window backdrop on macOS when transparency is enabled,
+/// falling back cleanly to opaque when Reduce Transparency is active or on non-macOS.
+pub fn preferred_window_background() -> WindowBackgroundAppearance {
+    #[cfg(target_os = "macos")]
+    {
+        if reduced_transparency() {
+            WindowBackgroundAppearance::Opaque
+        } else {
+            WindowBackgroundAppearance::Blurred
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        WindowBackgroundAppearance::Opaque
+    }
+}
+
+pub fn is_auto_theme_key(key: &str) -> bool {
+    matches!(key.trim().to_ascii_lowercase().as_str(), "" | "auto" | "system")
+}
+
+pub fn normalize_theme_pref(key: &str) -> &'static str {
+    if is_auto_theme_key(key) {
+        AUTO_THEME_KEY
+    } else {
+        ThemeId::from_key(key).key()
+    }
+}
+
+pub fn is_system_dark() -> bool {
+    SYSTEM_DARK.load(Ordering::Relaxed)
+}
+
+pub fn appearance_is_dark(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
+pub fn resolve_theme_key(key: &str, system_dark: bool) -> ThemeId {
+    if is_auto_theme_key(key) {
+        if system_dark {
+            ThemeId::AppleGlass
+        } else {
+            ThemeId::AppleLight
+        }
+    } else {
+        ThemeId::from_key(key)
+    }
+}
+
+/// Updates the tracked OS Light/Dark appearance. When the active preference is `auto`,
+/// resolves immediately to `AppleLight` or `AppleGlass` and returns `true` if the palette changed.
+pub fn set_system_appearance(appearance: WindowAppearance) -> bool {
+    let dark = appearance_is_dark(appearance);
+    SYSTEM_DARK.store(dark, Ordering::Relaxed);
+    if THEME_PREF_AUTO.load(Ordering::Relaxed) {
+        let prev = current_theme();
+        let next = resolve_theme_key(AUTO_THEME_KEY, dark);
+        if next != prev {
+            set_theme(next);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_light_theme() -> bool {
+    current_theme() == ThemeId::AppleLight
+}
 
 pub fn palette_for(id: ThemeId) -> &'static ThemePalette {
     match id {
@@ -520,6 +849,8 @@ pub fn palette_for(id: ThemeId) -> &'static ThemePalette {
         ThemeId::KatanaZero => &PALETTE_KATANA_ZERO,
         ThemeId::BlackMesa => &PALETTE_BLACK_MESA,
         ThemeId::WarmObsidian => &PALETTE_WARM_OBSIDIAN,
+        ThemeId::AppleGlass => &PALETTE_APPLE_GLASS,
+        ThemeId::AppleLight => &PALETTE_APPLE_LIGHT,
     }
 }
 
@@ -532,7 +863,9 @@ pub fn set_theme(id: ThemeId) {
 }
 
 pub fn set_theme_by_key(key: &str) {
-    set_theme(ThemeId::from_key(key));
+    let is_auto = is_auto_theme_key(key);
+    THEME_PREF_AUTO.store(is_auto, Ordering::Relaxed);
+    set_theme(resolve_theme_key(key, is_system_dark()));
 }
 
 pub fn ui_scale() -> f32 {
@@ -556,6 +889,7 @@ pub fn set_ui_scale(scale: f32) {
 pub fn apply_settings(settings: &crate::settings::DesktopSettings) {
     set_ui_scale(settings.ui_scale);
     set_theme_by_key(&settings.theme);
+    set_user_reduced_motion(settings.reduced_motion);
 }
 
 /// Global UI scale helpers so 100% of chrome elements scale uniformly.
@@ -581,6 +915,27 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 pub fn ease_out_quart(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
     1.0 - u * u * u * u
+}
+
+/// Apple fluid sheet curve (~cubic-bezier(0.32, 0.72, 0, 1)): fast launch, calm zero-bounce settle.
+pub fn ease_apple_spring(t: f32) -> f32 {
+    ease_spring_critically_damped(t)
+}
+
+/// Analytical critically-damped harmonic spring (`damping = 1.0`, `omega = 9.0`),
+/// normalized to land cleanly on 1.0 with zero artificial overshoot (Apple default UI spring).
+pub fn ease_spring_critically_damped(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    const OMEGA: f32 = 9.0;
+    let raw = 1.0 - (1.0 + OMEGA * t) * (-OMEGA * t).exp();
+    let end = 1.0 - (1.0 + OMEGA) * (-OMEGA).exp();
+    (raw / end).clamp(0.0, 1.0)
 }
 
 /// Tracks current + outgoing hovered item for zero-reflow GPU crossfade highlights.
@@ -651,6 +1006,16 @@ pub fn hover_backdrop(
     bg_color: Rgba,
     radius: Pixels,
 ) -> Option<AnyElement> {
+    if reduced_motion() {
+        return entering_seq.map(|_| {
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(radius)
+                .bg(bg_color)
+                .into_any_element()
+        });
+    }
     if let Some(seq) = entering_seq {
         Some(
             div()
@@ -665,8 +1030,8 @@ pub fn hover_backdrop(
                 )
                 .into_any_element(),
         )
-    } else if let Some(seq) = leaving_seq {
-        Some(
+    } else {
+        leaving_seq.map(|seq| {
             div()
                 .absolute()
                 .inset_0()
@@ -677,10 +1042,8 @@ pub fn hover_backdrop(
                     Animation::new(Duration::from_millis(140)).with_easing(ease_out_cubic),
                     |el, d| el.opacity(1.0 - d),
                 )
-                .into_any_element(),
-        )
-    } else {
-        None
+                .into_any_element()
+        })
     }
 }
 
@@ -710,6 +1073,37 @@ pub fn bg_canvas() -> Rgba {
 pub fn bg_rail() -> Rgba {
     rgb(pal().chrome_bg)
 }
+/// Translucent sidebar backing on macOS when vibrancy is enabled; opaque when Reduce Transparency is on.
+pub fn bg_rail_vibrant() -> Rgba {
+    #[cfg(target_os = "macos")]
+    {
+        if !reduced_transparency() {
+            return with_alpha(pal().chrome_bg, 0xD8);
+        }
+    }
+    bg_rail()
+}
+/// Window root backdrop: transparent on macOS when vibrancy is active so `WindowBackgroundAppearance::Blurred`
+/// actually shines through the floating sidebar and titlebar; opaque canvas elsewhere or under Reduce Transparency.
+pub fn bg_window_root() -> Rgba {
+    #[cfg(target_os = "macos")]
+    {
+        if !reduced_transparency() {
+            return rgba(0x00000000);
+        }
+    }
+    bg_canvas()
+}
+/// Translucent unified titlebar fill on macOS when vibrancy is active; opaque canvas otherwise.
+pub fn bg_titlebar_vibrant() -> Rgba {
+    #[cfg(target_os = "macos")]
+    {
+        if !reduced_transparency() {
+            return with_alpha(pal().editor_bg, 0xD8);
+        }
+    }
+    bg_canvas()
+}
 pub fn bg_surface() -> Rgba {
     rgb(pal().surface)
 }
@@ -728,9 +1122,6 @@ pub fn bg_list_active() -> Rgba {
 pub fn bg_overlay() -> Rgba {
     rgba(0x0000008C)
 }
-pub fn bg_badge() -> Rgba {
-    rgb(pal().badge_bg)
-}
 pub fn bg_active_line() -> Rgba {
     rgb(pal().active_line)
 }
@@ -738,12 +1129,96 @@ pub fn bg_watermark() -> Rgba {
     rgb(pal().elevated)
 }
 
+/// Floating Liquid Glass surface for modals & command palette (~93% opacity preserves legibility;
+/// solid opaque fill when OS Reduce Transparency is active).
+pub fn glass_surface() -> Rgba {
+    if reduced_transparency() {
+        bg_surface()
+    } else {
+        with_alpha(pal().surface, 0xEE)
+    }
+}
+
+/// Specular 1px glass catch-light rim for floating surfaces and brand badges.
+pub fn glass_rim() -> Rgba {
+    if increased_contrast() {
+        return border_widget();
+    }
+    match current_theme() {
+        ThemeId::AppleGlass => with_alpha(0xFFFFFF, 0x14), // rgba(255,255,255,0.08)
+        ThemeId::AppleLight => with_alpha(0x000000, 0x14), // rgba(0,0,0,0.08)
+        _ => with_alpha(0xFFFFFF, 0x20),
+    }
+}
+
+/// Distinct, Apple HIG semantic (badge background, icon foreground) tints for Quick Launch agents.
+pub fn agent_semantic_colors(agent_id: &str) -> (Rgba, Rgba) {
+    let is_light = current_theme() == ThemeId::AppleLight;
+    let k = agent_id.trim().to_ascii_lowercase();
+    let palette = |dark_bg: u32, dark_a: u8, dark_fg: u32, light_bg: u32, light_a: u8, light_fg: u32| {
+        if is_light {
+            (with_alpha(light_bg, light_a), rgb(light_fg))
+        } else {
+            (with_alpha(dark_bg, dark_a), rgb(dark_fg))
+        }
+    };
+
+    if k.contains("claude") {
+        // Anthropic Terracotta Orange
+        palette(0xD97757, 0x2E, 0xE68A6A, 0xD97757, 0x24, 0xB8532F)
+    } else if k.contains("codex") || k.contains("openai") || k.contains("gpt") {
+        // OpenAI Emerald
+        palette(0x30D158, 0x29, 0x54D88A, 0x10A37F, 0x22, 0x0D8A6B)
+    } else if k.contains("agy") || k.contains("antigravity") {
+        // Antigravity Indigo
+        palette(0x5E5CE6, 0x36, 0x8E8CFF, 0x5856D6, 0x22, 0x4B49C8)
+    } else if k.contains("gemini") {
+        // Gemini Azure
+        palette(0x0A84FF, 0x30, 0x5AA9FF, 0x007AFF, 0x20, 0x0066D6)
+    } else if k.contains("opencode") {
+        // OpenCode Slate
+        palette(0x8E8E93, 0x2E, 0xD4D4D8, 0x71717A, 0x22, 0x3F3F46)
+    } else if k.contains("jcode") {
+        // Apple System Purple
+        palette(0xBF5AF2, 0x2E, 0xCA74F7, 0xAF52DE, 0x21, 0x8944AB)
+    } else if k.is_empty() || k.contains("shell") || k.contains("bash") || k.contains("zsh") || k == "sh" {
+        // macOS Graphite
+        palette(0x98989D, 0x26, 0xAEAEB2, 0x8E8E93, 0x20, 0x555558)
+    } else if k == "pi" || k.starts_with("pi-") || k.ends_with("-pi") {
+        // Apple System Pink
+        palette(0xFF375F, 0x29, 0xFF6482, 0xFF2D55, 0x21, 0xC71D44)
+    } else {
+        // Theme accent fallback for custom catalog agents
+        (accent_tint(), accent_link())
+    }
+}
+
+/// Active toggle track fill: authentic Apple systemGreen in Apple Dark & Apple Light.
+pub fn switch_on_bg() -> Rgba {
+    if matches!(current_theme(), ThemeId::AppleGlass | ThemeId::AppleLight) {
+        ready()
+    } else {
+        btn_primary_bg()
+    }
+}
+
 // Borders
 pub fn border_subtle() -> Rgba {
-    rgb(pal().border_subtle)
+    if increased_contrast() {
+        return rgb(pal().border_strong);
+    }
+    match current_theme() {
+        ThemeId::AppleGlass => with_alpha(0xFFFFFF, 0x14), // rgba(255,255,255,0.08)
+        ThemeId::AppleLight => with_alpha(0x000000, 0x12), // rgba(0,0,0,0.07)
+        _ => rgb(pal().border_subtle),
+    }
 }
 pub fn border_strong() -> Rgba {
-    rgb(pal().border_strong)
+    if increased_contrast() {
+        rgb(pal().border_widget)
+    } else {
+        rgb(pal().border_strong)
+    }
 }
 pub fn border_widget() -> Rgba {
     rgb(pal().border_widget)
@@ -759,6 +1234,7 @@ pub fn ink_primary() -> Rgba {
 pub fn ink_bright() -> Rgba {
     rgb(pal().ink_bright)
 }
+#[allow(dead_code)]
 pub fn ink_activity() -> Rgba {
     rgb(pal().ink_activity)
 }
@@ -766,7 +1242,11 @@ pub fn ink_secondary() -> Rgba {
     rgb(pal().ink_secondary)
 }
 pub fn ink_muted() -> Rgba {
-    rgb(pal().ink_muted)
+    if increased_contrast() {
+        rgb(pal().ink_secondary)
+    } else {
+        rgb(pal().ink_muted)
+    }
 }
 pub fn ink_placeholder() -> Rgba {
     rgb(pal().ink_placeholder)
@@ -785,6 +1265,7 @@ pub fn btn_primary_fg() -> Rgba {
 pub fn accent() -> Rgba {
     rgb(pal().accent)
 }
+#[allow(dead_code)]
 pub fn accent_hover() -> Rgba {
     rgb(pal().accent_hover)
 }
@@ -823,6 +1304,15 @@ pub fn selection_match_tint() -> Rgba {
 }
 pub fn danger() -> Rgba {
     rgb(pal().danger)
+}
+pub fn danger_btn_bg() -> Rgba {
+    rgb(pal().danger_btn_bg)
+}
+pub fn danger_btn_hover() -> Rgba {
+    rgb(pal().danger_btn_hover)
+}
+pub fn danger_btn_fg() -> Rgba {
+    rgb(pal().danger_btn_fg)
 }
 pub fn danger_tint() -> Rgba {
     with_alpha(pal().danger, 0x26)
@@ -896,21 +1386,32 @@ pub fn xterm_256_rgb(idx: u8) -> (u8, u8, u8) {
 
 pub fn mono_font_with_family(family: &str, bold: bool, italic: bool) -> Font {
     let primary = if family.trim().is_empty() {
-        "SFMono Nerd Font"
+        mono_font_family()
     } else {
         family.trim()
     };
+    #[cfg(target_os = "macos")]
+    let fallbacks = vec![
+        "SF Mono".into(),
+        "Menlo".into(),
+        "SFMono Nerd Font".into(),
+        "JetBrainsMono Nerd Font Mono".into(),
+        "FiraCode Nerd Font Mono".into(),
+        "monospace".into(),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let fallbacks = vec![
+        "SFMono Nerd Font".into(),
+        "JetBrainsMono Nerd Font Mono".into(),
+        "FiraCode Nerd Font Mono".into(),
+        "DejaVu Sans Mono".into(),
+        "Liberation Mono".into(),
+        "monospace".into(),
+    ];
     Font {
         family: primary.to_string().into(),
         features: Default::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec![
-            "SFMono Nerd Font".into(),
-            "JetBrainsMono Nerd Font Mono".into(),
-            "FiraCode Nerd Font Mono".into(),
-            "DejaVu Sans Mono".into(),
-            "Liberation Mono".into(),
-            "monospace".into(),
-        ])),
+        fallbacks: Some(FontFallbacks::from_fonts(fallbacks)),
         weight: if bold {
             FontWeight::BOLD
         } else {
@@ -926,7 +1427,7 @@ pub fn mono_font_with_family(family: &str, bold: bool, italic: bool) -> Font {
 
 #[allow(dead_code)]
 pub fn mono_font(bold: bool, italic: bool) -> Font {
-    mono_font_with_family("SFMono Nerd Font", bold, italic)
+    mono_font_with_family(mono_font_family(), bold, italic)
 }
 
 #[allow(dead_code)]
@@ -935,28 +1436,56 @@ pub fn ui_px(base: f32, scale: f32) -> Pixels {
 }
 
 pub fn mono_font_family() -> &'static str {
-    "SFMono Nerd Font"
+    #[cfg(target_os = "macos")]
+    {
+        macos_mono_font_for(MACOS_HAS_SF_MONO.load(Ordering::Relaxed))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "SFMono Nerd Font"
+    }
 }
 
 #[allow(dead_code)]
 pub fn code_font_family() -> &'static str {
-    "Monocraft"
+    #[cfg(target_os = "macos")]
+    {
+        macos_mono_font_for(MACOS_HAS_SF_MONO.load(Ordering::Relaxed))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Monocraft"
+    }
 }
 
 #[allow(dead_code)]
 pub fn ui_font_family() -> &'static str {
-    "Inter"
+    #[cfg(target_os = "macos")]
+    {
+        ".SystemUIFont"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Segoe UI"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Inter"
+    }
 }
 
 #[allow(dead_code)]
 pub fn term_font_size() -> Pixels {
-    px(10.5)
+    px(DEFAULT_FONT_SIZE)
 }
 
 #[allow(dead_code)]
 pub const MIN_FONT_SIZE: f32 = 7.0;
 #[allow(dead_code)]
 pub const MAX_FONT_SIZE: f32 = 20.0;
+#[cfg(target_os = "macos")]
+pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_FONT_SIZE: f32 = 10.5;
 
 // Live Editor Diff Gutter & Line Tints
@@ -1030,7 +1559,10 @@ mod tests {
         assert_eq!(ui_scale(), MAX_UI_SCALE);
 
         set_ui_scale(DEFAULT_UI_SCALE);
-        assert_eq!(ui_scale(), 0.92);
+        assert_eq!(ui_scale(), 1.0);
+        assert_eq!(f32::from(st(13.0)), 13.0);
+        assert_eq!(f32::from(st(10.0)), 10.0);
+        assert_eq!(f32::from(s(20.0)), 20.0);
         set_theme(ThemeId::DarkModern);
         assert_eq!(danger_surface().a, 1.0);
         assert_eq!(danger_ink().a, 1.0);
@@ -1040,6 +1572,49 @@ mod tests {
         assert_eq!(ease_out_quart(0.0), 0.0);
         assert_eq!(ease_out_quart(1.0), 1.0);
         assert!(ease_out_quart(0.5) > 0.9);
+        assert_eq!(ease_apple_spring(0.0), 0.0);
+        assert_eq!(ease_apple_spring(1.0), 1.0);
+        assert!(ease_apple_spring(0.5) > 0.90);
+
+        // macOS monospace font selection falls back to Menlo when SF Mono is not globally installed.
+        init_platform_fonts(&["Menlo".to_string(), "Helvetica".to_string()]);
+        assert_eq!(
+            macos_mono_font_for(MACOS_HAS_SF_MONO.load(Ordering::Relaxed)),
+            "Menlo"
+        );
+        init_platform_fonts(&["SF Mono".to_string(), "Menlo".to_string()]);
+        assert_eq!(
+            macos_mono_font_for(MACOS_HAS_SF_MONO.load(Ordering::Relaxed)),
+            "SF Mono"
+        );
+        init_platform_fonts(&[]);
+
+        // OS accessibility preferences (Reduce Motion, Reduce Transparency, Increase Contrast)
+        set_os_accessibility(true, true, true);
+        assert!(reduced_motion());
+        assert!(reduced_transparency());
+        assert!(increased_contrast());
+        assert_eq!(glass_surface().a, 1.0);
+        assert_eq!(ink_muted(), ink_secondary());
+        set_os_accessibility(false, false, false);
+        set_user_reduced_motion(false);
+        assert!(!reduced_motion());
+        assert_eq!(normalize_theme_pref("auto"), "auto");
+        assert_eq!(normalize_theme_pref("SYSTEM"), "auto");
+        assert_eq!(normalize_theme_pref("apple-light"), "apple-light");
+        assert_eq!(resolve_theme_key("auto", true), ThemeId::AppleGlass);
+        assert_eq!(resolve_theme_key("auto", false), ThemeId::AppleLight);
+        set_theme_by_key("auto");
+        let _ = set_system_appearance(WindowAppearance::Light);
+        assert_eq!(current_theme(), ThemeId::AppleLight);
+        assert!(set_system_appearance(WindowAppearance::Dark));
+        assert_eq!(current_theme(), ThemeId::AppleGlass);
+        set_theme_by_key("apple-light");
+        assert!(!set_system_appearance(WindowAppearance::Dark));
+        assert_eq!(current_theme(), ThemeId::AppleLight);
+        set_theme(ThemeId::AppleGlass);
+        assert_eq!(switch_on_bg(), ready());
+        set_theme(ThemeId::DarkModern);
 
         let mut hc: HoverCrossfade<&str> = HoverCrossfade::default();
         assert!(hc.set("a", true));
@@ -1145,6 +1720,18 @@ mod tests {
                 "{name}: btn_primary_fg on btn_primary_hover = {cr_btn_hover:.2}:1 (< 4.5:1)"
             );
 
+            // Destructive filled button foreground on idle & hover button fills (WCAG AA >= 4.5:1).
+            let cr_danger_btn = contrast_ratio(p.danger_btn_fg, p.danger_btn_bg);
+            assert!(
+                cr_danger_btn >= 4.5,
+                "{name}: danger_btn_fg on danger_btn_bg = {cr_danger_btn:.2}:1 (< 4.5:1)"
+            );
+            let cr_danger_btn_hover = contrast_ratio(p.danger_btn_fg, p.danger_btn_hover);
+            assert!(
+                cr_danger_btn_hover >= 4.5,
+                "{name}: danger_btn_fg on danger_btn_hover = {cr_danger_btn_hover:.2}:1 (< 4.5:1)"
+            );
+
             // Focus ring (uses accent_link) vs input background >= 3.0:1 (WCAG 1.4.11).
             let cr_focus = contrast_ratio(p.accent_link, p.input_bg);
             assert!(
@@ -1152,5 +1739,26 @@ mod tests {
                 "{name}: focus ring on input_bg = {cr_focus:.2}:1 (< 3.0:1)"
             );
         }
+    }
+
+    #[test]
+    fn quick_launch_agents_have_distinct_semantic_tints() {
+        let agents = ["claude", "opencode", "jcode", "agy", "codex", "shell"];
+        for theme_id in [ThemeId::AppleGlass, ThemeId::AppleLight] {
+            set_theme(theme_id);
+            let fgs: std::collections::HashSet<(u8, u8, u8)> = agents
+                .iter()
+                .map(|id| {
+                    let (_, fg) = agent_semantic_colors(id);
+                    (
+                        (fg.r * 255.0).round() as u8,
+                        (fg.g * 255.0).round() as u8,
+                        (fg.b * 255.0).round() as u8,
+                    )
+                })
+                .collect();
+            assert_eq!(fgs.len(), agents.len(), "expected 6 distinct tints in {theme_id:?}");
+        }
+        set_theme(ThemeId::AppleGlass);
     }
 }

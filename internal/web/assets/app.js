@@ -12,7 +12,12 @@ const save = (name, value) => localStorage.setItem(store(name), JSON.stringify(v
 const dialog = $('dialog');
 const content = $('content');
 
-const TERM_POOL_MAX = 4;
+const TERM_POOL_MAX_DESKTOP = 4;
+const TERM_POOL_MAX_MOBILE = 2;
+const TERM_SCROLLBACK_DESKTOP = 2500;
+const TERM_SCROLLBACK_MOBILE = 1200;
+function termPoolLimit() { return isMobileViewport() ? TERM_POOL_MAX_MOBILE : TERM_POOL_MAX_DESKTOP; }
+function termScrollbackLimit() { return isMobileViewport() ? TERM_SCROLLBACK_MOBILE : TERM_SCROLLBACK_DESKTOP; }
 const termPool = new Map();
 
 let sessions = [];
@@ -37,6 +42,10 @@ let sheetKind = '';
 let rowSignature = '';
 let authReloading = false;
 let drawerOpen = false;
+let mobileInChat = false;
+let navTransition = null; // null | 'push' | 'pop' | 'swipe'
+let navCleanup = null;
+let hubSignature = '';
 let backArmed = false;
 let inPopState = false;
 let pendingSessionId = '';
@@ -59,10 +68,43 @@ const ICONS = {
   close: ['M18 6 6 18', 'M6 6l12 12'],
   edit: ['M12 20h9', 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z'],
   folder: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
+  file: ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6'],
+  code: ['M16 18l6-6-6-6', 'M8 6l-6 6 6 6'],
+  config: ['M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z'],
+  doc: ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6', 'M8 13h8', 'M8 17h5'],
+  image: ['M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z', 'M21 15l-5-5L5 21'],
+  filePlus: ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6', 'M12 18v-6', 'M9 15h6'],
+  folderPlus: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z', 'M12 11v6', 'M9 14h6'],
+  upload: ['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M17 8l-5-5-5 5', 'M12 3v12'],
   up: ['M12 19V5', 'M5 12l7-7 7 7'],
   refresh: ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6'],
   download: ['M12 3v12', 'M7 10l5 5 5-5', 'M5 21h14'],
-  trash: ['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6']
+  trash: ['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6'],
+  eye: ['M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z'],
+  terminal: ['M4 17l6-6-6-6', 'M12 19h8'],
+  grid: ['M3 3h7v7H3z', 'M14 3h7v7h-7z', 'M3 14h7v7H3z', 'M14 14h7v7h-7z'],
+  shield: ['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'],
+  search: ['M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z', 'M20 20l-3.5-3.5'],
+  bolt: ['M13 2L3 14h9l-1 8 10-12h-9l1-8z'],
+  sun: ['M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M12 2v2', 'M12 20v2', 'M4.93 4.93l1.41 1.41', 'M17.66 17.66l1.41 1.41', 'M2 12h2', 'M20 12h2', 'M6.34 17.66l-1.41 1.41', 'M19.07 4.93l-1.41 1.41'],
+  bell: ['M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9', 'M13.73 21a2 2 0 0 1-3.46 0'],
+  copy: ['M9 9h11v11H9z', 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'],
+  server: ['M3 4h18v6H3z', 'M3 14h18v6H3z', 'M7 7h.01', 'M7 17h.01'],
+  palette: ['M12 2L2 7l10 5 10-5-10-5z', 'M2 17l10 5 10-5', 'M2 12l10 5 10-5'],
+  contrast: ['M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z', 'M12 2v20'],
+  textSize: ['M4 7V5h16v2', 'M12 5v14', 'M9 19h6'],
+  chevron: ['M9 18l6-6-6-6'],
+  agentPi: ['M5 7h14', 'M9 7v11', 'M15 7v8a3 3 0 0 0 3 3'],
+  agentGeneric: ['M12 3l8 4.5v9L12 21l-8-4.5v-9z', 'M9 12h6']
+};
+
+// Official filled brand marks (viewBox="0 0 24 24", fill="currentColor").
+const AGENT_BRAND_PATHS = {
+  claude: 'm4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889Z',
+  codex: 'M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z',
+  agy: 'M12.006 3.02q1.736-.02 2.682 1.303q.945 1.323 1.648 2.985q.612 1.46 1.212 3.288q.6 1.829 1.256 3.683q.65 1.779 1.387 3.342q.736 1.564 1.703 2.643q.123.148.118.323t-.13.284q-.142.129-.31.135t-.31-.117q-1.745-1.627-2.933-3.434q-1.189-1.807-2.296-3.02q-.85-.95-1.823-1.51q-.972-.56-2.204-.54q-1.233-.02-2.205.54t-1.822 1.51q-1.108 1.213-2.296 3.02T2.75 20.889q-.14.123-.31.117t-.311-.135q-.123-.11-.129-.284t.117-.323q.967-1.06 1.704-2.633t1.387-3.352q.655-1.854 1.255-3.683t1.212-3.288q.704-1.662 1.649-2.985t2.682-1.304Z',
+  gemini: 'M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58A12.3 12.3 0 0 1 0 12q2.49 0 4.68.93c2.19.96 3.81 2.58 3.81 3.81t2.55 3.58Z',
+  opencode: 'M16 6H8v12h8V6zm4 16H4V2h16v20z'
 };
 
 function ico(name) {
@@ -77,6 +119,150 @@ function ico(name) {
   }
   return s;
 }
+
+function agentBrandKey(id) {
+  const k = String(id || '').trim().toLowerCase();
+  if (k.includes('claude')) return 'claude';
+  if (k.includes('codex') || k.includes('openai') || k.includes('gpt')) return 'codex';
+  if (k.includes('agy') || k.includes('antigravity')) return 'agy';
+  if (k.includes('gemini')) return 'gemini';
+  if (k.includes('opencode')) return 'opencode';
+  if (k.includes('jcode')) return 'jcode';
+  if (k === 'pi' || k.startsWith('pi-') || k.endsWith('-pi')) return 'pi';
+  if (!k || k.includes('shell') || k.includes('bash') || k.includes('zsh') || k === 'sh') return 'shell';
+  return 'generic';
+}
+
+function agentIcon(id) {
+  const key = agentBrandKey(id);
+  if (AGENT_BRAND_PATHS[key]) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const s = document.createElementNS(ns, 'svg');
+    s.setAttribute('viewBox', '0 0 24 24');
+    s.setAttribute('aria-hidden', 'true');
+    s.setAttribute('class', 'agent-mark-fill');
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', AGENT_BRAND_PATHS[key]);
+    p.setAttribute('fill-rule', 'evenodd');
+    s.append(p);
+    return s;
+  }
+  if (key === 'pi') return ico('agentPi');
+  if (key === 'shell') return ico('terminal');
+  return ico('agentGeneric');
+}
+
+const TERM_THEMES = {
+  'apple-glass': {
+    meta: '#000000',
+    term: {
+      background: '#000000',
+      foreground: '#F5F5F7',
+      cursor: '#0A84FF',
+      cursorAccent: '#000000',
+      selectionBackground: 'rgba(10, 132, 255, 0.34)',
+      black: '#1C1C1E',
+      red: '#FF453A',
+      green: '#30D158',
+      yellow: '#FFD60A',
+      blue: '#0A84FF',
+      magenta: '#BF5AF2',
+      cyan: '#64D2FF',
+      white: '#E5E5EA',
+      brightBlack: '#636366',
+      brightRed: '#FF6961',
+      brightGreen: '#4CD964',
+      brightYellow: '#FFE620',
+      brightBlue: '#409CFF',
+      brightMagenta: '#DA8FFF',
+      brightCyan: '#70D7FF',
+      brightWhite: '#FFFFFF'
+    }
+  },
+  'apple-light': {
+    meta: '#F2F2F7',
+    term: {
+      background: '#FFFFFF',
+      foreground: '#1C1C1E',
+      cursor: '#007AFF',
+      cursorAccent: '#FFFFFF',
+      selectionBackground: 'rgba(0, 122, 255, 0.22)',
+      black: '#1C1C1E',
+      red: '#D70015',
+      green: '#248A3D',
+      yellow: '#B25000',
+      blue: '#0062CE',
+      magenta: '#8944AB',
+      cyan: '#0071A4',
+      white: '#8E8E93',
+      brightBlack: '#636366',
+      brightRed: '#FF3B30',
+      brightGreen: '#34C759',
+      brightYellow: '#FF9500',
+      brightBlue: '#007AFF',
+      brightMagenta: '#AF52DE',
+      brightCyan: '#32ADE6',
+      brightWhite: '#000000'
+    }
+  },
+  'warm-obsidian': {
+    meta: '#0C0B0A',
+    term: {
+      background: '#121110',
+      foreground: '#D8D1C7',
+      cursor: '#C49E72',
+      cursorAccent: '#11100E',
+      selectionBackground: 'rgba(196, 158, 114, 0.28)',
+      black: '#181614',
+      red: '#C9665C',
+      green: '#7DAE7A',
+      yellow: '#D4A968',
+      blue: '#7D96A3',
+      magenta: '#B38396',
+      cyan: '#7EA89E',
+      white: '#D8D1C7',
+      brightBlack: '#5E574E',
+      brightRed: '#DC8076',
+      brightGreen: '#96C493',
+      brightYellow: '#E3BD82',
+      brightBlue: '#96AFBC',
+      brightMagenta: '#C99BAD',
+      brightCyan: '#98C2B8',
+      brightWhite: '#F2ECE4'
+    }
+  }
+};
+
+const systemDarkQuery = matchMedia('(prefers-color-scheme: dark)');
+let webThemePref = prefs('theme', 'auto');
+if (webThemePref !== 'auto' && !TERM_THEMES[webThemePref]) webThemePref = 'auto';
+
+function resolveWebTheme(pref = webThemePref) {
+  if (pref === 'auto') return systemDarkQuery.matches ? 'apple-glass' : 'apple-light';
+  return TERM_THEMES[pref] ? pref : 'apple-glass';
+}
+
+let webTheme = resolveWebTheme(webThemePref);
+
+function currentTermTheme() {
+  return (TERM_THEMES[webTheme] || TERM_THEMES['apple-glass']).term;
+}
+
+function applyWebTheme(pref, remember = true) {
+  webThemePref = (pref === 'auto' || TERM_THEMES[pref]) ? pref : 'auto';
+  webTheme = resolveWebTheme(webThemePref);
+  if (remember) save('theme', webThemePref);
+  document.documentElement.dataset.theme = webTheme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', TERM_THEMES[webTheme].meta);
+  for (const entry of termPool.values()) {
+    if (entry.term) entry.term.options.theme = currentTermTheme();
+  }
+}
+applyWebTheme(webThemePref, false);
+systemDarkQuery.addEventListener?.('change', () => {
+  if (webThemePref === 'auto') applyWebTheme('auto', false);
+});
 
 function wsURL(path) {
   const resolved = (path.startsWith('api/') && !path.startsWith('api/panel/'))
@@ -200,7 +386,7 @@ function renameSessionModal(s) {
   lbl.textContent = 'Chat name';
   sec.append(lbl, input, hint);
 
-  const cancelBtn = button('Cancel', () => dialog.close());
+  const cancelBtn = button('Cancel', () => popSheet());
   cancelBtn.className = 'secondary';
   const saveBtn = document.createElement('button');
   saveBtn.type = 'submit';
@@ -268,9 +454,11 @@ function renderStatus() {
 
 function updateSyncIndicator() {
   const el = $('sb-sync');
-  if (!el) return;
-  el.classList.toggle('live', eventsConnected);
-  el.lastElementChild.textContent = eventsConnected ? 'Live' : (navigator.onLine ? 'Syncing' : 'Offline');
+  if (el) {
+    el.classList.toggle('live', eventsConnected);
+    el.lastElementChild.textContent = eventsConnected ? 'Live' : (navigator.onLine ? 'Syncing' : 'Offline');
+  }
+  renderChatsHub();
 }
 
 function applySessions(rawRows) {
@@ -305,16 +493,18 @@ function applySessions(rawRows) {
 
   if (!awaitingSession && (!active || !liveIds.has(active))) {
     if (active && !liveIds.has(active)) disposePoolEntry(active);
-    select(rows.find(s => s.id === prefs('last', ''))?.id || rows[0]?.id || '');
+    const nextId = rows.find(s => s.id === prefs('last', ''))?.id || rows[0]?.id || '';
+    if (!nextId) mobileInChat = false;
+    select(nextId);
   }
 
   const cur = current();
   if (previous?.id === active && cur && previous.revision !== cur.revision) select(active, true);
   if (previous?.shell !== cur?.shell) composeState();
-  $('composer').hidden = appMode !== 'terminal' || !active || !!cur?.read_only;
-  $('empty').hidden = appMode !== 'terminal' || !!active;
+  syncMobileShell();
 
   renderSidebar();
+  renderChatsHub();
   if (typeof renderWorkspaceTabbar === 'function') renderWorkspaceTabbar();
   if (appMode === 'grid') renderBoard();
   if (appMode === 'access' && (isOwner() || panelMode)) renderAccess();
@@ -384,8 +574,575 @@ function scheduleEventsRetry() {
 }
 
 // =====================================================================
-// Mobile Drawer & Browser Back Support
+// Mobile iOS 26 Shell (Bottom Tab Bar, Chats Hub, NavigationStack & Edge Swipe)
 // =====================================================================
+function isMobileViewport() {
+  return !matchMedia('(min-width: 900px)').matches;
+}
+
+function hubRowCopy(s, stLabel) {
+  const rawDir = (s.dir && String(s.dir).trim()) ? String(s.dir).trim() : '';
+  const dirName = rawDir ? folderBase(rawDir) : '';
+  const agentName = agentDisplayName(s.agent) || 'Chat';
+  let primary = (s.name && s.name.trim()) ? s.name.trim() : agentName;
+  if (dirName) {
+    const prefix = dirName + ' · ';
+    if (primary.startsWith(prefix) && primary.length > prefix.length) {
+      primary = primary.slice(prefix.length).trim();
+    }
+  }
+  const heading = (s.worker ? '[' + s.worker + '] ' : '') + primary;
+  const subParts = [];
+  if (dirName && dirName.toLowerCase() !== primary.toLowerCase()) subParts.push(dirName);
+  subParts.push(stLabel);
+  if (s.shared) subParts.push('Team');
+  return { heading, subtitle: subParts.join(' · ') };
+}
+
+function clearNavLayerStyles() {
+  const chatEl = $('chat-screen');
+  const hubEl = $('chats-hub');
+  const dimEl = $('hub-dim');
+  const tabbar = $('mobile-tabbar');
+  for (const el of [chatEl, hubEl, dimEl, tabbar]) {
+    if (!el) continue;
+    el.classList.remove('is-nav-top', 'is-nav-under', 'is-nav-animating', 'is-edge-swiping');
+    el.style.transform = '';
+    el.style.opacity = '';
+  }
+}
+
+function cancelNavTransition() {
+  if (navCleanup) {
+    const fn = navCleanup;
+    navCleanup = null;
+    fn();
+  }
+  navTransition = null;
+  clearNavLayerStyles();
+}
+
+function syncMobileShell() {
+  const phone = isMobileViewport();
+  const inChat = phone && appMode === 'terminal' && mobileInChat && !!active;
+  const keepChatLayer = inChat || (phone && appMode === 'terminal' && !!navTransition && !!active);
+  const showHub = phone && appMode === 'terminal' && !inChat;
+  const keepHubLayer = showHub || (phone && appMode === 'terminal' && !!navTransition);
+
+  document.body.classList.toggle('is-mobile-hub', showHub && !navTransition);
+  document.body.classList.toggle('is-mobile-top', phone && !keepChatLayer);
+  document.body.classList.toggle('is-mobile-chat', keepChatLayer);
+  document.body.classList.toggle('is-mobile-overlay', phone && (appMode === 'files' || appMode === 'access'));
+  document.body.classList.toggle('is-nav-transitioning', phone && !!navTransition);
+
+  const hubEl = $('chats-hub');
+  if (hubEl) {
+    hubEl.hidden = !keepHubLayer;
+    const hubInteractive = showHub && !navTransition;
+    hubEl.inert = !hubInteractive;
+    if (hubInteractive) hubEl.removeAttribute('aria-hidden');
+    else hubEl.setAttribute('aria-hidden', 'true');
+  }
+
+  const dimEl = $('hub-dim');
+  if (dimEl) dimEl.hidden = !(phone && !!navTransition);
+
+  const chatEl = $('chat-screen');
+  if (chatEl) {
+    // Keep #chat-screen interactive during pop so touch can catch the spring mid-flight.
+    chatEl.inert = false;
+  }
+
+  const hideStage = appMode === 'access' || appMode === 'files' || (phone && appMode === 'terminal' && !keepChatLayer);
+  $('stage').hidden = hideStage;
+  $('files-view').hidden = appMode !== 'files';
+  $('access-view').hidden = appMode !== 'access';
+  $('session-grid').hidden = appMode !== 'grid';
+  $('terminal-view').hidden = appMode !== 'terminal' || !active || view === 'reader' || hideStage;
+  $('reader').hidden = appMode !== 'terminal' || !active || view !== 'reader' || hideStage;
+  $('composer').hidden = appMode !== 'terminal' || !active || !!current()?.read_only || hideStage;
+  $('empty').hidden = appMode !== 'terminal' || !!active || hideStage;
+
+  const backBtn = $('mobile-back');
+  if (backBtn) backBtn.hidden = !keepChatLayer;
+
+  const tabbar = $('mobile-tabbar');
+  if (tabbar) tabbar.hidden = !phone || (inChat && !navTransition);
+
+  const syncNavTab = (id, isCurrent) => {
+    const btn = $(id);
+    if (!btn) return;
+    if (isCurrent) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
+  };
+  syncNavTab('tab-chats', appMode === 'terminal');
+  syncNavTab('tab-files', appMode === 'files');
+  syncNavTab('tab-grid', appMode === 'grid');
+  syncNavTab('tab-access', appMode === 'access');
+
+  const chatBadge = $('tab-chats-badge');
+  if (chatBadge) {
+    const waitingCnt = sessions.filter(s => s.waiting).length;
+    if (waitingCnt > 0) {
+      chatBadge.textContent = String(waitingCnt);
+      chatBadge.hidden = false;
+    } else {
+      chatBadge.hidden = true;
+    }
+  }
+}
+
+// Unified interruptible spring NavigationStack controller (push, pop, and 1:1 edge-swipe share one live state).
+const mobileNav = (() => {
+  const chatEl = $('chat-screen');
+  const hubEl = $('chats-hub');
+  const dimEl = $('hub-dim');
+  const tabbar = $('mobile-tabbar');
+  const owner = Symbol('mobile-nav');
+  let activeSpring = null;
+  let springTargetX = 0;
+  let interruptedTargetX = 0;
+  let dragMoved = false;
+  let curX = 0;
+  let baseX = 0;
+  let mode = 'idle';
+  let startX = 0, startY = 0, viewW = 390;
+  let tracker = null;
+
+  function paint(x) {
+    curX = Math.max(0, Math.min(viewW, x));
+    const progress = curX / Math.max(1, viewW);
+    const hubPct = -28 * (1 - progress);
+    const dimOpacity = 1 - progress;
+    if (chatEl) chatEl.style.transform = `translate3d(${curX.toFixed(1)}px, 0, 0)`;
+    if (hubEl) hubEl.style.transform = `translate3d(${hubPct.toFixed(3)}%, 0, 0)`;
+    if (tabbar) tabbar.style.transform = `translate3d(${hubPct.toFixed(3)}%, 0, 0)`;
+    if (dimEl) dimEl.style.opacity = dimOpacity.toFixed(3);
+  }
+
+  function prepLayers(edgeSwiping = false) {
+    if (hubEl) {
+      hubEl.classList.add('is-nav-under');
+      hubEl.classList.remove('is-nav-animating');
+    }
+    if (tabbar) {
+      tabbar.classList.add('is-nav-under');
+      tabbar.classList.remove('is-nav-animating');
+    }
+    if (chatEl) {
+      chatEl.classList.add('is-nav-top');
+      chatEl.classList.toggle('is-edge-swiping', edgeSwiping);
+      chatEl.classList.remove('is-nav-animating');
+    }
+    if (dimEl) dimEl.classList.remove('is-nav-animating');
+  }
+
+  function abort() {
+    if (activeSpring) { activeSpring.cancel(); activeSpring = null; }
+    mode = 'idle';
+    dragMoved = false;
+    window.Fluid?.gesture?.release(owner);
+    curX = 0;
+    baseX = 0;
+    navCleanup = null;
+    navTransition = null;
+    clearNavLayerStyles();
+  }
+
+  function animateTo(targetX, { velocity = 0, finishInChat, response = 0.30, damping = 1.0 }) {
+    if (activeSpring) { activeSpring.cancel(); activeSpring = null; }
+    springTargetX = targetX;
+    navCleanup = abort;
+    activeSpring = window.Fluid.spring({
+      from: curX,
+      to: targetX,
+      velocity,
+      response,
+      damping,
+      onUpdate: paint,
+      onDone() {
+        activeSpring = null;
+        navCleanup = null;
+        navTransition = null;
+        mobileInChat = finishInChat;
+        if (!finishInChat) setPad(false);
+        clearNavLayerStyles();
+        syncMobileShell();
+        if (finishInChat) {
+          fitFont();
+        } else {
+          renderChatsHub();
+        }
+        if (typeof updateWideBar === 'function') updateWideBar();
+        updateScrollFab();
+      }
+    });
+  }
+
+  function push(keepHubScroll) {
+    if (!chatEl || !hubEl || !dimEl) return false;
+    const midFlight = !!activeSpring;
+    const startFrom = midFlight ? activeSpring.value() : Math.max(320, window.innerWidth || 390);
+    const startVel = midFlight ? activeSpring.velocity() : 0;
+    if (activeSpring) { activeSpring.cancel(); activeSpring = null; }
+    viewW = Math.max(320, window.innerWidth || 390);
+    navTransition = 'push';
+    syncMobileShell();
+    hubEl.scrollTop = keepHubScroll;
+    prepLayers(false);
+    paint(startFrom);
+    animateTo(0, { velocity: startVel, finishInChat: true, response: 0.32, damping: 1.0 });
+    return true;
+  }
+
+  function pop() {
+    if (!chatEl || !hubEl || !dimEl) return false;
+    const midFlight = !!activeSpring;
+    const startFrom = midFlight ? activeSpring.value() : 0;
+    const startVel = midFlight ? activeSpring.velocity() : 0;
+    if (activeSpring) { activeSpring.cancel(); activeSpring = null; }
+    viewW = Math.max(320, window.innerWidth || 390);
+    navTransition = 'pop';
+    syncMobileShell();
+    prepLayers(false);
+    paint(startFrom);
+    animateTo(viewW, { velocity: Math.max(startVel, 180), finishInChat: false, response: 0.30, damping: 1.0 });
+    return true;
+  }
+
+  document.addEventListener('touchstart', e => {
+    if (!isMobileViewport() || dialog.open || drawerOpen || appMode !== 'terminal' || e.touches.length !== 1) return;
+    if (!mobileInChat && !activeSpring) return;
+    const t = e.touches[0];
+    if (isWideExternalSession(termPool.get(active))) return;
+    if (!activeSpring && t.clientX > 28) return;
+    if (window.Fluid?.gesture?.active() && !window.Fluid.gesture.isOwnedBy(owner)) return;
+
+    viewW = Math.max(320, window.innerWidth || 390);
+    if (activeSpring) {
+      // Allow tapping interactive header/back controls cleanly during push without hijacking as drag.
+      if (springTargetX === 0 && e.target?.closest?.('button, a, input, textarea')) return;
+      if (!window.Fluid.gesture.claim(owner)) return;
+      interruptedTargetX = springTargetX;
+      dragMoved = false;
+      curX = activeSpring.value();
+      activeSpring.cancel();
+      activeSpring = null;
+      navTransition = 'swipe';
+      mobileInChat = true;
+      syncMobileShell();
+      prepLayers(true);
+      baseX = curX;
+      startX = t.clientX;
+      startY = t.clientY;
+      mode = 'dragging';
+      navCleanup = abort;
+      tracker = window.Fluid.velocityTracker();
+      tracker.push(curX);
+      return;
+    }
+    curX = 0;
+    baseX = 0;
+    dragMoved = false;
+    startX = t.clientX;
+    startY = t.clientY;
+    mode = 'pending';
+    tracker = window.Fluid.velocityTracker();
+    tracker.push(0);
+  }, { passive: true });
+
+  document.addEventListener('touchmove', e => {
+    if (mode === 'idle' || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - startX;
+    const dy = t.clientY - startY;
+    if (mode === 'pending') {
+      if (Math.hypot(dx, dy) < 8) return;
+      if (dx <= 0 || Math.abs(dy) > Math.abs(dx) * 1.1 || !window.Fluid.gesture.claim(owner)) {
+        mode = 'idle';
+        return;
+      }
+      mode = 'dragging';
+      dragMoved = true;
+      navTransition = 'swipe';
+      renderChatsHub();
+      syncMobileShell();
+      prepLayers(true);
+      navCleanup = abort;
+    } else if (Math.abs(dx) >= 6) {
+      dragMoved = true;
+    }
+    if (e.cancelable) e.preventDefault();
+    const next = Math.max(0, Math.min(viewW, baseX + dx));
+    paint(next);
+    tracker.push(next);
+  }, { passive: false });
+
+  function finish() {
+    if (mode !== 'dragging') {
+      mode = 'idle';
+      window.Fluid?.gesture?.release(owner);
+      return;
+    }
+    mode = 'idle';
+    window.Fluid?.gesture?.release(owner);
+    const vx = tracker ? tracker.velocity() : 0;
+    let goBack;
+    if (!dragMoved) {
+      // Quick touch without horizontal drag continues toward the original spring target.
+      goBack = interruptedTargetX > 0;
+    } else {
+      const projected = curX + window.Fluid.project(vx, 0.990);
+      goBack = projected > viewW * 0.35 || curX > viewW * 0.48;
+    }
+    if (goBack) {
+      animateTo(viewW, { velocity: Math.max(vx, 300), finishInChat: false, response: 0.28, damping: 1.0 });
+    } else {
+      animateTo(0, { velocity: vx, finishInChat: true, response: 0.28, damping: 0.95 });
+    }
+  }
+  document.addEventListener('touchend', finish, { passive: true });
+  document.addEventListener('touchcancel', finish, { passive: true });
+
+  return { push, pop, isAnimating: () => !!activeSpring };
+})();
+
+function openMobileChat(id, opts = {}) {
+  const fromHub = isMobileViewport() && appMode === 'terminal' && (!mobileInChat || mobileNav.isAnimating());
+  const shouldAnimate = opts.animate !== false && fromHub && !window.Fluid?.reduced?.();
+
+  if (!shouldAnimate) cancelNavTransition();
+
+  if (appMode !== 'terminal') {
+    appMode = 'terminal';
+    board = false;
+    clearInterval(gridPreviewTimer);
+    gridPreviewTimer = null;
+  }
+
+  const hubEl = $('chats-hub');
+  const keepHubScroll = hubEl ? hubEl.scrollTop : 0;
+
+  mobileInChat = true;
+  select(id);
+  armMobileBack();
+
+  if (shouldAnimate && mobileNav.push(keepHubScroll)) {
+    requestAnimationFrame(() => {
+      fitFont();
+      if (typeof updateWideBar === 'function') updateWideBar();
+      updateScrollFab();
+    });
+    return;
+  }
+
+  syncMobileShell();
+  requestAnimationFrame(() => {
+    fitFont();
+    if (typeof updateWideBar === 'function') updateWideBar();
+    updateScrollFab();
+  });
+}
+
+function exitMobileChat(opts = {}) {
+  if (!mobileInChat && !mobileNav.isAnimating()) return;
+  const shouldAnimate = opts.animate !== false && isMobileViewport() && appMode === 'terminal' && !window.Fluid?.reduced?.();
+  if (!shouldAnimate) cancelNavTransition();
+  setPad(false);
+
+  renderChatsHub();
+  mobileInChat = false;
+
+  if (shouldAnimate && mobileNav.pop()) return;
+
+  syncMobileShell();
+  if (typeof updateWideBar === 'function') updateWideBar();
+  updateScrollFab();
+}
+
+function renderChatsHub() {
+  const hub = $('chats-hub');
+  if (!hub) return;
+
+  const st = window.lastHostStats || null;
+  const agents = (catalog?.agents || []).filter(a => a.installed !== false).slice(0, 6);
+  const sig = JSON.stringify([
+    eventsConnected,
+    activeServer || '',
+    active,
+    st ? [st.cpuText, st.ramText, st.diskText] : null,
+    agents.map(a => a.id),
+    sessions.map(s => [s.id, s.name || '', s.worker || '', s.dir, s.agent, status(s), s.waiting, s.shared, uptime(s)])
+  ]);
+  if (sig === hubSignature) return;
+  hubSignature = sig;
+
+  const keepScroll = hub.scrollTop;
+  const parts = [];
+
+  // Native iOS 26 Large Title Header + calm inline status footnote (no bordered dashboard box)
+  const head = document.createElement('div');
+  head.className = 'hub-head';
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'hub-title-wrap';
+  const h1 = document.createElement('h1');
+  h1.textContent = 'Chats';
+  const syncPill = document.createElement('span');
+  syncPill.className = 'hub-sync-pill' + (eventsConnected ? ' is-live' : '');
+  const sDot = document.createElement('i');
+  sDot.className = 'sync-dot';
+  const sTxt = document.createElement('span');
+  const statusPieces = [];
+  if (panelMode && activeServer) statusPieces.push(activeServer);
+  statusPieces.push(eventsConnected ? 'Live' : 'Syncing');
+  if (st) statusPieces.push(`CPU ${st.cpuText} · RAM ${st.ramText} · Disk ${st.diskText}`);
+  sTxt.textContent = statusPieces.join(' · ');
+  syncPill.append(sDot, sTxt);
+  titleWrap.append(h1, syncPill);
+
+  const actions = document.createElement('div');
+  actions.className = 'hub-head-actions';
+  if (typeof openCommandPalette === 'function') {
+    const searchBtn = button('', () => openCommandPalette());
+    searchBtn.className = 'hub-circle-btn';
+    searchBtn.setAttribute('aria-label', 'Search & commands');
+    searchBtn.append(ico('search'));
+    actions.append(searchBtn);
+  }
+  const moreBtn = button('', () => settings({ context: 'hub' }));
+  moreBtn.className = 'hub-circle-btn';
+  moreBtn.setAttribute('aria-label', 'Settings');
+  moreBtn.append(ico('config'));
+  actions.append(moreBtn);
+  head.append(titleWrap, actions);
+  parts.push(head);
+
+  // Active Conversations — Borderless 22px Apple Grouped List with 1:1 iOS Swipe-Left Actions
+  if (sessions.length) {
+    const secLabel = document.createElement('div');
+    secLabel.className = 'hub-sec-label';
+    const secName = document.createElement('span');
+    secName.textContent = 'Active Chats';
+    secLabel.append(secName);
+    parts.push(secLabel);
+
+    const listCard = document.createElement('div');
+    listCard.className = 'hub-list-card';
+    for (const s of sessions) {
+      const stLabel = status(s);
+      const wrapRow = document.createElement('div');
+      wrapRow.className = 'swipe-row-wrap hub-swipe-wrap';
+
+      if (!s.read_only) {
+        const tray = document.createElement('div');
+        tray.className = 'swipe-tray';
+        const swRen = button('Rename', () => renameSessionModal(s));
+        swRen.className = 'swipe-act is-blue';
+        const swCls = button('Close', () => confirmAction('close', s));
+        swCls.className = 'swipe-act is-red';
+        tray.append(swRen, swCls);
+        wrapRow.append(tray);
+      }
+
+      const row = button('', () => openMobileChat(s.id));
+      row.className = 'swipe-row-surface hub-chat-row' + (s.waiting ? ' is-waiting' : '') + (s.id === active ? ' is-current' : '');
+      row.dataset.id = s.id;
+
+      const badge = document.createElement('div');
+      badge.className = 'hub-agent-badge';
+      badge.dataset.agent = agentBrandKey(s.agent);
+      badge.append(agentIcon(s.agent));
+      const statusPip = document.createElement('i');
+      statusPip.className = 'hub-status-pip ' + dotClass(stLabel);
+      badge.append(statusPip);
+
+      const copy = hubRowCopy(s, stLabel);
+      const meta = document.createElement('div');
+      meta.className = 'hub-chat-meta';
+      const topLine = document.createElement('div');
+      topLine.className = 'hub-chat-top';
+      const nameEl = document.createElement('strong');
+      nameEl.textContent = copy.heading;
+      const timeEl = document.createElement('span');
+      timeEl.className = 'hub-chat-time';
+      timeEl.textContent = uptime(s);
+      topLine.append(nameEl, timeEl);
+
+      const subLine = document.createElement('div');
+      subLine.className = 'hub-chat-sub';
+      subLine.textContent = copy.subtitle;
+      meta.append(topLine, subLine);
+
+      const chev = document.createElement('span');
+      chev.className = 'hub-row-chev';
+      chev.append(ico('chevron'));
+
+      row.append(badge, meta, chev);
+      wrapRow.append(row);
+      if (!s.read_only && window.Fluid?.attachSwipeRow) {
+        window.Fluid.attachSwipeRow(wrapRow, row, 148);
+      }
+      listCard.append(wrapRow);
+    }
+    parts.push(listCard);
+  } else {
+    const hero = document.createElement('div');
+    hero.className = 'hub-empty-hero';
+    const mark = document.createElement('div');
+    mark.className = 'empty-mark';
+    const img = document.createElement('img');
+    img.src = 'icon.svg';
+    img.width = 52;
+    img.height = 52;
+    img.alt = '';
+    mark.append(img);
+    const h2 = document.createElement('h2');
+    h2.textContent = 'Ready to Launch';
+    const p = document.createElement('p');
+    p.textContent = 'Start an AI agent below in one tap, or tap + to pick a folder.';
+    hero.append(mark, h2, p);
+    parts.push(hero);
+  }
+
+  // Quick Launch Agent Deck (1-tap launch in remembered/default folder)
+  if (agents.length) {
+    const hostList = Object.keys(catalog?.hosts || { local: ['~'] });
+    const host = hostList[0] || 'local';
+    const savedDirs = prefs('recent:' + launchKey(host, 'personal'), []);
+    const defaultDir = savedDirs[0] || catalog?.hosts?.[host]?.[0] || '~';
+
+    const qlLabel = document.createElement('div');
+    qlLabel.className = 'hub-sec-label';
+    const qlName = document.createElement('span');
+    qlName.textContent = 'Quick Launch';
+    const qlDir = document.createElement('span');
+    qlDir.className = 'hub-sec-dir';
+    qlDir.textContent = folderBase(defaultDir);
+    qlLabel.append(qlName, qlDir);
+    parts.push(qlLabel);
+
+    const grid = document.createElement('div');
+    grid.className = 'hub-quick-grid';
+    for (const a of agents) {
+      const tile = button('', () => startSession(host, defaultDir, a.id));
+      tile.className = 'hub-quick-tile';
+      const icoWrap = document.createElement('span');
+      icoWrap.className = 'hub-quick-ico';
+      icoWrap.dataset.agent = agentBrandKey(a.id);
+      icoWrap.append(agentIcon(a.id));
+      const lbl = document.createElement('span');
+      lbl.className = 'hub-quick-name';
+      lbl.textContent = a.name || agentDisplayName(a.id);
+      tile.append(icoWrap, lbl);
+      grid.append(tile);
+    }
+    parts.push(grid);
+  }
+
+  hub.replaceChildren(...parts);
+  hub.scrollTop = keepScroll;
+}
+
 function armMobileBack() {
   if (inPopState || backArmed || matchMedia('(min-width: 900px)').matches) return;
   try {
@@ -394,11 +1151,25 @@ function armMobileBack() {
   } catch {}
 }
 
+const drawerCtl = window.Fluid?.attachDrawer
+  ? window.Fluid.attachDrawer($('sidebar'), $('drawer-backdrop'), {
+      onOpenChange(isOpen) {
+        drawerOpen = isOpen;
+        $('drawer-toggle')?.setAttribute('aria-expanded', String(drawerOpen));
+      }
+    })
+  : null;
+
 function setDrawer(open) {
-  drawerOpen = !!open && !matchMedia('(min-width: 900px)').matches;
-  document.body.classList.toggle('drawer-open', drawerOpen);
-  const bd = $('drawer-backdrop');
-  if (bd) bd.hidden = !drawerOpen;
+  const next = !!open && !matchMedia('(min-width: 900px)').matches;
+  drawerOpen = next;
+  if (drawerCtl) {
+    drawerCtl.setOpen(next);
+  } else {
+    document.body.classList.toggle('drawer-open', next);
+    const bd = $('drawer-backdrop');
+    if (bd) bd.hidden = !next;
+  }
   $('drawer-toggle')?.setAttribute('aria-expanded', String(drawerOpen));
   if (drawerOpen) armMobileBack();
 }
@@ -407,44 +1178,31 @@ window.addEventListener('popstate', () => {
   backArmed = false;
   inPopState = true;
   try {
-    if (dialog.open) dialog.close();
+    if (dialog.open) {
+      if (sheetStack.length > 0) popSheet();
+      else dialog.close();
+    }
     else if (drawerOpen) setDrawer(false);
+    else if (mobileInChat) exitMobileChat({ animate: false });
     else if (appMode !== 'terminal') setMode('terminal');
   } finally {
     inPopState = false;
   }
-  if (dialog.open || drawerOpen || appMode !== 'terminal') armMobileBack();
+  if (dialog.open || drawerOpen || mobileInChat || appMode !== 'terminal') armMobileBack();
 });
 
 matchMedia('(min-width: 900px)').addEventListener?.('change', e => {
+  cancelNavTransition();
   if (e.matches && drawerOpen) setDrawer(false);
+  syncMobileShell();
+  if (e.matches && active) requestAnimationFrame(() => fitFont());
 });
-
-// Swipe left on open drawer to close smoothly.
-(() => {
-  const sb = $('sidebar');
-  if (!sb) return;
-  let sx = 0, sy = 0, tracking = false;
-  sb.addEventListener('touchstart', e => {
-    if (!drawerOpen || e.touches.length !== 1) return;
-    sx = e.touches[0].clientX;
-    sy = e.touches[0].clientY;
-    tracking = true;
-  }, { passive: true });
-  sb.addEventListener('touchend', e => {
-    if (!tracking || !drawerOpen) return;
-    tracking = false;
-    const t = e.changedTouches[0];
-    const dx = t.clientX - sx;
-    const dy = t.clientY - sy;
-    if (dx < -56 && Math.abs(dx) > Math.abs(dy) * 1.4) setDrawer(false);
-  }, { passive: true });
-})();
 
 // =====================================================================
 // View Modes ('terminal' | 'grid' | 'files' | 'access')
 // =====================================================================
 function setMode(nextMode) {
+  cancelNavTransition();
   if (nextMode === 'access' && !isOwner() && !panelMode) nextMode = 'terminal';
   setDrawer(false);
   appMode = nextMode;
@@ -461,18 +1219,13 @@ function setMode(nextMode) {
   $('grid-toggle')?.setAttribute('aria-pressed', String(nextMode === 'grid'));
   $('access-toggle')?.setAttribute('aria-pressed', String(nextMode === 'access'));
 
-  $('stage').hidden = nextMode === 'access' || nextMode === 'files';
-  $('files-view').hidden = nextMode !== 'files';
-  $('access-view').hidden = nextMode !== 'access';
-  $('session-grid').hidden = nextMode !== 'grid';
-  $('composer').hidden = nextMode !== 'terminal' || !active || !!current()?.read_only;
-  $('empty').hidden = nextMode !== 'terminal' || !!active;
-
   if (nextMode !== 'terminal') {
+    mobileInChat = false;
     setPad(false);
     if (dialog.open) dialog.close();
     armMobileBack();
   }
+  syncMobileShell();
   if (nextMode === 'grid') {
     renderBoard();
     refresh().catch(e => notice(e.message));
@@ -484,6 +1237,7 @@ function setMode(nextMode) {
   } else if (nextMode === 'access') {
     openAccessView();
   } else {
+    renderChatsHub();
     setView(view, false);
   }
   updateScrollFab();
@@ -504,7 +1258,7 @@ function renderBoard() {
   const keep = grid.scrollTop;
 
   const cards = sessions.map(s => {
-    const card = button('', () => { setMode('terminal'); select(s.id); });
+    const card = button('', () => openMobileChat(s.id));
     card.className = 'session-card' + (s.waiting ? ' is-waiting' : '');
     card.dataset.id = s.id;
 
@@ -538,10 +1292,25 @@ function renderBoard() {
     add.className = 'primary';
     cards.push(add);
   }
-  grid.replaceChildren(...cards);
+  const head = document.createElement('div');
+  head.className = 'grid-mobile-head';
+  const gh1 = document.createElement('h1');
+  gh1.textContent = 'Grid';
+  const gMore = button('', () => settings({ context: 'hub' }));
+  gMore.className = 'hub-circle-btn';
+  gMore.setAttribute('aria-label', 'Settings');
+  gMore.append(ico('config'));
+  head.append(gh1, gMore);
+  grid.replaceChildren(head, ...cards);
   grid.scrollTop = keep;
 }
 
+$('mobile-back').onclick = () => exitMobileChat();
+$('tab-chats').onclick = () => { mobileInChat = false; setMode('terminal'); };
+$('tab-files').onclick = () => setMode('files');
+$('tab-grid').onclick = () => setMode('grid');
+$('tab-access').onclick = () => setMode('access');
+$('tab-new').onclick = () => newSession(false);
 $('drawer-toggle').onclick = () => setDrawer(!drawerOpen);
 $('drawer-backdrop').onclick = () => setDrawer(false);
 $('sb-close').onclick = () => setDrawer(false);
@@ -561,17 +1330,25 @@ $('sb-settings').onclick = () => { setDrawer(false); settings(); };
 // =====================================================================
 function makeSidebarItem(s) {
   const st = status(s);
-  const item = button('', () => {
-    setDrawer(false);
-    if (appMode !== 'terminal') setMode('terminal');
-    select(s.id);
-  });
+  const item = document.createElement('div');
   item.className = 'sb-item';
   item.dataset.id = s.id;
-  item.setAttribute('aria-current', String(s.id === active));
+  if (s.id === active) item.setAttribute('data-current', 'true');
 
+  const mainBtn = button('', () => {
+    setDrawer(false);
+    openMobileChat(s.id);
+  });
+  mainBtn.className = 'sb-item-main';
+  mainBtn.setAttribute('aria-current', String(s.id === active));
+
+  const badge = document.createElement('span');
+  badge.className = 'sb-agent-badge';
+  badge.dataset.agent = agentBrandKey(s.agent);
+  badge.append(agentIcon(s.agent));
   const dot = document.createElement('i');
-  dot.className = dotClass(st);
+  dot.className = 'sb-status-pip ' + dotClass(st);
+  badge.append(dot);
 
   const body = document.createElement('div');
   body.className = 'sb-item-body';
@@ -586,6 +1363,7 @@ function makeSidebarItem(s) {
   subEl.className = 'sb-item-sub';
   subEl.textContent = (custom ? dirBase + ' · ' : '') + aName + (s.shared ? ' · team' : '');
   body.append(nameEl, subEl);
+  mainBtn.append(badge, body);
 
   const meta = document.createElement('div');
   meta.className = 'sb-item-meta';
@@ -603,27 +1381,23 @@ function makeSidebarItem(s) {
     const actRow = document.createElement('div');
     actRow.className = 'sb-item-actions';
 
-    const ren = document.createElement('span');
+    const ren = button('', () => { setDrawer(false); renameSessionModal(s); });
     ren.className = 'sb-item-act';
-    ren.setAttribute('role', 'button');
     ren.setAttribute('aria-label', 'Rename ' + title(s));
     ren.title = 'Rename';
     ren.append(ico('edit'));
-    ren.onclick = e => { e.stopPropagation(); setDrawer(false); renameSessionModal(s); };
 
-    const cls = document.createElement('span');
+    const cls = button('', () => { setDrawer(false); confirmAction('close', s); });
     cls.className = 'sb-item-act danger';
-    cls.setAttribute('role', 'button');
     cls.setAttribute('aria-label', 'Close ' + title(s));
     cls.title = 'Close';
     cls.append(ico('close'));
-    cls.onclick = e => { e.stopPropagation(); setDrawer(false); confirmAction('close', s); };
 
     actRow.append(ren, cls);
     meta.append(actRow);
   }
 
-  item.append(dot, body, meta);
+  item.append(mainBtn, meta);
   return item;
 }
 
@@ -799,8 +1573,9 @@ function disposePoolEntry(id) {
 }
 
 function evictOverflowPool() {
-  while (termPool.size > TERM_POOL_MAX) {
-    const oldest = Array.from(termPool.keys()).find(k => k !== active);
+  const limit = termPoolLimit();
+  while (termPool.size > limit) {
+    const oldest = Array.from(termPool.keys()).find(k => k !== active && k !== splitSessionId);
     if (!oldest) break;
     disposePoolEntry(oldest);
   }
@@ -828,8 +1603,10 @@ function restoreActiveScroll(entry) {
 function setView(value, remember = true) {
   view = value;
   if (remember) save('view', value);
-  $('terminal-view').hidden = appMode !== 'terminal' || !active || value === 'reader';
-  $('reader').hidden = appMode !== 'terminal' || !active || value !== 'reader';
+  const keepChatLayer = mobileInChat || navTransition === 'pop' || navTransition === 'swipe';
+  const showHub = isMobileViewport() && appMode === 'terminal' && !keepChatLayer;
+  $('terminal-view').hidden = appMode !== 'terminal' || !active || value === 'reader' || showHub;
+  $('reader').hidden = appMode !== 'terminal' || !active || value !== 'reader' || showHub;
   $('mode-terminal').setAttribute('aria-pressed', String(value === 'terminal'));
   $('mode-reader').setAttribute('aria-pressed', String(value === 'reader'));
   $('hdr-mode-terminal')?.setAttribute('aria-pressed', String(value === 'terminal'));
@@ -864,30 +1641,8 @@ function createPoolEntry(id) {
     fontSize: font,
     lineHeight: 1.22,
     minimumContrastRatio: 4.5,
-    scrollback: 2500,
-    theme: {
-      background: '#0D0F12',
-      foreground: '#E8EDF5',
-      cursor: '#60A5FA',
-      cursorAccent: '#0D0F12',
-      selectionBackground: 'rgba(59, 130, 246, 0.34)',
-      black: '#1E2430',
-      red: '#F87171',
-      green: '#34D399',
-      yellow: '#FBBF24',
-      blue: '#60A5FA',
-      magenta: '#C084FC',
-      cyan: '#22D3EE',
-      white: '#E2E8F0',
-      brightBlack: '#64748B',
-      brightRed: '#FCA5A5',
-      brightGreen: '#6EE7B7',
-      brightYellow: '#FDE047',
-      brightBlue: '#93C5FD',
-      brightMagenta: '#D8B4FE',
-      brightCyan: '#67E8F9',
-      brightWhite: '#F8FAFC'
-    }
+    scrollback: termScrollbackLimit(),
+    theme: currentTermTheme()
   });
 
   t.loadAddon(new WebLinksAddon.WebLinksAddon((_, uri) => {
@@ -992,9 +1747,7 @@ function select(id, force = false) {
   active = id;
   save('last', id);
   resetReader();
-
-  $('empty').hidden = appMode !== 'terminal' || !!id;
-  $('composer').hidden = appMode !== 'terminal' || !id || !!current()?.read_only;
+  syncMobileShell();
 
   if (!id) {
     term = null;
@@ -1019,7 +1772,9 @@ function select(id, force = false) {
     termPool.set(id, entry);
     $('terminal').replaceChildren(entry.container);
   } else {
-    if (appMode === 'terminal') $('terminal-view').hidden = false;
+    if (appMode === 'terminal' && (!isMobileViewport() || mobileInChat || navTransition)) {
+      $('terminal-view').hidden = false;
+    }
     entry = createPoolEntry(id);
   }
 
@@ -1110,7 +1865,7 @@ function writeEntryFrame(entry, f) {
     entry.historyLines = [];
     entry.altScrollUp = 0;
   }
-  if (f.history) entry.historyLines = entry.historyLines.concat(f.history).slice(-2500);
+  if (f.history) entry.historyLines = entry.historyLines.concat(f.history).slice(-termScrollbackLimit());
   if (entry.id === active) historyLines = entry.historyLines;
 
   entry.term.write(payload, () => {
@@ -1282,9 +2037,37 @@ async function updateWake() {
 }
 
 // =====================================================================
-// Sheets & Modals
+// Sheets & Modals (Shared Fluid Spring Presentation, Detents & Back Stack)
 // =====================================================================
-function pane(label, items, kind = '', mode = '') {
+const sheetCtl = window.Fluid.attachSheet(
+  dialog,
+  dialog.querySelector('.sheet'),
+  dialog.querySelector('.sheet-head'),
+  $('dialog-scrim'),
+  $('sheet-grabber')
+);
+const sheetStack = [];
+let currentSheetMeta = null;
+
+function syncSheetBackBtn() {
+  const back = $('sheet-back');
+  if (back) back.hidden = sheetStack.length === 0;
+}
+
+dialog.onclose = () => {
+  sheetStack.length = 0;
+  currentSheetMeta = null;
+  syncSheetBackBtn();
+  sheetCtl.reset();
+  delete dialog.dataset.mode;
+};
+
+function sheetSupportsMediumDetent(kind, mode) {
+  if (mode === 'modal') return false;
+  return kind === 'sessions' || kind === 'settings' || kind === 'hub-settings';
+}
+
+function renderSheetFrame(label, items, kind, mode, { isFreshOpen = false } = {}) {
   $('view-options').hidden = kind !== 'settings';
   sheetKind = kind;
   if (mode) dialog.dataset.mode = mode;
@@ -1292,11 +2075,55 @@ function pane(label, items, kind = '', mode = '') {
   $('sheet-title').textContent = label;
   content.replaceChildren(...items);
   content.scrollTop = 0;
-  if (!dialog.open) {
+  currentSheetMeta = { label, kind, mode };
+  syncSheetBackBtn();
+
+  const allowMedium = sheetSupportsMediumDetent(kind, mode);
+  if (isFreshOpen) {
     dialog.showModal();
+    sheetCtl.present({
+      isModal: mode === 'modal',
+      allowMedium,
+      initialDetent: allowMedium ? 'medium' : 'large'
+    });
     armMobileBack();
+  } else {
+    sheetCtl.configureDetents({
+      allowMedium,
+      initial: allowMedium ? 'medium' : 'large'
+    });
   }
 }
+
+function pane(label, items, kind = '', mode = '') {
+  const wasOpen = dialog.open;
+  if (wasOpen && currentSheetMeta && currentSheetMeta.kind !== kind) {
+    sheetStack.push({
+      label: currentSheetMeta.label,
+      kind: currentSheetMeta.kind,
+      mode: currentSheetMeta.mode,
+      nodes: Array.from(content.childNodes)
+    });
+  } else if (!wasOpen) {
+    sheetStack.length = 0;
+  }
+  renderSheetFrame(label, items, kind, mode, { isFreshOpen: !wasOpen });
+}
+
+function popSheet() {
+  const prev = sheetStack.pop();
+  if (!prev) {
+    dialog.close();
+    return;
+  }
+  renderSheetFrame(prev.label, prev.nodes, prev.kind, prev.mode, { isFreshOpen: false });
+  if (prev.kind === 'sessions') {
+    rowSignature = '';
+    fillSessionSheet();
+  }
+}
+
+$('sheet-back')?.addEventListener('click', () => popSheet());
 
 function fillSessionSheet() {
   const sig = JSON.stringify(sessions.map(s => [s.id, s.worker || '', s.id === active, title(s), status(s), uptime(s), s.shared, s.read_only]));
@@ -1305,25 +2132,30 @@ function fillSessionSheet() {
   const keepScroll = content.scrollTop;
 
   const items = sessions.map(s => {
-    const row = button('', () => {
-      if (appMode !== 'terminal') setMode('terminal');
-      select(s.id);
-      dialog.close();
-    });
+    const row = document.createElement('div');
     row.className = 'session-row';
     row.dataset.id = s.id;
-    row.setAttribute('aria-current', String(s.id === active));
+    if (s.id === active) row.setAttribute('data-current', 'true');
+
+    const mainBtn = button('', () => {
+      openMobileChat(s.id);
+      dialog.close();
+    });
+    mainBtn.className = 'session-row-main';
+    mainBtn.setAttribute('aria-current', String(s.id === active));
 
     const dot = document.createElement('i');
     dot.className = dotClass(status(s));
 
+    const copy = hubRowCopy(s, status(s));
     const info = document.createElement('div');
     info.className = 'session-row-info';
     const name = document.createElement('strong');
-    name.textContent = (s.worker ? '[' + s.worker + '] ' : '') + title(s);
+    name.textContent = copy.heading;
     const detail = document.createElement('small');
-    detail.textContent = s.dir + ' · ' + status(s) + (s.shared ? ' · Team' : '');
+    detail.textContent = copy.subtitle;
     info.append(name, detail);
+    mainBtn.append(dot, info);
 
     const side = document.createElement('div');
     side.className = 'session-row-side';
@@ -1333,32 +2165,34 @@ function fillSessionSheet() {
     side.append(up);
 
     if (!s.read_only) {
-      const ren = document.createElement('span');
+      const ren = button('', () => renameSessionModal(s));
       ren.className = 'session-row-act';
-      ren.setAttribute('role', 'button');
       ren.setAttribute('aria-label', 'Rename ' + title(s));
+      ren.title = 'Rename';
       ren.append(ico('edit'));
-      ren.onclick = e => { e.stopPropagation(); renameSessionModal(s); };
 
-      const cls = document.createElement('span');
+      const cls = button('', () => confirmAction('close', s));
       cls.className = 'session-row-act danger';
-      cls.setAttribute('role', 'button');
       cls.setAttribute('aria-label', 'Close ' + title(s));
+      cls.title = 'Close';
       cls.append(ico('close'));
-      cls.onclick = e => { e.stopPropagation(); confirmAction('close', s); };
 
       side.append(ren, cls);
     }
 
-    row.append(dot, info, side);
+    row.append(mainBtn, side);
     return row;
   });
 
+  const out = [];
+  if (items.length) {
+    out.push(makeSheetGroup('', items));
+  }
   const add = button('New Chat', () => newSession(false));
-  add.className = 'primary';
-  items.push(add);
+  add.className = 'primary nc-start-btn';
+  out.push(add);
 
-  content.replaceChildren(...items);
+  content.replaceChildren(...out);
   content.scrollTop = keepScroll;
 }
 
@@ -1373,32 +2207,7 @@ $('session-name').ondblclick = e => {
   if (s && !s.read_only) { e.stopPropagation(); renameSessionModal(s); }
 };
 $('dismiss').onclick = () => dialog.close();
-dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
-
-// Swipe down sheet header to close on mobile.
-(() => {
-  const sheetEl = dialog.querySelector('.sheet');
-  const headEl = dialog.querySelector('.sheet-head');
-  let dragY = null;
-  headEl.onpointerdown = e => {
-    if (e.target.closest('button') || !e.isPrimary || dialog.dataset.mode === 'modal') return;
-    dragY = e.clientY;
-    headEl.setPointerCapture(e.pointerId);
-  };
-  headEl.onpointermove = e => {
-    if (dragY !== null) sheetEl.style.transform = 'translateY(' + Math.max(0, e.clientY - dragY) + 'px)';
-  };
-  headEl.onpointerup = e => {
-    if (dragY !== null && e.clientY - dragY > 56) dialog.close();
-    dragY = null;
-    sheetEl.style.transform = '';
-  };
-  headEl.onpointercancel = dialog.onclose = () => {
-    dragY = null;
-    sheetEl.style.transform = '';
-    delete dialog.dataset.mode;
-  };
-})();
+dialog.onclick = e => { if (e.target === dialog || e.target === $('dialog-scrim')) dialog.close(); };
 
 // =====================================================================
 // 1-Screen New Chat Sheet (Installed Agents First + Inline Folder Picker)
@@ -1427,9 +2236,16 @@ async function startSession(host, dir, agentId, name = '', targetVal = 'personal
     pendingSessionId = s.id;
     pendingSessionUntil = Date.now() + 4500;
     sessions.push(s);
-    if (appMode !== 'terminal') setMode('terminal');
-    select(s.id);
-    dialog.close();
+    const fromHub = !dialog.open && isMobileViewport() && appMode === 'terminal' && !mobileInChat;
+    if (dialog.open) dialog.close();
+    if (isMobileViewport()) {
+      openMobileChat(s.id, { animate: fromHub });
+    } else {
+      mobileInChat = true;
+      if (appMode !== 'terminal') setMode('terminal');
+      select(s.id);
+      syncMobileShell();
+    }
     await refresh();
   } finally {
     starting = false;
@@ -1520,7 +2336,10 @@ async function newSession(targetOpt = false, presetDir = '') {
   const nameLbl = document.createElement('span');
   nameLbl.className = 'nc-label';
   nameLbl.textContent = 'Name (optional)';
-  nameSection.append(nameLbl, nameInput);
+  const nameCard = document.createElement('div');
+  nameCard.className = 'nc-card nc-input-card';
+  nameCard.append(nameInput);
+  nameSection.append(nameLbl, nameCard);
 
   const startBtn = document.createElement('button');
   startBtn.type = 'submit';
@@ -1566,7 +2385,10 @@ async function newSession(targetOpt = false, presetDir = '') {
       chip.setAttribute('aria-pressed', String(state.target === val));
       row.append(chip);
     }
-    targetSection.replaceChildren(lbl, row);
+    const card = document.createElement('div');
+    card.className = 'nc-card';
+    card.append(row);
+    targetSection.replaceChildren(lbl, card);
   }
 
   function renderHostRow() {
@@ -1591,7 +2413,10 @@ async function newSession(targetOpt = false, presetDir = '') {
       chip.setAttribute('aria-pressed', String(state.host === h));
       row.append(chip);
     }
-    hostSection.replaceChildren(lbl, row);
+    const card = document.createElement('div');
+    card.className = 'nc-card';
+    card.append(row);
+    hostSection.replaceChildren(lbl, card);
   }
 
   function renderAgents() {
@@ -1618,17 +2443,24 @@ async function newSession(targetOpt = false, presetDir = '') {
     const grid = document.createElement('div');
     grid.className = 'nc-agent-grid';
     for (const a of visible) {
-      const chip = button(a.name || a.id, () => {
+      const chip = button('', () => {
         state.agent = a.id;
         showErr('');
         renderAgents();
         updateStartBtn();
       });
       chip.className = 'nc-chip' + (a.installed === false ? ' is-dim' : '');
+      chip.dataset.agent = agentBrandKey(a.id);
       chip.setAttribute('aria-pressed', String(state.agent === a.id));
+      const lblSpan = document.createElement('span');
+      lblSpan.textContent = a.name || a.id;
+      chip.append(agentIcon(a.id), lblSpan);
       grid.append(chip);
     }
-    agentSection.replaceChildren(head, grid);
+    const card = document.createElement('div');
+    card.className = 'nc-card';
+    card.append(grid);
+    agentSection.replaceChildren(head, card);
   }
 
   async function loadFolderBrowser(pathToLoad) {
@@ -1649,10 +2481,12 @@ async function newSession(targetOpt = false, presetDir = '') {
       const roots = document.createElement('div');
       roots.className = 'nc-browser-roots';
       const rootChoices = (isOwner() && state.target === 'personal')
-        ? ['~', '/root', '/', '/opt', '/srv', '/var/www']
+        ? ['~', '/', '/opt', '/srv', '/var/www']
         : (state.cat.hosts?.[state.host]?.length ? state.cat.hosts[state.host] : ['~']);
       for (const r of rootChoices) {
-        roots.append(button(r, () => loadFolderBrowser(r)));
+        const rb = button(r, () => loadFolderBrowser(r));
+        if (state.dir === r) rb.setAttribute('aria-pressed', 'true');
+        roots.append(rb);
       }
 
       const pathInput = noAutocorrect(document.createElement('input'));
@@ -1740,6 +2574,8 @@ async function newSession(targetOpt = false, presetDir = '') {
 
     const pathBar = document.createElement('div');
     pathBar.className = 'nc-path-bar';
+    const pathIco = ico('folder');
+    pathIco.classList.add('nc-path-ico');
     const pathText = document.createElement('span');
     pathText.className = 'nc-path-text';
     pathText.textContent = state.dir;
@@ -1752,10 +2588,14 @@ async function newSession(targetOpt = false, presetDir = '') {
       renderDirSection(false);
     });
     browseBtn.className = 'secondary nc-browse-btn';
-    pathBar.append(pathText, browseBtn);
+    pathBar.append(pathIco, pathText, browseBtn);
 
-    const parts = [head, pathBar];
-    if (recent.length) {
+    const dirCard = document.createElement('div');
+    dirCard.className = 'nc-card nc-dir-card';
+    dirCard.append(pathBar);
+    if (recent.length && !state.browserOpen) {
+      const chipsWrap = document.createElement('div');
+      chipsWrap.className = 'nc-dir-recent';
       const chips = document.createElement('div');
       chips.className = 'nc-agent-grid';
       for (const dir of recent) {
@@ -1763,19 +2603,19 @@ async function newSession(targetOpt = false, presetDir = '') {
           state.dir = dir;
           showErr('');
           renderDirSection(false);
-          if (state.browserOpen) loadFolderBrowser(dir);
           updateStartBtn();
         });
         chip.title = dir;
-        chip.className = 'nc-chip nc-chip-mono';
+        chip.className = 'nc-chip nc-chip-dir';
         chip.setAttribute('aria-pressed', String(state.dir === dir));
         chips.append(chip);
       }
-      parts.push(chips);
+      chipsWrap.append(chips);
+      dirCard.append(chipsWrap);
     }
     if (syncBrowser && !state.browserOpen) browserBox.hidden = true;
-    parts.push(browserBox);
-    dirSection.replaceChildren(...parts);
+    dirCard.append(browserBox);
+    dirSection.replaceChildren(head, dirCard);
     updateStartBtn();
   }
 
@@ -1854,61 +2694,115 @@ function confirmAction(op, targetSession = current()) {
     if (created && active !== created.id) select(created.id);
   });
   confirmBtn.className = op === 'close' ? 'danger' : 'primary';
-  const cancelBtn = button('Cancel', () => dialog.close());
+  const cancelBtn = button('Cancel', () => popSheet());
   cancelBtn.className = 'secondary';
-  pane(label + ' · ' + title(s), [confirmBtn, cancelBtn]);
+  pane(label + ' · ' + title(s), [confirmBtn, cancelBtn], 'confirm');
 }
 
-function settings() {
-  const row = fontRow();
+function makeSheetGroup(label, rows, footer = '') {
+  return window.UI.group(label, rows, footer);
+}
 
-  const wake = button('', async () => { save('wake', !prefs('wake', false)); await updateWake(); wakeLabel(); });
-  const wakeLabel = () => { wake.textContent = 'Keep screen awake · ' + (prefs('wake', false) ? 'On' : 'Off'); };
-  wakeLabel();
+function makeSheetRow(iconName, label, action, opts = {}) {
+  return window.UI.row(iconName ? ico(iconName) : null, label, action, opts);
+}
 
-  const buzz = button('', () => { save('vibrate', !prefs('vibrate', false)); buzzLabel(); });
-  const buzzLabel = () => { buzz.textContent = 'Vibrate when ready · ' + (prefs('vibrate', false) ? 'On' : 'Off'); };
-  buzzLabel();
+function makeSwitchRow(iconName, label, initial, onToggle) {
+  return window.UI.switchRow(iconName ? ico(iconName) : null, label, initial, onToggle);
+}
 
-  const items = [row, wake, buzz, button('Quick Prompts…', editSnippets)];
+function settings(opts = {}) {
+  const inChatContext = opts.context === 'chat'
+    || (opts.context !== 'hub' && appMode === 'terminal' && !!active && (!isMobileViewport() || mobileInChat));
+  const sections = [];
 
-  if (typeof openCommandPalette === 'function') {
-    items.unshift(button('Command Palette', () => { dialog.close(); openCommandPalette(); }));
-  }
-  items.unshift(
-    button('Files', () => { dialog.close(); setMode('files'); }),
-    button('Session Grid', () => { dialog.close(); setMode('grid'); })
+  let obsidianRow = null;
+  const appearanceRow = window.UI.segmentedRow(
+    ico('contrast'),
+    'Appearance',
+    [['auto', 'Auto'], ['apple-light', 'Light'], ['apple-glass', 'Dark']],
+    webThemePref === 'warm-obsidian' ? '' : webThemePref,
+    id => {
+      applyWebTheme(id);
+      obsidianRow?.setChecked(false);
+    },
+    'Appearance'
   );
-  if (isOwner()) {
-    items.unshift(button('Access Control', () => { dialog.close(); setMode('access'); }));
+  obsidianRow = window.UI.switchRow(
+    ico('palette'),
+    'Warm Obsidian',
+    webThemePref === 'warm-obsidian',
+    on => {
+      applyWebTheme(on ? 'warm-obsidian' : 'auto');
+      appearanceRow.syncValue(on ? '' : 'auto');
+    }
+  );
+
+  const displayRows = [
+    appearanceRow,
+    obsidianRow,
+    fontRow(),
+    makeSwitchRow('sun', 'Keep Screen Awake', prefs('wake', false), async on => {
+      save('wake', on);
+      await updateWake();
+    }),
+    makeSwitchRow('bell', 'Vibrate When Ready', prefs('vibrate', false), on => {
+      save('vibrate', on);
+    })
+  ];
+  sections.push(makeSheetGroup(
+    'Appearance & Display',
+    displayRows,
+    'Auto follows your device Light or Dark appearance.'
+  ));
+
+  // Only non-tab utilities live here — Files, Grid, and Access live in the Tab Bar / Sidebar.
+  const toolRows = [];
+  if (typeof openCommandPalette === 'function') {
+    toolRows.push(makeSheetRow('search', 'Command Palette', () => { dialog.close(); openCommandPalette(); }, { hint: '⌘K' }));
   }
   if (panelMode) {
-    items.unshift(button('Switch Server (' + (activeServer || 'local') + ')', () => { dialog.close(); setDrawer(true); }));
+    toolRows.push(makeSheetRow('server', 'Switch Server', () => { dialog.close(); setDrawer(true); }, { hint: activeServer || 'local' }));
+  }
+  toolRows.push(makeSheetRow('bolt', 'Quick Prompts…', editSnippets));
+  sections.push(makeSheetGroup('Tools', toolRows));
+
+  if (inChatContext) {
+    const s = current();
+    const chatRows = [];
+    if (s && !s.read_only) {
+      chatRows.push(makeSheetRow('edit', 'Rename Chat', () => renameSessionModal(s)));
+    }
+    if (s?.can_share) {
+      chatRows.push(makeSheetRow('eye', 'Visibility', () => {
+        pane('Chat Visibility', [
+          button('Personal Only', () => changeVisibility(s.id, false)),
+          button('Shared with Team' + (s.share_read_only ? ' · Read-Only' : ''), () => changeVisibility(s.id, true))
+        ], 'visibility');
+      }, { hint: s.shared ? 'Team' : 'Personal' }));
+    }
+    if (active && term) {
+      chatRows.push(makeSheetRow('copy', 'Copy Visible Screen', () => { copyText(bufferLines(term, true).join('\n')); dialog.close(); }, { chevron: false }));
+    }
+    if (s && !s.read_only) {
+      chatRows.push(makeSheetRow('refresh', 'Redraw Screen', async () => { await api(target('redraw'), {}); dialog.close(); }, { chevron: false }));
+      if (!s.shell && !s.exited) {
+        chatRows.push(makeSheetRow('terminal', 'Drop to Shell', () => confirmAction('shell')));
+      }
+      chatRows.push(makeSheetRow('refresh', 'Restart Agent', () => confirmAction('restart')));
+    }
+    if (chatRows.length) {
+      sections.push(makeSheetGroup('Current Chat', chatRows));
+    }
+
+    if (s && !s.read_only) {
+      sections.push(makeSheetGroup('', [
+        makeSheetRow('trash', 'Close Chat', () => confirmAction('close'), { danger: true, chevron: false })
+      ]));
+    }
   }
 
-  const s = current();
-  if (s?.can_share) {
-    items.unshift(button(s.shared ? 'Visibility: Shared with team' : 'Visibility: Personal only', () => {
-      pane('Chat Visibility', [
-        button('Personal only', () => changeVisibility(s.id, false)),
-        button('Shared with team' + (s.share_read_only ? ' · read-only' : ''), () => changeVisibility(s.id, true))
-      ]);
-    }));
-  }
-  if (s && !s.read_only) {
-    items.unshift(button('Rename chat', () => renameSessionModal(s)));
-    items.push(button('Redraw screen', async () => { await api(target('redraw'), {}); dialog.close(); }));
-    if (!s.shell && !s.exited) items.push(button('Drop to shell', () => confirmAction('shell')));
-    items.push(button('Restart agent', () => confirmAction('restart')));
-    const closeBtn = button('Close chat', () => confirmAction('close'));
-    closeBtn.className = 'danger';
-    items.push(closeBtn);
-  }
-  if (active && term) {
-    items.push(button('Copy visible screen', () => { copyText(bufferLines(term, true).join('\n')); dialog.close(); }));
-  }
-
-  pane('Actions & Display', items, 'settings');
+  pane(inChatContext ? 'Actions & Display' : 'Settings', sections, inChatContext ? 'settings' : 'hub-settings');
 }
 
 async function changeVisibility(id, shared) {
@@ -1916,7 +2810,7 @@ async function changeVisibility(id, shared) {
   dialog.close();
   await refresh();
 }
-$('menu').onclick = settings;
+$('menu').onclick = () => settings();
 
 // =====================================================================
 // Initialization
@@ -1942,10 +2836,12 @@ async function init() {
 
   $('new-session').disabled = false;
   $('sb-new-session').disabled = false;
+  if ($('tab-new')) $('tab-new').disabled = false;
 
   const owner = isOwner();
   $('nav-access').hidden = !owner && !panelMode;
   $('access-toggle').hidden = !owner && !panelMode;
+  if ($('tab-access')) $('tab-access').hidden = !owner && !panelMode;
 
   try {
     await refresh();
@@ -1957,9 +2853,9 @@ async function init() {
   awaitingSession = false;
   if (sessions.length) {
     select(sessions.find(s => s.id === prefs('last', ''))?.id || sessions[0].id);
-  } else {
-    $('empty').hidden = false;
   }
+  renderChatsHub();
+  syncMobileShell();
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && drawerOpen) setDrawer(false);
@@ -1979,6 +2875,7 @@ async function init() {
     if (document.hidden) return;
     renderStatus();
     renderSidebar();
+    renderChatsHub();
     if (appMode === 'grid') renderBoard();
   }, 15000);
 

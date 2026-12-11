@@ -21,6 +21,7 @@ use crate::terminal::emulator::{
     SelectionType, Side, TerminalEmulator, TerminalLink, TerminalLinkKind, TerminalSnapshot,
 };
 use crate::theme;
+use crate::views::ui;
 
 fn parse_cursor_shape(raw: &str) -> Option<CursorShape> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -519,6 +520,16 @@ impl TerminalPane {
         self.snapshot = Arc::new(self.emulator.snapshot());
         self.row_cache.borrow_mut().invalidate();
         cx.notify();
+    }
+
+    /// Drops shaped glyph cache and transient snapshot scratch buffers for hidden tabs.
+    pub fn clear_render_cache(&mut self) {
+        let mut cache = self.row_cache.borrow_mut();
+        if !cache.is_empty() {
+            cache.clear_entries();
+        }
+        drop(cache);
+        self.emulator.release_cached_rows();
     }
 
     pub fn set_predictive_echo(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -1495,6 +1506,14 @@ impl Render for TerminalPane {
         div()
             .id(SharedString::from(format!("pane-{}", self.session.id)))
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &crate::EditCopy, _, cx| {
+                if !this.copy_selection(cx) {
+                    this.copy_screen(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditPaste, _, cx| {
+                this.paste_from_clipboard(cx);
+            }))
             .when(has_hover_link, |el| el.cursor(CursorStyle::PointingHand))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1874,7 +1893,7 @@ impl Render for TerminalPane {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(
+                        .child(ui::maybe_animate(
                             div()
                                 .id(SharedString::from(format!("term-conn-card-{stream_gen}")))
                                 .w(theme::s(320.0))
@@ -1901,27 +1920,23 @@ impl Render for TerminalPane {
                                                 .flex()
                                                 .items_center()
                                                 .gap(theme::s(10.0))
-                                                .child(
+                                                .child(ui::maybe_animate(
                                                     div()
                                                         .w(theme::s(8.0))
                                                         .h(theme::s(8.0))
                                                         .rounded(theme::s(4.0))
                                                         .flex_shrink_0()
-                                                        .bg(dot_color)
-                                                        .with_animation(
-                                                            SharedString::from(format!(
-                                                                "term-conn-dot-{stream_gen}"
-                                                            )),
-                                                            Animation::new(Duration::from_millis(
-                                                                950,
-                                                            ))
-                                                            .repeat()
-                                                            .with_easing(gpui::pulsating_between(
-                                                                0.30, 1.0,
-                                                            )),
-                                                            |d_el, v| d_el.opacity(v),
-                                                        ),
-                                                )
+                                                        .bg(dot_color),
+                                                    SharedString::from(format!(
+                                                        "term-conn-dot-{stream_gen}"
+                                                    )),
+                                                    Animation::new(Duration::from_millis(950))
+                                                        .repeat()
+                                                        .with_easing(gpui::pulsating_between(
+                                                            0.30, 1.0,
+                                                        )),
+                                                    |d_el, v| d_el.opacity(v),
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -1974,13 +1989,10 @@ impl Render for TerminalPane {
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme::ink_primary())
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.reconnect(cx);
-                                                    }),
-                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.reconnect(cx);
+                                                }))
                                                 .child("Retry"),
                                         ),
                                 )
@@ -2002,31 +2014,22 @@ impl Render for TerminalPane {
                                         .w_full()
                                         .bg(theme::border_subtle())
                                         .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w_full()
-                                                .bg(dot_color)
-                                                .with_animation(
-                                                    SharedString::from(format!(
-                                                        "term-conn-bar-{stream_gen}"
-                                                    )),
-                                                    Animation::new(Duration::from_millis(1100))
-                                                        .repeat()
-                                                        .with_easing(gpui::pulsating_between(
-                                                            0.22, 0.90,
-                                                        )),
-                                                    |bar, v| bar.opacity(v),
-                                                ),
-                                        ),
-                                )
-                                .with_animation(
-                                    SharedString::from(format!("term-conn-in-{stream_gen}")),
-                                    Animation::new(Duration::from_millis(200))
-                                        .with_easing(theme::ease_out_quart),
-                                    |c, d| c.opacity(d).mt(theme::s((1.0 - d) * 6.0)),
+                                        .child(ui::maybe_animate(
+                                            div().h_full().w_full().bg(dot_color),
+                                            SharedString::from(format!(
+                                                "term-conn-bar-{stream_gen}"
+                                            )),
+                                            Animation::new(Duration::from_millis(1100))
+                                                .repeat()
+                                                .with_easing(gpui::pulsating_between(0.22, 0.90)),
+                                            |bar, v| bar.opacity(v),
+                                        )),
                                 ),
-                        ),
+                            SharedString::from(format!("term-conn-in-{stream_gen}")),
+                            Animation::new(Duration::from_millis(200))
+                                .with_easing(theme::ease_out_quart),
+                            |c, d| c.opacity(d).mt(theme::s((1.0 - d) * 6.0)),
+                        )),
                 )
             })
             // Single consolidated top-right overlay stack so status toast, live status/exited chip,
@@ -2137,7 +2140,14 @@ impl Render for TerminalPane {
                                                 .h(px(2.0))
                                                 .w_full()
                                                 .bg(theme::border_subtle())
-                                                .child(
+                                                .child(if theme::reduced_motion() {
+                                                    div()
+                                                        .h_full()
+                                                        .w_full()
+                                                        .bg(accent_col)
+                                                        .opacity(0.65)
+                                                        .into_any_element()
+                                                } else {
                                                     div()
                                                         .h_full()
                                                         .bg(accent_col)
@@ -2152,18 +2162,26 @@ impl Render for TerminalPane {
                                                             |bar, d| {
                                                                 bar.w(relative((1.0 - d).max(0.0)))
                                                             },
-                                                        ),
-                                                ),
+                                                        )
+                                                        .into_any_element()
+                                                }),
                                         )
                                     });
 
-                                stack.child(if exiting {
+                                stack.child(if theme::reduced_motion() {
+                                    if exiting {
+                                        card.opacity(0.0).into_any_element()
+                                    } else {
+                                        card.into_any_element()
+                                    }
+                                } else if exiting {
                                     card.with_animation(
                                         SharedString::from(format!("term-toast-out-{seq}")),
                                         Animation::new(Duration::from_millis(170))
                                             .with_easing(theme::ease_out_cubic),
                                         |c, d| c.opacity(1.0 - d),
                                     )
+                                    .into_any_element()
                                 } else {
                                     card.with_animation(
                                         SharedString::from(format!("term-toast-in-{seq}")),
@@ -2171,6 +2189,7 @@ impl Render for TerminalPane {
                                             .with_easing(theme::ease_out_quart),
                                         |c, d| c.opacity(d),
                                     )
+                                    .into_any_element()
                                 })
                             })
                             // 2. Live status / exited / reconnect chip (clean full border + leading dot)
@@ -2188,7 +2207,7 @@ impl Render for TerminalPane {
                                 } else {
                                     "Reconnecting…".to_string()
                                 };
-                                stack.child(
+                                stack.child(ui::maybe_animate(
                                     div()
                                         .id("term-live-status-chip")
                                         .rounded(theme::s(7.0))
@@ -2266,35 +2285,30 @@ impl Render for TerminalPane {
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::ink_bright())
                                                     .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            if let Some(ref cb) = this.on_close_tab {
-                                                                cb(window, cx);
-                                                            } else if let Some(cb) =
-                                                                this.on_exit.clone()
-                                                            {
-                                                                let sid = this.session.id.clone();
-                                                                window.defer(cx, move |_w, cx| {
-                                                                    cb(sid, cx);
-                                                                });
-                                                            }
-                                                        }),
-                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(ref cb) = this.on_close_tab {
+                                                            cb(window, cx);
+                                                        } else if let Some(cb) =
+                                                            this.on_exit.clone()
+                                                        {
+                                                            let sid = this.session.id.clone();
+                                                            window.defer(cx, move |_w, cx| {
+                                                                cb(sid, cx);
+                                                            });
+                                                        }
+                                                    }))
                                                     .child("Close Tab"),
                                             )
-                                        })
-                                        .with_animation(
-                                            SharedString::from(format!(
-                                                "term-chip-in-{}-{}",
-                                                self.stream_gen, is_exited
-                                            )),
-                                            Animation::new(Duration::from_millis(180))
-                                                .with_easing(theme::ease_out_quart),
-                                            |c, d| c.opacity(d),
-                                        ),
-                                )
+                                        }),
+                                    SharedString::from(format!(
+                                        "term-chip-in-{}-{}",
+                                        self.stream_gen, is_exited
+                                    )),
+                                    Animation::new(Duration::from_millis(180))
+                                        .with_easing(theme::ease_out_quart),
+                                    |c, d| c.opacity(d),
+                                ))
                             })
                             // 3. Read-Only session indicator pill
                             .when(is_read_only, |stack| {
@@ -2357,7 +2371,7 @@ impl Render for TerminalPane {
                             .when_some(
                                 link_hint,
                                 |stack, (icon_svg, crumb, primary_name, is_file)| {
-                                    stack.child(
+                                    stack.child(ui::maybe_animate(
                                         div()
                                             .id(SharedString::from(format!(
                                                 "term-link-chip-{link_hover_seq}"
@@ -2444,14 +2458,14 @@ impl Render for TerminalPane {
                                                             .bg(theme::bg_input())
                                                             .border_1()
                                                             .border_color(theme::border_subtle())
-                                                            .text_size(theme::st(9.5))
+                                                            .text_size(theme::st(10.5))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
                                                             .text_color(theme::ink_primary())
                                                             .child("Click"),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(theme::st(10.0))
+                                                            .text_size(theme::st(10.5))
                                                             .text_color(theme::ink_secondary())
                                                             .whitespace_nowrap()
                                                             .child(if is_file {
@@ -2477,7 +2491,7 @@ impl Render for TerminalPane {
                                                                 .border_color(
                                                                     theme::border_subtle(),
                                                                 )
-                                                                .text_size(theme::st(9.5))
+                                                                .text_size(theme::st(10.5))
                                                                 .font_weight(
                                                                     gpui::FontWeight::MEDIUM,
                                                                 )
@@ -2486,16 +2500,14 @@ impl Render for TerminalPane {
                                                                 .child("Shift+Click: Open on PC"),
                                                         )
                                                     }),
-                                            )
-                                            .with_animation(
-                                                SharedString::from(format!(
-                                                    "term-link-in-{link_hover_seq}"
-                                                )),
-                                                Animation::new(Duration::from_millis(155))
-                                                    .with_easing(theme::ease_out_quart),
-                                                |c, d| c.opacity(d),
                                             ),
-                                    )
+                                        SharedString::from(format!(
+                                            "term-link-in-{link_hover_seq}"
+                                        )),
+                                        Animation::new(Duration::from_millis(155))
+                                            .with_easing(theme::ease_out_quart),
+                                        |c, d| c.opacity(d),
+                                    ))
                                 },
                             ),
                     )

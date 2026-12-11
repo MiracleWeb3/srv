@@ -23,11 +23,7 @@ SRC_PNG="$ROOT/desktop/assets/srv-desktop.png"
 for sz in 16 32 128 256 512; do
     sips -z "$sz" "$sz" "$SRC_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
     sz2=$((sz * 2))
-    if [ "$sz2" -le 512 ]; then
-        sips -z "$sz2" "$sz2" "$SRC_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
-    else
-        cp "$SRC_PNG" "$ICONSET/icon_${sz}x${sz}@2x.png"
-    fi
+    sips -z "$sz2" "$sz2" "$SRC_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 

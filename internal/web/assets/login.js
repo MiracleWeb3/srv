@@ -1,10 +1,38 @@
 'use strict';
 
+// Sync system appearance theme-color on the sign-in screen (HIG dark-mode.md)
+(() => {
+  const mq = matchMedia('(prefers-color-scheme: light)');
+  const syncMeta = () => {
+    document.documentElement.dataset.theme = mq.matches ? 'apple-light' : 'apple-glass';
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', mq.matches ? '#F2F2F7' : '#000000');
+  };
+  syncMeta();
+  mq.addEventListener?.('change', syncMeta);
+})();
+
 const form = document.querySelector('#login');
 const keyInput = document.querySelector('#key');
 const toggleBtn = document.querySelector('#toggle-key');
+const pasteBtn = document.querySelector('#paste-key');
 const message = document.querySelector('#message');
 const submitBtn = form.querySelector('button[type="submit"]');
+
+if (pasteBtn && keyInput && navigator.clipboard?.readText) {
+  pasteBtn.hidden = false;
+  pasteBtn.onclick = async () => {
+    try {
+      const txt = (await navigator.clipboard.readText()).trim();
+      if (txt) {
+        keyInput.value = txt;
+        keyInput.focus();
+      }
+    } catch {
+      keyInput.focus();
+    }
+  };
+}
 
 if (toggleBtn && keyInput) {
   toggleBtn.onclick = () => {

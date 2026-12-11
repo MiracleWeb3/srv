@@ -1,5 +1,7 @@
 'use strict';
 
+// Shared Fluid physics & gesture coordinator loaded from ui.js (window.Fluid).
+
 const keyBytes = {
   Enter: '\r',
   Esc: '\x1b',
@@ -316,14 +318,24 @@ function installTouchScroll() {
   }
 
   const touchDist = ts => Math.hypot(ts[1].clientX - ts[0].clientX, ts[1].clientY - ts[0].clientY);
+  const scrollOwner = Symbol('terminal-scroll');
 
   // Capture phase ensures our engine runs cleanly before xterm v6's internal Gesture listener.
   viewEl.addEventListener('touchstart', e => {
     if ($('terminal-view').hidden || !term) return;
+    if (window.Fluid?.gesture?.active() && !window.Fluid.gesture.isOwnedBy(scrollOwner)) {
+      mode = 'idle';
+      return;
+    }
+    if (typeof navTransition !== 'undefined' && navTransition) {
+      mode = 'idle';
+      return;
+    }
     stopInertia();
     clearLongPress();
 
     if (e.touches.length === 2) {
+      if (window.Fluid?.gesture && !window.Fluid.gesture.claim(scrollOwner)) return;
       mode = 'pinch';
       const entry = termPool.get(active);
       if (entry && isWideExternalSession(entry)) {
@@ -339,6 +351,17 @@ function installTouchScroll() {
     if (e.touches.length !== 1) return;
 
     const t = e.touches[0];
+    // Yield left-edge bezel (<= 28px) cleanly to the iOS interactive back-swipe gesture.
+    if (
+      typeof isMobileViewport === 'function' && isMobileViewport() &&
+      typeof mobileInChat !== 'undefined' && mobileInChat &&
+      appMode === 'terminal' && !dialog.open && !drawerOpen &&
+      t.clientX <= 28 && !isWideExternalSession(termPool.get(active))
+    ) {
+      mode = 'idle';
+      return;
+    }
+
     mode = 'pending';
     startX = lastX = t.clientX;
     startY = lastY = t.clientY;
@@ -388,6 +411,10 @@ function installTouchScroll() {
     if (mode === 'pending') {
       if (Math.hypot(totalX, totalY) < 7) return;
       clearLongPress();
+      if (window.Fluid?.gesture && !window.Fluid.gesture.claim(scrollOwner)) {
+        mode = 'idle';
+        return;
+      }
       const entry = termPool.get(active);
       const wide = entry && isWideExternalSession(entry);
       const wideMetrics = wide ? computeWideMetrics(entry) : null;
@@ -403,7 +430,7 @@ function installTouchScroll() {
       if (entry && isWideExternalSession(entry)) {
         const instVx = dx / dt;
         vx = vx * 0.45 + instVx * 0.55;
-        panWideTerminal(dx, 0);
+        panWideTerminal(dx, 0, true);
       } else {
         viewEl.scrollLeft -= dx;
       }
@@ -425,17 +452,26 @@ function installTouchScroll() {
       if (e.touches.length < 2) {
         pinch = null;
         mode = 'idle';
+        window.Fluid?.gesture?.release(scrollOwner);
       }
       return;
     }
     const prevMode = mode;
     mode = 'idle';
+    window.Fluid?.gesture?.release(scrollOwner);
 
     if (prevMode === 'hscroll') {
       if (e.cancelable) e.preventDefault();
-      const sinceLast = performance.now() - lastT;
-      if (sinceLast < 90 && Math.abs(vx) > 0.14 && isWideExternalSession(termPool.get(active))) {
-        startHorizontalInertia();
+      const entry = termPool.get(active);
+      if (entry && isWideExternalSession(entry)) {
+        if (Math.abs(entry.overshootX || 0) > 0.5) {
+          springBackWideOvershoot(entry);
+          return;
+        }
+        const sinceLast = performance.now() - lastT;
+        if (sinceLast < 90 && Math.abs(vx) > 0.14) {
+          startHorizontalInertia();
+        }
       }
       return;
     }

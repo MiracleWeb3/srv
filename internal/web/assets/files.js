@@ -47,13 +47,14 @@ function openDirPickerModal(initialPath, onPick, onCancel) {
   const goBtn = button('Go', () => { if (manualInput.value.trim()) load(manualInput.value.trim()); });
   const manualRow = el('div', { className: 'dir-add-row' }, manualInput, goBtn);
 
-  const pickBtn = button('✓ Select this folder', () => {
+  const pickBtn = button('Select This Folder', () => {
     if (onPick) onPick(curPath);
   });
   pickBtn.className = 'primary';
 
   const backBtn = button('Cancel', () => {
     if (onCancel) onCancel();
+    else if (typeof popSheet === 'function') popSheet();
     else dialog.close();
   });
   backBtn.className = 'secondary';
@@ -307,6 +308,37 @@ async function uploadFilesToDir(dirPath, fileList) {
   await renderFilesView(dirPath);
 }
 
+function fileEntryIconName(entry) {
+  if (entry.is_dir) return 'folder';
+  const name = (entry.name || '').toLowerCase();
+  const ext = name.includes('.') ? name.split('.').pop() : '';
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'avif'].includes(ext)) return 'image';
+  if (['js', 'ts', 'tsx', 'jsx', 'go', 'rs', 'py', 'rb', 'sh', 'bash', 'zsh', 'c', 'h', 'cpp', 'css', 'html', 'sql'].includes(ext)) return 'code';
+  if (['json', 'yaml', 'yml', 'toml', 'ini', 'env', 'conf', 'cfg', 'lock'].includes(ext) || name === 'caddyfile' || name === 'dockerfile' || name === 'makefile' || name.startsWith('.')) return 'config';
+  if (['md', 'txt', 'log', 'csv', 'rst'].includes(ext)) return 'doc';
+  return 'file';
+}
+
+function buildFilesBreadcrumbs(pathStr) {
+  const nav = el('nav', { className: 'files-crumbs', 'aria-label': 'Current folder path' });
+  const parts = pathStr === '/' ? [] : pathStr.split('/').filter(Boolean);
+  const rootBtn = button('/', () => renderFilesView('/'));
+  rootBtn.className = 'crumb-btn' + (parts.length === 0 ? ' is-current' : '');
+  nav.append(rootBtn);
+  let acc = '';
+  parts.forEach((seg, idx) => {
+    acc += '/' + seg;
+    const targetPath = acc;
+    if (idx > 0) nav.append(el('span', { className: 'crumb-sep', text: '/' }));
+    const isLast = idx === parts.length - 1;
+    const b = button(seg, () => renderFilesView(targetPath));
+    b.className = 'crumb-btn' + (isLast ? ' is-current' : '');
+    if (isLast) b.setAttribute('aria-current', 'page');
+    nav.append(b);
+  });
+  return nav;
+}
+
 async function renderFilesView(pathArg) {
   const root = $('files-view');
   if (!root) return;
@@ -324,49 +356,68 @@ async function renderFilesView(pathArg) {
 
     const wrap = el('div', { className: 'files-wrap' });
 
-    const upBtn = button('↑ Up', () => renderFilesView(data.parent || '/'));
-    upBtn.className = 'secondary';
+    const upBtn = button('', () => renderFilesView(data.parent || '/'));
+    upBtn.className = 'files-tool-btn files-tool-icon';
     upBtn.disabled = !data.parent || data.parent === filesPath;
+    upBtn.title = 'Parent folder';
+    upBtn.setAttribute('aria-label', 'Parent folder');
+    upBtn.append(ico('up'));
 
-    const newFileBtn = button('+ File', () => promptCreateFile(false));
-    newFileBtn.className = 'secondary';
+    const refreshBtn = button('', () => renderFilesView(filesPath));
+    refreshBtn.className = 'files-tool-btn files-tool-icon';
+    refreshBtn.title = 'Refresh';
+    refreshBtn.setAttribute('aria-label', 'Refresh files');
+    refreshBtn.append(ico('refresh'));
 
-    const newFolderBtn = button('+ Folder', () => promptCreateFile(true));
-    newFolderBtn.className = 'secondary';
+    const launchBtn = button('', () => newSession(false, filesPath));
+    launchBtn.className = 'primary files-launch-btn';
+    launchBtn.append(ico('terminal'), el('span', { text: 'New Chat Here' }));
 
-    const hiddenBtn = button(filesShowHidden ? '• Hidden: on' : '• Hidden: off', () => {
-      filesShowHidden = !filesShowHidden;
-      renderFilesView(filesPath);
-    });
-    hiddenBtn.className = 'secondary';
+    const newFileBtn = button('', () => promptCreateFile(false));
+    newFileBtn.className = 'files-tool-btn';
+    newFileBtn.append(ico('filePlus'), el('span', { text: 'File' }));
+
+    const newFolderBtn = button('', () => promptCreateFile(true));
+    newFolderBtn.className = 'files-tool-btn';
+    newFolderBtn.append(ico('folderPlus'), el('span', { text: 'Folder' }));
 
     const fileInput = el('input', { type: 'file', multiple: true, hidden: true });
     fileInput.onchange = () => {
       if (fileInput.files?.length) uploadFilesToDir(filesPath, fileInput.files).catch(e => notice(e.message));
     };
-    const uploadBtn = button('↑ Upload', () => fileInput.click());
-    uploadBtn.className = 'secondary';
+    const uploadBtn = button('', () => fileInput.click());
+    uploadBtn.className = 'files-tool-btn';
+    uploadBtn.append(ico('upload'), el('span', { text: 'Upload' }));
 
-    const launchBtn = button('New Chat Here', () => newSession(false, filesPath));
-    launchBtn.className = 'primary';
+    const hiddenBtn = button('', () => {
+      filesShowHidden = !filesShowHidden;
+      renderFilesView(filesPath);
+    });
+    hiddenBtn.className = 'files-tool-btn';
+    hiddenBtn.setAttribute('aria-pressed', String(filesShowHidden));
+    hiddenBtn.title = filesShowHidden ? 'Showing hidden files' : 'Show hidden files';
+    hiddenBtn.append(ico('eye'), el('span', { text: 'Hidden' }));
 
-    const refreshBtn = button('', () => renderFilesView(filesPath));
-    refreshBtn.className = 'secondary';
-    refreshBtn.title = 'Refresh';
-    refreshBtn.setAttribute('aria-label', 'Refresh files');
-    refreshBtn.append(ico('refresh'));
-
-    const head = el('div', { className: 'files-header' },
-      el('div', { className: 'files-title-group' },
-        el('h1', { text: 'Files' + (activeServer ? ' · ' + activeServer : '') }),
-        el('code', { className: 'files-path', text: filesPath })
-      ),
-      el('div', { className: 'access-header-actions' }, upBtn, newFileBtn, newFolderBtn, hiddenBtn, uploadBtn, launchBtn, refreshBtn, fileInput)
+    const titleRow = el('div', { className: 'files-title-row' },
+      el('h1', { text: 'Files' + (activeServer ? ' · ' + activeServer : '') }),
+      launchBtn
     );
+
+    const pathStrip = el('div', { className: 'files-path-strip' },
+      upBtn,
+      buildFilesBreadcrumbs(filesPath),
+      refreshBtn
+    );
+
+    const toolsRow = el('div', { className: 'files-tools' },
+      newFileBtn, newFolderBtn, uploadBtn, hiddenBtn, fileInput
+    );
+
+    const head = el('div', { className: 'files-header' }, titleRow, pathStrip, toolsRow);
     wrap.append(head);
 
     // Drag-and-drop upload zone
-    const dropZone = el('div', { className: 'files-drop-hint', text: 'Drag and drop files here to upload to ' + filesPath });
+    const dropZone = el('div', { className: 'files-drop-hint', text: 'Drop files anywhere here to upload to ' + filesPath });
     wrap.ondragover = e => { e.preventDefault(); wrap.classList.add('is-dragover'); };
     wrap.ondragleave = () => wrap.classList.remove('is-dragover');
     wrap.ondrop = e => {
@@ -381,42 +432,82 @@ async function renderFilesView(pathArg) {
     const table = el('div', { className: 'files-list' });
     const entries = data.entries || [];
     if (!entries.length) {
-      table.append(el('div', { className: 'sb-empty-hint', text: 'Folder is empty' }));
+      table.append(el('div', { className: 'sb-empty-hint files-empty', text: 'Folder is empty' }));
     } else {
       for (const entry of entries) {
         const full = joinFilePath(filesPath, entry.name);
-        const row = el('div', { className: 'file-row' });
-        const mainBtn = button(entry.is_dir ? entry.name + '/' : entry.name, () => {
+        const kind = fileEntryIconName(entry);
+        const wrapRow = el('div', { className: 'swipe-row-wrap file-row' + (entry.is_dir ? ' is-dir' : '') });
+
+        // Apple iOS swipe-left tray (revealed via 1:1 touch drag)
+        const tray = el('div', { className: 'swipe-tray' });
+        const swRen = button('Rename', () => promptRenameFile(full, entry));
+        swRen.className = 'swipe-act is-blue';
+        const swDel = button('Delete', () => confirmDeleteFile(full, entry));
+        swDel.className = 'swipe-act is-red';
+        tray.append(swRen, swDel);
+
+        // Clean Apple Files row surface (zero cluttered inline boxes)
+        const surface = el('div', { className: 'swipe-row-surface file-row-surface' });
+        const mainBtn = button('', () => {
           if (entry.is_dir) return renderFilesView(full);
           return openFilePreviewModal(full, entry.name);
         });
-        mainBtn.className = 'file-row-name' + (entry.is_dir ? ' is-dir' : '');
-        const meta = el('span', { className: 'file-row-meta', text: (entry.is_dir ? 'dir' : formatFileSize(entry.size)) + ' · ' + (entry.mode || '') });
-        const acts = el('div', { className: 'file-row-actions' });
-        const ren = button('', () => promptRenameFile(full, entry));
-        ren.className = 'wc-btn';
-        ren.title = 'Rename';
-        ren.setAttribute('aria-label', 'Rename ' + entry.name);
-        ren.append(ico('edit'));
-        acts.append(ren);
-        if (!entry.is_dir) {
-          const dl = el('a', {
-            className: 'wc-btn',
-            href: new URL(apiPrefix() + 'files/download?' + new URLSearchParams({ path: full }), base).toString(),
-            download: entry.name,
-            'aria-label': 'Download ' + entry.name
-          }, ico('download'));
-          dl.title = 'Download';
-          acts.append(dl);
+        mainBtn.className = 'file-row-main';
+        const iconWrap = el('span', { className: 'file-row-ico is-' + kind }, ico(kind));
+        const textWrap = el('span', { className: 'file-row-text' },
+          el('span', { className: 'file-row-name' + (entry.is_dir ? ' is-dir' : ''), text: entry.name }),
+          el('span', { className: 'file-row-meta', text: entry.is_dir ? 'Folder' : formatFileSize(entry.size) })
+        );
+        mainBtn.append(iconWrap, textWrap);
+
+        // Trailing accessory: quiet borderless '...' action sheet + disclosure chevron on folders
+        const moreBtn = button('', e => {
+          e?.stopPropagation?.();
+          const acts = [];
+          if (!entry.is_dir) {
+            acts.push(makeSheetRow('eye', 'Open & Edit', () => { dialog.close(); openFilePreviewModal(full, entry.name); }));
+            const dlRow = makeSheetRow('download', 'Download', () => {
+              const a = document.createElement('a');
+              a.href = new URL(apiPrefix() + 'files/download?' + new URLSearchParams({ path: full }), base).toString();
+              a.download = entry.name;
+              a.click();
+              dialog.close();
+            }, { chevron: false });
+            acts.push(dlRow);
+          } else {
+            acts.push(makeSheetRow('terminal', 'New Chat in Folder', () => { dialog.close(); newSession(false, full); }));
+          }
+          acts.push(makeSheetRow('edit', 'Rename', () => promptRenameFile(full, entry)));
+          const groups = [
+            makeSheetGroup('', acts),
+            makeSheetGroup('', [makeSheetRow('trash', 'Delete ' + (entry.is_dir ? 'Folder' : 'File'), () => confirmDeleteFile(full, entry), { danger: true, chevron: false })])
+          ];
+          pane(entry.name, groups, 'file-actions');
+        });
+        moreBtn.className = 'file-row-more';
+        moreBtn.setAttribute('aria-label', 'Actions for ' + entry.name);
+        moreBtn.title = 'More actions';
+        const dots = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        dots.setAttribute('viewBox', '0 0 24 24');
+        dots.setAttribute('aria-hidden', 'true');
+        for (const cx of [5, 12, 19]) {
+          const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+          c.setAttribute('cx', String(cx));
+          c.setAttribute('cy', '12');
+          c.setAttribute('r', '1.6');
+          dots.append(c);
         }
-        const del = button('', () => confirmDeleteFile(full, entry));
-        del.className = 'wc-btn danger';
-        del.title = 'Delete';
-        del.setAttribute('aria-label', 'Delete ' + entry.name);
-        del.append(ico('trash'));
-        acts.append(del);
-        row.append(mainBtn, meta, acts);
-        table.append(row);
+        moreBtn.append(dots);
+
+        surface.append(mainBtn, moreBtn);
+        if (entry.is_dir) {
+          const chev = el('span', { className: 'file-row-chev' }, ico('chevron'));
+          surface.append(chev);
+        }
+        wrapRow.append(tray, surface);
+        if (window.Fluid?.attachSwipeRow) window.Fluid.attachSwipeRow(wrapRow, surface, 148);
+        table.append(wrapRow);
       }
     }
     wrap.append(table);

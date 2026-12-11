@@ -1,0 +1,892 @@
+use gpui::{
+    div, point, prelude::*, px, relative, rgb, Animation, AnimationExt, AnyElement, App, BoxShadow,
+    ElementId, FontWeight, MouseButton, Pixels, Point, Rgba, SharedString, Size, Window,
+};
+use std::rc::Rc;
+use std::time::Duration;
+
+use crate::icons;
+use crate::theme;
+use crate::views::context_menu::clamp_menu_origin;
+use crate::views::tooltip;
+
+/// Recessed fill for macOS segmented controls, steppers, and pop-up buttons.
+pub fn recessed_control_bg() -> Rgba {
+    if theme::is_light_theme() {
+        theme::bg_input()
+    } else {
+        theme::bg_canvas()
+    }
+}
+
+/// Elevated fill for the active pill inside a macOS segmented control.
+pub fn active_segment_bg() -> Rgba {
+    if theme::is_light_theme() {
+        theme::bg_surface()
+    } else {
+        theme::bg_elevated()
+    }
+}
+
+/// Visible macOS keyboard focus halo (2px outer ring with zero layout shift).
+pub fn focus_ring_shadow() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: theme::focus().into(),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(0.0),
+        spread_radius: px(2.0),
+    }]
+}
+
+/// Applies a GPUI animation when Reduce Motion is off; otherwise renders the settled (`delta = 1.0`) element
+/// without scheduling animation frames.
+pub fn maybe_animate<E: IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    animation: Animation,
+    animator: impl Fn(E, f32) -> E + 'static,
+) -> AnyElement {
+    if theme::reduced_motion() {
+        animator(el, 1.0).into_any_element()
+    } else {
+        el.with_animation(id, animation, animator).into_any_element()
+    }
+}
+
+/// Button emphasis variants aligned with Apple HIG `buttons.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Prominent,
+    Secondary,
+    Destructive,
+    Plain,
+}
+
+/// Shared macOS push button primitive.
+pub fn push_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    style: ButtonStyle,
+    disabled: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label_str: SharedString = label.into();
+    let base = div()
+        .id(id.into())
+        .flex_shrink_0()
+        .px(theme::s(match style {
+            ButtonStyle::Prominent => 14.0,
+            ButtonStyle::Secondary => 11.0,
+            ButtonStyle::Destructive => 10.0,
+            ButtonStyle::Plain => 8.0,
+        }))
+        .py(theme::s(match style {
+            ButtonStyle::Prominent => 6.5,
+            _ => 5.0,
+        }))
+        .rounded(theme::s(7.0))
+        .text_size(theme::st(12.5))
+        .font_weight(match style {
+            ButtonStyle::Prominent => FontWeight::SEMIBOLD,
+            _ => FontWeight::MEDIUM,
+        })
+        .whitespace_nowrap();
+
+    let styled = match style {
+        ButtonStyle::Prominent => base
+            .bg(theme::btn_primary_bg())
+            .text_color(theme::btn_primary_fg())
+            .when(!disabled, |el| el.hover(|s| s.bg(theme::btn_primary_hover()))),
+        ButtonStyle::Secondary => base
+            .bg(theme::bg_input())
+            .text_color(theme::ink_primary())
+            .when(!disabled, |el| {
+                el.hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
+            }),
+        ButtonStyle::Destructive => base
+            .text_color(theme::danger())
+            .when(!disabled, |el| el.hover(|s| s.bg(theme::danger_tint()))),
+        ButtonStyle::Plain => base
+            .text_color(theme::accent_link())
+            .when(!disabled, |el| el.hover(|s| s.bg(theme::bg_elevated()))),
+    };
+
+    styled
+        .when(disabled, |el| el.opacity(0.42))
+        .when(!disabled, |el| {
+            el.tab_index(0)
+                .focus(|s| s.shadow(focus_ring_shadow()))
+                .active(|s| s.opacity(0.75))
+                .cursor_pointer()
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    on_click(w, cx);
+                })
+        })
+        .child(label_str)
+        .into_any_element()
+}
+
+/// Authentic borderless macOS System Settings / Tahoe Inset Grouped Card.
+/// Uses surface elevation + light-mode ambient shadow instead of harsh 1px wireframe boxes,
+/// with quiet hairline separators inset ONLY between sibling rows.
+pub fn inset_group(
+    title: Option<&str>,
+    footer: Option<&str>,
+    rows: Vec<AnyElement>,
+) -> AnyElement {
+    inset_group_with_inset(title, footer, 14.0, rows)
+}
+
+pub fn inset_group_with_inset(
+    title: Option<&str>,
+    footer: Option<&str>,
+    divider_left_inset: f32,
+    rows: Vec<AnyElement>,
+) -> AnyElement {
+    let mut card = div()
+        .w_full()
+        .min_w_0()
+        .rounded(theme::s(12.0))
+        .bg(theme::bg_surface())
+        .when(theme::is_light_theme(), |el| el.shadow_sm())
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(
+                div()
+                    .w_full()
+                    .pl(theme::s(divider_left_inset))
+                    .pr(theme::s(14.0))
+                    .child(div().w_full().h(px(1.0)).bg(theme::border_subtle())),
+            );
+        }
+        card = card.child(div().w_full().min_w_0().child(row));
+    }
+
+    let mut wrap = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(theme::s(6.0));
+
+    if let Some(heading) = title {
+        wrap = wrap.child(
+            div()
+                .px(theme::s(12.0))
+                .text_size(theme::st(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::ink_secondary())
+                .child(SharedString::from(heading.to_string())),
+        );
+    }
+
+    wrap = wrap.child(card);
+
+    if let Some(note) = footer {
+        wrap = wrap.child(
+            div()
+                .px(theme::s(12.0))
+                .text_size(theme::st(11.0))
+                .text_color(theme::ink_muted())
+                .child(SharedString::from(note.to_string())),
+        );
+    }
+
+    wrap.into_any_element()
+}
+
+/// Shared macOS form row: leading title + optional muted subtitle, trailing native control.
+pub fn form_row(
+    label: impl Into<SharedString>,
+    sub: Option<&str>,
+    disabled: bool,
+    control: AnyElement,
+) -> AnyElement {
+    let label_s: SharedString = label.into();
+    let sub_s = sub.map(|s| SharedString::from(s.to_string()));
+    div()
+        .px(theme::s(14.0))
+        .py(theme::s(10.0))
+        .min_h(theme::s(40.0))
+        .when(disabled, |el| el.opacity(0.42))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(theme::s(14.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme::s(2.0))
+                .child(
+                    div()
+                        .text_size(theme::st(13.0))
+                        .text_color(theme::ink_primary())
+                        .child(label_s),
+                )
+                .when_some(sub_s, |el, caption| {
+                    el.child(
+                        div()
+                            .text_size(theme::st(11.0))
+                            .text_color(theme::ink_muted())
+                            .child(caption),
+                    )
+                }),
+        )
+        .child(div().flex_shrink_0().child(control))
+        .into_any_element()
+}
+
+/// Shared macOS Toggle Switch row with optional spring-eased knob animation.
+#[allow(clippy::too_many_arguments)]
+pub fn toggle_row(
+    label: &'static str,
+    sub: Option<&str>,
+    enabled: bool,
+    disabled: bool,
+    anim_seq: Option<u64>,
+    reduced_motion: bool,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let travel = theme::sf(16.0);
+    let thumb_base = div()
+        .w(theme::s(18.0))
+        .h(theme::s(18.0))
+        .rounded(theme::s(9.0))
+        .bg(rgb(0xFFFFFF))
+        .shadow_sm();
+
+    let no_motion = reduced_motion || theme::reduced_motion();
+    let thumb: AnyElement = if let (Some(seq), false) = (anim_seq, no_motion) {
+        let from_x = if enabled { 0.0 } else { travel };
+        let to_x = if enabled { travel } else { 0.0 };
+        thumb_base
+            .with_animation(
+                SharedString::from(format!("sw-knob-{label}-{seq}")),
+                Animation::new(Duration::from_millis(180))
+                    .with_easing(theme::ease_spring_critically_damped),
+                move |el, d| {
+                    let x = (from_x + (to_x - from_x) * d).clamp(0.0, travel);
+                    el.ml(px(x))
+                },
+            )
+            .into_any_element()
+    } else {
+        thumb_base
+            .ml(px(if enabled { travel } else { 0.0 }))
+            .into_any_element()
+    };
+
+    let switch_el = div()
+        .id(SharedString::from(format!("toggle-{label}")))
+        .flex_shrink_0()
+        .w(theme::s(38.0))
+        .h(theme::s(22.0))
+        .px(theme::s(2.0))
+        .rounded(theme::s(11.0))
+        .bg(if enabled {
+            theme::switch_on_bg()
+        } else {
+            recessed_control_bg()
+        })
+        .flex()
+        .items_center()
+        .when(!disabled, |el| {
+            el.tab_index(0)
+                .focus(|s| s.shadow(focus_ring_shadow()))
+                .hover(move |s| {
+                    if enabled {
+                        s.opacity(0.92)
+                    } else {
+                        s.bg(theme::bg_elevated())
+                    }
+                })
+                .active(|s| s.opacity(0.8))
+                .tooltip(tooltip::tip(
+                    if enabled {
+                        "On — click to turn off"
+                    } else {
+                        "Off — click to turn on"
+                    },
+                    None,
+                ))
+                .cursor_pointer()
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    on_toggle(w, cx);
+                })
+        })
+        .child(thumb)
+        .into_any_element();
+
+    form_row(label, sub, disabled, switch_el)
+}
+
+/// Shared macOS Segmented Control row (borderless recessed capsule + elevated active segment).
+pub fn segmented_row(
+    label: &'static str,
+    sub: Option<&str>,
+    current: &str,
+    options: &[(&'static str, &'static str)],
+    on_pick: impl Fn(String, &mut Window, &mut App) + 'static + Clone,
+) -> AnyElement {
+    let cur = current.to_string();
+    let control = div()
+        .p(px(2.0))
+        .rounded(theme::s(8.0))
+        .bg(recessed_control_bg())
+        .flex()
+        .items_center()
+        .gap(px(1.0))
+        .children(options.iter().map(|&(title, val)| {
+            let active = cur == val;
+            let cb = on_pick.clone();
+            let val_s = val.to_string();
+            div()
+                .id(SharedString::from(format!("seg-{label}-{val}")))
+                .px(theme::s(10.0))
+                .py(theme::s(4.0))
+                .rounded(theme::s(6.0))
+                .when(active, |el| el.bg(active_segment_bg()).shadow_sm())
+                .when(!active, |el| {
+                    el.hover(|s| s.text_color(theme::ink_primary()))
+                })
+                .tab_index(0)
+                .focus(|s| s.shadow(focus_ring_shadow()))
+                .active(|s| s.opacity(0.75))
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_size(theme::st(12.0))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme::ink_bright()
+                } else {
+                    theme::ink_secondary()
+                })
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    cb(val_s.clone(), w, cx);
+                })
+                .child(title)
+        }))
+        .into_any_element();
+
+    form_row(label, sub, false, control)
+}
+
+/// Shared GPUI UI click/selection callback used by pop-up menu options.
+pub type UiCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+type StepCallback = Box<dyn Fn(&mut Window, &mut App)>;
+
+/// Shared macOS Stepper row (`− | value | +`) with borderless capsule + optional Reset link.
+#[allow(clippy::too_many_arguments)]
+pub fn stepper_row(
+    label: &'static str,
+    sub: Option<&str>,
+    value: String,
+    is_non_default: bool,
+    disabled: bool,
+    on_minus: impl Fn(&mut Window, &mut App) + 'static,
+    on_plus: impl Fn(&mut Window, &mut App) + 'static,
+    on_reset: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let step_btn = |sym: &'static str, is_left: bool, cb: StepCallback| {
+        div()
+            .id(SharedString::from(format!("step-{label}-{sym}")))
+            .w(theme::s(26.0))
+            .h_full()
+            .when(is_left, |el| el.rounded_l(theme::s(7.0)))
+            .when(!is_left, |el| el.rounded_r(theme::s(7.0)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!disabled, |el| {
+                el.tab_index(0)
+                    .focus(|s| s.shadow(focus_ring_shadow()))
+                    .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
+                    .active(|s| s.opacity(0.7))
+                    .cursor_pointer()
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        cb(w, cx);
+                    })
+            })
+            .text_size(theme::st(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::ink_secondary())
+            .child(sym)
+    };
+
+    let control = div()
+        .flex()
+        .items_center()
+        .gap(theme::s(8.0))
+        .when(is_non_default, |row| {
+            row.child(push_button(
+                format!("step-{label}-Reset"),
+                "Reset",
+                ButtonStyle::Plain,
+                disabled,
+                on_reset,
+            ))
+        })
+        .child(
+            div()
+                .h(theme::s(26.0))
+                .rounded(theme::s(7.0))
+                .bg(recessed_control_bg())
+                .flex()
+                .items_center()
+                .child(step_btn("−", true, Box::new(on_minus)))
+                .child(div().w(px(1.0)).h(theme::s(12.0)).bg(theme::border_subtle()))
+                .child(
+                    div()
+                        .min_w(theme::s(52.0))
+                        .px(theme::s(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(theme::st(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::ink_bright())
+                        .child(SharedString::from(value)),
+                )
+                .child(div().w(px(1.0)).h(theme::s(12.0)).bg(theme::border_subtle()))
+                .child(step_btn("+", false, Box::new(on_plus))),
+        )
+        .into_any_element();
+
+    form_row(label, sub, disabled, control)
+}
+
+/// Option item displayed inside a macOS Pop-Up button menu (`pop-up-buttons.md`).
+#[derive(Clone)]
+pub struct PopupOption {
+    pub label: String,
+    pub value: String,
+    pub selected: bool,
+    pub on_select: UiCallback,
+}
+
+impl std::fmt::Debug for PopupOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PopupOption")
+            .field("label", &self.label)
+            .field("value", &self.value)
+            .field("selected", &self.selected)
+            .finish()
+    }
+}
+
+/// Floating macOS Pop-Up Menu state hosted by any window (SettingsWindow or Workspace).
+#[derive(Default)]
+pub struct PopupMenuState {
+    pub open: bool,
+    pub anchor: Point<Pixels>,
+    pub options: Vec<PopupOption>,
+    pub highlighted: usize,
+    pub anim_seq: u64,
+}
+
+impl PopupMenuState {
+    pub fn show(&mut self, anchor: Point<Pixels>, options: Vec<PopupOption>) {
+        if options.is_empty() {
+            return;
+        }
+        self.highlighted = options.iter().position(|o| o.selected).unwrap_or(0);
+        self.open = true;
+        self.anchor = anchor;
+        self.options = options;
+        self.anim_seq = self.anim_seq.wrapping_add(1);
+    }
+
+    pub fn step(&mut self, delta: isize) {
+        if self.options.is_empty() {
+            return;
+        }
+        let len = self.options.len() as isize;
+        self.highlighted = ((self.highlighted as isize + delta).rem_euclid(len)) as usize;
+    }
+
+    pub fn set_highlighted(&mut self, idx: usize) -> bool {
+        if idx < self.options.len() && self.highlighted != idx {
+            self.highlighted = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn confirm(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(opt) = self.options.get(self.highlighted).cloned() else {
+            return false;
+        };
+        self.close();
+        (opt.on_select)(window, cx);
+        true
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.highlighted = 0;
+        self.options.clear();
+    }
+}
+
+/// Native-style macOS Pop-Up Button (`pop-up-buttons.md`): current selection + up/down chevron pair.
+pub fn popup_row(
+    id: &'static str,
+    label: &'static str,
+    sub: Option<&str>,
+    selected_label: impl Into<SharedString>,
+    disabled: bool,
+    on_open: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let sel_text: SharedString = selected_label.into();
+    let control = div()
+        .id(id)
+        .h(theme::s(26.0))
+        .min_w(theme::s(124.0))
+        .max_w(theme::s(210.0))
+        .px(theme::s(9.0))
+        .rounded(theme::s(7.0))
+        .bg(recessed_control_bg())
+        .when(theme::is_light_theme(), |el| el.shadow_sm())
+        .when(!disabled, |el| {
+            el.tab_index(0)
+                .focus(|s| s.shadow(focus_ring_shadow()))
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .active(|s| s.opacity(0.78))
+                .cursor_pointer()
+                .on_click(move |ev, w, cx| {
+                    cx.stop_propagation();
+                    on_open(ev.position(), w, cx);
+                })
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(theme::s(8.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::st(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::ink_bright())
+                .child(sel_text),
+        )
+        .child(icons::icon(icons::CHEVRONS_UP_DOWN, 11.5, theme::ink_secondary()))
+        .into_any_element();
+
+    form_row(label, sub, disabled, control)
+}
+
+/// Renders the anchored floating macOS Pop-Up Menu overlay with selection checkmark,
+/// keyboard + hover highlight sync, opaque crisp surface, scroll-dismiss, and spring reveal.
+pub fn render_popup_menu(
+    state: &PopupMenuState,
+    viewport: Size<Pixels>,
+    reduced_motion: bool,
+    on_hover: impl Fn(usize, &mut Window, &mut App) + 'static + Clone,
+    on_close: impl Fn(&mut Window, &mut App) + 'static + Clone,
+) -> AnyElement {
+    let menu_w = theme::sf(216.0);
+    let est_h = (state.options.len() as f32) * theme::sf(28.0) + theme::sf(12.0);
+    let (x, y) = clamp_menu_origin(state.anchor, menu_w, est_h, viewport);
+    let close_bg = on_close.clone();
+    let close_r = on_close.clone();
+    let close_wheel = on_close.clone();
+    let seq = state.anim_seq;
+    let panel_bg = if theme::is_light_theme() {
+        theme::bg_surface()
+    } else {
+        theme::bg_elevated()
+    };
+
+    let menu_panel = div()
+        .id("popup-menu-panel")
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(menu_w))
+        .p(theme::s(4.0))
+        .rounded(theme::s(10.0))
+        .bg(panel_bg)
+        .border_1()
+        .border_color(theme::glass_rim())
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .children(state.options.iter().enumerate().map(|(idx, opt)| {
+            let pick = opt.on_select.clone();
+            let close_after = on_close.clone();
+            let hover_cb = on_hover.clone();
+            let is_sel = opt.selected;
+            let is_hl = idx == state.highlighted;
+            let label = SharedString::from(opt.label.clone());
+            div()
+                .id(SharedString::from(format!("popup-opt-{idx}")))
+                .h(theme::s(26.0))
+                .px(theme::s(8.0))
+                .rounded(theme::s(6.0))
+                .when(is_hl, |el| {
+                    el.bg(theme::btn_primary_bg())
+                        .text_color(theme::btn_primary_fg())
+                })
+                .when(!is_hl, |el| el.text_color(theme::ink_primary()))
+                .on_hover(move |&entered, w, cx| {
+                    if entered {
+                        hover_cb(idx, w, cx);
+                    }
+                })
+                .active(|s| s.opacity(0.82))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(theme::s(7.0))
+                .text_size(theme::st(12.5))
+                .font_weight(if is_sel || is_hl {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    close_after(w, cx);
+                    pick(w, cx);
+                })
+                .child(
+                    div()
+                        .w(theme::s(12.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(is_sel, |el| {
+                            el.child(icons::icon(
+                                icons::CHECK,
+                                11.0,
+                                if is_hl {
+                                    theme::btn_primary_fg()
+                                } else {
+                                    theme::accent_link()
+                                },
+                            ))
+                        }),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(label))
+        }));
+
+    let animated_panel: AnyElement = if reduced_motion || theme::reduced_motion() {
+        menu_panel.into_any_element()
+    } else {
+        menu_panel
+            .with_animation(
+                SharedString::from(format!("popup-menu-reveal-{seq}")),
+                Animation::new(Duration::from_millis(140))
+                    .with_easing(theme::ease_spring_critically_damped),
+                move |el, d| el.opacity(0.25 + 0.75 * d).top(px(y - 4.0 * (1.0 - d))),
+            )
+            .into_any_element()
+    };
+
+    div()
+        .id("popup-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            close_bg(w, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+            cx.stop_propagation();
+            close_r(w, cx);
+        })
+        .on_scroll_wheel(move |_, w, cx| {
+            cx.stop_propagation();
+            close_wheel(w, cx);
+        })
+        .child(animated_panel)
+        .into_any_element()
+}
+
+/// Progressive disclosure inset card (`disclosure-controls.md`, `settings.md`).
+/// Keeps advanced/secondary tuning cleanly tucked away until expanded.
+pub fn disclosure_card(
+    id: &'static str,
+    title: &'static str,
+    sub: &'static str,
+    expanded: bool,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    rows: Vec<AnyElement>,
+) -> AnyElement {
+    let header = div()
+        .id(id)
+        .px(theme::s(14.0))
+        .py(theme::s(10.0))
+        .min_h(theme::s(40.0))
+        .tab_index(0)
+        .focus(|s| s.bg(theme::bg_elevated()).border_1().border_color(theme::focus()))
+        .hover(|s| s.bg(theme::bg_elevated()))
+        .active(|s| s.opacity(0.8))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(theme::s(10.0))
+        .on_click(move |_, w, cx| {
+            cx.stop_propagation();
+            on_toggle(w, cx);
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme::s(2.0))
+                .child(
+                    div()
+                        .text_size(theme::st(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::ink_primary())
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(theme::st(11.0))
+                        .text_color(theme::ink_muted())
+                        .child(sub),
+                ),
+        )
+        .child(icons::icon(
+            if expanded {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            },
+            13.0,
+            theme::ink_muted(),
+        ))
+        .into_any_element();
+
+    let mut all_rows = Vec::with_capacity(1 + if expanded { rows.len() } else { 0 });
+    all_rows.push(header);
+    if expanded {
+        all_rows.extend(rows);
+    }
+
+    inset_group(None, None, all_rows)
+}
+
+/// Clean Apple macOS empty / offline state component (no dishonest ghost actions).
+pub fn empty_state(
+    icon_el: AnyElement,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    actions: Vec<AnyElement>,
+) -> AnyElement {
+    div()
+        .w_full()
+        .max_w(theme::s(420.0))
+        .py(theme::s(40.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(theme::s(12.0))
+        .child(icon_el)
+        .child(
+            div()
+                .text_size(theme::st(19.0))
+                .line_height(relative(1.15))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::ink_bright())
+                .text_center()
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .max_w(theme::s(360.0))
+                .text_size(theme::st(12.5))
+                .text_color(theme::ink_secondary())
+                .text_center()
+                .child(subtitle.into()),
+        )
+        .when(!actions.is_empty(), |col| {
+            col.child(
+                div()
+                    .mt(theme::s(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(theme::s(10.0))
+                    .children(actions),
+            )
+        })
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::point;
+
+    #[test]
+    fn popup_menu_state_tracks_selection_and_wraps_keyboard_steps() {
+        let mut st = PopupMenuState::default();
+        let noop: UiCallback = Rc::new(|_, _| {});
+        st.show(
+            point(px(10.0), px(20.0)),
+            vec![
+                PopupOption {
+                    label: "One".into(),
+                    value: "1".into(),
+                    selected: false,
+                    on_select: noop.clone(),
+                },
+                PopupOption {
+                    label: "Two".into(),
+                    value: "2".into(),
+                    selected: true,
+                    on_select: noop.clone(),
+                },
+                PopupOption {
+                    label: "Three".into(),
+                    value: "3".into(),
+                    selected: false,
+                    on_select: noop,
+                },
+            ],
+        );
+        assert!(st.open);
+        assert_eq!(st.highlighted, 1);
+        st.step(1);
+        assert_eq!(st.highlighted, 2);
+        st.step(1);
+        assert_eq!(st.highlighted, 0);
+        st.step(-1);
+        assert_eq!(st.highlighted, 2);
+        assert!(st.set_highlighted(0));
+        assert!(!st.set_highlighted(0));
+        assert!(!st.set_highlighted(99));
+        st.close();
+        assert!(!st.open);
+        assert!(st.options.is_empty());
+    }
+}

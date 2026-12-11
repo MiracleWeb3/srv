@@ -1,17 +1,19 @@
 use gpui::{
-    div, prelude::*, px, relative, rgb, Animation, AnimationExt, AnyElement, Entity, MouseButton,
-    SharedString, Window,
+    div, prelude::*, px, relative, rgb, AnyElement, Context, Entity, FocusHandle, Focusable,
+    FontWeight, KeyDownEvent, MouseButton, Pixels, Point, SharedString, Subscription, Window,
 };
-use std::time::Duration;
+use std::rc::Rc;
 
 use crate::icons;
 use crate::settings::DesktopSettings;
-use crate::theme::{self, ThemeId, ALL_THEMES};
+use crate::theme::{self, ThemeId};
 use crate::transfer::engine::format_speed;
 use crate::updater::{self, UpdateStatus};
 use crate::views::file_tree::format_size;
 use crate::views::text_input::TextInput;
 use crate::views::tooltip;
+use crate::views::ui::{self, ButtonStyle, PopupMenuState, PopupOption};
+use crate::views::workspace::Workspace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -30,36 +32,54 @@ impl SettingsTab {
         match self {
             Self::All => 0,
             Self::Appearance => 1,
-            Self::Workbench => 2,
-            Self::Notifications => 3,
-            Self::Terminal => 4,
-            Self::Editor => 5,
+            Self::Terminal => 2,
+            Self::Editor => 3,
+            Self::Workbench => 4,
+            Self::Notifications => 5,
             Self::Transfers => 6,
             Self::Updates => 7,
         }
     }
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Appearance => "Appearance",
-            Self::Workbench => "Workbench",
-            Self::Notifications => "Notifications & Sounds",
+            Self::All | Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
-            Self::Editor => "Code Editor",
+            Self::Editor => "Editor",
+            Self::Workbench => "Workspace",
+            Self::Notifications => "Notifications",
             Self::Transfers => "Transfers",
-            Self::Updates => "Updates & About",
+            Self::Updates => "Updates",
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        if self == Self::All {
+            Self::Appearance
+        } else {
+            self
+        }
+    }
+
+    fn icon_and_tint(self) -> (&'static str, u32) {
+        match self {
+            Self::All | Self::Appearance => (icons::SCREEN_FULL, 0x0A84FF),
+            Self::Terminal => (icons::TERMINAL, 0x48484A),
+            Self::Editor => (icons::FILE_CODE, 0x5E5CE6),
+            Self::Workbench => (icons::SPLIT_HORIZONTAL, 0xBF5AF2),
+            Self::Notifications => (icons::BELL, 0xFF453A),
+            Self::Transfers => (icons::CLOUD_DOWNLOAD, 0x30D158),
+            Self::Updates => (icons::SETTINGS_GEAR, 0x636366),
         }
     }
 }
 
-const ALL_SETTINGS_TABS: &[SettingsTab] = &[
-    SettingsTab::All,
+pub const SIDEBAR_SETTINGS_TABS: &[SettingsTab] = &[
     SettingsTab::Appearance,
-    SettingsTab::Workbench,
-    SettingsTab::Notifications,
     SettingsTab::Terminal,
     SettingsTab::Editor,
+    SettingsTab::Workbench,
+    SettingsTab::Notifications,
     SettingsTab::Transfers,
     SettingsTab::Updates,
 ];
@@ -128,49 +148,832 @@ pub enum SettingsAction {
     CopyConfigPath,
     ResetDefaults,
     Close,
+    // Local UI state interactions (pop-up menus & progressive disclosure)
+    OpenPopup(Point<Pixels>, Vec<PopupOption>),
+    ToggleDisclosure(DisclosureSection),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisclosureSection {
+    CustomThemes,
+    TypographyAdvanced,
+    TerminalAdvanced,
+    EditorAdvanced,
+    TransfersAdvanced,
+    UpdatesAdvanced,
+}
+
+/// UI-only disclosure, pop-up menu, and toggle animation state for Settings.
+#[derive(Default)]
+pub struct SettingsUiState {
+    pub popup_menu: PopupMenuState,
+    pub custom_themes_open: bool,
+    pub typography_advanced_open: bool,
+    pub terminal_advanced_open: bool,
+    pub editor_advanced_open: bool,
+    pub transfers_advanced_open: bool,
+    pub updates_advanced_open: bool,
+    pub toggle_anim_seq: u64,
+    pub last_toggled_key: Option<&'static str>,
+}
+
+impl SettingsUiState {
+    pub fn for_settings(settings: &DesktopSettings) -> Self {
+        let is_custom = is_custom_theme_pref(&settings.theme);
+        Self {
+            custom_themes_open: is_custom,
+            ..Default::default()
+        }
+    }
+
+    pub fn toggle_disclosure(&mut self, sec: DisclosureSection) {
+        match sec {
+            DisclosureSection::CustomThemes => self.custom_themes_open = !self.custom_themes_open,
+            DisclosureSection::TypographyAdvanced => {
+                self.typography_advanced_open = !self.typography_advanced_open
+            }
+            DisclosureSection::TerminalAdvanced => {
+                self.terminal_advanced_open = !self.terminal_advanced_open
+            }
+            DisclosureSection::EditorAdvanced => {
+                self.editor_advanced_open = !self.editor_advanced_open
+            }
+            DisclosureSection::TransfersAdvanced => {
+                self.transfers_advanced_open = !self.transfers_advanced_open
+            }
+            DisclosureSection::UpdatesAdvanced => {
+                self.updates_advanced_open = !self.updates_advanced_open
+            }
+        }
+    }
+
+    pub fn note_toggle(&mut self, key: &'static str) {
+        self.toggle_anim_seq = self.toggle_anim_seq.wrapping_add(1);
+        self.last_toggled_key = Some(key);
+    }
+
+    fn anim_seq_for(&self, key: &'static str) -> Option<u64> {
+        (self.last_toggled_key == Some(key)).then_some(self.toggle_anim_seq)
+    }
+}
+
+pub fn is_custom_theme_pref(pref: &str) -> bool {
+    if theme::is_auto_theme_key(pref) {
+        return false;
+    }
+    !matches!(
+        ThemeId::from_key(pref),
+        ThemeId::AppleGlass | ThemeId::AppleLight
+    )
+}
+
+/// Dedicated native macOS Settings window (`⌘,` / `Ctrl+,`, HIG `settings.md`).
+/// Single category sidebar + focused detail pane, zero workspace toolbar clutter,
+/// dynamic OS window title tracking the visible pane, and live OS appearance observation.
+pub struct SettingsWindow {
+    ws: Entity<Workspace>,
+    focus_handle: FocusHandle,
+    last_title: String,
+    ui_state: SettingsUiState,
+    _ws_sub: Subscription,
+    _appearance_sub: Subscription,
+    _activation_sub: Subscription,
+    _focus_lost_sub: Subscription,
+}
+
+impl SettingsWindow {
+    pub fn new(
+        ws: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_tab = ws.read(cx).settings_tab.normalized();
+        let ui_state = SettingsUiState::for_settings(&ws.read(cx).settings);
+        let _ws_sub = cx.observe(&ws, |_, _, cx| cx.notify());
+        let ws_app = ws.downgrade();
+        let _appearance_sub = window.observe_window_appearance(move |window, cx| {
+            let appearance = window.appearance();
+            if let Some(ent) = ws_app.upgrade() {
+                ent.update(cx, |ws, cx| ws.on_system_appearance_changed(appearance, cx));
+            }
+        });
+        let _activation_sub = cx.observe_window_activation(window, |_, window, cx| {
+            window.set_background_appearance(theme::preferred_window_background());
+            cx.notify();
+        });
+        let _focus_lost_sub = cx.on_focus_lost(window, |sw, window, _| {
+            sw.focus_handle.focus(window);
+        });
+        let focus_handle = cx.focus_handle();
+        ws.update(cx, |ws, _| {
+            ws.set_settings_window_focus(Some(focus_handle.clone()));
+        });
+        focus_handle.focus(window);
+        Self {
+            ws,
+            focus_handle,
+            last_title: initial_tab.label().to_string(),
+            ui_state,
+            _ws_sub,
+            _appearance_sub,
+            _activation_sub,
+            _focus_lost_sub,
+        }
+    }
+
+    pub fn focus_window(&self, window: &mut Window) {
+        self.focus_handle.focus(window);
+    }
+
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui_state.popup_menu.close();
+        self.ws
+            .update(cx, |ws, cx| ws.on_settings_window_closed(cx));
+        window.remove_window();
+    }
+
+    fn dispatch_action(
+        &mut self,
+        act: SettingsAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            SettingsAction::OpenPopup(pos, opts) => {
+                self.ui_state.popup_menu.show(pos, opts);
+                cx.notify();
+            }
+            SettingsAction::ToggleDisclosure(sec) => {
+                self.ui_state.toggle_disclosure(sec);
+                cx.notify();
+            }
+            SettingsAction::Close => {
+                self.close_window(window, cx);
+            }
+            other => {
+                if let Some(key) = toggle_action_key(&other) {
+                    self.ui_state.note_toggle(key);
+                }
+                if matches!(&other, SettingsAction::SetTheme(k) if is_custom_theme_pref(k)) {
+                    self.ui_state.custom_themes_open = true;
+                }
+                self.ws
+                    .update(cx, |ws, cx| ws.handle_settings_action(other, window, cx));
+                cx.notify();
+            }
+        }
+    }
+
+    fn step_category(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.ws.read(cx).settings_tab.normalized();
+        let idx = SIDEBAR_SETTINGS_TABS
+            .iter()
+            .position(|&t| t == current)
+            .unwrap_or(0) as isize;
+        let len = SIDEBAR_SETTINGS_TABS.len() as isize;
+        let next = SIDEBAR_SETTINGS_TABS[((idx + delta).rem_euclid(len)) as usize];
+        self.dispatch_action(SettingsAction::SelectTab(next), window, cx);
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let mods = ks.modifiers;
+        let key = ks.key.to_ascii_lowercase();
+        let has_confirm = {
+            let ws_r = self.ws.read(cx);
+            ws_r.confirm_modal.is_some()
+                && ws_r.confirm_modal_window == Some(window.window_handle())
+        };
+
+        let text_focused = {
+            let ws_r = self.ws.read(cx);
+            ws_r.settings_download_input
+                .read(cx)
+                .focus_handle
+                .is_focused(window)
+                || ws_r
+                    .settings_mirror_input
+                    .read(cx)
+                    .focus_handle
+                    .is_focused(window)
+        };
+
+        if !mods.control && !mods.alt && !mods.platform && key == "escape" {
+            cx.stop_propagation();
+            if self.ui_state.popup_menu.open {
+                self.ui_state.popup_menu.close();
+                cx.notify();
+                return;
+            }
+            if has_confirm {
+                self.ws
+                    .update(cx, |ws, cx| ws.dismiss_confirm_modal(Some(window), cx));
+                return;
+            }
+            if text_focused {
+                self.focus_handle.focus(window);
+                cx.notify();
+                return;
+            }
+            self.close_window(window, cx);
+            return;
+        }
+
+        if self.ui_state.popup_menu.open && !mods.control && !mods.alt && !mods.platform {
+            if key == "up" {
+                cx.stop_propagation();
+                self.ui_state.popup_menu.step(-1);
+                cx.notify();
+                return;
+            } else if key == "down" {
+                cx.stop_propagation();
+                self.ui_state.popup_menu.step(1);
+                cx.notify();
+                return;
+            } else if key == "enter" || key == "return" {
+                cx.stop_propagation();
+                self.ui_state.popup_menu.confirm(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        if has_confirm
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && (key == "enter" || key == "return")
+        {
+            cx.stop_propagation();
+            // Never auto-confirm destructive alerts on Return; also defer to explicitly focused modal buttons.
+            let allow = self.ws.read(cx).confirm_modal_allows_enter(window);
+            if allow && self.focus_handle.is_focused(window) {
+                self.ws
+                    .update(cx, |ws, cx| ws.confirm_modal_primary(Some(window), cx));
+            }
+            return;
+        }
+
+        // Full Keyboard Access: Tab / Shift+Tab traps strictly inside confirm modals when open,
+        // otherwise traverses Settings controls cleanly.
+        if !mods.control && !mods.alt && !mods.platform && !self.ui_state.popup_menu.open && key == "tab" {
+            cx.stop_propagation();
+            window.prevent_default();
+            if has_confirm {
+                self.ws
+                    .update(cx, |ws, _| ws.cycle_confirm_modal_focus(mods.shift, window));
+            } else if mods.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            cx.notify();
+            return;
+        }
+
+        // Standard Cmd/Ctrl+W or Cmd/Ctrl+, closes the Settings window cleanly.
+        let primary_mod = if cfg!(target_os = "macos") {
+            mods.platform && !mods.control && !mods.alt
+        } else {
+            (mods.control || mods.platform) && !mods.alt
+        };
+        if !has_confirm && primary_mod && !mods.shift && (key == "w" || key == ",") {
+            cx.stop_propagation();
+            self.close_window(window, cx);
+            return;
+        }
+
+        // Keyboard category navigation with Up/Down when no text field is editing.
+        if !mods.control
+            && !mods.alt
+            && !mods.platform
+            && !self.ui_state.popup_menu.open
+            && !has_confirm
+            && !text_focused
+        {
+            if key == "up" {
+                cx.stop_propagation();
+                self.step_category(-1, window, cx);
+            } else if key == "down" {
+                cx.stop_propagation();
+                self.step_category(1, window, cx);
+            }
+        }
+    }
+}
+
+impl Focusable for SettingsWindow {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (
+            settings,
+            active_tab,
+            tab_hover,
+            update_status,
+            agent_choices,
+            download_input,
+            mirror_input,
+            confirm_modal,
+        ) = {
+            let ws_r = self.ws.read(cx);
+            let show_confirm = ws_r.confirm_modal_window == Some(window.window_handle());
+            (
+                ws_r.settings.clone(),
+                ws_r.settings_tab.normalized(),
+                ws_r.settings_tab_hover.clone(),
+                ws_r.update_status.clone(),
+                ws_r.available_agents(&ws_r.active_server),
+                ws_r.settings_download_input.clone(),
+                ws_r.settings_mirror_input.clone(),
+                if show_confirm {
+                    ws_r.confirm_modal.clone()
+                } else {
+                    None
+                },
+            )
+        };
+
+        // HIG settings.md: "Update the window's title to reflect the currently visible pane."
+        let desired_title = active_tab.label();
+        if self.last_title != desired_title {
+            self.last_title = desired_title.to_string();
+            window.set_window_title(desired_title);
+        }
+
+        let reduced_motion = settings.reduced_motion || theme::reduced_motion();
+        let window_active = window.is_window_active();
+        let macos_traffic_lights = cfg!(target_os = "macos") && !window.is_fullscreen();
+        let self_ent = cx.entity().clone();
+        let body = render_settings_view(
+            &settings,
+            active_tab,
+            &tab_hover,
+            &update_status,
+            &agent_choices,
+            &download_input,
+            &mirror_input,
+            &self.ui_state,
+            false,
+            macos_traffic_lights,
+            move |act, w, cx| {
+                self_ent.update(cx, |win, cx| win.dispatch_action(act, w, cx));
+            },
+        );
+
+        let popup_el = if self.ui_state.popup_menu.open {
+            let self_h = cx.entity().clone();
+            let self_c = cx.entity().clone();
+            Some(ui::render_popup_menu(
+                &self.ui_state.popup_menu,
+                window.viewport_size(),
+                reduced_motion,
+                move |idx, _, cx| {
+                    self_h.update(cx, |win, cx| {
+                        if win.ui_state.popup_menu.set_highlighted(idx) {
+                            cx.notify();
+                        }
+                    });
+                },
+                move |_, cx| {
+                    self_c.update(cx, |win, cx| {
+                        win.ui_state.popup_menu.close();
+                        cx.notify();
+                    });
+                },
+            ))
+        } else {
+            None
+        };
+
+        let confirm_el = confirm_modal.map(|modal| {
+            let ws_r = self.ws.read(cx);
+            let handles = ws_r.confirm_modal_focus_handles();
+            crate::views::workspace::render_confirm_modal_view(
+                &modal,
+                reduced_motion,
+                self.ws.clone(),
+                handles,
+            )
+        });
+
+        div()
+            .id("settings-window-root")
+            .size_full()
+            .relative()
+            .bg(theme::bg_window_root())
+            .text_color(theme::ink_primary())
+            .font_family(settings.ui_font_family.clone())
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .flex()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .when(!window_active, |el| el.opacity(0.84))
+                    .child(body),
+            )
+            .when_some(popup_el, |el, p| el.child(p))
+            .when_some(confirm_el, |el, c| el.child(c))
+    }
+}
+
+fn toggle_action_key(act: &SettingsAction) -> Option<&'static str> {
+    match act {
+        SettingsAction::ToggleReducedMotion => Some("Reduced Motion"),
+        SettingsAction::ToggleShowFilesInExplorer => Some("Show File Tree in Sidebar"),
+        SettingsAction::ToggleAutoOpenSession => Some("Auto-Open First Session"),
+        SettingsAction::ToggleOpenFilesInWindow => Some("Open Files in Separate Window"),
+        SettingsAction::ToggleFollowAgentCode => Some("Follow Agent Live Edits"),
+        SettingsAction::TogglePredictiveEcho => Some("Predictive Local Echo"),
+        SettingsAction::ToggleCopyOnSelect => Some("Copy Selection on Release"),
+        SettingsAction::ToggleNotifyOnWaiting => Some("Enable Notifications"),
+        SettingsAction::ToggleNotifySound => Some("Play Alert Sounds"),
+        SettingsAction::ToggleNotifyBackgroundOnly => Some("Only When in Background"),
+        SettingsAction::ToggleNotifySystemOverlay => Some("Floating System Overlay"),
+        SettingsAction::ToggleNotifyOnQuestion => Some("Questions & Approvals"),
+        SettingsAction::ToggleNotifyOnCompleted => Some("Task Completed"),
+        SettingsAction::ToggleNotifyOnError => Some("Errors, Stalls & Exits"),
+        SettingsAction::ToggleNotifyOnBell => Some("Checkpoints & Terminal Bell"),
+        SettingsAction::ToggleQuicP2P => Some("Direct Fast-Path (QUIC)"),
+        SettingsAction::ToggleAutoUpdate => Some("Automatic Updates"),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_view(
     settings: &DesktopSettings,
     active_tab: SettingsTab,
-    tab_anim_seq: u64,
-    _tab_anim_dir: i8,
     tab_hover: &theme::HoverCrossfade<SettingsTab>,
     update_status: &UpdateStatus,
     agent_choices: &[(String, String)],
     download_input: &Entity<TextInput>,
     mirror_input: &Entity<TextInput>,
+    ui_state: &SettingsUiState,
+    show_done_button: bool,
+    macos_traffic_lights: bool,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
+    let current_tab = active_tab.normalized();
+    let reduced_motion = settings.reduced_motion || theme::reduced_motion();
     let act_close = on_action.clone();
-    let act_reset = on_action.clone();
-    let act_cfg = on_action.clone();
-    let active_theme = ThemeId::from_key(&settings.theme);
-    let version_str = format!("v{}", updater::app_version());
 
-    let mut default_agent_opts: Vec<(String, String)> = vec![("auto".into(), "Auto (Most Used)".into())];
+    let mut default_agent_opts: Vec<(String, String)> =
+        vec![("auto".into(), "Auto (Most Used)".into())];
     for (id, name) in agent_choices {
         default_agent_opts.push((id.clone(), name.clone()));
     }
 
-    let make_theme_card = || {
-        section_block(
-            "Color Theme",
-            "Switches the interface, editor syntax colors, and terminal palette immediately.",
-            vec![render_theme_grid(active_theme, on_action.clone())],
-        )
-        .into_any_element()
+    let detail_sections: Vec<AnyElement> = match current_tab {
+        SettingsTab::All | SettingsTab::Appearance => {
+            render_appearance_pane(settings, ui_state, on_action.clone())
+        }
+        SettingsTab::Terminal => render_terminal_pane(settings, ui_state, on_action.clone()),
+        SettingsTab::Editor => render_editor_pane(settings, ui_state, on_action.clone()),
+        SettingsTab::Workbench => {
+            render_workspace_pane(settings, &default_agent_opts, ui_state, on_action.clone())
+        }
+        SettingsTab::Notifications => {
+            render_notifications_pane(settings, ui_state, on_action.clone())
+        }
+        SettingsTab::Transfers => {
+            render_transfers_pane(settings, download_input, ui_state, on_action.clone())
+        }
+        SettingsTab::Updates => {
+            render_updates_pane(settings, update_status, mirror_input, ui_state, on_action.clone())
+        }
     };
 
-    let make_scale_rows = || {
-        let term_reset_delta = theme::DEFAULT_FONT_SIZE - settings.terminal_font_size;
-        let editor_reset_delta = theme::DEFAULT_FONT_SIZE - settings.editor_font_size;
+    // Single macOS System Settings Category Source List (borderless floating surface)
+    let sidebar = div()
+        .h_full()
+        .flex_shrink_0()
+        .p(theme::s(10.0))
+        .when(macos_traffic_lights, |el| el.pt(px(36.0)))
+        .child(
+            div()
+                .w(theme::s(196.0))
+                .h_full()
+                .rounded(theme::s(14.0))
+                .bg(if cfg!(target_os = "macos") && !show_done_button {
+                    theme::bg_rail_vibrant()
+                } else {
+                    theme::bg_rail()
+                })
+                .when(theme::is_light_theme(), |el| el.shadow_sm())
+                .px(theme::s(8.0))
+                .py(theme::s(10.0))
+                .flex()
+                .flex_col()
+                .gap(theme::s(2.0))
+                .children(SIDEBAR_SETTINGS_TABS.iter().map(|&tab| {
+                    let selected = tab == current_tab;
+                    let hovered = tab_hover.is_hovered(&tab);
+                    let (icon_path, badge_hex) = tab.icon_and_tint();
+                    let cb_sel = on_action.clone();
+                    let cb_hov = on_action.clone();
+                    let hov_bg = if selected || reduced_motion {
+                        None
+                    } else {
+                        theme::hover_backdrop(
+                            &format!("set-cat-hov-{}", tab.index()),
+                            tab_hover.entering(&tab),
+                            tab_hover.leaving(&tab),
+                            theme::bg_elevated(),
+                            theme::s(8.0),
+                        )
+                    };
+
+                    div()
+                        .id(SharedString::from(format!("settings-tab-{}", tab.label())))
+                        .relative()
+                        .h(theme::s(32.0))
+                        .px(theme::s(8.0))
+                        .rounded(theme::s(8.0))
+                        .when(selected, |el| el.bg(theme::bg_list_active()))
+                        .when(!selected && reduced_motion && hovered, |el| {
+                            el.bg(theme::bg_elevated())
+                        })
+                        .tab_index(0)
+                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                        .on_hover(move |&entered, w, cx| {
+                            cb_hov(SettingsAction::HoverTab(tab, entered), w, cx);
+                        })
+                        .active(|s| s.opacity(0.78))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(9.0))
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            cb_sel(SettingsAction::SelectTab(tab), w, cx);
+                        })
+                        .when_some(hov_bg, |el, bg| el.child(bg))
+                        .child(
+                            div()
+                                .w(theme::s(22.0))
+                                .h(theme::s(22.0))
+                                .flex_shrink_0()
+                                .rounded(theme::s(6.0))
+                                .bg(rgb(badge_hex))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icons::icon(icon_path, 12.5, rgb(0xFFFFFF))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::st(13.0))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if selected || hovered {
+                                    theme::ink_bright()
+                                } else {
+                                    theme::ink_primary()
+                                })
+                                .child(tab.label()),
+                        )
+                })),
+        );
+
+    let detail_header = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(theme::s(24.0))
+        .pt(theme::s(if macos_traffic_lights { 24.0 } else { 18.0 }))
+        .pb(theme::s(10.0))
+        .when(!show_done_button && cfg!(target_os = "macos"), |el| {
+            el.window_control_area(gpui::WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                    if ev.click_count == 2 {
+                        window.titlebar_double_click();
+                    }
+                })
+        })
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(theme::s(540.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(12.0))
+                .child(
+                    div()
+                        .text_size(theme::st(19.0))
+                        .line_height(relative(1.15))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::ink_bright())
+                        .child(current_tab.label()),
+                )
+                .when(show_done_button, |row| {
+                    row.child(ui::push_button(
+                        "settings-done-btn",
+                        "Done",
+                        ButtonStyle::Plain,
+                        false,
+                        move |w, cx| act_close(SettingsAction::Close, w, cx),
+                    ))
+                }),
+        );
+
+    let detail_scroll = div()
+        .id(SharedString::from(format!(
+            "settings-scroll-{}",
+            current_tab.index()
+        )))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .px(theme::s(24.0))
+        .pt(theme::s(4.0))
+        .pb(theme::s(28.0))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(theme::s(540.0))
+                .flex()
+                .flex_col()
+                .gap(theme::s(18.0))
+                .children(detail_sections),
+        );
+
+    let detail_pane = div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .bg(theme::bg_canvas())
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(detail_header)
+        .child(detail_scroll);
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .h_full()
+        .bg(if show_done_button {
+            theme::bg_canvas()
+        } else {
+            theme::bg_window_root()
+        })
+        .flex()
+        .overflow_hidden()
+        .child(sidebar)
+        .child(detail_pane)
+        .into_any_element()
+}
+
+fn make_popup_options(
+    options: &[(String, String)],
+    current: &str,
+    on_pick: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> Vec<PopupOption> {
+    options
+        .iter()
+        .map(|(val, label)| {
+            let cb = on_pick.clone();
+            let v = val.clone();
+            PopupOption {
+                label: label.clone(),
+                value: val.clone(),
+                selected: current == val,
+                on_select: Rc::new(move |w, cx| cb(v.clone(), w, cx)),
+            }
+        })
+        .collect()
+}
+
+fn label_for_option(options: &[(&'static str, &'static str)], current: &str) -> String {
+    options
+        .iter()
+        .find(|(_, val)| *val == current)
+        .map(|(label, _)| (*label).to_string())
+        .unwrap_or_else(|| current.to_string())
+}
+
+fn label_for_owned_option(options: &[(String, String)], current: &str) -> String {
+    options
+        .iter()
+        .find(|(val, _)| val == current)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| current.to_string())
+}
+
+fn static_pairs_owned(pairs: &[(&'static str, &'static str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(label, val)| ((*val).to_string(), (*label).to_string()))
+        .collect()
+}
+
+fn render_appearance_pane(
+    settings: &DesktopSettings,
+    ui_state: &SettingsUiState,
+    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> Vec<AnyElement> {
+    #[cfg(target_os = "windows")]
+    const MONO_FONTS: &[(&str, &str)] = &[
+        ("Cascadia Mono", "Cascadia Mono"),
+        ("Consolas", "Consolas"),
+        ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+        ("Fira Code", "FiraCode Nerd Font Mono"),
+        ("Monocraft", "Monocraft"),
+    ];
+    #[cfg(target_os = "macos")]
+    const MONO_FONTS: &[(&str, &str)] = &[
+        ("SF Mono", "SF Mono"),
+        ("Menlo", "Menlo"),
+        ("SF Mono Nerd Font", "SFMono Nerd Font"),
+        ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+        ("Fira Code", "FiraCode Nerd Font Mono"),
+        ("Monocraft", "Monocraft"),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    const MONO_FONTS: &[(&str, &str)] = &[
+        ("SF Mono", "SFMono Nerd Font"),
+        ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
+        ("DejaVu Mono", "DejaVu Sans Mono"),
+        ("Fira Code", "FiraCode Nerd Font Mono"),
+        ("Monocraft", "Monocraft"),
+    ];
+
+    #[cfg(target_os = "windows")]
+    const UI_FONTS: &[(&str, &str)] = &[("Segoe UI", "Segoe UI"), ("Inter", "Inter")];
+    #[cfg(target_os = "macos")]
+    const UI_FONTS: &[(&str, &str)] = &[
+        ("SF Pro (System)", ".SystemUIFont"),
+        ("SF Pro Text", "SF Pro Text"),
+        ("Inter", "Inter"),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    const UI_FONTS: &[(&str, &str)] = &[
+        ("Inter", "Inter"),
+        ("SF Pro", "SF Pro Text"),
+        ("Noto Sans", "Noto Sans"),
+        ("DejaVu Sans", "DejaVu Sans"),
+    ];
+
+    let ui_scale_non_default = (settings.ui_scale - theme::DEFAULT_UI_SCALE).abs() > 0.005;
+    let term_size_non_default = (settings.terminal_font_size - theme::DEFAULT_FONT_SIZE).abs() > 0.05;
+    let term_lh_non_default = (settings.terminal_line_height - 1.30).abs() > 0.005;
+    let ed_size_non_default = (settings.editor_font_size - theme::DEFAULT_FONT_SIZE).abs() > 0.05;
+    let ed_lh_non_default = (settings.editor_line_height - 1.42).abs() > 0.005;
+    let term_reset_delta = theme::DEFAULT_FONT_SIZE - settings.terminal_font_size;
+    let editor_reset_delta = theme::DEFAULT_FONT_SIZE - settings.editor_font_size;
+
+    // 1. Primary macOS Appearance card: Auto | Light | Dark (HIG dark-mode.md)
+    let appearance_card = ui::inset_group(
+        None,
+        Some("Auto adapts smoothly whenever your system switches between Light and Dark Mode."),
+        vec![div()
+            .px(theme::s(14.0))
+            .py(theme::s(14.0))
+            .child(render_primary_appearance_picker(&settings.theme, on_action.clone()))
+            .into_any_element()],
+    );
+
+    // 2. Typography card with native macOS Pop-Up buttons (zero web pill clutter)
+    let ui_font_opts = static_pairs_owned(UI_FONTS);
+    let mono_font_opts = static_pairs_owned(MONO_FONTS);
+
+    let typography_card = ui::inset_group(
+        Some("Typography"),
+        None,
         vec![
-            stepper_row(
-                "UI Scale",
-                "Scales panels, menus, tabs, and controls uniformly (Ctrl+Shift+=/-)",
+            ui::stepper_row(
+                "Interface Scale",
+                Some("Scales panels, controls, and menus uniformly"),
                 format!("{}%", (settings.ui_scale * 100.0).round() as i32),
+                ui_scale_non_default,
+                false,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::UiScaleDelta(-0.05), w, cx)
@@ -179,15 +982,55 @@ pub fn render_settings_view(
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::UiScaleDelta(0.05), w, cx)
                 },
-                Some({
+                {
                     let cb = on_action.clone();
-                    Box::new(move |w, cx| cb(SettingsAction::UiScaleReset, w, cx))
-                }),
+                    move |w, cx| cb(SettingsAction::UiScaleReset, w, cx)
+                },
             ),
-            stepper_row(
-                "Terminal Font Size",
-                "Font size for terminal sessions (Ctrl+=/-)",
-                format!("{:.1} px", settings.terminal_font_size),
+            ui::popup_row(
+                "popup-ui-font",
+                "Interface Font",
+                None,
+                label_for_option(UI_FONTS, &settings.ui_font_family),
+                false,
+                {
+                    let cb = on_action.clone();
+                    let cur = settings.ui_font_family.clone();
+                    let opts = ui_font_opts;
+                    move |pos, w, cx| {
+                        let pick_cb = cb.clone();
+                        let menu_opts = make_popup_options(&opts, &cur, move |val, w, cx| {
+                            pick_cb(SettingsAction::SetUiFont(val), w, cx);
+                        });
+                        cb(SettingsAction::OpenPopup(pos, menu_opts), w, cx);
+                    }
+                },
+            ),
+            ui::popup_row(
+                "popup-term-font",
+                "Terminal Font",
+                Some("Monospace typeface for terminal sessions"),
+                label_for_option(MONO_FONTS, &settings.terminal_font_family),
+                false,
+                {
+                    let cb = on_action.clone();
+                    let cur = settings.terminal_font_family.clone();
+                    let opts = mono_font_opts.clone();
+                    move |pos, w, cx| {
+                        let pick_cb = cb.clone();
+                        let menu_opts = make_popup_options(&opts, &cur, move |val, w, cx| {
+                            pick_cb(SettingsAction::SetTerminalFont(val), w, cx);
+                        });
+                        cb(SettingsAction::OpenPopup(pos, menu_opts), w, cx);
+                    }
+                },
+            ),
+            ui::stepper_row(
+                "Terminal Size",
+                None,
+                format!("{:.1} pt", settings.terminal_font_size),
+                term_size_non_default,
+                false,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::TerminalSizeDelta(-0.5), w, cx)
@@ -196,32 +1039,36 @@ pub fn render_settings_view(
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::TerminalSizeDelta(0.5), w, cx)
                 },
-                Some({
-                    let cb = on_action.clone();
-                    Box::new(move |w, cx| cb(SettingsAction::TerminalSizeDelta(term_reset_delta), w, cx))
-                }),
-            ),
-            stepper_row(
-                "Terminal Line Height",
-                "Vertical row spacing multiplier in terminal panes",
-                format!("{:.2}x", settings.terminal_line_height),
                 {
                     let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::TerminalLineHeightDelta(-0.05), w, cx)
+                    move |w, cx| cb(SettingsAction::TerminalSizeDelta(term_reset_delta), w, cx)
                 },
+            ),
+            ui::popup_row(
+                "popup-editor-font",
+                "Editor Font",
+                Some("Monospace typeface for live code tabs"),
+                label_for_option(MONO_FONTS, &settings.editor_font_family),
+                false,
                 {
                     let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::TerminalLineHeightDelta(0.05), w, cx)
+                    let cur = settings.editor_font_family.clone();
+                    let opts = mono_font_opts;
+                    move |pos, w, cx| {
+                        let pick_cb = cb.clone();
+                        let menu_opts = make_popup_options(&opts, &cur, move |val, w, cx| {
+                            pick_cb(SettingsAction::SetEditorFont(val), w, cx);
+                        });
+                        cb(SettingsAction::OpenPopup(pos, menu_opts), w, cx);
+                    }
                 },
-                Some({
-                    let cb = on_action.clone();
-                    Box::new(move |w, cx| cb(SettingsAction::TerminalLineHeightReset, w, cx))
-                }),
             ),
-            stepper_row(
-                "Code Editor Font Size",
-                "Font size for live file editor tabs",
-                format!("{:.1} px", settings.editor_font_size),
+            ui::stepper_row(
+                "Editor Size",
+                None,
+                format!("{:.1} pt", settings.editor_font_size),
+                ed_size_non_default,
+                false,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::EditorSizeDelta(-0.5), w, cx)
@@ -230,15 +1077,97 @@ pub fn render_settings_view(
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::EditorSizeDelta(0.5), w, cx)
                 },
-                Some({
+                {
                     let cb = on_action.clone();
-                    Box::new(move |w, cx| cb(SettingsAction::EditorSizeDelta(editor_reset_delta), w, cx))
-                }),
+                    move |w, cx| cb(SettingsAction::EditorSizeDelta(editor_reset_delta), w, cx)
+                },
             ),
-            stepper_row(
-                "Code Editor Line Height",
-                "Vertical row spacing multiplier in live code editor tabs",
-                format!("{:.2}x", settings.editor_line_height),
+        ],
+    );
+
+    // 3. Accessibility & Motion
+    let accessibility_card = ui::inset_group(
+        Some("Accessibility"),
+        None,
+        vec![ui::toggle_row(
+            "Reduced Motion",
+            Some("Replaces interface animations and hover fades with instant updates"),
+            settings.reduced_motion,
+            false,
+            ui_state.anim_seq_for("Reduced Motion"),
+            settings.reduced_motion,
+            {
+                let cb = on_action.clone();
+                move |w, cx| cb(SettingsAction::ToggleReducedMotion, w, cx)
+            },
+        )],
+    );
+
+    // 4. Progressive Disclosure: Custom Themes (tucked cleanly so Appearance stays uncluttered)
+    let custom_themes_card = ui::disclosure_card(
+        "disc-custom-themes",
+        "Custom Color Palettes",
+        "Warm Obsidian, Dark Modern, and specialty studio themes",
+        ui_state.custom_themes_open,
+        {
+            let cb = on_action.clone();
+            move |w, cx| {
+                cb(
+                    SettingsAction::ToggleDisclosure(DisclosureSection::CustomThemes),
+                    w,
+                    cx,
+                )
+            }
+        },
+        vec![div()
+            .px(theme::s(14.0))
+            .py(theme::s(12.0))
+            .child(render_custom_theme_grid(&settings.theme, on_action.clone()))
+            .into_any_element()],
+    );
+
+    // 5. Progressive Disclosure: Line Height fine-tuning
+    let line_height_card = ui::disclosure_card(
+        "disc-typography-adv",
+        "Line Spacing",
+        "Fine-tune terminal and code editor row density",
+        ui_state.typography_advanced_open,
+        {
+            let cb = on_action.clone();
+            move |w, cx| {
+                cb(
+                    SettingsAction::ToggleDisclosure(DisclosureSection::TypographyAdvanced),
+                    w,
+                    cx,
+                )
+            }
+        },
+        vec![
+            ui::stepper_row(
+                "Terminal Line Height",
+                None,
+                format!("{:.2}×", settings.terminal_line_height),
+                term_lh_non_default,
+                false,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TerminalLineHeightDelta(-0.05), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TerminalLineHeightDelta(0.05), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TerminalLineHeightReset, w, cx)
+                },
+            ),
+            ui::stepper_row(
+                "Editor Line Height",
+                None,
+                format!("{:.2}×", settings.editor_line_height),
+                ed_lh_non_default,
+                false,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::EditorLineHeightDelta(-0.05), w, cx)
@@ -247,446 +1176,127 @@ pub fn render_settings_view(
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::EditorLineHeightDelta(0.05), w, cx)
                 },
-                Some({
+                {
                     let cb = on_action.clone();
-                    Box::new(move |w, cx| cb(SettingsAction::EditorLineHeightReset, w, cx))
-                }),
+                    move |w, cx| cb(SettingsAction::EditorLineHeightReset, w, cx)
+                },
             ),
-        ]
-    };
+        ],
+    );
 
-    let make_font_rows = || {
-        #[cfg(target_os = "windows")]
-        const TERM_FONTS: &[(&str, &str)] = &[
-            ("Cascadia Mono", "Cascadia Mono"),
-            ("Consolas", "Consolas"),
-            ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-            ("Fira Code", "FiraCode Nerd Font Mono"),
-            ("Monocraft", "Monocraft"),
-        ];
-        #[cfg(target_os = "macos")]
-        const TERM_FONTS: &[(&str, &str)] = &[
-            ("SF Mono", "SFMono Nerd Font"),
-            ("Menlo", "Menlo"),
-            ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-            ("Fira Code", "FiraCode Nerd Font Mono"),
-            ("Monocraft", "Monocraft"),
-        ];
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        const TERM_FONTS: &[(&str, &str)] = &[
-            ("SF Mono", "SFMono Nerd Font"),
-            ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-            ("DejaVu Sans Mono", "DejaVu Sans Mono"),
-            ("Fira Code", "FiraCode Nerd Font Mono"),
-            ("Monocraft", "Monocraft"),
-        ];
+    vec![
+        appearance_card,
+        typography_card,
+        accessibility_card,
+        custom_themes_card,
+        line_height_card,
+    ]
+}
 
-        #[cfg(target_os = "windows")]
-        const EDITOR_FONTS: &[(&str, &str)] = &[
-            ("Cascadia Mono", "Cascadia Mono"),
-            ("Consolas", "Consolas"),
-            ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-            ("Fira Code", "FiraCode Nerd Font Mono"),
-            ("Monocraft", "Monocraft"),
-        ];
-        #[cfg(target_os = "macos")]
-        const EDITOR_FONTS: &[(&str, &str)] = &[
-            ("SF Mono", "SFMono Nerd Font"),
-            ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-            ("Fira Code", "FiraCode Nerd Font Mono"),
-            ("Menlo", "Menlo"),
-            ("Monocraft", "Monocraft"),
-        ];
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        const EDITOR_FONTS: &[(&str, &str)] = &[
-            ("SF Mono", "SFMono Nerd Font"),
-            ("JetBrains Mono", "JetBrainsMono Nerd Font Mono"),
-            ("DejaVu Sans Mono", "DejaVu Sans Mono"),
-            ("Fira Code", "FiraCode Nerd Font Mono"),
-            ("Monocraft", "Monocraft"),
-        ];
+fn render_terminal_pane(
+    settings: &DesktopSettings,
+    ui_state: &SettingsUiState,
+    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> Vec<AnyElement> {
+    const SCROLLBACK_OPTS: &[(&str, &str)] = &[
+        ("2,000 lines", "2000"),
+        ("4,000 lines", "4000"),
+        ("10,000 lines", "10000"),
+        ("25,000 lines", "25000"),
+        ("50,000 lines", "50000"),
+    ];
+    let scroll_non_default = (settings.terminal_scroll_speed - 1.0).abs() > 0.01;
+    let tui_non_default = (settings.tui_wheel_sensitivity - 1.0).abs() > 0.01;
 
-        #[cfg(target_os = "windows")]
-        const UI_FONTS: &[(&str, &str)] = &[("Segoe UI", "Segoe UI"), ("Inter", "Inter")];
-        #[cfg(target_os = "macos")]
-        const UI_FONTS: &[(&str, &str)] = &[("SF Pro Text", "SF Pro Text"), ("Inter", "Inter")];
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        const UI_FONTS: &[(&str, &str)] = &[
-            ("Inter", "Inter"),
-            ("SF Pro Text", "SF Pro Text"),
-            ("Noto Sans", "Noto Sans"),
-            ("DejaVu Sans", "DejaVu Sans"),
-        ];
-
+    let display_card = ui::inset_group(
+        None,
+        None,
         vec![
-            choice_row("Terminal Font Family", &settings.terminal_font_family, TERM_FONTS, {
-                let cb = on_action.clone();
-                move |val, w, cx| cb(SettingsAction::SetTerminalFont(val), w, cx)
-            }),
-            choice_row("Code Editor Font Family", &settings.editor_font_family, EDITOR_FONTS, {
-                let cb = on_action.clone();
-                move |val, w, cx| cb(SettingsAction::SetEditorFont(val), w, cx)
-            }),
-            choice_row("UI Font Family", &settings.ui_font_family, UI_FONTS, {
-                let cb = on_action.clone();
-                move |val, w, cx| cb(SettingsAction::SetUiFont(val), w, cx)
-            }),
-        ]
-    };
-
-    let make_motion_rows = || {
-        vec![toggle_row(
-            "Reduced Motion",
-            "Disables interface transitions and animated hover fades across the workbench",
-            settings.reduced_motion,
-            {
-                let cb = on_action.clone();
-                move |w, cx| cb(SettingsAction::ToggleReducedMotion, w, cx)
-            },
-        )]
-    };
-
-    let make_wb_layout_rows = || {
-        vec![
-            choice_row(
-                "Explorer Sidebar Side",
-                if settings.sidebar_right { "right" } else { "left" },
-                &[("Left", "left"), ("Right", "right")],
-                {
-                    let cb = on_action.clone();
-                    let is_right = settings.sidebar_right;
-                    move |val, w, cx| {
-                        let want_right = val == "right";
-                        if want_right != is_right {
-                            cb(SettingsAction::ToggleSidebarRight, w, cx);
-                        }
-                    }
-                },
-            ),
-            choice_row(
-                "Split Pane Arrangement",
-                if settings.swap_blocks { "agent-left" } else { "code-left" },
-                &[("Code | Agent", "code-left"), ("Agent | Code", "agent-left")],
-                {
-                    let cb = on_action.clone();
-                    let swapped = settings.swap_blocks;
-                    move |val, w, cx| {
-                        let want_swap = val == "agent-left";
-                        if want_swap != swapped {
-                            cb(SettingsAction::ToggleSwapBlocks, w, cx);
-                        }
-                    }
-                },
-            ),
-            toggle_row(
-                "Show File Tree in Explorer",
-                "Automatically syncs and loads the active server/session directory",
-                settings.show_files_in_explorer,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleShowFilesInExplorer, w, cx)
-                },
-            ),
-        ]
-    };
-
-    let make_wb_session_rows = || {
-        vec![
-            toggle_row(
-                "Auto-Open First Session on Launch",
-                "Opens the first live session automatically once per server connection",
-                settings.auto_open_session,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleAutoOpenSession, w, cx)
-                },
-            ),
-            choice_row_owned(
-                "Default New-Session Agent",
-                &settings.default_agent,
-                &default_agent_opts,
-                {
-                    let cb = on_action.clone();
-                    move |val, w, cx| cb(SettingsAction::SetDefaultAgent(val), w, cx)
-                },
-            ),
-        ]
-    };
-
-    let make_notif_delivery_rows = || {
-        let notif_disabled = !settings.notify_on_waiting;
-        vec![
-            toggle_row(
-                "Enable Notifications",
-                "Master switch for in-app cards, floating desktop overlays, and OS alerts",
-                settings.notify_on_waiting,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifyOnWaiting, w, cx)
-                },
-            ),
-            toggle_row_opt(
-                "Only When SRV Is in Background",
-                "Suppress alerts and sounds while you are actively viewing the SRV window",
-                settings.notify_background_only,
-                notif_disabled,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifyBackgroundOnly, w, cx)
-                },
-            ),
-            toggle_row_opt(
-                "Floating System Overlay / OS Push",
-                "Show desktop-wide cards over other apps when unfocused (disable for in-app cards only)",
-                settings.notify_system_overlay,
-                notif_disabled,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifySystemOverlay, w, cx)
-                },
-            ),
-            toggle_row_opt(
-                "Questions & Approvals",
-                "Notify when an agent asks a question or waits for permission",
-                settings.notify_on_question,
-                notif_disabled,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifyOnQuestion, w, cx)
-                },
-            ),
-            toggle_row_opt(
-                "Task Completed (Done)",
-                "Notify when an agent finishes a run and settles back to idle",
-                settings.notify_on_completed,
-                notif_disabled,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifyOnCompleted, w, cx)
-                },
-            ),
-            toggle_row_opt(
-                "Errors, Stalls & Exits",
-                "Notify on rate limits, crashes, stalls, or exited sessions",
-                settings.notify_on_error,
-                notif_disabled,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifyOnError, w, cx)
-                },
-            ),
-            toggle_row_opt(
-                "Checkpoints & Terminal Bell",
-                "Show quiet alerts for background tab progress pings and terminal bell chimes",
-                settings.notify_on_bell,
-                notif_disabled,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifyOnBell, w, cx)
-                },
-            ),
-        ]
-    };
-
-    let make_notif_sound_rows = || {
-        use crate::notifications::NotificationKind;
-        let sound_disabled = !settings.notify_sound;
-        let card_disabled = !settings.notify_on_waiting;
-        let cb_q = on_action.clone();
-        let cb_d = on_action.clone();
-        let cb_e = on_action.clone();
-        let cb_card = on_action.clone();
-        vec![
-            toggle_row(
-                "Enable Sound Alerts",
-                "Master switch for audible chimes (right-click the status bar bell to mute anytime)",
-                settings.notify_sound,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleNotifySound, w, cx)
-                },
-            ),
-            stepper_row_opt(
-                "Sound Volume",
-                "Volume level for alert chimes (0% mutes audio)",
-                format!("{}%", (settings.notify_sound_volume * 100.0).round() as i32),
-                sound_disabled,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::NotifyVolumeDelta(-0.10), w, cx)
-                },
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::NotifyVolumeDelta(0.10), w, cx)
-                },
-                Some(Box::new({
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::NotifyVolumeReset, w, cx)
-                })),
-            ),
-            choice_row_opt(
-                "Sound Style",
-                &settings.notify_sound_preset,
-                &[
-                    ("Warm Chime", "chime"),
-                    ("Soft Bell", "bell"),
-                    ("Glass Ping", "ping"),
-                    ("Arcade Blip", "retro"),
-                    ("Quiet Tick", "subtle"),
-                ],
-                sound_disabled,
-                {
-                    let cb = on_action.clone();
-                    move |val, w, cx| cb(SettingsAction::SetNotifySoundPreset(val.to_string()), w, cx)
-                },
-            ),
-            div()
-                .py(theme::s(6.0))
-                .flex()
-                .flex_col()
-                .gap(theme::s(8.0))
-                .child(
-                    div()
-                        .when(sound_disabled && card_disabled, |el| el.opacity(0.42))
-                        .flex()
-                        .flex_col()
-                        .gap(theme::s(2.0))
-                        .child(
-                            div()
-                                .text_size(theme::st(12.5))
-                                .text_color(theme::ink_primary())
-                                .child("Preview Sounds & Alert Card"),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::st(11.0))
-                                .text_color(theme::ink_muted())
-                                .child("Audition each event tone or trigger a live notification card right now"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(theme::s(6.0))
-                        .child(small_btn_opt(
-                            "test-snd-question",
-                            "Question Tone",
-                            sound_disabled,
-                            move |w, cx| {
-                                cb_q(
-                                    SettingsAction::TestNotificationSound(
-                                        NotificationKind::Question,
-                                    ),
-                                    w,
-                                    cx,
-                                );
-                            },
-                        ))
-                        .child(small_btn_opt(
-                            "test-snd-done",
-                            "Done Tone",
-                            sound_disabled,
-                            move |w, cx| {
-                                cb_d(
-                                    SettingsAction::TestNotificationSound(
-                                        NotificationKind::Completed,
-                                    ),
-                                    w,
-                                    cx,
-                                );
-                            },
-                        ))
-                        .child(small_btn_opt(
-                            "test-snd-error",
-                            "Error Tone",
-                            sound_disabled,
-                            move |w, cx| {
-                                cb_e(
-                                    SettingsAction::TestNotificationSound(
-                                        NotificationKind::Stalled,
-                                    ),
-                                    w,
-                                    cx,
-                                );
-                            },
-                        ))
-                        .child(small_btn_opt(
-                            "settings-test-notification-btn",
-                            "Test Alert Card",
-                            card_disabled,
-                            move |w, cx| {
-                                cb_card(SettingsAction::TestNotification, w, cx);
-                            },
-                        )),
-                )
-                .into_any_element(),
-        ]
-    };
-
-    let make_term_render_rows = || {
-        vec![
-            choice_row(
-                "Terminal Cursor Shape",
+            ui::segmented_row(
+                "Cursor Shape",
+                None,
                 &settings.terminal_cursor_shape,
                 &[
-                    ("Auto (App)", "auto"),
+                    ("Auto", "auto"),
                     ("Block", "block"),
-                    ("Beam |", "beam"),
-                    ("Underline _", "underline"),
+                    ("Beam", "beam"),
+                    ("Underline", "underline"),
                 ],
                 {
                     let cb = on_action.clone();
                     move |val, w, cx| cb(SettingsAction::SetTerminalCursorShape(val), w, cx)
                 },
             ),
-            choice_row(
-                "Scrollback Buffer (New Tabs)",
-                &settings.terminal_scrollback.to_string(),
-                &[
-                    ("2k lines", "2000"),
-                    ("4k lines", "4000"),
-                    ("10k lines", "10000"),
-                    ("25k lines", "25000"),
-                    ("50k lines", "50000"),
-                ],
+            ui::popup_row(
+                "popup-scrollback",
+                "Scrollback History",
+                Some("Lines retained for newly opened tabs"),
+                label_for_option(SCROLLBACK_OPTS, &settings.terminal_scrollback.to_string()),
+                false,
                 {
                     let cb = on_action.clone();
-                    move |val, w, cx| {
-                        if let Ok(n) = val.parse::<usize>() {
-                            cb(SettingsAction::SetTerminalScrollback(n), w, cx);
-                        }
+                    let cur = settings.terminal_scrollback.to_string();
+                    let opts = static_pairs_owned(SCROLLBACK_OPTS);
+                    move |pos, w, cx| {
+                        let pick_cb = cb.clone();
+                        let menu_opts = make_popup_options(&opts, &cur, move |val, w, cx| {
+                            if let Ok(n) = val.parse::<usize>() {
+                                pick_cb(SettingsAction::SetTerminalScrollback(n), w, cx);
+                            }
+                        });
+                        cb(SettingsAction::OpenPopup(pos, menu_opts), w, cx);
                     }
                 },
             ),
-            toggle_row(
-                "Predictive Local Echo",
-                "Shows typed characters immediately on slow connections before the server replies",
-                settings.predictive_echo,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::TogglePredictiveEcho, w, cx)
-                },
-            ),
-            toggle_row(
-                "Copy Selection on Mouse Release",
-                "Automatically copies highlighted terminal text to the clipboard when releasing Left click",
+            ui::toggle_row(
+                "Copy Selection on Release",
+                Some("Automatically copy highlighted terminal text to clipboard"),
                 settings.copy_on_select,
+                false,
+                ui_state.anim_seq_for("Copy Selection on Release"),
+                settings.reduced_motion,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::ToggleCopyOnSelect, w, cx)
                 },
             ),
-        ]
-    };
+        ],
+    );
 
-    let make_term_scroll_rows = || {
+    let advanced_card = ui::disclosure_card(
+        "disc-terminal-adv",
+        "Input & Scroll Tuning",
+        "Predictive local echo and wheel sensitivity",
+        ui_state.terminal_advanced_open,
+        {
+            let cb = on_action.clone();
+            move |w, cx| {
+                cb(
+                    SettingsAction::ToggleDisclosure(DisclosureSection::TerminalAdvanced),
+                    w,
+                    cx,
+                )
+            }
+        },
         vec![
-            stepper_row(
-                "Terminal Scrollback Speed",
-                "Scroll speed for local terminal history (Agy, shells)",
+            ui::toggle_row(
+                "Predictive Local Echo",
+                Some("Display typed characters immediately on high-latency links"),
+                settings.predictive_echo,
+                false,
+                ui_state.anim_seq_for("Predictive Local Echo"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::TogglePredictiveEcho, w, cx)
+                },
+            ),
+            ui::stepper_row(
+                "Scroll Speed",
+                Some("Wheel multiplier for local scrollback"),
                 format!("{}%", (settings.terminal_scroll_speed * 100.0).round() as i32),
+                scroll_non_default,
+                false,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::TerminalScrollDelta(-0.25), w, cx)
@@ -695,15 +1305,17 @@ pub fn render_settings_view(
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::TerminalScrollDelta(0.25), w, cx)
                 },
-                Some({
+                {
                     let cb = on_action.clone();
-                    Box::new(move |w, cx| cb(SettingsAction::TerminalScrollReset, w, cx))
-                }),
+                    move |w, cx| cb(SettingsAction::TerminalScrollReset, w, cx)
+                },
             ),
-            stepper_row(
-                "Full-Screen App Wheel Speed",
-                "Wheel sensitivity inside full-screen terminal apps (Claude Code, OpenCode, Vim, tmux)",
+            ui::stepper_row(
+                "Full-Screen App Wheel",
+                Some("Scroll speed inside Claude Code, OpenCode, Vim, and tmux"),
                 format!("{}%", (settings.tui_wheel_sensitivity * 100.0).round() as i32),
+                tui_non_default,
+                false,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::TuiWheelDelta(-0.25), w, cx)
@@ -712,38 +1324,57 @@ pub fn render_settings_view(
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::TuiWheelDelta(0.25), w, cx)
                 },
-                Some({
+                {
                     let cb = on_action.clone();
-                    Box::new(move |w, cx| cb(SettingsAction::TuiWheelReset, w, cx))
-                }),
+                    move |w, cx| cb(SettingsAction::TuiWheelReset, w, cx)
+                },
             ),
-        ]
-    };
+        ],
+    );
 
-    let make_editor_follow_rows = || {
+    vec![display_card, advanced_card]
+}
+
+fn render_editor_pane(
+    settings: &DesktopSettings,
+    ui_state: &SettingsUiState,
+    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> Vec<AnyElement> {
+    let scroll_non_default = (settings.editor_scroll_speed - 1.0).abs() > 0.01;
+
+    let files_card = ui::inset_group(
+        None,
+        None,
         vec![
-            toggle_row(
+            ui::toggle_row(
                 "Open Files in Separate Window",
-                "Open clicked files, images, and links in a separate window instead of an inline split pane",
+                Some("Open clicked files and previews in a standalone window"),
                 settings.open_files_in_window,
+                false,
+                ui_state.anim_seq_for("Open Files in Separate Window"),
+                settings.reduced_motion,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::ToggleOpenFilesInWindow, w, cx)
                 },
             ),
-            toggle_row(
+            ui::toggle_row(
                 "Follow Agent Live Edits",
-                "Automatically opens, scrolls to, and highlights files as your AI agent reads or modifies them",
+                Some("Automatically open files modified by your active AI agent"),
                 settings.follow_agent_code,
+                false,
+                ui_state.anim_seq_for("Follow Agent Live Edits"),
+                settings.reduced_motion,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::ToggleFollowAgentCode, w, cx)
                 },
             ),
-            choice_row(
+            ui::segmented_row(
                 "Tab Width",
+                Some("Spaces per indentation level"),
                 &settings.editor_tab_size.to_string(),
-                &[("2 spaces", "2"), ("4 spaces", "4"), ("8 spaces", "8")],
+                &[("2", "2"), ("4", "4"), ("8", "8")],
                 {
                     let cb = on_action.clone();
                     move |val, w, cx| {
@@ -753,14 +1384,30 @@ pub fn render_settings_view(
                     }
                 },
             ),
-        ]
-    };
+        ],
+    );
 
-    let make_editor_scroll_rows = || {
-        vec![stepper_row(
-            "Code Editor Scroll Speed",
-            "Vertical and horizontal wheel speed in live code editor tabs",
+    let advanced_card = ui::disclosure_card(
+        "disc-editor-adv",
+        "Scroll Tuning",
+        "Adjust wheel speed in code tabs",
+        ui_state.editor_advanced_open,
+        {
+            let cb = on_action.clone();
+            move |w, cx| {
+                cb(
+                    SettingsAction::ToggleDisclosure(DisclosureSection::EditorAdvanced),
+                    w,
+                    cx,
+                )
+            }
+        },
+        vec![ui::stepper_row(
+            "Editor Scroll Speed",
+            None,
             format!("{}%", (settings.editor_scroll_speed * 100.0).round() as i32),
+            scroll_non_default,
+            false,
             {
                 let cb = on_action.clone();
                 move |w, cx| cb(SettingsAction::EditorScrollDelta(-0.25), w, cx)
@@ -769,62 +1416,358 @@ pub fn render_settings_view(
                 let cb = on_action.clone();
                 move |w, cx| cb(SettingsAction::EditorScrollDelta(0.25), w, cx)
             },
-            Some({
+            {
                 let cb = on_action.clone();
-                Box::new(move |w, cx| cb(SettingsAction::EditorScrollReset, w, cx))
-            }),
-        )]
-    };
+                move |w, cx| cb(SettingsAction::EditorScrollReset, w, cx)
+            },
+        )],
+    );
 
-    let make_xfer_engine_rows = || {
+    vec![files_card, advanced_card]
+}
+
+fn render_workspace_pane(
+    settings: &DesktopSettings,
+    default_agent_opts: &[(String, String)],
+    ui_state: &SettingsUiState,
+    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> Vec<AnyElement> {
+    let session_card = ui::inset_group(
+        Some("Sessions"),
+        None,
         vec![
-            toggle_row(
-                "Direct Fast-Path Transfers",
-                "Uses a fast direct UDP connection when available, falling back automatically if blocked",
-                settings.transfer_quic_p2p,
+            ui::popup_row(
+                "popup-default-agent",
+                "Default Agent",
+                Some("Pre-selected agent when starting a new session"),
+                label_for_owned_option(default_agent_opts, &settings.default_agent),
+                false,
                 {
                     let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleQuicP2P, w, cx)
-                },
-            ),
-            choice_row(
-                "Parallel Transfer Streams",
-                &settings.transfer_streams.to_string(),
-                &[("4x", "4"), ("8x", "8"), ("12x", "12"), ("16x", "16")],
-                {
-                    let cb = on_action.clone();
-                    move |val, w, cx| {
-                        if let Ok(n) = val.parse::<usize>() {
-                            cb(SettingsAction::SetTransferStreams(n), w, cx);
-                        }
+                    let cur = settings.default_agent.clone();
+                    let opts = default_agent_opts.to_vec();
+                    move |pos, w, cx| {
+                        let pick_cb = cb.clone();
+                        let menu_opts = make_popup_options(&opts, &cur, move |val, w, cx| {
+                            pick_cb(SettingsAction::SetDefaultAgent(val), w, cx);
+                        });
+                        cb(SettingsAction::OpenPopup(pos, menu_opts), w, cx);
                     }
                 },
             ),
-            choice_row(
-                "Chunk Size",
-                &settings.transfer_chunk_mb.to_string(),
-                &[("1 MiB", "1"), ("2 MiB", "2"), ("4 MiB", "4")],
+            ui::toggle_row(
+                "Auto-Open First Session",
+                Some("Open the first live session automatically once per connection"),
+                settings.auto_open_session,
+                false,
+                ui_state.anim_seq_for("Auto-Open First Session"),
+                settings.reduced_motion,
                 {
                     let cb = on_action.clone();
-                    move |val, w, cx| {
-                        if let Ok(n) = val.parse::<usize>() {
-                            cb(SettingsAction::SetTransferChunkMb(n), w, cx);
-                        }
-                    }
+                    move |w, cx| cb(SettingsAction::ToggleAutoOpenSession, w, cx)
                 },
             ),
-        ]
-    };
+        ],
+    );
 
-    let make_xfer_dest_rows = || {
-        let cb_dl_apply = on_action.clone();
-        let cb_dl_home = on_action.clone();
-        let cb_dl_desk = on_action.clone();
+    let layout_card = ui::inset_group(
+        Some("Layout"),
+        None,
+        vec![
+            ui::segmented_row(
+                "Sidebar Side",
+                None,
+                if settings.sidebar_right { "right" } else { "left" },
+                &[("Left", "left"), ("Right", "right")],
+                {
+                    let cb = on_action.clone();
+                    let is_right = settings.sidebar_right;
+                    move |val, w, cx| {
+                        if (val == "right") != is_right {
+                            cb(SettingsAction::ToggleSidebarRight, w, cx);
+                        }
+                    }
+                },
+            ),
+            ui::segmented_row(
+                "Split Arrangement",
+                None,
+                if settings.swap_blocks {
+                    "agent-left"
+                } else {
+                    "code-left"
+                },
+                &[("Code | Agent", "code-left"), ("Agent | Code", "agent-left")],
+                {
+                    let cb = on_action.clone();
+                    let swapped = settings.swap_blocks;
+                    move |val, w, cx| {
+                        if (val == "agent-left") != swapped {
+                            cb(SettingsAction::ToggleSwapBlocks, w, cx);
+                        }
+                    }
+                },
+            ),
+            ui::toggle_row(
+                "Show File Tree in Sidebar",
+                Some("Sync and browse the active server directory in the sidebar"),
+                settings.show_files_in_explorer,
+                false,
+                ui_state.anim_seq_for("Show File Tree in Sidebar"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleShowFilesInExplorer, w, cx)
+                },
+            ),
+        ],
+    );
+
+    vec![session_card, layout_card]
+}
+
+fn render_notifications_pane(
+    settings: &DesktopSettings,
+    ui_state: &SettingsUiState,
+    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> Vec<AnyElement> {
+    use crate::notifications::NotificationKind;
+    const SOUND_STYLES: &[(&str, &str)] = &[
+        ("Warm Chime", "chime"),
+        ("Soft Bell", "bell"),
+        ("Glass Ping", "ping"),
+        ("Arcade Blip", "retro"),
+        ("Quiet Tick", "subtle"),
+    ];
+
+    let notif_disabled = !settings.notify_on_waiting;
+    let sound_disabled = !settings.notify_sound;
+    let vol_non_default = (settings.notify_sound_volume - 0.75).abs() > 0.01;
+
+    let delivery_card = ui::inset_group(
+        Some("Delivery"),
+        None,
+        vec![
+            ui::toggle_row(
+                "Enable Notifications",
+                Some("In-app banners, floating overlays, and system alerts"),
+                settings.notify_on_waiting,
+                false,
+                ui_state.anim_seq_for("Enable Notifications"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnWaiting, w, cx)
+                },
+            ),
+            ui::toggle_row(
+                "Only When in Background",
+                Some("Silence alerts while actively working in SRV"),
+                settings.notify_background_only,
+                notif_disabled,
+                ui_state.anim_seq_for("Only When in Background"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyBackgroundOnly, w, cx)
+                },
+            ),
+            ui::toggle_row(
+                "Floating System Overlay",
+                Some("Show compact cards above other windows when unfocused"),
+                settings.notify_system_overlay,
+                notif_disabled,
+                ui_state.anim_seq_for("Floating System Overlay"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifySystemOverlay, w, cx)
+                },
+            ),
+        ],
+    );
+
+    let events_card = ui::inset_group(
+        Some("Events"),
+        None,
+        vec![
+            ui::toggle_row(
+                "Questions & Approvals",
+                None,
+                settings.notify_on_question,
+                notif_disabled,
+                ui_state.anim_seq_for("Questions & Approvals"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnQuestion, w, cx)
+                },
+            ),
+            ui::toggle_row(
+                "Task Completed",
+                None,
+                settings.notify_on_completed,
+                notif_disabled,
+                ui_state.anim_seq_for("Task Completed"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnCompleted, w, cx)
+                },
+            ),
+            ui::toggle_row(
+                "Errors, Stalls & Exits",
+                None,
+                settings.notify_on_error,
+                notif_disabled,
+                ui_state.anim_seq_for("Errors, Stalls & Exits"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnError, w, cx)
+                },
+            ),
+            ui::toggle_row(
+                "Checkpoints & Terminal Bell",
+                None,
+                settings.notify_on_bell,
+                notif_disabled,
+                ui_state.anim_seq_for("Checkpoints & Terminal Bell"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifyOnBell, w, cx)
+                },
+            ),
+        ],
+    );
+
+    let cb_q = on_action.clone();
+    let cb_d = on_action.clone();
+    let cb_card = on_action.clone();
+
+    let sounds_card = ui::inset_group(
+        Some("Sounds"),
+        None,
+        vec![
+            ui::toggle_row(
+                "Play Alert Sounds",
+                None,
+                settings.notify_sound,
+                false,
+                ui_state.anim_seq_for("Play Alert Sounds"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleNotifySound, w, cx)
+                },
+            ),
+            ui::popup_row(
+                "popup-sound-style",
+                "Alert Sound",
+                None,
+                label_for_option(SOUND_STYLES, &settings.notify_sound_preset),
+                sound_disabled,
+                {
+                    let cb = on_action.clone();
+                    let cur = settings.notify_sound_preset.clone();
+                    let opts = static_pairs_owned(SOUND_STYLES);
+                    move |pos, w, cx| {
+                        let pick_cb = cb.clone();
+                        let menu_opts = make_popup_options(&opts, &cur, move |val, w, cx| {
+                            pick_cb(SettingsAction::SetNotifySoundPreset(val), w, cx);
+                        });
+                        cb(SettingsAction::OpenPopup(pos, menu_opts), w, cx);
+                    }
+                },
+            ),
+            ui::stepper_row(
+                "Volume",
+                None,
+                format!("{}%", (settings.notify_sound_volume * 100.0).round() as i32),
+                vol_non_default,
+                sound_disabled,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::NotifyVolumeDelta(-0.10), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::NotifyVolumeDelta(0.10), w, cx)
+                },
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::NotifyVolumeReset, w, cx)
+                },
+            ),
+            ui::form_row(
+                "Preview",
+                Some("Audition chimes or show a sample alert"),
+                sound_disabled && notif_disabled,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(6.0))
+                    .child(ui::push_button(
+                        "test-snd-question",
+                        "Question",
+                        ButtonStyle::Secondary,
+                        sound_disabled,
+                        move |w, cx| {
+                            cb_q(
+                                SettingsAction::TestNotificationSound(NotificationKind::Question),
+                                w,
+                                cx,
+                            );
+                        },
+                    ))
+                    .child(ui::push_button(
+                        "test-snd-done",
+                        "Done",
+                        ButtonStyle::Secondary,
+                        sound_disabled,
+                        move |w, cx| {
+                            cb_d(
+                                SettingsAction::TestNotificationSound(NotificationKind::Completed),
+                                w,
+                                cx,
+                            );
+                        },
+                    ))
+                    .child(ui::push_button(
+                        "settings-test-notification-btn",
+                        "Test Card",
+                        ButtonStyle::Secondary,
+                        notif_disabled,
+                        move |w, cx| cb_card(SettingsAction::TestNotification, w, cx),
+                    ))
+                    .into_any_element(),
+            ),
+        ],
+    );
+
+    vec![delivery_card, events_card, sounds_card]
+}
+
+fn render_transfers_pane(
+    settings: &DesktopSettings,
+    download_input: &Entity<TextInput>,
+    ui_state: &SettingsUiState,
+    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> Vec<AnyElement> {
+    let cb_dl_apply = on_action.clone();
+    let cb_dl_home = on_action.clone();
+    let cb_dl_desk = on_action.clone();
+
+    let dest_card = ui::inset_group(
+        Some("Downloads"),
+        None,
         vec![div()
-            .py(theme::s(4.0))
+            .px(theme::s(14.0))
+            .py(theme::s(12.0))
             .flex()
             .flex_col()
-            .gap(theme::s(8.0))
+            .gap(theme::s(10.0))
             .child(
                 div()
                     .flex()
@@ -840,7 +1783,7 @@ pub fn render_settings_view(
                             .gap(theme::s(2.0))
                             .child(
                                 div()
-                                    .text_size(theme::st(12.5))
+                                    .text_size(theme::st(13.0))
                                     .text_color(theme::ink_primary())
                                     .child("Download Folder"),
                             )
@@ -848,7 +1791,7 @@ pub fn render_settings_view(
                                 div()
                                     .text_size(theme::st(11.0))
                                     .text_color(theme::ink_muted())
-                                    .child("Enter a local folder path (supports ~ or full paths), then press Enter or Save"),
+                                    .child("Destination for files downloaded from remote servers"),
                             ),
                     )
                     .child(
@@ -856,13 +1799,33 @@ pub fn render_settings_view(
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(theme::s(5.0))
-                            .child(small_btn("dl-preset-downloads", "~/Downloads", move |w, cx| {
-                                cb_dl_home(SettingsAction::SetDownloadDirPreset("~/Downloads".into()), w, cx);
-                            }))
-                            .child(small_btn("dl-preset-desktop", "~/Desktop", move |w, cx| {
-                                cb_dl_desk(SettingsAction::SetDownloadDirPreset("~/Desktop".into()), w, cx);
-                            })),
+                            .gap(theme::s(6.0))
+                            .child(ui::push_button(
+                                "dl-preset-downloads",
+                                "~/Downloads",
+                                ButtonStyle::Secondary,
+                                false,
+                                move |w, cx| {
+                                    cb_dl_home(
+                                        SettingsAction::SetDownloadDirPreset("~/Downloads".into()),
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(ui::push_button(
+                                "dl-preset-desktop",
+                                "~/Desktop",
+                                ButtonStyle::Secondary,
+                                false,
+                                move |w, cx| {
+                                    cb_dl_desk(
+                                        SettingsAction::SetDownloadDirPreset("~/Desktop".into()),
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            )),
                     ),
             )
             .child(
@@ -871,536 +1834,101 @@ pub fn render_settings_view(
                     .items_center()
                     .gap(theme::s(8.0))
                     .child(div().flex_1().min_w_0().child(download_input.clone()))
-                    .child(small_btn("dl-dir-apply", "Save Path", move |w, cx| {
-                        cb_dl_apply(SettingsAction::ApplyDownloadDir, w, cx);
-                    })),
+                    .child(ui::push_button(
+                        "dl-dir-apply",
+                        "Save",
+                        ButtonStyle::Secondary,
+                        false,
+                        move |w, cx| cb_dl_apply(SettingsAction::ApplyDownloadDir, w, cx),
+                    )),
             )
-            .into_any_element()]
-    };
-
-    let mut content = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(theme::s(16.0));
-
-    match active_tab {
-        SettingsTab::All => {
-            let mut typo_rows = make_scale_rows();
-            typo_rows.extend(make_font_rows());
-            typo_rows.extend(make_motion_rows());
-            let mut wb_rows = make_wb_layout_rows();
-            wb_rows.extend(make_wb_session_rows());
-            let mut term_rows = make_term_render_rows();
-            term_rows.extend(make_term_scroll_rows());
-            let mut ed_rows = make_editor_follow_rows();
-            ed_rows.extend(make_editor_scroll_rows());
-            let mut xfer_rows = make_xfer_engine_rows();
-            xfer_rows.extend(make_xfer_dest_rows());
-
-            content = content
-                .child(make_theme_card())
-                .child(two_col_row(
-                    section_block(
-                        "Typography, Scale & Motion",
-                        "UI Scale resizes the interface uniformly. Terminal and Editor fonts stay independent.",
-                        typo_rows,
-                    )
-                    .into_any_element(),
-                    section_block(
-                        "Workbench & Layout",
-                        "Control Explorer docking, split arrangement, and session startup.",
-                        wb_rows,
-                    )
-                    .into_any_element(),
-                ))
-                .child(two_col_row(
-                    section_block(
-                        "Notifications & Delivery",
-                        "Choose which agent events trigger alerts and whether they appear only in background.",
-                        make_notif_delivery_rows(),
-                    )
-                    .into_any_element(),
-                    section_block(
-                        "Sound Alerts & Chimes",
-                        "Adjust alert volume, switch chime styles, and audition tones directly.",
-                        make_notif_sound_rows(),
-                    )
-                    .into_any_element(),
-                ))
-                .child(two_col_row(
-                    section_block(
-                        "Terminal & Agent Streaming",
-                        "Tune terminal rendering, cursor style, clipboard selection, instant typing, and wheel speed.",
-                        term_rows,
-                    )
-                    .into_any_element(),
-                    section_block(
-                        "Code Editor & Live Agent Follow",
-                        "Configure live file diff watching, indent width, and code scrolling.",
-                        ed_rows,
-                    )
-                    .into_any_element(),
-                ))
-                .child(two_col_row(
-                    section_block(
-                        "Fast File Transfers",
-                        "Splits large files across parallel connections with automatic resume.",
-                        xfer_rows,
-                    )
-                    .into_any_element(),
-                    render_updates_section(
-                        settings,
-                        update_status,
-                        mirror_input,
-                        on_action.clone(),
-                    ),
-                ));
-        }
-        SettingsTab::Appearance => {
-            let right_col = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(theme::s(16.0))
-                .child(section_block(
-                    "Font Families",
-                    "Select monospace faces for Terminal and Code Editor, plus clean sans-serif for the interface.",
-                    make_font_rows(),
-                ))
-                .child(section_block(
-                    "Motion & Accessibility",
-                    "Reduce visual motion for calmer navigation and instant panel transitions.",
-                    make_motion_rows(),
-                ))
-                .into_any_element();
-            content = content.child(make_theme_card()).child(two_col_row(
-                section_block(
-                    "Scale & Sizing",
-                    "Resize interface controls uniformly while keeping terminal and editor font sizes independent.",
-                    make_scale_rows(),
-                )
-                .into_any_element(),
-                right_col,
-            ));
-        }
-        SettingsTab::Workbench => {
-            content = content.child(two_col_row(
-                section_block(
-                    "Layout & Explorer",
-                    "Control Explorer docking side, Code | Agent split orientation, and file tree sync.",
-                    make_wb_layout_rows(),
-                )
-                .into_any_element(),
-                section_block(
-                    "Sessions & Startup",
-                    "Configure startup session restore and default AI agent.",
-                    make_wb_session_rows(),
-                )
-                .into_any_element(),
-            ));
-        }
-        SettingsTab::Notifications => {
-            content = content.child(two_col_row(
-                section_block(
-                    "Notifications & Delivery",
-                    "Choose which events notify you, background-only mode, and floating desktop overlays.",
-                    make_notif_delivery_rows(),
-                )
-                .into_any_element(),
-                section_block(
-                    "Sound Alerts & Chimes",
-                    "Configure sound volume, pick your preferred chime style, and test tones live.",
-                    make_notif_sound_rows(),
-                )
-                .into_any_element(),
-            ));
-        }
-        SettingsTab::Terminal => {
-            content = content.child(two_col_row(
-                section_block(
-                    "Rendering & Clipboard",
-                    "Cursor shape, scrollback history capacity, predictive local echo, and copy-on-select.",
-                    make_term_render_rows(),
-                )
-                .into_any_element(),
-                section_block(
-                    "Scrolling & Wheel Sensitivity",
-                    "Separate wheel speeds for terminal history and full-screen terminal apps.",
-                    make_term_scroll_rows(),
-                )
-                .into_any_element(),
-            ));
-        }
-        SettingsTab::Editor => {
-            content = content.child(two_col_row(
-                section_block(
-                    "Live Agent Follow & Formatting",
-                    "Automatically track files edited by your AI agent and configure indentation width.",
-                    make_editor_follow_rows(),
-                )
-                .into_any_element(),
-                section_block(
-                    "Scrolling & Navigation",
-                    "Tune vertical and horizontal scroll speed inside File View & Code Editor tabs.",
-                    make_editor_scroll_rows(),
-                )
-                .into_any_element(),
-            ));
-        }
-        SettingsTab::Transfers => {
-            content = content.child(two_col_row(
-                section_block(
-                    "Transfer Engine",
-                    "Accelerates large uploads and downloads across parallel connections with automatic fallback.",
-                    make_xfer_engine_rows(),
-                )
-                .into_any_element(),
-                section_block(
-                    "Download Destination",
-                    "Choose where explicit PC file downloads are saved (images & code open directly in SRV).",
-                    make_xfer_dest_rows(),
-                )
-                .into_any_element(),
-            ));
-        }
-        SettingsTab::Updates => {
-            let (upd_left, upd_right) = render_updates_split_cards(
-                settings,
-                update_status,
-                mirror_input,
-                on_action.clone(),
-            );
-            content = content.child(two_col_row(upd_left, upd_right));
-        }
-    }
-
-    // Separated danger footer row for resetting all preferences (never placed next to "Done").
-    content = content.child(
-        div()
-            .mt(theme::s(8.0))
-            .p(theme::s(14.0))
-            .rounded(theme::s(10.0))
-            .bg(theme::bg_rail())
-            .border_1()
-            .border_color(theme::border_subtle())
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(theme::s(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme::s(2.0))
-                    .child(
-                        div()
-                            .text_size(theme::st(12.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::ink_primary())
-                            .child("Reset All Settings"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::st(11.0))
-                            .text_color(theme::ink_muted())
-                            .child("Restore appearance, notifications, terminal, editor, and transfer preferences to defaults."),
-                    ),
-            )
-            .child(
-                div()
-                    .id("settings-reset-all-btn")
-                    .flex_shrink_0()
-                    .px(theme::s(11.0))
-                    .py(theme::s(5.0))
-                    .rounded(theme::s(6.0))
-                    .bg(theme::danger_tint())
-                    .border_1()
-                    .border_color(theme::danger())
-                    .hover(|el| el.bg(theme::danger()).text_color(theme::ink_bright()))
-                    .active(|s| s.opacity(0.75))
-                    .tooltip(tooltip::tip(
-                        "Restore all settings to defaults (asks for confirmation)",
-                        None,
-                    ))
-                    .text_size(theme::st(11.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme::danger())
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                        cx.stop_propagation();
-                        act_reset(SettingsAction::ResetDefaults, w, cx);
-                    })
-                    .child("Reset Defaults..."),
-            ),
+            .into_any_element()],
     );
 
-    let animated_content: AnyElement = if settings.reduced_motion || tab_anim_seq == 0 {
-        content.into_any_element()
-    } else {
-        content
-            .with_animation(
-                SharedString::from(format!("settings-tab-body-{tab_anim_seq}")),
-                Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
-                |el, d| el.opacity(0.25 + 0.75 * d),
-            )
-            .into_any_element()
-    };
-
-    let body = div()
-        .id("settings-scroll")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_y_scroll()
-        .px(theme::s(18.0))
-        .py(theme::s(14.0))
-        .child(animated_content);
-
-    div()
-        .flex_1()
-        .min_h_0()
-        .h_full()
-        .bg(theme::bg_canvas())
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        // Settings Header
-        .child(
-            div()
-                .h(theme::s(38.0))
-                .px(theme::s(16.0))
-                .bg(theme::bg_rail())
-                .border_b_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(theme::s(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(8.0))
-                        .child(icons::icon(icons::SETTINGS_GEAR, 15.0, theme::accent_link()))
-                        .child(
-                            div()
-                                .text_size(theme::st(13.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::ink_bright())
-                                .child("Settings"),
-                        )
-                        .child(
-                            div()
-                                .px(theme::s(6.0))
-                                .py(theme::s(1.5))
-                                .rounded(theme::s(5.0))
-                                .bg(theme::bg_elevated())
-                                .border_1()
-                                .border_color(theme::border_strong())
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.5))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::accent_link())
-                                .child(SharedString::from(format!(
-                                    "{version_str} · {}",
-                                    updater::target_label()
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .id("settings-cfg-path")
-                                .h(theme::s(24.0))
-                                .px(theme::s(8.0))
-                                .rounded(theme::s(5.0))
-                                .bg(theme::bg_canvas())
-                                .border_1()
-                                .border_color(theme::border_subtle())
-                                .hover(|s| {
-                                    s.bg(theme::bg_elevated())
-                                        .border_color(theme::border_strong())
-                                        .text_color(theme::ink_primary())
-                                })
-                                .active(|s| s.opacity(0.75))
-                                .tooltip(tooltip::tip("Copy config file path", None))
-                                .flex()
-                                .items_center()
-                                .gap(theme::s(5.0))
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.5))
-                                .text_color(theme::ink_muted())
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    act_cfg(SettingsAction::CopyConfigPath, w, cx);
-                                })
-                                .child(icons::icon(icons::COPY, 11.5, theme::ink_muted()))
-                                .child(if cfg!(windows) {
-                                    "%APPDATA%\\srv\\desktop.json"
-                                } else {
-                                    "~/.config/srv/desktop.json"
-                                }),
-                        ),
+    let tuning_card = ui::disclosure_card(
+        "disc-transfers-adv",
+        "Advanced Transfer Tuning",
+        "QUIC direct fast-path, parallel streams, and chunk sizing",
+        ui_state.transfers_advanced_open,
+        {
+            let cb = on_action.clone();
+            move |w, cx| {
+                cb(
+                    SettingsAction::ToggleDisclosure(DisclosureSection::TransfersAdvanced),
+                    w,
+                    cx,
                 )
-                .child(
-                    div()
-                        .id("settings-done-btn")
-                        .px(theme::s(12.0))
-                        .py(theme::s(4.0))
-                        .rounded(theme::s(6.0))
-                        .bg(theme::bg_input())
-                        .border_1()
-                        .border_color(theme::border_strong())
-                        .hover(|el| el.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
-                        .active(|s| s.opacity(0.75))
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(6.0))
-                        .text_size(theme::st(11.5))
-                        .text_color(theme::ink_primary())
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            act_close(SettingsAction::Close, w, cx);
-                        })
-                        .child("Done")
-                        .child(
-                            div()
-                                .px(theme::s(4.5))
-                                .py(theme::s(0.5))
-                                .rounded(theme::s(3.0))
-                                .bg(theme::bg_canvas())
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.0))
-                                .text_color(theme::ink_muted())
-                                .child("Esc"),
-                        ),
-                ),
-        )
-        // Quick Category Filter Bar with animated active indicator
-        .child(
-            div()
-                .px(theme::s(18.0))
-                .py(theme::s(8.0))
-                .bg(theme::bg_canvas())
-                .border_b_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(theme::s(6.0))
-                .children(ALL_SETTINGS_TABS.iter().map(|&tab| {
-                    let selected = tab == active_tab;
+            }
+        },
+        vec![
+            ui::toggle_row(
+                "Direct Fast-Path (QUIC)",
+                Some("Use direct UDP when reachable with automatic HTTPS fallback"),
+                settings.transfer_quic_p2p,
+                false,
+                ui_state.anim_seq_for("Direct Fast-Path (QUIC)"),
+                settings.reduced_motion,
+                {
                     let cb = on_action.clone();
-                    let cb_hov = on_action.clone();
-                    let hov_bg = if selected || settings.reduced_motion {
-                        None
-                    } else {
-                        theme::hover_backdrop(
-                            &format!("set-tab-hov-{}", tab.index()),
-                            tab_hover.entering(&tab),
-                            tab_hover.leaving(&tab),
-                            theme::bg_elevated(),
-                            theme::s(7.0),
-                        )
-                    };
-                    let pill = div()
-                        .id(SharedString::from(format!("settings-tab-{}", tab.label())))
-                        .relative()
-                        .overflow_hidden()
-                        .px(theme::s(11.0))
-                        .py(theme::s(4.5))
-                        .rounded(theme::s(7.0))
-                        .bg(if selected {
-                            theme::bg_list_active()
-                        } else if settings.reduced_motion && tab_hover.is_hovered(&tab) {
-                            theme::bg_elevated()
-                        } else {
-                            theme::bg_rail()
-                        })
-                        .border_1()
-                        .border_color(if selected {
-                            theme::accent()
-                        } else {
-                            theme::border_subtle()
-                        })
-                        .on_hover(move |&entered, w, cx| {
-                            cb_hov(SettingsAction::HoverTab(tab, entered), w, cx);
-                        })
-                        .active(|s| s.opacity(0.8))
-                        .text_size(theme::st(11.5))
-                        .font_weight(if selected {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(if selected || tab_hover.is_hovered(&tab) {
-                            theme::ink_bright()
-                        } else {
-                            theme::ink_secondary()
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            cb(SettingsAction::SelectTab(tab), w, cx);
-                        })
-                        .when_some(hov_bg, |el, b| el.child(b))
-                        .child(tab.label())
-                        .when(selected, |el| {
-                            let bar = div()
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .h(px(2.0))
-                                .bg(theme::accent());
-                            if settings.reduced_motion {
-                                el.child(bar.w_full())
-                            } else {
-                                el.child(bar.with_animation(
-                                    SharedString::from(format!(
-                                        "settings-tab-ind-{}-{tab_anim_seq}",
-                                        tab.index()
-                                    )),
-                                    Animation::new(Duration::from_millis(130))
-                                        .with_easing(theme::ease_out_cubic),
-                                    |bar, d| {
-                                        bar.w(relative(0.2 + 0.8 * d))
-                                            .opacity(0.3 + 0.7 * d)
-                                    },
-                                ))
-                            }
-                        });
-                    if selected && tab_anim_seq > 0 && !settings.reduced_motion {
-                        pill.with_animation(
-                            SharedString::from(format!(
-                                "settings-tab-pill-{}-{tab_anim_seq}",
-                                tab.index()
-                            )),
-                            Animation::new(Duration::from_millis(120))
-                                .with_easing(theme::ease_out_cubic),
-                            |el, d| el.opacity(0.72 + 0.28 * d),
-                        )
-                        .into_any_element()
-                    } else {
-                        pill.into_any_element()
+                    move |w, cx| cb(SettingsAction::ToggleQuicP2P, w, cx)
+                },
+            ),
+            ui::segmented_row(
+                "Parallel Streams",
+                None,
+                &settings.transfer_streams.to_string(),
+                &[("4×", "4"), ("8×", "8"), ("12×", "12"), ("16×", "16")],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cb(SettingsAction::SetTransferStreams(n), w, cx);
+                        }
                     }
-                })),
-        )
-        // Scrollable Settings Body
-        .child(body)
-        .into_any_element()
+                },
+            ),
+            ui::segmented_row(
+                "Chunk Size",
+                None,
+                &settings.transfer_chunk_mb.to_string(),
+                &[("1 MiB", "1"), ("2 MiB", "2"), ("4 MiB", "4")],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cb(SettingsAction::SetTransferChunkMb(n), w, cx);
+                        }
+                    }
+                },
+            ),
+        ],
+    );
+
+    vec![dest_card, tuning_card]
 }
 
-fn render_updates_split_cards(
+fn render_updates_pane(
     settings: &DesktopSettings,
     update_status: &UpdateStatus,
     mirror_input: &Entity<TextInput>,
+    ui_state: &SettingsUiState,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
-) -> (AnyElement, AnyElement) {
+) -> Vec<AnyElement> {
+    const UPDATE_SOURCES: &[(&str, &str)] = &[
+        ("Auto (Fastest)", "auto"),
+        ("Mirror First", "mirror"),
+        ("GitHub First", "github"),
+    ];
+
     let cur_ver = updater::app_version();
     let target = updater::target_label();
     let exe_path = updater::current_exe_display();
     let manual_cmd = updater::manual_update_command();
+    let config_display = if cfg!(windows) {
+        "%APPDATA%\\srv\\desktop.json"
+    } else {
+        "~/.config/srv/desktop.json"
+    };
     let (status_text, status_color, dl_frac) = format_update_status_line(update_status, cur_ver);
 
     let is_applied = matches!(update_status, UpdateStatus::Applied { .. });
@@ -1409,56 +1937,21 @@ fn render_updates_split_cards(
     let cb_cancel = on_action.clone();
     let cb_restart = on_action.clone();
     let cb_mirror_apply = on_action.clone();
+    let cb_copy_cfg = on_action.clone();
     let cb_copy_cmd = on_action.clone();
     let cb_open_rel = on_action.clone();
+    let cb_reset = on_action.clone();
 
-    let left = section_block(
-        "Installed Version & 1-Click Update",
-        "Checks Mirror and GitHub for updates with fast parallel downloads and checksum verification.",
+    let software_update_card = ui::inset_group(
+        Some("Software Update"),
+        None,
         vec![
             div()
-                .p(theme::s(10.0))
-                .rounded(theme::s(8.0))
-                .bg(theme::bg_canvas())
-                .border_1()
-                .border_color(theme::border_subtle())
+                .px(theme::s(14.0))
+                .py(theme::s(13.0))
                 .flex()
                 .flex_col()
-                .gap(theme::s(5.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(theme::s(10.0))
-                        .child(
-                            div()
-                                .text_size(theme::st(12.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::ink_bright())
-                                .child(SharedString::from(format!("SRV Desktop v{cur_ver}"))),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.5))
-                                .text_color(theme::ink_secondary())
-                                .child(SharedString::from(target)),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(10.5))
-                        .text_color(theme::ink_muted())
-                        .child(SharedString::from(format!("Binary: {exe_path}"))),
-                )
-                .into_any_element(),
-            div()
-                .py(theme::s(4.0))
-                .flex()
-                .flex_col()
-                .gap(theme::s(8.0))
+                .gap(theme::s(10.0))
                 .child(
                     div()
                         .flex()
@@ -1469,9 +1962,57 @@ fn render_updates_split_cards(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(theme::st(11.5))
-                                .text_color(status_color)
-                                .child(SharedString::from(status_text)),
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(12.0))
+                                .child(
+                                    div()
+                                        .w(theme::s(38.0))
+                                        .h(theme::s(38.0))
+                                        .flex_shrink_0()
+                                        .rounded(theme::s(9.0))
+                                        .bg(theme::accent())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icons::icon(icons::SRV_MARK, 22.0, rgb(0xFFFFFF))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(theme::s(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::s(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(theme::st(14.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::ink_bright())
+                                                        .child("SRV Desktop"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(theme::st(11.5))
+                                                        .text_color(theme::ink_muted())
+                                                        .child(SharedString::from(format!(
+                                                            "v{cur_ver} · {target}"
+                                                        ))),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(theme::st(11.5))
+                                                .text_color(status_color)
+                                                .child(SharedString::from(status_text)),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
@@ -1480,118 +2021,120 @@ fn render_updates_split_cards(
                                 .items_center()
                                 .gap(theme::s(6.0))
                                 .when(is_applied, |row| {
-                                    row.child(
-                                        div()
-                                            .id("settings-restart-update-btn")
-                                            .px(theme::s(12.0))
-                                            .py(theme::s(5.0))
-                                            .rounded(theme::s(6.0))
-                                            .bg(theme::btn_primary_bg())
-                                            .hover(|st| st.bg(theme::btn_primary_hover()))
-                                            .active(|s| s.opacity(0.75))
-                                            .text_size(theme::st(11.5))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme::btn_primary_fg())
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                cb_restart(SettingsAction::RestartForUpdate, w, cx);
-                                            })
-                                            .child("Restart to Apply"),
-                                    )
+                                    row.child(ui::push_button(
+                                        "settings-restart-update-btn",
+                                        "Restart to Apply",
+                                        ButtonStyle::Prominent,
+                                        false,
+                                        move |w, cx| {
+                                            cb_restart(SettingsAction::RestartForUpdate, w, cx);
+                                        },
+                                    ))
                                 })
                                 .when(is_busy, |row| {
-                                    row.child(small_btn(
+                                    row.child(ui::push_button(
                                         "settings-cancel-update-btn",
                                         "Cancel",
-                                        move |w, cx| cb_cancel(SettingsAction::CancelUpdate, w, cx),
+                                        ButtonStyle::Secondary,
+                                        false,
+                                        move |w, cx| {
+                                            cb_cancel(SettingsAction::CancelUpdate, w, cx);
+                                        },
                                     ))
                                 })
                                 .when(!is_busy, |row| {
-                                    row.child(
-                                        div()
-                                            .id("settings-check-update-btn")
-                                            .px(theme::s(12.0))
-                                            .py(theme::s(5.0))
-                                            .rounded(theme::s(6.0))
-                                            .bg(theme::bg_input())
-                                            .border_1()
-                                            .border_color(theme::border_strong())
-                                            .hover(|st| {
-                                                st.bg(theme::bg_input_hover())
-                                                    .text_color(theme::ink_bright())
-                                            })
-                                            .active(|s| s.opacity(0.75))
-                                            .text_size(theme::st(11.5))
-                                            .text_color(theme::ink_primary())
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                cb_check(SettingsAction::CheckForUpdates, w, cx);
-                                            })
-                                            .child("Check & Update"),
-                                    )
+                                    row.child(ui::push_button(
+                                        "settings-check-update-btn",
+                                        "Check for Updates",
+                                        ButtonStyle::Secondary,
+                                        false,
+                                        move |w, cx| {
+                                            cb_check(SettingsAction::CheckForUpdates, w, cx);
+                                        },
+                                    ))
                                 }),
                         ),
                 )
                 .when_some(dl_frac, |el, frac| {
                     el.child(
                         div()
-                            .h(theme::s(6.0))
+                            .h(theme::s(4.0))
                             .w_full()
-                            .rounded(theme::s(3.0))
-                            .bg(theme::bg_canvas())
+                            .rounded(theme::s(2.0))
+                            .bg(ui::recessed_control_bg())
                             .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(frac))
-                                    .rounded(theme::s(3.0))
+                                    .rounded(theme::s(2.0))
                                     .bg(theme::accent()),
                             ),
                     )
                 })
                 .into_any_element(),
-            toggle_row(
-                "Auto-update on startup",
-                "Checks for updates on launch and every 4 hours, installing safely in the background",
+            ui::toggle_row(
+                "Automatic Updates",
+                Some("Automatically check and install releases in the background"),
                 settings.auto_update,
+                false,
+                ui_state.anim_seq_for("Automatic Updates"),
+                settings.reduced_motion,
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::ToggleAutoUpdate, w, cx)
                 },
             ),
         ],
-    )
-    .into_any_element();
+    );
 
-    let right = section_block(
-        "Update Source & Manual Fallback",
-        "Choose Mirror vs GitHub priority, configure a custom release mirror, or copy the 1-line installer.",
+    // Technical mirror, binary path & manual curl command tucked cleanly inside progressive disclosure.
+    let advanced_card = ui::disclosure_card(
+        "disc-updates-adv",
+        "Advanced & Diagnostics",
+        "Release source, custom mirror, config file, and manual installer",
+        ui_state.updates_advanced_open,
+        {
+            let cb = on_action.clone();
+            move |w, cx| {
+                cb(
+                    SettingsAction::ToggleDisclosure(DisclosureSection::UpdatesAdvanced),
+                    w,
+                    cx,
+                )
+            }
+        },
         vec![
-            choice_row(
-                "Update Source Priority",
-                &settings.update_source,
-                &[
-                    ("Auto (Mirror + GitHub)", "auto"),
-                    ("Mirror First", "mirror"),
-                    ("GitHub Direct", "github"),
-                ],
+            ui::popup_row(
+                "popup-update-source",
+                "Update Source",
+                None,
+                label_for_option(UPDATE_SOURCES, &settings.update_source),
+                false,
                 {
                     let cb = on_action.clone();
-                    move |val, w, cx| cb(SettingsAction::SetUpdateSource(val), w, cx)
+                    let cur = settings.update_source.clone();
+                    let opts = static_pairs_owned(UPDATE_SOURCES);
+                    move |pos, w, cx| {
+                        let pick_cb = cb.clone();
+                        let menu_opts = make_popup_options(&opts, &cur, move |val, w, cx| {
+                            pick_cb(SettingsAction::SetUpdateSource(val), w, cx);
+                        });
+                        cb(SettingsAction::OpenPopup(pos, menu_opts), w, cx);
+                    }
                 },
             ),
             div()
-                .py(theme::s(4.0))
+                .px(theme::s(14.0))
+                .py(theme::s(10.0))
                 .flex()
                 .flex_col()
                 .gap(theme::s(6.0))
                 .child(
                     div()
-                        .text_size(theme::st(11.5))
-                        .text_color(theme::ink_secondary())
-                        .child("Custom Mirror URL (optional, e.g. https://mirror.example.com)"),
+                        .text_size(theme::st(13.0))
+                        .text_color(theme::ink_primary())
+                        .child("Custom Mirror URL"),
                 )
                 .child(
                     div()
@@ -1599,67 +2142,105 @@ fn render_updates_split_cards(
                         .items_center()
                         .gap(theme::s(8.0))
                         .child(div().flex_1().min_w_0().child(mirror_input.clone()))
-                        .child(small_btn("mirror-url-apply", "Save URL", move |w, cx| {
-                            cb_mirror_apply(SettingsAction::ApplyCustomReleaseUrl, w, cx);
-                        })),
+                        .child(ui::push_button(
+                            "mirror-url-apply",
+                            "Save",
+                            ButtonStyle::Secondary,
+                            false,
+                            move |w, cx| {
+                                cb_mirror_apply(SettingsAction::ApplyCustomReleaseUrl, w, cx);
+                            },
+                        )),
                 )
                 .into_any_element(),
+            info_action_row(
+                "settings-cfg-path",
+                "Configuration File",
+                config_display.to_string(),
+                "Copy Path",
+                move |w, cx| cb_copy_cfg(SettingsAction::CopyConfigPath, w, cx),
+            ),
+            info_action_row(
+                "settings-open-releases",
+                "Installed Binary",
+                exe_path,
+                "Releases",
+                move |w, cx| cb_open_rel(SettingsAction::OpenReleasesPage, w, cx),
+            ),
+            info_action_row(
+                "settings-copy-manual-cmd",
+                "Manual Update Command",
+                manual_cmd.to_string(),
+                "Copy",
+                move |w, cx| cb_copy_cmd(SettingsAction::CopyManualUpdateCmd, w, cx),
+            ),
+        ],
+    );
+
+    let reset_card = ui::inset_group(
+        None,
+        None,
+        vec![ui::form_row(
+            "Reset All Settings",
+            Some("Restore appearance, terminal, editor, and notification defaults"),
+            false,
+            ui::push_button(
+                "settings-reset-all-btn",
+                "Reset Defaults…",
+                ButtonStyle::Destructive,
+                false,
+                move |w, cx| cb_reset(SettingsAction::ResetDefaults, w, cx),
+            ),
+        )],
+    );
+
+    vec![software_update_card, advanced_card, reset_card]
+}
+
+fn info_action_row(
+    id: &'static str,
+    label: &'static str,
+    value: String,
+    btn_label: &'static str,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .px(theme::s(14.0))
+        .py(theme::s(10.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(theme::s(12.0))
+        .child(
             div()
-                .p(theme::s(10.0))
-                .rounded(theme::s(8.0))
-                .bg(theme::bg_canvas())
-                .border_1()
-                .border_color(theme::border_subtle())
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(theme::s(6.0))
+                .gap(theme::s(2.0))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(theme::s(8.0))
-                        .child(
-                            div()
-                                .text_size(theme::st(11.0))
-                                .text_color(theme::ink_secondary())
-                                .child("Manual 1-line update / installer fallback:"),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(theme::s(6.0))
-                                .child(small_btn(
-                                    "settings-copy-manual-cmd",
-                                    "Copy Command",
-                                    move |w, cx| {
-                                        cb_copy_cmd(SettingsAction::CopyManualUpdateCmd, w, cx)
-                                    },
-                                ))
-                                .child(small_btn(
-                                    "settings-open-releases",
-                                    "Open Releases",
-                                    move |w, cx| {
-                                        cb_open_rel(SettingsAction::OpenReleasesPage, w, cx)
-                                    },
-                                )),
-                        ),
+                        .text_size(theme::st(13.0))
+                        .text_color(theme::ink_primary())
+                        .child(label),
                 )
                 .child(
                     div()
+                        .truncate()
                         .font_family(theme::mono_font_family())
-                        .text_size(theme::st(10.5))
+                        .text_size(theme::st(11.0))
                         .text_color(theme::ink_muted())
-                        .child(SharedString::from(manual_cmd)),
-                )
-                .into_any_element(),
-        ],
-    )
-    .into_any_element();
-
-    (left, right)
+                        .child(SharedString::from(value)),
+                ),
+        )
+        .child(ui::push_button(
+            id,
+            btn_label,
+            ButtonStyle::Secondary,
+            false,
+            on_click,
+        ))
+        .into_any_element()
 }
 
 fn format_update_status_line(
@@ -1668,12 +2249,16 @@ fn format_update_status_line(
 ) -> (String, gpui::Rgba, Option<f32>) {
     match update_status {
         UpdateStatus::Idle => (
-            "Ready — checks Mirror & GitHub Releases with verified downloads".to_string(),
+            if updater::is_running_dev_build() {
+                "Local development build".to_string()
+            } else {
+                "Up to date — checks automatically".to_string()
+            },
             theme::ink_muted(),
             None,
         ),
         UpdateStatus::Checking => (
-            "Checking Mirror & GitHub Releases for latest version...".to_string(),
+            "Checking for updates…".to_string(),
             theme::ink_secondary(),
             None,
         ),
@@ -1702,7 +2287,7 @@ fn format_update_status_line(
         }
         UpdateStatus::Verifying { asset, version } => (
             format!(
-                "Verifying SHA-256 for {}...",
+                "Verifying {}…",
                 version.as_deref().unwrap_or(asset.as_str())
             ),
             theme::accent_link(),
@@ -1711,9 +2296,13 @@ fn format_update_status_line(
         UpdateStatus::UpToDate { latest } => {
             let ver_info = latest
                 .as_deref()
-                .map(|t| format!(" (installed v{cur_ver}, latest {t})"))
+                .map(|t| format!(" (v{cur_ver}, latest {t})"))
                 .unwrap_or_else(|| format!(" (v{cur_ver})"));
-            (format!("Up to date{ver_info}"), theme::ready(), None)
+            (
+                format!("SRV Desktop is up to date{ver_info}"),
+                theme::ready(),
+                None,
+            )
         }
         UpdateStatus::Applied {
             asset,
@@ -1724,7 +2313,7 @@ fn format_update_status_line(
             let ver = version.as_deref().unwrap_or(asset.as_str());
             let cli_note = if *cli_updated { " + CLI updated" } else { "" };
             (
-                format!("Updated to {ver}{cli_note} — restart to launch new build"),
+                format!("Updated to {ver}{cli_note} — restart to apply"),
                 theme::ready(),
                 Some(1.0),
             )
@@ -1742,916 +2331,381 @@ fn format_update_status_line(
     }
 }
 
-fn render_updates_section(
-    settings: &DesktopSettings,
-    update_status: &UpdateStatus,
-    mirror_input: &Entity<TextInput>,
+/// Iconic macOS System Settings 3-up Appearance Picker: Auto (split Light/Dark) | Light | Dark.
+fn render_primary_appearance_picker(
+    theme_pref: &str,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
-    let cur_ver = updater::app_version();
-    let target = updater::target_label();
-    let exe_path = updater::current_exe_display();
-    let manual_cmd = updater::manual_update_command();
-    let (status_text, status_color, dl_frac) = format_update_status_line(update_status, cur_ver);
+    let is_auto = theme::is_auto_theme_key(theme_pref);
+    let active_concrete = ThemeId::from_key(theme_pref);
+    let light_p = theme::palette_for(ThemeId::AppleLight);
+    let dark_p = theme::palette_for(ThemeId::AppleGlass);
 
-    let is_applied = matches!(update_status, UpdateStatus::Applied { .. });
-    let is_busy = update_status.is_busy();
-    let cb_check = on_action.clone();
-    let cb_cancel = on_action.clone();
-    let cb_restart = on_action.clone();
-    let cb_mirror_apply = on_action.clone();
-    let cb_copy_cmd = on_action.clone();
-    let cb_open_rel = on_action.clone();
+    let make_tile = |id: &'static str,
+                     key: &'static str,
+                     label: &'static str,
+                     tip: &'static str,
+                     selected: bool,
+                     preview: AnyElement| {
+        let cb = on_action.clone();
+        div()
+            .id(id)
+            .flex_1()
+            .min_w_0()
+            .rounded(theme::s(10.0))
+            .tab_index(0)
+            .focus(|s| s.shadow(ui::focus_ring_shadow()))
+            .cursor_pointer()
+            .active(|s| s.opacity(0.84))
+            .tooltip(tooltip::tip(tip, None))
+            .on_click(move |_, w, cx| {
+                cx.stop_propagation();
+                cb(SettingsAction::SetTheme(key.to_string()), w, cx);
+            })
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(theme::s(7.0))
+            .child(
+                div()
+                    .w_full()
+                    .h(theme::s(72.0))
+                    .rounded(theme::s(10.0))
+                    .overflow_hidden()
+                    .when(selected, |el| el.border_2().border_color(theme::accent()))
+                    .when(!selected, |el| {
+                        el.border_1()
+                            .border_color(theme::border_subtle())
+                            .hover(|s| s.border_color(theme::border_widget()))
+                    })
+                    .child(preview),
+            )
+            .child(
+                div()
+                    .text_size(theme::st(12.0))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected {
+                        theme::ink_bright()
+                    } else {
+                        theme::ink_secondary()
+                    })
+                    .child(label),
+            )
+    };
 
-    section_block(
-        "Updates & About",
-        "Fast verified update downloads with automatic mirror fallback.",
-        vec![
+    let auto_preview = div()
+        .size_full()
+        .flex()
+        .child(
             div()
-                .p(theme::s(10.0))
-                .rounded(theme::s(8.0))
-                .bg(theme::bg_canvas())
-                .border_1()
-                .border_color(theme::border_subtle())
+                .flex_1()
+                .h_full()
+                .bg(rgb(light_p.editor_bg))
+                .p(theme::s(7.0))
                 .flex()
                 .flex_col()
                 .gap(theme::s(5.0))
+                .child(traffic_dots())
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(theme::s(10.0))
-                        .child(
-                            div()
-                                .text_size(theme::st(12.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::ink_bright())
-                                .child(SharedString::from(format!("SRV Desktop v{cur_ver}"))),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.5))
-                                .text_color(theme::ink_secondary())
-                                .child(SharedString::from(target)),
-                        ),
+                        .w_full()
+                        .h(theme::s(16.0))
+                        .rounded(theme::s(4.0))
+                        .bg(rgb(light_p.surface))
+                        .shadow_sm(),
                 )
                 .child(
                     div()
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(10.5))
-                        .text_color(theme::ink_muted())
-                        .child(SharedString::from(format!("Binary: {exe_path}"))),
-                )
-                .into_any_element(),
-            toggle_row(
-                "Auto-update on startup",
-                "Checks for updates on launch and every 4 hours, installing safely in the background",
-                settings.auto_update,
-                {
-                    let cb = on_action.clone();
-                    move |w, cx| cb(SettingsAction::ToggleAutoUpdate, w, cx)
-                },
-            ),
-            choice_row(
-                "Update Source Priority",
-                &settings.update_source,
-                &[
-                    ("Auto (Mirror + GitHub)", "auto"),
-                    ("Mirror First", "mirror"),
-                    ("GitHub Direct", "github"),
-                ],
-                {
-                    let cb = on_action.clone();
-                    move |val, w, cx| cb(SettingsAction::SetUpdateSource(val), w, cx)
-                },
-            ),
+                        .w(theme::s(32.0))
+                        .h(theme::s(4.0))
+                        .rounded(theme::s(2.0))
+                        .bg(rgb(light_p.accent)),
+                ),
+        )
+        .child(
             div()
-                .py(theme::s(4.0))
+                .flex_1()
+                .h_full()
+                .bg(rgb(dark_p.editor_bg))
+                .p(theme::s(7.0))
                 .flex()
                 .flex_col()
-                .gap(theme::s(6.0))
+                .justify_center()
+                .gap(theme::s(5.0))
                 .child(
                     div()
-                        .text_size(theme::st(11.5))
-                        .text_color(theme::ink_secondary())
-                        .child("Custom Mirror URL (optional, e.g. https://mirror.example.com)"),
+                        .w_full()
+                        .h(theme::s(16.0))
+                        .rounded(theme::s(4.0))
+                        .bg(rgb(dark_p.surface)),
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(8.0))
-                        .child(div().flex_1().child(mirror_input.clone()))
-                        .child(small_btn("mirror-url-apply", "Save URL", move |w, cx| {
-                            cb_mirror_apply(SettingsAction::ApplyCustomReleaseUrl, w, cx);
-                        })),
-                )
-                .into_any_element(),
+                        .w(theme::s(36.0))
+                        .h(theme::s(4.0))
+                        .rounded(theme::s(2.0))
+                        .bg(rgb(dark_p.accent)),
+                ),
+        )
+        .into_any_element();
+
+    let single_preview = |p: &theme::ThemePalette| -> AnyElement {
+        div()
+            .size_full()
+            .bg(rgb(p.editor_bg))
+            .flex()
+            .child(
+                div()
+                    .w(theme::s(40.0))
+                    .h_full()
+                    .bg(rgb(p.chrome_bg))
+                    .p(theme::s(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(4.0))
+                    .child(traffic_dots())
+                    .child(
+                        div()
+                            .w(theme::s(24.0))
+                            .h(theme::s(4.0))
+                            .rounded(theme::s(2.0))
+                            .bg(rgb(p.list_active)),
+                    )
+                    .child(
+                        div()
+                            .w(theme::s(18.0))
+                            .h(theme::s(3.0))
+                            .rounded(theme::s(1.5))
+                            .bg(rgb(p.ink_muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .p(theme::s(7.0))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(theme::s(5.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(theme::s(16.0))
+                            .rounded(theme::s(4.0))
+                            .bg(rgb(p.surface))
+                            .px(theme::s(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .w(theme::s(34.0))
+                                    .h(theme::s(3.5))
+                                    .rounded(theme::s(2.0))
+                                    .bg(rgb(p.ink_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .w(theme::s(14.0))
+                                    .h(theme::s(6.0))
+                                    .rounded(theme::s(3.0))
+                                    .bg(rgb(p.accent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(theme::s(4.0))
+                            .child(
+                                div()
+                                    .w(theme::s(24.0))
+                                    .h(theme::s(3.0))
+                                    .rounded(theme::s(1.5))
+                                    .bg(rgb(p.syn_keyword)),
+                            )
+                            .child(
+                                div()
+                                    .w(theme::s(30.0))
+                                    .h(theme::s(3.0))
+                                    .rounded(theme::s(1.5))
+                                    .bg(rgb(p.syn_string)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .gap(theme::s(12.0))
+        .child(make_tile(
+            "theme-card-auto",
+            theme::AUTO_THEME_KEY,
+            "Auto",
+            "Automatically match your system Light or Dark appearance",
+            is_auto,
+            auto_preview,
+        ))
+        .child(make_tile(
+            "theme-card-apple-light",
+            "apple-light",
+            "Light",
+            "Always use Apple Light appearance",
+            !is_auto && active_concrete == ThemeId::AppleLight,
+            single_preview(light_p),
+        ))
+        .child(make_tile(
+            "theme-card-apple-glass",
+            "apple-glass",
+            "Dark",
+            "Always use Apple Dark appearance",
+            !is_auto && active_concrete == ThemeId::AppleGlass,
+            single_preview(dark_p),
+        ))
+        .into_any_element()
+}
+
+fn traffic_dots() -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::s(2.5))
+        .child(div().w(theme::s(4.5)).h(theme::s(4.5)).rounded(theme::s(2.5)).bg(rgb(0xFF5F57)))
+        .child(div().w(theme::s(4.5)).h(theme::s(4.5)).rounded(theme::s(2.5)).bg(rgb(0xFEBC2E)))
+        .child(div().w(theme::s(4.5)).h(theme::s(4.5)).rounded(theme::s(2.5)).bg(rgb(0x28C840)))
+}
+
+fn short_theme_label(id: ThemeId) -> &'static str {
+    match id {
+        ThemeId::AppleGlass => "Apple Dark",
+        ThemeId::AppleLight => "Apple Light",
+        ThemeId::WarmObsidian => "Warm Obsidian",
+        ThemeId::DarkModern => "Dark Modern",
+        ThemeId::DeusEx => "Deus Ex",
+        ThemeId::FalloutNewVegas => "Fallout",
+        ThemeId::KatanaZero => "Katana ZERO",
+        ThemeId::BlackMesa => "Black Mesa",
+    }
+}
+
+fn render_custom_theme_grid(
+    theme_pref: &str,
+    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> AnyElement {
+    const CUSTOM_ROWS: &[&[ThemeId]] = &[
+        &[ThemeId::WarmObsidian, ThemeId::DarkModern, ThemeId::DeusEx],
+        &[
+            ThemeId::FalloutNewVegas,
+            ThemeId::KatanaZero,
+            ThemeId::BlackMesa,
+        ],
+    ];
+    let is_auto = theme::is_auto_theme_key(theme_pref);
+    let active = ThemeId::from_key(theme_pref);
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(theme::s(8.0))
+        .children(CUSTOM_ROWS.iter().map(|group| {
             div()
-                .py(theme::s(6.0))
+                .w_full()
                 .flex()
-                .flex_col()
                 .gap(theme::s(8.0))
-                .child(
+                .children(group.iter().map(|&tid| {
+                    let meta = tid.meta();
+                    let is_sel = !is_auto && meta.id == active;
+                    let p = theme::palette_for(meta.id);
+                    let cb = on_action.clone();
+                    let key = meta.key.to_string();
+
                     div()
+                        .id(SharedString::from(format!("theme-card-{}", meta.key)))
+                        .flex_1()
+                        .min_w_0()
+                        .h(theme::s(52.0))
+                        .rounded(theme::s(8.0))
+                        .overflow_hidden()
+                        .bg(rgb(p.editor_bg))
+                        .when(is_sel, |el| el.border_2().border_color(theme::accent()))
+                        .when(!is_sel, |el| {
+                            el.border_1()
+                                .border_color(theme::border_subtle())
+                                .hover(|s| s.border_color(theme::border_widget()))
+                        })
+                        .tab_index(0)
+                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                        .active(|s| s.opacity(0.84))
+                        .tooltip(tooltip::tip(
+                            format!("{} — {}", meta.name, meta.subtitle),
+                            None,
+                        ))
+                        .cursor_pointer()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(theme::s(12.0))
+                        .flex_col()
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            cb(SettingsAction::SetTheme(key.clone()), w, cx);
+                        })
                         .child(
                             div()
                                 .flex_1()
-                                .text_size(theme::st(11.5))
-                                .text_color(status_color)
-                                .child(SharedString::from(status_text)),
-                        )
-                        .child(
-                            div()
+                                .min_h_0()
+                                .w_full()
+                                .px(theme::s(8.0))
                                 .flex()
                                 .items_center()
-                                .gap(theme::s(6.0))
-                                .when(is_applied, |row| {
-                                    row.child(
-                                        div()
-                                            .id("settings-restart-update-btn")
-                                            .px(theme::s(12.0))
-                                            .py(theme::s(5.0))
-                                            .rounded(theme::s(6.0))
-                                            .bg(theme::btn_primary_bg())
-                                            .hover(|st| st.bg(theme::btn_primary_hover()))
-                                            .active(|s| s.opacity(0.75))
-                                            .text_size(theme::st(11.5))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme::btn_primary_fg())
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                cb_restart(SettingsAction::RestartForUpdate, w, cx);
-                                            })
-                                            .child("Restart to Apply"),
-                                    )
-                                })
-                                .when(is_busy, |row| {
-                                    row.child(small_btn(
-                                        "settings-cancel-update-btn",
-                                        "Cancel",
-                                        move |w, cx| cb_cancel(SettingsAction::CancelUpdate, w, cx),
-                                    ))
-                                })
-                                .when(!is_busy, |row| {
-                                    row.child(
-                                        div()
-                                            .id("settings-check-update-btn")
-                                            .px(theme::s(12.0))
-                                            .py(theme::s(5.0))
-                                            .rounded(theme::s(6.0))
-                                            .bg(theme::bg_input())
-                                            .border_1()
-                                            .border_color(theme::border_strong())
-                                            .hover(|st| st.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
-                                            .active(|s| s.opacity(0.75))
-                                            .text_size(theme::st(11.5))
-                                            .text_color(theme::ink_primary())
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                cb_check(SettingsAction::CheckForUpdates, w, cx);
-                                            })
-                                            .child("Check & Update"),
-                                    )
-                                }),
-                        ),
-                )
-                .when_some(dl_frac, |el, frac| {
-                    el.child(
-                        div()
-                            .h(theme::s(6.0))
-                            .w_full()
-                            .rounded(theme::s(3.0))
-                            .bg(theme::bg_canvas())
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(frac))
-                                    .rounded(theme::s(3.0))
-                                    .bg(theme::accent()),
-                            ),
-                    )
-                })
-                // Manual update fallback bar (always visible so users know how to update manually)
-                .child(
-                    div()
-                        .p(theme::s(10.0))
-                        .rounded(theme::s(8.0))
-                        .bg(theme::bg_canvas())
-                        .border_1()
-                        .border_color(theme::border_subtle())
-                        .flex()
-                        .flex_col()
-                        .gap(theme::s(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(theme::s(8.0))
+                                .gap(theme::s(5.0))
                                 .child(
                                     div()
-                                        .text_size(theme::st(11.0))
-                                        .text_color(theme::ink_secondary())
-                                        .child("Manual 1-line update / installer fallback:"),
+                                        .w(theme::s(18.0))
+                                        .h(theme::s(3.5))
+                                        .rounded(theme::s(2.0))
+                                        .bg(rgb(p.accent)),
                                 )
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(theme::s(6.0))
-                                        .child(small_btn(
-                                            "settings-copy-manual-cmd",
-                                            "Copy Command",
-                                            move |w, cx| {
-                                                cb_copy_cmd(SettingsAction::CopyManualUpdateCmd, w, cx)
-                                            },
-                                        ))
-                                        .child(small_btn(
-                                            "settings-open-releases",
-                                            "Open Releases",
-                                            move |w, cx| {
-                                                cb_open_rel(SettingsAction::OpenReleasesPage, w, cx)
-                                            },
-                                        )),
+                                        .w(theme::s(22.0))
+                                        .h(theme::s(3.0))
+                                        .rounded(theme::s(1.5))
+                                        .bg(rgb(p.syn_keyword)),
+                                )
+                                .child(
+                                    div()
+                                        .w(theme::s(26.0))
+                                        .h(theme::s(3.0))
+                                        .rounded(theme::s(1.5))
+                                        .bg(rgb(p.syn_string)),
                                 ),
                         )
                         .child(
                             div()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.5))
-                                .text_color(theme::ink_muted())
-                                .child(SharedString::from(manual_cmd)),
-                        ),
-                )
-                .into_any_element(),
-        ],
-    )
-    .into_any_element()
-}
-
-fn small_btn(
-    id: impl Into<SharedString>,
-    label: &'static str,
-    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    small_btn_opt(id, label, false, on_click)
-}
-
-fn small_btn_opt(
-    id: impl Into<SharedString>,
-    label: &'static str,
-    disabled: bool,
-    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .px(theme::s(10.0))
-        .py(theme::s(4.5))
-        .rounded(theme::s(6.0))
-        .bg(theme::bg_input())
-        .border_1()
-        .border_color(theme::border_strong())
-        .when(disabled, |el| el.opacity(0.42))
-        .when(!disabled, |el| {
-            el.hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
-                .active(|s| s.opacity(0.75))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                    cx.stop_propagation();
-                    on_click(w, cx);
-                })
-        })
-        .text_size(theme::st(11.0))
-        .text_color(theme::ink_primary())
-        .child(label)
-}
-
-fn render_theme_grid(
-    active: ThemeId,
-    on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
-) -> AnyElement {
-    let mut rows = Vec::new();
-    for group in ALL_THEMES.chunks(3) {
-        let mut row = div().w_full().flex().gap(theme::s(10.0));
-        for meta in group {
-            let is_sel = meta.id == active;
-            let p = theme::palette_for(meta.id);
-            let cb = on_action.clone();
-            let key = meta.key.to_string();
-
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("theme-card-{}", meta.key)))
-                    .flex_1()
-                    .p(theme::s(10.0))
-                    .rounded(theme::s(9.0))
-                    .bg(if is_sel {
-                        theme::bg_elevated()
-                    } else {
-                        theme::bg_canvas()
-                    })
-                    .border_1()
-                    .border_color(if is_sel {
-                        theme::accent()
-                    } else {
-                        theme::border_subtle()
-                    })
-                    .hover(|s| {
-                        s.border_color(if is_sel {
-                            theme::accent()
-                        } else {
-                            theme::border_widget()
-                        })
-                        .bg(theme::bg_elevated())
-                    })
-                    .active(|s| s.opacity(0.85))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .gap(theme::s(8.0))
-                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                        cx.stop_propagation();
-                        cb(SettingsAction::SetTheme(key.clone()), w, cx);
-                    })
-                    // Mini live-colored workbench thumbnail preview
-                    .child(
-                        div()
-                            .h(theme::s(38.0))
-                            .w_full()
-                            .rounded(theme::s(6.0))
-                            .bg(rgb(p.editor_bg))
-                            .border_1()
-                            .border_color(rgb(p.border_strong))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            // Mini title bar
-                            .child(
-                                div()
-                                    .h(theme::s(9.0))
-                                    .w_full()
-                                    .px(theme::s(6.0))
-                                    .bg(rgb(p.chrome_bg))
-                                    .border_b_1()
-                                    .border_color(rgb(p.border_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child({
-                                        #[cfg(target_os = "macos")]
-                                        {
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(theme::s(3.0))
-                                                .child(div().w(theme::s(4.0)).h(theme::s(4.0)).rounded(theme::s(2.0)).bg(rgb(p.danger)))
-                                                .child(div().w(theme::s(4.0)).h(theme::s(4.0)).rounded(theme::s(2.0)).bg(rgb(p.waiting)))
-                                                .child(div().w(theme::s(4.0)).h(theme::s(4.0)).rounded(theme::s(2.0)).bg(rgb(p.ready)))
-                                        }
-                                        #[cfg(not(target_os = "macos"))]
-                                        {
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(theme::s(3.0))
-                                                .child(div().w(theme::s(4.5)).h(theme::s(4.5)).rounded(theme::s(1.5)).bg(rgb(p.accent)))
-                                                .child(div().w(theme::s(18.0)).h(theme::s(3.0)).rounded(theme::s(1.5)).bg(rgb(p.ink_muted)))
-                                        }
-                                    })
-                                    .child(div().w(theme::s(36.0)).h(theme::s(4.0)).rounded(theme::s(2.0)).bg(rgb(p.surface))),
-                            )
-                            // Mini body: activity bar + sidebar + code lines
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .w_full()
-                                    .flex()
-                                    .child(
-                                        div()
-                                            .w(theme::s(10.0))
-                                            .h_full()
-                                            .bg(rgb(p.chrome_bg))
-                                            .border_r_1()
-                                            .border_color(rgb(p.border_subtle))
-                                            .pt(theme::s(4.0))
-                                            .child(div().w(theme::s(2.0)).h(theme::s(8.0)).bg(rgb(p.accent))),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(theme::s(44.0))
-                                            .h_full()
-                                            .bg(rgb(p.chrome_bg))
-                                            .border_r_1()
-                                            .border_color(rgb(p.border_subtle))
-                                            .p(theme::s(4.0))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(theme::s(3.0))
-                                            .child(div().w(theme::s(24.0)).h(theme::s(3.0)).rounded(theme::s(2.0)).bg(rgb(p.folder)))
-                                            .child(div().w(theme::s(30.0)).h(theme::s(3.0)).rounded(theme::s(2.0)).bg(rgb(p.list_active)))
-                                            .child(div().w(theme::s(20.0)).h(theme::s(3.0)).rounded(theme::s(2.0)).bg(rgb(p.ink_muted))),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .h_full()
-                                            .p(theme::s(5.0))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(theme::s(3.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(theme::s(4.0))
-                                                    .child(div().w(theme::s(22.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.syn_keyword)))
-                                                    .child(div().w(theme::s(34.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.syn_type))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(theme::s(4.0))
-                                                    .child(div().w(theme::s(18.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.syn_func)))
-                                                    .child(div().w(theme::s(40.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.syn_string))),
-                                            )
-                                            .child(div().w(theme::s(28.0)).h(theme::s(3.5)).rounded(theme::s(2.0)).bg(rgb(p.accent))),
-                                    ),
-                            ),
-                    )
-                    // Theme name + subtitle + color swatches
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(theme::s(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(theme::s(1.5))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(theme::s(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(theme::st(12.5))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(if is_sel {
-                                                        theme::ink_bright()
-                                                    } else {
-                                                        theme::ink_primary()
-                                                    })
-                                                    .child(meta.name),
-                                            )
-                                            .when(is_sel, |el| {
-                                                el.child(
-                                                    div()
-                                                        .px(theme::s(5.0))
-                                                        .py(theme::s(1.0))
-                                                        .rounded(theme::s(4.0))
-                                                        .bg(theme::accent())
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(theme::s(3.0))
-                                                        .child(icons::icon(
-                                                            icons::CHECK,
-                                                            10.0,
-                                                            theme::accent_fg(),
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .text_size(theme::st(10.0))
-                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                .text_color(theme::accent_fg())
-                                                                .child("ACTIVE"),
-                                                        ),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme::st(10.5))
-                                            .text_color(theme::ink_muted())
-                                            .child(meta.subtitle),
-                                    ),
-                            )
-                            // 4 palette dots
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme::s(3.0))
-                                    .child(swatch_dot(p.editor_bg, p.border_widget))
-                                    .child(swatch_dot(p.accent, p.border_widget))
-                                    .child(swatch_dot(p.accent_link, p.border_widget))
-                                    .child(swatch_dot(p.ready, p.border_widget)),
-                            ),
-                    ),
-            );
-        }
-        rows.push(row);
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(theme::s(10.0))
-        .children(rows)
-        .into_any_element()
-}
-
-fn swatch_dot(hex: u32, border: u32) -> impl IntoElement {
-    div()
-        .w(theme::s(11.0))
-        .h(theme::s(11.0))
-        .rounded(theme::s(6.0))
-        .bg(rgb(hex))
-        .border_1()
-        .border_color(rgb(border))
-}
-
-fn two_col_row(left: AnyElement, right: AnyElement) -> AnyElement {
-    div()
-        .w_full()
-        .flex()
-        .items_start()
-        .gap(theme::s(16.0))
-        .child(div().flex_1().min_w_0().child(left))
-        .child(div().flex_1().min_w_0().child(right))
-        .into_any_element()
-}
-
-fn section_block(
-    title: &'static str,
-    desc: &'static str,
-    rows: Vec<AnyElement>,
-) -> impl IntoElement {
-    div()
-        .w_full()
-        .min_w_0()
-        .p(theme::s(13.0))
-        .rounded(theme::s(9.0))
-        .bg(theme::bg_rail())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .flex()
-        .flex_col()
-        .gap(theme::s(9.0))
-        .child(
-            div()
-                .pb(theme::s(6.0))
-                .border_b_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .flex_col()
-                .gap(theme::s(2.0))
-                .child(
-                    div()
-                        .text_size(theme::st(13.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::ink_bright())
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(theme::st(11.0))
-                        .text_color(theme::ink_muted())
-                        .child(desc),
-                ),
-        )
-        .children(rows)
-}
-
-fn stepper_row(
-    label: &'static str,
-    sub: &'static str,
-    value: String,
-    on_minus: impl Fn(&mut Window, &mut gpui::App) + 'static,
-    on_plus: impl Fn(&mut Window, &mut gpui::App) + 'static,
-    on_reset: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
-) -> AnyElement {
-    stepper_row_opt(label, sub, value, false, on_minus, on_plus, on_reset)
-}
-
-fn stepper_row_opt(
-    label: &'static str,
-    sub: &'static str,
-    value: String,
-    disabled: bool,
-    on_minus: impl Fn(&mut Window, &mut gpui::App) + 'static,
-    on_plus: impl Fn(&mut Window, &mut gpui::App) + 'static,
-    on_reset: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
-) -> AnyElement {
-    div()
-        .py(theme::s(4.0))
-        .when(disabled, |el| el.opacity(0.42))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(theme::s(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(theme::s(2.0))
-                .child(
-                    div()
-                        .text_size(theme::st(12.5))
-                        .text_color(theme::ink_primary())
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(theme::st(11.0))
-                        .text_color(theme::ink_muted())
-                        .child(sub),
-                ),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(theme::s(6.0))
-                .child(step_btn(label, "−", disabled, on_minus))
-                .child(
-                    div()
-                        .min_w(theme::s(68.0))
-                        .px(theme::s(8.0))
-                        .py(theme::s(4.0))
-                        .rounded(theme::s(6.0))
-                        .bg(theme::bg_canvas())
-                        .border_1()
-                        .border_color(theme::border_subtle())
-                        .flex()
-                        .justify_center()
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(11.5))
-                        .text_color(theme::ink_bright())
-                        .child(SharedString::from(value)),
-                )
-                .child(step_btn(label, "+", disabled, on_plus))
-                .when_some(on_reset, |row, cb| {
-                    row.child(step_btn(label, "Reset", disabled, move |w, cx| cb(w, cx)))
-                }),
-        )
-        .into_any_element()
-}
-
-fn step_btn(
-    scope: &'static str,
-    label: &'static str,
-    disabled: bool,
-    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(SharedString::from(format!("step-{scope}-{label}")))
-        .px(theme::s(10.0))
-        .py(theme::s(4.0))
-        .rounded(theme::s(6.0))
-        .bg(theme::bg_input())
-        .border_1()
-        .border_color(theme::border_strong())
-        .when(!disabled, |el| {
-            el.hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
-                .active(|s| s.opacity(0.75))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                    cx.stop_propagation();
-                    on_click(w, cx);
-                })
-        })
-        .text_size(theme::st(11.5))
-        .text_color(theme::ink_primary())
-        .child(label)
-}
-
-fn choice_row(
-    label: &'static str,
-    current: &str,
-    options: &[(&'static str, &'static str)],
-    on_pick: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
-) -> AnyElement {
-    choice_row_opt(label, current, options, false, on_pick)
-}
-
-fn choice_row_opt(
-    label: &'static str,
-    current: &str,
-    options: &[(&'static str, &'static str)],
-    disabled: bool,
-    on_pick: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
-) -> AnyElement {
-    let owned: Vec<(String, String)> = options
-        .iter()
-        .map(|(t, v)| ((*v).to_string(), (*t).to_string()))
-        .collect();
-    choice_row_owned_opt(label, current, &owned, disabled, on_pick)
-}
-
-fn choice_row_owned(
-    label: &'static str,
-    current: &str,
-    options: &[(String, String)],
-    on_pick: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
-) -> AnyElement {
-    choice_row_owned_opt(label, current, options, false, on_pick)
-}
-
-fn choice_row_owned_opt(
-    label: &'static str,
-    current: &str,
-    options: &[(String, String)],
-    disabled: bool,
-    on_pick: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
-) -> AnyElement {
-    let cur = current.to_string();
-    div()
-        .py(theme::s(4.0))
-        .when(disabled, |el| el.opacity(0.42))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(theme::s(12.0))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(theme::st(12.5))
-                .text_color(theme::ink_primary())
-                .child(label),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap(theme::s(5.0))
-                .children(options.iter().map(|(val, title)| {
-                    let active = cur == *val;
-                    let cb = on_pick.clone();
-                    let val_s = val.clone();
-                    div()
-                        .id(SharedString::from(format!("choice-{label}-{val}")))
-                        .px(theme::s(10.0))
-                        .py(theme::s(4.0))
-                        .rounded(theme::s(6.0))
-                        .bg(if active {
-                            theme::bg_list_active()
-                        } else {
-                            theme::bg_input()
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            theme::accent()
-                        } else {
-                            theme::border_strong()
-                        })
-                        .when(!disabled, |el| {
-                            el.hover(move |s| {
-                                if active {
-                                    s.bg(theme::bg_list_active())
-                                } else {
-                                    s.bg(theme::bg_input_hover())
-                                }
-                            })
-                            .active(|s| s.opacity(0.75))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cx.stop_propagation();
-                                cb(val_s.clone(), w, cx);
-                            })
-                        })
-                        .text_size(theme::st(11.5))
-                        .text_color(if active {
-                            theme::ink_bright()
-                        } else {
-                            theme::ink_primary()
-                        })
-                        .child(SharedString::from(title.clone()))
-                })),
-        )
-        .into_any_element()
-}
-
-fn toggle_row(
-    label: &'static str,
-    sub: &'static str,
-    enabled: bool,
-    on_toggle: impl Fn(&mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    toggle_row_opt(label, sub, enabled, false, on_toggle)
-}
-
-fn toggle_row_opt(
-    label: &'static str,
-    sub: &'static str,
-    enabled: bool,
-    disabled: bool,
-    on_toggle: impl Fn(&mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .py(theme::s(4.0))
-        .when(disabled, |el| el.opacity(0.42))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(theme::s(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(theme::s(2.0))
-                .child(
-                    div()
-                        .text_size(theme::st(12.5))
-                        .text_color(theme::ink_primary())
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(theme::st(11.0))
-                        .text_color(theme::ink_muted())
-                        .child(sub),
-                ),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("toggle-{label}")))
-                .flex_shrink_0()
-                .w(theme::s(38.0))
-                .h(theme::s(22.0))
-                .px(theme::s(3.0))
-                .rounded(theme::s(11.0))
-                .bg(if enabled {
-                    theme::btn_primary_bg()
-                } else {
-                    theme::bg_input()
-                })
-                .border_1()
-                .border_color(if enabled {
-                    theme::accent()
-                } else {
-                    theme::border_strong()
-                })
-                .flex()
-                .items_center()
-                .when(enabled, |el| el.justify_end())
-                .when(!enabled, |el| el.justify_start())
-                .when(!disabled, |el| {
-                    el.hover(move |s| {
-                        if enabled {
-                            s.bg(theme::btn_primary_hover())
-                        } else {
-                            s.bg(theme::bg_input_hover())
-                        }
-                    })
-                    .active(|s| s.opacity(0.8))
-                    .tooltip(tooltip::tip(
-                        if enabled {
-                            "On — click to turn off"
-                        } else {
-                            "Off — click to turn on"
-                        },
-                        None,
-                    ))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                        cx.stop_propagation();
-                        on_toggle(w, cx);
-                    })
-                })
-                .child(
-                    div()
-                        .w(theme::s(14.0))
-                        .h(theme::s(14.0))
-                        .rounded(theme::s(7.0))
-                        .bg(if enabled {
-                            theme::btn_primary_fg()
-                        } else {
-                            theme::ink_secondary()
-                        })
-                        .shadow_sm(),
-                ),
-        )
+                                .h(theme::s(22.0))
+                                .px(theme::s(8.0))
+                                .bg(rgb(p.chrome_bg))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(theme::st(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.ink_bright))
+                                        .child(short_theme_label(tid)),
+                                )
+                                .when(is_sel, |el| {
+                                    el.child(icons::icon(icons::CHECK, 10.0, rgb(p.accent_link)))
+                                }),
+                        )
+                }))
+        }))
         .into_any_element()
 }

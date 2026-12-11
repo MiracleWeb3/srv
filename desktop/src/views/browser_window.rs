@@ -15,6 +15,7 @@ use crate::icons;
 use crate::theme;
 use crate::views::text_input::TextInput;
 use crate::views::tooltip;
+use crate::views::ui;
 
 pub struct BrowserWindow {
     pub server_host: String,
@@ -117,8 +118,14 @@ impl BrowserWindow {
         client: NodeClient,
         rt: tokio::runtime::Handle,
         initial_url: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe_window_activation(window, |_, window, cx| {
+            window.set_background_appearance(theme::preferred_window_background());
+            cx.notify();
+        })
+        .detach();
         let init_w = 1360;
         let init_h = 820;
         let (out_tx, mut ev_rx) =
@@ -355,6 +362,17 @@ impl BrowserWindow {
         }
     }
 
+    /// Closes the active browser tab when more than one tab is open; returns `false`
+    /// when on the final tab (or disconnected) so the caller can close the window instead.
+    pub(crate) fn try_close_active_tab(&mut self) -> bool {
+        if can_close_browser_tab(self.tabs.len(), &self.active_tab_id) {
+            self.send_json(json!({ "type": "tab_close", "tab_id": self.active_tab_id }));
+            true
+        } else {
+            false
+        }
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.url_input.read(cx).focus_handle(cx).is_focused(window) {
             return;
@@ -495,18 +513,27 @@ impl Focusable for BrowserWindow {
 }
 
 impl Render for BrowserWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.maybe_sync_viewport_size();
         let bounds_ref = self.canvas_bounds.clone();
         let ui_font = theme::ui_font_family();
+        let is_macos_chrome = cfg!(target_os = "macos") && !window.is_fullscreen();
+        let window_active = window.is_window_active();
 
         let tab_bar = div()
-            .h(theme::s(34.0))
+            .id("bw-titlebar")
+            .h(theme::s(if cfg!(target_os = "macos") { 38.0 } else { 34.0 }))
             .w_full()
-            .px(theme::s(8.0))
+            .pl(if is_macos_chrome {
+                px(78.0)
+            } else {
+                theme::s(8.0)
+            })
+            .pr(theme::s(8.0))
             .bg(theme::bg_rail())
             .border_b_1()
             .border_color(theme::border_subtle())
+            .when(!window_active, |el| el.opacity(0.62))
             .flex()
             .items_center()
             .gap(theme::s(4.0))
@@ -577,13 +604,11 @@ impl Render for BrowserWindow {
                             .flex()
                             .items_center()
                             .gap(theme::s(6.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |bw, _, window, _| {
-                                    bw.send_json(json!({ "type": "tab_select", "tab_id": tid_sel }));
-                                    bw.focus_handle.focus(window);
-                                }),
-                            )
+                            .on_click(cx.listener(move |bw, _, window, cx| {
+                                cx.stop_propagation();
+                                bw.send_json(json!({ "type": "tab_select", "tab_id": tid_sel }));
+                                bw.focus_handle.focus(window);
+                            }))
                             .child(
                                 div()
                                     .flex_1()
@@ -601,24 +626,24 @@ impl Render for BrowserWindow {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("bw-tab-x-{idx}")))
-                                    .w(theme::s(16.0))
-                                    .h(theme::s(16.0))
+                                    .w(theme::s(22.0))
+                                    .h(theme::s(22.0))
                                     .rounded(theme::s(4.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(theme::bg_input()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |bw, _, _, cx| {
-                                            cx.stop_propagation();
-                                            bw.send_json(
-                                                json!({ "type": "tab_close", "tab_id": tid_cls }),
-                                            );
-                                        }),
-                                    )
-                                    .child(icons::icon(icons::CLOSE, 10.5, theme::ink_muted())),
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |bw, _, _, cx| {
+                                        cx.stop_propagation();
+                                        bw.send_json(
+                                            json!({ "type": "tab_close", "tab_id": tid_cls }),
+                                        );
+                                    }))
+                                    .child(icons::icon(icons::CLOSE, 11.0, theme::ink_muted())),
                             )
                     }))
                     .child(
@@ -631,16 +656,32 @@ impl Render for BrowserWindow {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .tab_index(0)
+                            .focus(|s| s.shadow(ui::focus_ring_shadow()))
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_elevated()))
                             .tooltip(tooltip::tip("New Tab", Some("Ctrl+T")))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|bw, _, _, _| {
-                                    bw.send_json(json!({ "type": "tab_new" }));
-                                }),
-                            )
+                            .on_click(cx.listener(|bw, _, _, cx| {
+                                cx.stop_propagation();
+                                bw.send_json(json!({ "type": "tab_new" }));
+                            }))
                             .child(icons::icon(icons::ADD, 13.0, theme::ink_primary())),
+                    )
+                    // Empty trailing titlebar drag / double-click zoom spacer (never intercepts tab clicks).
+                    .child(
+                        div()
+                            .id("bw-titlebar-drag-spacer")
+                            .flex_1()
+                            .min_w(theme::s(24.0))
+                            .h_full()
+                            .when(cfg!(target_os = "macos"), |el| {
+                                el.window_control_area(gpui::WindowControlArea::Drag)
+                                    .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                        if ev.click_count == 2 {
+                                            window.titlebar_double_click();
+                                        }
+                                    })
+                            }),
                     ),
             )
             .child(
@@ -698,13 +739,15 @@ impl Render for BrowserWindow {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .tab_index(0)
+                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::bg_elevated()))
                     .tooltip(tooltip::tip("Back", None))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|bw, _, _, _| bw.send_json(json!({ "type": "back" }))),
-                    )
+                    .on_click(cx.listener(|bw, _, _, cx| {
+                        cx.stop_propagation();
+                        bw.send_json(json!({ "type": "back" }));
+                    }))
                     .child(icons::icon(icons::ARROW_LEFT, 13.5, theme::ink_primary())),
             )
             .child(
@@ -716,13 +759,15 @@ impl Render for BrowserWindow {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .tab_index(0)
+                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::bg_elevated()))
                     .tooltip(tooltip::tip("Forward", None))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|bw, _, _, _| bw.send_json(json!({ "type": "forward" }))),
-                    )
+                    .on_click(cx.listener(|bw, _, _, cx| {
+                        cx.stop_propagation();
+                        bw.send_json(json!({ "type": "forward" }));
+                    }))
                     .child(icons::icon(icons::ARROW_RIGHT, 13.5, theme::ink_primary())),
             )
             .child(
@@ -734,13 +779,15 @@ impl Render for BrowserWindow {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .tab_index(0)
+                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::bg_elevated()))
                     .tooltip(tooltip::tip("Reload", Some("Ctrl+R")))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|bw, _, _, _| bw.send_json(json!({ "type": "reload" }))),
-                    )
+                    .on_click(cx.listener(|bw, _, _, cx| {
+                        cx.stop_propagation();
+                        bw.send_json(json!({ "type": "reload" }));
+                    }))
                     .child(icons::icon(icons::REFRESH, 13.0, theme::ink_primary())),
             )
             .child(
@@ -936,6 +983,10 @@ impl Render for BrowserWindow {
     }
 }
 
+fn can_close_browser_tab(tab_count: usize, active_tab_id: &str) -> bool {
+    tab_count > 1 && !active_tab_id.trim().is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,5 +1000,13 @@ mod tests {
         assert!((top_left.0 - 0.0).abs() < 0.5 && (top_left.1 - 0.0).abs() < 0.5);
         let center = map_point_to_cdp(point(px(810.0), px(420.0)), bounds, 1200, 800).unwrap();
         assert!((center.0 - 600.0).abs() < 0.5 && (center.1 - 400.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn close_tab_action_closes_tab_only_when_multiple_tabs_open() {
+        assert!(!can_close_browser_tab(0, ""));
+        assert!(!can_close_browser_tab(1, "tab-1"));
+        assert!(!can_close_browser_tab(2, "   "));
+        assert!(can_close_browser_tab(2, "tab-2"));
     }
 }

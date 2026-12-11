@@ -120,6 +120,8 @@ function renderFleetSidebar() {
   const items = [head];
 
   const makeServerBtn = (host, label, badge, dotCls, isSSHOnly) => {
+    const row = el('div', { className: 'sb-server-row' });
+    if (activeServer === host) row.setAttribute('data-current', 'true');
     const btn = button('', () => switchServer(host));
     btn.className = 'sb-server-btn';
     btn.setAttribute('aria-current', String(activeServer === host));
@@ -127,12 +129,15 @@ function renderFleetSidebar() {
     const name = el('span', { className: 'sb-server-name', text: label });
     const right = el('span', { className: 'sb-server-meta', text: badge });
     btn.append(dot, name, right);
+    row.append(btn);
     if (isSSHOnly) {
-      const setupBtn = el('span', { className: 'sb-item-act', text: '↗', title: 'Set up HTTPS node (Smart Onboarding)' });
-      setupBtn.onclick = e => { e.stopPropagation(); openAddServerModal(host, host); };
-      btn.append(setupBtn);
+      const setupBtn = button('↗', () => openAddServerModal(host, host));
+      setupBtn.className = 'sb-item-act';
+      setupBtn.title = 'Set up HTTPS node (Smart Onboarding)';
+      setupBtn.setAttribute('aria-label', 'Set up HTTPS node for ' + label);
+      row.append(setupBtn);
     }
-    return btn;
+    return row;
   };
 
   for (const s of panelServers) {
@@ -173,6 +178,7 @@ async function switchServer(host) {
     const owner = isOwner();
     $('nav-access').hidden = !owner && !panelMode;
     $('access-toggle').hidden = !owner && !panelMode;
+    if ($('tab-access')) $('tab-access').hidden = !owner && !panelMode;
     awaitingSession = false;
     await refresh();
     if (owner) fetchGrants(true).catch(() => {});
@@ -190,6 +196,22 @@ async function switchServer(host) {
 }
 
 // Host CPU / RAM / Disk telemetry bar
+function statMeterCell(label, text, pct) {
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  const tone = clamped >= 85 ? 'is-hot' : (clamped >= 65 ? 'is-warm' : '');
+  const cell = el('div', { className: 'sb-stat-cell' });
+  const head = el('div', { className: 'sb-stat-head' },
+    el('span', { className: 'sb-stat-label', text: label }),
+    el('span', { className: 'sb-stat-val', text })
+  );
+  const track = el('div', { className: 'sb-stat-track' });
+  const fill = el('div', { className: 'sb-stat-fill' + (tone ? ' ' + tone : '') });
+  fill.style.width = clamped + '%';
+  track.append(fill);
+  cell.append(head, track);
+  return cell;
+}
+
 async function pollHostStats() {
   const box = $('sb-host-stats');
   if (!box) return;
@@ -200,14 +222,24 @@ async function pollHostStats() {
   try {
     const st = await apiReq('GET', 'system/stats');
     if (!st || !st.mem_total_mb) { box.hidden = true; return; }
+    const cpuPct = st.cpu_cores ? (st.load1 / st.cpu_cores) * 100 : 0;
     const ramPct = Math.round((st.mem_used_mb / st.mem_total_mb) * 100);
     const diskPct = st.disk_total_gb ? Math.round((st.disk_used_gb / st.disk_total_gb) * 100) : 0;
+    window.lastHostStats = {
+      cpuText: `${st.load1.toFixed(1)}/${st.cpu_cores}`,
+      cpuPct,
+      ramText: `${ramPct}%`,
+      ramPct,
+      diskText: `${diskPct}%`,
+      diskPct
+    };
     box.hidden = false;
     box.replaceChildren(
-      el('span', { text: `CPU ${st.load1.toFixed(1)}/${st.cpu_cores}` }),
-      el('span', { text: `RAM ${ramPct}%` }),
-      el('span', { text: `Disk ${diskPct}%` })
+      statMeterCell('CPU', `${st.load1.toFixed(1)}/${st.cpu_cores}`, cpuPct),
+      statMeterCell('RAM', `${ramPct}%`, ramPct),
+      statMeterCell('Disk', `${diskPct}%`, diskPct)
     );
+    if (typeof renderChatsHub === 'function') renderChatsHub();
   } catch {
     box.hidden = true;
   }
@@ -263,7 +295,12 @@ function renderWorkspaceTabbar() {
     const tab = el('div', { className: 'ws-tab', dataset: { active: String(id === active), split: String(id === splitSessionId) } });
     const btn = button('', () => select(id));
     btn.className = 'ws-tab-btn';
-    btn.append(el('i', { className: dotClass(status(s)) }), el('span', { text: title(s) }));
+    const icoSpan = el('span', { className: 'ws-tab-ico', dataset: { agent: agentBrandKey(s.agent) } }, agentIcon(s.agent));
+    btn.append(icoSpan, el('span', { text: title(s) }));
+    const st = status(s);
+    if (s.waiting || s.exited || st === 'Waiting' || st === 'Ended') {
+      btn.append(el('i', { className: dotClass(st) }));
+    }
     const closeBtn = el('button', {
       type: 'button',
       className: 'ws-tab-x',
@@ -372,7 +409,7 @@ function openCommandPalette() {
       items.push({
         label: '● ' + title(s),
         sub: (s.worker ? '@' + s.worker + ' · ' : '') + s.dir + ' · ' + status(s),
-        run() { dialog.close(); setMode('terminal'); select(s.id); }
+        run() { dialog.close(); if (typeof openMobileChat === 'function') openMobileChat(s.id); else { setMode('terminal'); select(s.id); } }
       });
     }
     if (panelMode) {

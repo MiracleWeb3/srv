@@ -191,7 +191,7 @@ function showSnippets(open) {
     rememberDraft();
     showSnippets(false);
   }));
-  $('snippets').replaceChildren(...choices, button('Edit quick prompts…', editSnippets));
+  $('snippets').replaceChildren(...choices, button('Edit Quick Prompts…', editSnippets));
 }
 
 function editSnippets() {
@@ -206,7 +206,7 @@ function editSnippets() {
     notice('Quick prompts saved');
   });
   saveBtn.className = 'primary';
-  pane('Quick Prompts', [field, saveBtn]);
+  pane('Quick Prompts', [field, saveBtn], 'snippets');
 }
 
 async function readPicture(file) {

@@ -3,7 +3,9 @@
 package web
 
 import (
+	"bytes"
 	"compress/flate"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -419,14 +421,14 @@ func (s *server) handler(private bool) http.Handler {
 							s.setBrowserCookie(w, r, role, time.Now().Add(365*24*time.Hour))
 						}
 					}
-					asset(w, name)
+					asset(w, r, name)
 					return
 				case "login.js", "viewport.js", "style.css", "icon.svg", "icon-192.png", "icon-512.png", "manifest.json", "sw.js":
-					asset(w, route)
+					asset(w, r, route)
 					return
-				case "app.js", "access.js", "reader.js", "controls.js", "composer.js", "outbox.js", "geometry.js", "panel.js", "files.js", "onboard.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
+				case "app.js", "access.js", "reader.js", "ui.js", "controls.js", "composer.js", "outbox.js", "geometry.js", "panel.js", "files.js", "onboard.js", "vendor/xterm.css", "vendor/xterm.js", "vendor/addon-web-links.js":
 					if authed {
-						asset(w, route)
+						asset(w, r, route)
 					} else {
 						missing(w)
 					}
@@ -824,18 +826,86 @@ func sameOrigin(r *http.Request) bool {
 	u, e := url.Parse(r.Header.Get("Origin"))
 	return e == nil && u.Scheme == "https" && strings.EqualFold(u.Host, r.Host)
 }
-func asset(w http.ResponseWriter, name string) {
+type cachedAsset struct {
+	raw       []byte
+	gz        []byte
+	etag      string
+	typ       string
+	cacheable bool
+}
+
+var assetCache sync.Map // map[string]*cachedAsset
+
+func loadCachedAsset(name string) (*cachedAsset, bool) {
+	if v, ok := assetCache.Load(name); ok {
+		return v.(*cachedAsset), true
+	}
 	b, e := fs.ReadFile(assets, name)
 	if e != nil {
-		missing(w)
-		return
+		return nil, false
 	}
-	typ := mime.TypeByExtension(path.Ext(name))
+	ext := strings.ToLower(path.Ext(name))
+	typ := mime.TypeByExtension(ext)
 	if name == "manifest.json" {
 		typ = "application/manifest+json"
 	}
-	w.Header().Set("Content-Type", typ)
-	w.Write(b)
+	sum := sha256.Sum256(b)
+	entry := &cachedAsset{
+		raw:       b,
+		etag:      `"` + hex.EncodeToString(sum[:8]) + `"`,
+		typ:       typ,
+		cacheable: ext != ".html",
+	}
+	// Pre-compress text assets once so every browser open pays zero per-request gzip CPU.
+	if ext != ".png" && len(b) >= 512 {
+		var buf bytes.Buffer
+		if gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression); err == nil {
+			if _, err = gw.Write(b); err == nil && gw.Close() == nil && buf.Len() < len(b) {
+				entry.gz = buf.Bytes()
+			}
+		}
+	}
+	actual, _ := assetCache.LoadOrStore(name, entry)
+	return actual.(*cachedAsset), true
+}
+
+func etagMatches(header, etag string) bool {
+	if header == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(header, ",") {
+		p := strings.TrimSpace(part)
+		p = strings.TrimPrefix(p, "W/")
+		if p == "*" || p == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func asset(w http.ResponseWriter, r *http.Request, name string) {
+	entry, ok := loadCachedAsset(name)
+	if !ok {
+		missing(w)
+		return
+	}
+	w.Header().Set("Content-Type", entry.typ)
+	w.Header().Set("Vary", "Accept-Encoding")
+	if entry.cacheable {
+		w.Header().Set("Cache-Control", "private, no-cache")
+		w.Header().Set("ETag", entry.etag)
+		if etagMatches(r.Header.Get("If-None-Match"), entry.etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	body := entry.raw
+	if len(entry.gz) > 0 && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		body = entry.gz
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Write(body)
 }
 func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, private bool, vScope viewer) {
 	retire := s.retire

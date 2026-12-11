@@ -1,6 +1,6 @@
 workspace.test
 .trail/
-graft/
+/graft/
 desktop/target/
 installer/target/
 installer/assets_cache/

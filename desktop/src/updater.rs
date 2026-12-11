@@ -98,6 +98,56 @@ pub fn current_exe_display() -> String {
     }
 }
 
+/// Detects Cargo development build outputs (`target/debug/...`, `target/release/...`,
+/// or `target/<triple>/{debug,release}/...`) so self-update never overwrites a local
+/// developer build in place.
+pub fn is_dev_build_path(exe: &Path) -> bool {
+    let parts: Vec<&str> = exe
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    let is_profile =
+        |s: &str| s.eq_ignore_ascii_case("debug") || s.eq_ignore_ascii_case("release");
+    for (i, &seg) in parts.iter().enumerate() {
+        if !seg.eq_ignore_ascii_case("target") {
+            continue;
+        }
+        if parts.get(i + 1).is_some_and(|s| is_profile(s))
+            || parts.get(i + 2).is_some_and(|s| is_profile(s))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn allow_dev_update_env() -> bool {
+    std::env::var("SRV_ALLOW_DEV_UPDATE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// True when the executable is a local debug/Cargo development build (unless `SRV_ALLOW_DEV_UPDATE=1`).
+pub fn is_dev_build_exe(exe: &Path) -> bool {
+    if allow_dev_update_env() {
+        return false;
+    }
+    cfg!(debug_assertions) || is_dev_build_path(exe)
+}
+
+pub fn is_running_dev_build() -> bool {
+    if allow_dev_update_env() {
+        return false;
+    }
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .is_some_and(|p| is_dev_build_path(&p))
+}
+
 pub fn manual_update_command() -> &'static str {
     if cfg!(windows) {
         "irm https://github.com/MiracleWeb3/srv/releases/latest/download/install.ps1 | iex"
@@ -536,7 +586,7 @@ pub fn maybe_handoff_to_user_update() {
             return;
         };
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-        if check_install_writable(&exe).is_ok() {
+        if is_dev_build_exe(&exe) || check_install_writable(&exe).is_ok() {
             return;
         }
         let Some(user_bin) = linux_user_bin_path() else {
@@ -1186,6 +1236,13 @@ pub async fn check_and_apply_self_update_stream(
         Ok(p) => std::fs::canonicalize(&p).unwrap_or(p),
         Err(e) => return UpdateStatus::Error(format!("cannot locate executable: {e}")),
     };
+    if is_dev_build_exe(&exe) {
+        return UpdateStatus::ManualAction {
+            version: None,
+            message: "Self-update is disabled for local development builds".into(),
+            release_url: RELEASE_PAGE_URL.to_string(),
+        };
+    }
     let current_sum = match tokio::task::spawn_blocking({
         let p = exe.clone();
         move || sha256_file(&p)
@@ -1612,6 +1669,32 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
         let entry = render_linux_desktop_entry(Path::new("/home/u/.local/bin/srv-desktop"));
         assert!(entry.contains("Exec=/home/u/.local/bin/srv-desktop"));
         assert!(entry.contains("StartupWMClass=srv-desktop"));
+    }
+
+    #[test]
+    fn detects_local_cargo_dev_build_paths_and_allows_installed_paths() {
+        assert!(is_dev_build_path(Path::new(
+            "/root/srv/desktop/target/debug/srv-desktop"
+        )));
+        assert!(is_dev_build_path(Path::new(
+            "/root/srv/desktop/target/release/srv-desktop"
+        )));
+        assert!(is_dev_build_path(Path::new(
+            "/Users/dev/srv/desktop/target/debug/srv-desktop"
+        )));
+        assert!(is_dev_build_path(Path::new(
+            "/root/srv/desktop/target/x86_64-unknown-linux-gnu/release/srv-desktop"
+        )));
+        assert!(is_dev_build_path(Path::new(
+            "/Users/dev/srv/desktop/target/aarch64-apple-darwin/debug/srv-desktop"
+        )));
+        assert!(!is_dev_build_path(Path::new("/usr/local/bin/srv-desktop")));
+        assert!(!is_dev_build_path(Path::new("/home/u/.local/bin/srv-desktop")));
+        assert!(!is_dev_build_path(Path::new(
+            "/Applications/SRV.app/Contents/MacOS/srv-desktop"
+        )));
+        // Under cargo test (debug_assertions), is_dev_build_exe blocks self-replacement.
+        assert!(is_dev_build_exe(Path::new("/usr/local/bin/srv-desktop")));
     }
 
     #[test]

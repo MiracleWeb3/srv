@@ -125,40 +125,52 @@ fn default_explorer_order() -> Vec<String> {
 }
 
 fn default_theme() -> String {
-    "dark-modern".to_string()
+    crate::theme::AUTO_THEME_KEY.to_string()
 }
 fn default_ui_scale() -> f32 {
     crate::theme::DEFAULT_UI_SCALE
 }
 fn default_font_size() -> f32 {
-    10.5
+    crate::theme::DEFAULT_FONT_SIZE
 }
 fn default_term_font() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        crate::theme::mono_font_family().to_string()
+    }
     #[cfg(windows)]
     {
         "Cascadia Mono".to_string()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         "SFMono Nerd Font".to_string()
     }
 }
 fn default_editor_font() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        crate::theme::code_font_family().to_string()
+    }
     #[cfg(windows)]
     {
         "Cascadia Mono".to_string()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         "Monocraft".to_string()
     }
 }
 fn default_ui_font() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        ".SystemUIFont".to_string()
+    }
     #[cfg(windows)]
     {
         "Segoe UI".to_string()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         "Inter".to_string()
     }
@@ -275,7 +287,7 @@ impl Default for DesktopSettings {
 
 impl DesktopSettings {
     pub fn clamp(&mut self) {
-        self.theme = crate::theme::ThemeId::from_key(&self.theme).key().to_string();
+        self.theme = crate::theme::normalize_theme_pref(&self.theme).to_string();
         self.ui_scale = self
             .ui_scale
             .clamp(crate::theme::MIN_UI_SCALE, crate::theme::MAX_UI_SCALE);

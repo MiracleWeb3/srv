@@ -16,10 +16,144 @@ mod views;
 mod window_icon;
 
 use gpui::{
-    px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
+    actions, point, px, size, AnyWindowHandle, App, AppContext, Application, Bounds, KeyBinding,
+    Menu, MenuItem, OsAction, SharedString, SystemMenuType, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowOptions,
 };
 use std::sync::Arc;
-use views::workspace::Workspace;
+use views::onboard::OnboardTab;
+use views::settings_view::SettingsTab;
+use views::workspace::{ViewMode, Workspace};
+
+actions!(
+    srv,
+    [
+        AboutApp,
+        OpenSettings,
+        CheckUpdates,
+        HideApp,
+        HideOthers,
+        ShowAll,
+        QuitApp,
+        NewSession,
+        AddServer,
+        CloseTab,
+        CloseWindow,
+        EditUndo,
+        EditRedo,
+        EditCut,
+        EditCopy,
+        EditPaste,
+        EditSelectAll,
+        ToggleSidebar,
+        CommandPalette,
+        ToggleSplit,
+        ToggleComposer,
+        RemoteBrowser,
+        ToggleAccess,
+        ToggleArcade,
+        ToggleFullScreen,
+        MinimizeWindow,
+        ZoomWindow,
+        ShowShortcuts,
+        OpenReleases,
+    ]
+);
+
+/// Unified native macOS transparent titlebar with centered traffic lights; standard titlebar elsewhere.
+pub(crate) fn window_titlebar_options(title: impl Into<SharedString>) -> TitlebarOptions {
+    TitlebarOptions {
+        title: Some(title.into()),
+        appears_transparent: cfg!(target_os = "macos"),
+        traffic_light_position: cfg!(target_os = "macos").then_some(point(px(14.0), px(12.0))),
+    }
+}
+
+/// Rebuilds the OS menu bar so toggle items ("Show/Hide Sidebar", "Enter/Exit Full Screen")
+/// dynamically reflect live window state (HIG `the-menu-bar.md`).
+pub(crate) fn update_native_menus(sidebar_open: bool, is_fullscreen: bool, cx: &mut App) {
+    let sidebar_label = if sidebar_open {
+        "Hide Sidebar"
+    } else {
+        "Show Sidebar"
+    };
+    let fullscreen_label = if is_fullscreen {
+        "Exit Full Screen"
+    } else {
+        "Enter Full Screen"
+    };
+    cx.set_menus(vec![
+        Menu {
+            name: "SRV".into(),
+            items: vec![
+                MenuItem::action("About SRV", AboutApp),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Check for Updates…", CheckUpdates),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Hide SRV", HideApp),
+                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::action("Show All", ShowAll),
+                MenuItem::separator(),
+                MenuItem::action("Quit SRV", QuitApp),
+            ],
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New Session…", NewSession),
+                MenuItem::action("Add Server…", AddServer),
+                MenuItem::separator(),
+                MenuItem::action("Close Tab", CloseTab),
+                MenuItem::action("Close Window", CloseWindow),
+            ],
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::os_action("Undo", EditUndo, OsAction::Undo),
+                MenuItem::os_action("Redo", EditRedo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("Cut", EditCut, OsAction::Cut),
+                MenuItem::os_action("Copy", EditCopy, OsAction::Copy),
+                MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
+                MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
+            ],
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action(sidebar_label, ToggleSidebar),
+                MenuItem::action("Command Palette…", CommandPalette),
+                MenuItem::action("Toggle Split View", ToggleSplit),
+                MenuItem::action("Toggle Prompt Composer", ToggleComposer),
+                MenuItem::action("Remote Browser", RemoteBrowser),
+                MenuItem::separator(),
+                MenuItem::action("Access Control", ToggleAccess),
+                MenuItem::action("Arcade", ToggleArcade),
+                MenuItem::separator(),
+                MenuItem::action(fullscreen_label, ToggleFullScreen),
+            ],
+        },
+        Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Minimize", MinimizeWindow),
+                MenuItem::action("Zoom", ZoomWindow),
+            ],
+        },
+        Menu {
+            name: "Help".into(),
+            items: vec![
+                MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
+                MenuItem::separator(),
+                MenuItem::action("SRV Releases & Documentation", OpenReleases),
+            ],
+        },
+    ]);
+}
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn configure_linux_allocator() {
@@ -37,6 +171,208 @@ pub fn trim_process_memory() {
     unsafe {
         libc::malloc_trim(0);
     }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // Return unused pages across all libSystem malloc zones back to macOS VM.
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+fn register_native_menus(main_win: WindowHandle<Workspace>, cx: &mut App) {
+    // Standard macOS / cross-platform menu bar (HIG the-menu-bar.md & settings.md).
+    cx.bind_keys([
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-alt-h", HideOthers, None),
+        KeyBinding::new("cmd-n", NewSession, None),
+        KeyBinding::new("cmd-shift-n", NewSession, None),
+        KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-shift-w", CloseWindow, None),
+        KeyBinding::new("cmd-z", EditUndo, None),
+        KeyBinding::new("cmd-shift-z", EditRedo, None),
+        KeyBinding::new("cmd-x", EditCut, None),
+        KeyBinding::new("cmd-c", EditCopy, None),
+        KeyBinding::new("cmd-v", EditPaste, None),
+        KeyBinding::new("cmd-a", EditSelectAll, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-shift-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-shift-p", CommandPalette, None),
+        KeyBinding::new("cmd-k", CommandPalette, None),
+        KeyBinding::new("cmd-\\", ToggleSplit, None),
+        KeyBinding::new("cmd-shift-m", ToggleComposer, None),
+        KeyBinding::new("cmd-shift-u", RemoteBrowser, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("cmd-shift-/", ShowShortcuts, None),
+    ]);
+
+    cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
+    cx.on_action(|_: &HideApp, cx: &mut App| cx.hide());
+    cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
+
+    let w = main_win;
+    cx.on_action(move |_: &AboutApp, cx: &mut App| {
+        let _ = w.update(cx, |ws, _, cx| {
+            ws.open_settings_window(Some(SettingsTab::Updates), cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &OpenSettings, cx: &mut App| {
+        let _ = w.update(cx, |ws, _, cx| {
+            ws.open_settings_window(None, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &CheckUpdates, cx: &mut App| {
+        let _ = w.update(cx, |ws, _, cx| {
+            ws.open_settings_window(Some(SettingsTab::Updates), cx);
+            ws.trigger_update_check(cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &NewSession, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.menu_new_session(window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &AddServer, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.menu_open_onboard(OnboardTab::Ssh, window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &CloseTab, cx: &mut App| {
+        let Some(active) = cx.active_window() else {
+            return;
+        };
+        let main_any: AnyWindowHandle = w.into();
+        if active != main_any {
+            if let Ok(ws_ent) = w.update(cx, |_, _, cx| cx.entity()) {
+                let _ = active.update(cx, |root_view, secondary_window, cx| {
+                    let closed_browser_tab = root_view
+                        .downcast::<views::browser_window::BrowserWindow>()
+                        .is_ok_and(|bw_ent| bw_ent.update(cx, |bw, _| bw.try_close_active_tab()));
+                    if closed_browser_tab {
+                        return;
+                    }
+                    ws_ent.update(cx, |ws, cx| {
+                        ws.menu_close_active_secondary(secondary_window, cx);
+                    });
+                });
+            }
+            return;
+        }
+        let _ = w.update(cx, |ws, window, cx| {
+            ws.menu_close_tab(window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &CloseWindow, cx: &mut App| {
+        let Some(active) = cx.active_window() else {
+            return;
+        };
+        let main_any: AnyWindowHandle = w.into();
+        if active != main_any {
+            if let Ok(ws_ent) = w.update(cx, |_, _, cx| cx.entity()) {
+                let _ = active.update(cx, |_, secondary_window, cx| {
+                    ws_ent.update(cx, |ws, cx| {
+                        ws.menu_close_window_secondary(secondary_window, cx);
+                    });
+                });
+            }
+            return;
+        }
+        let _ = w.update(cx, |ws, window, cx| {
+            ws.menu_close_main_window(window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &ToggleSidebar, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| ws.menu_toggle_sidebar(window, cx));
+    });
+    let w = main_win;
+    cx.on_action(move |_: &CommandPalette, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.menu_open_palette(window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &ToggleSplit, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| ws.menu_toggle_split(window, cx));
+    });
+    let w = main_win;
+    cx.on_action(move |_: &ToggleComposer, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.menu_toggle_composer(window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &RemoteBrowser, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| ws.menu_toggle_browser(window, cx));
+    });
+    let w = main_win;
+    cx.on_action(move |_: &ToggleAccess, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.menu_toggle_view_mode(ViewMode::Access, window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &ToggleArcade, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.menu_toggle_view_mode(ViewMode::Arcade, window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &ToggleFullScreen, cx: &mut App| {
+        if let Some(win) = cx.active_window() {
+            let _ = win.update(cx, |_, window, _| window.toggle_fullscreen());
+        }
+        // Sync menu from live window.is_fullscreen(); Workspace::render also catches async macOS transitions.
+        let _ = w.update(cx, |ws, window, cx| {
+            ws.sync_native_menu_fullscreen(window.is_fullscreen(), cx);
+            cx.notify();
+        });
+    });
+    cx.on_action(|_: &MinimizeWindow, cx: &mut App| {
+        if let Some(win) = cx.active_window() {
+            let _ = win.update(cx, |_, window, _| window.minimize_window());
+        }
+    });
+    cx.on_action(|_: &ZoomWindow, cx: &mut App| {
+        if let Some(win) = cx.active_window() {
+            let _ = win.update(cx, |_, window, _| window.zoom_window());
+        }
+    });
+    let w = main_win;
+    cx.on_action(move |_: &ShowShortcuts, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.menu_show_shortcuts(window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &OpenReleases, cx: &mut App| {
+        let _ = w.update(cx, |ws, _, cx| ws.menu_open_releases(cx));
+    });
+
+    let (sidebar_open, is_fullscreen) = main_win
+        .update(cx, |ws, window, _| {
+            (ws.is_sidebar_open(), window.is_fullscreen())
+        })
+        .unwrap_or((true, false));
+    update_native_menus(sidebar_open, is_fullscreen, cx);
 }
 
 fn main() {
@@ -57,24 +393,25 @@ fn main() {
     Application::new()
         .with_assets(icons::EmbeddedAssets)
         .run(move |cx: &mut App| {
+            theme::refresh_os_accessibility();
+            theme::init_platform_fonts(&cx.text_system().all_font_names());
             let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
             let rt_clone = rt.clone();
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("SRV".into()),
-                        appears_transparent: false,
-                        traffic_light_position: None,
-                    }),
-                    app_id: Some("srv-desktop".into()),
-                    focus: true,
-                    show: true,
-                    ..Default::default()
-                },
-                move |window, cx| cx.new(|cx| Workspace::new(rt_clone, window, cx)),
-            )
-            .expect("failed to open SRV window");
+            let main_win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: Some(window_titlebar_options("SRV")),
+                        window_background: theme::preferred_window_background(),
+                        app_id: Some("srv-desktop".into()),
+                        focus: true,
+                        show: true,
+                        ..Default::default()
+                    },
+                    move |window, cx| cx.new(|cx| Workspace::new(rt_clone, window, cx)),
+                )
+                .expect("failed to open SRV window");
+            register_native_menus(main_win, cx);
             window_icon::apply();
             cx.activate(true);
             trim_process_memory();

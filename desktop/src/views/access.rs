@@ -1,6 +1,6 @@
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, Animation, AnimationExt, AnyElement, Bounds,
-    Context, Entity, MouseButton, SharedString, Window,
+    canvas, div, fill, point, prelude::*, px, size, Animation, AnyElement, Bounds, Context, Entity,
+    MouseButton, SharedString, Window,
 };
 use qrcode::{Color as QrColor, QrCode};
 use std::collections::{BTreeSet, HashMap};
@@ -12,6 +12,7 @@ use crate::icons;
 use crate::theme;
 use crate::views::text_input::TextInput;
 use crate::views::tooltip;
+use crate::views::ui;
 
 pub struct AccessModalState {
     pub open: bool,
@@ -251,11 +252,12 @@ pub fn render_access_view(
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(5.0))
-                                .children(node_servers.iter().map(|srv| {
+                                .children(node_servers.iter().enumerate().map(|(sidx, srv)| {
                                     let active = srv.host == selected_server;
                                     let host = srv.host.clone();
                                     let act = on_action.clone();
                                     div()
+                                        .id(SharedString::from(format!("access-srv-{sidx}")))
                                         .px(theme::s(9.0))
                                         .py(theme::s(3.0))
                                         .rounded(theme::s(6.0))
@@ -270,6 +272,8 @@ pub fn render_access_view(
                                         } else {
                                             theme::border_strong()
                                         })
+                                        .tab_index(0)
+                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                         .hover(|s| {
                                             if active {
                                                 s.bg(theme::bg_list_active())
@@ -277,6 +281,7 @@ pub fn render_access_view(
                                                 s.bg(theme::bg_input_hover())
                                             }
                                         })
+                                        .active(|s| s.opacity(0.75))
                                         .whitespace_nowrap()
                                         .text_size(theme::st(11.5))
                                         .text_color(if active {
@@ -285,7 +290,7 @@ pub fn render_access_view(
                                             theme::ink_primary()
                                         })
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        .on_click(move |_, w, cx| {
                                             cx.stop_propagation();
                                             act(AccessAction::SelectServer(host.clone()), w, cx);
                                         })
@@ -319,6 +324,8 @@ pub fn render_access_view(
                                 .w(theme::s(26.0))
                                 .h(theme::s(26.0))
                                 .rounded(theme::s(6.0))
+                                .tab_index(0)
+                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                 .hover(|s| s.bg(theme::bg_elevated()))
                                 .active(|s| s.opacity(0.75))
                                 .tooltip(tooltip::tip("Refresh workers and usage stats", None))
@@ -326,7 +333,7 @@ pub fn render_access_view(
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     act_refresh(AccessAction::Refresh, w, cx);
                                 })
@@ -334,11 +341,15 @@ pub fn render_access_view(
                         )
                         .child(
                             div()
+                                .id("access-create-worker-btn")
                                 .h(theme::s(25.0))
                                 .px(theme::s(10.0))
                                 .rounded(theme::s(6.0))
                                 .bg(theme::btn_primary_bg())
+                                .tab_index(0)
+                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                 .hover(|s| s.bg(theme::btn_primary_hover()))
+                                .active(|s| s.opacity(0.75))
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(5.0))
@@ -347,7 +358,7 @@ pub fn render_access_view(
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::btn_primary_fg())
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     act_create(AccessAction::OpenCreate, w, cx);
                                 })
@@ -414,6 +425,8 @@ pub fn render_access_view(
                                     .px(theme::s(12.0))
                                     .rounded(theme::s(6.0))
                                     .bg(theme::btn_primary_bg())
+                                    .tab_index(0)
+                                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
                                     .active(|s| s.opacity(0.78))
                                     .flex()
@@ -424,7 +437,7 @@ pub fn render_access_view(
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::btn_primary_fg())
                                     .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    .on_click(move |_, w, cx| {
                                         cx.stop_propagation();
                                         act_empty_create(AccessAction::OpenCreate, w, cx);
                                     })
@@ -914,8 +927,11 @@ pub fn render_invite_qr_modal(
         .flex()
         .justify_center()
         .items_center()
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| close_bg(w, cx))
-        .child(
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            close_bg(w, cx);
+        })
+        .child(ui::maybe_animate(
             div()
                 .w(theme::s(740.0))
                 .max_w(gpui::relative(0.92))
@@ -965,11 +981,13 @@ pub fn render_invite_qr_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .tab_index(0)
+                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                 .hover(|s| s.bg(theme::bg_elevated()))
                                 .active(|s| s.opacity(0.75))
                                 .tooltip(tooltip::tip("Close", Some("Esc")))
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     close_btn(w, cx);
                                 })
@@ -1105,6 +1123,8 @@ pub fn render_invite_qr_modal(
                                                                     .text_color(theme::ink_bright())
                                                             }
                                                         })
+                                                        .tab_index(0)
+                                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                                         .active(|s| s.opacity(0.78))
                                                         .tooltip(tooltip::tip(
                                                             format!("Copy {label}"),
@@ -1120,18 +1140,15 @@ pub fn render_invite_qr_modal(
                                                         } else {
                                                             theme::ink_primary()
                                                         })
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            move |_, w, cx| {
-                                                                cx.stop_propagation();
-                                                                cb_btn(
-                                                                    lbl_btn.clone(),
-                                                                    v_btn.clone(),
-                                                                    w,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )
+                                                        .on_click(move |_, w, cx| {
+                                                            cx.stop_propagation();
+                                                            cb_btn(
+                                                                lbl_btn.clone(),
+                                                                v_btn.clone(),
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        })
                                                         .child(icons::icon(
                                                             if is_copied {
                                                                 icons::CHECK
@@ -1175,6 +1192,8 @@ pub fn render_invite_qr_modal(
                                                     s.bg(theme::bg_elevated())
                                                         .border_color(theme::accent())
                                                 })
+                                                .tab_index(0)
+                                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                                 .active(|s| s.opacity(0.8))
                                                 .tooltip(tooltip::tip(
                                                     "Click to copy command (scroll horizontally for full line)",
@@ -1186,29 +1205,24 @@ pub fn render_invite_qr_modal(
                                                 .font_family(theme::mono_font_family())
                                                 .text_size(theme::st(10.5))
                                                 .text_color(theme::ink_primary())
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_, w, cx| {
-                                                        cx.stop_propagation();
-                                                        cb_box(
-                                                            lbl_box.clone(),
-                                                            v_box.clone(),
-                                                            w,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )
+                                                .on_click(move |_, w, cx| {
+                                                    cx.stop_propagation();
+                                                    cb_box(
+                                                        lbl_box.clone(),
+                                                        v_box.clone(),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                })
                                                 .child(SharedString::from(val)),
                                         )
                                 })),
                         ),
-                )
-                .with_animation(
-                    "qr-modal-enter",
-                    Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_cubic),
-                    |el, delta| el.opacity(0.25 + 0.75 * delta),
                 ),
-        )
+            "qr-modal-enter",
+            Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_cubic),
+            |el, delta| el.opacity(0.25 + 0.75 * delta),
+        ))
         .into_any_element()
 }
 
@@ -1348,11 +1362,12 @@ pub fn render_access_modal(
         .justify_center()
         .items_center()
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
             if !is_saving {
                 a_close_bg(AccessModalAction::Close, w, cx);
             }
         })
-        .child(
+        .child(ui::maybe_animate(
             div()
                 .w(theme::s(640.0))
                 .max_h(theme::s(660.0))
@@ -1402,11 +1417,13 @@ pub fn render_access_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .tab_index(0)
+                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                 .hover(|s| s.bg(theme::bg_elevated()))
                                 .active(|s| s.opacity(0.75))
                                 .tooltip(tooltip::tip("Close", Some("Esc")))
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     a_close_btn(AccessModalAction::Close, w, cx);
                                 })
@@ -1644,21 +1661,20 @@ pub fn render_access_modal(
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
+                                                        .tab_index(0)
+                                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                                         .hover(|s| s.bg(theme::bg_input_hover()))
                                                         .active(|s| s.opacity(0.75))
                                                         .tooltip(tooltip::tip("Remove folder", None))
                                                         .cursor_pointer()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            move |_, w, cx| {
-                                                                cx.stop_propagation();
-                                                                cb(
-                                                                    AccessModalAction::RemoveDir(i),
-                                                                    w,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )
+                                                        .on_click(move |_, w, cx| {
+                                                            cx.stop_propagation();
+                                                            cb(
+                                                                AccessModalAction::RemoveDir(i),
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        })
                                                         .child(icons::icon(
                                                             icons::CLOSE,
                                                             12.0,
@@ -1684,12 +1700,15 @@ pub fn render_access_modal(
                                     .gap(theme::s(5.0))
                                     .child(field_label("Provision Across Servers"))
                                     .child(div().flex().flex_wrap().gap(theme::s(6.0)).children(
-                                        node_servers.iter().map(|srv| {
+                                        node_servers.iter().enumerate().map(|(sidx, srv)| {
                                             let checked = state.target_servers.contains(&srv.host);
                                             let host = srv.host.clone();
                                             let cb = on_action.clone();
                                             let label = srv.host.clone();
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "access-target-srv-{sidx}"
+                                                )))
                                                 .px(theme::s(9.0))
                                                 .py(theme::s(4.0))
                                                 .rounded(theme::s(6.0))
@@ -1704,6 +1723,9 @@ pub fn render_access_modal(
                                                 } else {
                                                     theme::border_strong()
                                                 })
+                                                .tab_index(0)
+                                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                                .active(|s| s.opacity(0.78))
                                                 .flex()
                                                 .items_center()
                                                 .gap(theme::s(6.0))
@@ -1714,19 +1736,16 @@ pub fn render_access_modal(
                                                     theme::ink_primary()
                                                 })
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_, w, cx| {
-                                                        cx.stop_propagation();
-                                                        cb(
-                                                            AccessModalAction::ToggleTargetServer(
-                                                                host.clone(),
-                                                            ),
-                                                            w,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )
+                                                .on_click(move |_, w, cx| {
+                                                    cx.stop_propagation();
+                                                    cb(
+                                                        AccessModalAction::ToggleTargetServer(
+                                                            host.clone(),
+                                                        ),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                })
                                                 .child(
                                                     div()
                                                         .w(theme::s(14.0))
@@ -1799,10 +1818,12 @@ pub fn render_access_modal(
                                 })
                                 .when(is_saving, |el| el.opacity(0.65))
                                 .when(!is_saving, |el| {
-                                    el.hover(|s| s.bg(theme::btn_primary_hover()))
+                                    el.tab_index(0)
+                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                        .hover(|s| s.bg(theme::btn_primary_hover()))
                                         .active(|s| s.opacity(0.78))
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        .on_click(move |_, w, cx| {
                                             cx.stop_propagation();
                                             a_submit(AccessModalAction::Submit, w, cx);
                                         })
@@ -1822,13 +1843,11 @@ pub fn render_access_modal(
                                     "Create Worker"
                                 }),
                         ),
-                )
-                .with_animation(
-                    "access-modal-enter",
-                    Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_cubic),
-                    |el, delta| el.opacity(0.25 + 0.75 * delta),
                 ),
-        )
+            "access-modal-enter",
+            Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_cubic),
+            |el, delta| el.opacity(0.25 + 0.75 * delta),
+        ))
         .into_any_element()
 }
 
@@ -1888,6 +1907,8 @@ fn render_folder_picker_box(
                                 .bg(theme::bg_input())
                                 .border_1()
                                 .border_color(theme::border_strong())
+                                .tab_index(0)
+                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                 .hover(|s| s.bg(theme::bg_input_hover()))
                                 .active(|s| s.opacity(0.75))
                                 .tooltip(tooltip::tip("Open parent folder", None))
@@ -1895,7 +1916,7 @@ fn render_folder_picker_box(
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     cb_up(AccessModalAction::BrowseFolder(parent.clone()), w, cx);
                                 })
@@ -1934,14 +1955,19 @@ fn render_folder_picker_box(
                         .gap(theme::s(6.0))
                         .child(
                             div()
+                                .id(SharedString::from(format!("access-fp-nav-{didx}")))
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
+                                .rounded(theme::s(4.0))
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(6.0))
+                                .tab_index(0)
+                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                .active(|s| s.opacity(0.78))
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     cb_nav(AccessModalAction::BrowseFolder(next.clone()), w, cx);
                                 })
@@ -1961,6 +1987,8 @@ fn render_folder_picker_box(
                                 .w(theme::s(24.0))
                                 .h(theme::s(24.0))
                                 .rounded(theme::s(4.0))
+                                .tab_index(0)
+                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
                                 .hover(|s| s.bg(theme::bg_input()))
                                 .active(|s| s.opacity(0.75))
                                 .tooltip(tooltip::tip("Add folder to allowed list", None))
@@ -1968,7 +1996,7 @@ fn render_folder_picker_box(
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     cb_pick(AccessModalAction::PickFolder(next_pick.clone()), w, cx);
                                 })
@@ -2005,6 +2033,7 @@ fn toggle_pill(
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
+        .id(SharedString::from(format!("access-toggle-{label}")))
         .px(theme::s(10.0))
         .py(theme::s(4.0))
         .rounded(theme::s(6.0))
@@ -2019,6 +2048,8 @@ fn toggle_pill(
         } else {
             theme::border_strong()
         })
+        .tab_index(0)
+        .focus(|s| s.shadow(ui::focus_ring_shadow()))
         .hover(|s| {
             if active {
                 s.bg(theme::bg_list_active())
@@ -2026,6 +2057,7 @@ fn toggle_pill(
                 s.bg(theme::bg_input_hover())
             }
         })
+        .active(|s| s.opacity(0.78))
         .text_size(theme::st(11.5))
         .text_color(if active {
             theme::ink_bright()
@@ -2033,7 +2065,7 @@ fn toggle_pill(
             theme::ink_primary()
         })
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+        .on_click(move |_, w, cx| {
             cx.stop_propagation();
             on_click(w, cx);
         })
@@ -2090,10 +2122,12 @@ fn card_btn_id(
                 s.bg(theme::bg_input_hover()).text_color(theme::ink_bright())
             }
         })
+        .tab_index(0)
+        .focus(|s| s.shadow(ui::focus_ring_shadow()))
         .active(|s| s.opacity(0.78))
         .when_some(hint, |el, tip| el.tooltip(tooltip::tip(tip, None)))
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+        .on_click(move |_, w, cx| {
             cx.stop_propagation();
             on_click(w, cx);
         })
@@ -2117,6 +2151,8 @@ fn subtle_btn(
         .whitespace_nowrap()
         .text_size(theme::st(11.0))
         .text_color(theme::ink_secondary())
+        .tab_index(0)
+        .focus(|s| s.shadow(ui::focus_ring_shadow()))
         .hover(|s| {
             s.bg(theme::bg_elevated())
                 .border_color(theme::border_strong())
@@ -2125,7 +2161,7 @@ fn subtle_btn(
         .active(|s| s.opacity(0.78))
         .tooltip(tooltip::tip(hint, None))
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+        .on_click(move |_, w, cx| {
             cx.stop_propagation();
             on_click(w, cx);
         })
@@ -2149,11 +2185,13 @@ fn danger_btn_id(
         .whitespace_nowrap()
         .text_size(theme::st(11.0))
         .text_color(theme::danger())
-        .hover(|s| s.bg(theme::danger()).text_color(theme::ink_bright()))
+        .tab_index(0)
+        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+        .hover(|s| s.bg(theme::danger_btn_bg()).text_color(theme::danger_btn_fg()))
         .active(|s| s.opacity(0.78))
         .when_some(hint, |el, tip| el.tooltip(tooltip::tip(tip, None)))
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+        .on_click(move |_, w, cx| {
             cx.stop_propagation();
             on_click(w, cx);
         })

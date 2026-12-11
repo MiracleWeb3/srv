@@ -167,7 +167,7 @@ impl TextInput {
             multiline: false,
             monospace: false,
             masked: false,
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true).tab_index(0),
             selected_all: false,
             undo_stack: Vec::new(),
             on_submit: None,
@@ -280,6 +280,79 @@ impl TextInput {
         }
     }
 
+    fn perform_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if apply_undo(
+            &mut self.value,
+            &mut self.cursor,
+            &mut self.selected_all,
+            &mut self.undo_stack,
+        ) {
+            self.notify_change(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn perform_select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected_all = true;
+        self.cursor = self.value.len();
+        cx.notify();
+    }
+
+    fn perform_copy(&self, cx: &mut Context<Self>) {
+        if !self.masked && !self.value.is_empty() {
+            clipboard::copy_text_to_system(self.value.clone(), cx);
+        }
+    }
+
+    fn perform_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.masked && !self.value.is_empty() {
+            clipboard::copy_text_to_system(self.value.clone(), cx);
+            push_undo_state(&mut self.undo_stack, &self.value, self.cursor);
+            self.value.clear();
+            self.cursor = 0;
+            self.selected_all = false;
+            self.notify_change(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn perform_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // When an image paste handler is wired (e.g. composer), inspect system
+        // clipboard first so screenshots are routed as image uploads even if
+        // a browser also placed fallback text on the clipboard.
+        let text_opt = if let Some(img_cb) = self.on_paste_image.clone() {
+            match clipboard::read_clipboard_or_primary() {
+                Ok(clipboard::ClipboardPayload::Image { .. }) => {
+                    window.defer(cx, move |w, cx| img_cb(w, cx));
+                    return;
+                }
+                Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
+                _ => cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .filter(|s| !s.is_empty()),
+            }
+        } else {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .filter(|s| !s.is_empty())
+                .or_else(|| match clipboard::read_clipboard_or_primary() {
+                    Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
+                    _ => None,
+                })
+        };
+        if let Some(txt) = text_opt {
+            let cleaned = if self.multiline {
+                txt.replace("\r\n", "\n")
+            } else {
+                txt.replace(['\r', '\n'], " ")
+            };
+            self.insert_str(&cleaned);
+            self.notify_change(window, cx);
+            cx.notify();
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -320,23 +393,19 @@ impl TextInput {
 
         if (mods.control || mods.platform) && !mods.shift && !mods.alt && norm == Some('z') {
             cx.stop_propagation();
-            if apply_undo(
-                &mut self.value,
-                &mut self.cursor,
-                &mut self.selected_all,
-                &mut self.undo_stack,
-            ) {
-                self.notify_change(window, cx);
-                cx.notify();
-            }
+            self.perform_undo(window, cx);
             return;
         }
 
         if (mods.control || mods.platform) && norm == Some('a') {
             cx.stop_propagation();
-            self.selected_all = true;
-            self.cursor = self.value.len();
-            cx.notify();
+            self.perform_select_all(cx);
+            return;
+        }
+
+        if (mods.control || mods.platform) && !mods.shift && !mods.alt && norm == Some('x') {
+            cx.stop_propagation();
+            self.perform_cut(window, cx);
             return;
         }
 
@@ -357,9 +426,7 @@ impl TextInput {
             || (mods.control && !mods.shift && !mods.alt && key == "insert")
         {
             cx.stop_propagation();
-            if !self.masked && !self.value.is_empty() {
-                clipboard::copy_text_to_system(self.value.clone(), cx);
-            }
+            self.perform_copy(cx);
             return;
         }
 
@@ -367,40 +434,7 @@ impl TextInput {
             || (mods.shift && !mods.control && !mods.alt && key == "insert")
         {
             cx.stop_propagation();
-            // When an image paste handler is wired (e.g. composer), inspect system
-            // clipboard first so screenshots are routed as image uploads even if
-            // a browser also placed fallback text on the clipboard.
-            let text_opt = if let Some(img_cb) = self.on_paste_image.clone() {
-                match clipboard::read_clipboard_or_primary() {
-                    Ok(clipboard::ClipboardPayload::Image { .. }) => {
-                        window.defer(cx, move |w, cx| img_cb(w, cx));
-                        return;
-                    }
-                    Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
-                    _ => cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .filter(|s| !s.is_empty()),
-                }
-            } else {
-                cx.read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| match clipboard::read_clipboard_or_primary() {
-                        Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
-                        _ => None,
-                    })
-            };
-            if let Some(txt) = text_opt {
-                let cleaned = if self.multiline {
-                    txt.replace("\r\n", "\n")
-                } else {
-                    txt.replace(['\r', '\n'], " ")
-                };
-                self.insert_str(&cleaned);
-                self.notify_change(window, cx);
-                cx.notify();
-            }
+            self.perform_paste(window, cx);
             return;
         }
 
@@ -560,6 +594,21 @@ impl Render for TextInput {
                 }),
             )
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_action(cx.listener(|this, _: &crate::EditUndo, w, cx| {
+                this.perform_undo(w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditCut, w, cx| {
+                this.perform_cut(w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditCopy, _, cx| {
+                this.perform_copy(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditPaste, w, cx| {
+                this.perform_paste(w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditSelectAll, _, cx| {
+                this.perform_select_all(cx);
+            }))
             .w_full()
             .px(pad_x)
             .py(pad_y)

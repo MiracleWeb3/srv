@@ -1,7 +1,7 @@
 use gpui::{
-    div, img, prelude::*, px, relative, uniform_list, Animation, AnimationExt, App, Context,
-    CursorStyle, DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent,
-    LineLayout, MouseButton, ObjectFit, Pixels, RenderImage, Rgba, ScrollDelta, ScrollStrategy,
+    div, img, prelude::*, px, relative, uniform_list, Animation, App, Context, CursorStyle,
+    DragMoveEvent, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, LineLayout,
+    MouseButton, ObjectFit, Pixels, RenderImage, Rgba, ScrollDelta, ScrollStrategy,
     ScrollWheelEvent, SharedString, StyledText, TextLayout, TextRun, UniformListScrollHandle,
     Window,
 };
@@ -23,6 +23,7 @@ use crate::terminal::{
 use crate::theme;
 use crate::views::drag::EmptyDrag;
 use crate::views::tooltip;
+use crate::views::ui;
 
 const TRUNCATED_READONLY_TOAST: &str = "File is truncated (read-only) — use Open on PC";
 
@@ -1339,7 +1340,10 @@ impl EditorPane {
                             if e.contains("HTTP 409") {
                                 pane.external_conflict = true;
                                 pane.set_toast(
-                                    "Conflict: changed on server (Ctrl+Shift+S to force save)".into(),
+                                    format!(
+                                        "Conflict: changed on server ({} to force save)",
+                                        tooltip::format_shortcut("Ctrl+Shift+S")
+                                    ),
                                     true,
                                     cx,
                                 );
@@ -1430,6 +1434,88 @@ impl EditorPane {
         self.mark_local_edit();
         self.ensure_cursor_visible_y();
         true
+    }
+
+    fn perform_select_all(&mut self, cx: &mut Context<Self>) {
+        if self.search_open && self.search_focused {
+            return;
+        }
+        let last_line = self.lines.len().saturating_sub(1);
+        let last_col = self.lines[last_line].chars().count();
+        self.sel_anchor = Some((0, 0));
+        self.cursor_line = last_line;
+        self.cursor_col = last_col;
+        self.desired_col = None;
+        cx.notify();
+    }
+
+    fn perform_cut(&mut self, cx: &mut Context<Self>) {
+        if self.search_open && self.search_focused {
+            if !self.search_query.is_empty() {
+                clipboard::copy_text_to_system(self.search_query.clone(), cx);
+                self.search_query.clear();
+                self.recompute_search_matches();
+                cx.notify();
+            }
+            return;
+        }
+        if self.block_if_truncated(cx) {
+            return;
+        }
+        if let Some(sel) = self.selected_text() {
+            clipboard::copy_text_to_system(sel, cx);
+            self.push_undo(false);
+            self.delete_selection();
+            self.mark_local_edit();
+            self.ensure_cursor_visible_y();
+            cx.notify();
+        } else if let Some(line) = self.lines.get(self.cursor_line).cloned() {
+            clipboard::copy_text_to_system(format!("{line}\n"), cx);
+            self.push_undo(false);
+            if self.lines.len() > 1 {
+                self.lines.remove(self.cursor_line);
+                self.cursor_line = self.cursor_line.min(self.lines.len().saturating_sub(1));
+            } else {
+                self.lines[0].clear();
+            }
+            self.clamp_cursor_col();
+            self.desired_col = None;
+            self.mark_local_edit();
+            self.ensure_cursor_visible_y();
+            cx.notify();
+        }
+    }
+
+    fn perform_paste(&mut self, cx: &mut Context<Self>) {
+        let text_opt = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty())
+            .or_else(|| match clipboard::read_clipboard_or_primary() {
+                Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
+                _ => None,
+            });
+        let Some(txt) = text_opt else {
+            return;
+        };
+        if self.search_open && self.search_focused {
+            self.search_query.push_str(&txt.replace(['\r', '\n'], " "));
+            self.recompute_search_matches();
+            if let Some(&first) = self.search_matches.first() {
+                self.scroll_handle
+                    .scroll_to_item(first, ScrollStrategy::Center);
+            }
+            cx.notify();
+            return;
+        }
+        if self.block_if_truncated(cx) {
+            return;
+        }
+        self.push_undo(false);
+        self.insert_text_at_cursor(&txt);
+        self.mark_local_edit();
+        self.ensure_cursor_visible_y();
+        cx.notify();
     }
 
     fn delete_selection(&mut self) -> bool {
@@ -2631,6 +2717,34 @@ impl Render for EditorPane {
         div()
             .id(SharedString::from(format!("editor-pane-{}", self.path)))
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &crate::EditUndo, _, cx| {
+                if !this.search_focused && !this.block_if_truncated(cx) && this.undo() {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditRedo, _, cx| {
+                if !this.search_focused && !this.block_if_truncated(cx) && this.redo() {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditCut, _, cx| {
+                this.perform_cut(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditCopy, _, cx| {
+                if this.search_open && this.search_focused {
+                    if !this.search_query.is_empty() {
+                        clipboard::copy_text_to_system(this.search_query.clone(), cx);
+                    }
+                } else {
+                    this.copy_selection_or_line(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditPaste, _, cx| {
+                this.perform_paste(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditSelectAll, _, cx| {
+                this.perform_select_all(cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -2739,20 +2853,18 @@ impl Render for EditorPane {
                                         .when(query_empty, |box_el| {
                                             box_el
                                                 .when(find_active, |b| {
-                                                    b.child(
+                                                    b.child(ui::maybe_animate(
                                                         div()
                                                             .w(px(1.5))
                                                             .h(theme::s(13.0))
                                                             .mr(px(1.0))
-                                                            .bg(theme::accent())
-                                                            .with_animation(
-                                                                SharedString::from("ed-find-caret-empty"),
-                                                                Animation::new(Duration::from_millis(900))
-                                                                    .repeat()
-                                                                    .with_easing(gpui::pulsating_between(0.15, 1.0)),
-                                                                |c, v| c.opacity(v),
-                                                            ),
-                                                    )
+                                                            .bg(theme::accent()),
+                                                        SharedString::from("ed-find-caret-empty"),
+                                                        Animation::new(Duration::from_millis(900))
+                                                            .repeat()
+                                                            .with_easing(gpui::pulsating_between(0.15, 1.0)),
+                                                        |c, v| c.opacity(v),
+                                                    ))
                                                 })
                                                 .child(
                                                     div()
@@ -2768,20 +2880,18 @@ impl Render for EditorPane {
                                                         .child(SharedString::from(query_text)),
                                                 )
                                                 .when(find_active, |b| {
-                                                    b.child(
+                                                    b.child(ui::maybe_animate(
                                                         div()
                                                             .w(px(1.5))
                                                             .h(theme::s(13.0))
                                                             .ml(px(1.0))
-                                                            .bg(theme::accent())
-                                                            .with_animation(
-                                                                SharedString::from("ed-find-caret"),
-                                                                Animation::new(Duration::from_millis(900))
-                                                                    .repeat()
-                                                                    .with_easing(gpui::pulsating_between(0.15, 1.0)),
-                                                                |c, v| c.opacity(v),
-                                                            ),
-                                                    )
+                                                            .bg(theme::accent()),
+                                                        SharedString::from("ed-find-caret"),
+                                                        Animation::new(Duration::from_millis(900))
+                                                            .repeat()
+                                                            .with_easing(gpui::pulsating_between(0.15, 1.0)),
+                                                        |c, v| c.opacity(v),
+                                                    ))
                                                 })
                                         }),
                                 )
@@ -3475,14 +3585,14 @@ impl Render for EditorPane {
                             ),
                     );
                 }
-                skel.with_animation(
+                ui::maybe_animate(
+                    skel,
                     SharedString::from(format!("ed-loading-skel-{}", self.path)),
                     Animation::new(Duration::from_millis(1200))
                         .repeat()
                         .with_easing(gpui::pulsating_between(0.45, 0.95)),
                     |el, v| el.opacity(v),
                 )
-                .into_any_element()
             } else if self.binary && self.image_preview.is_none() {
                 let fname = self.file_name();
                 let size_lbl = format_preview_bytes(self.size);

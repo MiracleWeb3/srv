@@ -294,6 +294,9 @@ impl Element for TerminalElement {
             cache
                 .by_hash
                 .retain(|_, (g, _)| frame_gen.saturating_sub(*g) <= 2);
+            if cache.by_hash.capacity() > 512 {
+                cache.by_hash.shrink_to(256);
+            }
         }
 
         let cell_width = cache.cell_width;
@@ -656,5 +659,15 @@ mod tests {
         // Near & below bottom edge -> negative delta (scroll down toward live output)
         assert!(cache.drag_scroll_delta(point(px(200.0), px(368.0))) <= -1);
         assert!(cache.drag_scroll_delta(point(px(200.0), px(420.0))) < -1);
+    }
+
+    #[test]
+    fn clear_entries_frees_cached_capacity() {
+        let mut cache = RowShapeCache::default();
+        cache.by_hash.reserve(512);
+        assert!(cache.by_hash.capacity() >= 512);
+        cache.clear_entries();
+        assert!(cache.is_empty());
+        assert_eq!(cache.by_hash.capacity(), 0);
     }
 }

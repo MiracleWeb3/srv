@@ -90,7 +90,7 @@ function updateWideBar(entry = termPool.get(active)) {
   const show = appMode === 'terminal' && view === 'terminal' && !!active && isWideExternalSession(entry);
   bar.hidden = !show;
   if (!show || !entry?.term) return;
-  $('wide-size').textContent = 'PC · ' + entry.term.cols + '×' + entry.term.rows;
+  $('wide-size').textContent = 'PC ' + entry.term.cols + '×' + entry.term.rows;
   const zoomBtn = $('wide-zoom');
   const isFit = entry.wideZoomMode === 'fit' && !entry.customScale;
   zoomBtn.textContent = isFit ? 'Readable' : 'Fit width';
@@ -124,25 +124,75 @@ function applyTerminalTransform(entry = termPool.get(active)) {
     entry.panY = m.maxPanY;
   }
   entry.panX = clamp(entry.panX || 0, 0, m.maxPanX);
+  entry.overshootX = 0;
+  entry.rawOvershootX = 0;
   entry.panY = clamp(entry.panY || 0, 0, m.maxPanY);
   termEl.style.transform = `translate3d(${-Math.round(entry.panX)}px, ${-Math.round(entry.panY)}px, 0) scale(${m.scale.toFixed(4)})`;
 }
 
-function panWideTerminal(dx, dy) {
+let wideOvershootSpring = null;
+
+function springBackWideOvershoot(entry = termPool.get(active)) {
+  if (!entry) return;
+  if (wideOvershootSpring) { wideOvershootSpring.cancel(); wideOvershootSpring = null; }
+  const start = entry.overshootX || 0;
+  entry.rawOvershootX = 0;
+  if (Math.abs(start) < 0.5) {
+    entry.overshootX = 0;
+    applyTerminalTransform(entry);
+    return;
+  }
+  const m = computeWideMetrics(entry);
+  if (!m) { entry.overshootX = 0; return; }
+  wideOvershootSpring = window.Fluid.spring({
+    from: start,
+    to: 0,
+    response: 0.34,
+    damping: 0.94,
+    onUpdate(v) {
+      entry.overshootX = v;
+      const effX = (entry.panX || 0) + v;
+      $('terminal').style.transform = `translate3d(${-Math.round(effX)}px, ${-Math.round(entry.panY || 0)}px, 0) scale(${m.scale.toFixed(4)})`;
+    },
+    onDone() {
+      entry.overshootX = 0;
+      wideOvershootSpring = null;
+      applyTerminalTransform(entry);
+    }
+  });
+}
+
+function panWideTerminal(dx, dy, allowOvershoot = false) {
   const entry = termPool.get(active);
   if (!entry || !isWideExternalSession(entry)) return { usedX: 0, usedY: 0, maxPanX: 0, maxPanY: 0 };
   const m = computeWideMetrics(entry);
   if (!m) return { usedX: 0, usedY: 0, maxPanX: 0, maxPanY: 0 };
+  if (wideOvershootSpring) { wideOvershootSpring.cancel(); wideOvershootSpring = null; }
 
   const prevX = entry.panX || 0;
   const prevY = entry.panY || 0;
   // Drag finger right (+dx) pans viewport left (panX decreases).
-  const nextX = clamp(prevX - dx, 0, m.maxPanX);
+  // Track cumulative raw overshoot linearly so rubberband() is never applied recursively.
+  const rawX = prevX + (entry.rawOvershootX || 0) - dx;
+  const nextX = clamp(rawX, 0, m.maxPanX);
   const nextY = clamp(prevY - dy, 0, m.maxPanY);
+  let rawOvershootX = 0;
+  let overshootX = 0;
+  if (allowOvershoot && window.Fluid) {
+    if (rawX < 0) {
+      rawOvershootX = rawX;
+      overshootX = window.Fluid.rubberband(rawOvershootX, m.viewW, 0.38);
+    } else if (rawX > m.maxPanX) {
+      rawOvershootX = rawX - m.maxPanX;
+      overshootX = window.Fluid.rubberband(rawOvershootX, m.viewW, 0.38);
+    }
+  }
   entry.panX = nextX;
+  entry.rawOvershootX = rawOvershootX;
+  entry.overshootX = overshootX;
   entry.panY = nextY;
   entry.followBottom = (m.maxPanY - nextY) <= 4;
-  $('terminal').style.transform = `translate3d(${-Math.round(nextX)}px, ${-Math.round(nextY)}px, 0) scale(${m.scale.toFixed(4)})`;
+  $('terminal').style.transform = `translate3d(${-Math.round(nextX + overshootX)}px, ${-Math.round(nextY)}px, 0) scale(${m.scale.toFixed(4)})`;
   return { usedX: prevX - nextX, usedY: prevY - nextY, maxPanX: m.maxPanX, maxPanY: m.maxPanY };
 }
 
@@ -264,21 +314,28 @@ function manualFont(value) {
 
 function fontRow() {
   const row = document.createElement('div');
+  const head = document.createElement('div');
   const size = document.createElement('output');
   const label = document.createElement('span');
+  const steppers = document.createElement('div');
   const slider = document.createElement('input');
   slider.type = 'range';
+  slider.className = 'ui-range';
   slider.min = 5;
   slider.max = 20;
   slider.step = 0.5;
   slider.setAttribute('aria-label', 'Terminal font size');
   row.className = 'setting-row';
-  label.textContent = 'Font size';
+  head.className = 'setting-row-head';
+  steppers.className = 'setting-steppers';
+  label.textContent = 'Font Size';
 
   function update() {
     const px = widthMode ? geometry().pixels : font;
     size.textContent = px + ' px';
     slider.value = px;
+    const pct = clamp(((px - 5) / 15) * 100, 0, 100);
+    slider.style.setProperty('--pct', pct.toFixed(1) + '%');
   }
 
   $('width-mode').onchange = e => {
@@ -292,13 +349,23 @@ function fontRow() {
   slider.oninput = () => set(Number(slider.value));
   update();
 
-  row.append(
-    label,
+  const titleGroup = document.createElement('div');
+  titleGroup.className = 'setting-row-title';
+  if (typeof ico === 'function') {
+    const lead = document.createElement('span');
+    lead.className = 'sheet-row-ico';
+    lead.append(ico('textSize'));
+    titleGroup.append(lead);
+  }
+  titleGroup.append(label);
+
+  steppers.append(
     button('A−', () => set(Number(slider.value) - 0.5)),
     size,
-    button('A+', () => set(Number(slider.value) + 0.5)),
-    slider
+    button('A+', () => set(Number(slider.value) + 0.5))
   );
+  head.append(titleGroup, steppers);
+  row.append(head, slider);
   return row;
 }
 

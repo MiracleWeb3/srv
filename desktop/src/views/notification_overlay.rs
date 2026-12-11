@@ -171,6 +171,8 @@ pub fn render_toast_card(
         .border_color(border_color)
         .shadow_lg()
         .cursor_pointer()
+        .occlude()
+        .active(|s| s.opacity(0.92))
         .on_hover(move |&entered, _, _| {
             if entered {
                 set_hovered_toast(Some(id));
@@ -178,7 +180,8 @@ pub fn render_toast_card(
                 clear_hovered_toast(id);
             }
         })
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx);
         })
@@ -246,7 +249,8 @@ pub fn render_toast_card(
                         .justify_center()
                         .hover(|s| s.bg(theme::bg_elevated()))
                         .active(|s| s.opacity(0.7))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             on_dismiss(window, cx);
                         })
@@ -259,7 +263,7 @@ pub fn render_toast_card(
                     .h(px(2.0))
                     .w_full()
                     .bg(theme::border_subtle())
-                    .child(if hovered {
+                    .child(if hovered || theme::reduced_motion() {
                         div()
                             .h_full()
                             .w_full()
@@ -279,6 +283,14 @@ pub fn render_toast_card(
                     }),
             )
         });
+
+    if theme::reduced_motion() {
+        return if exiting {
+            card.opacity(0.0).into_any_element()
+        } else {
+            card.into_any_element()
+        };
+    }
 
     if exiting {
         card.with_animation(
@@ -352,10 +364,11 @@ fn render_overlay_card_row(
             d.border_t_1().border_color(theme::border_subtle())
         })
         .cursor_pointer()
+        .active(|s| s.opacity(0.92))
         .on_hover(move |&entered, window, cx| {
             on_hover(entered, window, cx);
         })
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx);
         })
@@ -437,7 +450,8 @@ fn render_overlay_card_row(
                         .justify_center()
                         .hover(|s| s.bg(theme::bg_elevated()))
                         .active(|s| s.opacity(0.7))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             on_dismiss(window, cx);
                         })
@@ -450,7 +464,7 @@ fn render_overlay_card_row(
                 .w_full()
                 .flex_shrink_0()
                 .bg(theme::border_subtle())
-                .child(if is_hovered {
+                .child(if is_hovered || theme::reduced_motion() {
                     div()
                         .h_full()
                         .w_full()
