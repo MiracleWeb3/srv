@@ -36,7 +36,7 @@ use crate::views::arcade_view::ArcadeView;
 use crate::views::browser_window::BrowserWindow;
 use crate::views::context_menu::{self, ContextEntry, ContextMenuState};
 use crate::views::drag::{
-    DragBlock, DragGhost, DragSession, DragSidebar, DragSplitter, DragTab, EmptyDrag,
+    DragBlock, DragFile, DragGhost, DragSession, DragSidebar, DragSplitter, DragTab, EmptyDrag,
 };
 use crate::views::editor_pane::{self, EditorPane};
 use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
@@ -198,6 +198,29 @@ fn reverse_split_in<T: SplitSlot>(
         *active_idx = Some(a);
     }
     true
+}
+
+/// Choose which side of an active split a newly opened file should occupy so an existing
+/// `[File | Session]` or `[Session | File]` pair replaces its file half rather than the session.
+fn preferred_file_split_side(first_is_editor: bool, second_is_editor: bool) -> SplitSide {
+    if first_is_editor && !second_is_editor {
+        SplitSide::First
+    } else {
+        SplitSide::Second
+    }
+}
+
+/// Anchor the currently focused half of a split and open the picker on the opposite side.
+fn switch_split_target(
+    active_idx: Option<usize>,
+    first_idx: usize,
+    second_idx: usize,
+) -> (usize, SplitSide) {
+    if active_idx == Some(second_idx) {
+        (second_idx, SplitSide::First)
+    } else {
+        (first_idx, SplitSide::Second)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2266,6 +2289,18 @@ impl Workspace {
         {
             return Some(pane);
         }
+        // If focused on the File View side of a `[Session | File]` split, prefer its terminal partner.
+        if let Some((_, first, second, _)) = self.groups[self.active_group].active_split() {
+            for idx in [first, second] {
+                if let Some(pane) = self.groups[self.active_group]
+                    .tabs
+                    .get(idx)
+                    .and_then(|t| t.terminal_pane())
+                {
+                    return Some(pane);
+                }
+            }
+        }
         if let Some(pane) = self.groups[1 - self.active_group]
             .active_tab()
             .and_then(|t| t.terminal_pane())
@@ -2551,6 +2586,247 @@ impl Workspace {
         }
     }
 
+    fn active_chrome_file_split(&self) -> Option<(usize, u64, usize, SplitSide, SplitOrientation)> {
+        let slot = if self.split_open && self.code_window.is_none() {
+            self.active_group
+        } else {
+            self.visible_single_slot()
+        };
+        let (sid, first, second, meta) = self.groups[slot].active_split()?;
+        let first_is_ed = self.groups[slot].tabs[first].editor_pane().is_some();
+        let second_is_ed = self.groups[slot].tabs[second].editor_pane().is_some();
+        if !first_is_ed && !second_is_ed {
+            return None;
+        }
+        let side = preferred_file_split_side(first_is_ed, second_is_ed);
+        let editor_idx = match side {
+            SplitSide::First => first,
+            SplitSide::Second => second,
+        };
+        Some((slot, sid, editor_idx, side, meta.orientation))
+    }
+
+    fn create_editor_pane(
+        &self,
+        server_host: &str,
+        path: String,
+        agent_line: Option<(usize, Option<&str>)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorPane>> {
+        let client = self.clients.get(server_host)?.clone();
+        let rt_handle = self.rt.handle().clone();
+        let host = server_host.to_string();
+        let settings_snap = self.settings.clone();
+        let pane = cx.new(|cx| {
+            let mut ep = EditorPane::new(
+                host.clone(),
+                path.clone(),
+                client,
+                rt_handle,
+                &settings_snap,
+                cx,
+            );
+            if let Some((ln, note)) = agent_line {
+                ep.agent_line = Some(ln.saturating_sub(1));
+                ep.last_agent_note = note.map(str::to_string);
+            }
+            ep
+        });
+        let ws_ctx = cx.entity().clone();
+        let ws_toast = cx.entity().clone();
+        let ws_pc = cx.entity().clone();
+        let host_pc = host;
+        let path_pc = path;
+        let ed_for_ctx = pane.clone();
+        pane.update(cx, |e, _| {
+            e.set_on_context_menu(move |pos, w, cx| {
+                let e_c = ed_for_ctx.clone();
+                let ws_c = ws_ctx.clone();
+                w.defer(cx, move |w, cx| {
+                    ws_c.update(cx, |ws, cx| ws.show_editor_menu(e_c, pos, w, cx));
+                });
+            });
+            e.set_on_toast(move |msg, is_err, cx| {
+                let ws_t = ws_toast.clone();
+                cx.spawn(async move |cx| {
+                    let _ = ws_t.update(cx, |ws, cx| ws.show_toast(msg, is_err, cx));
+                })
+                .detach();
+            });
+            e.set_on_open_on_pc(move |w, cx| {
+                let ws_o = ws_pc.clone();
+                let h = host_pc.clone();
+                let p = path_pc.clone();
+                w.defer(cx, move |_, cx| {
+                    ws_o.update(cx, |ws, cx| ws.open_file_on_pc(&h, p, cx));
+                });
+            });
+        });
+        Some(pane)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_file_in_chrome_split(
+        &mut self,
+        server_host: &str,
+        path: String,
+        target_slot: usize,
+        side: SplitSide,
+        orientation: SplitOrientation,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.transition_view_mode(ViewMode::Terminal, cx);
+        if self
+            .agent_follow_tab
+            .as_ref()
+            .is_some_and(|(h, p)| h == server_host && p == &path)
+        {
+            self.agent_follow_tab = None;
+        }
+        let slot = if target_slot < 2 {
+            target_slot
+        } else {
+            self.visible_single_slot()
+        };
+        let code_slot = self.group_slot(GroupRole::Code);
+        if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
+            let pulled_from_code_win = self.code_window.is_some() && g == code_slot && g != slot;
+            self.split_tab_with_active(g, idx, slot, side, orientation, window, cx);
+            if pulled_from_code_win && self.groups[code_slot].is_empty() {
+                self.dock_code_window(cx);
+            }
+            return;
+        }
+        let prev_anchor = if let Some((_, first, second, _)) = self.groups[slot].active_split() {
+            Some(match side {
+                SplitSide::First => second,
+                SplitSide::Second => first,
+            })
+        } else {
+            self.groups[slot].active_idx
+        };
+        let Some(pane) = self.create_editor_pane(server_host, path.clone(), None, cx) else {
+            return;
+        };
+        self.pending_split = None;
+        let tab_flags = pane.read(cx).tab_flags();
+        let new_idx = self.groups[slot].tabs.len();
+        self.groups[slot].tabs.push(OpenTab {
+            server_host: server_host.to_string(),
+            kind: TabKind::Editor {
+                path,
+                pane,
+                tab_flags,
+            },
+            split_id: None,
+        });
+        self.groups[slot].active_idx = Some(new_idx);
+        self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
+        if let Some(anchor_idx) =
+            prev_anchor.filter(|&a| a != new_idx && a < self.groups[slot].tabs.len())
+        {
+            self.pair_tabs_in_slot(slot, anchor_idx, new_idx, side, orientation, window, cx);
+        } else {
+            self.active_group = slot;
+            if let Some(w) = window {
+                if let Some(tab) = self.groups[slot].tabs.get(new_idx) {
+                    tab.focus(w, cx);
+                }
+            }
+            self.sync_dir_activity_watch(cx);
+            cx.notify();
+        }
+    }
+
+    fn open_file_into_slot(
+        &mut self,
+        server_host: &str,
+        path: String,
+        target: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.transition_view_mode(ViewMode::Terminal, cx);
+        if target >= 2 {
+            return;
+        }
+        let code_slot = self.group_slot(GroupRole::Code);
+        if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
+            if g == target {
+                self.activate_tab_in_group(g, idx, window, cx);
+                return;
+            }
+            let pulled_from_code_win = self.code_window.is_some() && g == code_slot;
+            if let Some(old_sid) = self.groups[g].tabs[idx].split_id {
+                self.groups[g].separate_split(old_sid);
+            }
+            let mut tab = self.groups[g].tabs.remove(idx);
+            tab.split_id = None;
+            let from_len = self.groups[g].tabs.len();
+            adjust_active_on_close(&mut self.groups[g].active_idx, idx, from_len);
+            self.groups[g].cleanup_orphan_splits();
+            let new_idx = self.groups[target].tabs.len();
+            self.groups[target].tabs.push(tab);
+            if pulled_from_code_win && self.groups[code_slot].is_empty() {
+                self.dock_code_window(cx);
+            }
+            self.activate_tab_in_group(target, new_idx, window, cx);
+            return;
+        }
+        let Some(pane) = self.create_editor_pane(server_host, path.clone(), None, cx) else {
+            return;
+        };
+        let tab_flags = pane.read(cx).tab_flags();
+        let new_idx = self.groups[target].tabs.len();
+        self.groups[target].tabs.push(OpenTab {
+            server_host: server_host.to_string(),
+            kind: TabKind::Editor {
+                path,
+                pane,
+                tab_flags,
+            },
+            split_id: None,
+        });
+        self.activate_tab_in_group(target, new_idx, window, cx);
+    }
+
+    fn ensure_file_tree_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.file_tree.root_path.is_empty() && !self.active_server.is_empty() {
+            let host = self.active_server.clone();
+            if self.clients.contains_key(&host) {
+                let dir = self.preferred_dir_for_server(&host);
+                self.load_tree_root(&host, &dir, cx);
+            }
+        }
+    }
+
+    fn switch_chrome_split_side(&mut self, slot: usize, split_id: u64, cx: &mut Context<Self>) {
+        if slot >= 2 {
+            return;
+        }
+        let Some((first, second)) = self.groups[slot].split_indices(split_id) else {
+            return;
+        };
+        let Some(meta) = self.groups[slot].splits.get(&split_id).copied() else {
+            return;
+        };
+        let (anchor_idx, pick_side) =
+            switch_split_target(self.groups[slot].active_idx, first, second);
+        self.groups[slot].separate_split(split_id);
+        self.groups[slot].active_idx = Some(anchor_idx);
+        self.pending_split = Some(PendingSplit {
+            slot,
+            anchor_idx,
+            side: pick_side,
+            orientation: meta.orientation,
+        });
+        self.active_group = slot;
+        self.ensure_file_tree_loaded(cx);
+        self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+        cx.notify();
+    }
+
     fn reverse_chrome_split(&mut self, slot: usize, split_id: u64, cx: &mut Context<Self>) {
         if slot < 2 && self.groups[slot].reverse_split(split_id) {
             self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
@@ -2621,81 +2897,132 @@ impl Workspace {
             return;
         };
         let is_horiz = meta.orientation == SplitOrientation::Horizontal;
+        let switch_label = self.groups[slot]
+            .split_indices(split_id)
+            .map(|(first, second)| {
+                let (_, pick_side) =
+                    switch_split_target(self.groups[slot].active_idx, first, second);
+                match (is_horiz, pick_side) {
+                    (true, SplitSide::First) => "Switch Left View (Session / File)…",
+                    (true, SplitSide::Second) => "Switch Right View (Session / File)…",
+                    (false, SplitSide::First) => "Switch Top View (Session / File)…",
+                    (false, SplitSide::Second) => "Switch Bottom View (Session / File)…",
+                }
+            });
+        let split_file: Option<(String, String)> = self.groups[slot]
+            .split_indices(split_id)
+            .and_then(|(first, second)| {
+                [first, second].into_iter().find_map(|idx| {
+                    let tab = self.groups[slot].tabs.get(idx)?;
+                    let path = tab.editor_path()?;
+                    Some((tab.server_host.clone(), path.to_string()))
+                })
+            });
         let ws = cx.entity().clone();
+        let w_sw = ws.clone();
         let w_rev = ws.clone();
         let w_ori = ws.clone();
         let w_sep = ws.clone();
+        let w_pop = ws.clone();
         let w_c1 = ws.clone();
         let w_c2 = ws;
-        let items = vec![
-            ContextEntry::item(
-                icons::REFRESH,
-                if is_horiz {
-                    "Reverse Views (Left ↔ Right)"
-                } else {
-                    "Reverse Views (Top ↔ Bottom)"
-                },
+        let mut items = Vec::new();
+        if let Some(lbl) = switch_label {
+            items.push(ContextEntry::item(
+                icons::SPLIT_HORIZONTAL,
+                lbl,
                 None,
                 move |_, cx| {
-                    w_rev.update(cx, |ws, cx| ws.reverse_chrome_split(slot, split_id, cx));
+                    w_sw.update(cx, |ws, cx| ws.switch_chrome_split_side(slot, split_id, cx));
                 },
-            ),
-            ContextEntry::item(
-                if is_horiz {
-                    icons::SPLIT_VERTICAL
-                } else {
-                    icons::SPLIT_HORIZONTAL
-                },
-                if is_horiz {
-                    "Switch to Stacked View"
-                } else {
-                    "Switch to Side-by-Side View"
-                },
-                None,
-                move |_, cx| {
-                    w_ori.update(cx, |ws, cx| {
-                        ws.toggle_chrome_split_orientation(slot, split_id, cx)
-                    });
-                },
-            ),
-            ContextEntry::item(
-                icons::SCREEN_FULL,
-                "Separate Views",
-                Some("Ctrl+\\"),
-                move |_, cx| {
-                    w_sep.update(cx, |ws, cx| ws.separate_chrome_split(slot, split_id, cx));
-                },
-            ),
-            ContextEntry::Divider,
-            ContextEntry::item(
-                icons::CLOSE,
-                if is_horiz {
-                    "Close Left View"
-                } else {
-                    "Close Top View"
-                },
-                None,
+            ));
+            items.push(ContextEntry::Divider);
+        }
+        items.push(ContextEntry::item(
+            icons::REFRESH,
+            if is_horiz {
+                "Reverse Views (Left ↔ Right)"
+            } else {
+                "Reverse Views (Top ↔ Bottom)"
+            },
+            None,
+            move |_, cx| {
+                w_rev.update(cx, |ws, cx| ws.reverse_chrome_split(slot, split_id, cx));
+            },
+        ));
+        items.push(ContextEntry::item(
+            if is_horiz {
+                icons::SPLIT_VERTICAL
+            } else {
+                icons::SPLIT_HORIZONTAL
+            },
+            if is_horiz {
+                "Switch to Stacked View"
+            } else {
+                "Switch to Side-by-Side View"
+            },
+            None,
+            move |_, cx| {
+                w_ori.update(cx, |ws, cx| {
+                    ws.toggle_chrome_split_orientation(slot, split_id, cx)
+                });
+            },
+        ));
+        items.push(ContextEntry::item(
+            icons::SCREEN_FULL,
+            "Separate Views",
+            Some("Ctrl+\\"),
+            move |_, cx| {
+                w_sep.update(cx, |ws, cx| ws.separate_chrome_split(slot, split_id, cx));
+            },
+        ));
+        if let Some((f_host, f_path)) = split_file {
+            items.push(ContextEntry::item(
+                icons::OPEN_EXTERNAL,
+                "Pop Out File View to Window",
+                Some("Ctrl+Shift+O"),
                 move |w, cx| {
-                    w_c1.update(cx, |ws, cx| {
-                        ws.close_chrome_split_side(slot, split_id, SplitSide::First, Some(w), cx)
+                    w_pop.update(cx, |ws, cx| {
+                        ws.open_editor_tab_with_target(
+                            &f_host,
+                            f_path.clone(),
+                            FileOpenTarget::SeparateWindow,
+                            Some(w),
+                            cx,
+                        );
                     });
                 },
-            ),
-            ContextEntry::item(
-                icons::CLOSE,
-                if is_horiz {
-                    "Close Right View"
-                } else {
-                    "Close Bottom View"
-                },
-                None,
-                move |w, cx| {
-                    w_c2.update(cx, |ws, cx| {
-                        ws.close_chrome_split_side(slot, split_id, SplitSide::Second, Some(w), cx)
-                    });
-                },
-            ),
-        ];
+            ));
+        }
+        items.push(ContextEntry::Divider);
+        items.push(ContextEntry::item(
+            icons::CLOSE,
+            if is_horiz {
+                "Close Left View"
+            } else {
+                "Close Top View"
+            },
+            None,
+            move |w, cx| {
+                w_c1.update(cx, |ws, cx| {
+                    ws.close_chrome_split_side(slot, split_id, SplitSide::First, Some(w), cx)
+                });
+            },
+        ));
+        items.push(ContextEntry::item(
+            icons::CLOSE,
+            if is_horiz {
+                "Close Right View"
+            } else {
+                "Close Bottom View"
+            },
+            None,
+            move |w, cx| {
+                w_c2.update(cx, |ws, cx| {
+                    ws.close_chrome_split_side(slot, split_id, SplitSide::Second, Some(w), cx)
+                });
+            },
+        ));
         self.context_menu_window = Some(window.window_handle());
         self.context_menu.show(pos, items);
         cx.notify();
@@ -2764,6 +3091,7 @@ impl Workspace {
                 orientation: SplitOrientation::Horizontal,
             });
             self.active_group = slot;
+            self.ensure_file_tree_loaded(cx);
             self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
             cx.notify();
         }
@@ -3085,7 +3413,119 @@ impl Workspace {
             return;
         }
         let code_slot = self.group_slot(GroupRole::Code);
-        if !self.split_open && self.code_window.is_none() && self.groups[code_slot].is_empty() {
+        let inline_file_split = if !self.split_open && self.code_window.is_none() {
+            self.active_chrome_file_split()
+        } else {
+            None
+        };
+        if !self.split_open
+            && self.code_window.is_none()
+            && self.groups[code_slot].is_empty()
+            && inline_file_split.is_none()
+        {
+            return;
+        }
+        if let Some((slot, sid, editor_idx, side, orient)) = inline_file_split {
+            let keep_terminal_focus = self.groups[slot].active_idx != Some(editor_idx);
+            let partner_sid = self.groups[slot].active_idx.and_then(|i| {
+                self.groups[slot]
+                    .tabs
+                    .get(i)
+                    .and_then(|t| t.session_id())
+                    .map(str::to_string)
+            });
+            if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
+                if !(g == slot && idx == editor_idx) {
+                    self.open_file_in_chrome_split(
+                        server_host,
+                        path.clone(),
+                        slot,
+                        side,
+                        orient,
+                        None,
+                        cx,
+                    );
+                }
+                if keep_terminal_focus {
+                    if let Some(ref psid) = partner_sid {
+                        if let Some((ps, pi)) = self.find_session_tab(server_host, psid) {
+                            if ps == slot {
+                                self.groups[slot].active_idx = Some(pi);
+                            }
+                        }
+                    }
+                }
+                if let (Some(ln), Some((eg, ei))) =
+                    (line_1based, self.find_editor_tab(server_host, &path))
+                {
+                    if let Some(ed) = self.groups[eg].tabs[ei].editor_pane() {
+                        ed.update(cx, |pane, cx| pane.reveal_agent_line(ln, note, cx));
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            let Some(pane) = self.create_editor_pane(
+                server_host,
+                path.clone(),
+                line_1based.map(|ln| (ln, note)),
+                cx,
+            ) else {
+                return;
+            };
+            let tab_flags = pane.read(cx).tab_flags();
+            let host = server_host.to_string();
+            let can_reuse_in_place = self
+                .agent_follow_tab
+                .as_ref()
+                .is_some_and(|(fh, fp)| {
+                    let cur = &self.groups[slot].tabs[editor_idx];
+                    cur.server_host == *fh
+                        && cur.editor_path() == Some(fp.as_str())
+                        && !cur.editor_pane().map(|e| e.read(cx).dirty).unwrap_or(true)
+                });
+            if can_reuse_in_place {
+                self.groups[slot].tabs[editor_idx] = OpenTab {
+                    server_host: host.clone(),
+                    kind: TabKind::Editor {
+                        path: path.clone(),
+                        pane,
+                        tab_flags,
+                    },
+                    split_id: Some(sid),
+                };
+                self.agent_follow_tab = Some((host, path));
+                self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
+                cx.notify();
+                return;
+            }
+            let anchor_idx = self.groups[slot]
+                .split_indices(sid)
+                .map(|(a, b)| if a == editor_idx { b } else { a });
+            let new_idx = self.groups[slot].tabs.len();
+            self.groups[slot].tabs.push(OpenTab {
+                server_host: host.clone(),
+                kind: TabKind::Editor {
+                    path: path.clone(),
+                    pane,
+                    tab_flags,
+                },
+                split_id: None,
+            });
+            self.agent_follow_tab = Some((host, path));
+            if let Some(anchor) = anchor_idx {
+                self.pair_tabs_in_slot(slot, anchor, new_idx, side, orient, None, cx);
+                if keep_terminal_focus {
+                    if let Some((_, a, b, _)) = self.groups[slot].active_split() {
+                        let term_idx = match side {
+                            SplitSide::First => b,
+                            SplitSide::Second => a,
+                        };
+                        self.groups[slot].active_idx = Some(term_idx);
+                    }
+                }
+            }
+            cx.notify();
             return;
         }
         if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
@@ -3096,63 +3536,23 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some(client) = self.clients.get(server_host).cloned() else {
+        let Some(pane) = self.create_editor_pane(
+            server_host,
+            path.clone(),
+            line_1based.map(|ln| (ln, note)),
+            cx,
+        ) else {
             return;
         };
-        let rt_handle = self.rt.handle().clone();
         let host = server_host.to_string();
-        let settings_snap = self.settings.clone();
-        let pane = cx.new(|cx| {
-            let mut ep = EditorPane::new(
-                host.clone(),
-                path.clone(),
-                client,
-                rt_handle,
-                &settings_snap,
-                cx,
-            );
-            if let Some(ln) = line_1based {
-                ep.agent_line = Some(ln.saturating_sub(1));
-                ep.last_agent_note = note.map(str::to_string);
-            }
-            ep
-        });
-        let ws_ctx = cx.entity().clone();
-        let ws_toast = cx.entity().clone();
-        let ws_pc = cx.entity().clone();
-        let host_pc = host.clone();
-        let path_pc = path.clone();
-        let ed_for_ctx = pane.clone();
-        pane.update(cx, |e, _| {
-            e.set_on_context_menu(move |pos, w, cx| {
-                let e_c = ed_for_ctx.clone();
-                let ws_c = ws_ctx.clone();
-                w.defer(cx, move |w, cx| {
-                    ws_c.update(cx, |ws, cx| ws.show_editor_menu(e_c, pos, w, cx));
-                });
-            });
-            e.set_on_toast(move |msg, is_err, cx| {
-                let ws_t = ws_toast.clone();
-                cx.spawn(async move |cx| {
-                    let _ = ws_t.update(cx, |ws, cx| ws.show_toast(msg, is_err, cx));
-                })
-                .detach();
-            });
-            e.set_on_open_on_pc(move |w, cx| {
-                let ws_o = ws_pc.clone();
-                let h = host_pc.clone();
-                let p = path_pc.clone();
-                w.defer(cx, move |_, cx| {
-                    ws_o.update(cx, |ws, cx| ws.open_file_on_pc(&h, p, cx));
-                });
-            });
-        });
         let replace_idx = find_reusable_follow_slot(
             self.groups[code_slot].tabs.iter().map(|t| {
                 let dirty = t.editor_pane().map(|e| e.read(cx).dirty).unwrap_or(true);
                 (t.server_host.as_str(), t.editor_path(), dirty)
             }),
-            self.agent_follow_tab.as_ref().map(|(h, p)| (h.as_str(), p.as_str())),
+            self.agent_follow_tab
+                .as_ref()
+                .map(|(h, p)| (h.as_str(), p.as_str())),
         );
         let tab_flags = pane.read(cx).tab_flags();
         let tab = OpenTab {
@@ -3199,7 +3599,11 @@ impl Workspace {
             return;
         }
         let code_slot = self.group_slot(GroupRole::Code);
-        if !self.split_open && self.code_window.is_none() && self.groups[code_slot].is_empty() {
+        if !self.split_open
+            && self.code_window.is_none()
+            && self.groups[code_slot].is_empty()
+            && self.active_chrome_file_split().is_none()
+        {
             return;
         }
         let resolved = resolve_hint_path(&workdir, &raw_path, self.file_tree.root_path.as_str());
@@ -4534,6 +4938,52 @@ impl Workspace {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // Clicking any file while the Chrome Split View picker is waiting fills that split half.
+        if open_target == FileOpenTarget::Default {
+            if let Some(ps) = self.pending_split.take() {
+                if ps.slot < 2 && ps.anchor_idx < self.groups[ps.slot].tabs.len() {
+                    self.groups[ps.slot].active_idx = Some(ps.anchor_idx);
+                    self.open_file_in_chrome_split(
+                        server_host,
+                        path,
+                        ps.slot,
+                        ps.side,
+                        ps.orientation,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+        // Explicit "Open in Split File View" uses unified Chrome Split View (`[Session | File]`)
+        // unless the user is already in a legacy 2-group side-by-side split.
+        if open_target == FileOpenTarget::InlineSplit && !self.split_open {
+            let slot = self.visible_single_slot();
+            let (side, orient) = if let Some((_, first, second, meta)) =
+                self.groups[slot].active_split()
+            {
+                let first_is_ed = self.groups[slot].tabs[first].editor_pane().is_some();
+                let second_is_ed = self.groups[slot].tabs[second].editor_pane().is_some();
+                (
+                    preferred_file_split_side(first_is_ed, second_is_ed),
+                    meta.orientation,
+                )
+            } else {
+                (SplitSide::Second, SplitOrientation::Horizontal)
+            };
+            self.open_file_in_chrome_split(server_host, path, slot, side, orient, window, cx);
+            return;
+        }
+        // When a `[Session | File]` Chrome Split is already visible inline, clicking another file
+        // swaps the File View side in-place instead of popping open a separate OS window.
+        if open_target == FileOpenTarget::Default && self.code_window.is_none() {
+            if let Some((slot, _, _, side, orient)) = self.active_chrome_file_split() {
+                self.open_file_in_chrome_split(server_host, path, slot, side, orient, window, cx);
+                return;
+            }
+        }
+
         let want_window = resolve_file_open_in_window(
             open_target,
             self.settings.open_files_in_window,
@@ -4552,9 +5002,15 @@ impl Workspace {
                 let target_idx = if g == code_slot {
                     idx
                 } else {
-                    let tab = self.groups[g].tabs.remove(idx);
+                    if let Some(old_sid) = self.groups[g].tabs[idx].split_id {
+                        self.groups[g].separate_split(old_sid);
+                    }
+                    let mut tab = self.groups[g].tabs.remove(idx);
+                    tab.split_id = None;
                     let len = self.groups[g].tabs.len();
                     adjust_active_on_close(&mut self.groups[g].active_idx, idx, len);
+                    self.groups[g].cleanup_orphan_splits();
+                    self.clear_pending_split_if_invalid();
                     let new_idx = self.groups[code_slot].tabs.len();
                     self.groups[code_slot].tabs.push(tab);
                     new_idx
@@ -4583,52 +5039,10 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some(client) = self.clients.get(server_host).cloned() else {
+        let Some(pane) = self.create_editor_pane(server_host, path.clone(), None, cx) else {
             return;
         };
-        let rt_handle = self.rt.handle().clone();
         let host = server_host.to_string();
-        let settings_snap = self.settings.clone();
-        let pane = cx.new(|cx| {
-            EditorPane::new(
-                host.clone(),
-                path.clone(),
-                client,
-                rt_handle,
-                &settings_snap,
-                cx,
-            )
-        });
-        let ws_ctx = cx.entity().clone();
-        let ws_toast = cx.entity().clone();
-        let ws_pc = cx.entity().clone();
-        let host_pc = host.clone();
-        let path_pc = path.clone();
-        let ed_for_ctx = pane.clone();
-        pane.update(cx, |e, _| {
-            e.set_on_context_menu(move |pos, w, cx| {
-                let e_c = ed_for_ctx.clone();
-                let ws_c = ws_ctx.clone();
-                w.defer(cx, move |w, cx| {
-                    ws_c.update(cx, |ws, cx| ws.show_editor_menu(e_c, pos, w, cx));
-                });
-            });
-            e.set_on_toast(move |msg, is_err, cx| {
-                let ws_t = ws_toast.clone();
-                cx.spawn(async move |cx| {
-                    let _ = ws_t.update(cx, |ws, cx| ws.show_toast(msg, is_err, cx));
-                })
-                .detach();
-            });
-            e.set_on_open_on_pc(move |w, cx| {
-                let ws_o = ws_pc.clone();
-                let h = host_pc.clone();
-                let p = path_pc.clone();
-                w.defer(cx, move |_, cx| {
-                    ws_o.update(cx, |ws, cx| ws.open_file_on_pc(&h, p, cx));
-                });
-            });
-        });
         if open_target == FileOpenTarget::InlineSplit && self.code_window.is_some() {
             self.dock_code_window(cx);
         }
@@ -5289,8 +5703,12 @@ impl Workspace {
         for (slot, group) in self.groups.iter().enumerate() {
             let slot_visible = self.view_mode == ViewMode::Terminal
                 && (self.split_open || slot == single_slot);
+            let active_split_pair = group.active_split().map(|(_, a, b, _)| (a, b));
             for (idx, tab) in group.tabs.iter().enumerate() {
-                if slot_visible && group.active_idx == Some(idx) {
+                let is_vis = slot_visible
+                    && (group.active_idx == Some(idx)
+                        || active_split_pair.is_some_and(|(a, b)| idx == a || idx == b));
+                if is_vis {
                     continue;
                 }
                 if let TabKind::Terminal { pane, .. } = &tab.kind {
@@ -5874,9 +6292,49 @@ impl Workspace {
             return;
         }
         let code_slot = self.group_slot(GroupRole::Code);
+        let agent_slot = self.group_slot(GroupRole::Agent);
         if self.groups[code_slot].is_empty() {
-            self.show_toast("Open a file first to pop out File View", false, cx);
-            return;
+            // If an Editor tab is open inside Chrome Split View in the main group, move it out.
+            let inline_ed_idx = self.groups[agent_slot]
+                .active_idx
+                .filter(|&i| {
+                    self.groups[agent_slot]
+                        .tabs
+                        .get(i)
+                        .and_then(|t| t.editor_pane())
+                        .is_some()
+                })
+                .or_else(|| {
+                    self.groups[agent_slot]
+                        .active_split()
+                        .and_then(|(_, a, b, _)| {
+                            [a, b].into_iter().find(|&i| {
+                                self.groups[agent_slot].tabs[i].editor_pane().is_some()
+                            })
+                        })
+                })
+                .or_else(|| {
+                    self.groups[agent_slot]
+                        .tabs
+                        .iter()
+                        .position(|t| t.editor_pane().is_some())
+                });
+            if let Some(ed_idx) = inline_ed_idx {
+                if let Some(old_sid) = self.groups[agent_slot].tabs[ed_idx].split_id {
+                    self.groups[agent_slot].separate_split(old_sid);
+                }
+                let mut tab = self.groups[agent_slot].tabs.remove(ed_idx);
+                tab.split_id = None;
+                let len = self.groups[agent_slot].tabs.len();
+                adjust_active_on_close(&mut self.groups[agent_slot].active_idx, ed_idx, len);
+                self.groups[agent_slot].cleanup_orphan_splits();
+                self.clear_pending_split_if_invalid();
+                self.groups[code_slot].tabs.push(tab);
+                self.groups[code_slot].active_idx = Some(0);
+            } else {
+                self.show_toast("Open a file first to pop out File View", false, cx);
+                return;
+            }
         }
         self.code_window_opening = true;
         let agent_slot = self.group_slot(GroupRole::Agent);
@@ -5992,8 +6450,46 @@ impl Workspace {
             return;
         }
         if !self.groups[code_slot].is_empty() {
-            self.active_group = code_slot;
-            self.split_open = !self.groups[agent_slot].is_empty();
+            if !self.groups[agent_slot].is_empty() {
+                // Dock popped-out files directly into Chrome Split View alongside the active session
+                // so the unified 40px titlebar and `[Session | File]` split stay seamless.
+                let active_code_rel = self.groups[code_slot]
+                    .active_idx
+                    .unwrap_or(0)
+                    .min(self.groups[code_slot].tabs.len().saturating_sub(1));
+                let anchor_idx = self.groups[agent_slot]
+                    .active_split()
+                    .map(|(_, first, _, _)| first)
+                    .or(self.groups[agent_slot].active_idx)
+                    .unwrap_or(0);
+                let base_idx = self.groups[agent_slot].tabs.len();
+                let moved_tabs: Vec<OpenTab> = self.groups[code_slot]
+                    .tabs
+                    .drain(..)
+                    .map(|mut t| {
+                        t.split_id = None;
+                        t
+                    })
+                    .collect();
+                self.groups[code_slot].active_idx = None;
+                self.groups[code_slot].splits.clear();
+                self.groups[agent_slot].tabs.extend(moved_tabs);
+                let target_file_idx = base_idx + active_code_rel;
+                self.split_open = false;
+                self.active_group = agent_slot;
+                self.pair_tabs_in_slot(
+                    agent_slot,
+                    anchor_idx,
+                    target_file_idx,
+                    SplitSide::Second,
+                    SplitOrientation::Horizontal,
+                    None,
+                    cx,
+                );
+            } else {
+                self.active_group = code_slot;
+                self.split_open = false;
+            }
         } else {
             self.active_group = agent_slot;
             self.split_open = false;
@@ -7140,9 +7636,30 @@ impl Workspace {
                     .get(&sid)
                     .map(|m| m.orientation == SplitOrientation::Horizontal)
                     .unwrap_or(true);
+                let switch_label = self.groups[slot].split_indices(sid).map(|(first, second)| {
+                    let (_, pick_side) =
+                        switch_split_target(self.groups[slot].active_idx, first, second);
+                    match (is_horiz, pick_side) {
+                        (true, SplitSide::First) => "Switch Left View (Session / File)…",
+                        (true, SplitSide::Second) => "Switch Right View (Session / File)…",
+                        (false, SplitSide::First) => "Switch Top View (Session / File)…",
+                        (false, SplitSide::Second) => "Switch Bottom View (Session / File)…",
+                    }
+                });
+                let w_sw = ws.clone();
                 let w_rev = ws.clone();
                 let w_ori = ws.clone();
                 let w_sep = ws.clone();
+                if let Some(lbl) = switch_label {
+                    items.push(ContextEntry::item(
+                        icons::SPLIT_HORIZONTAL,
+                        lbl,
+                        None,
+                        move |_, cx| {
+                            w_sw.update(cx, |ws, cx| ws.switch_chrome_split_side(slot, sid, cx));
+                        },
+                    ));
+                }
                 items.push(ContextEntry::item(
                     icons::REFRESH,
                     if is_horiz {
@@ -7220,6 +7737,7 @@ impl Workspace {
                                     orientation: SplitOrientation::Horizontal,
                                 });
                                 ws.active_group = slot;
+                                ws.ensure_file_tree_loaded(cx);
                                 ws.restore_focus(w, cx);
                                 cx.notify();
                             });
@@ -9696,6 +10214,18 @@ impl Workspace {
                                     tab.focus(w, cx);
                                 }
                             }
+                        }))
+                        .drag_over::<DragFile>(|s, _, _, _| s.bg(theme::bg_elevated()))
+                        .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                            cx.stop_propagation();
+                            ws.split_drag_active = false;
+                            ws.open_file_into_slot(
+                                &dragged.server_host,
+                                dragged.path.clone(),
+                                slot,
+                                Some(w),
+                                cx,
+                            );
                         })),
                 )
                 .into_any_element()
@@ -9951,6 +10481,74 @@ impl Workspace {
                                         .hover(|s| s.bg(theme::bg_elevated()))
                                         .active(|s| s.opacity(0.75))
                                         .tooltip(tooltip::tip(split_tip, Some("Ctrl+\\")))
+                                        .drag_over::<DragTab>(|s, _, _, _| {
+                                            s.bg(theme::bg_list_active())
+                                                .border_1()
+                                                .border_color(theme::accent())
+                                        })
+                                        .drag_over::<DragSession>(|s, _, _, _| {
+                                            s.bg(theme::bg_list_active())
+                                                .border_1()
+                                                .border_color(theme::accent())
+                                        })
+                                        .drag_over::<DragFile>(|s, _, _, _| {
+                                            s.bg(theme::bg_list_active())
+                                                .border_1()
+                                                .border_color(theme::accent())
+                                        })
+                                        .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
+                                            cx.stop_propagation();
+                                            ws.split_drag_active = false;
+                                            ws.split_tab_with_active(
+                                                dragged.from_group,
+                                                dragged.tab_idx,
+                                                main_slot,
+                                                SplitSide::Second,
+                                                SplitOrientation::Horizontal,
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }))
+                                        .on_drop(cx.listener(
+                                            move |ws, dragged: &DragSession, w, cx| {
+                                                cx.stop_propagation();
+                                                ws.split_drag_active = false;
+                                                if let Some(sess) = ws
+                                                    .sessions_by_server
+                                                    .get(&dragged.server_host)
+                                                    .and_then(|l| {
+                                                        l.iter()
+                                                            .find(|s| s.id == dragged.session_id)
+                                                    })
+                                                    .cloned()
+                                                {
+                                                    ws.open_session_in_chrome_split(
+                                                        &dragged.server_host,
+                                                        sess,
+                                                        main_slot,
+                                                        SplitSide::Second,
+                                                        SplitOrientation::Horizontal,
+                                                        Some(w),
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
+                                        .on_drop(cx.listener(
+                                            move |ws, dragged: &DragFile, w, cx| {
+                                                cx.stop_propagation();
+                                                ws.split_drag_active = false;
+                                                ws.open_file_in_chrome_split(
+                                                    &dragged.server_host,
+                                                    dragged.path.clone(),
+                                                    main_slot,
+                                                    SplitSide::Second,
+                                                    SplitOrientation::Horizontal,
+                                                    Some(w),
+                                                    cx,
+                                                );
+                                            },
+                                        ))
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
@@ -10549,11 +11147,14 @@ impl Workspace {
         ps: PendingSplit,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let anchor_sid = self.groups[slot]
-            .tabs
-            .get(ps.anchor_idx)
+        let anchor_tab = self.groups[slot].tabs.get(ps.anchor_idx);
+        let anchor_sid = anchor_tab
             .and_then(|t| t.session_id())
             .map(|s| s.to_string());
+        let anchor_file = anchor_tab.and_then(|t| {
+            t.editor_path()
+                .map(|p| (t.server_host.clone(), p.to_string()))
+        });
         let host = self.active_server.clone();
         let mut sessions = self
             .sessions_by_server
@@ -10564,6 +11165,63 @@ impl Workspace {
             sidebar::sort_sessions_by_order(&mut sessions, order);
         }
         sessions.retain(|s| anchor_sid.as_deref() != Some(s.id.as_str()));
+
+        // Collect File View choices: open files first (including detached CodeWindow),
+        // followed by files visible in the Explorer tree.
+        struct PickerFile {
+            host: String,
+            path: String,
+            name: String,
+            sub: String,
+            is_open: bool,
+        }
+        let mut files: Vec<PickerFile> = Vec::new();
+        let mut seen_files: HashSet<(String, String)> = HashSet::new();
+        if let Some(af) = anchor_file {
+            seen_files.insert(af);
+        }
+        for group in &self.groups {
+            for tab in &group.tabs {
+                if let Some(path) = tab.editor_path() {
+                    let key = (tab.server_host.clone(), path.to_string());
+                    if seen_files.insert(key) {
+                        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+                        files.push(PickerFile {
+                            host: tab.server_host.clone(),
+                            path: path.to_string(),
+                            name,
+                            sub: format!("Open in File View · {}", path),
+                            is_open: true,
+                        });
+                    }
+                }
+            }
+        }
+        let file_host = if !self.file_tree.server_host.is_empty() {
+            self.file_tree.server_host.clone()
+        } else {
+            host.clone()
+        };
+        if !file_host.is_empty() && self.clients.contains_key(&file_host) {
+            for row in self.file_tree.visible_rows() {
+                if files.len() >= 12 {
+                    break;
+                }
+                if row.is_dir || row.is_empty_placeholder {
+                    continue;
+                }
+                let key = (file_host.clone(), row.path.clone());
+                if seen_files.insert(key) {
+                    files.push(PickerFile {
+                        host: file_host.clone(),
+                        path: row.path,
+                        name: row.name,
+                        sub: row.parent_dir,
+                        is_open: false,
+                    });
+                }
+            }
+        }
 
         let side = ps.side;
         let orient = ps.orientation;
@@ -10583,6 +11241,7 @@ impl Workspace {
             .drag_over::<DragTab>(|s, _, _, _| s.border_2().border_color(theme::accent()))
             .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
                 cx.stop_propagation();
+                ws.split_drag_active = false;
                 ws.split_tab_with_active(
                     dragged.from_group,
                     dragged.tab_idx,
@@ -10596,6 +11255,7 @@ impl Workspace {
             .drag_over::<DragSession>(|s, _, _, _| s.border_2().border_color(theme::accent()))
             .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
                 cx.stop_propagation();
+                ws.split_drag_active = false;
                 if let Some(sess) = ws
                     .sessions_by_server
                     .get(&dragged.server_host)
@@ -10613,9 +11273,23 @@ impl Workspace {
                     );
                 }
             }))
+            .drag_over::<DragFile>(|s, _, _, _| s.border_2().border_color(theme::accent()))
+            .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                cx.stop_propagation();
+                ws.split_drag_active = false;
+                ws.open_file_in_chrome_split(
+                    &dragged.server_host,
+                    dragged.path.clone(),
+                    slot,
+                    side,
+                    orient,
+                    Some(w),
+                    cx,
+                );
+            }))
             .child(
                 div()
-                    .w(theme::s(320.0))
+                    .w(theme::s(360.0))
                     .max_w_full()
                     .rounded(theme::s(10.0))
                     .bg(theme::bg_rail())
@@ -10676,121 +11350,283 @@ impl Workspace {
                         div()
                             .text_size(theme::st(11.5))
                             .text_color(theme::ink_muted())
-                            .child("Pick a session below, click one in SESSIONS, or drag any tab here."),
+                            .child(
+                                "Pick a session or file below, click one in Explorer, or drag any tab/file here.",
+                            ),
                     )
                     .when(!sessions.is_empty(), |card| {
                         card.child(
                             div()
-                                .id("split-picker-list")
-                                .max_h(theme::s(220.0))
-                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
-                                .gap(theme::s(2.0))
-                                .children(sessions.into_iter().enumerate().map(|(i, s)| {
-                                    let host_c = host.clone();
-                                    let s_clone = s.clone();
-                                    let dot = if s.exited {
-                                        theme::ink_muted()
-                                    } else if s.waiting {
-                                        theme::waiting()
-                                    } else {
-                                        theme::ready()
-                                    };
-                                    let title = s.display_title();
-                                    let sub = format!("{} · {}", s.agent, s.short_dir());
+                                .gap(theme::s(4.0))
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("sp-pick-{i}")))
-                                        .px(theme::s(8.0))
-                                        .py(theme::s(6.0))
-                                        .rounded(theme::s(6.0))
-                                        .bg(theme::bg_canvas())
-                                        .hover(|st| st.bg(theme::bg_elevated()))
-                                        .cursor_pointer()
+                                        .text_size(theme::st(10.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::ink_muted())
+                                        .child("SESSIONS"),
+                                )
+                                .child(
+                                    div()
+                                        .id("split-picker-list")
+                                        .max_h(theme::s(145.0))
+                                        .overflow_y_scroll()
                                         .flex()
-                                        .items_center()
-                                        .gap(theme::s(7.0))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |ws, _, w, cx| {
-                                                cx.stop_propagation();
-                                                ws.open_session_in_chrome_split(
-                                                    &host_c,
-                                                    s_clone.clone(),
-                                                    slot,
-                                                    side,
-                                                    orient,
-                                                    Some(w),
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child(icons::icon(
-                                            icons::TERMINAL,
-                                            13.0,
-                                            theme::ink_secondary(),
-                                        ))
-                                        .child(
+                                        .flex_col()
+                                        .gap(theme::s(2.0))
+                                        .children(sessions.into_iter().enumerate().map(|(i, s)| {
+                                            let host_c = host.clone();
+                                            let s_clone = s.clone();
+                                            let dot = if s.exited {
+                                                theme::ink_muted()
+                                            } else if s.waiting {
+                                                theme::waiting()
+                                            } else {
+                                                theme::ready()
+                                            };
+                                            let title = s.display_title();
+                                            let sub = format!("{} · {}", s.agent, s.short_dir());
                                             div()
-                                                .w(theme::s(6.0))
-                                                .h(theme::s(6.0))
-                                                .rounded(theme::s(3.0))
-                                                .flex_shrink_0()
-                                                .bg(dot),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
+                                                .id(SharedString::from(format!("sp-pick-{i}")))
+                                                .px(theme::s(8.0))
+                                                .py(theme::s(6.0))
+                                                .rounded(theme::s(6.0))
+                                                .bg(theme::bg_canvas())
+                                                .hover(|st| st.bg(theme::bg_elevated()))
+                                                .cursor_pointer()
                                                 .flex()
-                                                .flex_col()
+                                                .items_center()
+                                                .gap(theme::s(7.0))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |ws, _, w, cx| {
+                                                        cx.stop_propagation();
+                                                        ws.open_session_in_chrome_split(
+                                                            &host_c,
+                                                            s_clone.clone(),
+                                                            slot,
+                                                            side,
+                                                            orient,
+                                                            Some(w),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(icons::icon(
+                                                    icons::TERMINAL,
+                                                    13.0,
+                                                    theme::ink_secondary(),
+                                                ))
                                                 .child(
                                                     div()
-                                                        .whitespace_nowrap()
-                                                        .overflow_hidden()
-                                                        .text_size(theme::st(12.0))
-                                                        .text_color(theme::ink_bright())
-                                                        .child(SharedString::from(title)),
+                                                        .w(theme::s(6.0))
+                                                        .h(theme::s(6.0))
+                                                        .rounded(theme::s(3.0))
+                                                        .flex_shrink_0()
+                                                        .bg(dot),
                                                 )
                                                 .child(
                                                     div()
-                                                        .whitespace_nowrap()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .overflow_hidden()
-                                                        .font_family(theme::mono_font_family())
-                                                        .text_size(theme::st(10.0))
-                                                        .text_color(theme::ink_muted())
-                                                        .child(SharedString::from(sub)),
-                                                ),
-                                        )
-                                })),
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .text_size(theme::st(12.0))
+                                                                .text_color(theme::ink_bright())
+                                                                .child(SharedString::from(title)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .font_family(
+                                                                    theme::mono_font_family(),
+                                                                )
+                                                                .text_size(theme::st(10.0))
+                                                                .text_color(theme::ink_muted())
+                                                                .child(SharedString::from(sub)),
+                                                        ),
+                                                )
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(!files.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(theme::s(4.0))
+                                .child(
+                                    div()
+                                        .text_size(theme::st(10.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::ink_muted())
+                                        .child("FILE VIEW"),
+                                )
+                                .child(
+                                    div()
+                                        .id("split-picker-files")
+                                        .max_h(theme::s(155.0))
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(theme::s(2.0))
+                                        .children(files.into_iter().enumerate().map(|(i, f)| {
+                                            let f_host = f.host;
+                                            let f_path = f.path;
+                                            let (f_icon, f_color) =
+                                                file_tree::file_icon_and_color(&f.name, false, false);
+                                            div()
+                                                .id(SharedString::from(format!("sp-file-{i}")))
+                                                .px(theme::s(8.0))
+                                                .py(theme::s(6.0))
+                                                .rounded(theme::s(6.0))
+                                                .bg(theme::bg_canvas())
+                                                .hover(|st| st.bg(theme::bg_elevated()))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::s(7.0))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |ws, _, w, cx| {
+                                                        cx.stop_propagation();
+                                                        ws.open_file_in_chrome_split(
+                                                            &f_host,
+                                                            f_path.clone(),
+                                                            slot,
+                                                            side,
+                                                            orient,
+                                                            Some(w),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(icons::icon(f_icon, 13.5, f_color))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .text_size(theme::st(12.0))
+                                                                .text_color(theme::ink_bright())
+                                                                .child(SharedString::from(f.name)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .font_family(
+                                                                    theme::mono_font_family(),
+                                                                )
+                                                                .text_size(theme::st(10.0))
+                                                                .text_color(if f.is_open {
+                                                                    theme::accent_link()
+                                                                } else {
+                                                                    theme::ink_muted()
+                                                                })
+                                                                .child(SharedString::from(f.sub)),
+                                                        ),
+                                                )
+                                        })),
+                                ),
                         )
                     })
                     .child(
                         div()
-                            .id("split-picker-new")
-                            .h(theme::s(30.0))
-                            .rounded(theme::s(6.0))
-                            .bg(theme::btn_primary_bg())
-                            .hover(|s| s.bg(theme::btn_primary_hover()))
-                            .active(|s| s.opacity(0.8))
-                            .cursor_pointer()
                             .flex()
                             .items_center()
-                            .justify_center()
                             .gap(theme::s(6.0))
-                            .text_size(theme::st(12.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::btn_primary_fg())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|ws, _, w, cx| {
-                                    cx.stop_propagation();
-                                    ws.open_new_session_modal(w, cx);
-                                }),
+                            .child(
+                                div()
+                                    .id("split-picker-new")
+                                    .flex_1()
+                                    .h(theme::s(30.0))
+                                    .rounded(theme::s(6.0))
+                                    .bg(theme::btn_primary_bg())
+                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .active(|s| s.opacity(0.8))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(theme::s(6.0))
+                                    .text_size(theme::st(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::btn_primary_fg())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|ws, _, w, cx| {
+                                            cx.stop_propagation();
+                                            ws.open_new_session_modal(w, cx);
+                                        }),
+                                    )
+                                    .child(icons::icon(icons::ADD, 13.0, theme::btn_primary_fg()))
+                                    .child("New Session"),
                             )
-                            .child(icons::icon(icons::ADD, 13.0, theme::btn_primary_fg()))
-                            .child("New Session in Split"),
+                            .child(
+                                div()
+                                    .id("split-picker-browse-files")
+                                    .flex_1()
+                                    .h(theme::s(30.0))
+                                    .rounded(theme::s(6.0))
+                                    .bg(theme::bg_surface())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .hover(|s| {
+                                        s.bg(theme::bg_elevated())
+                                            .border_color(theme::border_strong())
+                                    })
+                                    .active(|s| s.opacity(0.8))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(theme::s(6.0))
+                                    .text_size(theme::st(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::ink_primary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|ws, _, _, cx| {
+                                            cx.stop_propagation();
+                                            ws.sidebar_open = true;
+                                            ws.files_expanded = true;
+                                            ws.settings.show_files_in_explorer = true;
+                                            if ws.file_tree.root_path.is_empty() {
+                                                let host = ws.active_server.clone();
+                                                if !host.is_empty() {
+                                                    ws.load_tree_root(&host, "~", cx);
+                                                }
+                                            }
+                                            ws.show_toast(
+                                                "Click or drag any file in Explorer to open it in Split View",
+                                                false,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(icons::icon(
+                                        icons::FILES,
+                                        13.0,
+                                        theme::accent_link(),
+                                    ))
+                                    .child("Browse Files"),
+                            ),
                     ),
             )
             .into_any_element()
@@ -10829,6 +11665,12 @@ impl Workspace {
                             .border_2()
                             .border_color(theme::accent())
                     })
+                    .drag_over::<DragFile>(|s, _, _, _| {
+                        s.opacity(0.94)
+                            .bg(theme::bg_list_active())
+                            .border_2()
+                            .border_color(theme::accent())
+                    })
                     .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
                         cx.stop_propagation();
                         ws.split_drag_active = false;
@@ -10861,6 +11703,19 @@ impl Workspace {
                                 cx,
                             );
                         }
+                    }))
+                    .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                        cx.stop_propagation();
+                        ws.split_drag_active = false;
+                        ws.open_file_in_chrome_split(
+                            &dragged.server_host,
+                            dragged.path.clone(),
+                            slot,
+                            side,
+                            orientation,
+                            Some(w),
+                            cx,
+                        );
                     }))
                     .child(
                         div()
@@ -11003,9 +11858,10 @@ impl Workspace {
         let role_icon = role.icon();
         let active_tab_el = group.active_tab().map(|t| t.into_pane_element());
         let breadcrumbs = if active_chrome_split.is_none() && pending_here.is_none() {
+            let scope = format!("{slot}-s");
             group
                 .active_tab()
-                .and_then(|t| self.render_tab_breadcrumbs(t, cx))
+                .and_then(|t| self.render_tab_breadcrumbs(t, &scope, cx))
         } else {
             None
         };
@@ -11127,6 +11983,20 @@ impl Workspace {
                                     }
                                 }
                             }))
+                            .drag_over::<DragFile>(|s, _, _, _| {
+                                s.bg(theme::bg_elevated()).border_color(theme::accent())
+                            })
+                            .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                                cx.stop_propagation();
+                                ws.split_drag_active = false;
+                                ws.open_file_into_slot(
+                                    &dragged.server_host,
+                                    dragged.path.clone(),
+                                    slot,
+                                    Some(w),
+                                    cx,
+                                );
+                            }))
                             .drag_over::<DragBlock>(|s, _, _, _| {
                                 s.bg(theme::bg_list_active()).border_color(theme::accent())
                             })
@@ -11225,6 +12095,11 @@ impl Workspace {
                                     .border_1()
                                     .border_color(theme::accent())
                             })
+                            .drag_over::<DragFile>(|s, _, _, _| {
+                                s.bg(theme::bg_list_active())
+                                    .border_1()
+                                    .border_color(theme::accent())
+                            })
                             .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
                                 cx.stop_propagation();
                                 ws.split_drag_active = false;
@@ -11257,6 +12132,19 @@ impl Workspace {
                                         cx,
                                     );
                                 }
+                            }))
+                            .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                                cx.stop_propagation();
+                                ws.split_drag_active = false;
+                                ws.open_file_in_chrome_split(
+                                    &dragged.server_host,
+                                    dragged.path.clone(),
+                                    slot,
+                                    SplitSide::Second,
+                                    SplitOrientation::Horizontal,
+                                    Some(w),
+                                    cx,
+                                );
                             }))
                             .flex()
                             .items_center()
@@ -11312,8 +12200,10 @@ impl Workspace {
             let ratio = meta.ratio.clamp(0.20, 0.80);
             let first_focused = self.active_group == slot && active_idx == Some(first_idx);
             let second_focused = self.active_group == slot && active_idx == Some(second_idx);
-            let first_bc = self.render_tab_breadcrumbs(&group.tabs[first_idx], cx);
-            let second_bc = self.render_tab_breadcrumbs(&group.tabs[second_idx], cx);
+            let first_bc =
+                self.render_tab_breadcrumbs(&group.tabs[first_idx], &format!("{slot}-1"), cx);
+            let second_bc =
+                self.render_tab_breadcrumbs(&group.tabs[second_idx], &format!("{slot}-2"), cx);
             let first_pane = group.tabs[first_idx].into_pane_element();
             let second_pane = group.tabs[second_idx].into_pane_element();
 
@@ -11651,6 +12541,30 @@ impl Workspace {
                     }
                 }
             }))
+            .drag_over::<DragFile>(|s, _, _, _| s.border_2().border_color(theme::accent()))
+            .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                cx.stop_propagation();
+                ws.split_drag_active = false;
+                if ws.groups[slot].is_empty() {
+                    ws.open_file_into_slot(
+                        &dragged.server_host,
+                        dragged.path.clone(),
+                        slot,
+                        Some(w),
+                        cx,
+                    );
+                } else {
+                    ws.open_file_in_chrome_split(
+                        &dragged.server_host,
+                        dragged.path.clone(),
+                        slot,
+                        SplitSide::Second,
+                        SplitOrientation::Horizontal,
+                        Some(w),
+                        cx,
+                    );
+                }
+            }))
             .drag_over::<DragBlock>(|s, _, _, _| s.border_2().border_color(theme::accent()))
             .on_drop(cx.listener(move |ws, dragged: &DragBlock, _, cx| {
                 cx.stop_propagation();
@@ -11707,7 +12621,12 @@ impl Workspace {
     }
 
     /// Scoped VS Code Breadcrumbs Bar for a specific Editor or Terminal tab inside its block.
-    fn render_tab_breadcrumbs(&self, tab: &OpenTab, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_tab_breadcrumbs(
+        &self,
+        tab: &OpenTab,
+        id_scope: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if let Some(editor) = tab.editor_pane() {
             let ed = editor.read(cx);
             let host = ed.server_host.clone();
@@ -11729,6 +12648,8 @@ impl Workspace {
             };
             let host_pc = host.clone();
             let path_pc = path.clone();
+            let host_win = host.clone();
+            let path_win = path.clone();
             let ed_follow = editor.clone();
             let ed_reload = editor.clone();
             let ed_save = editor.clone();
@@ -11849,7 +12770,7 @@ impl Workspace {
                             .gap(theme::s(4.0))
                             .child(
                                 div()
-                                    .id("ed-follow-agent")
+                                    .id(SharedString::from(format!("ed-follow-agent-{id_scope}")))
                                     .h(theme::s(22.0))
                                     .px(theme::s(7.0))
                                     .rounded(theme::s(5.0))
@@ -11893,7 +12814,7 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .id("ed-follow-edits")
+                                    .id(SharedString::from(format!("ed-follow-edits-{id_scope}")))
                                     .h(theme::s(22.0))
                                     .px(theme::s(7.0))
                                     .rounded(theme::s(5.0))
@@ -11930,7 +12851,7 @@ impl Workspace {
                             )
                             .when(conflict || dirty, |el| {
                                 el.child(breadcrumb_action(
-                                    "bc-ed-reload",
+                                    SharedString::from(format!("bc-ed-reload-{id_scope}")),
                                     "Reload",
                                     "Reload file from server",
                                     None,
@@ -11940,7 +12861,7 @@ impl Workspace {
                                 ))
                             })
                             .child(breadcrumb_action(
-                                "bc-ed-open-pc",
+                                SharedString::from(format!("bc-ed-open-pc-{id_scope}")),
                                 "Open on PC",
                                 "Download and open this file in your OS default app",
                                 None,
@@ -11950,7 +12871,7 @@ impl Workspace {
                             ))
                             .child(
                                 div()
-                                    .id("ed-save-btn")
+                                    .id(SharedString::from(format!("ed-save-btn-{id_scope}")))
                                     .h(theme::s(22.0))
                                     .px(theme::s(8.0))
                                     .rounded(theme::s(5.0))
@@ -11998,7 +12919,7 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .id("ed-popout-window")
+                                    .id(SharedString::from(format!("ed-popout-window-{id_scope}")))
                                     .h(theme::s(22.0))
                                     .px(theme::s(7.0))
                                     .rounded(theme::s(5.0))
@@ -12018,9 +12939,15 @@ impl Workspace {
                                     .font_family(theme::mono_font_family())
                                     .text_size(theme::st(10.0))
                                     .text_color(theme::ink_primary())
-                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                    .on_click(cx.listener(move |ws, _, window, cx| {
                                         cx.stop_propagation();
-                                        ws.pop_out_code_window(cx);
+                                        ws.open_editor_tab_with_target(
+                                            &host_win,
+                                            path_win.clone(),
+                                            FileOpenTarget::SeparateWindow,
+                                            Some(window),
+                                            cx,
+                                        );
                                     }))
                                     .child(icons::icon(
                                         icons::OPEN_EXTERNAL,
@@ -12130,21 +13057,21 @@ impl Workspace {
                         .gap(theme::s(2.0))
                         .when(show_agent_cmds, |row| {
                             row.child(breadcrumb_action(
-                                "bc-compact",
+                                SharedString::from(format!("bc-compact-{id_scope}")),
                                 "/compact",
                                 "Send /compact to active agent",
                                 None,
                                 cx.listener(|ws, _, _, cx| ws.send_quick_action("/compact", cx)),
                             ))
                             .child(breadcrumb_action(
-                                "bc-clear",
+                                SharedString::from(format!("bc-clear-{id_scope}")),
                                 "/clear",
                                 "Send /clear to active agent",
                                 None,
                                 cx.listener(|ws, _, _, cx| ws.send_quick_action("/clear", cx)),
                             ))
                             .child(breadcrumb_action(
-                                "bc-model",
+                                SharedString::from(format!("bc-model-{id_scope}")),
                                 "/model",
                                 "Send /model to active agent",
                                 None,
@@ -12152,7 +13079,7 @@ impl Workspace {
                             ))
                         })
                         .child(breadcrumb_action(
-                            "bc-ctrlc",
+                            SharedString::from(format!("bc-ctrlc-{id_scope}")),
                             "^C",
                             "Send interrupt signal",
                             Some(if cfg!(target_os = "macos") { "⌃C" } else { "Ctrl+C" }),
@@ -12167,7 +13094,7 @@ impl Workspace {
                         )
                         .child(
                             div()
-                                .id("bc-paste")
+                                .id(SharedString::from(format!("bc-paste-{id_scope}")))
                                 .w(theme::s(22.0))
                                 .h(theme::s(20.0))
                                 .rounded(theme::s(5.0))
@@ -12191,7 +13118,7 @@ impl Workspace {
                         )
                         .child(
                             div()
-                                .id("bc-rename")
+                                .id(SharedString::from(format!("bc-rename-{id_scope}")))
                                 .w(theme::s(22.0))
                                 .h(theme::s(20.0))
                                 .rounded(theme::s(5.0))
@@ -13877,16 +14804,20 @@ impl Render for Workspace {
                     .map(|p| p.read(cx).session.id.clone())
             });
         let mut split_session_ids: Vec<String> = Vec::new();
+        let mut split_file_paths: Vec<String> = Vec::new();
         for slot in [self.active_group, 1 - self.active_group] {
             if let Some((_, a, b, _)) = self.groups[slot].active_split() {
                 for idx in [a, b] {
-                    if let Some(sid) = self.groups[slot]
-                        .tabs
-                        .get(idx)
-                        .and_then(|t| t.session_id())
-                    {
-                        if !split_session_ids.iter().any(|x| x == sid) {
-                            split_session_ids.push(sid.to_string());
+                    if let Some(tab) = self.groups[slot].tabs.get(idx) {
+                        if let Some(sid) = tab.session_id() {
+                            if !split_session_ids.iter().any(|x| x == sid) {
+                                split_session_ids.push(sid.to_string());
+                            }
+                        }
+                        if let Some(path) = tab.editor_path() {
+                            if !split_file_paths.iter().any(|x| x == path) {
+                                split_file_paths.push(path.to_string());
+                            }
                         }
                     }
                 }
@@ -13918,6 +14849,7 @@ impl Render for Workspace {
                         .map(|v| v.as_slice()),
                     active_session_id: active_session_id.as_deref(),
                     split_session_ids: &split_session_ids,
+                    split_file_paths: &split_file_paths,
                     active_latency_ms,
                     servers_expanded: self.servers_expanded,
                     personal_expanded: self.personal_expanded,
@@ -16665,7 +17597,7 @@ fn titlebar_icon_btn(
 }
 
 fn breadcrumb_action(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     label: &'static str,
     tip_label: &'static str,
     shortcut: Option<&'static str>,
@@ -17624,6 +18556,23 @@ mod tests {
         assert!(separate_split_in(&mut tabs, &mut splits, sid2));
         assert_eq!(tabs, vec![MockTab("b", None), MockTab("a", None)]);
         assert!(splits.is_empty());
+    }
+
+    #[test]
+    fn file_split_side_and_switch_target_preserve_session_and_focus() {
+        // `[Session | Session]` -> file goes on Second (Right/Bottom)
+        assert_eq!(preferred_file_split_side(false, false), SplitSide::Second);
+        // `[Session | File]` -> new file replaces Second (File half), keeping Session
+        assert_eq!(preferred_file_split_side(false, true), SplitSide::Second);
+        // `[File | Session]` -> new file replaces First (File half), keeping Session
+        assert_eq!(preferred_file_split_side(true, false), SplitSide::First);
+        // `[File | File]` -> new file goes on Second
+        assert_eq!(preferred_file_split_side(true, true), SplitSide::Second);
+
+        // Switching a split view anchors the focused pane and replaces the opposite side
+        assert_eq!(switch_split_target(Some(0), 0, 1), (0, SplitSide::Second));
+        assert_eq!(switch_split_target(Some(1), 0, 1), (1, SplitSide::First));
+        assert_eq!(switch_split_target(None, 2, 3), (2, SplitSide::Second));
     }
 
     #[test]

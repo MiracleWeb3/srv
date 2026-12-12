@@ -10,7 +10,7 @@ use crate::client::SessionInfo;
 use crate::config::Server;
 use crate::icons;
 use crate::theme;
-use crate::views::drag::{DragExplorerSection, DragGhost, DragSession};
+use crate::views::drag::{DragExplorerSection, DragFile, DragGhost, DragSession};
 use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
 use crate::views::text_input::TextInput;
 use crate::views::tooltip;
@@ -96,6 +96,7 @@ pub struct SidebarProps<'a> {
     pub session_order: Option<&'a [String]>,
     pub active_session_id: Option<&'a str>,
     pub split_session_ids: &'a [String],
+    pub split_file_paths: &'a [String],
     pub active_latency_ms: Option<u32>,
     pub servers_expanded: bool,
     pub personal_expanded: bool,
@@ -1020,12 +1021,24 @@ pub fn render_sidebar(
                                         .flex_col()
                                         .children(vis_c.into_iter().enumerate().map(
                                             |(ridx, row)| {
+                                                let file_host = if !tree.server_host.is_empty() {
+                                                    tree.server_host.as_str()
+                                                } else {
+                                                    props.active_server
+                                                };
                                                 let is_sel = tree.selected.as_deref()
                                                     == Some(row.path.as_str());
+                                                let is_split = !row.is_dir
+                                                    && props
+                                                        .split_file_paths
+                                                        .iter()
+                                                        .any(|p| p == &row.path);
                                                 render_tree_row(
                                                     ridx,
+                                                    file_host,
                                                     row,
                                                     is_sel,
+                                                    is_split,
                                                     props.file_hover,
                                                     on_action.clone(),
                                                 )
@@ -1086,8 +1099,10 @@ pub fn render_sidebar(
 
 fn render_tree_row(
     idx: usize,
+    file_host: &str,
     row: file_tree::VisibleTreeRow,
     is_selected: bool,
+    is_split_file: bool,
     file_hover: &theme::HoverCrossfade<String>,
     on_action: impl Fn(SidebarAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
@@ -1136,13 +1151,18 @@ fn render_tree_row(
     let act_click = on_action.clone();
     let act_rclick = on_action.clone();
     let act_drop = on_action.clone();
+    let act_drag = on_action.clone();
     let act_hov = on_action.clone();
+    let act_split = on_action.clone();
     let act_win = on_action.clone();
     let act_ins = on_action.clone();
     let act_del = on_action.clone();
     let act_root = on_action;
 
     let row_ctx = row.clone();
+    let drag_host = file_host.to_string();
+    let drag_path = row.path.clone();
+    let drag_name = row.name.clone();
     let path_click = row.path.clone();
     let path_hov = row.path.clone();
     let path_drop = if row.is_dir {
@@ -1150,6 +1170,7 @@ fn render_tree_row(
     } else {
         row.parent_dir.clone()
     };
+    let path_split = row.path.clone();
     let path_win = row.path.clone();
     let path_ins = row.path.clone();
     let path_del = row.path.clone();
@@ -1166,8 +1187,13 @@ fn render_tree_row(
         .rounded(theme::s(5.0))
         .bg(if is_selected {
             theme::bg_list_active()
+        } else if is_split_file {
+            theme::bg_elevated()
         } else {
             theme::bg_rail()
+        })
+        .when(is_split_file && !is_selected, |el| {
+            el.border_l_2().border_color(theme::accent())
         })
         .on_hover(move |&entered, w, cx| {
             act_hov(SidebarAction::HoverFile(path_hov.clone(), entered), w, cx);
@@ -1177,6 +1203,25 @@ fn render_tree_row(
         .flex()
         .items_center()
         .when_some(row_hov_backdrop, |el, b| el.child(b))
+        .when(!is_dir, |el| {
+            el.on_drag(
+                DragFile {
+                    server_host: drag_host,
+                    path: drag_path,
+                    title: drag_name,
+                    icon: icon_svg,
+                },
+                move |d, _, w, cx| {
+                    act_drag(SidebarAction::SessionDragStarted, w, cx);
+                    let lbl = d.title.clone();
+                    let ic = d.icon;
+                    cx.new(|_| DragGhost {
+                        icon: ic,
+                        label: lbl,
+                    })
+                },
+            )
+        })
         .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::accent_tint()))
         .on_drop(move |paths: &ExternalPaths, w, cx| {
             cx.stop_propagation();
@@ -1289,19 +1334,33 @@ fn render_tree_row(
                     .gap(theme::s(2.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(!row.is_dir, |actions| {
-                        actions.child(row_action_btn(
-                            SharedString::from(format!("ft-win-{idx}")),
-                            "Open in Separate Window",
-                            icons::OPEN_EXTERNAL,
-                            theme::accent_link(),
-                            move |w, cx| {
-                                act_win(
-                                    SidebarAction::OpenFileInWindow(path_win.clone()),
-                                    w,
-                                    cx,
-                                );
-                            },
-                        ))
+                        actions
+                            .child(row_action_btn(
+                                SharedString::from(format!("ft-split-{idx}")),
+                                "Open in Split View",
+                                icons::SPLIT_HORIZONTAL,
+                                theme::accent_link(),
+                                move |w, cx| {
+                                    act_split(
+                                        SidebarAction::OpenFile(path_split.clone(), true),
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(row_action_btn(
+                                SharedString::from(format!("ft-win-{idx}")),
+                                "Open in Separate Window",
+                                icons::OPEN_EXTERNAL,
+                                theme::ink_secondary(),
+                                move |w, cx| {
+                                    act_win(
+                                        SidebarAction::OpenFileInWindow(path_win.clone()),
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ))
                     })
                     .when(row.is_dir, |actions| {
                         actions.child(row_action_btn(

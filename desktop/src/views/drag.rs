@@ -40,6 +40,15 @@ pub struct DragSession {
     pub title: String,
 }
 
+/// Drag payload for dragging a file from the Explorer FILES tree into Split View.
+#[derive(Clone, Debug)]
+pub struct DragFile {
+    pub server_host: String,
+    pub path: String,
+    pub title: String,
+    pub icon: &'static str,
+}
+
 /// Drag payload for 60fps mouse-driven resize splitters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragSplitter {
