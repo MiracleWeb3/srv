@@ -132,11 +132,11 @@ pub fn render_srv_mark(size_px: f32, color: gpui::Rgba) -> impl IntoElement {
     icons::icon(icons::SRV_MARK, size_px, color)
 }
 
-/// Framed two-tone Recraft SRV emblem (accent upper ribbon + ivory lower ribbon).
+/// Framed two-tone Apple Tahoe SRV emblem (satin chevron + glowing accent block cursor).
 /// Automatically harmonizes with whichever desktop theme is active.
 pub fn render_srv_brand_badge(size_px: f32) -> impl IntoElement {
     let radius = (size_px * 0.24).clamp(5.0, 18.0);
-    let inner = size_px * 0.86;
+    let inner = size_px * 0.68;
     div()
         .relative()
         .w(theme::s(size_px))

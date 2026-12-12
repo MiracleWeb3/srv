@@ -2232,18 +2232,7 @@ fn render_updates_pane(
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(12.0))
-                                .child(
-                                    div()
-                                        .w(theme::s(38.0))
-                                        .h(theme::s(38.0))
-                                        .flex_shrink_0()
-                                        .rounded(theme::s(9.0))
-                                        .bg(theme::accent())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(icons::icon(icons::SRV_MARK, 22.0, rgb(0xFFFFFF))),
-                                )
+                                .child(crate::views::sidebar::render_srv_brand_badge(38.0))
                                 .child(
                                     div()
                                         .flex_1()

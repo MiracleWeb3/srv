@@ -1,5 +1,64 @@
 #[cfg(target_os = "linux")]
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/srv-desktop-64.png");
+#[cfg(target_os = "linux")]
+const APP_ICON_128_PNG: &[u8] = include_bytes!("../assets/srv-desktop-128.png");
+#[cfg(target_os = "linux")]
+const APP_ICON_SVG: &[u8] = include_bytes!("../assets/srv-desktop.svg");
+
+/// Keeps the user's XDG hicolor icons in sync with the running binary so auto-updates
+/// refresh GNOME/KDE/XFCE docks, Alt+Tab switchers, and app menus without reinstalling `.deb`.
+#[cfg(target_os = "linux")]
+fn sync_user_xdg_icons_once() {
+    use std::path::PathBuf;
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let base = PathBuf::from(home.clone()).join(".local/share/icons/hicolor");
+        let mut changed = false;
+        for (rel, bytes) in [
+            ("128x128/apps/srv-desktop.png", APP_ICON_128_PNG),
+            ("scalable/apps/srv-desktop.svg", APP_ICON_SVG),
+        ] {
+            let dst = base.join(rel);
+            if std::fs::read(&dst).ok().as_deref() == Some(bytes) {
+                continue;
+            }
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = dst.with_extension("tmp");
+            if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &dst).is_ok() {
+                changed = true;
+            }
+        }
+        // Refresh any legacy user-local 512px/pixmap copies left by older install.sh runs
+        // so XDG icon lookup never serves the pre-v0.9.14 square icon.
+        for legacy in [
+            base.join("512x512/apps/srv-desktop.png"),
+            PathBuf::from(home).join(".local/share/pixmaps/srv-desktop.png"),
+        ] {
+            if legacy.is_file() && std::fs::read(&legacy).ok().as_deref() != Some(APP_ICON_128_PNG) {
+                let tmp = legacy.with_extension("tmp");
+                if std::fs::write(&tmp, APP_ICON_128_PNG).is_ok()
+                    && std::fs::rename(&tmp, &legacy).is_ok()
+                {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = std::process::Command::new("gtk-update-icon-cache")
+                .args(["-f", "-t"])
+                .arg(&base)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    });
+}
 
 /// Decodes a PNG image into the EWMH `_NET_WM_ICON` CARDINAL array:
 /// `[width, height, argb0, argb1, ...]`.
@@ -31,9 +90,16 @@ fn decode_net_wm_icon(png_bytes: &[u8]) -> Option<Vec<u32>> {
 /// No-op on Wayland, Windows (GPUI loads Resource ID 1), and macOS (`SRV.app`).
 #[cfg(target_os = "linux")]
 pub fn apply() {
-    let Some(icon_data) = decode_net_wm_icon(APP_ICON_PNG) else {
+    let mut icon_data = Vec::new();
+    if let Some(hi) = decode_net_wm_icon(APP_ICON_128_PNG) {
+        icon_data.extend(hi);
+    }
+    if let Some(lo) = decode_net_wm_icon(APP_ICON_PNG) {
+        icon_data.extend(lo);
+    }
+    if icon_data.is_empty() {
         return;
-    };
+    }
     let my_pid = std::process::id();
     std::thread::spawn(move || {
         use std::time::Duration;
@@ -98,10 +164,12 @@ pub fn apply() {
                 }
             }
             if applied {
+                sync_user_xdg_icons_once();
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        sync_user_xdg_icons_once();
     });
 }
 
@@ -561,12 +629,20 @@ mod tests {
 
     #[test]
     fn embedded_icon_decodes_to_net_wm_icon_argb() {
-        let data = decode_net_wm_icon(APP_ICON_PNG).expect("decode embedded png");
+        let data = decode_net_wm_icon(APP_ICON_PNG).expect("decode embedded 64px png");
         assert_eq!(data[0], 64);
         assert_eq!(data[1], 64);
         assert_eq!(data.len(), 2 + 64 * 64);
+        assert_eq!(data[2] >> 24, 0x00, "squircle corner must be transparent");
         let center = data[2 + 32 * 64 + 32];
-        assert_eq!(center >> 24, 0xFF);
+        assert_eq!(center >> 24, 0xFF, "squircle center must be opaque");
+
+        let hi = decode_net_wm_icon(APP_ICON_128_PNG).expect("decode embedded 128px png");
+        assert_eq!(hi[0], 128);
+        assert_eq!(hi[1], 128);
+        assert_eq!(hi.len(), 2 + 128 * 128);
+        assert_eq!(hi[2] >> 24, 0x00);
+        assert_eq!(hi[2 + 64 * 128 + 64] >> 24, 0xFF);
     }
 
     #[test]

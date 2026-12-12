@@ -1869,10 +1869,15 @@ fn play_wav_blocking(_wav_path: &std::path::Path, _kind: NotificationKind) {}
 #[cfg(target_os = "linux")]
 fn resolve_notification_icon() -> String {
     if let Ok(home) = std::env::var("HOME") {
-        let user_icon =
-            PathBuf::from(home).join(".local/share/icons/hicolor/512x512/apps/srv-desktop.png");
-        if user_icon.is_file() {
-            return user_icon.to_string_lossy().to_string();
+        let base = PathBuf::from(home).join(".local/share/icons/hicolor");
+        for rel in [
+            "128x128/apps/srv-desktop.png",
+            "512x512/apps/srv-desktop.png",
+        ] {
+            let user_icon = base.join(rel);
+            if user_icon.is_file() {
+                return user_icon.to_string_lossy().to_string();
+            }
         }
     }
     let sys_icon = PathBuf::from("/usr/share/icons/hicolor/512x512/apps/srv-desktop.png");
