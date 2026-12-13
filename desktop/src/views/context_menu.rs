@@ -114,7 +114,9 @@ pub fn render_context_menu(
         .sum::<f32>()
         + theme::sf(12.0);
 
-    let (x, y) = clamp_menu_origin(state.position, menu_w, est_h, viewport);
+    let vh = f32::from(viewport.height).max(240.0);
+    let clamped_h = est_h.min((vh - 16.0).max(160.0));
+    let (x, y) = clamp_menu_origin(state.position, menu_w, clamped_h, viewport);
     let close_l = on_close.clone();
     let close_r = on_close.clone();
     let seq = state.anim_seq;
@@ -125,6 +127,8 @@ pub fn render_context_menu(
         .left(px(x))
         .top(px(y))
         .w(px(menu_w))
+        .max_h(px((vh - 16.0).max(160.0)))
+        .overflow_y_scroll()
         .py(theme::s(4.0))
         .px(theme::s(4.0))
         .rounded(theme::s(8.0))

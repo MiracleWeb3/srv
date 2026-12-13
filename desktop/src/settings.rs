@@ -4,6 +4,87 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PaneSettingsOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tui_wheel_sensitivity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predictive_echo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_on_select: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_size: Option<usize>,
+}
+
+impl PaneSettingsOverride {
+    pub fn is_empty(&self) -> bool {
+        self.font_size.is_none()
+            && self.line_height.is_none()
+            && self.font_family.is_none()
+            && self.cursor_shape.is_none()
+            && self.scroll_speed.is_none()
+            && self.tui_wheel_sensitivity.is_none()
+            && self.predictive_echo.is_none()
+            && self.copy_on_select.is_none()
+            && self.tab_size.is_none()
+    }
+
+    pub fn clamp(&mut self) {
+        self.font_size = self
+            .font_size
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(6.0, 24.0) * 2.0).round() / 2.0);
+        self.line_height = self
+            .line_height
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(1.00, 1.80) * 20.0).round() / 20.0);
+        if let Some(ref f) = self.font_family {
+            let t = f.trim();
+            if t.is_empty() {
+                self.font_family = None;
+            } else if t != f {
+                self.font_family = Some(t.to_string());
+            }
+        }
+        if let Some(ref c) = self.cursor_shape {
+            self.cursor_shape = match c.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some("auto".to_string()),
+                "block" => Some("block".to_string()),
+                "beam" => Some("beam".to_string()),
+                "underline" => Some("underline".to_string()),
+                _ => None,
+            };
+        }
+        self.scroll_speed = self
+            .scroll_speed
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0.25, 3.0) * 4.0).round() / 4.0);
+        self.tui_wheel_sensitivity = self
+            .tui_wheel_sensitivity
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0.25, 3.0) * 4.0).round() / 4.0);
+        self.tab_size = self.tab_size.map(|v| v.clamp(2, 8));
+    }
+}
+
+pub fn terminal_pane_settings_key(server_host: &str, session_id: &str) -> String {
+    format!("term:{server_host}:{session_id}")
+}
+
+pub fn editor_pane_settings_key(server_host: &str, path: &str) -> String {
+    format!("file:{server_host}:{path}")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopSettings {
     #[serde(default = "default_theme")]
@@ -109,6 +190,8 @@ pub struct DesktopSettings {
     pub arcade_theme: String,
     #[serde(default)]
     pub reduced_motion: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pane_settings: HashMap<String, PaneSettingsOverride>,
 }
 
 fn default_sidebar_width() -> f32 {
@@ -281,6 +364,7 @@ impl Default for DesktopSettings {
             arcade_lang: default_arcade_lang(),
             arcade_theme: default_arcade_theme(),
             reduced_motion: false,
+            pane_settings: HashMap::new(),
         }
     }
 }
@@ -406,6 +490,13 @@ impl DesktopSettings {
             }
             *ids = clean;
             !ids.is_empty()
+        });
+        self.pane_settings.retain(|key, ov| {
+            if key.trim().is_empty() {
+                return false;
+            }
+            ov.clamp();
+            !ov.is_empty()
         });
     }
 
@@ -599,5 +690,39 @@ mod tests {
         }
         assert_eq!(s.recent_dirs.get("srv1").unwrap().len(), MAX_RECENT_DIRS);
         assert_eq!(s.recent_dirs.get("srv1").unwrap()[0], "/tmp/dir-19");
+    }
+
+    #[test]
+    fn pane_settings_override_roundtrip_clamp_and_prune() {
+        let mut s = DesktopSettings::default();
+        let k_term = terminal_pane_settings_key("srv1", "sess-1");
+        let k_empty = editor_pane_settings_key("srv1", "/tmp/a.rs");
+        s.pane_settings.insert(
+            k_term.clone(),
+            PaneSettingsOverride {
+                font_size: Some(4.2),
+                line_height: Some(1.04),
+                font_family: Some("  JetBrains Mono ".into()),
+                cursor_shape: Some("BEAM".into()),
+                scroll_speed: Some(9.0),
+                tui_wheel_sensitivity: Some(0.1),
+                predictive_echo: Some(false),
+                copy_on_select: Some(true),
+                tab_size: Some(12),
+            },
+        );
+        s.pane_settings.insert(k_empty.clone(), PaneSettingsOverride::default());
+        s.clamp();
+        assert!(!s.pane_settings.contains_key(&k_empty));
+        let ov = s.pane_settings.get(&k_term).expect("kept clamped override");
+        assert_eq!(ov.font_size, Some(6.0));
+        assert_eq!(ov.line_height, Some(1.05));
+        assert_eq!(ov.font_family.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(ov.cursor_shape.as_deref(), Some("beam"));
+        assert_eq!(ov.scroll_speed, Some(3.0));
+        assert_eq!(ov.tui_wheel_sensitivity, Some(0.25));
+        assert_eq!(ov.predictive_echo, Some(false));
+        assert_eq!(ov.copy_on_select, Some(true));
+        assert_eq!(ov.tab_size, Some(8));
     }
 }

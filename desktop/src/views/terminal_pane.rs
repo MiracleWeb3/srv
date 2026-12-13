@@ -237,6 +237,7 @@ pub struct TerminalPane {
     link_hover_seq: u64,
     pending_link_click: Option<(usize, usize, TerminalLink)>,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, Option<TerminalLinkKind>, &mut Window, &mut App)>>,
+    on_zoom: Option<Rc<dyn Fn(f32, &mut Window, &mut App)>>,
     on_open_link: Option<Rc<dyn Fn(TerminalLinkKind, bool, &mut Window, &mut App)>>,
     on_exit: Option<Rc<dyn Fn(String, &mut App)>>,
     on_file_hint: Option<Rc<dyn Fn(String, Option<usize>, &mut App)>>,
@@ -274,6 +275,39 @@ impl TerminalPane {
         let focus_handle = cx.focus_handle();
         let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<(usize, usize)>();
 
+        let pane_key = crate::settings::terminal_pane_settings_key(&server_host, &session.id);
+        let ov = settings.pane_settings.get(&pane_key);
+        let eff_font_size = ov
+            .and_then(|o| o.font_size)
+            .unwrap_or(settings.terminal_font_size)
+            .clamp(6.0, 24.0);
+        let eff_font_family = ov
+            .and_then(|o| o.font_family.as_ref())
+            .filter(|f| !f.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| settings.terminal_font_family.clone());
+        let eff_predictive = ov
+            .and_then(|o| o.predictive_echo)
+            .unwrap_or(settings.predictive_echo);
+        let eff_scroll = ov
+            .and_then(|o| o.scroll_speed)
+            .unwrap_or(settings.terminal_scroll_speed)
+            .clamp(0.25, 3.0);
+        let eff_tui_wheel = ov
+            .and_then(|o| o.tui_wheel_sensitivity)
+            .unwrap_or(settings.tui_wheel_sensitivity)
+            .clamp(0.25, 3.0);
+        let eff_line_height = ov
+            .and_then(|o| o.line_height)
+            .unwrap_or(settings.terminal_line_height)
+            .clamp(1.00, 1.60);
+        let eff_cursor = ov
+            .and_then(|o| o.cursor_shape.as_deref())
+            .unwrap_or(&settings.terminal_cursor_shape);
+        let eff_copy_on_select = ov
+            .and_then(|o| o.copy_on_select)
+            .unwrap_or(settings.copy_on_select);
+
         let mut pane = Self {
             server_host,
             session,
@@ -284,8 +318,8 @@ impl TerminalPane {
             prediction: PredictionState::default(),
             link_stats: NetworkLinkStats::default(),
             row_cache: Rc::new(RefCell::new(RowShapeCache::default())),
-            font_size: px(settings.terminal_font_size),
-            font_family: settings.terminal_font_family.clone(),
+            font_size: px(eff_font_size),
+            font_family: eff_font_family,
             out_tx: None,
             connected: false,
             exited: false,
@@ -299,12 +333,12 @@ impl TerminalPane {
             pending_resize: Arc::new(Mutex::new(None)),
             resize_tx,
             pred_sweep_armed: false,
-            predictive_echo: settings.predictive_echo,
-            terminal_scroll_speed: settings.terminal_scroll_speed.clamp(0.25, 3.0),
-            tui_wheel_sensitivity: settings.tui_wheel_sensitivity.clamp(0.25, 3.0),
-            line_height_mult: settings.terminal_line_height.clamp(1.10, 1.60),
-            cursor_shape_override: parse_cursor_shape(&settings.terminal_cursor_shape),
-            copy_on_select: settings.copy_on_select,
+            predictive_echo: eff_predictive,
+            terminal_scroll_speed: eff_scroll,
+            tui_wheel_sensitivity: eff_tui_wheel,
+            line_height_mult: eff_line_height,
+            cursor_shape_override: parse_cursor_shape(eff_cursor),
+            copy_on_select: eff_copy_on_select,
             term_scroll_accum: 0.0,
             tui_scroll_accum: 0.0,
             selecting: false,
@@ -316,6 +350,7 @@ impl TerminalPane {
             link_hover_seq: 0,
             pending_link_click: None,
             on_context_menu: None,
+            on_zoom: None,
             on_open_link: None,
             on_exit: None,
             on_file_hint: None,
@@ -382,6 +417,10 @@ impl TerminalPane {
         cb: impl Fn(gpui::Point<Pixels>, Option<TerminalLinkKind>, &mut Window, &mut App) + 'static,
     ) {
         self.on_context_menu = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_zoom(&mut self, cb: impl Fn(f32, &mut Window, &mut App) + 'static) {
+        self.on_zoom = Some(Rc::new(cb));
     }
 
     pub fn set_on_open_link(
@@ -548,22 +587,50 @@ impl TerminalPane {
         theme_changed: bool,
         cx: &mut Context<Self>,
     ) {
-        self.set_font(px(s.terminal_font_size), s.terminal_font_family.clone(), cx);
-        self.set_predictive_echo(s.predictive_echo, cx);
-        self.terminal_scroll_speed = s.terminal_scroll_speed.clamp(0.25, 3.0);
-        self.tui_wheel_sensitivity = s.tui_wheel_sensitivity.clamp(0.25, 3.0);
-        let next_lh = s.terminal_line_height.clamp(1.10, 1.60);
+        let pane_key = crate::settings::terminal_pane_settings_key(&self.server_host, &self.session.id);
+        let ov = s.pane_settings.get(&pane_key);
+        let eff_font_size = ov
+            .and_then(|o| o.font_size)
+            .unwrap_or(s.terminal_font_size)
+            .clamp(6.0, 24.0);
+        let eff_font_family = ov
+            .and_then(|o| o.font_family.as_ref())
+            .filter(|f| !f.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| s.terminal_font_family.clone());
+        self.set_font(px(eff_font_size), eff_font_family, cx);
+        self.set_predictive_echo(
+            ov.and_then(|o| o.predictive_echo).unwrap_or(s.predictive_echo),
+            cx,
+        );
+        self.terminal_scroll_speed = ov
+            .and_then(|o| o.scroll_speed)
+            .unwrap_or(s.terminal_scroll_speed)
+            .clamp(0.25, 3.0);
+        self.tui_wheel_sensitivity = ov
+            .and_then(|o| o.tui_wheel_sensitivity)
+            .unwrap_or(s.tui_wheel_sensitivity)
+            .clamp(0.25, 3.0);
+        let next_lh = ov
+            .and_then(|o| o.line_height)
+            .unwrap_or(s.terminal_line_height)
+            .clamp(1.00, 1.60);
         if (self.line_height_mult - next_lh).abs() > 0.001 {
             self.line_height_mult = next_lh;
             self.row_cache.borrow_mut().invalidate();
             cx.notify();
         }
-        let next_cur = parse_cursor_shape(&s.terminal_cursor_shape);
+        let next_cur = parse_cursor_shape(
+            ov.and_then(|o| o.cursor_shape.as_deref())
+                .unwrap_or(&s.terminal_cursor_shape),
+        );
         if self.cursor_shape_override != next_cur {
             self.cursor_shape_override = next_cur;
             cx.notify();
         }
-        self.copy_on_select = s.copy_on_select;
+        self.copy_on_select = ov
+            .and_then(|o| o.copy_on_select)
+            .unwrap_or(s.copy_on_select);
         self.follow_agent_code = s.follow_agent_code;
         if theme_changed {
             self.refresh_theme(cx);
@@ -1222,13 +1289,22 @@ impl TerminalPane {
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
 
         let notches = scroll_delta_to_notches(event.delta);
         if notches == 0.0 {
+            return;
+        }
+
+        // Ctrl/Cmd + Wheel zooms THIS pane's font size independently without affecting other panes.
+        if (event.modifiers.control || event.modifiers.platform) && !event.modifiers.alt {
+            if let Some(cb) = self.on_zoom.clone() {
+                let step = if notches > 0.0 { 0.5 } else { -0.5 };
+                cb(step, window, cx);
+            }
             return;
         }
 

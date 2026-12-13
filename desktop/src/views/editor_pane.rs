@@ -753,6 +753,7 @@ pub struct EditorPane {
     tab_size: usize,
     pub focus_handle: FocusHandle,
     on_context_menu: Option<Rc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>>,
+    on_zoom: Option<Rc<dyn Fn(f32, &mut Window, &mut App)>>,
     on_toast: Option<Rc<dyn Fn(String, bool, &mut App)>>,
     on_open_on_pc: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     tab_flags: Arc<AtomicU8>,
@@ -768,6 +769,30 @@ impl EditorPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let pane_key = crate::settings::editor_pane_settings_key(&server_host, &path);
+        let ov = settings.pane_settings.get(&pane_key);
+        let eff_font_size = ov
+            .and_then(|o| o.font_size)
+            .unwrap_or(settings.editor_font_size)
+            .clamp(6.0, 24.0);
+        let eff_font_family = ov
+            .and_then(|o| o.font_family.as_ref())
+            .filter(|f| !f.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| settings.editor_font_family.clone());
+        let eff_scroll = ov
+            .and_then(|o| o.scroll_speed)
+            .unwrap_or(settings.editor_scroll_speed)
+            .clamp(0.25, 3.0);
+        let eff_line_height = ov
+            .and_then(|o| o.line_height)
+            .unwrap_or(settings.editor_line_height)
+            .clamp(1.05, 1.80);
+        let eff_tab_size = ov
+            .and_then(|o| o.tab_size)
+            .unwrap_or(settings.editor_tab_size)
+            .clamp(2, 8);
+
         let mut pane = Self {
             server_host,
             path,
@@ -817,7 +842,7 @@ impl EditorPane {
             last_agent_note: None,
             scroll_x: 0.0,
             max_line_cols: 0,
-            measured_char_w: (settings.editor_font_size * 0.60).max(3.5),
+            measured_char_w: (eff_font_size * 0.60).max(3.5),
             measured_font_bits: 0,
             measured_font_family: String::new(),
             scroll_handle: UniformListScrollHandle::new(),
@@ -826,13 +851,14 @@ impl EditorPane {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_idx: 0,
-            font_size: px(settings.editor_font_size),
-            font_family: settings.editor_font_family.clone(),
-            editor_scroll_speed: settings.editor_scroll_speed.clamp(0.25, 3.0),
-            line_height_mult: settings.editor_line_height.clamp(1.15, 1.80),
-            tab_size: settings.editor_tab_size.clamp(2, 8),
+            font_size: px(eff_font_size),
+            font_family: eff_font_family,
+            editor_scroll_speed: eff_scroll,
+            line_height_mult: eff_line_height,
+            tab_size: eff_tab_size,
             focus_handle,
             on_context_menu: None,
+            on_zoom: None,
             on_toast: None,
             on_open_on_pc: None,
             tab_flags: Arc::new(AtomicU8::new(0)),
@@ -922,10 +948,30 @@ impl EditorPane {
     }
 
     pub fn apply_settings(&mut self, s: &DesktopSettings, theme_changed: bool, cx: &mut Context<Self>) {
-        self.set_font(px(s.editor_font_size), s.editor_font_family.clone(), cx);
-        self.editor_scroll_speed = s.editor_scroll_speed.clamp(0.25, 3.0);
-        let next_lh = s.editor_line_height.clamp(1.15, 1.80);
-        let next_ts = s.editor_tab_size.clamp(2, 8);
+        let pane_key = crate::settings::editor_pane_settings_key(&self.server_host, &self.path);
+        let ov = s.pane_settings.get(&pane_key);
+        let eff_font_size = ov
+            .and_then(|o| o.font_size)
+            .unwrap_or(s.editor_font_size)
+            .clamp(6.0, 24.0);
+        let eff_font_family = ov
+            .and_then(|o| o.font_family.as_ref())
+            .filter(|f| !f.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| s.editor_font_family.clone());
+        self.set_font(px(eff_font_size), eff_font_family, cx);
+        self.editor_scroll_speed = ov
+            .and_then(|o| o.scroll_speed)
+            .unwrap_or(s.editor_scroll_speed)
+            .clamp(0.25, 3.0);
+        let next_lh = ov
+            .and_then(|o| o.line_height)
+            .unwrap_or(s.editor_line_height)
+            .clamp(1.05, 1.80);
+        let next_ts = ov
+            .and_then(|o| o.tab_size)
+            .unwrap_or(s.editor_tab_size)
+            .clamp(2, 8);
         let mut dirty_ui = theme_changed;
         if (self.line_height_mult - next_lh).abs() > 0.001 {
             self.line_height_mult = next_lh;
@@ -946,6 +992,10 @@ impl EditorPane {
         cb: impl Fn(gpui::Point<Pixels>, &mut Window, &mut App) + 'static,
     ) {
         self.on_context_menu = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_zoom(&mut self, cb: impl Fn(f32, &mut Window, &mut App) + 'static) {
+        self.on_zoom = Some(Rc::new(cb));
     }
 
     pub fn set_on_toast(&mut self, cb: impl Fn(String, bool, &mut App) + 'static) {
@@ -1788,9 +1838,22 @@ impl EditorPane {
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if (event.modifiers.control || event.modifiers.platform) && !event.modifiers.alt {
+            let dy = match event.delta {
+                ScrollDelta::Lines(pt) => pt.y,
+                ScrollDelta::Pixels(pt) => f32::from(pt.y),
+            };
+            if dy.abs() > 0.01 {
+                cx.stop_propagation();
+                if let Some(cb) = self.on_zoom.clone() {
+                    cb(if dy > 0.0 { 0.5 } else { -0.5 }, window, cx);
+                }
+            }
+            return;
+        }
         let speed = self.editor_scroll_speed.clamp(0.25, 3.0);
         let step_x = self.char_width_px() * 4.0;
         let row_h = self.row_height_px();

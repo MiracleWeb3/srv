@@ -82,6 +82,8 @@ impl GroupRole {
     }
 }
 
+const MAX_SPLIT_PANES: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SplitOrientation {
     Horizontal,
@@ -94,33 +96,498 @@ enum SplitSide {
     Second,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SplitPairMeta {
-    orientation: SplitOrientation,
-    ratio: f32,
+#[derive(Debug, Clone, PartialEq)]
+enum SplitNode {
+    Leaf(u64),
+    Branch {
+        id: u64,
+        orientation: SplitOrientation,
+        ratio: f32,
+        first: Box<SplitNode>,
+        second: Box<SplitNode>,
+    },
+}
+
+impl SplitNode {
+    fn leaf_count(&self) -> usize {
+        match self {
+            Self::Leaf(_) => 1,
+            Self::Branch { first, second, .. } => first.leaf_count() + second.leaf_count(),
+        }
+    }
+
+    fn leaf_ids(&self, out: &mut Vec<u64>) {
+        match self {
+            Self::Leaf(id) => out.push(*id),
+            Self::Branch { first, second, .. } => {
+                first.leaf_ids(out);
+                second.leaf_ids(out);
+            }
+        }
+    }
+
+    fn contains(&self, tab_id: u64) -> bool {
+        match self {
+            Self::Leaf(id) => *id == tab_id,
+            Self::Branch { first, second, .. } => {
+                first.contains(tab_id) || second.contains(tab_id)
+            }
+        }
+    }
+
+    fn root_orientation(&self) -> SplitOrientation {
+        match self {
+            Self::Leaf(_) => SplitOrientation::Horizontal,
+            Self::Branch { orientation, .. } => *orientation,
+        }
+    }
+
+    fn parent_branch_id(&self, tab_id: u64) -> Option<u64> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Branch {
+                id, first, second, ..
+            } => {
+                if matches!(first.as_ref(), Self::Leaf(t) if *t == tab_id)
+                    || matches!(second.as_ref(), Self::Leaf(t) if *t == tab_id)
+                {
+                    Some(*id)
+                } else {
+                    first
+                        .parent_branch_id(tab_id)
+                        .or_else(|| second.parent_branch_id(tab_id))
+                }
+            }
+        }
+    }
+
+    fn split_leaf(
+        &mut self,
+        target_id: u64,
+        new_id: u64,
+        side: SplitSide,
+        orientation: SplitOrientation,
+        ratio: f32,
+        next_branch_id: &mut u64,
+    ) -> bool {
+        match self {
+            Self::Leaf(id) if *id == target_id => {
+                let bid = *next_branch_id;
+                *next_branch_id = next_branch_id.wrapping_add(1).max(1);
+                let (first, second) = match side {
+                    SplitSide::First => (
+                        Box::new(Self::Leaf(new_id)),
+                        Box::new(Self::Leaf(target_id)),
+                    ),
+                    SplitSide::Second => (
+                        Box::new(Self::Leaf(target_id)),
+                        Box::new(Self::Leaf(new_id)),
+                    ),
+                };
+                *self = Self::Branch {
+                    id: bid,
+                    orientation,
+                    ratio: ratio.clamp(0.18, 0.82),
+                    first,
+                    second,
+                };
+                true
+            }
+            Self::Leaf(_) => false,
+            Self::Branch { first, second, .. } => {
+                first.split_leaf(target_id, new_id, side, orientation, ratio, next_branch_id)
+                    || second.split_leaf(
+                        target_id,
+                        new_id,
+                        side,
+                        orientation,
+                        ratio,
+                        next_branch_id,
+                    )
+            }
+        }
+    }
+
+    fn remove_leaf(self, target_id: u64) -> Option<Self> {
+        match self {
+            Self::Leaf(id) => {
+                if id == target_id {
+                    None
+                } else {
+                    Some(Self::Leaf(id))
+                }
+            }
+            Self::Branch {
+                id,
+                orientation,
+                ratio,
+                first,
+                second,
+            } => match (
+                first.remove_leaf(target_id),
+                second.remove_leaf(target_id),
+            ) {
+                (Some(f), Some(s)) => Some(Self::Branch {
+                    id,
+                    orientation,
+                    ratio,
+                    first: Box::new(f),
+                    second: Box::new(s),
+                }),
+                (Some(f), None) => Some(f),
+                (None, Some(s)) => Some(s),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn prune_missing(self, live_ids: &HashSet<u64>) -> Option<Self> {
+        match self {
+            Self::Leaf(id) => live_ids.contains(&id).then_some(Self::Leaf(id)),
+            Self::Branch {
+                id,
+                orientation,
+                ratio,
+                first,
+                second,
+            } => match (
+                first.prune_missing(live_ids),
+                second.prune_missing(live_ids),
+            ) {
+                (Some(f), Some(s)) => Some(Self::Branch {
+                    id,
+                    orientation,
+                    ratio,
+                    first: Box::new(f),
+                    second: Box::new(s),
+                }),
+                (Some(f), None) => Some(f),
+                (None, Some(s)) => Some(s),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn map_leaves(&mut self, f: &mut impl FnMut(u64) -> u64) {
+        match self {
+            Self::Leaf(id) => *id = f(*id),
+            Self::Branch { first, second, .. } => {
+                first.map_leaves(f);
+                second.map_leaves(f);
+            }
+        }
+    }
+
+    fn swap_leaves(&mut self, a: u64, b: u64) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.map_leaves(&mut |id| {
+            if id == a {
+                b
+            } else if id == b {
+                a
+            } else {
+                id
+            }
+        });
+        true
+    }
+
+    fn replace_leaf(&mut self, target_id: u64, new_id: u64) -> bool {
+        if !self.contains(target_id) {
+            return false;
+        }
+        self.map_leaves(&mut |id| if id == target_id { new_id } else { id });
+        true
+    }
+
+    fn reverse_branch(&mut self, branch_id: Option<u64>) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Branch {
+                id, first, second, ..
+            } => {
+                if branch_id.is_none() || branch_id == Some(*id) {
+                    std::mem::swap(first, second);
+                    true
+                } else {
+                    first.reverse_branch(branch_id) || second.reverse_branch(branch_id)
+                }
+            }
+        }
+    }
+
+    fn toggle_orientation(&mut self, branch_id: Option<u64>) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Branch {
+                id,
+                orientation,
+                first,
+                second,
+                ..
+            } => {
+                if branch_id.is_none() || branch_id == Some(*id) {
+                    *orientation = match *orientation {
+                        SplitOrientation::Horizontal => SplitOrientation::Vertical,
+                        SplitOrientation::Vertical => SplitOrientation::Horizontal,
+                    };
+                    true
+                } else {
+                    first.toggle_orientation(branch_id) || second.toggle_orientation(branch_id)
+                }
+            }
+        }
+    }
+
+    fn set_branch_ratio(&mut self, branch_id: u64, new_ratio: f32) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Branch {
+                id,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if *id == branch_id {
+                    let clamped = new_ratio.clamp(0.18, 0.82);
+                    if (*ratio - clamped).abs() >= 0.002 {
+                        *ratio = clamped;
+                        return true;
+                    }
+                    return false;
+                }
+                first.set_branch_ratio(branch_id, new_ratio)
+                    || second.set_branch_ratio(branch_id, new_ratio)
+            }
+        }
+    }
+
+    fn equalize(&mut self) {
+        if let Self::Branch {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            *ratio = 0.50;
+            first.equalize();
+            second.equalize();
+        }
+    }
+
+    fn branch_orientation(&self, branch_id: u64) -> Option<SplitOrientation> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Branch {
+                id,
+                orientation,
+                first,
+                second,
+                ..
+            } => {
+                if *id == branch_id {
+                    Some(*orientation)
+                } else {
+                    first
+                        .branch_orientation(branch_id)
+                        .or_else(|| second.branch_orientation(branch_id))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SplitLayout {
+    root: SplitNode,
+}
+
+impl SplitLayout {
+    fn from_pair(
+        first_id: u64,
+        second_id: u64,
+        orientation: SplitOrientation,
+        ratio: f32,
+        next_branch_id: &mut u64,
+    ) -> Self {
+        let bid = *next_branch_id;
+        *next_branch_id = next_branch_id.wrapping_add(1).max(1);
+        Self {
+            root: SplitNode::Branch {
+                id: bid,
+                orientation,
+                ratio: ratio.clamp(0.18, 0.82),
+                first: Box::new(SplitNode::Leaf(first_id)),
+                second: Box::new(SplitNode::Leaf(second_id)),
+            },
+        }
+    }
+
+    fn from_quad(ids: &[u64], next_branch_id: &mut u64) -> Option<Self> {
+        match ids.len() {
+            0 | 1 => None,
+            2 => Some(Self::from_pair(
+                ids[0],
+                ids[1],
+                SplitOrientation::Horizontal,
+                0.50,
+                next_branch_id,
+            )),
+            3 => {
+                let top = Self::from_pair(
+                    ids[0],
+                    ids[1],
+                    SplitOrientation::Horizontal,
+                    0.50,
+                    next_branch_id,
+                );
+                let bid = *next_branch_id;
+                *next_branch_id = next_branch_id.wrapping_add(1).max(1);
+                Some(Self {
+                    root: SplitNode::Branch {
+                        id: bid,
+                        orientation: SplitOrientation::Vertical,
+                        ratio: 0.50,
+                        first: Box::new(top.root),
+                        second: Box::new(SplitNode::Leaf(ids[2])),
+                    },
+                })
+            }
+            _ => {
+                let top = Self::from_pair(
+                    ids[0],
+                    ids[1],
+                    SplitOrientation::Horizontal,
+                    0.50,
+                    next_branch_id,
+                );
+                let bot = Self::from_pair(
+                    ids[2],
+                    ids[3],
+                    SplitOrientation::Horizontal,
+                    0.50,
+                    next_branch_id,
+                );
+                let bid = *next_branch_id;
+                *next_branch_id = next_branch_id.wrapping_add(1).max(1);
+                Some(Self {
+                    root: SplitNode::Branch {
+                        id: bid,
+                        orientation: SplitOrientation::Vertical,
+                        ratio: 0.50,
+                        first: Box::new(top.root),
+                        second: Box::new(bot.root),
+                    },
+                })
+            }
+        }
+    }
+
+    fn leaf_ids(&self) -> Vec<u64> {
+        let mut out = Vec::with_capacity(MAX_SPLIT_PANES);
+        self.root.leaf_ids(&mut out);
+        out
+    }
+
+    fn leaf_count(&self) -> usize {
+        self.root.leaf_count()
+    }
+
+    fn split_leaf(
+        &mut self,
+        target_id: u64,
+        new_id: u64,
+        side: SplitSide,
+        orientation: SplitOrientation,
+        ratio: f32,
+        next_branch_id: &mut u64,
+    ) -> bool {
+        if self.leaf_count() >= MAX_SPLIT_PANES || self.root.contains(new_id) {
+            return false;
+        }
+        self.root
+            .split_leaf(target_id, new_id, side, orientation, ratio, next_branch_id)
+    }
+
+    fn move_leaf_to_split(
+        &mut self,
+        src_id: u64,
+        target_id: u64,
+        side: SplitSide,
+        orientation: SplitOrientation,
+        ratio: f32,
+        next_branch_id: &mut u64,
+    ) -> bool {
+        if src_id == target_id || !self.root.contains(src_id) || !self.root.contains(target_id) {
+            return false;
+        }
+        let old = self.root.clone();
+        if let Some(mut pruned) = self.root.clone().remove_leaf(src_id) {
+            if pruned.split_leaf(target_id, src_id, side, orientation, ratio, next_branch_id) {
+                self.root = pruned;
+                return true;
+            }
+        }
+        self.root = old;
+        false
+    }
+
+    fn rotate_leaves(&mut self) -> bool {
+        let ids = self.leaf_ids();
+        if ids.len() < 2 {
+            return false;
+        }
+        let len = ids.len();
+        self.root.map_leaves(&mut |id| {
+            if let Some(pos) = ids.iter().position(|&x| x == id) {
+                ids[(pos + 1) % len]
+            } else {
+                id
+            }
+        });
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingSplit {
     slot: usize,
-    anchor_idx: usize,
+    anchor_tab_id: u64,
     side: SplitSide,
     orientation: SplitOrientation,
+    replace_anchor: bool,
+}
+
+#[derive(Clone)]
+struct PaneSettingsPopover {
+    slot: usize,
+    tab_id: u64,
+    position: Point<Pixels>,
+    window: AnyWindowHandle,
+    anim_seq: u64,
 }
 
 struct PaneGroup {
     role: GroupRole,
     tabs: Vec<OpenTab>,
     active_idx: Option<usize>,
-    splits: HashMap<u64, SplitPairMeta>,
+    splits: HashMap<u64, SplitLayout>,
 }
 
 trait SplitSlot {
+    fn tab_id(&self) -> u64;
     fn split_id(&self) -> Option<u64>;
     fn set_split_id(&mut self, id: Option<u64>);
 }
 
 impl SplitSlot for OpenTab {
+    fn tab_id(&self) -> u64 {
+        self.id
+    }
     fn split_id(&self) -> Option<u64> {
         self.split_id
     }
@@ -129,48 +596,136 @@ impl SplitSlot for OpenTab {
     }
 }
 
-fn split_indices_in<T: SplitSlot>(tabs: &[T], split_id: u64) -> Option<(usize, usize)> {
-    let mut first = None;
-    for (i, t) in tabs.iter().enumerate() {
-        if t.split_id() == Some(split_id) {
-            if let Some(a) = first {
-                return Some((a, i));
-            }
-            first = Some(i);
+fn split_indices_in<T: SplitSlot>(
+    tabs: &[T],
+    splits: &HashMap<u64, SplitLayout>,
+    split_id: u64,
+) -> Vec<usize> {
+    let Some(layout) = splits.get(&split_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(MAX_SPLIT_PANES);
+    for tid in layout.leaf_ids() {
+        if let Some(idx) = tabs
+            .iter()
+            .position(|t| t.tab_id() == tid && t.split_id() == Some(split_id))
+        {
+            out.push(idx);
         }
     }
-    None
+    out
+}
+
+fn sync_split_tab_order_in<T: SplitSlot>(
+    tabs: &mut Vec<T>,
+    active_idx: &mut Option<usize>,
+    splits: &HashMap<u64, SplitLayout>,
+    split_id: u64,
+) {
+    let Some(layout) = splits.get(&split_id) else {
+        return;
+    };
+    let order = layout.leaf_ids();
+    if order.len() < 2 {
+        return;
+    }
+    let active_tid = active_idx.and_then(|i| tabs.get(i).map(|t| t.tab_id()));
+    let id_set: HashSet<u64> = order.iter().copied().collect();
+    let Some(insert_pos) = tabs
+        .iter()
+        .position(|t| t.split_id() == Some(split_id) && id_set.contains(&t.tab_id()))
+    else {
+        return;
+    };
+    let mut extracted: Vec<T> = Vec::with_capacity(order.len());
+    let mut remaining: Vec<T> = Vec::with_capacity(tabs.len());
+    let mut before_count = 0usize;
+    for (idx, tab) in tabs.drain(..).enumerate() {
+        if tab.split_id() == Some(split_id) && id_set.contains(&tab.tab_id()) {
+            extracted.push(tab);
+        } else {
+            if idx < insert_pos {
+                before_count += 1;
+            }
+            remaining.push(tab);
+        }
+    }
+    let mut ordered: Vec<T> = Vec::with_capacity(extracted.len());
+    for tid in order {
+        if let Some(pos) = extracted.iter().position(|t| t.tab_id() == tid) {
+            ordered.push(extracted.remove(pos));
+        }
+    }
+    ordered.extend(extracted);
+    let mut rebuilt = Vec::with_capacity(remaining.len() + ordered.len());
+    let split_at = before_count.min(remaining.len());
+    rebuilt.extend(remaining.drain(..split_at));
+    rebuilt.extend(ordered);
+    rebuilt.extend(remaining);
+    *tabs = rebuilt;
+    if let Some(atid) = active_tid {
+        *active_idx = tabs.iter().position(|t| t.tab_id() == atid);
+    }
 }
 
 fn cleanup_orphan_splits_in<T: SplitSlot>(
-    tabs: &mut [T],
-    splits: &mut HashMap<u64, SplitPairMeta>,
+    tabs: &mut Vec<T>,
+    active_idx: &mut Option<usize>,
+    splits: &mut HashMap<u64, SplitLayout>,
 ) {
-    let mut positions: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, t) in tabs.iter().enumerate() {
-        if let Some(sid) = t.split_id() {
-            positions.entry(sid).or_default().push(i);
-        }
-    }
-    let mut valid: HashSet<u64> = HashSet::new();
-    for (sid, idxs) in &positions {
-        if idxs.len() == 2 && idxs[1] == idxs[0] + 1 {
-            valid.insert(*sid);
+    let split_ids: Vec<u64> = splits.keys().copied().collect();
+    let mut valid_sids: HashSet<u64> = HashSet::new();
+    for sid in split_ids {
+        let live_for_sid: HashSet<u64> = tabs
+            .iter()
+            .filter(|t| t.split_id() == Some(sid))
+            .map(|t| t.tab_id())
+            .collect();
+        let survived = splits
+            .get(&sid)
+            .and_then(|l| l.root.clone().prune_missing(&live_for_sid));
+        match survived {
+            Some(root) if root.leaf_count() >= 2 => {
+                let kept: HashSet<u64> = {
+                    let mut v = Vec::new();
+                    root.leaf_ids(&mut v);
+                    v.into_iter().collect()
+                };
+                for t in tabs.iter_mut() {
+                    if t.split_id() == Some(sid) && !kept.contains(&t.tab_id()) {
+                        t.set_split_id(None);
+                    }
+                }
+                if let Some(l) = splits.get_mut(&sid) {
+                    l.root = root;
+                }
+                valid_sids.insert(sid);
+            }
+            _ => {
+                splits.remove(&sid);
+                for t in tabs.iter_mut() {
+                    if t.split_id() == Some(sid) {
+                        t.set_split_id(None);
+                    }
+                }
+            }
         }
     }
     for t in tabs.iter_mut() {
         if let Some(sid) = t.split_id() {
-            if !valid.contains(&sid) {
+            if !valid_sids.contains(&sid) {
                 t.set_split_id(None);
             }
         }
     }
-    splits.retain(|sid, _| valid.contains(sid));
+    for sid in valid_sids {
+        sync_split_tab_order_in(tabs, active_idx, splits, sid);
+    }
 }
 
 fn separate_split_in<T: SplitSlot>(
     tabs: &mut [T],
-    splits: &mut HashMap<u64, SplitPairMeta>,
+    splits: &mut HashMap<u64, SplitLayout>,
     split_id: u64,
 ) -> bool {
     let mut changed = splits.remove(&split_id).is_some();
@@ -183,25 +738,128 @@ fn separate_split_in<T: SplitSlot>(
     changed
 }
 
-fn reverse_split_in<T: SplitSlot>(
-    tabs: &mut [T],
+fn detach_tab_from_split_in<T: SplitSlot>(
+    tabs: &mut Vec<T>,
     active_idx: &mut Option<usize>,
-    split_id: u64,
+    splits: &mut HashMap<u64, SplitLayout>,
+    tab_idx: usize,
 ) -> bool {
-    let Some((a, b)) = split_indices_in(tabs, split_id) else {
+    let Some(sid) = tabs.get(tab_idx).and_then(|t| t.split_id()) else {
         return false;
     };
-    tabs.swap(a, b);
-    if *active_idx == Some(a) {
-        *active_idx = Some(b);
-    } else if *active_idx == Some(b) {
-        *active_idx = Some(a);
+    let tid = tabs[tab_idx].tab_id();
+    tabs[tab_idx].set_split_id(None);
+    if let Some(layout) = splits.get_mut(&sid) {
+        if let Some(next_root) = layout.root.clone().remove_leaf(tid) {
+            layout.root = next_root;
+        } else {
+            splits.remove(&sid);
+        }
     }
+    cleanup_orphan_splits_in(tabs, active_idx, splits);
     true
+}
+
+fn reverse_split_in<T: SplitSlot>(
+    tabs: &mut Vec<T>,
+    active_idx: &mut Option<usize>,
+    splits: &mut HashMap<u64, SplitLayout>,
+    split_id: u64,
+    branch_id: Option<u64>,
+) -> bool {
+    let changed = splits
+        .get_mut(&split_id)
+        .is_some_and(|l| l.root.reverse_branch(branch_id));
+    if changed {
+        sync_split_tab_order_in(tabs, active_idx, splits, split_id);
+    }
+    changed
+}
+
+fn rotate_split_in<T: SplitSlot>(
+    tabs: &mut Vec<T>,
+    active_idx: &mut Option<usize>,
+    splits: &mut HashMap<u64, SplitLayout>,
+    split_id: u64,
+) -> bool {
+    let changed = splits
+        .get_mut(&split_id)
+        .is_some_and(|l| l.rotate_leaves());
+    if changed {
+        sync_split_tab_order_in(tabs, active_idx, splits, split_id);
+    }
+    changed
+}
+
+fn swap_in_split_in<T: SplitSlot>(
+    tabs: &mut Vec<T>,
+    active_idx: &mut Option<usize>,
+    splits: &mut HashMap<u64, SplitLayout>,
+    idx_a: usize,
+    idx_b: usize,
+) -> bool {
+    if idx_a == idx_b || idx_a >= tabs.len() || idx_b >= tabs.len() {
+        return false;
+    }
+    let Some(sid) = tabs[idx_a].split_id() else {
+        return false;
+    };
+    if tabs[idx_b].split_id() != Some(sid) {
+        return false;
+    }
+    let tid_a = tabs[idx_a].tab_id();
+    let tid_b = tabs[idx_b].tab_id();
+    let changed = splits
+        .get_mut(&sid)
+        .is_some_and(|l| l.root.swap_leaves(tid_a, tid_b));
+    if changed {
+        sync_split_tab_order_in(tabs, active_idx, splits, sid);
+    }
+    changed
+}
+
+fn replace_in_split_in<T: SplitSlot>(
+    tabs: &mut Vec<T>,
+    active_idx: &mut Option<usize>,
+    splits: &mut HashMap<u64, SplitLayout>,
+    target_idx: usize,
+    new_idx: usize,
+) -> Option<u64> {
+    if target_idx == new_idx || target_idx >= tabs.len() || new_idx >= tabs.len() {
+        return None;
+    }
+    let sid = tabs[target_idx].split_id()?;
+    let target_tid = tabs[target_idx].tab_id();
+    let new_tid = tabs[new_idx].tab_id();
+    if tabs[new_idx].split_id() == Some(sid) {
+        if swap_in_split_in(tabs, active_idx, splits, target_idx, new_idx) {
+            *active_idx = tabs.iter().position(|t| t.tab_id() == new_tid);
+            return Some(sid);
+        }
+        return None;
+    }
+    if tabs[new_idx].split_id().is_some() {
+        detach_tab_from_split_in(tabs, active_idx, splits, new_idx);
+    }
+    let t_pos = tabs.iter().position(|t| t.tab_id() == target_tid)?;
+    let n_pos = tabs.iter().position(|t| t.tab_id() == new_tid)?;
+    let replaced = splits
+        .get_mut(&sid)
+        .is_some_and(|l| l.root.replace_leaf(target_tid, new_tid));
+    if !replaced {
+        return None;
+    }
+    tabs[t_pos].set_split_id(None);
+    tabs[n_pos].set_split_id(Some(sid));
+    sync_split_tab_order_in(tabs, active_idx, splits, sid);
+    *active_idx = tabs.iter().position(|t| t.tab_id() == new_tid);
+    cleanup_orphan_splits_in(tabs, active_idx, splits);
+    Some(sid)
 }
 
 /// Choose which side of an active split a newly opened file should occupy so an existing
 /// `[File | Session]` or `[Session | File]` pair replaces its file half rather than the session.
+#[cfg(test)]
 fn preferred_file_split_side(first_is_editor: bool, second_is_editor: bool) -> SplitSide {
     if first_is_editor && !second_is_editor {
         SplitSide::First
@@ -211,6 +869,7 @@ fn preferred_file_split_side(first_is_editor: bool, second_is_editor: bool) -> S
 }
 
 /// Anchor the currently focused half of a split and open the picker on the opposite side.
+#[cfg(test)]
 fn switch_split_target(
     active_idx: Option<usize>,
     first_idx: usize,
@@ -224,70 +883,147 @@ fn switch_split_target(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pair_tabs_in<T: SplitSlot>(
+fn add_to_split_in<T: SplitSlot>(
     tabs: &mut Vec<T>,
     active_idx: &mut Option<usize>,
-    splits: &mut HashMap<u64, SplitPairMeta>,
-    mut anchor_idx: usize,
+    splits: &mut HashMap<u64, SplitLayout>,
+    anchor_idx: usize,
     other_idx: usize,
     side: SplitSide,
     orientation: SplitOrientation,
     default_ratio: f32,
     next_split_id: &mut u64,
+    next_branch_id: &mut u64,
 ) -> Option<u64> {
     if anchor_idx == other_idx || anchor_idx >= tabs.len() || other_idx >= tabs.len() {
         return None;
     }
+    let anchor_tid = tabs[anchor_idx].tab_id();
+    let other_tid = tabs[other_idx].tab_id();
+
+    // Moving a pane inside the SAME split tree re-splits against anchor_tid cleanly.
     if let (Some(a_sid), Some(o_sid)) = (tabs[anchor_idx].split_id(), tabs[other_idx].split_id()) {
         if a_sid == o_sid {
-            if let Some(meta) = splits.get_mut(&a_sid) {
-                meta.orientation = orientation;
-            }
-            let want_swap = matches!(side, SplitSide::First) && other_idx > anchor_idx
-                || matches!(side, SplitSide::Second) && other_idx < anchor_idx;
-            if want_swap {
-                reverse_split_in(tabs, active_idx, a_sid);
-            }
-            *active_idx = split_indices_in(tabs, a_sid).map(|(f, s)| match side {
-                SplitSide::First => f,
-                SplitSide::Second => s,
+            let moved = splits.get_mut(&a_sid).is_some_and(|l| {
+                l.move_leaf_to_split(
+                    other_tid,
+                    anchor_tid,
+                    side,
+                    orientation,
+                    default_ratio,
+                    next_branch_id,
+                )
             });
-            return Some(a_sid);
+            if moved {
+                sync_split_tab_order_in(tabs, active_idx, splits, a_sid);
+                *active_idx = tabs.iter().position(|t| t.tab_id() == other_tid);
+                return Some(a_sid);
+            }
+            return None;
         }
     }
-    if let Some(old_o) = tabs[other_idx].split_id() {
-        separate_split_in(tabs, splits, old_o);
-    }
-    if let Some(old_a) = tabs[anchor_idx].split_id() {
-        separate_split_in(tabs, splits, old_a);
+
+    // Detach `other` from any unrelated split without destroying that split if it has >= 2 left.
+    if tabs[other_idx].split_id().is_some() {
+        detach_tab_from_split_in(tabs, active_idx, splits, other_idx);
     }
 
-    let other = tabs.remove(other_idx);
-    if other_idx < anchor_idx {
-        anchor_idx -= 1;
+    let a_pos = tabs.iter().position(|t| t.tab_id() == anchor_tid)?;
+    let o_pos = tabs.iter().position(|t| t.tab_id() == other_tid)?;
+
+    // If anchor is already in a split, grow that split tree up to MAX_SPLIT_PANES (4).
+    if let Some(a_sid) = tabs[a_pos].split_id() {
+        let count = splits.get(&a_sid).map(|l| l.leaf_count()).unwrap_or(0);
+        if count < MAX_SPLIT_PANES {
+            let added = splits.get_mut(&a_sid).is_some_and(|l| {
+                l.split_leaf(
+                    anchor_tid,
+                    other_tid,
+                    side,
+                    orientation,
+                    default_ratio,
+                    next_branch_id,
+                )
+            });
+            if added {
+                tabs[o_pos].set_split_id(Some(a_sid));
+                sync_split_tab_order_in(tabs, active_idx, splits, a_sid);
+                *active_idx = tabs.iter().position(|t| t.tab_id() == other_tid);
+                cleanup_orphan_splits_in(tabs, active_idx, splits);
+                return Some(a_sid);
+            }
+        } else {
+            // Already 4 panes: replace anchor leaf cleanly instead of breaking the whole grid.
+            return replace_in_split_in(tabs, active_idx, splits, a_pos, o_pos);
+        }
     }
-    let insert_at = match side {
-        SplitSide::First => anchor_idx,
-        SplitSide::Second => anchor_idx + 1,
-    };
-    tabs.insert(insert_at, other);
-    let (first_idx, second_idx) = match side {
-        SplitSide::First => (insert_at, insert_at + 1),
-        SplitSide::Second => (anchor_idx, insert_at),
-    };
+
+    // Anchor was unsplit: start a new 2-pane split layout.
     let sid = *next_split_id;
     *next_split_id = next_split_id.wrapping_add(1).max(1);
-    tabs[first_idx].set_split_id(Some(sid));
-    tabs[second_idx].set_split_id(Some(sid));
-    splits.insert(
-        sid,
-        SplitPairMeta {
-            orientation,
-            ratio: default_ratio.clamp(0.20, 0.80),
-        },
+    let (first_id, second_id) = match side {
+        SplitSide::First => (other_tid, anchor_tid),
+        SplitSide::Second => (anchor_tid, other_tid),
+    };
+    let layout = SplitLayout::from_pair(
+        first_id,
+        second_id,
+        orientation,
+        default_ratio,
+        next_branch_id,
     );
-    *active_idx = Some(insert_at);
-    cleanup_orphan_splits_in(tabs, splits);
+    tabs[a_pos].set_split_id(Some(sid));
+    tabs[o_pos].set_split_id(Some(sid));
+    splits.insert(sid, layout);
+    sync_split_tab_order_in(tabs, active_idx, splits, sid);
+    *active_idx = tabs.iter().position(|t| t.tab_id() == other_tid);
+    cleanup_orphan_splits_in(tabs, active_idx, splits);
+    Some(sid)
+}
+
+fn arrange_quad_in<T: SplitSlot>(
+    tabs: &mut Vec<T>,
+    active_idx: &mut Option<usize>,
+    splits: &mut HashMap<u64, SplitLayout>,
+    tab_ids: &[u64],
+    next_split_id: &mut u64,
+    next_branch_id: &mut u64,
+) -> Option<u64> {
+    let mut picked: Vec<u64> = Vec::with_capacity(MAX_SPLIT_PANES);
+    for &tid in tab_ids {
+        if picked.len() >= MAX_SPLIT_PANES {
+            break;
+        }
+        if !picked.contains(&tid) && tabs.iter().any(|t| t.tab_id() == tid) {
+            picked.push(tid);
+        }
+    }
+    if picked.len() < 2 {
+        return None;
+    }
+    let active_tid = active_idx
+        .and_then(|i| tabs.get(i).map(|t| t.tab_id()))
+        .filter(|id| picked.contains(id))
+        .unwrap_or(picked[0]);
+    for &tid in &picked {
+        if let Some(pos) = tabs.iter().position(|t| t.tab_id() == tid) {
+            if tabs[pos].split_id().is_some() {
+                detach_tab_from_split_in(tabs, active_idx, splits, pos);
+            }
+        }
+    }
+    let layout = SplitLayout::from_quad(&picked, next_branch_id)?;
+    let sid = *next_split_id;
+    *next_split_id = next_split_id.wrapping_add(1).max(1);
+    for &tid in &picked {
+        if let Some(t) = tabs.iter_mut().find(|t| t.tab_id() == tid) {
+            t.set_split_id(Some(sid));
+        }
+    }
+    splits.insert(sid, layout);
+    sync_split_tab_order_in(tabs, active_idx, splits, sid);
+    *active_idx = tabs.iter().position(|t| t.tab_id() == active_tid);
+    cleanup_orphan_splits_in(tabs, active_idx, splits);
     Some(sid)
 }
 
@@ -309,45 +1045,88 @@ impl PaneGroup {
         self.active_idx.and_then(|i| self.tabs.get(i))
     }
 
-    fn split_indices(&self, split_id: u64) -> Option<(usize, usize)> {
-        split_indices_in(&self.tabs, split_id)
+    fn index_of_tab_id(&self, tab_id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == tab_id)
     }
 
-    fn active_split(&self) -> Option<(u64, usize, usize, SplitPairMeta)> {
+    fn split_indices(&self, split_id: u64) -> Vec<usize> {
+        split_indices_in(&self.tabs, &self.splits, split_id)
+    }
+
+    fn active_split(&self) -> Option<(u64, Vec<usize>, SplitLayout)> {
         let idx = self.active_idx?;
         let sid = self.tabs.get(idx)?.split_id?;
-        let (a, b) = self.split_indices(sid)?;
-        let meta = self.splits.get(&sid).copied().unwrap_or(SplitPairMeta {
-            orientation: SplitOrientation::Horizontal,
-            ratio: 0.5,
-        });
-        Some((sid, a, b, meta))
+        let layout = self.splits.get(&sid)?.clone();
+        let indices = self.split_indices(sid);
+        if indices.len() < 2 {
+            return None;
+        }
+        Some((sid, indices, layout))
     }
 
     fn cleanup_orphan_splits(&mut self) {
-        cleanup_orphan_splits_in(&mut self.tabs, &mut self.splits);
+        cleanup_orphan_splits_in(&mut self.tabs, &mut self.active_idx, &mut self.splits);
     }
 
     fn separate_split(&mut self, split_id: u64) -> bool {
         separate_split_in(&mut self.tabs, &mut self.splits, split_id)
     }
 
-    fn reverse_split(&mut self, split_id: u64) -> bool {
-        reverse_split_in(&mut self.tabs, &mut self.active_idx, split_id)
+    fn detach_tab_from_split(&mut self, tab_idx: usize) -> bool {
+        detach_tab_from_split_in(&mut self.tabs, &mut self.active_idx, &mut self.splits, tab_idx)
     }
 
-    fn toggle_split_orientation(&mut self, split_id: u64) -> bool {
-        let Some(meta) = self.splits.get_mut(&split_id) else {
-            return false;
-        };
-        meta.orientation = match meta.orientation {
-            SplitOrientation::Horizontal => SplitOrientation::Vertical,
-            SplitOrientation::Vertical => SplitOrientation::Horizontal,
-        };
-        true
+    fn reverse_split(&mut self, split_id: u64, branch_id: Option<u64>) -> bool {
+        reverse_split_in(
+            &mut self.tabs,
+            &mut self.active_idx,
+            &mut self.splits,
+            split_id,
+            branch_id,
+        )
     }
 
-    fn pair_tabs(
+    fn rotate_split(&mut self, split_id: u64) -> bool {
+        rotate_split_in(&mut self.tabs, &mut self.active_idx, &mut self.splits, split_id)
+    }
+
+    fn swap_in_split(&mut self, idx_a: usize, idx_b: usize) -> bool {
+        swap_in_split_in(
+            &mut self.tabs,
+            &mut self.active_idx,
+            &mut self.splits,
+            idx_a,
+            idx_b,
+        )
+    }
+
+    fn replace_in_split(&mut self, target_idx: usize, new_idx: usize) -> Option<u64> {
+        replace_in_split_in(
+            &mut self.tabs,
+            &mut self.active_idx,
+            &mut self.splits,
+            target_idx,
+            new_idx,
+        )
+    }
+
+    fn toggle_split_orientation(&mut self, split_id: u64, branch_id: Option<u64>) -> bool {
+        self.splits
+            .get_mut(&split_id)
+            .is_some_and(|l| l.root.toggle_orientation(branch_id))
+    }
+
+    fn equalize_split(&mut self, split_id: u64) -> bool {
+        if let Some(l) = self.splits.get_mut(&split_id) {
+            l.root.equalize();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_to_split(
         &mut self,
         anchor_idx: usize,
         other_idx: usize,
@@ -355,8 +1134,9 @@ impl PaneGroup {
         orientation: SplitOrientation,
         default_ratio: f32,
         next_split_id: &mut u64,
+        next_branch_id: &mut u64,
     ) -> Option<u64> {
-        pair_tabs_in(
+        add_to_split_in(
             &mut self.tabs,
             &mut self.active_idx,
             &mut self.splits,
@@ -366,6 +1146,23 @@ impl PaneGroup {
             orientation,
             default_ratio,
             next_split_id,
+            next_branch_id,
+        )
+    }
+
+    fn arrange_quad(
+        &mut self,
+        tab_ids: &[u64],
+        next_split_id: &mut u64,
+        next_branch_id: &mut u64,
+    ) -> Option<u64> {
+        arrange_quad_in(
+            &mut self.tabs,
+            &mut self.active_idx,
+            &mut self.splits,
+            tab_ids,
+            next_split_id,
+            next_branch_id,
         )
     }
 }
@@ -544,12 +1341,24 @@ enum TabKind {
 }
 
 struct OpenTab {
+    id: u64,
     server_host: String,
     kind: TabKind,
     split_id: Option<u64>,
 }
 
 impl OpenTab {
+    fn pane_settings_key(&self) -> String {
+        match &self.kind {
+            TabKind::Terminal { session_id, .. } => {
+                settings::terminal_pane_settings_key(&self.server_host, session_id)
+            }
+            TabKind::Editor { path, .. } => {
+                settings::editor_pane_settings_key(&self.server_host, path)
+            }
+        }
+    }
+
     fn session_id(&self) -> Option<&str> {
         match &self.kind {
             TabKind::Terminal { session_id, .. } => Some(session_id.as_str()),
@@ -704,9 +1513,13 @@ pub struct Workspace {
     groups: [PaneGroup; 2],
     active_group: usize,
     split_open: bool,
+    next_tab_id: u64,
     next_split_id: u64,
+    next_split_branch_id: u64,
     pending_split: Option<PendingSplit>,
     split_drag_active: bool,
+    pane_settings_popover: Option<PaneSettingsPopover>,
+    pane_settings_anim_seq: u64,
     pub(crate) settings: DesktopSettings,
     settings_path: PathBuf,
     pub(crate) settings_tab: SettingsTab,
@@ -1087,9 +1900,13 @@ impl Workspace {
             groups,
             active_group: initial_agent_slot,
             split_open: false,
+            next_tab_id: 1,
             next_split_id: 1,
+            next_split_branch_id: 1,
             pending_split: None,
             split_drag_active: false,
+            pane_settings_popover: None,
+            pane_settings_anim_seq: 0,
             settings: desktop_settings,
             settings_path,
             settings_tab: SettingsTab::All,
@@ -2289,9 +3106,9 @@ impl Workspace {
         {
             return Some(pane);
         }
-        // If focused on the File View side of a `[Session | File]` split, prefer its terminal partner.
-        if let Some((_, first, second, _)) = self.groups[self.active_group].active_split() {
-            for idx in [first, second] {
+        // If focused on the File View side of a split, prefer a terminal partner in the same split.
+        if let Some((_, indices, _)) = self.groups[self.active_group].active_split() {
+            for idx in indices {
                 if let Some(pane) = self.groups[self.active_group]
                     .tabs
                     .get(idx)
@@ -2347,9 +3164,15 @@ impl Workspace {
             .unwrap_or_else(|| "~".into())
     }
 
+    fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1).max(1);
+        id
+    }
+
     fn swap_blocks(&mut self, cx: &mut Context<Self>) {
-        if let Some((sid, _, _, _)) = self.groups[self.active_group].active_split() {
-            self.reverse_chrome_split(self.active_group, sid, cx);
+        if let Some((sid, _, _)) = self.groups[self.active_group].active_split() {
+            self.rotate_or_reverse_chrome_split(self.active_group, sid, cx);
             return;
         }
         self.groups.swap(0, 1);
@@ -2410,13 +3233,174 @@ impl Workspace {
 
     fn clear_pending_split_if_invalid(&mut self) {
         if let Some(ps) = self.pending_split {
-            if ps.slot >= 2
-                || ps.anchor_idx >= self.groups[ps.slot].tabs.len()
-                || self.groups[ps.slot].active_idx != Some(ps.anchor_idx)
-            {
+            let valid = ps.slot < 2
+                && self.groups[ps.slot]
+                    .index_of_tab_id(ps.anchor_tab_id)
+                    .is_some_and(|aidx| {
+                        self.groups[ps.slot].active_idx == Some(aidx)
+                            || self.groups[ps.slot]
+                                .active_split()
+                                .is_some_and(|(_, idxs, _)| idxs.contains(&aidx))
+                    });
+            if !valid {
                 self.pending_split = None;
             }
         }
+        if let Some(ref pop) = self.pane_settings_popover {
+            let valid = pop.slot < 2
+                && self.groups[pop.slot].index_of_tab_id(pop.tab_id).is_some();
+            if !valid {
+                self.pane_settings_popover = None;
+            }
+        }
+    }
+
+    fn find_tab_by_terminal_pane(&self, pane: &Entity<TerminalPane>) -> Option<(usize, usize)> {
+        let target_id = pane.entity_id();
+        for (slot, group) in self.groups.iter().enumerate() {
+            for (idx, tab) in group.tabs.iter().enumerate() {
+                if tab.terminal_pane().is_some_and(|p| p.entity_id() == target_id) {
+                    return Some((slot, idx));
+                }
+            }
+        }
+        None
+    }
+
+    fn find_tab_by_editor_pane(&self, pane: &Entity<EditorPane>) -> Option<(usize, usize)> {
+        let target_id = pane.entity_id();
+        for (slot, group) in self.groups.iter().enumerate() {
+            for (idx, tab) in group.tabs.iter().enumerate() {
+                if tab.editor_pane().is_some_and(|p| p.entity_id() == target_id) {
+                    return Some((slot, idx));
+                }
+            }
+        }
+        None
+    }
+
+    fn pane_effective_font_size(&self, tab: &OpenTab) -> f32 {
+        let key = tab.pane_settings_key();
+        let fallback = if tab.editor_pane().is_some() {
+            self.settings.editor_font_size
+        } else {
+            self.settings.terminal_font_size
+        };
+        self.settings
+            .pane_settings
+            .get(&key)
+            .and_then(|o| o.font_size)
+            .unwrap_or(fallback)
+            .clamp(6.0, 24.0)
+    }
+
+    fn pane_has_custom_settings(&self, tab: &OpenTab) -> bool {
+        let key = tab.pane_settings_key();
+        self.settings
+            .pane_settings
+            .get(&key)
+            .is_some_and(|o| !o.is_empty())
+    }
+
+    fn update_pane_settings(
+        &mut self,
+        slot: usize,
+        tab_id: u64,
+        mutate: impl FnOnce(&mut settings::PaneSettingsOverride),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.groups.get(slot).and_then(|g| g.index_of_tab_id(tab_id)) else {
+            return;
+        };
+        let key = self.groups[slot].tabs[idx].pane_settings_key();
+        let entry = self.settings.pane_settings.entry(key.clone()).or_default();
+        mutate(entry);
+        entry.clamp();
+        if entry.is_empty() {
+            self.settings.pane_settings.remove(&key);
+        }
+        self.groups[slot].tabs[idx].apply_settings(&self.settings, false, cx);
+        self.persist_layout();
+        cx.notify();
+    }
+
+    fn adjust_pane_font_size(
+        &mut self,
+        slot: usize,
+        tab_id: u64,
+        delta: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.groups.get(slot).and_then(|g| g.index_of_tab_id(tab_id)) else {
+            return;
+        };
+        let tab = &self.groups[slot].tabs[idx];
+        let base = if tab.editor_pane().is_some() {
+            self.settings.editor_font_size
+        } else {
+            self.settings.terminal_font_size
+        };
+        let cur = self.pane_effective_font_size(tab);
+        let next_override = match delta {
+            Some(d) => {
+                let target = (((cur + d).clamp(6.0, 24.0)) * 2.0).round() / 2.0;
+                if (target - base).abs() < 0.05 {
+                    None
+                } else {
+                    Some(target)
+                }
+            }
+            None => None,
+        };
+        self.update_pane_settings(slot, tab_id, |ov| ov.font_size = next_override, cx);
+        if let Some(tab) = self.groups.get(slot).and_then(|g| g.tabs.get(idx)) {
+            let eff = self.pane_effective_font_size(tab);
+            let msg = if next_override.is_some() {
+                format!("Pane font: {eff:.1} pt")
+            } else {
+                format!("Pane font reset ({eff:.1} pt)")
+            };
+            if let Some(tp) = tab.terminal_pane() {
+                tp.update(cx, |p, cx| p.set_toast(msg, false, cx));
+            } else if let Some(ep) = tab.editor_pane() {
+                ep.update(cx, |p, cx| p.set_toast(msg, false, cx));
+            }
+        }
+    }
+
+    fn reset_pane_settings(&mut self, slot: usize, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.groups.get(slot).and_then(|g| g.index_of_tab_id(tab_id)) else {
+            return;
+        };
+        let key = self.groups[slot].tabs[idx].pane_settings_key();
+        self.settings.pane_settings.remove(&key);
+        self.groups[slot].tabs[idx].apply_settings(&self.settings, false, cx);
+        self.persist_layout();
+        cx.notify();
+    }
+
+    fn open_pane_settings_popover(
+        &mut self,
+        slot: usize,
+        tab_id: u64,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if slot >= 2 || self.groups[slot].index_of_tab_id(tab_id).is_none() {
+            return;
+        }
+        self.context_menu.close();
+        self.context_menu_window = None;
+        self.pane_settings_anim_seq = self.pane_settings_anim_seq.wrapping_add(1);
+        self.pane_settings_popover = Some(PaneSettingsPopover {
+            slot,
+            tab_id,
+            position: pos,
+            window: window.window_handle(),
+            anim_seq: self.pane_settings_anim_seq,
+        });
+        cx.notify();
     }
 
     fn pair_tabs_in_slot(
@@ -2434,13 +3418,14 @@ impl Workspace {
         }
         self.pending_split = None;
         let ratio = self.settings.split_ratio;
-        let sid = self.groups[slot].pair_tabs(
+        let sid = self.groups[slot].add_to_split(
             anchor_idx,
             other_idx,
             side,
             orientation,
             ratio,
             &mut self.next_split_id,
+            &mut self.next_split_branch_id,
         );
         if sid.is_none() {
             return false;
@@ -2460,13 +3445,81 @@ impl Workspace {
         true
     }
 
-    fn split_tab_with_active(
+    fn replace_tab_in_split_in_slot(
+        &mut self,
+        slot: usize,
+        target_idx: usize,
+        new_idx: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if slot >= 2 {
+            return false;
+        }
+        self.pending_split = None;
+        let sid = self.groups[slot].replace_in_split(target_idx, new_idx);
+        if sid.is_none() {
+            return false;
+        }
+        self.active_group = slot;
+        self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
+        if let Some(idx) = self.groups[slot].active_idx {
+            if let Some(w) = window {
+                if let Some(tab) = self.groups[slot].tabs.get(idx) {
+                    tab.focus(w, cx);
+                }
+            }
+            self.sync_explorer_to_session_tab(slot, idx, cx);
+        }
+        self.sync_dir_activity_watch(cx);
+        cx.notify();
+        true
+    }
+
+    fn swap_tabs_in_split_in_slot(
+        &mut self,
+        slot: usize,
+        idx_a: usize,
+        idx_b: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if slot >= 2 || !self.groups[slot].swap_in_split(idx_a, idx_b) {
+            return false;
+        }
+        self.active_group = slot;
+        self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
+        if let Some(idx) = self.groups[slot].active_idx {
+            if let Some(w) = window {
+                if let Some(tab) = self.groups[slot].tabs.get(idx) {
+                    tab.focus(w, cx);
+                }
+            }
+            self.sync_explorer_to_session_tab(slot, idx, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    fn detach_tab_from_split(&mut self, slot: usize, tab_idx: usize, cx: &mut Context<Self>) {
+        if slot < 2 && self.groups[slot].detach_tab_from_split(tab_idx) {
+            self.clear_pending_split_if_invalid();
+            self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
+            self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_tab_with_target(
         &mut self,
         from_group: usize,
         from_idx: usize,
         target_slot: usize,
+        target_tab_id: Option<u64>,
         side: SplitSide,
         orientation: SplitOrientation,
+        replace_target: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -2475,9 +3528,7 @@ impl Workspace {
         }
         let mut other_idx = from_idx;
         if from_group != target_slot {
-            if let Some(old_sid) = self.groups[from_group].tabs[from_idx].split_id {
-                self.groups[from_group].separate_split(old_sid);
-            }
+            self.groups[from_group].detach_tab_from_split(from_idx);
             let mut tab = self.groups[from_group].tabs.remove(from_idx);
             tab.split_id = None;
             let from_len = self.groups[from_group].tabs.len();
@@ -2489,42 +3540,67 @@ impl Workspace {
                 self.split_open = false;
             }
         }
-        let anchor_idx = if let Some((_, first, second, _)) = self.groups[target_slot].active_split()
-        {
-            if other_idx == first {
-                second
-            } else if other_idx == second {
-                first
-            } else {
-                // Dropping a 3rd tab on Left replaces Left (anchors Right); on Right/Bottom replaces Right (anchors Left).
-                match side {
-                    SplitSide::First => second,
-                    SplitSide::Second => first,
+        let other_tid = self.groups[target_slot].tabs[other_idx].id;
+        if target_tab_id == Some(other_tid) {
+            return;
+        }
+        let explicit_anchor = target_tab_id
+            .and_then(|tid| self.groups[target_slot].index_of_tab_id(tid))
+            .filter(|&a| a != other_idx);
+
+        if replace_target {
+            if let Some(anchor_idx) = explicit_anchor {
+                if self.groups[target_slot].tabs[anchor_idx].split_id.is_some() {
+                    self.replace_tab_in_split_in_slot(
+                        target_slot,
+                        anchor_idx,
+                        other_idx,
+                        window,
+                        cx,
+                    );
+                    return;
                 }
+            }
+        }
+
+        let anchor_idx = if let Some(a) = explicit_anchor {
+            a
+        } else if let Some(ps) = self.pending_split.filter(|p| p.slot == target_slot) {
+            if let Some(a) = self.groups[target_slot]
+                .index_of_tab_id(ps.anchor_tab_id)
+                .filter(|&a| a != other_idx)
+            {
+                a
+            } else {
+                self.groups[target_slot].active_idx.unwrap_or(0)
+            }
+        } else if let Some((_, indices, _)) = self.groups[target_slot].active_split() {
+            if let Some(act) = self.groups[target_slot].active_idx.filter(|&a| a != other_idx) {
+                act
+            } else if let Some(&other_in_split) = indices.iter().find(|&&i| i != other_idx) {
+                other_in_split
+            } else {
+                return;
             }
         } else if let Some(active) = self.groups[target_slot].active_idx {
             if active != other_idx {
                 active
-            } else if let Some(ps) = self.pending_split.filter(|p| p.slot == target_slot) {
-                ps.anchor_idx
+            } else if other_idx > 0 {
+                other_idx - 1
+            } else if self.groups[target_slot].tabs.len() > 1 {
+                1
             } else {
-                // Pick neighbor tab if user dragged the currently active tab to the edge
-                if other_idx > 0 {
-                    other_idx - 1
-                } else if self.groups[target_slot].tabs.len() > 1 {
-                    1
-                } else {
-                    // Only 1 tab in group: open Chrome split picker on the target side
-                    self.pending_split = Some(PendingSplit {
-                        slot: target_slot,
-                        anchor_idx: other_idx,
-                        side,
-                        orientation,
-                    });
-                    self.active_group = target_slot;
-                    cx.notify();
-                    return;
-                }
+                let anchor_tid = self.groups[target_slot].tabs[other_idx].id;
+                self.pending_split = Some(PendingSplit {
+                    slot: target_slot,
+                    anchor_tab_id: anchor_tid,
+                    side,
+                    orientation,
+                    replace_anchor: false,
+                });
+                self.active_group = target_slot;
+                cx.notify();
+                return;
             }
         } else {
             self.groups[target_slot].active_idx = Some(other_idx);
@@ -2543,13 +3619,40 @@ impl Workspace {
         );
     }
 
-    fn open_session_in_chrome_split(
+    #[allow(clippy::too_many_arguments)]
+    fn split_tab_with_active(
+        &mut self,
+        from_group: usize,
+        from_idx: usize,
+        target_slot: usize,
+        side: SplitSide,
+        orientation: SplitOrientation,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_tab_with_target(
+            from_group,
+            from_idx,
+            target_slot,
+            None,
+            side,
+            orientation,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_session_in_chrome_split_target(
         &mut self,
         server_host: &str,
         session: SessionInfo,
         target_slot: usize,
+        target_tab_id: Option<u64>,
         side: SplitSide,
         orientation: SplitOrientation,
+        replace_target: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -2560,25 +3663,34 @@ impl Workspace {
             self.visible_single_slot()
         };
         if let Some((g, idx)) = self.find_session_tab(server_host, &session.id) {
-            self.split_tab_with_active(g, idx, slot, side, orientation, window, cx);
+            self.split_tab_with_target(
+                g,
+                idx,
+                slot,
+                target_tab_id,
+                side,
+                orientation,
+                replace_target,
+                window,
+                cx,
+            );
             return;
         }
-        // Not open yet: remember current anchor before pushing the new session tab.
-        let prev_anchor = if let Some((_, first, second, _)) = self.groups[slot].active_split() {
-            Some(match side {
-                SplitSide::First => second,
-                SplitSide::Second => first,
-            })
-        } else {
-            self.groups[slot].active_idx
-        };
+        let anchor_tid = target_tab_id.or_else(|| self.groups[slot].active_tab().map(|t| t.id));
         self.pending_split = None;
         self.open_session_tab_into_slot(server_host, session, slot, cx);
         let Some(new_idx) = self.groups[slot].active_idx else {
             return;
         };
-        if let Some(anchor_idx) = prev_anchor.filter(|&a| a != new_idx && a < self.groups[slot].tabs.len()) {
-            self.pair_tabs_in_slot(slot, anchor_idx, new_idx, side, orientation, window, cx);
+        let anchor_idx = anchor_tid
+            .and_then(|tid| self.groups[slot].index_of_tab_id(tid))
+            .filter(|&a| a != new_idx);
+        if let Some(a_idx) = anchor_idx {
+            if replace_target && self.groups[slot].tabs[a_idx].split_id.is_some() {
+                self.replace_tab_in_split_in_slot(slot, a_idx, new_idx, window, cx);
+            } else {
+                self.pair_tabs_in_slot(slot, a_idx, new_idx, side, orientation, window, cx);
+            }
         } else if let Some(w) = window {
             if let Some(tab) = self.groups[slot].tabs.get(new_idx) {
                 tab.focus(w, cx);
@@ -2586,24 +3698,54 @@ impl Workspace {
         }
     }
 
-    fn active_chrome_file_split(&self) -> Option<(usize, u64, usize, SplitSide, SplitOrientation)> {
+    #[allow(clippy::too_many_arguments)]
+    fn open_session_in_chrome_split(
+        &mut self,
+        server_host: &str,
+        session: SessionInfo,
+        target_slot: usize,
+        side: SplitSide,
+        orientation: SplitOrientation,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_session_in_chrome_split_target(
+            server_host,
+            session,
+            target_slot,
+            None,
+            side,
+            orientation,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    fn active_chrome_file_split(&self) -> Option<(usize, u64, usize, u64)> {
         let slot = if self.split_open && self.code_window.is_none() {
             self.active_group
         } else {
             self.visible_single_slot()
         };
-        let (sid, first, second, meta) = self.groups[slot].active_split()?;
-        let first_is_ed = self.groups[slot].tabs[first].editor_pane().is_some();
-        let second_is_ed = self.groups[slot].tabs[second].editor_pane().is_some();
-        if !first_is_ed && !second_is_ed {
-            return None;
-        }
-        let side = preferred_file_split_side(first_is_ed, second_is_ed);
-        let editor_idx = match side {
-            SplitSide::First => first,
-            SplitSide::Second => second,
-        };
-        Some((slot, sid, editor_idx, side, meta.orientation))
+        let (sid, indices, _) = self.groups[slot].active_split()?;
+        let editor_idx = self.groups[slot]
+            .active_idx
+            .filter(|&i| {
+                indices.contains(&i)
+                    && self.groups[slot]
+                        .tabs
+                        .get(i)
+                        .and_then(|t| t.editor_pane())
+                        .is_some()
+            })
+            .or_else(|| {
+                indices
+                    .into_iter()
+                    .find(|&i| self.groups[slot].tabs[i].editor_pane().is_some())
+            })?;
+        let editor_tid = self.groups[slot].tabs[editor_idx].id;
+        Some((slot, sid, editor_idx, editor_tid))
     }
 
     fn create_editor_pane(
@@ -2633,17 +3775,31 @@ impl Workspace {
             ep
         });
         let ws_ctx = cx.entity().clone();
+        let ws_zoom = cx.entity().clone();
         let ws_toast = cx.entity().clone();
         let ws_pc = cx.entity().clone();
         let host_pc = host;
         let path_pc = path;
         let ed_for_ctx = pane.clone();
+        let ed_for_zoom = pane.clone();
         pane.update(cx, |e, _| {
             e.set_on_context_menu(move |pos, w, cx| {
                 let e_c = ed_for_ctx.clone();
                 let ws_c = ws_ctx.clone();
                 w.defer(cx, move |w, cx| {
                     ws_c.update(cx, |ws, cx| ws.show_editor_menu(e_c, pos, w, cx));
+                });
+            });
+            e.set_on_zoom(move |delta, w, cx| {
+                let e_z = ed_for_zoom.clone();
+                let ws_z = ws_zoom.clone();
+                w.defer(cx, move |_, cx| {
+                    ws_z.update(cx, |ws, cx| {
+                        if let Some((slot, idx)) = ws.find_tab_by_editor_pane(&e_z) {
+                            let tid = ws.groups[slot].tabs[idx].id;
+                            ws.adjust_pane_font_size(slot, tid, Some(delta), cx);
+                        }
+                    });
                 });
             });
             e.set_on_toast(move |msg, is_err, cx| {
@@ -2666,13 +3822,15 @@ impl Workspace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_file_in_chrome_split(
+    fn open_file_in_chrome_split_target(
         &mut self,
         server_host: &str,
         path: String,
         target_slot: usize,
+        target_tab_id: Option<u64>,
         side: SplitSide,
         orientation: SplitOrientation,
+        replace_target: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -2692,27 +3850,32 @@ impl Workspace {
         let code_slot = self.group_slot(GroupRole::Code);
         if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
             let pulled_from_code_win = self.code_window.is_some() && g == code_slot && g != slot;
-            self.split_tab_with_active(g, idx, slot, side, orientation, window, cx);
+            self.split_tab_with_target(
+                g,
+                idx,
+                slot,
+                target_tab_id,
+                side,
+                orientation,
+                replace_target,
+                window,
+                cx,
+            );
             if pulled_from_code_win && self.groups[code_slot].is_empty() {
                 self.dock_code_window(cx);
             }
             return;
         }
-        let prev_anchor = if let Some((_, first, second, _)) = self.groups[slot].active_split() {
-            Some(match side {
-                SplitSide::First => second,
-                SplitSide::Second => first,
-            })
-        } else {
-            self.groups[slot].active_idx
-        };
+        let anchor_tid = target_tab_id.or_else(|| self.groups[slot].active_tab().map(|t| t.id));
         let Some(pane) = self.create_editor_pane(server_host, path.clone(), None, cx) else {
             return;
         };
         self.pending_split = None;
         let tab_flags = pane.read(cx).tab_flags();
+        let tab_id = self.alloc_tab_id();
         let new_idx = self.groups[slot].tabs.len();
         self.groups[slot].tabs.push(OpenTab {
+            id: tab_id,
             server_host: server_host.to_string(),
             kind: TabKind::Editor {
                 path,
@@ -2723,10 +3886,15 @@ impl Workspace {
         });
         self.groups[slot].active_idx = Some(new_idx);
         self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
-        if let Some(anchor_idx) =
-            prev_anchor.filter(|&a| a != new_idx && a < self.groups[slot].tabs.len())
-        {
-            self.pair_tabs_in_slot(slot, anchor_idx, new_idx, side, orientation, window, cx);
+        let anchor_idx = anchor_tid
+            .and_then(|tid| self.groups[slot].index_of_tab_id(tid))
+            .filter(|&a| a != new_idx);
+        if let Some(a_idx) = anchor_idx {
+            if replace_target && self.groups[slot].tabs[a_idx].split_id.is_some() {
+                self.replace_tab_in_split_in_slot(slot, a_idx, new_idx, window, cx);
+            } else {
+                self.pair_tabs_in_slot(slot, a_idx, new_idx, side, orientation, window, cx);
+            }
         } else {
             self.active_group = slot;
             if let Some(w) = window {
@@ -2737,6 +3905,30 @@ impl Workspace {
             self.sync_dir_activity_watch(cx);
             cx.notify();
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_file_in_chrome_split(
+        &mut self,
+        server_host: &str,
+        path: String,
+        target_slot: usize,
+        side: SplitSide,
+        orientation: SplitOrientation,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_in_chrome_split_target(
+            server_host,
+            path,
+            target_slot,
+            None,
+            side,
+            orientation,
+            false,
+            window,
+            cx,
+        );
     }
 
     fn open_file_into_slot(
@@ -2758,9 +3950,7 @@ impl Workspace {
                 return;
             }
             let pulled_from_code_win = self.code_window.is_some() && g == code_slot;
-            if let Some(old_sid) = self.groups[g].tabs[idx].split_id {
-                self.groups[g].separate_split(old_sid);
-            }
+            self.groups[g].detach_tab_from_split(idx);
             let mut tab = self.groups[g].tabs.remove(idx);
             tab.split_id = None;
             let from_len = self.groups[g].tabs.len();
@@ -2778,8 +3968,10 @@ impl Workspace {
             return;
         };
         let tab_flags = pane.read(cx).tab_flags();
+        let tab_id = self.alloc_tab_id();
         let new_idx = self.groups[target].tabs.len();
         self.groups[target].tabs.push(OpenTab {
+            id: tab_id,
             server_host: server_host.to_string(),
             kind: TabKind::Editor {
                 path,
@@ -2801,25 +3993,41 @@ impl Workspace {
         }
     }
 
-    fn switch_chrome_split_side(&mut self, slot: usize, split_id: u64, cx: &mut Context<Self>) {
+    fn start_pending_split_on_tab(
+        &mut self,
+        slot: usize,
+        anchor_tab_id: u64,
+        side: SplitSide,
+        orientation: SplitOrientation,
+        replace_anchor: bool,
+        cx: &mut Context<Self>,
+    ) {
         if slot >= 2 {
             return;
         }
-        let Some((first, second)) = self.groups[slot].split_indices(split_id) else {
+        let Some(anchor_idx) = self.groups[slot].index_of_tab_id(anchor_tab_id) else {
             return;
         };
-        let Some(meta) = self.groups[slot].splits.get(&split_id).copied() else {
-            return;
-        };
-        let (anchor_idx, pick_side) =
-            switch_split_target(self.groups[slot].active_idx, first, second);
-        self.groups[slot].separate_split(split_id);
+        if !replace_anchor {
+            if let Some(sid) = self.groups[slot].tabs[anchor_idx].split_id {
+                let count = self.groups[slot]
+                    .splits
+                    .get(&sid)
+                    .map(|l| l.leaf_count())
+                    .unwrap_or(0);
+                if count >= MAX_SPLIT_PANES {
+                    self.show_toast("Split View supports up to 4 panes (replace or close one first)", false, cx);
+                    return;
+                }
+            }
+        }
         self.groups[slot].active_idx = Some(anchor_idx);
         self.pending_split = Some(PendingSplit {
             slot,
-            anchor_idx,
-            side: pick_side,
-            orientation: meta.orientation,
+            anchor_tab_id,
+            side,
+            orientation,
+            replace_anchor,
         });
         self.active_group = slot;
         self.ensure_file_tree_loaded(cx);
@@ -2827,61 +4035,193 @@ impl Workspace {
         cx.notify();
     }
 
-    fn reverse_chrome_split(&mut self, slot: usize, split_id: u64, cx: &mut Context<Self>) {
-        if slot < 2 && self.groups[slot].reverse_split(split_id) {
+    fn arrange_quad_split(&mut self, slot: usize, cx: &mut Context<Self>) {
+        if slot >= 2 {
+            return;
+        }
+        self.transition_view_mode(ViewMode::Terminal, cx);
+        self.pending_split = None;
+        let mut tab_ids: Vec<u64> = Vec::with_capacity(MAX_SPLIT_PANES);
+        if let Some((_, indices, _)) = self.groups[slot].active_split() {
+            for idx in indices {
+                let tid = self.groups[slot].tabs[idx].id;
+                if !tab_ids.contains(&tid) {
+                    tab_ids.push(tid);
+                }
+            }
+        } else if let Some(active) = self.groups[slot].active_tab() {
+            tab_ids.push(active.id);
+        }
+        for tab in &self.groups[slot].tabs {
+            if tab_ids.len() >= MAX_SPLIT_PANES {
+                break;
+            }
+            if !tab_ids.contains(&tab.id) {
+                tab_ids.push(tab.id);
+            }
+        }
+        // Pull additional live sessions on the active server into tabs so 2x2 grid fills automatically.
+        if tab_ids.len() < MAX_SPLIT_PANES && !self.active_server.is_empty() {
+            let host = self.active_server.clone();
+            let mut candidates = self
+                .sessions_by_server
+                .get(&host)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(order) = self.settings.session_order.get(&host) {
+                sidebar::sort_sessions_by_order(&mut candidates, order);
+            }
+            candidates.retain(|s| !s.exited);
+            for sess in candidates {
+                if tab_ids.len() >= MAX_SPLIT_PANES {
+                    break;
+                }
+                if let Some((g, idx)) = self.find_session_tab(&host, &sess.id) {
+                    if g == slot {
+                        let tid = self.groups[slot].tabs[idx].id;
+                        if !tab_ids.contains(&tid) {
+                            tab_ids.push(tid);
+                        }
+                    }
+                    continue;
+                }
+                self.open_session_tab_into_slot(&host, sess, slot, cx);
+                if let Some(tid) = self.groups[slot].active_tab().map(|t| t.id) {
+                    if !tab_ids.contains(&tid) {
+                        tab_ids.push(tid);
+                    }
+                }
+            }
+        }
+        if tab_ids.len() >= 2 {
+            self.groups[slot].arrange_quad(
+                &tab_ids,
+                &mut self.next_split_id,
+                &mut self.next_split_branch_id,
+            );
+            self.active_group = slot;
+            self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
+            self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+            // If fewer than 4 panes exist, open the picker on the last pane so user can add more right away.
+            if tab_ids.len() < MAX_SPLIT_PANES {
+                if let Some(&last_tid) = tab_ids.last() {
+                    let orient = if tab_ids.len() == 2 {
+                        SplitOrientation::Vertical
+                    } else {
+                        SplitOrientation::Horizontal
+                    };
+                    self.pending_split = Some(PendingSplit {
+                        slot,
+                        anchor_tab_id: last_tid,
+                        side: SplitSide::Second,
+                        orientation: orient,
+                        replace_anchor: false,
+                    });
+                    self.ensure_file_tree_loaded(cx);
+                }
+            }
+            self.sync_dir_activity_watch(cx);
+            cx.notify();
+        } else if let Some(&only_tid) = tab_ids.first() {
+            self.start_pending_split_on_tab(
+                slot,
+                only_tid,
+                SplitSide::Second,
+                SplitOrientation::Horizontal,
+                false,
+                cx,
+            );
+        }
+    }
+
+    fn rotate_or_reverse_chrome_split(
+        &mut self,
+        slot: usize,
+        split_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if slot >= 2 {
+            return;
+        }
+        let changed = self.groups[slot].rotate_split(split_id);
+        if changed {
             self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
             self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
             cx.notify();
         }
     }
 
-    fn toggle_chrome_split_orientation(
+    fn reverse_chrome_split_branch(
         &mut self,
         slot: usize,
         split_id: u64,
+        branch_id: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        if slot < 2 && self.groups[slot].toggle_split_orientation(split_id) {
+        if slot < 2 && self.groups[slot].reverse_split(split_id, branch_id) {
+            self.tab_anim_seqs[slot] = self.tab_anim_seqs[slot].wrapping_add(1);
             self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn toggle_chrome_split_orientation_branch(
+        &mut self,
+        slot: usize,
+        split_id: u64,
+        branch_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if slot < 2 && self.groups[slot].toggle_split_orientation(split_id, branch_id) {
+            self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn equalize_chrome_split(&mut self, slot: usize, split_id: u64, cx: &mut Context<Self>) {
+        if slot < 2 && self.groups[slot].equalize_split(split_id) {
+            self.settings.split_ratio = 0.50;
+            self.persist_layout();
             cx.notify();
         }
     }
 
     fn separate_chrome_split(&mut self, slot: usize, split_id: u64, cx: &mut Context<Self>) {
         if slot < 2 && self.groups[slot].separate_split(split_id) {
+            self.clear_pending_split_if_invalid();
             self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
             cx.notify();
         }
     }
 
-    fn reset_chrome_split_ratio(&mut self, slot: usize, split_id: u64, cx: &mut Context<Self>) {
+    fn reset_chrome_split_branch_ratio(
+        &mut self,
+        slot: usize,
+        split_id: u64,
+        branch_id: u64,
+        cx: &mut Context<Self>,
+    ) {
         if slot < 2 {
-            if let Some(meta) = self.groups[slot].splits.get_mut(&split_id) {
-                meta.ratio = 0.50;
-                self.settings.split_ratio = 0.50;
-                self.persist_layout();
-                cx.notify();
+            if let Some(layout) = self.groups[slot].splits.get_mut(&split_id) {
+                if layout.root.set_branch_ratio(branch_id, 0.50) {
+                    self.settings.split_ratio = 0.50;
+                    self.persist_layout();
+                    cx.notify();
+                }
             }
         }
     }
 
-    fn close_chrome_split_side(
+    fn close_tab_by_id(
         &mut self,
         slot: usize,
-        split_id: u64,
-        side: SplitSide,
+        tab_id: u64,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let Some((first, second)) = self.groups.get(slot).and_then(|g| g.split_indices(split_id))
-        else {
-            return;
-        };
-        let target_idx = match side {
-            SplitSide::First => first,
-            SplitSide::Second => second,
-        };
-        self.close_tab(slot, target_idx, window, cx);
+        if let Some(idx) = self.groups.get(slot).and_then(|g| g.index_of_tab_id(tab_id)) {
+            self.close_tab(slot, idx, window, cx);
+        }
     }
 
     fn show_split_view_menu(
@@ -2892,64 +4232,126 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(meta) = self.groups.get(slot).and_then(|g| g.splits.get(&split_id)).copied()
+        let Some(layout) = self.groups.get(slot).and_then(|g| g.splits.get(&split_id)).cloned()
         else {
             return;
         };
-        let is_horiz = meta.orientation == SplitOrientation::Horizontal;
-        let switch_label = self.groups[slot]
-            .split_indices(split_id)
-            .map(|(first, second)| {
-                let (_, pick_side) =
-                    switch_split_target(self.groups[slot].active_idx, first, second);
-                match (is_horiz, pick_side) {
-                    (true, SplitSide::First) => "Switch Left View (Session / File)…",
-                    (true, SplitSide::Second) => "Switch Right View (Session / File)…",
-                    (false, SplitSide::First) => "Switch Top View (Session / File)…",
-                    (false, SplitSide::Second) => "Switch Bottom View (Session / File)…",
-                }
-            });
-        let split_file: Option<(String, String)> = self.groups[slot]
-            .split_indices(split_id)
-            .and_then(|(first, second)| {
-                [first, second].into_iter().find_map(|idx| {
-                    let tab = self.groups[slot].tabs.get(idx)?;
-                    let path = tab.editor_path()?;
-                    Some((tab.server_host.clone(), path.to_string()))
-                })
-            });
+        let indices = self.groups[slot].split_indices(split_id);
+        let pane_count = indices.len();
+        let is_horiz = layout.root.root_orientation() == SplitOrientation::Horizontal;
+        let active_tid = self.groups[slot]
+            .active_idx
+            .filter(|i| indices.contains(i))
+            .or_else(|| indices.first().copied())
+            .and_then(|i| self.groups[slot].tabs.get(i).map(|t| t.id));
+        let split_file: Option<(String, String)> = indices.iter().find_map(|&idx| {
+            let tab = self.groups[slot].tabs.get(idx)?;
+            let path = tab.editor_path()?;
+            Some((tab.server_host.clone(), path.to_string()))
+        });
+
         let ws = cx.entity().clone();
-        let w_sw = ws.clone();
-        let w_rev = ws.clone();
-        let w_ori = ws.clone();
-        let w_sep = ws.clone();
-        let w_pop = ws.clone();
-        let w_c1 = ws.clone();
-        let w_c2 = ws;
         let mut items = Vec::new();
-        if let Some(lbl) = switch_label {
+        if pane_count < MAX_SPLIT_PANES {
+            if let Some(tid) = active_tid {
+                let w_sr = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::SPLIT_HORIZONTAL,
+                    "Add Pane Right…",
+                    None,
+                    move |_, cx| {
+                        w_sr.update(cx, |ws, cx| {
+                            ws.start_pending_split_on_tab(
+                                slot,
+                                tid,
+                                SplitSide::Second,
+                                SplitOrientation::Horizontal,
+                                false,
+                                cx,
+                            );
+                        });
+                    },
+                ));
+                let w_sd = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::SPLIT_VERTICAL,
+                    "Add Pane Down…",
+                    None,
+                    move |_, cx| {
+                        w_sd.update(cx, |ws, cx| {
+                            ws.start_pending_split_on_tab(
+                                slot,
+                                tid,
+                                SplitSide::Second,
+                                SplitOrientation::Vertical,
+                                false,
+                                cx,
+                            );
+                        });
+                    },
+                ));
+            }
+            let w_q = ws.clone();
             items.push(ContextEntry::item(
-                icons::SPLIT_HORIZONTAL,
-                lbl,
+                icons::LAYOUT_PANEL,
+                "Arrange 2×2 Grid (up to 4 Panes)",
                 None,
                 move |_, cx| {
-                    w_sw.update(cx, |ws, cx| ws.switch_chrome_split_side(slot, split_id, cx));
+                    w_q.update(cx, |ws, cx| ws.arrange_quad_split(slot, cx));
                 },
             ));
             items.push(ContextEntry::Divider);
         }
+        if let Some(tid) = active_tid {
+            let w_rep = ws.clone();
+            items.push(ContextEntry::item(
+                icons::SPLIT_HORIZONTAL,
+                "Replace Active Pane (Session / File)…",
+                None,
+                move |_, cx| {
+                    w_rep.update(cx, |ws, cx| {
+                        ws.start_pending_split_on_tab(
+                            slot,
+                            tid,
+                            SplitSide::Second,
+                            SplitOrientation::Horizontal,
+                            true,
+                            cx,
+                        );
+                    });
+                },
+            ));
+            let w_cfg = ws.clone();
+            items.push(ContextEntry::item(
+                icons::SETTINGS_GEAR,
+                "Active Pane Settings…",
+                None,
+                move |w, cx| {
+                    w_cfg.update(cx, |ws, cx| {
+                        ws.open_pane_settings_popover(slot, tid, pos, w, cx);
+                    });
+                },
+            ));
+            items.push(ContextEntry::Divider);
+        }
+        let w_rot = ws.clone();
         items.push(ContextEntry::item(
             icons::REFRESH,
-            if is_horiz {
-                "Reverse Views (Left ↔ Right)"
+            if pane_count <= 2 {
+                if is_horiz {
+                    "Reverse Views (Left ↔ Right)"
+                } else {
+                    "Reverse Views (Top ↔ Bottom)"
+                }
             } else {
-                "Reverse Views (Top ↔ Bottom)"
+                "Rotate Panes"
             },
             None,
             move |_, cx| {
-                w_rev.update(cx, |ws, cx| ws.reverse_chrome_split(slot, split_id, cx));
+                w_rot.update(cx, |ws, cx| ws.rotate_or_reverse_chrome_split(slot, split_id, cx));
             },
         ));
+        let w_ori = ws.clone();
         items.push(ContextEntry::item(
             if is_horiz {
                 icons::SPLIT_VERTICAL
@@ -2957,26 +4359,37 @@ impl Workspace {
                 icons::SPLIT_HORIZONTAL
             },
             if is_horiz {
-                "Switch to Stacked View"
+                "Flip to Stacked Layout"
             } else {
-                "Switch to Side-by-Side View"
+                "Flip to Side-by-Side Layout"
             },
             None,
             move |_, cx| {
                 w_ori.update(cx, |ws, cx| {
-                    ws.toggle_chrome_split_orientation(slot, split_id, cx)
+                    ws.toggle_chrome_split_orientation_branch(slot, split_id, None, cx)
                 });
             },
         ));
+        let w_eq = ws.clone();
+        items.push(ContextEntry::item(
+            icons::CHEVRONS_UP_DOWN,
+            "Equalize Pane Sizes (50/50)",
+            None,
+            move |_, cx| {
+                w_eq.update(cx, |ws, cx| ws.equalize_chrome_split(slot, split_id, cx));
+            },
+        ));
+        let w_sep = ws.clone();
         items.push(ContextEntry::item(
             icons::SCREEN_FULL,
-            "Separate Views",
+            "Separate All Panes",
             Some("Ctrl+\\"),
             move |_, cx| {
                 w_sep.update(cx, |ws, cx| ws.separate_chrome_split(slot, split_id, cx));
             },
         ));
         if let Some((f_host, f_path)) = split_file {
+            let w_pop = ws.clone();
             items.push(ContextEntry::item(
                 icons::OPEN_EXTERNAL,
                 "Pop Out File View to Window",
@@ -2994,35 +4407,327 @@ impl Workspace {
                 },
             ));
         }
+        if let Some(tid) = active_tid {
+            items.push(ContextEntry::Divider);
+            if pane_count > 2 {
+                let w_un = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::OPEN_EXTERNAL,
+                    "Pop Out Active Pane (Unsplit)",
+                    None,
+                    move |_, cx| {
+                        w_un.update(cx, |ws, cx| {
+                            if let Some(idx) = ws.groups[slot].index_of_tab_id(tid) {
+                                ws.detach_tab_from_split(slot, idx, cx);
+                            }
+                        });
+                    },
+                ));
+            }
+            let w_cls = ws;
+            items.push(ContextEntry::danger(
+                icons::CLOSE,
+                "Close Active Pane",
+                None,
+                move |w, cx| {
+                    w_cls.update(cx, |ws, cx| ws.close_tab_by_id(slot, tid, Some(w), cx));
+                },
+            ));
+        }
+        self.pane_settings_popover = None;
+        self.context_menu_window = Some(window.window_handle());
+        self.context_menu.show(pos, items);
+        cx.notify();
+    }
+
+    fn show_split_divider_menu(
+        &mut self,
+        slot: usize,
+        split_id: u64,
+        branch_id: u64,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(layout) = self.groups.get(slot).and_then(|g| g.splits.get(&split_id)) else {
+            return;
+        };
+        let is_horiz = layout
+            .root
+            .branch_orientation(branch_id)
+            .unwrap_or(SplitOrientation::Horizontal)
+            == SplitOrientation::Horizontal;
+        let ws = cx.entity().clone();
+        let w_res = ws.clone();
+        let w_eq = ws.clone();
+        let w_sw = ws.clone();
+        let w_fl = ws.clone();
+        let w_sep = ws;
+        let items = vec![
+            ContextEntry::item(
+                icons::CHEVRONS_UP_DOWN,
+                "Reset Divider (50/50)",
+                None,
+                move |_, cx| {
+                    w_res.update(cx, |ws, cx| {
+                        ws.reset_chrome_split_branch_ratio(slot, split_id, branch_id, cx);
+                    });
+                },
+            ),
+            ContextEntry::item(
+                icons::LAYOUT_PANEL,
+                "Equalize All Panes",
+                None,
+                move |_, cx| {
+                    w_eq.update(cx, |ws, cx| ws.equalize_chrome_split(slot, split_id, cx));
+                },
+            ),
+            ContextEntry::item(
+                icons::REFRESH,
+                if is_horiz {
+                    "Swap Left ↔ Right"
+                } else {
+                    "Swap Top ↔ Bottom"
+                },
+                None,
+                move |_, cx| {
+                    w_sw.update(cx, |ws, cx| {
+                        ws.reverse_chrome_split_branch(slot, split_id, Some(branch_id), cx);
+                    });
+                },
+            ),
+            ContextEntry::item(
+                if is_horiz {
+                    icons::SPLIT_VERTICAL
+                } else {
+                    icons::SPLIT_HORIZONTAL
+                },
+                if is_horiz {
+                    "Flip Split to Stacked"
+                } else {
+                    "Flip Split to Side-by-Side"
+                },
+                None,
+                move |_, cx| {
+                    w_fl.update(cx, |ws, cx| {
+                        ws.toggle_chrome_split_orientation_branch(
+                            slot,
+                            split_id,
+                            Some(branch_id),
+                            cx,
+                        );
+                    });
+                },
+            ),
+            ContextEntry::Divider,
+            ContextEntry::item(
+                icons::SCREEN_FULL,
+                "Separate All Panes",
+                Some("Ctrl+\\"),
+                move |_, cx| {
+                    w_sep.update(cx, |ws, cx| ws.separate_chrome_split(slot, split_id, cx));
+                },
+            ),
+        ];
+        self.pane_settings_popover = None;
+        self.context_menu_window = Some(window.window_handle());
+        self.context_menu.show(pos, items);
+        cx.notify();
+    }
+
+    fn show_pane_header_menu(
+        &mut self,
+        slot: usize,
+        tab_id: u64,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.groups.get(slot).and_then(|g| g.index_of_tab_id(tab_id)) else {
+            return;
+        };
+        let split_id = self.groups[slot].tabs[idx].split_id;
+        let pane_count = split_id
+            .and_then(|sid| self.groups[slot].splits.get(&sid))
+            .map(|l| l.leaf_count())
+            .unwrap_or(1);
+        let parent_branch = split_id
+            .and_then(|sid| self.groups[slot].splits.get(&sid))
+            .and_then(|l| l.root.parent_branch_id(tab_id));
+        let eff_pt = self.pane_effective_font_size(&self.groups[slot].tabs[idx]);
+        let has_custom_font = self
+            .settings
+            .pane_settings
+            .get(&self.groups[slot].tabs[idx].pane_settings_key())
+            .and_then(|o| o.font_size)
+            .is_some();
+
+        let ws = cx.entity().clone();
+        let mut items = Vec::new();
+        if pane_count < MAX_SPLIT_PANES {
+            let w1 = ws.clone();
+            items.push(ContextEntry::item(
+                icons::SPLIT_HORIZONTAL,
+                "Split Right…",
+                None,
+                move |_, cx| {
+                    w1.update(cx, |ws, cx| {
+                        ws.start_pending_split_on_tab(
+                            slot,
+                            tab_id,
+                            SplitSide::Second,
+                            SplitOrientation::Horizontal,
+                            false,
+                            cx,
+                        );
+                    });
+                },
+            ));
+            let w2 = ws.clone();
+            items.push(ContextEntry::item(
+                icons::SPLIT_VERTICAL,
+                "Split Down…",
+                None,
+                move |_, cx| {
+                    w2.update(cx, |ws, cx| {
+                        ws.start_pending_split_on_tab(
+                            slot,
+                            tab_id,
+                            SplitSide::Second,
+                            SplitOrientation::Vertical,
+                            false,
+                            cx,
+                        );
+                    });
+                },
+            ));
+            let w_q = ws.clone();
+            items.push(ContextEntry::item(
+                icons::LAYOUT_PANEL,
+                "Arrange 2×2 Grid",
+                None,
+                move |_, cx| {
+                    w_q.update(cx, |ws, cx| ws.arrange_quad_split(slot, cx));
+                },
+            ));
+        }
+        if let Some(sid) = split_id {
+            let w_rep = ws.clone();
+            items.push(ContextEntry::item(
+                icons::REFRESH,
+                "Replace Pane (Session / File)…",
+                None,
+                move |_, cx| {
+                    w_rep.update(cx, |ws, cx| {
+                        ws.start_pending_split_on_tab(
+                            slot,
+                            tab_id,
+                            SplitSide::Second,
+                            SplitOrientation::Horizontal,
+                            true,
+                            cx,
+                        );
+                    });
+                },
+            ));
+            let w_fl = ws.clone();
+            items.push(ContextEntry::item(
+                icons::SPLIT_VERTICAL,
+                "Flip Split Orientation",
+                None,
+                move |_, cx| {
+                    w_fl.update(cx, |ws, cx| {
+                        ws.toggle_chrome_split_orientation_branch(slot, sid, parent_branch, cx);
+                    });
+                },
+            ));
+            let w_eq = ws.clone();
+            items.push(ContextEntry::item(
+                icons::CHEVRONS_UP_DOWN,
+                "Equalize Pane Sizes",
+                None,
+                move |_, cx| {
+                    w_eq.update(cx, |ws, cx| ws.equalize_chrome_split(slot, sid, cx));
+                },
+            ));
+            if pane_count > 2 {
+                let w_un = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::OPEN_EXTERNAL,
+                    "Pop Out Pane (Unsplit)",
+                    None,
+                    move |_, cx| {
+                        w_un.update(cx, |ws, cx| {
+                            if let Some(cur) = ws.groups[slot].index_of_tab_id(tab_id) {
+                                ws.detach_tab_from_split(slot, cur, cx);
+                            }
+                        });
+                    },
+                ));
+            }
+            let w_sep = ws.clone();
+            items.push(ContextEntry::item(
+                icons::SCREEN_FULL,
+                "Separate All Panes",
+                Some("Ctrl+\\"),
+                move |_, cx| {
+                    w_sep.update(cx, |ws, cx| ws.separate_chrome_split(slot, sid, cx));
+                },
+            ));
+        }
         items.push(ContextEntry::Divider);
+        let w_dec = ws.clone();
         items.push(ContextEntry::item(
-            icons::CLOSE,
-            if is_horiz {
-                "Close Left View"
-            } else {
-                "Close Top View"
+            icons::CHEVRON_DOWN,
+            format!("Smaller Text (−1 pt · {eff_pt:.1}pt)"),
+            None,
+            move |_, cx| {
+                w_dec.update(cx, |ws, cx| ws.adjust_pane_font_size(slot, tab_id, Some(-1.0), cx));
             },
+        ));
+        let w_inc = ws.clone();
+        items.push(ContextEntry::item(
+            icons::ARROW_UP,
+            "Larger Text (+1 pt)",
+            None,
+            move |_, cx| {
+                w_inc.update(cx, |ws, cx| ws.adjust_pane_font_size(slot, tab_id, Some(1.0), cx));
+            },
+        ));
+        if has_custom_font {
+            let w_rst = ws.clone();
+            items.push(ContextEntry::item(
+                icons::REFRESH,
+                "Reset Text Size to Global",
+                None,
+                move |_, cx| {
+                    w_rst.update(cx, |ws, cx| ws.adjust_pane_font_size(slot, tab_id, None, cx));
+                },
+            ));
+        }
+        let w_cfg = ws.clone();
+        items.push(ContextEntry::item(
+            icons::SETTINGS_GEAR,
+            "Pane Settings…",
             None,
             move |w, cx| {
-                w_c1.update(cx, |ws, cx| {
-                    ws.close_chrome_split_side(slot, split_id, SplitSide::First, Some(w), cx)
+                w_cfg.update(cx, |ws, cx| {
+                    ws.open_pane_settings_popover(slot, tab_id, pos, w, cx);
                 });
             },
         ));
-        items.push(ContextEntry::item(
+        items.push(ContextEntry::Divider);
+        let w_cls = ws;
+        items.push(ContextEntry::danger(
             icons::CLOSE,
-            if is_horiz {
-                "Close Right View"
-            } else {
-                "Close Bottom View"
-            },
+            "Close Pane",
             None,
             move |w, cx| {
-                w_c2.update(cx, |ws, cx| {
-                    ws.close_chrome_split_side(slot, split_id, SplitSide::Second, Some(w), cx)
-                });
+                w_cls.update(cx, |ws, cx| ws.close_tab_by_id(slot, tab_id, Some(w), cx));
             },
         ));
+
+        self.pane_settings_popover = None;
         self.context_menu_window = Some(window.window_handle());
         self.context_menu.show(pos, items);
         cx.notify();
@@ -3038,7 +4743,7 @@ impl Workspace {
         if slot >= 2 {
             return;
         }
-        if let Some((sid, _, _, _)) = self.groups[slot].active_split() {
+        if let Some((sid, _, _)) = self.groups[slot].active_split() {
             if allow_separate {
                 self.separate_chrome_split(slot, sid, cx);
             }
@@ -3084,11 +4789,13 @@ impl Workspace {
                 cx,
             );
         } else {
+            let anchor_tid = self.groups[slot].tabs[active_idx].id;
             self.pending_split = Some(PendingSplit {
                 slot,
-                anchor_idx: active_idx,
+                anchor_tab_id: anchor_tid,
                 side: SplitSide::Second,
                 orientation: SplitOrientation::Horizontal,
+                replace_anchor: false,
             });
             self.active_group = slot;
             self.ensure_file_tree_loaded(cx);
@@ -3109,34 +4816,33 @@ impl Workspace {
         if from_group >= 2 || to_group >= 2 || from_idx >= self.groups[from_group].tabs.len() {
             return;
         }
-        // Dragging one side of a Chrome Split onto its own partner swaps Left <-> Right.
+        // Dragging one pane of a Split View onto another tab in the SAME split swaps their panes.
         if from_group == to_group {
             if let (Some(sid), Some(ti)) = (self.groups[from_group].tabs[from_idx].split_id, to_idx)
             {
                 if self.groups[from_group].tabs.get(ti).and_then(|t| t.split_id) == Some(sid)
                     && ti != from_idx
                 {
-                    self.reverse_chrome_split(from_group, sid, cx);
+                    self.swap_tabs_in_split_in_slot(from_group, from_idx, ti, Some(window), cx);
                     return;
                 }
             }
-            // Don't split another Chrome Split pair in half when dropping a tab onto its second half.
+            // Don't split another split capsule in half when dropping an unrelated tab onto an inner chip.
             if let Some(ti) = to_idx {
                 if let Some(target_sid) = self.groups[to_group].tabs.get(ti).and_then(|t| t.split_id)
                 {
                     if self.groups[from_group].tabs[from_idx].split_id != Some(target_sid) {
-                        if let Some((a, b)) = self.groups[to_group].split_indices(target_sid) {
-                            if ti == b {
-                                to_idx = Some(if from_idx < a { b } else { a });
+                        let idxs = self.groups[to_group].split_indices(target_sid);
+                        if let (Some(&first), Some(&last)) = (idxs.first(), idxs.last()) {
+                            if ti > first {
+                                to_idx = Some(if from_idx < first { last } else { first });
                             }
                         }
                     }
                 }
             }
         }
-        if let Some(old_sid) = self.groups[from_group].tabs[from_idx].split_id {
-            self.groups[from_group].separate_split(old_sid);
-        }
+        self.groups[from_group].detach_tab_from_split(from_idx);
         self.pending_split = None;
         let mut pairs = [
             (
@@ -3425,7 +5131,7 @@ impl Workspace {
         {
             return;
         }
-        if let Some((slot, sid, editor_idx, side, orient)) = inline_file_split {
+        if let Some((slot, sid, editor_idx, editor_tid)) = inline_file_split {
             let keep_terminal_focus = self.groups[slot].active_idx != Some(editor_idx);
             let partner_sid = self.groups[slot].active_idx.and_then(|i| {
                 self.groups[slot]
@@ -3436,12 +5142,14 @@ impl Workspace {
             });
             if let Some((g, idx)) = self.find_editor_tab(server_host, &path) {
                 if !(g == slot && idx == editor_idx) {
-                    self.open_file_in_chrome_split(
+                    self.open_file_in_chrome_split_target(
                         server_host,
                         path.clone(),
                         slot,
-                        side,
-                        orient,
+                        Some(editor_tid),
+                        SplitSide::Second,
+                        SplitOrientation::Horizontal,
+                        true,
                         None,
                         cx,
                     );
@@ -3486,6 +5194,7 @@ impl Workspace {
                 });
             if can_reuse_in_place {
                 self.groups[slot].tabs[editor_idx] = OpenTab {
+                    id: editor_tid,
                     server_host: host.clone(),
                     kind: TabKind::Editor {
                         path: path.clone(),
@@ -3499,11 +5208,10 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            let anchor_idx = self.groups[slot]
-                .split_indices(sid)
-                .map(|(a, b)| if a == editor_idx { b } else { a });
+            let new_tid = self.alloc_tab_id();
             let new_idx = self.groups[slot].tabs.len();
             self.groups[slot].tabs.push(OpenTab {
+                id: new_tid,
                 server_host: host.clone(),
                 kind: TabKind::Editor {
                     path: path.clone(),
@@ -3513,15 +5221,13 @@ impl Workspace {
                 split_id: None,
             });
             self.agent_follow_tab = Some((host, path));
-            if let Some(anchor) = anchor_idx {
-                self.pair_tabs_in_slot(slot, anchor, new_idx, side, orient, None, cx);
-                if keep_terminal_focus {
-                    if let Some((_, a, b, _)) = self.groups[slot].active_split() {
-                        let term_idx = match side {
-                            SplitSide::First => b,
-                            SplitSide::Second => a,
-                        };
-                        self.groups[slot].active_idx = Some(term_idx);
+            self.replace_tab_in_split_in_slot(slot, editor_idx, new_idx, None, cx);
+            if keep_terminal_focus {
+                if let Some(ref psid) = partner_sid {
+                    if let Some((ps, pi)) = self.find_session_tab(server_host, psid) {
+                        if ps == slot {
+                            self.groups[slot].active_idx = Some(pi);
+                        }
                     }
                 }
             }
@@ -3555,7 +5261,9 @@ impl Workspace {
                 .map(|(h, p)| (h.as_str(), p.as_str())),
         );
         let tab_flags = pane.read(cx).tab_flags();
+        let tab_id = self.alloc_tab_id();
         let tab = OpenTab {
+            id: tab_id,
             server_host: host.clone(),
             kind: TabKind::Editor {
                 path: path.clone(),
@@ -3691,6 +5399,25 @@ impl Workspace {
             self.view_mode == ViewMode::Terminal && self.active_pane().is_none() && self.active_editor().is_none();
         let scale_ui =
             ui_only || matches!(self.view_mode, ViewMode::Settings | ViewMode::Access) || no_open_pane;
+        if !scale_ui {
+            // Inside a multi-pane Split View (or when the active pane already has its own font override),
+            // Ctrl+=/-/0 adjusts ONLY the focused pane's font size so tiny cells shrink independently.
+            let slot = self.active_group;
+            if let Some(tab) = self.groups[slot].active_tab() {
+                let in_split = self.groups[slot].active_split().is_some();
+                let has_pane_font = self
+                    .settings
+                    .pane_settings
+                    .get(&tab.pane_settings_key())
+                    .and_then(|o| o.font_size)
+                    .is_some();
+                if in_split || has_pane_font {
+                    let tid = tab.id;
+                    self.adjust_pane_font_size(slot, tid, delta, cx);
+                    return;
+                }
+            }
+        }
         if scale_ui {
             self.settings.ui_scale = match delta {
                 Some(d) => {
@@ -3718,6 +5445,22 @@ impl Workspace {
     }
 
     fn adjust_editor_font_size(&mut self, delta: Option<f32>, ui_only: bool, cx: &mut Context<Self>) {
+        if !ui_only {
+            let code_slot = self.group_slot(GroupRole::Code);
+            if let Some(tab) = self.groups[code_slot].active_tab() {
+                let has_pane_font = self
+                    .settings
+                    .pane_settings
+                    .get(&tab.pane_settings_key())
+                    .and_then(|o| o.font_size)
+                    .is_some();
+                if has_pane_font {
+                    let tid = tab.id;
+                    self.adjust_pane_font_size(code_slot, tid, delta, cx);
+                    return;
+                }
+            }
+        }
         if ui_only {
             self.settings.ui_scale = match delta {
                 Some(d) => self.settings.ui_scale + d,
@@ -4735,14 +6478,15 @@ impl Workspace {
             return;
         }
         if let Some(ps) = self.pending_split.take() {
-            if ps.slot < 2 && ps.anchor_idx < self.groups[ps.slot].tabs.len() {
-                self.groups[ps.slot].active_idx = Some(ps.anchor_idx);
-                self.open_session_in_chrome_split(
+            if ps.slot < 2 && self.groups[ps.slot].index_of_tab_id(ps.anchor_tab_id).is_some() {
+                self.open_session_in_chrome_split_target(
                     server_host,
                     session,
                     ps.slot,
+                    Some(ps.anchor_tab_id),
                     ps.side,
                     ps.orientation,
+                    ps.replace_anchor,
                     None,
                     cx,
                 );
@@ -4792,6 +6536,7 @@ impl Workspace {
         let dir_for_hint = dir_for_files;
         let host_for_cbs = host.clone();
         let ws_ctx = cx.entity().clone();
+        let ws_zoom = cx.entity().clone();
         let ws_link = cx.entity().clone();
         let ws_exit = cx.entity().clone();
         let ws_hint = cx.entity().clone();
@@ -4799,6 +6544,7 @@ impl Workspace {
         let ws_input = cx.entity().clone();
         let ws_close_tab = cx.entity().clone();
         let pane_for_ctx = pane.clone();
+        let pane_for_zoom = pane.clone();
         let pane_for_link = pane.clone();
         let pane_for_alert = pane.clone();
         pane.update(cx, |p, _| {
@@ -4807,6 +6553,18 @@ impl Workspace {
                 let ws_c = ws_ctx.clone();
                 w.defer(cx, move |w, cx| {
                     ws_c.update(cx, |ws, cx| ws.show_terminal_menu(p_c, pos, link_hit, w, cx));
+                });
+            });
+            p.set_on_zoom(move |delta, w, cx| {
+                let p_z = pane_for_zoom.clone();
+                let ws_z = ws_zoom.clone();
+                w.defer(cx, move |_, cx| {
+                    ws_z.update(cx, |ws, cx| {
+                        if let Some((slot, idx)) = ws.find_tab_by_terminal_pane(&p_z) {
+                            let tid = ws.groups[slot].tabs[idx].id;
+                            ws.adjust_pane_font_size(slot, tid, Some(delta), cx);
+                        }
+                    });
                 });
             });
             let h_close = host_for_cbs.clone();
@@ -4890,8 +6648,10 @@ impl Workspace {
         } else {
             self.group_slot(GroupRole::Agent)
         };
+        let tab_id = self.alloc_tab_id();
         let idx = self.groups[target].tabs.len();
         self.groups[target].tabs.push(OpenTab {
+            id: tab_id,
             server_host: host,
             kind: TabKind::Terminal {
                 session_id: sid,
@@ -4938,17 +6698,19 @@ impl Workspace {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        // Clicking any file while the Chrome Split View picker is waiting fills that split half.
+        // Clicking any file while the Split View picker is waiting fills that split slot.
         if open_target == FileOpenTarget::Default {
             if let Some(ps) = self.pending_split.take() {
-                if ps.slot < 2 && ps.anchor_idx < self.groups[ps.slot].tabs.len() {
-                    self.groups[ps.slot].active_idx = Some(ps.anchor_idx);
-                    self.open_file_in_chrome_split(
+                if ps.slot < 2 && self.groups[ps.slot].index_of_tab_id(ps.anchor_tab_id).is_some()
+                {
+                    self.open_file_in_chrome_split_target(
                         server_host,
                         path,
                         ps.slot,
+                        Some(ps.anchor_tab_id),
                         ps.side,
                         ps.orientation,
+                        ps.replace_anchor,
                         window,
                         cx,
                     );
@@ -4956,30 +6718,54 @@ impl Workspace {
                 }
             }
         }
-        // Explicit "Open in Split File View" uses unified Chrome Split View (`[Session | File]`)
+        // Explicit "Open in Split File View" uses unified Split View (`[Session | File]` or adds a pane up to 4)
         // unless the user is already in a legacy 2-group side-by-side split.
         if open_target == FileOpenTarget::InlineSplit && !self.split_open {
             let slot = self.visible_single_slot();
-            let (side, orient) = if let Some((_, first, second, meta)) =
-                self.groups[slot].active_split()
-            {
-                let first_is_ed = self.groups[slot].tabs[first].editor_pane().is_some();
-                let second_is_ed = self.groups[slot].tabs[second].editor_pane().is_some();
-                (
-                    preferred_file_split_side(first_is_ed, second_is_ed),
-                    meta.orientation,
-                )
-            } else {
-                (SplitSide::Second, SplitOrientation::Horizontal)
-            };
-            self.open_file_in_chrome_split(server_host, path, slot, side, orient, window, cx);
+            if let Some((_, _, _, ed_tid)) = self.active_chrome_file_split() {
+                self.open_file_in_chrome_split_target(
+                    server_host,
+                    path,
+                    slot,
+                    Some(ed_tid),
+                    SplitSide::Second,
+                    SplitOrientation::Horizontal,
+                    true,
+                    window,
+                    cx,
+                );
+                return;
+            }
+            let orient = self.groups[slot]
+                .active_split()
+                .map(|(_, _, l)| l.root.root_orientation())
+                .unwrap_or(SplitOrientation::Horizontal);
+            self.open_file_in_chrome_split(
+                server_host,
+                path,
+                slot,
+                SplitSide::Second,
+                orient,
+                window,
+                cx,
+            );
             return;
         }
-        // When a `[Session | File]` Chrome Split is already visible inline, clicking another file
-        // swaps the File View side in-place instead of popping open a separate OS window.
+        // When a File View pane is already visible inside an inline split, clicking another file
+        // swaps that File View pane in-place without disrupting the agent panes.
         if open_target == FileOpenTarget::Default && self.code_window.is_none() {
-            if let Some((slot, _, _, side, orient)) = self.active_chrome_file_split() {
-                self.open_file_in_chrome_split(server_host, path, slot, side, orient, window, cx);
+            if let Some((slot, _, _, ed_tid)) = self.active_chrome_file_split() {
+                self.open_file_in_chrome_split_target(
+                    server_host,
+                    path,
+                    slot,
+                    Some(ed_tid),
+                    SplitSide::Second,
+                    SplitOrientation::Horizontal,
+                    true,
+                    window,
+                    cx,
+                );
                 return;
             }
         }
@@ -5002,9 +6788,7 @@ impl Workspace {
                 let target_idx = if g == code_slot {
                     idx
                 } else {
-                    if let Some(old_sid) = self.groups[g].tabs[idx].split_id {
-                        self.groups[g].separate_split(old_sid);
-                    }
+                    self.groups[g].detach_tab_from_split(idx);
                     let mut tab = self.groups[g].tabs.remove(idx);
                     tab.split_id = None;
                     let len = self.groups[g].tabs.len();
@@ -5054,8 +6838,10 @@ impl Workspace {
             code_slot
         };
         let tab_flags = pane.read(cx).tab_flags();
+        let tab_id = self.alloc_tab_id();
         let idx = self.groups[target].tabs.len();
         self.groups[target].tabs.push(OpenTab {
+            id: tab_id,
             server_host: host,
             kind: TabKind::Editor {
                 path,
@@ -5640,8 +7426,8 @@ impl Workspace {
                     return slot;
                 }
             }
-            if let Some((_, a, b, _)) = self.groups[slot].active_split() {
-                for idx in [a, b] {
+            if let Some((_, indices, _)) = self.groups[slot].active_split() {
+                for idx in indices {
                     if self.groups[slot]
                         .tabs
                         .get(idx)
@@ -5703,11 +7489,13 @@ impl Workspace {
         for (slot, group) in self.groups.iter().enumerate() {
             let slot_visible = self.view_mode == ViewMode::Terminal
                 && (self.split_open || slot == single_slot);
-            let active_split_pair = group.active_split().map(|(_, a, b, _)| (a, b));
+            let active_split_idxs: Vec<usize> = group
+                .active_split()
+                .map(|(_, idxs, _)| idxs)
+                .unwrap_or_default();
             for (idx, tab) in group.tabs.iter().enumerate() {
                 let is_vis = slot_visible
-                    && (group.active_idx == Some(idx)
-                        || active_split_pair.is_some_and(|(a, b)| idx == a || idx == b));
+                    && (group.active_idx == Some(idx) || active_split_idxs.contains(&idx));
                 if is_vis {
                     continue;
                 }
@@ -6307,8 +8095,8 @@ impl Workspace {
                 .or_else(|| {
                     self.groups[agent_slot]
                         .active_split()
-                        .and_then(|(_, a, b, _)| {
-                            [a, b].into_iter().find(|&i| {
+                        .and_then(|(_, indices, _)| {
+                            indices.into_iter().find(|&i| {
                                 self.groups[agent_slot].tabs[i].editor_pane().is_some()
                             })
                         })
@@ -6320,9 +8108,7 @@ impl Workspace {
                         .position(|t| t.editor_pane().is_some())
                 });
             if let Some(ed_idx) = inline_ed_idx {
-                if let Some(old_sid) = self.groups[agent_slot].tabs[ed_idx].split_id {
-                    self.groups[agent_slot].separate_split(old_sid);
-                }
+                self.groups[agent_slot].detach_tab_from_split(ed_idx);
                 let mut tab = self.groups[agent_slot].tabs.remove(ed_idx);
                 tab.split_id = None;
                 let len = self.groups[agent_slot].tabs.len();
@@ -6434,6 +8220,13 @@ impl Workspace {
             self.context_menu.close();
             self.context_menu_window = None;
         }
+        if self
+            .pane_settings_popover
+            .as_ref()
+            .is_some_and(|p| p.window != self.main_window)
+        {
+            self.pane_settings_popover = None;
+        }
         let code_slot = self.group_slot(GroupRole::Code);
         let agent_slot = self.group_slot(GroupRole::Agent);
         let has_dirty = self.groups[code_slot]
@@ -6459,7 +8252,7 @@ impl Workspace {
                     .min(self.groups[code_slot].tabs.len().saturating_sub(1));
                 let anchor_idx = self.groups[agent_slot]
                     .active_split()
-                    .map(|(_, first, _, _)| first)
+                    .and_then(|(_, idxs, _)| idxs.first().copied())
                     .or(self.groups[agent_slot].active_idx)
                     .unwrap_or(0);
                 let base_idx = self.groups[agent_slot].tabs.len();
@@ -7628,68 +9421,138 @@ impl Workspace {
         let host = tab.server_host.clone();
         let popped = self.code_window.is_some() && slot == self.group_slot(GroupRole::Code);
 
+        let tab_id = tab.id;
         let mut items = Vec::new();
         if !popped {
             if let Some(sid) = tab.split_id {
-                let is_horiz = self.groups[slot]
-                    .splits
-                    .get(&sid)
-                    .map(|m| m.orientation == SplitOrientation::Horizontal)
+                let layout = self.groups[slot].splits.get(&sid);
+                let pane_count = layout.map(|l| l.leaf_count()).unwrap_or(2);
+                let is_horiz = layout
+                    .map(|l| l.root.root_orientation() == SplitOrientation::Horizontal)
                     .unwrap_or(true);
-                let switch_label = self.groups[slot].split_indices(sid).map(|(first, second)| {
-                    let (_, pick_side) =
-                        switch_split_target(self.groups[slot].active_idx, first, second);
-                    match (is_horiz, pick_side) {
-                        (true, SplitSide::First) => "Switch Left View (Session / File)…",
-                        (true, SplitSide::Second) => "Switch Right View (Session / File)…",
-                        (false, SplitSide::First) => "Switch Top View (Session / File)…",
-                        (false, SplitSide::Second) => "Switch Bottom View (Session / File)…",
-                    }
-                });
-                let w_sw = ws.clone();
-                let w_rev = ws.clone();
-                let w_ori = ws.clone();
-                let w_sep = ws.clone();
-                if let Some(lbl) = switch_label {
+                let parent_branch = layout.and_then(|l| l.root.parent_branch_id(tab_id));
+                if pane_count < MAX_SPLIT_PANES {
+                    let w_sr = ws.clone();
                     items.push(ContextEntry::item(
                         icons::SPLIT_HORIZONTAL,
-                        lbl,
+                        "Split Right…",
                         None,
                         move |_, cx| {
-                            w_sw.update(cx, |ws, cx| ws.switch_chrome_split_side(slot, sid, cx));
+                            w_sr.update(cx, |ws, cx| {
+                                ws.start_pending_split_on_tab(
+                                    slot,
+                                    tab_id,
+                                    SplitSide::Second,
+                                    SplitOrientation::Horizontal,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                    let w_sd = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::SPLIT_VERTICAL,
+                        "Split Down…",
+                        None,
+                        move |_, cx| {
+                            w_sd.update(cx, |ws, cx| {
+                                ws.start_pending_split_on_tab(
+                                    slot,
+                                    tab_id,
+                                    SplitSide::Second,
+                                    SplitOrientation::Vertical,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                    let w_q = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::LAYOUT_PANEL,
+                        "Arrange 2×2 Grid",
+                        None,
+                        move |_, cx| {
+                            w_q.update(cx, |ws, cx| ws.arrange_quad_split(slot, cx));
                         },
                     ));
                 }
+                let w_sw = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::SPLIT_HORIZONTAL,
+                    "Replace This Pane…",
+                    None,
+                    move |_, cx| {
+                        w_sw.update(cx, |ws, cx| {
+                            ws.start_pending_split_on_tab(
+                                slot,
+                                tab_id,
+                                SplitSide::Second,
+                                SplitOrientation::Horizontal,
+                                true,
+                                cx,
+                            );
+                        });
+                    },
+                ));
+                let w_rev = ws.clone();
                 items.push(ContextEntry::item(
                     icons::REFRESH,
-                    if is_horiz {
-                        "Reverse Split Views (Left ↔ Right)"
+                    if pane_count <= 2 {
+                        if is_horiz {
+                            "Reverse Split Views (Left ↔ Right)"
+                        } else {
+                            "Reverse Split Views (Top ↔ Bottom)"
+                        }
                     } else {
-                        "Reverse Split Views (Top ↔ Bottom)"
+                        "Rotate Split Panes"
                     },
                     None,
                     move |_, cx| {
-                        w_rev.update(cx, |ws, cx| ws.reverse_chrome_split(slot, sid, cx));
+                        w_rev.update(cx, |ws, cx| ws.rotate_or_reverse_chrome_split(slot, sid, cx));
                     },
                 ));
+                let w_ori = ws.clone();
                 items.push(ContextEntry::item(
                     if is_horiz {
                         icons::SPLIT_VERTICAL
                     } else {
                         icons::SPLIT_HORIZONTAL
                     },
-                    if is_horiz {
-                        "Switch to Stacked View"
-                    } else {
-                        "Switch to Side-by-Side View"
-                    },
+                    "Flip Split Orientation",
                     None,
                     move |_, cx| {
                         w_ori.update(cx, |ws, cx| {
-                            ws.toggle_chrome_split_orientation(slot, sid, cx)
+                            ws.toggle_chrome_split_orientation_branch(slot, sid, parent_branch, cx)
                         });
                     },
                 ));
+                let w_eq = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::CHEVRONS_UP_DOWN,
+                    "Equalize Pane Sizes",
+                    None,
+                    move |_, cx| {
+                        w_eq.update(cx, |ws, cx| ws.equalize_chrome_split(slot, sid, cx));
+                    },
+                ));
+                if pane_count > 2 {
+                    let w_un = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::OPEN_EXTERNAL,
+                        "Pop Out Pane (Unsplit)",
+                        None,
+                        move |_, cx| {
+                            w_un.update(cx, |ws, cx| {
+                                if let Some(cur) = ws.groups[slot].index_of_tab_id(tab_id) {
+                                    ws.detach_tab_from_split(slot, cur, cx);
+                                }
+                            });
+                        },
+                    ));
+                }
+                let w_sep = ws.clone();
                 items.push(ContextEntry::item(
                     icons::SCREEN_FULL,
                     "Separate Split View",
@@ -7705,7 +9568,7 @@ impl Workspace {
                     let w_sp = ws.clone();
                     items.push(ContextEntry::item(
                         icons::SPLIT_HORIZONTAL,
-                        "New Split View with Current Tab",
+                        "Split with Current Tab",
                         None,
                         move |w, cx| {
                             w_sp.update(cx, |ws, cx| {
@@ -7722,25 +9585,49 @@ impl Workspace {
                         },
                     ));
                 } else {
-                    let w_sp = ws.clone();
+                    let w_sr = ws.clone();
                     items.push(ContextEntry::item(
                         icons::SPLIT_HORIZONTAL,
-                        "Add Tab to New Split View",
+                        "Split Right…",
                         Some("Ctrl+\\"),
-                        move |w, cx| {
-                            w_sp.update(cx, |ws, cx| {
-                                ws.groups[slot].active_idx = Some(idx);
-                                ws.pending_split = Some(PendingSplit {
+                        move |_, cx| {
+                            w_sr.update(cx, |ws, cx| {
+                                ws.start_pending_split_on_tab(
                                     slot,
-                                    anchor_idx: idx,
-                                    side: SplitSide::Second,
-                                    orientation: SplitOrientation::Horizontal,
-                                });
-                                ws.active_group = slot;
-                                ws.ensure_file_tree_loaded(cx);
-                                ws.restore_focus(w, cx);
-                                cx.notify();
+                                    tab_id,
+                                    SplitSide::Second,
+                                    SplitOrientation::Horizontal,
+                                    false,
+                                    cx,
+                                );
                             });
+                        },
+                    ));
+                    let w_sd = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::SPLIT_VERTICAL,
+                        "Split Down…",
+                        None,
+                        move |_, cx| {
+                            w_sd.update(cx, |ws, cx| {
+                                ws.start_pending_split_on_tab(
+                                    slot,
+                                    tab_id,
+                                    SplitSide::Second,
+                                    SplitOrientation::Vertical,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                    let w_q = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::LAYOUT_PANEL,
+                        "Arrange 2×2 Grid",
+                        None,
+                        move |_, cx| {
+                            w_q.update(cx, |ws, cx| ws.arrange_quad_split(slot, cx));
                         },
                     ));
                 }
@@ -7759,6 +9646,20 @@ impl Workspace {
                     },
                 ));
             }
+        }
+        {
+            let w_cfg = ws.clone();
+            items.push(ContextEntry::item(
+                icons::SETTINGS_GEAR,
+                "Pane Settings…",
+                None,
+                move |w, cx| {
+                    w_cfg.update(cx, |ws, cx| {
+                        ws.open_pane_settings_popover(slot, tab_id, pos, w, cx);
+                    });
+                },
+            ));
+            items.push(ContextEntry::Divider);
         }
 
         match &tab.kind {
@@ -7898,6 +9799,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let ws = cx.entity().clone();
+        let found_tab = self.find_tab_by_terminal_pane(&pane);
         let (host, dir, has_sel) = {
             let p = pane.read(cx);
             (p.server_host.clone(), p.session.dir.clone(), p.has_selection())
@@ -7907,7 +9809,6 @@ impl Workspace {
         let p2 = pane.clone();
         let p3 = pane.clone();
         let p4 = pane;
-        let w5 = ws.clone();
         let w6 = ws.clone();
         let d6 = dir.clone();
         let h6 = host.clone();
@@ -8084,14 +9985,198 @@ impl Workspace {
                 },
             ),
             ContextEntry::Divider,
-            ContextEntry::item(
-                icons::SPLIT_HORIZONTAL,
-                "Toggle Split",
-                Some("Ctrl+\\"),
+        ]);
+
+        if let Some((slot, idx)) = found_tab {
+            let tab = &self.groups[slot].tabs[idx];
+            let tab_id = tab.id;
+            let split_id = tab.split_id;
+            let pane_count = split_id
+                .and_then(|sid| self.groups[slot].splits.get(&sid))
+                .map(|l| l.leaf_count())
+                .unwrap_or(1);
+            let parent_branch = split_id
+                .and_then(|sid| self.groups[slot].splits.get(&sid))
+                .and_then(|l| l.root.parent_branch_id(tab_id));
+            let eff_pt = self.pane_effective_font_size(tab);
+            let has_custom_font = self
+                .settings
+                .pane_settings
+                .get(&tab.pane_settings_key())
+                .and_then(|o| o.font_size)
+                .is_some();
+
+            if pane_count < MAX_SPLIT_PANES {
+                let w_sr = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::SPLIT_HORIZONTAL,
+                    "Split Right…",
+                    None,
+                    move |_, cx| {
+                        w_sr.update(cx, |ws, cx| {
+                            ws.start_pending_split_on_tab(
+                                slot,
+                                tab_id,
+                                SplitSide::Second,
+                                SplitOrientation::Horizontal,
+                                false,
+                                cx,
+                            );
+                        });
+                    },
+                ));
+                let w_sd = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::SPLIT_VERTICAL,
+                    "Split Down…",
+                    None,
+                    move |_, cx| {
+                        w_sd.update(cx, |ws, cx| {
+                            ws.start_pending_split_on_tab(
+                                slot,
+                                tab_id,
+                                SplitSide::Second,
+                                SplitOrientation::Vertical,
+                                false,
+                                cx,
+                            );
+                        });
+                    },
+                ));
+                let w_q = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::LAYOUT_PANEL,
+                    "Arrange 2×2 Grid",
+                    None,
+                    move |_, cx| {
+                        w_q.update(cx, |ws, cx| ws.arrange_quad_split(slot, cx));
+                    },
+                ));
+            }
+            if let Some(sid) = split_id {
+                let w_rep = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::REFRESH,
+                    "Replace Pane (Session / File)…",
+                    None,
+                    move |_, cx| {
+                        w_rep.update(cx, |ws, cx| {
+                            ws.start_pending_split_on_tab(
+                                slot,
+                                tab_id,
+                                SplitSide::Second,
+                                SplitOrientation::Horizontal,
+                                true,
+                                cx,
+                            );
+                        });
+                    },
+                ));
+                let w_fl = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::SPLIT_VERTICAL,
+                    "Flip Split Orientation",
+                    None,
+                    move |_, cx| {
+                        w_fl.update(cx, |ws, cx| {
+                            ws.toggle_chrome_split_orientation_branch(slot, sid, parent_branch, cx);
+                        });
+                    },
+                ));
+                let w_eq = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::CHEVRONS_UP_DOWN,
+                    "Equalize Pane Sizes",
+                    None,
+                    move |_, cx| {
+                        w_eq.update(cx, |ws, cx| ws.equalize_chrome_split(slot, sid, cx));
+                    },
+                ));
+                if pane_count > 2 {
+                    let w_un = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::OPEN_EXTERNAL,
+                        "Pop Out Pane (Unsplit)",
+                        None,
+                        move |_, cx| {
+                            w_un.update(cx, |ws, cx| {
+                                if let Some(cur) = ws.groups[slot].index_of_tab_id(tab_id) {
+                                    ws.detach_tab_from_split(slot, cur, cx);
+                                }
+                            });
+                        },
+                    ));
+                }
+                let w_sep = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::SCREEN_FULL,
+                    "Separate All Panes",
+                    Some("Ctrl+\\"),
+                    move |_, cx| {
+                        w_sep.update(cx, |ws, cx| ws.separate_chrome_split(slot, sid, cx));
+                    },
+                ));
+                let w_cls = ws.clone();
+                items.push(ContextEntry::danger(
+                    icons::CLOSE,
+                    "Close Pane",
+                    None,
+                    move |w, cx| {
+                        w_cls.update(cx, |ws, cx| ws.close_tab_by_id(slot, tab_id, Some(w), cx));
+                    },
+                ));
+            }
+            items.push(ContextEntry::Divider);
+            let w_dec = ws.clone();
+            items.push(ContextEntry::item(
+                icons::CHEVRON_DOWN,
+                format!("Smaller Text (−1 pt · {eff_pt:.1}pt)"),
+                Some("Ctrl+-"),
                 move |_, cx| {
-                    w5.update(cx, |ws, cx| ws.toggle_split(cx));
+                    w_dec.update(cx, |ws, cx| {
+                        ws.adjust_pane_font_size(slot, tab_id, Some(-1.0), cx);
+                    });
                 },
-            ),
+            ));
+            let w_inc = ws.clone();
+            items.push(ContextEntry::item(
+                icons::ARROW_UP,
+                "Larger Text (+1 pt)",
+                Some("Ctrl++"),
+                move |_, cx| {
+                    w_inc.update(cx, |ws, cx| {
+                        ws.adjust_pane_font_size(slot, tab_id, Some(1.0), cx);
+                    });
+                },
+            ));
+            if has_custom_font {
+                let w_rst = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::REFRESH,
+                    "Reset Text Size",
+                    Some("Ctrl+0"),
+                    move |_, cx| {
+                        w_rst.update(cx, |ws, cx| {
+                            ws.adjust_pane_font_size(slot, tab_id, None, cx);
+                        });
+                    },
+                ));
+            }
+            let w_cfg = ws.clone();
+            items.push(ContextEntry::item(
+                icons::SETTINGS_GEAR,
+                "Pane Settings…",
+                None,
+                move |w, cx| {
+                    w_cfg.update(cx, |ws, cx| {
+                        ws.open_pane_settings_popover(slot, tab_id, pos, w, cx);
+                    });
+                },
+            ));
+            items.push(ContextEntry::Divider);
+        }
+
+        items.extend(vec![
             ContextEntry::item(icons::ADD, "New Session Here", None, move |w, cx| {
                 w6.update(cx, |ws, cx| {
                     ws.active_server = h6.clone();
@@ -8112,6 +10197,7 @@ impl Workspace {
                 },
             ),
         ]);
+        self.pane_settings_popover = None;
         self.context_menu_window = Some(self.main_window);
         self.context_menu.show(pos, items);
         cx.notify();
@@ -8125,6 +10211,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let ws = cx.entity().clone();
+        let found_tab = self.find_tab_by_editor_pane(&pane);
         let (host, path) = {
             let e = pane.read(cx);
             (e.server_host.clone(), e.path.clone())
@@ -8138,11 +10225,11 @@ impl Workspace {
         let p_pc = path;
         let w_cp = ws.clone();
         let w_pc = ws.clone();
-        let w5 = ws.clone();
-        let w6 = ws;
-        let popped = self.code_window.is_some();
+        let w6 = ws.clone();
+        let popped = self.code_window.is_some()
+            && window.window_handle() != self.main_window;
 
-        let items = vec![
+        let mut items = vec![
             ContextEntry::item(icons::CHECK, "Save", Some("Ctrl+S"), move |_, cx| {
                 e1.update(cx, |e, cx| e.save(false, cx));
             }),
@@ -8178,15 +10265,153 @@ impl Workspace {
                     w6.update(cx, |ws, cx| ws.toggle_code_window(cx));
                 },
             ),
-            ContextEntry::item(
-                icons::SPLIT_HORIZONTAL,
-                "Toggle Split",
-                Some("Ctrl+\\"),
-                move |_, cx| {
-                    w5.update(cx, |ws, cx| ws.toggle_split(cx));
-                },
-            ),
         ];
+
+        if let Some((slot, idx)) = found_tab {
+            let tab = &self.groups[slot].tabs[idx];
+            let tab_id = tab.id;
+            let split_id = tab.split_id;
+            let pane_count = split_id
+                .and_then(|sid| self.groups[slot].splits.get(&sid))
+                .map(|l| l.leaf_count())
+                .unwrap_or(1);
+            let eff_pt = self.pane_effective_font_size(tab);
+            let has_custom_font = self
+                .settings
+                .pane_settings
+                .get(&tab.pane_settings_key())
+                .and_then(|o| o.font_size)
+                .is_some();
+
+            if !popped {
+                items.push(ContextEntry::Divider);
+                if pane_count < MAX_SPLIT_PANES {
+                    let w_sr = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::SPLIT_HORIZONTAL,
+                        "Split Right…",
+                        None,
+                        move |_, cx| {
+                            w_sr.update(cx, |ws, cx| {
+                                ws.start_pending_split_on_tab(
+                                    slot,
+                                    tab_id,
+                                    SplitSide::Second,
+                                    SplitOrientation::Horizontal,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                    let w_sd = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::SPLIT_VERTICAL,
+                        "Split Down…",
+                        None,
+                        move |_, cx| {
+                            w_sd.update(cx, |ws, cx| {
+                                ws.start_pending_split_on_tab(
+                                    slot,
+                                    tab_id,
+                                    SplitSide::Second,
+                                    SplitOrientation::Vertical,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                }
+                if let Some(sid) = split_id {
+                    let w_rep = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::REFRESH,
+                        "Replace Pane…",
+                        None,
+                        move |_, cx| {
+                            w_rep.update(cx, |ws, cx| {
+                                ws.start_pending_split_on_tab(
+                                    slot,
+                                    tab_id,
+                                    SplitSide::Second,
+                                    SplitOrientation::Horizontal,
+                                    true,
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                    let w_sep = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::SCREEN_FULL,
+                        "Separate All Panes",
+                        Some("Ctrl+\\"),
+                        move |_, cx| {
+                            w_sep.update(cx, |ws, cx| ws.separate_chrome_split(slot, sid, cx));
+                        },
+                    ));
+                    let w_cls = ws.clone();
+                    items.push(ContextEntry::danger(
+                        icons::CLOSE,
+                        "Close Pane",
+                        None,
+                        move |w, cx| {
+                            w_cls.update(cx, |ws, cx| ws.close_tab_by_id(slot, tab_id, Some(w), cx));
+                        },
+                    ));
+                }
+            }
+            items.push(ContextEntry::Divider);
+            let w_dec = ws.clone();
+            items.push(ContextEntry::item(
+                icons::CHEVRON_DOWN,
+                format!("Smaller Text (−1 pt · {eff_pt:.1}pt)"),
+                None,
+                move |_, cx| {
+                    w_dec.update(cx, |ws, cx| {
+                        ws.adjust_pane_font_size(slot, tab_id, Some(-1.0), cx);
+                    });
+                },
+            ));
+            let w_inc = ws.clone();
+            items.push(ContextEntry::item(
+                icons::ARROW_UP,
+                "Larger Text (+1 pt)",
+                None,
+                move |_, cx| {
+                    w_inc.update(cx, |ws, cx| {
+                        ws.adjust_pane_font_size(slot, tab_id, Some(1.0), cx);
+                    });
+                },
+            ));
+            if has_custom_font {
+                let w_rst = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::REFRESH,
+                    "Reset Text Size",
+                    None,
+                    move |_, cx| {
+                        w_rst.update(cx, |ws, cx| {
+                            ws.adjust_pane_font_size(slot, tab_id, None, cx);
+                        });
+                    },
+                ));
+            }
+            let w_cfg = ws;
+            items.push(ContextEntry::item(
+                icons::SETTINGS_GEAR,
+                "Pane Settings…",
+                None,
+                move |w, cx| {
+                    w_cfg.update(cx, |ws, cx| {
+                        ws.open_pane_settings_popover(slot, tab_id, pos, w, cx);
+                    });
+                },
+            ));
+        }
+
+        self.pane_settings_popover = None;
         self.context_menu_window = Some(window.window_handle());
         self.context_menu.show(pos, items);
         cx.notify();
@@ -9450,7 +11675,7 @@ impl Workspace {
             self.onboard.open,
             self.invite_modal.is_some(),
             self.access_modal.open,
-            self.context_menu.open,
+            self.context_menu.open || self.pane_settings_popover.is_some(),
             self.transfers_open,
         )
     }
@@ -9458,6 +11683,9 @@ impl Workspace {
     fn dismiss_top_overlay(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         if self.settings_ui_state.popup_menu.open {
             self.settings_ui_state.popup_menu.close();
+            true
+        } else if self.pane_settings_popover.is_some() {
+            self.pane_settings_popover = None;
             true
         } else if self.context_menu.open {
             self.context_menu.close();
@@ -10110,18 +12338,22 @@ impl Workspace {
         let active_cs = self.groups[main_slot].active_split();
         let pending_here = self.pending_split.is_some_and(|p| p.slot == main_slot);
         let split_active = !in_access && (active_cs.is_some() || pending_here || self.split_open);
-        let split_icon = match active_cs {
-            Some((_, _, _, m)) if m.orientation == SplitOrientation::Vertical => {
+        let split_icon = match &active_cs {
+            Some((_, _, l)) if l.root.root_orientation() == SplitOrientation::Vertical => {
                 icons::SPLIT_VERTICAL
             }
             _ => icons::SPLIT_HORIZONTAL,
         };
-        let split_tip = if active_cs.is_some() {
-            "Split View Options (Reverse · Stacked · Separate · Close)"
+        let split_tip = if let Some((_, idxs, _)) = &active_cs {
+            format!(
+                "Split View ({}/{} panes · Add · 2×2 Grid · Equalize · Separate)",
+                idxs.len(),
+                MAX_SPLIT_PANES
+            )
         } else if pending_here {
-            "Cancel Split View"
+            "Cancel Split View".to_string()
         } else {
-            "Split View"
+            "Split View (up to 4 panes)".to_string()
         };
         let browser_active = self.browser_window.is_some();
         let server_offline = conn_state == ServerConnState::Offline;
@@ -10556,7 +12788,7 @@ impl Workspace {
                                         .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, window, cx| {
                                             cx.stop_propagation();
                                             ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
-                                            if let Some((sid, _, _, _)) =
+                                            if let Some((sid, _, _)) =
                                                 ws.groups[main_slot].active_split()
                                             {
                                                 ws.show_split_view_menu(
@@ -10575,6 +12807,34 @@ impl Workspace {
                                                 );
                                             }
                                         }))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |ws, ev: &gpui::MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                ws.set_view_mode(ViewMode::Terminal, Some(window), cx);
+                                                if let Some((sid, _, _)) =
+                                                    ws.groups[main_slot].active_split()
+                                                {
+                                                    ws.show_split_view_menu(
+                                                        main_slot,
+                                                        sid,
+                                                        ev.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else if let Some(tid) =
+                                                    ws.groups[main_slot].active_tab().map(|t| t.id)
+                                                {
+                                                    ws.show_pane_header_menu(
+                                                        main_slot,
+                                                        tid,
+                                                        ev.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        )
                                         .child(icons::icon(
                                             split_icon,
                                             14.0,
@@ -11147,14 +13407,28 @@ impl Workspace {
         ps: PendingSplit,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let anchor_tab = self.groups[slot].tabs.get(ps.anchor_idx);
-        let anchor_sid = anchor_tab
-            .and_then(|t| t.session_id())
-            .map(|s| s.to_string());
-        let anchor_file = anchor_tab.and_then(|t| {
-            t.editor_path()
-                .map(|p| (t.server_host.clone(), p.to_string()))
-        });
+        let mut excluded_sids: HashSet<String> = HashSet::new();
+        let mut seen_files: HashSet<(String, String)> = HashSet::new();
+        if let Some(aidx) = self.groups[slot].index_of_tab_id(ps.anchor_tab_id) {
+            let mut related = vec![aidx];
+            if let Some(sid) = self.groups[slot].tabs[aidx].split_id {
+                for i in self.groups[slot].split_indices(sid) {
+                    if !related.contains(&i) {
+                        related.push(i);
+                    }
+                }
+            }
+            for i in related {
+                if let Some(t) = self.groups[slot].tabs.get(i) {
+                    if let Some(s) = t.session_id() {
+                        excluded_sids.insert(s.to_string());
+                    }
+                    if let Some(p) = t.editor_path() {
+                        seen_files.insert((t.server_host.clone(), p.to_string()));
+                    }
+                }
+            }
+        }
         let host = self.active_server.clone();
         let mut sessions = self
             .sessions_by_server
@@ -11164,7 +13438,7 @@ impl Workspace {
         if let Some(order) = self.settings.session_order.get(&host) {
             sidebar::sort_sessions_by_order(&mut sessions, order);
         }
-        sessions.retain(|s| anchor_sid.as_deref() != Some(s.id.as_str()));
+        sessions.retain(|s| !excluded_sids.contains(&s.id));
 
         // Collect File View choices: open files first (including detached CodeWindow),
         // followed by files visible in the Explorer tree.
@@ -11176,10 +13450,6 @@ impl Workspace {
             is_open: bool,
         }
         let mut files: Vec<PickerFile> = Vec::new();
-        let mut seen_files: HashSet<(String, String)> = HashSet::new();
-        if let Some(af) = anchor_file {
-            seen_files.insert(af);
-        }
         for group in &self.groups {
             for tab in &group.tabs {
                 if let Some(path) = tab.editor_path() {
@@ -11225,29 +13495,39 @@ impl Workspace {
 
         let side = ps.side;
         let orient = ps.orientation;
+        let anchor_tid = ps.anchor_tab_id;
+        let replace_anchor = ps.replace_anchor;
+        let heading = if replace_anchor {
+            "Replace Split Pane"
+        } else {
+            "Open in Split View"
+        };
 
         div()
-            .id(SharedString::from(format!("split-picker-{slot}")))
+            .id(SharedString::from(format!("split-picker-{slot}-{anchor_tid}")))
             .flex_1()
             .size_full()
             .min_w_0()
             .min_h_0()
             .bg(theme::bg_canvas())
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .p(theme::s(20.0))
+            .p(theme::s(12.0))
             .drag_over::<DragTab>(|s, _, _, _| s.border_2().border_color(theme::accent()))
             .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
                 cx.stop_propagation();
                 ws.split_drag_active = false;
-                ws.split_tab_with_active(
+                ws.split_tab_with_target(
                     dragged.from_group,
                     dragged.tab_idx,
                     slot,
+                    Some(anchor_tid),
                     side,
                     orient,
+                    replace_anchor,
                     Some(w),
                     cx,
                 );
@@ -11262,12 +13542,14 @@ impl Workspace {
                     .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
                     .cloned()
                 {
-                    ws.open_session_in_chrome_split(
+                    ws.open_session_in_chrome_split_target(
                         &dragged.server_host,
                         sess,
                         slot,
+                        Some(anchor_tid),
                         side,
                         orient,
+                        replace_anchor,
                         Some(w),
                         cx,
                     );
@@ -11277,28 +13559,30 @@ impl Workspace {
             .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
                 cx.stop_propagation();
                 ws.split_drag_active = false;
-                ws.open_file_in_chrome_split(
+                ws.open_file_in_chrome_split_target(
                     &dragged.server_host,
                     dragged.path.clone(),
                     slot,
+                    Some(anchor_tid),
                     side,
                     orient,
+                    replace_anchor,
                     Some(w),
                     cx,
                 );
             }))
             .child(
                 div()
-                    .w(theme::s(360.0))
+                    .w(theme::s(330.0))
                     .max_w_full()
                     .rounded(theme::s(10.0))
                     .bg(theme::bg_rail())
                     .border_1()
                     .border_color(theme::border_subtle())
-                    .p(theme::s(14.0))
+                    .p(theme::s(12.0))
                     .flex()
                     .flex_col()
-                    .gap(theme::s(10.0))
+                    .gap(theme::s(8.0))
                     .child(
                         div()
                             .flex()
@@ -11320,7 +13604,7 @@ impl Workspace {
                                             .text_size(theme::st(13.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::ink_bright())
-                                            .child("Open in Split View"),
+                                            .child(heading),
                                     ),
                             )
                             .child(
@@ -11348,7 +13632,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_size(theme::st(11.5))
+                            .text_size(theme::st(11.0))
                             .text_color(theme::ink_muted())
                             .child(
                                 "Pick a session or file below, click one in Explorer, or drag any tab/file here.",
@@ -11370,7 +13654,7 @@ impl Workspace {
                                 .child(
                                     div()
                                         .id("split-picker-list")
-                                        .max_h(theme::s(145.0))
+                                        .max_h(theme::s(135.0))
                                         .overflow_y_scroll()
                                         .flex()
                                         .flex_col()
@@ -11390,7 +13674,7 @@ impl Workspace {
                                             div()
                                                 .id(SharedString::from(format!("sp-pick-{i}")))
                                                 .px(theme::s(8.0))
-                                                .py(theme::s(6.0))
+                                                .py(theme::s(5.0))
                                                 .rounded(theme::s(6.0))
                                                 .bg(theme::bg_canvas())
                                                 .hover(|st| st.bg(theme::bg_elevated()))
@@ -11402,12 +13686,14 @@ impl Workspace {
                                                     MouseButton::Left,
                                                     cx.listener(move |ws, _, w, cx| {
                                                         cx.stop_propagation();
-                                                        ws.open_session_in_chrome_split(
+                                                        ws.open_session_in_chrome_split_target(
                                                             &host_c,
                                                             s_clone.clone(),
                                                             slot,
+                                                            Some(anchor_tid),
                                                             side,
                                                             orient,
+                                                            replace_anchor,
                                                             Some(w),
                                                             cx,
                                                         );
@@ -11473,7 +13759,7 @@ impl Workspace {
                                 .child(
                                     div()
                                         .id("split-picker-files")
-                                        .max_h(theme::s(155.0))
+                                        .max_h(theme::s(135.0))
                                         .overflow_y_scroll()
                                         .flex()
                                         .flex_col()
@@ -11486,7 +13772,7 @@ impl Workspace {
                                             div()
                                                 .id(SharedString::from(format!("sp-file-{i}")))
                                                 .px(theme::s(8.0))
-                                                .py(theme::s(6.0))
+                                                .py(theme::s(5.0))
                                                 .rounded(theme::s(6.0))
                                                 .bg(theme::bg_canvas())
                                                 .hover(|st| st.bg(theme::bg_elevated()))
@@ -11498,12 +13784,14 @@ impl Workspace {
                                                     MouseButton::Left,
                                                     cx.listener(move |ws, _, w, cx| {
                                                         cx.stop_propagation();
-                                                        ws.open_file_in_chrome_split(
+                                                        ws.open_file_in_chrome_split_target(
                                                             &f_host,
                                                             f_path.clone(),
                                                             slot,
+                                                            Some(anchor_tid),
                                                             side,
                                                             orient,
+                                                            replace_anchor,
                                                             Some(w),
                                                             cx,
                                                         );
@@ -11554,7 +13842,7 @@ impl Workspace {
                                 div()
                                     .id("split-picker-new")
                                     .flex_1()
-                                    .h(theme::s(30.0))
+                                    .h(theme::s(28.0))
                                     .rounded(theme::s(6.0))
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
@@ -11564,7 +13852,7 @@ impl Workspace {
                                     .items_center()
                                     .justify_center()
                                     .gap(theme::s(6.0))
-                                    .text_size(theme::st(12.0))
+                                    .text_size(theme::st(11.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::btn_primary_fg())
                                     .on_mouse_down(
@@ -11581,7 +13869,7 @@ impl Workspace {
                                 div()
                                     .id("split-picker-browse-files")
                                     .flex_1()
-                                    .h(theme::s(30.0))
+                                    .h(theme::s(28.0))
                                     .rounded(theme::s(6.0))
                                     .bg(theme::bg_surface())
                                     .border_1()
@@ -11596,7 +13884,7 @@ impl Workspace {
                                     .items_center()
                                     .justify_center()
                                     .gap(theme::s(6.0))
-                                    .text_size(theme::st(12.0))
+                                    .text_size(theme::st(11.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::ink_primary())
                                     .on_mouse_down(
@@ -11633,9 +13921,10 @@ impl Workspace {
     }
 
     fn render_chrome_split_drop_zones(&self, slot: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let zones: [(&str, &str, SplitSide, SplitOrientation); 3] = [
+        let zones: [(&str, &str, SplitSide, SplitOrientation); 4] = [
             ("left", "Split Left", SplitSide::First, SplitOrientation::Horizontal),
             ("right", "Split Right", SplitSide::Second, SplitOrientation::Horizontal),
+            ("top", "Split Top", SplitSide::First, SplitOrientation::Vertical),
             ("bottom", "Split Bottom", SplitSide::Second, SplitOrientation::Vertical),
         ];
         zones
@@ -11652,7 +13941,7 @@ impl Workspace {
                     .border_1()
                     .border_color(theme::border_strong())
                     .bg(theme::bg_rail())
-                    .opacity(0.68)
+                    .opacity(0.66)
                     .drag_over::<DragTab>(|s, _, _, _| {
                         s.opacity(0.94)
                             .bg(theme::bg_list_active())
@@ -11720,7 +14009,7 @@ impl Workspace {
                     .child(
                         div()
                             .px(theme::s(10.0))
-                            .py(theme::s(6.0))
+                            .py(theme::s(5.0))
                             .rounded(theme::s(8.0))
                             .bg(theme::bg_surface())
                             .border_1()
@@ -11741,18 +14030,191 @@ impl Workspace {
                 z = match tag {
                     "left" => z.top_0().bottom_0().left_0().w(relative(0.24)),
                     "right" => z.top_0().bottom_0().right_0().w(relative(0.24)),
+                    "top" => z
+                        .top_0()
+                        .left(relative(0.25))
+                        .right(relative(0.25))
+                        .h(relative(0.24)),
                     _ => z
                         .bottom_0()
                         .left(relative(0.25))
                         .right(relative(0.25))
-                        .h(relative(0.26)),
+                        .h(relative(0.24)),
                 };
                 z.into_any_element()
             })
             .collect()
     }
 
-    /// Builds tab elements for a group (grouping Chrome Split View pairs into one capsule),
+    /// Per-pane drag targets shown on every cell in a multi-pane Split View:
+    /// edges split/move against this cell; center swaps (within split) or replaces this cell.
+    fn render_pane_drop_zones(
+        &self,
+        slot: usize,
+        tab_id: u64,
+        leaf_count: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let can_grow = leaf_count < MAX_SPLIT_PANES;
+        let zones: [(&str, &str, SplitSide, SplitOrientation, bool); 5] = [
+            (
+                "left",
+                if can_grow { "Left" } else { "Move Left" },
+                SplitSide::First,
+                SplitOrientation::Horizontal,
+                false,
+            ),
+            (
+                "right",
+                if can_grow { "Right" } else { "Move Right" },
+                SplitSide::Second,
+                SplitOrientation::Horizontal,
+                false,
+            ),
+            (
+                "top",
+                if can_grow { "Top" } else { "Move Top" },
+                SplitSide::First,
+                SplitOrientation::Vertical,
+                false,
+            ),
+            (
+                "bottom",
+                if can_grow { "Bottom" } else { "Move Bottom" },
+                SplitSide::Second,
+                SplitOrientation::Vertical,
+                false,
+            ),
+            ("center", "Swap / Replace", SplitSide::Second, SplitOrientation::Horizontal, true),
+        ];
+        zones
+            .into_iter()
+            .map(|(tag, label, side, orientation, is_center)| {
+                let mut z = div()
+                    .id(SharedString::from(format!("pane-drop-{slot}-{tab_id}-{tag}")))
+                    .absolute()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::s(6.0))
+                    .m(theme::s(3.0))
+                    .border_1()
+                    .border_color(if is_center {
+                        theme::border_subtle()
+                    } else {
+                        theme::border_strong()
+                    })
+                    .bg(theme::bg_rail())
+                    .opacity(if is_center { 0.42 } else { 0.58 })
+                    .drag_over::<DragTab>(|s, _, _, _| {
+                        s.opacity(0.94)
+                            .bg(theme::bg_list_active())
+                            .border_2()
+                            .border_color(theme::accent())
+                    })
+                    .drag_over::<DragSession>(|s, _, _, _| {
+                        s.opacity(0.94)
+                            .bg(theme::bg_list_active())
+                            .border_2()
+                            .border_color(theme::accent())
+                    })
+                    .drag_over::<DragFile>(|s, _, _, _| {
+                        s.opacity(0.94)
+                            .bg(theme::bg_list_active())
+                            .border_2()
+                            .border_color(theme::accent())
+                    })
+                    .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
+                        cx.stop_propagation();
+                        ws.split_drag_active = false;
+                        ws.split_tab_with_target(
+                            dragged.from_group,
+                            dragged.tab_idx,
+                            slot,
+                            Some(tab_id),
+                            side,
+                            orientation,
+                            is_center,
+                            Some(w),
+                            cx,
+                        );
+                    }))
+                    .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
+                        cx.stop_propagation();
+                        ws.split_drag_active = false;
+                        if let Some(sess) = ws
+                            .sessions_by_server
+                            .get(&dragged.server_host)
+                            .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
+                            .cloned()
+                        {
+                            ws.open_session_in_chrome_split_target(
+                                &dragged.server_host,
+                                sess,
+                                slot,
+                                Some(tab_id),
+                                side,
+                                orientation,
+                                is_center,
+                                Some(w),
+                                cx,
+                            );
+                        }
+                    }))
+                    .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                        cx.stop_propagation();
+                        ws.split_drag_active = false;
+                        ws.open_file_in_chrome_split_target(
+                            &dragged.server_host,
+                            dragged.path.clone(),
+                            slot,
+                            Some(tab_id),
+                            side,
+                            orientation,
+                            is_center,
+                            Some(w),
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .px(theme::s(7.0))
+                            .py(theme::s(3.0))
+                            .rounded(theme::s(6.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::accent())
+                            .text_size(theme::st(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_bright())
+                            .whitespace_nowrap()
+                            .child(label),
+                    );
+                z = match tag {
+                    "left" => z.top_0().bottom_0().left_0().w(relative(0.24)),
+                    "right" => z.top_0().bottom_0().right_0().w(relative(0.24)),
+                    "top" => z
+                        .top_0()
+                        .left(relative(0.24))
+                        .right(relative(0.24))
+                        .h(relative(0.24)),
+                    "bottom" => z
+                        .bottom_0()
+                        .left(relative(0.24))
+                        .right(relative(0.24))
+                        .h(relative(0.24)),
+                    _ => z
+                        .top(relative(0.24))
+                        .bottom(relative(0.24))
+                        .left(relative(0.24))
+                        .right(relative(0.24)),
+                };
+                z.into_any_element()
+            })
+            .collect()
+    }
+
+    /// Builds tab elements for a group (grouping multi-pane Split View tabs into one capsule),
     /// shared cleanly between the unified 40px Apple top bar and legacy 2-group side-by-side splits.
     fn render_group_tab_items(
         &self,
@@ -11766,19 +14228,13 @@ impl Workspace {
         let mut idx = 0;
         while idx < group.tabs.len() {
             if let Some(sid) = group.tabs[idx].split_id {
-                if idx + 1 < group.tabs.len() && group.tabs[idx + 1].split_id == Some(sid) {
-                    let pair_active = active_idx == Some(idx) || active_idx == Some(idx + 1);
-                    let first_el =
-                        self.render_single_tab_chip(slot, idx, true, pair_active, unified_pill, cx);
-                    let second_el = self.render_single_tab_chip(
-                        slot,
-                        idx + 1,
-                        true,
-                        pair_active,
-                        unified_pill,
-                        cx,
-                    );
-                    let capsule = div()
+                let mut end = idx + 1;
+                while end < group.tabs.len() && group.tabs[end].split_id == Some(sid) {
+                    end += 1;
+                }
+                if end - idx >= 2 {
+                    let group_active = active_idx.is_some_and(|a| a >= idx && a < end);
+                    let mut capsule = div()
                         .id(SharedString::from(format!("split-pill-{slot}-{sid}")))
                         .h(theme::s(if unified_pill { 28.0 } else { 29.0 }))
                         .when(!unified_pill, |el| el.my(theme::s(3.0)).mx(theme::s(3.0)))
@@ -11786,14 +14242,14 @@ impl Workspace {
                         .rounded(theme::s(8.0))
                         .overflow_hidden()
                         .border_1()
-                        .border_color(if pair_active && self.active_group == slot {
+                        .border_color(if group_active && self.active_group == slot {
                             theme::accent()
-                        } else if pair_active {
+                        } else if group_active {
                             theme::border_strong()
                         } else {
                             theme::border_subtle()
                         })
-                        .bg(if pair_active {
+                        .bg(if group_active {
                             if unified_pill {
                                 theme::bg_elevated()
                             } else {
@@ -11803,19 +14259,28 @@ impl Workspace {
                             theme::bg_rail()
                         })
                         .flex()
-                        .items_center()
-                        .child(first_el)
-                        .child(
-                            div()
-                                .w(px(1.0))
-                                .h(theme::s(15.0))
-                                .flex_shrink_0()
-                                .bg(theme::border_strong()),
-                        )
-                        .child(second_el)
-                        .into_any_element();
-                    tab_elements.push(capsule);
-                    idx += 2;
+                        .items_center();
+                    for sub_i in idx..end {
+                        if sub_i > idx {
+                            capsule = capsule.child(
+                                div()
+                                    .w(px(1.0))
+                                    .h(theme::s(15.0))
+                                    .flex_shrink_0()
+                                    .bg(theme::border_strong()),
+                            );
+                        }
+                        capsule = capsule.child(self.render_single_tab_chip(
+                            slot,
+                            sub_i,
+                            true,
+                            group_active,
+                            unified_pill,
+                            cx,
+                        ));
+                    }
+                    tab_elements.push(capsule.into_any_element());
+                    idx = end;
                     continue;
                 }
             }
@@ -11830,6 +14295,668 @@ impl Workspace {
             idx += 1;
         }
         tab_elements
+    }
+
+    /// Compact 24px draggable header shown atop every pane in a multi-pane Split View:
+    /// drag to swap/move pane, `- 11pt +` quick font size, gear for Per-Pane Settings, `×` close, RMB menu.
+    fn render_split_pane_header(
+        &self,
+        slot: usize,
+        tab_idx: usize,
+        is_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tab = &self.groups[slot].tabs[tab_idx];
+        let tab_id = tab.id;
+        let ws_drag = cx.entity().clone();
+        let (pane_icon, icon_color, dot, title) = match &tab.kind {
+            TabKind::Terminal {
+                session_id,
+                pane,
+                fallback_title,
+                ..
+            } => {
+                let live = self
+                    .sessions_by_server
+                    .get(&tab.server_host)
+                    .and_then(|l| l.iter().find(|s| s.id == *session_id));
+                let (exited, waiting, title, agent) = if let Some(s) = live {
+                    (s.exited, s.waiting, s.display_title(), s.agent.clone())
+                } else {
+                    let p = pane.read(cx);
+                    (
+                        p.exited,
+                        p.session.waiting,
+                        p.session.display_title(),
+                        p.session.agent.clone(),
+                    )
+                };
+                let title = if title.is_empty() {
+                    fallback_title.clone()
+                } else {
+                    title
+                };
+                let dot = if exited {
+                    theme::ink_muted()
+                } else if waiting {
+                    theme::waiting()
+                } else {
+                    theme::ready()
+                };
+                let (_, brand_fg) = theme::agent_semantic_colors(&agent);
+                (icons::agent_icon(&agent), brand_fg, dot, title)
+            }
+            TabKind::Editor { pane, .. } => {
+                let ed = pane.read(cx);
+                let name = ed.file_name();
+                let (ic, col) = file_tree::file_icon_and_color(&name, false, false);
+                let dot = if ed.dirty {
+                    theme::waiting()
+                } else {
+                    theme::ready()
+                };
+                (ic, col, dot, name)
+            }
+        };
+        let eff_pt = self.pane_effective_font_size(tab);
+        let has_custom = self.pane_has_custom_settings(tab);
+        let pt_label = if (eff_pt.fract()).abs() < 0.05 {
+            format!("{:.0}pt", eff_pt)
+        } else {
+            format!("{:.1}pt", eff_pt)
+        };
+        let drag_title = title.clone();
+
+        div()
+            .id(SharedString::from(format!("sp-hdr-{slot}-{tab_id}")))
+            .h(theme::s(25.0))
+            .px(theme::s(6.0))
+            .flex_shrink_0()
+            .bg(if is_focused {
+                theme::bg_elevated()
+            } else {
+                theme::bg_rail()
+            })
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(theme::s(4.0))
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |ws, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    ws.show_pane_header_menu(slot, tab_id, ev.position, window, cx);
+                }),
+            )
+            // Draggable handle + identity
+            .child(
+                div()
+                    .id(SharedString::from(format!("sp-drag-{slot}-{tab_id}")))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(5.0))
+                    .overflow_hidden()
+                    .cursor(CursorStyle::OpenHand)
+                    .tooltip(tooltip::tip(
+                        "Drag onto another pane to swap or re-split · Right-click for options",
+                        None,
+                    ))
+                    .on_drag(
+                        DragTab {
+                            from_group: slot,
+                            tab_idx,
+                            title: drag_title,
+                            icon: pane_icon,
+                        },
+                        move |d, _, _, cx| {
+                            ws_drag.update(cx, |ws, cx| {
+                                ws.split_drag_active = true;
+                                cx.notify();
+                            });
+                            let lbl = d.title.clone();
+                            let ic = d.icon;
+                            cx.new(|_| DragGhost {
+                                icon: ic,
+                                label: lbl,
+                            })
+                        },
+                    )
+                    .child(
+                        div()
+                            .w(theme::s(5.5))
+                            .h(theme::s(5.5))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(dot),
+                    )
+                    .child(icons::icon(pane_icon, 11.5, icon_color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(theme::st(11.0))
+                            .font_weight(if is_focused {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if is_focused {
+                                theme::ink_bright()
+                            } else {
+                                theme::ink_secondary()
+                            })
+                            .child(SharedString::from(title)),
+                    ),
+            )
+            // Right controls: compact - 11pt + stepper, gear Pane Settings, close pane
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .rounded(theme::s(5.0))
+                            .bg(if has_custom {
+                                theme::bg_list_active()
+                            } else {
+                                theme::bg_surface()
+                            })
+                            .border_1()
+                            .border_color(if has_custom {
+                                theme::accent()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("sp-fdec-{slot}-{tab_id}")))
+                                    .w(theme::s(16.0))
+                                    .h(theme::s(18.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .text_size(theme::st(11.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme::ink_secondary())
+                                    .tooltip(tooltip::tip(
+                                        "Smaller Text (−1 pt · Ctrl+Wheel Down)",
+                                        None,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, _, _, cx| {
+                                            cx.stop_propagation();
+                                            ws.adjust_pane_font_size(slot, tab_id, Some(-1.0), cx);
+                                        }),
+                                    )
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("sp-fval-{slot}-{tab_id}")))
+                                    .h(theme::s(18.0))
+                                    .px(theme::s(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(9.5))
+                                    .text_color(if has_custom {
+                                        theme::accent_link()
+                                    } else {
+                                        theme::ink_muted()
+                                    })
+                                    .tooltip(tooltip::tip(
+                                        "Pane Settings (Font, Line Height, Cursor, Scroll)",
+                                        None,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, ev: &gpui::MouseDownEvent, w, cx| {
+                                            cx.stop_propagation();
+                                            ws.open_pane_settings_popover(
+                                                slot,
+                                                tab_id,
+                                                ev.position,
+                                                w,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(SharedString::from(pt_label)),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("sp-finc-{slot}-{tab_id}")))
+                                    .w(theme::s(16.0))
+                                    .h(theme::s(18.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .text_size(theme::st(11.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme::ink_secondary())
+                                    .tooltip(tooltip::tip(
+                                        "Larger Text (+1 pt · Ctrl+Wheel Up)",
+                                        None,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, _, _, cx| {
+                                            cx.stop_propagation();
+                                            ws.adjust_pane_font_size(slot, tab_id, Some(1.0), cx);
+                                        }),
+                                    )
+                                    .child("+"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sp-cfg-{slot}-{tab_id}")))
+                            .w(theme::s(19.0))
+                            .h(theme::s(19.0))
+                            .rounded(theme::s(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_surface()))
+                            .tooltip(tooltip::tip("Pane Settings (Independent)", None))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |ws, ev: &gpui::MouseDownEvent, w, cx| {
+                                    cx.stop_propagation();
+                                    ws.open_pane_settings_popover(slot, tab_id, ev.position, w, cx);
+                                }),
+                            )
+                            .child(icons::icon(
+                                icons::SETTINGS_GEAR,
+                                11.5,
+                                if has_custom {
+                                    theme::accent_link()
+                                } else {
+                                    theme::ink_muted()
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sp-cls-{slot}-{tab_id}")))
+                            .w(theme::s(19.0))
+                            .h(theme::s(19.0))
+                            .rounded(theme::s(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::danger_tint()))
+                            .tooltip(tooltip::tip("Close Pane", None))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |ws, _, w, cx| {
+                                    cx.stop_propagation();
+                                    ws.close_tab_by_id(slot, tab_id, Some(w), cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::CLOSE, 11.0, theme::ink_muted())),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Recursively renders a 2..=4 pane SplitNode binary tree with per-branch 60fps resize dividers,
+    /// compact draggable pane headers, per-pane drop zones, and inline pending split picker support.
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_node(
+        &self,
+        slot: usize,
+        split_id: u64,
+        node: &SplitNode,
+        leaf_count: usize,
+        pending_here: Option<PendingSplit>,
+        show_drop_zones: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            SplitNode::Leaf(tab_id) => {
+                let tab_id = *tab_id;
+                let group = &self.groups[slot];
+                let Some(tab_idx) = group.index_of_tab_id(tab_id) else {
+                    return div().flex_1().into_any_element();
+                };
+                if let Some(ps) = pending_here.filter(|p| p.anchor_tab_id == tab_id && p.replace_anchor)
+                {
+                    let picker_el = self.render_pending_split_picker(slot, ps, cx);
+                    return div()
+                        .id(SharedString::from(format!("cs-rep-{slot}-{tab_id}")))
+                        .relative()
+                        .flex_1()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme::accent())
+                        .child(picker_el)
+                        .into_any_element();
+                }
+
+                let is_focused = self.active_group == slot && group.active_idx == Some(tab_idx);
+                let header = self.render_split_pane_header(slot, tab_idx, is_focused, cx);
+                let bc = self.render_tab_breadcrumbs(
+                    &group.tabs[tab_idx],
+                    &format!("{slot}-t{tab_id}"),
+                    cx,
+                );
+                let pane_el = group.tabs[tab_idx].into_pane_element();
+                let leaf_el = div()
+                    .id(SharedString::from(format!("cs-leaf-{slot}-{tab_id}")))
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(if is_focused {
+                        theme::accent()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .capture_any_mouse_down(cx.listener(move |ws, _, window, cx| {
+                        if let Some(cur_idx) = ws.groups[slot].index_of_tab_id(tab_id) {
+                            if ws.active_group != slot || ws.groups[slot].active_idx != Some(cur_idx)
+                            {
+                                ws.active_group = slot;
+                                ws.groups[slot].active_idx = Some(cur_idx);
+                                if let Some(tab) = ws.groups[slot].tabs.get(cur_idx) {
+                                    tab.focus(window, cx);
+                                }
+                                ws.sync_explorer_to_session_tab(slot, cur_idx, cx);
+                                ws.sync_dir_activity_watch(cx);
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .child(header)
+                    .when_some(bc, |el, b| el.child(b))
+                    .child(
+                        div()
+                            .flex_1()
+                            .size_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(pane_el),
+                    )
+                    .when(show_drop_zones, |el| {
+                        el.children(self.render_pane_drop_zones(slot, tab_id, leaf_count, cx))
+                    });
+
+                if let Some(ps) =
+                    pending_here.filter(|p| p.anchor_tab_id == tab_id && !p.replace_anchor)
+                {
+                    let is_horiz = ps.orientation == SplitOrientation::Horizontal;
+                    let picker_el = self.render_pending_split_picker(slot, ps, cx);
+                    let mut anchor_wrap = div()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(leaf_el);
+                    let mut picker_wrap = div()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme::accent())
+                        .flex()
+                        .flex_col()
+                        .child(picker_el);
+                    if is_horiz {
+                        anchor_wrap = anchor_wrap.w(relative(0.5)).h_full();
+                        picker_wrap = picker_wrap.flex_1().h_full();
+                    } else {
+                        anchor_wrap = anchor_wrap.h(relative(0.5)).w_full();
+                        picker_wrap = picker_wrap.flex_1().w_full();
+                    }
+                    let sep = if is_horiz {
+                        div()
+                            .w(px(4.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .bg(theme::border_subtle())
+                    } else {
+                        div()
+                            .h(px(4.0))
+                            .w_full()
+                            .flex_shrink_0()
+                            .bg(theme::border_subtle())
+                    };
+                    let mut split_box = div()
+                        .flex_1()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .overflow_hidden();
+                    split_box = if is_horiz {
+                        split_box.flex_row()
+                    } else {
+                        split_box.flex_col()
+                    };
+                    return match ps.side {
+                        SplitSide::First => split_box.child(picker_wrap).child(sep).child(anchor_wrap),
+                        SplitSide::Second => split_box.child(anchor_wrap).child(sep).child(picker_wrap),
+                    }
+                    .into_any_element();
+                }
+
+                leaf_el.into_any_element()
+            }
+            SplitNode::Branch {
+                id: branch_id,
+                orientation,
+                ratio,
+                first,
+                second,
+            } => {
+                let branch_id = *branch_id;
+                let is_horiz = *orientation == SplitOrientation::Horizontal;
+                let ratio = ratio.clamp(0.18, 0.82);
+                let first_inner = self.render_split_node(
+                    slot,
+                    split_id,
+                    first,
+                    leaf_count,
+                    pending_here,
+                    show_drop_zones,
+                    cx,
+                );
+                let second_inner = self.render_split_node(
+                    slot,
+                    split_id,
+                    second,
+                    leaf_count,
+                    pending_here,
+                    show_drop_zones,
+                    cx,
+                );
+                let mut first_wrap = div()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(first_inner);
+                first_wrap = if is_horiz {
+                    first_wrap.w(relative(ratio)).h_full()
+                } else {
+                    first_wrap.h(relative(ratio)).w_full()
+                };
+                let second_wrap = div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(second_inner);
+
+                let drag_token = DragSplitter::ChromeSplit {
+                    slot,
+                    split_id,
+                    branch_id,
+                };
+                let divider = if is_horiz {
+                    div()
+                        .id(SharedString::from(format!("cs-div-{slot}-{split_id}-{branch_id}")))
+                        .w(px(6.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .bg(theme::bg_rail())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .tooltip(tooltip::tip(
+                            "Drag to resize · Double-click 50/50 · Right-click options",
+                            None,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |ws, ev: &gpui::MouseDownEvent, _, cx| {
+                                if ev.click_count >= 2 {
+                                    cx.stop_propagation();
+                                    ws.reset_chrome_split_branch_ratio(slot, split_id, branch_id, cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |ws, ev: &gpui::MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
+                                ws.show_split_divider_menu(slot, split_id, branch_id, ev.position, w, cx);
+                            }),
+                        )
+                        .on_drag(drag_token, |_, _, _, cx| cx.new(|_| EmptyDrag))
+                        .child(
+                            div()
+                                .w(px(2.5))
+                                .h(theme::s(26.0))
+                                .rounded(px(2.0))
+                                .bg(theme::border_strong()),
+                        )
+                } else {
+                    div()
+                        .id(SharedString::from(format!("cs-div-{slot}-{split_id}-{branch_id}")))
+                        .h(px(6.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .bg(theme::bg_rail())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .tooltip(tooltip::tip(
+                            "Drag to resize · Double-click 50/50 · Right-click options",
+                            None,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |ws, ev: &gpui::MouseDownEvent, _, cx| {
+                                if ev.click_count >= 2 {
+                                    cx.stop_propagation();
+                                    ws.reset_chrome_split_branch_ratio(slot, split_id, branch_id, cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |ws, ev: &gpui::MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
+                                ws.show_split_divider_menu(slot, split_id, branch_id, ev.position, w, cx);
+                            }),
+                        )
+                        .on_drag(drag_token, |_, _, _, cx| cx.new(|_| EmptyDrag))
+                        .child(
+                            div()
+                                .h(px(2.5))
+                                .w(theme::s(26.0))
+                                .rounded(px(2.0))
+                                .bg(theme::border_strong()),
+                        )
+                };
+
+                let mut stage = div()
+                    .id(SharedString::from(format!("cs-br-{slot}-{split_id}-{branch_id}")))
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .on_drag_move::<DragSplitter>(cx.listener(
+                        move |ws, ev: &DragMoveEvent<DragSplitter>, _, cx| {
+                            if *ev.drag(cx) != drag_token {
+                                return;
+                            }
+                            let rel = if is_horiz {
+                                let total = f32::from(ev.bounds.size.width).max(1.0);
+                                (f32::from(ev.event.position.x - ev.bounds.origin.x) / total)
+                                    .clamp(0.18, 0.82)
+                            } else {
+                                let total = f32::from(ev.bounds.size.height).max(1.0);
+                                (f32::from(ev.event.position.y - ev.bounds.origin.y) / total)
+                                    .clamp(0.18, 0.82)
+                            };
+                            if let Some(layout) = ws.groups[slot].splits.get_mut(&split_id) {
+                                if layout.root.set_branch_ratio(branch_id, rel) {
+                                    ws.settings.split_ratio = rel;
+                                    cx.notify();
+                                }
+                            }
+                        },
+                    ))
+                    .on_drop(cx.listener(move |ws, d: &DragSplitter, _, _| {
+                        if *d == drag_token {
+                            ws.persist_layout();
+                        }
+                    }));
+                stage = if is_horiz {
+                    stage.flex_row()
+                } else {
+                    stage.flex_col()
+                };
+                stage
+                    .child(first_wrap)
+                    .child(divider)
+                    .child(second_wrap)
+                    .into_any_element()
+            }
+        }
     }
 
     /// Renders one independent dockable Block Group (Code or Agent) with:
@@ -11848,10 +14975,19 @@ impl Workspace {
         let active_idx = group.active_idx;
         let other_slot = 1 - slot;
         let active_chrome_split = group.active_split();
-        let pending_here = self
-            .pending_split
-            .filter(|ps| ps.slot == slot && active_idx == Some(ps.anchor_idx));
+        let pending_here = self.pending_split.filter(|ps| {
+            ps.slot == slot
+                && group
+                    .index_of_tab_id(ps.anchor_tab_id)
+                    .is_some_and(|aidx| {
+                        active_idx == Some(aidx)
+                            || active_chrome_split
+                                .as_ref()
+                                .is_some_and(|(_, idxs, _)| idxs.contains(&aidx))
+                    })
+        });
         let show_drop_zones = self.split_drag_active && cx.has_active_drag() && !group.is_empty();
+        let show_outer_drop_zones = show_drop_zones && active_chrome_split.is_none();
         let tabs_in_titlebar = !show_both && self.unified_tabs_slot() == Some(slot);
 
         let role_label = role.label();
@@ -12054,22 +15190,28 @@ impl Workspace {
                             cx.listener(|ws, _, _, cx| ws.pop_out_code_window(cx)),
                         ))
                     })
-                    // Chrome Split View control button (click = menu when active / new split otherwise; drop tab or session to split!)
+                    // Split View control button (click = menu when active / new split otherwise; drop tab/session/file to split)
                     .child({
                         let split_active =
                             active_chrome_split.is_some() || pending_here.is_some() || show_both;
-                        let split_icon = match active_chrome_split {
-                            Some((_, _, _, m)) if m.orientation == SplitOrientation::Vertical => {
+                        let split_icon = match &active_chrome_split {
+                            Some((_, _, l))
+                                if l.root.root_orientation() == SplitOrientation::Vertical =>
+                            {
                                 icons::SPLIT_VERTICAL
                             }
                             _ => icons::SPLIT_HORIZONTAL,
                         };
-                        let split_tip = if active_chrome_split.is_some() {
-                            "Split View Options (Reverse · Stacked · Separate · Close)"
+                        let split_tip = if let Some((_, idxs, _)) = &active_chrome_split {
+                            format!(
+                                "Split View ({}/{} panes · Add · 2×2 Grid · Equalize · Separate)",
+                                idxs.len(),
+                                MAX_SPLIT_PANES
+                            )
                         } else if pending_here.is_some() {
-                            "Cancel Split View"
+                            "Cancel Split View".to_string()
                         } else {
-                            "New Split View"
+                            "New Split View (up to 4 panes)".to_string()
                         };
                         div()
                             .id(SharedString::from(format!("blk-split-btn-{slot}")))
@@ -12154,7 +15296,7 @@ impl Workspace {
                                 MouseButton::Left,
                                 cx.listener(move |ws, ev: &gpui::MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
-                                    if let Some((sid, _, _, _)) = ws.groups[slot].active_split() {
+                                    if let Some((sid, _, _)) = ws.groups[slot].active_split() {
                                         ws.show_split_view_menu(slot, sid, ev.position, window, cx);
                                     } else {
                                         ws.start_or_toggle_chrome_split(
@@ -12192,200 +15334,23 @@ impl Workspace {
                     }),
             );
 
-        // Block Body: Chrome Split View (side-by-side / stacked) OR Pending Split Picker OR Single Pane
-        let body_inner: AnyElement = if let Some((sid, first_idx, second_idx, meta)) =
-            active_chrome_split
-        {
-            let is_horiz = meta.orientation == SplitOrientation::Horizontal;
-            let ratio = meta.ratio.clamp(0.20, 0.80);
-            let first_focused = self.active_group == slot && active_idx == Some(first_idx);
-            let second_focused = self.active_group == slot && active_idx == Some(second_idx);
-            let first_bc =
-                self.render_tab_breadcrumbs(&group.tabs[first_idx], &format!("{slot}-1"), cx);
-            let second_bc =
-                self.render_tab_breadcrumbs(&group.tabs[second_idx], &format!("{slot}-2"), cx);
-            let first_pane = group.tabs[first_idx].into_pane_element();
-            let second_pane = group.tabs[second_idx].into_pane_element();
-
-            let mut pane1 = div()
-                .id(SharedString::from(format!("cs-p1-{slot}-{sid}")))
-                .relative()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .border_1()
-                .border_color(if first_focused {
-                    theme::accent()
-                } else {
-                    theme::border_subtle()
-                })
-                .capture_any_mouse_down(cx.listener(move |ws, _, window, cx| {
-                    if ws.active_group != slot || ws.groups[slot].active_idx != Some(first_idx) {
-                        ws.active_group = slot;
-                        ws.groups[slot].active_idx = Some(first_idx);
-                        if let Some(tab) = ws.groups[slot].tabs.get(first_idx) {
-                            tab.focus(window, cx);
-                        }
-                        ws.sync_explorer_to_session_tab(slot, first_idx, cx);
-                        ws.sync_dir_activity_watch(cx);
-                        cx.notify();
-                    }
-                }))
-                .when_some(first_bc, |el, bc| el.child(bc))
-                .child(div().flex_1().size_full().min_h_0().overflow_hidden().child(first_pane));
-
-            pane1 = if is_horiz {
-                pane1.w(relative(ratio)).h_full()
-            } else {
-                pane1.h(relative(ratio)).w_full()
-            };
-
-            let divider = if is_horiz {
-                div()
-                    .id(SharedString::from(format!("cs-div-{slot}-{sid}")))
-                    .w(px(6.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(theme::bg_rail())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|s| s.bg(theme::bg_elevated()))
-                    .tooltip(tooltip::tip("Drag to resize · Double-click for 50/50", None))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |ws, ev: &gpui::MouseDownEvent, _, cx| {
-                            if ev.click_count >= 2 {
-                                cx.stop_propagation();
-                                ws.reset_chrome_split_ratio(slot, sid, cx);
-                            }
-                        }),
-                    )
-                    .on_drag(DragSplitter::ChromeSplit(slot), |_, _, _, cx| {
-                        cx.new(|_| EmptyDrag)
-                    })
-                    .child(
-                        div()
-                            .w(px(2.5))
-                            .h(theme::s(28.0))
-                            .rounded(px(2.0))
-                            .bg(theme::border_strong()),
-                    )
-            } else {
-                div()
-                    .id(SharedString::from(format!("cs-div-{slot}-{sid}")))
-                    .h(px(6.0))
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(theme::bg_rail())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::ResizeUpDown)
-                    .hover(|s| s.bg(theme::bg_elevated()))
-                    .tooltip(tooltip::tip("Drag to resize · Double-click for 50/50", None))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |ws, ev: &gpui::MouseDownEvent, _, cx| {
-                            if ev.click_count >= 2 {
-                                cx.stop_propagation();
-                                ws.reset_chrome_split_ratio(slot, sid, cx);
-                            }
-                        }),
-                    )
-                    .on_drag(DragSplitter::ChromeSplit(slot), |_, _, _, cx| {
-                        cx.new(|_| EmptyDrag)
-                    })
-                    .child(
-                        div()
-                            .h(px(2.5))
-                            .w(theme::s(28.0))
-                            .rounded(px(2.0))
-                            .bg(theme::border_strong()),
-                    )
-            };
-
-            let pane2 = div()
-                .id(SharedString::from(format!("cs-p2-{slot}-{sid}")))
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .size_full()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .border_1()
-                .border_color(if second_focused {
-                    theme::accent()
-                } else {
-                    theme::border_subtle()
-                })
-                .capture_any_mouse_down(cx.listener(move |ws, _, window, cx| {
-                    if ws.active_group != slot || ws.groups[slot].active_idx != Some(second_idx) {
-                        ws.active_group = slot;
-                        ws.groups[slot].active_idx = Some(second_idx);
-                        if let Some(tab) = ws.groups[slot].tabs.get(second_idx) {
-                            tab.focus(window, cx);
-                        }
-                        ws.sync_explorer_to_session_tab(slot, second_idx, cx);
-                        ws.sync_dir_activity_watch(cx);
-                        cx.notify();
-                    }
-                }))
-                .when_some(second_bc, |el, bc| el.child(bc))
-                .child(div().flex_1().size_full().min_h_0().overflow_hidden().child(second_pane));
-
-            let stage = div()
-                .id(SharedString::from(format!("cs-stage-{slot}-{sid}")))
-                .flex_1()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .overflow_hidden()
-                .on_drag_move::<DragSplitter>(cx.listener(
-                    move |ws, ev: &DragMoveEvent<DragSplitter>, _, cx| {
-                        if *ev.drag(cx) != DragSplitter::ChromeSplit(slot) {
-                            return;
-                        }
-                        let rel = if is_horiz {
-                            let total = f32::from(ev.bounds.size.width).max(1.0);
-                            (f32::from(ev.event.position.x - ev.bounds.origin.x) / total)
-                                .clamp(0.20, 0.80)
-                        } else {
-                            let total = f32::from(ev.bounds.size.height).max(1.0);
-                            (f32::from(ev.event.position.y - ev.bounds.origin.y) / total)
-                                .clamp(0.20, 0.80)
-                        };
-                        if let Some(m) = ws.groups[slot].splits.get_mut(&sid) {
-                            if (m.ratio - rel).abs() >= 0.002 {
-                                m.ratio = rel;
-                                ws.settings.split_ratio = rel;
-                                cx.notify();
-                            }
-                        }
-                    },
-                ))
-                .on_drop(cx.listener(move |ws, d: &DragSplitter, _, _| {
-                    if *d == DragSplitter::ChromeSplit(slot) {
-                        ws.persist_layout();
-                    }
-                }));
-            let stage = if is_horiz {
-                stage.flex_row()
-            } else {
-                stage.flex_col()
-            };
-            stage.child(pane1).child(divider).child(pane2).into_any_element()
+        // Block Body: Recursive 2..=4 pane Split View OR Pending Split Picker OR Single Pane
+        let body_inner: AnyElement = if let Some((sid, indices, layout)) = active_chrome_split {
+            let leaf_count = indices.len();
+            self.render_split_node(
+                slot,
+                sid,
+                &layout.root,
+                leaf_count,
+                pending_here,
+                show_drop_zones,
+                cx,
+            )
         } else if let Some(ps) = pending_here {
             let is_horiz = ps.orientation == SplitOrientation::Horizontal;
             let anchor_el = group
-                .tabs
-                .get(ps.anchor_idx)
+                .index_of_tab_id(ps.anchor_tab_id)
+                .and_then(|i| group.tabs.get(i))
                 .map(|t| t.into_pane_element())
                 .unwrap_or_else(|| div().into_any_element());
             let picker_el = self.render_pending_split_picker(slot, ps, cx);
@@ -12573,7 +15538,7 @@ impl Workspace {
                 }
             }))
             .child(body_inner)
-            .when(show_drop_zones, |el| {
+            .when(show_outer_drop_zones, |el| {
                 el.children(self.render_chrome_split_drop_zones(slot, cx))
             });
 
@@ -13327,16 +16292,23 @@ impl Workspace {
             format!("Ln {}, Col {}", e.cursor_line + 1, e.cursor_col + 1)
         });
         let theme_name = theme::current_theme().meta().name;
+        let active_tab_ref = self.active_tab();
+        let active_pane_font = active_tab_ref.map(|t| (self.pane_effective_font_size(t), self.pane_has_custom_settings(t)));
         let font_label = if editor_pos.is_some() {
+            let (sz, custom) = active_pane_font.unwrap_or((self.settings.editor_font_size, false));
+            let tag = if custom { " (pane)" } else { "" };
             format!(
-                "{} {:.1}px · {}",
-                self.settings.editor_font_family, self.settings.editor_font_size, theme_name
+                "{} {:.1}pt{} · {}",
+                self.settings.editor_font_family, sz, tag, theme_name
             )
         } else {
+            let (sz, custom) = active_pane_font.unwrap_or((self.settings.terminal_font_size, false));
+            let tag = if custom { " (pane)" } else { "" };
             format!(
-                "{} {:.1}px · UI {}% · {}",
+                "{} {:.1}pt{} · UI {}% · {}",
                 self.settings.terminal_font_family,
-                self.settings.terminal_font_size,
+                sz,
+                tag,
                 (self.settings.ui_scale * 100.0).round() as i32,
                 theme_name
             )
@@ -14785,12 +17757,14 @@ impl Render for Workspace {
             let group_visible = (self.view_mode == ViewMode::Terminal
                 && (main_show_both || slot == main_single_slot))
                 || (self.code_window.is_some() && slot == code_slot_vis);
-            let active_split_pair = group.active_split().map(|(_, a, b, _)| (a, b));
+            let active_split_idxs: Vec<usize> = group
+                .active_split()
+                .map(|(_, idxs, _)| idxs)
+                .unwrap_or_default();
             for (idx, tab) in group.tabs.iter().enumerate() {
                 if let TabKind::Terminal { visible, .. } = &tab.kind {
                     let is_vis = group_visible
-                        && (group.active_idx == Some(idx)
-                            || active_split_pair.is_some_and(|(a, b)| idx == a || idx == b));
+                        && (group.active_idx == Some(idx) || active_split_idxs.contains(&idx));
                     visible.store(is_vis, Ordering::Relaxed);
                 }
             }
@@ -14806,8 +17780,8 @@ impl Render for Workspace {
         let mut split_session_ids: Vec<String> = Vec::new();
         let mut split_file_paths: Vec<String> = Vec::new();
         for slot in [self.active_group, 1 - self.active_group] {
-            if let Some((_, a, b, _)) = self.groups[slot].active_split() {
-                for idx in [a, b] {
+            if let Some((_, indices, _)) = self.groups[slot].active_split() {
+                for idx in indices {
                     if let Some(tab) = self.groups[slot].tabs.get(idx) {
                         if let Some(sid) = tab.session_id() {
                             if !split_session_ids.iter().any(|x| x == sid) {
@@ -15986,6 +18960,7 @@ impl Render for Workspace {
         let _ = view_seq;
         let animated_main = main_stage_dock.into_any_element();
 
+        let pane_settings_el = render_pane_settings_popover(ws_entity.clone(), window, cx);
         let workbench_body = {
             let row = div()
                 .flex_1()
@@ -16042,7 +19017,7 @@ impl Render for Workspace {
                             cx.notify();
                         }
                     }
-                    DragSplitter::CenterSplit | DragSplitter::ChromeSplit(_) => {}
+                    DragSplitter::CenterSplit | DragSplitter::ChromeSplit { .. } => {}
                 },
             ))
             .on_drop(cx.listener(|ws, d: &DragSplitter, _, _| {
@@ -16079,8 +19054,787 @@ impl Render for Workspace {
             .when_some(confirm_modal, |root, m| root.child(m))
             .when_some(global_toast_el, |root, t| root.child(t))
             .when_some(settings_popup_el, |root, p| root.child(p))
+            .when_some(pane_settings_el, |root, p| root.child(p))
             .when_some(context_menu_el, |root, cm| root.child(cm))
     }
+}
+
+fn render_pane_settings_popover(
+    ws_entity: Entity<Workspace>,
+    window: &Window,
+    cx: &App,
+) -> Option<AnyElement> {
+    let ws = ws_entity.read(cx);
+    let pop = ws.pane_settings_popover.as_ref()?;
+    if pop.window != window.window_handle() {
+        return None;
+    }
+    let idx = ws.groups.get(pop.slot)?.index_of_tab_id(pop.tab_id)?;
+    let tab = &ws.groups[pop.slot].tabs[idx];
+    let slot = pop.slot;
+    let tab_id = pop.tab_id;
+    let seq = pop.anim_seq;
+    let key = tab.pane_settings_key();
+    let ov = ws
+        .settings
+        .pane_settings
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+    let has_custom = !ov.is_empty();
+    let is_editor = tab.editor_pane().is_some();
+
+    let (title, pane_icon, icon_color, editor_ent, editor_follow) = match &tab.kind {
+        TabKind::Terminal {
+            session_id,
+            pane,
+            fallback_title,
+            ..
+        } => {
+            let live = ws
+                .sessions_by_server
+                .get(&tab.server_host)
+                .and_then(|l| l.iter().find(|s| s.id == *session_id));
+            let (title, agent) = if let Some(s) = live {
+                (s.display_title(), s.agent.clone())
+            } else {
+                let p = pane.read(cx);
+                (p.session.display_title(), p.session.agent.clone())
+            };
+            let title = if title.is_empty() {
+                fallback_title.clone()
+            } else {
+                title
+            };
+            let (_, brand_fg) = theme::agent_semantic_colors(&agent);
+            (title, icons::agent_icon(&agent), brand_fg, None, false)
+        }
+        TabKind::Editor { pane, .. } => {
+            let ed = pane.read(cx);
+            let name = ed.file_name();
+            let (ic, col) = file_tree::file_icon_and_color(&name, false, false);
+            (name, ic, col, Some(pane.clone()), ed.follow_edits)
+        }
+    };
+
+    let global_font = if is_editor {
+        ws.settings.editor_font_size
+    } else {
+        ws.settings.terminal_font_size
+    };
+    let eff_font = ov.font_size.unwrap_or(global_font).clamp(6.0, 24.0);
+    let global_lh = if is_editor {
+        ws.settings.editor_line_height
+    } else {
+        ws.settings.terminal_line_height
+    };
+    let lh_min = if is_editor { 1.05 } else { 1.00 };
+    let lh_max = if is_editor { 1.80 } else { 1.60 };
+    let eff_lh = ov.line_height.unwrap_or(global_lh).clamp(lh_min, lh_max);
+    let global_scroll = if is_editor {
+        ws.settings.editor_scroll_speed
+    } else {
+        ws.settings.terminal_scroll_speed
+    };
+    let eff_scroll = ov.scroll_speed.unwrap_or(global_scroll).clamp(0.25, 3.0);
+    let eff_tui = ov
+        .tui_wheel_sensitivity
+        .unwrap_or(ws.settings.tui_wheel_sensitivity)
+        .clamp(0.25, 3.0);
+    let reduced_motion = ws.settings.reduced_motion || theme::reduced_motion();
+
+    let viewport = window.viewport_size();
+    let card_w = theme::sf(292.0);
+    let est_h = theme::sf(if is_editor { 295.0 } else { 370.0 });
+    let vh = f32::from(viewport.height).max(260.0);
+    let (x, y) = context_menu::clamp_menu_origin(pop.position, card_w, est_h.min(vh - 16.0), viewport);
+
+    let chip_btn = |id: String,
+                    label: &'static str,
+                    active: bool,
+                    on_click: Box<dyn Fn(&mut Window, &mut App)>| {
+        div()
+            .id(SharedString::from(id))
+            .h(theme::s(21.0))
+            .px(theme::s(6.5))
+            .rounded(theme::s(5.0))
+            .bg(if active {
+                theme::bg_list_active()
+            } else {
+                theme::bg_rail()
+            })
+            .border_1()
+            .border_color(if active {
+                theme::accent()
+            } else {
+                theme::border_subtle()
+            })
+            .hover(|s| s.bg(theme::bg_elevated()))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(theme::st(10.5))
+            .font_weight(if active {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::NORMAL
+            })
+            .text_color(if active {
+                theme::accent_link()
+            } else {
+                theme::ink_secondary()
+            })
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                cx.stop_propagation();
+                on_click(w, cx);
+            })
+            .child(label)
+    };
+
+    let stepper_row = |row_id: &str,
+                       label: &str,
+                       value: String,
+                       is_custom: bool,
+                       on_dec: Box<dyn Fn(&mut Window, &mut App)>,
+                       on_inc: Box<dyn Fn(&mut Window, &mut App)>| {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(theme::s(8.0))
+            .child(
+                div()
+                    .text_size(theme::st(11.5))
+                    .text_color(if is_custom {
+                        theme::ink_bright()
+                    } else {
+                        theme::ink_secondary()
+                    })
+                    .child(SharedString::from(label.to_string())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded(theme::s(6.0))
+                    .bg(theme::bg_rail())
+                    .border_1()
+                    .border_color(if is_custom {
+                        theme::accent()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("ps-{row_id}-dec-{seq}")))
+                            .w(theme::s(24.0))
+                            .h(theme::s(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .text_size(theme::st(12.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::ink_primary())
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                on_dec(w, cx);
+                            })
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .min_w(theme::s(52.0))
+                            .px(theme::s(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(11.0))
+                            .text_color(if is_custom {
+                                theme::accent_link()
+                            } else {
+                                theme::ink_bright()
+                            })
+                            .child(SharedString::from(value)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("ps-{row_id}-inc-{seq}")))
+                            .w(theme::s(24.0))
+                            .h(theme::s(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .text_size(theme::st(12.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::ink_primary())
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                on_inc(w, cx);
+                            })
+                            .child("+"),
+                    ),
+            )
+    };
+
+    let ws_close = ws_entity.clone();
+    let ws_close_l = ws_entity.clone();
+    let ws_close_r = ws_entity.clone();
+    let ws_reset = ws_entity.clone();
+    let ws_fdec = ws_entity.clone();
+    let ws_finc = ws_entity.clone();
+    let ws_ldec = ws_entity.clone();
+    let ws_linc = ws_entity.clone();
+    let ws_sdec = ws_entity.clone();
+    let ws_sinc = ws_entity.clone();
+
+    let font_presets: [(f32, &'static str); 7] = [
+        (8.0, "8"),
+        (9.0, "9"),
+        (10.0, "10"),
+        (11.0, "11"),
+        (12.0, "12"),
+        (13.0, "13"),
+        (14.0, "14"),
+    ];
+    let font_families: [(Option<&'static str>, &'static str); 5] = [
+        (None, "Global"),
+        (Some("SF Mono"), "SF Mono"),
+        (Some("JetBrains Mono"), "JetBrains"),
+        (Some("Cascadia Code"), "Cascadia"),
+        (Some("Fira Code"), "Fira Code"),
+    ];
+
+    let mut card = div()
+        .id(SharedString::from(format!("pane-settings-card-{seq}")))
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(card_w))
+        .max_h(px((vh - 16.0).max(200.0)))
+        .overflow_y_scroll()
+        .p(theme::s(12.0))
+        .rounded(theme::s(10.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_widget())
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(theme::s(9.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        // Header
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(6.0))
+                .pb(theme::s(6.0))
+                .border_b_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(6.0))
+                        .overflow_hidden()
+                        .child(icons::icon(pane_icon, 13.0, icon_color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(theme::st(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::ink_bright())
+                                .child(SharedString::from(title)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(4.0))
+                        .when(has_custom, |row| {
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!("ps-reset-all-{seq}")))
+                                    .px(theme::s(6.0))
+                                    .py(theme::s(2.0))
+                                    .rounded(theme::s(5.0))
+                                    .bg(theme::bg_list_active())
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .cursor_pointer()
+                                    .text_size(theme::st(10.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::accent_link())
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        ws_reset.update(cx, |ws, cx| {
+                                            ws.reset_pane_settings(slot, tab_id, cx);
+                                        });
+                                    })
+                                    .child("Reset"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ps-close-{seq}")))
+                                .w(theme::s(20.0))
+                                .h(theme::s(20.0))
+                                .rounded(theme::s(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    ws_close.update(cx, |ws, cx| {
+                                        ws.pane_settings_popover = None;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icons::icon(icons::CLOSE, 12.0, theme::ink_muted())),
+                        ),
+                ),
+        )
+        // Font Size stepper + presets
+        .child(stepper_row(
+            "font",
+            "Font Size",
+            format!("{eff_font:.1} pt"),
+            ov.font_size.is_some(),
+            Box::new(move |_, cx| {
+                ws_fdec.update(cx, |ws, cx| ws.adjust_pane_font_size(slot, tab_id, Some(-0.5), cx));
+            }),
+            Box::new(move |_, cx| {
+                ws_finc.update(cx, |ws, cx| ws.adjust_pane_font_size(slot, tab_id, Some(0.5), cx));
+            }),
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::s(3.0))
+                .children(font_presets.into_iter().map(|(pt, lbl)| {
+                    let w_p = ws_entity.clone();
+                    let active = (eff_font - pt).abs() < 0.05;
+                    chip_btn(
+                        format!("ps-pt-{lbl}-{seq}"),
+                        lbl,
+                        active,
+                        Box::new(move |_, cx| {
+                            w_p.update(cx, |ws, cx| {
+                                let g = if is_editor {
+                                    ws.settings.editor_font_size
+                                } else {
+                                    ws.settings.terminal_font_size
+                                };
+                                let val = if (pt - g).abs() < 0.05 { None } else { Some(pt) };
+                                ws.update_pane_settings(slot, tab_id, |o| o.font_size = val, cx);
+                            });
+                        }),
+                    )
+                })),
+        )
+        // Line Height stepper
+        .child(stepper_row(
+            "lh",
+            "Line Height",
+            format!("{eff_lh:.2}×"),
+            ov.line_height.is_some(),
+            Box::new(move |_, cx| {
+                ws_ldec.update(cx, |ws, cx| {
+                    let next = ((eff_lh - 0.05).clamp(lh_min, lh_max) * 20.0).round() / 20.0;
+                    let val = if (next - global_lh).abs() < 0.01 { None } else { Some(next) };
+                    ws.update_pane_settings(slot, tab_id, |o| o.line_height = val, cx);
+                });
+            }),
+            Box::new(move |_, cx| {
+                ws_linc.update(cx, |ws, cx| {
+                    let next = ((eff_lh + 0.05).clamp(lh_min, lh_max) * 20.0).round() / 20.0;
+                    let val = if (next - global_lh).abs() < 0.01 { None } else { Some(next) };
+                    ws.update_pane_settings(slot, tab_id, |o| o.line_height = val, cx);
+                });
+            }),
+        ))
+        // Font Family chips
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::s(4.0))
+                .child(
+                    div()
+                        .text_size(theme::st(11.0))
+                        .text_color(if ov.font_family.is_some() {
+                            theme::ink_bright()
+                        } else {
+                            theme::ink_secondary()
+                        })
+                        .child("Font Family"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(theme::s(4.0))
+                        .children(font_families.into_iter().map(|(fam, lbl)| {
+                            let w_f = ws_entity.clone();
+                            let active = ov.font_family.as_deref() == fam;
+                            chip_btn(
+                                format!("ps-fam-{lbl}-{seq}"),
+                                lbl,
+                                active,
+                                Box::new(move |_, cx| {
+                                    w_f.update(cx, |ws, cx| {
+                                        ws.update_pane_settings(
+                                            slot,
+                                            tab_id,
+                                            |o| o.font_family = fam.map(str::to_string),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                        })),
+                ),
+        )
+        // Scroll Speed stepper
+        .child(stepper_row(
+            "scroll",
+            "Scroll Speed",
+            format!("{eff_scroll:.2}×"),
+            ov.scroll_speed.is_some(),
+            Box::new(move |_, cx| {
+                ws_sdec.update(cx, |ws, cx| {
+                    let next = ((eff_scroll - 0.25).clamp(0.25, 3.0) * 4.0).round() / 4.0;
+                    let val = if (next - global_scroll).abs() < 0.01 { None } else { Some(next) };
+                    ws.update_pane_settings(slot, tab_id, |o| o.scroll_speed = val, cx);
+                });
+            }),
+            Box::new(move |_, cx| {
+                ws_sinc.update(cx, |ws, cx| {
+                    let next = ((eff_scroll + 0.25).clamp(0.25, 3.0) * 4.0).round() / 4.0;
+                    let val = if (next - global_scroll).abs() < 0.01 { None } else { Some(next) };
+                    ws.update_pane_settings(slot, tab_id, |o| o.scroll_speed = val, cx);
+                });
+            }),
+        ));
+
+    if !is_editor {
+        let ws_tdec = ws_entity.clone();
+        let ws_tinc = ws_entity.clone();
+        let global_tui = ws.settings.tui_wheel_sensitivity;
+        let cursors: [(Option<&'static str>, &'static str); 5] = [
+            (None, "Global"),
+            (Some("auto"), "Auto"),
+            (Some("block"), "Block"),
+            (Some("beam"), "Beam"),
+            (Some("underline"), "Line"),
+        ];
+        let tri_opts: [(Option<bool>, &'static str); 3] = [
+            (None, "Global"),
+            (Some(true), "On"),
+            (Some(false), "Off"),
+        ];
+        card = card
+            .child(stepper_row(
+                "tui",
+                "TUI Wheel",
+                format!("{eff_tui:.2}×"),
+                ov.tui_wheel_sensitivity.is_some(),
+                Box::new(move |_, cx| {
+                    ws_tdec.update(cx, |ws, cx| {
+                        let next = ((eff_tui - 0.25).clamp(0.25, 3.0) * 4.0).round() / 4.0;
+                        let val = if (next - global_tui).abs() < 0.01 { None } else { Some(next) };
+                        ws.update_pane_settings(slot, tab_id, |o| o.tui_wheel_sensitivity = val, cx);
+                    });
+                }),
+                Box::new(move |_, cx| {
+                    ws_tinc.update(cx, |ws, cx| {
+                        let next = ((eff_tui + 0.25).clamp(0.25, 3.0) * 4.0).round() / 4.0;
+                        let val = if (next - global_tui).abs() < 0.01 { None } else { Some(next) };
+                        ws.update_pane_settings(slot, tab_id, |o| o.tui_wheel_sensitivity = val, cx);
+                    });
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(4.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(11.0))
+                            .text_color(if ov.cursor_shape.is_some() {
+                                theme::ink_bright()
+                            } else {
+                                theme::ink_secondary()
+                            })
+                            .child("Cursor"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(theme::s(4.0))
+                            .children(cursors.into_iter().map(|(cur, lbl)| {
+                                let w_c = ws_entity.clone();
+                                let active = ov.cursor_shape.as_deref() == cur;
+                                chip_btn(
+                                    format!("ps-cur-{lbl}-{seq}"),
+                                    lbl,
+                                    active,
+                                    Box::new(move |_, cx| {
+                                        w_c.update(cx, |ws, cx| {
+                                            ws.update_pane_settings(
+                                                slot,
+                                                tab_id,
+                                                |o| o.cursor_shape = cur.map(str::to_string),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(6.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(11.0))
+                            .text_color(if ov.predictive_echo.is_some() {
+                                theme::ink_bright()
+                            } else {
+                                theme::ink_secondary()
+                            })
+                            .child("Predictive Echo"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(3.0))
+                            .children(tri_opts.into_iter().map(|(val, lbl)| {
+                                let w_p = ws_entity.clone();
+                                let active = ov.predictive_echo == val;
+                                chip_btn(
+                                    format!("ps-pe-{lbl}-{seq}"),
+                                    lbl,
+                                    active,
+                                    Box::new(move |_, cx| {
+                                        w_p.update(cx, |ws, cx| {
+                                            ws.update_pane_settings(
+                                                slot,
+                                                tab_id,
+                                                |o| o.predictive_echo = val,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(6.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(11.0))
+                            .text_color(if ov.copy_on_select.is_some() {
+                                theme::ink_bright()
+                            } else {
+                                theme::ink_secondary()
+                            })
+                            .child("Copy on Select"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(3.0))
+                            .children(tri_opts.into_iter().map(|(val, lbl)| {
+                                let w_c = ws_entity.clone();
+                                let active = ov.copy_on_select == val;
+                                chip_btn(
+                                    format!("ps-cs-{lbl}-{seq}"),
+                                    lbl,
+                                    active,
+                                    Box::new(move |_, cx| {
+                                        w_c.update(cx, |ws, cx| {
+                                            ws.update_pane_settings(
+                                                slot,
+                                                tab_id,
+                                                |o| o.copy_on_select = val,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                            })),
+                    ),
+            );
+    } else {
+        let tab_sizes: [(Option<usize>, &'static str); 4] = [
+            (None, "Global"),
+            (Some(2), "2"),
+            (Some(4), "4"),
+            (Some(8), "8"),
+        ];
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(6.0))
+                .child(
+                    div()
+                        .text_size(theme::st(11.0))
+                        .text_color(if ov.tab_size.is_some() {
+                            theme::ink_bright()
+                        } else {
+                            theme::ink_secondary()
+                        })
+                        .child("Tab Size"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(3.0))
+                        .children(tab_sizes.into_iter().map(|(val, lbl)| {
+                            let w_t = ws_entity.clone();
+                            let active = ov.tab_size == val;
+                            chip_btn(
+                                format!("ps-ts-{lbl}-{seq}"),
+                                lbl,
+                                active,
+                                Box::new(move |_, cx| {
+                                    w_t.update(cx, |ws, cx| {
+                                        ws.update_pane_settings(
+                                            slot,
+                                            tab_id,
+                                            |o| o.tab_size = val,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                        })),
+                ),
+        );
+        if let Some(ed_ent) = editor_ent {
+            let e_on = ed_ent.clone();
+            let e_off = ed_ent;
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(6.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(11.0))
+                            .text_color(theme::ink_secondary())
+                            .child("Follow Edits"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(3.0))
+                            .child(chip_btn(
+                                format!("ps-fe-on-{seq}"),
+                                "On",
+                                editor_follow,
+                                Box::new(move |_, cx| {
+                                    e_on.update(cx, |e, cx| {
+                                        e.follow_edits = true;
+                                        cx.notify();
+                                    });
+                                }),
+                            ))
+                            .child(chip_btn(
+                                format!("ps-fe-off-{seq}"),
+                                "Off",
+                                !editor_follow,
+                                Box::new(move |_, cx| {
+                                    e_off.update(cx, |e, cx| {
+                                        e.follow_edits = false;
+                                        cx.notify();
+                                    });
+                                }),
+                            )),
+                    ),
+            );
+        }
+    }
+
+    card = card.child(
+        div()
+            .pt(theme::s(5.0))
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .font_family(theme::mono_font_family())
+            .text_size(theme::st(10.0))
+            .text_color(theme::ink_muted())
+            .child("Scoped to this pane only · Ctrl+Wheel to zoom"),
+    );
+
+    let animated_card: AnyElement = if reduced_motion {
+        card.into_any_element()
+    } else {
+        card.with_animation(
+            SharedString::from(format!("pane-settings-pop-{seq}")),
+            Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_quart),
+            |el, d| el.opacity(0.2 + 0.8 * d),
+        )
+        .into_any_element()
+    };
+
+    Some(
+        div()
+            .id(SharedString::from(format!("pane-settings-backdrop-{seq}")))
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                ws_close_l.update(cx, |ws, cx| {
+                    ws.pane_settings_popover = None;
+                    cx.notify();
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                cx.stop_propagation();
+                ws_close_r.update(cx, |ws, cx| {
+                    ws.pane_settings_popover = None;
+                    cx.notify();
+                });
+            })
+            .child(animated_card)
+            .into_any_element(),
+    )
 }
 
 fn format_code_window_title(active_file: Option<&str>) -> String {
@@ -16212,15 +19966,26 @@ impl CodeWindow {
     ) {
         let ks = &event.keystroke;
         let mods = ks.modifiers;
-        let (has_cm, has_confirm) = {
+        let (has_cm, has_ps, has_confirm) = {
             let ws_r = self.ws.read(cx);
             (
                 ws_r.context_menu.open,
+                ws_r.pane_settings_popover
+                    .as_ref()
+                    .is_some_and(|p| p.window == window.window_handle()),
                 ws_r.confirm_modal.is_some()
                     && ws_r.confirm_modal_window == Some(window.window_handle()),
             )
         };
         if !mods.control && !mods.alt && !mods.platform && ks.key.eq_ignore_ascii_case("escape") {
+            if has_ps {
+                cx.stop_propagation();
+                self.ws.update(cx, |ws, cx| {
+                    ws.pane_settings_popover = None;
+                    cx.notify();
+                });
+                return;
+            }
             if has_cm {
                 cx.stop_propagation();
                 self.ws.update(cx, |ws, cx| {
@@ -16270,7 +20035,7 @@ impl CodeWindow {
             }
             return;
         }
-        if has_cm || has_confirm {
+        if has_cm || has_ps || has_confirm {
             return;
         }
         if let Some(tab_cmd) = crate::terminal::emulator::match_tab_hotkey(
@@ -17169,6 +20934,8 @@ impl Render for CodeWindow {
             )
         };
 
+        let pane_settings_el = render_pane_settings_popover(self.ws.clone(), window, cx);
+
         div()
             .id("code-window-root")
             .track_focus(&self.focus_handle)
@@ -17195,6 +20962,7 @@ impl Render for CodeWindow {
             .when(!cfg!(target_os = "macos"), |col| col.child(cw_status_bar))
             .when_some(confirm_modal_el, |root, m| root.child(m))
             .when_some(toast_el, |root, t| root.child(t))
+            .when_some(pane_settings_el, |root, p| root.child(p))
             .when_some(context_menu_el, |root, cm| root.child(cm))
     }
 }
@@ -18492,25 +22260,33 @@ mod tests {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    struct MockTab(&'static str, Option<u64>);
+    struct MockTab(u64, &'static str, Option<u64>);
     impl SplitSlot for MockTab {
+        fn tab_id(&self) -> u64 {
+            self.0
+        }
         fn split_id(&self) -> Option<u64> {
-            self.1
+            self.2
         }
         fn set_split_id(&mut self, id: Option<u64>) {
-            self.1 = id;
+            self.2 = id;
         }
     }
 
     #[test]
     fn chrome_split_view_pair_reverse_separate_and_orphan_cleanup() {
-        let mut tabs = vec![MockTab("a", None), MockTab("b", None), MockTab("c", None)];
+        let mut tabs = vec![
+            MockTab(1, "a", None),
+            MockTab(2, "b", None),
+            MockTab(3, "c", None),
+        ];
         let mut active = Some(0);
         let mut splits = HashMap::new();
         let mut next_id = 1u64;
+        let mut next_bid = 1u64;
 
         // Pair "a" (0) with "c" (2) on Right -> [a(1), c(1), b(None)], focus on c (1).
-        let sid = pair_tabs_in(
+        let sid = add_to_split_in(
             &mut tabs,
             &mut active,
             &mut splits,
@@ -18520,26 +22296,41 @@ mod tests {
             SplitOrientation::Horizontal,
             0.5,
             &mut next_id,
+            &mut next_bid,
         )
         .expect("paired");
-        assert_eq!(tabs, vec![MockTab("a", Some(sid)), MockTab("c", Some(sid)), MockTab("b", None)]);
+        assert_eq!(
+            tabs,
+            vec![
+                MockTab(1, "a", Some(sid)),
+                MockTab(3, "c", Some(sid)),
+                MockTab(2, "b", None),
+            ]
+        );
         assert_eq!(active, Some(1));
-        assert_eq!(split_indices_in(&tabs, sid), Some((0, 1)));
+        assert_eq!(split_indices_in(&tabs, &splits, sid), vec![0, 1]);
 
         // Reverse views swaps positions and keeps focus on "c" (now index 0).
-        assert!(reverse_split_in(&mut tabs, &mut active, sid));
-        assert_eq!(tabs, vec![MockTab("c", Some(sid)), MockTab("a", Some(sid)), MockTab("b", None)]);
+        assert!(reverse_split_in(&mut tabs, &mut active, &mut splits, sid, None));
+        assert_eq!(
+            tabs,
+            vec![
+                MockTab(3, "c", Some(sid)),
+                MockTab(1, "a", Some(sid)),
+                MockTab(2, "b", None),
+            ]
+        );
         assert_eq!(active, Some(0));
 
         // Closing "c" auto-unsplits "a".
         tabs.remove(0);
         adjust_active_on_close(&mut active, 0, tabs.len());
-        cleanup_orphan_splits_in(&mut tabs, &mut splits);
-        assert_eq!(tabs, vec![MockTab("a", None), MockTab("b", None)]);
+        cleanup_orphan_splits_in(&mut tabs, &mut active, &mut splits);
+        assert_eq!(tabs, vec![MockTab(1, "a", None), MockTab(2, "b", None)]);
         assert!(splits.is_empty());
 
         // Pair "b" on Left of "a" stacked -> [b(2), a(2)], then separate keeps both tabs open.
-        let sid2 = pair_tabs_in(
+        let sid2 = add_to_split_in(
             &mut tabs,
             &mut active,
             &mut splits,
@@ -18549,13 +22340,150 @@ mod tests {
             SplitOrientation::Vertical,
             0.6,
             &mut next_id,
+            &mut next_bid,
         )
         .expect("paired stacked");
-        assert_eq!(tabs, vec![MockTab("b", Some(sid2)), MockTab("a", Some(sid2))]);
-        assert_eq!(splits[&sid2].orientation, SplitOrientation::Vertical);
+        assert_eq!(
+            tabs,
+            vec![MockTab(2, "b", Some(sid2)), MockTab(1, "a", Some(sid2))]
+        );
+        assert_eq!(splits[&sid2].root.root_orientation(), SplitOrientation::Vertical);
         assert!(separate_split_in(&mut tabs, &mut splits, sid2));
-        assert_eq!(tabs, vec![MockTab("b", None), MockTab("a", None)]);
+        assert_eq!(tabs, vec![MockTab(2, "b", None), MockTab(1, "a", None)]);
         assert!(splits.is_empty());
+    }
+
+    #[test]
+    fn split_tree_four_panes_drag_swap_move_detach_and_quad_grid() {
+        let mut tabs = vec![
+            MockTab(10, "a", None),
+            MockTab(20, "b", None),
+            MockTab(30, "c", None),
+            MockTab(40, "d", None),
+            MockTab(50, "e", None),
+        ];
+        let mut active = Some(0);
+        let mut splits = HashMap::new();
+        let mut next_sid = 1u64;
+        let mut next_bid = 1u64;
+
+        // 1 -> 2 panes: [a | b]
+        let sid = add_to_split_in(
+            &mut tabs,
+            &mut active,
+            &mut splits,
+            0,
+            1,
+            SplitSide::Second,
+            SplitOrientation::Horizontal,
+            0.5,
+            &mut next_sid,
+            &mut next_bid,
+        )
+        .expect("2-pane");
+        assert_eq!(splits[&sid].leaf_count(), 2);
+
+        // 2 -> 3 panes: split "b" (idx 1) Down with "c" (idx 2) -> [a | [b / c]]
+        let sid3 = add_to_split_in(
+            &mut tabs,
+            &mut active,
+            &mut splits,
+            1,
+            2,
+            SplitSide::Second,
+            SplitOrientation::Vertical,
+            0.5,
+            &mut next_sid,
+            &mut next_bid,
+        )
+        .expect("3-pane");
+        assert_eq!(sid3, sid);
+        assert_eq!(splits[&sid].leaf_count(), 3);
+        assert_eq!(splits[&sid].leaf_ids(), vec![10, 20, 30]);
+
+        // 3 -> 4 panes: split "a" (idx 0) Down with "d" (idx 3) -> [[a / d] | [b / c]]
+        let sid4 = add_to_split_in(
+            &mut tabs,
+            &mut active,
+            &mut splits,
+            0,
+            3,
+            SplitSide::Second,
+            SplitOrientation::Vertical,
+            0.5,
+            &mut next_sid,
+            &mut next_bid,
+        )
+        .expect("4-pane");
+        assert_eq!(sid4, sid);
+        assert_eq!(splits[&sid].leaf_count(), 4);
+        assert_eq!(splits[&sid].leaf_ids(), vec![10, 40, 20, 30]);
+        assert_eq!(split_indices_in(&tabs, &splits, sid), vec![0, 1, 2, 3]);
+
+        // Swap "a" (0) and "c" (3) via drag-to-center: preserves 4-pane tree!
+        assert!(swap_in_split_in(&mut tabs, &mut active, &mut splits, 0, 3));
+        assert_eq!(splits[&sid].leaf_ids(), vec![30, 40, 20, 10]);
+
+        // Dragging 5th tab "e" (idx 4) onto pane 0 when already at max 4 replaces pane 0 cleanly!
+        let sid_rep = add_to_split_in(
+            &mut tabs,
+            &mut active,
+            &mut splits,
+            0,
+            4,
+            SplitSide::Second,
+            SplitOrientation::Horizontal,
+            0.5,
+            &mut next_sid,
+            &mut next_bid,
+        )
+        .expect("replace when full");
+        assert_eq!(sid_rep, sid);
+        assert_eq!(splits[&sid].leaf_count(), 4);
+        assert_eq!(splits[&sid].leaf_ids(), vec![50, 40, 20, 10]);
+        // Replaced tab "c" (id 30) is still open as a normal unsplit tab!
+        assert_eq!(tabs.iter().find(|t| t.0 == 30).unwrap().2, None);
+
+        // Detach 1 pane ("e", id 50) -> remaining 3 panes stay split!
+        let idx_e = tabs.iter().position(|t| t.0 == 50).unwrap();
+        assert!(detach_tab_from_split_in(&mut tabs, &mut active, &mut splits, idx_e));
+        assert_eq!(splits[&sid].leaf_count(), 3);
+        assert_eq!(splits[&sid].leaf_ids(), vec![40, 20, 10]);
+
+        // Move leaf inside the same 3-pane split (re-split "a" onto Top of "d").
+        let idx_d = tabs.iter().position(|t| t.0 == 40).unwrap();
+        let idx_a = tabs.iter().position(|t| t.0 == 10).unwrap();
+        assert_eq!(
+            add_to_split_in(
+                &mut tabs,
+                &mut active,
+                &mut splits,
+                idx_d,
+                idx_a,
+                SplitSide::First,
+                SplitOrientation::Vertical,
+                0.5,
+                &mut next_sid,
+                &mut next_bid,
+            ),
+            Some(sid)
+        );
+        assert_eq!(splits[&sid].leaf_count(), 3);
+        assert_eq!(splits[&sid].leaf_ids(), vec![10, 40, 20]);
+
+        // Arrange 2x2 quad grid from 4 tab IDs.
+        let qsid = arrange_quad_in(
+            &mut tabs,
+            &mut active,
+            &mut splits,
+            &[10, 20, 30, 40],
+            &mut next_sid,
+            &mut next_bid,
+        )
+        .expect("quad");
+        assert_eq!(splits[&qsid].leaf_count(), 4);
+        assert_eq!(splits[&qsid].leaf_ids(), vec![10, 20, 30, 40]);
+        assert_eq!(splits[&qsid].root.root_orientation(), SplitOrientation::Vertical);
     }
 
     #[test]

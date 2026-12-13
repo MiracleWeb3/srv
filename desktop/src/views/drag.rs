@@ -54,7 +54,11 @@ pub struct DragFile {
 pub enum DragSplitter {
     Sidebar,
     CenterSplit,
-    ChromeSplit(usize),
+    ChromeSplit {
+        slot: usize,
+        split_id: u64,
+        branch_id: u64,
+    },
     Composer,
 }
 
