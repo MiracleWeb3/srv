@@ -18960,7 +18960,7 @@ impl Render for Workspace {
         let _ = view_seq;
         let animated_main = main_stage_dock.into_any_element();
 
-        let pane_settings_el = render_pane_settings_popover(ws_entity.clone(), window, cx);
+        let pane_settings_el = render_pane_settings_popover(self, ws_entity.clone(), window, cx);
         let workbench_body = {
             let row = div()
                 .flex_1()
@@ -19060,11 +19060,11 @@ impl Render for Workspace {
 }
 
 fn render_pane_settings_popover(
+    ws: &Workspace,
     ws_entity: Entity<Workspace>,
     window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
-    let ws = ws_entity.read(cx);
     let pop = ws.pane_settings_popover.as_ref()?;
     if pop.window != window.window_handle() {
         return None;
@@ -20934,7 +20934,8 @@ impl Render for CodeWindow {
             )
         };
 
-        let pane_settings_el = render_pane_settings_popover(self.ws.clone(), window, cx);
+        let pane_settings_el =
+            render_pane_settings_popover(self.ws.read(cx), self.ws.clone(), window, cx);
 
         div()
             .id("code-window-root")
