@@ -137,6 +137,11 @@ pub fn icon(path: &'static str, size_px: f32, color: Rgba) -> Svg {
         .text_color(color)
 }
 
+pub fn icon_rotated(path: &'static str, size_px: f32, color: Rgba, angle_rad: f32) -> Svg {
+    icon(path, size_px, color)
+        .with_transformation(gpui::Transformation::rotate(gpui::radians(angle_rad)))
+}
+
 pub fn agent_icon(agent_id: &str) -> &'static str {
     let k = agent_id.trim().to_ascii_lowercase();
     if k.contains("claude") {

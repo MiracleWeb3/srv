@@ -115,6 +115,7 @@ pub struct SidebarProps<'a> {
     pub session_hover: &'a theme::HoverCrossfade<String>,
     pub file_hover: &'a theme::HoverCrossfade<String>,
     pub server_accents: &'a HashMap<String, String>,
+    pub session_activity: &'a HashMap<String, ([f32; 3], f32)>,
 }
 
 pub fn sort_sessions_by_order(list: &mut [SessionInfo], order: &[String]) {
@@ -391,6 +392,14 @@ pub fn render_sidebar(
                                         .items_center()
                                         .justify_between()
                                         .gap(theme::s(6.0))
+                                        .when(is_active && !theme::reduced_motion(), |el| {
+                                            el.child(crate::motion::render_cursor_glint(
+                                                0.32,
+                                                0.0,
+                                                theme::accent_link(),
+                                                theme::s(6.0),
+                                            ))
+                                        })
                                         .when_some(srv_hov_bg, |el, b| el.child(b))
                                         .on_click(move |_, w, cx| {
                                             cx.stop_propagation();
@@ -534,6 +543,7 @@ pub fn render_sidebar(
                                         is_split,
                                         8.0,
                                         props.session_hover,
+                                        props.session_activity.get(&s.id).copied(),
                                         on_action.clone(),
                                     )
                                 }))
@@ -645,6 +655,7 @@ pub fn render_sidebar(
                                                     is_split,
                                                     16.0,
                                                     props.session_hover,
+                                                    props.session_activity.get(&s.id).copied(),
                                                     on_action.clone(),
                                                 )
                                             }))
@@ -1276,12 +1287,9 @@ fn render_tree_row(
                         |el, d| el.opacity(d),
                     )
                 } else {
-                    icons::icon(
-                        if row.is_expanded {
-                            icons::CHEVRON_DOWN
-                        } else {
-                            icons::CHEVRON_RIGHT
-                        },
+                    rotated_chevron(
+                        SharedString::from(format!("ft-chev-{idx}-{}", row.is_expanded)),
+                        row.is_expanded,
                         12.5,
                         if is_selected {
                             theme::ink_bright()
@@ -1289,7 +1297,6 @@ fn render_tree_row(
                             theme::ink_muted()
                         },
                     )
-                    .into_any_element()
                 })
         } else {
             div().w(theme::s(15.0)).flex_shrink_0()
@@ -1511,12 +1518,9 @@ fn section_header(
                 .items_center()
                 .gap(theme::s(4.0))
                 .overflow_hidden()
-                .child(icons::icon(
-                    if expanded {
-                        icons::CHEVRON_DOWN
-                    } else {
-                        icons::CHEVRON_RIGHT
-                    },
+                .child(rotated_chevron(
+                    SharedString::from(format!("sec-chev-{}-{expanded}", section.key())),
+                    expanded,
                     11.5,
                     theme::ink_muted(),
                 ))
@@ -1595,6 +1599,30 @@ fn sidebar_mini_btn(
         ))
 }
 
+fn rotated_chevron(
+    id: SharedString,
+    expanded: bool,
+    size_px: f32,
+    color: gpui::Rgba,
+) -> AnyElement {
+    let (from, to) = if expanded {
+        (0.0, std::f32::consts::FRAC_PI_2)
+    } else {
+        (std::f32::consts::FRAC_PI_2, 0.0)
+    };
+    ui::maybe_animate(
+        icons::icon_rotated(icons::CHEVRON_RIGHT, size_px, color, to),
+        id,
+        Animation::new(Duration::from_millis(140)).with_easing(theme::ease_apple_spring),
+        move |el, delta| {
+            el.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                from + (to - from) * delta,
+            )))
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_session_row(
     server_host: &str,
     s: &SessionInfo,
@@ -1602,6 +1630,7 @@ fn render_session_row(
     is_split_partner: bool,
     pad_left: f32,
     session_hover: &theme::HoverCrossfade<String>,
+    activity: Option<([f32; 3], f32)>,
     on_action: impl Fn(SidebarAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> impl IntoElement {
     let dot = if s.exited {
@@ -1675,6 +1704,14 @@ fn render_session_row(
         .flex()
         .items_center()
         .gap(theme::s(6.0))
+        .when(is_active && !theme::reduced_motion(), |el| {
+            el.child(crate::motion::render_cursor_glint(
+                0.32,
+                0.0,
+                theme::accent_link(),
+                theme::s(6.0),
+            ))
+        })
         .when_some(row_hov_backdrop, |el, b| el.child(b))
         .drag_over::<DragSession>(|s, _, _, _| {
             s.border_t_2()
@@ -1795,8 +1832,22 @@ fn render_session_row(
                         .child(SharedString::from(sub)),
                 ),
         )
+        .when_some(
+            (!s.exited && !s.waiting && hover_entering.is_none() && !theme::reduced_motion())
+                .then(|| activity.filter(|&(_, energy)| energy > 0.04))
+                .flatten(),
+            |row_el, (bars, energy)| {
+                row_el.child(crate::motion::render_activity_bars(
+                    bars,
+                    energy,
+                    theme::s(13.0),
+                    theme::s(11.0),
+                    theme::agent_semantic_colors(&s.agent).1,
+                ))
+            },
+        )
         .when(!s.exited && s.waiting && hover_entering.is_none(), |row_el| {
-            row_el.child(
+            row_el.child(ui::maybe_animate(
                 div()
                     .flex_shrink_0()
                     .px(theme::s(5.0))
@@ -1810,7 +1861,12 @@ fn render_session_row(
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::waiting())
                     .child("WAIT"),
-            )
+                SharedString::from(format!("srow-wait-{}", s.id)),
+                Animation::new(Duration::from_millis(1600))
+                    .repeat()
+                    .with_easing(gpui::pulsating_between(0.72, 1.0)),
+                |el, d| el.opacity(d),
+            ))
         })
         .when_some(hover_entering, |row_el, seq| {
             row_el.child(ui::maybe_animate(

@@ -188,6 +188,8 @@ pub struct DesktopSettings {
     pub arcade_lang: String,
     #[serde(default = "default_arcade_theme")]
     pub arcade_theme: String,
+    #[serde(default = "default_true")]
+    pub smooth_cursor: bool,
     #[serde(default)]
     pub reduced_motion: bool,
     #[serde(default = "default_adaptive_chrome")]
@@ -370,6 +372,7 @@ impl Default for DesktopSettings {
             custom_release_url: String::new(),
             arcade_lang: default_arcade_lang(),
             arcade_theme: default_arcade_theme(),
+            smooth_cursor: true,
             reduced_motion: false,
             adaptive_chrome: default_adaptive_chrome(),
             server_accents: HashMap::new(),

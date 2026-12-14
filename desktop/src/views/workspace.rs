@@ -18,6 +18,7 @@ use crate::client::{
 };
 use crate::config::{self, Config, Server};
 use crate::icons;
+use crate::motion;
 use crate::notifications::{self, NotificationKind, SessionNotification, SessionNotifier};
 use crate::settings::{self, DesktopSettings};
 use crate::terminal::{
@@ -1604,6 +1605,18 @@ pub struct Workspace {
     last_ambient_seed: Option<Option<u32>>,
     ambient_animating: bool,
     ambient_debounce_seq: u64,
+    sidebar_spring: motion::Spring,
+    composer_spring: motion::Spring,
+    chameleon_wash: motion::Spring,
+    island_spring: motion::Spring,
+    island_dismissed_sid: Option<String>,
+    cpu_history: HashMap<String, motion::SparklineHistory>,
+    ram_history: HashMap<String, motion::SparklineHistory>,
+    transfer_speed_history: motion::SparklineHistory,
+    split_ratio_anim: Option<(usize, u64, Vec<(u64, f32)>, motion::Spring)>,
+    hub_glint_card: Option<(usize, f32)>,
+    motion_ticking: bool,
+    last_motion_tick: std::time::Instant,
     _appearance_sub: Subscription,
     _activation_sub: Subscription,
     _focus_lost_sub: Subscription,
@@ -1989,6 +2002,18 @@ impl Workspace {
             last_ambient_seed: None,
             ambient_animating: false,
             ambient_debounce_seq: 0,
+            sidebar_spring: motion::Spring::snappy(1.0),
+            composer_spring: motion::Spring::snappy(0.0),
+            chameleon_wash: motion::Spring::silky(1.0),
+            island_spring: motion::Spring::bouncy(0.0),
+            island_dismissed_sid: None,
+            cpu_history: HashMap::new(),
+            ram_history: HashMap::new(),
+            transfer_speed_history: motion::SparklineHistory::new(24, 1024.0),
+            split_ratio_anim: None,
+            hub_glint_card: None,
+            motion_ticking: false,
+            last_motion_tick: std::time::Instant::now(),
             _appearance_sub,
             _activation_sub,
             _focus_lost_sub,
@@ -2014,6 +2039,9 @@ impl Workspace {
                         item.bytes_done = upd.bytes_done;
                         item.bytes_total = upd.bytes_total;
                         item.speed_bps = upd.speed_bps;
+                        if upd.state == TransferState::Running && upd.speed_bps > 0.0 {
+                            ws.transfer_speed_history.push(upd.speed_bps as f32);
+                        }
                         if item.state != TransferState::Done && upd.state == TransferState::Done {
                             if item.direction == TransferDir::Upload {
                                 let parent = item
@@ -2602,6 +2630,7 @@ impl Workspace {
                         ws.probe_agents_if_needed(&cat_host, cx);
                     }
                     if let Some(st) = stats {
+                        ws.record_telemetry_sample(&cat_host, &st);
                         ws.stats_by_server.insert(cat_host.clone(), st);
                     }
                     cx.notify();
@@ -2766,7 +2795,7 @@ impl Workspace {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         self.rt.spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(12));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6));
             interval.tick().await;
             loop {
                 interval.tick().await;
@@ -2783,6 +2812,7 @@ impl Workspace {
             while let Some((host, st)) = rx.recv().await {
                 let alive = this.update(cx, |ws, cx| {
                     let is_active = ws.active_server == host;
+                    ws.record_telemetry_sample(&host, &st);
                     ws.stats_by_server.insert(host, st);
                     if is_active {
                         cx.notify();
@@ -4186,10 +4216,30 @@ impl Workspace {
     }
 
     fn equalize_chrome_split(&mut self, slot: usize, split_id: u64, cx: &mut Context<Self>) {
-        if slot < 2 && self.groups[slot].equalize_split(split_id) {
-            self.settings.split_ratio = 0.50;
-            self.persist_layout();
-            cx.notify();
+        if slot >= 2 {
+            return;
+        }
+        let instant = self.settings.reduced_motion || theme::reduced_motion();
+        if instant {
+            if self.groups[slot].equalize_split(split_id) {
+                self.settings.split_ratio = 0.50;
+                self.persist_layout();
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(layout) = self.groups[slot].splits.get(&split_id) {
+            let mut starts: Vec<(u64, f32)> = Vec::new();
+            collect_branch_ratios(&layout.root, &mut starts);
+            if starts.iter().any(|(_, r)| (*r - 0.50).abs() > 0.005) {
+                let mut sp = motion::Spring::snappy(0.0);
+                sp.set_target(1.0, false);
+                self.split_ratio_anim = Some((slot, split_id, starts, sp));
+                self.settings.split_ratio = 0.50;
+                self.persist_layout();
+                self.ensure_workspace_motion_ticker(cx);
+                cx.notify();
+            }
         }
     }
 
@@ -4208,13 +4258,32 @@ impl Workspace {
         branch_id: u64,
         cx: &mut Context<Self>,
     ) {
-        if slot < 2 {
+        if slot >= 2 {
+            return;
+        }
+        let instant = self.settings.reduced_motion || theme::reduced_motion();
+        if instant {
             if let Some(layout) = self.groups[slot].splits.get_mut(&split_id) {
                 if layout.root.set_branch_ratio(branch_id, 0.50) {
                     self.settings.split_ratio = 0.50;
                     self.persist_layout();
                     cx.notify();
                 }
+            }
+            return;
+        }
+        if let Some(layout) = self.groups[slot].splits.get(&split_id) {
+            let mut starts: Vec<(u64, f32)> = Vec::new();
+            collect_branch_ratios(&layout.root, &mut starts);
+            starts.retain(|(id, r)| *id == branch_id && (*r - 0.50).abs() > 0.005);
+            if !starts.is_empty() {
+                let mut sp = motion::Spring::snappy(0.0);
+                sp.set_target(1.0, false);
+                self.split_ratio_anim = Some((slot, split_id, starts, sp));
+                self.settings.split_ratio = 0.50;
+                self.persist_layout();
+                self.ensure_workspace_motion_ticker(cx);
+                cx.notify();
             }
         }
     }
@@ -5400,6 +5469,126 @@ impl Workspace {
         None
     }
 
+    fn record_telemetry_sample(&mut self, host: &str, st: &SystemStats) {
+        let cores = st.cpu_cores.max(1) as f32;
+        let cpu_pct = ((st.load1 as f32 / cores) * 100.0).clamp(0.0, 100.0);
+        let ram_pct = if st.mem_total_mb > 0 {
+            ((st.mem_used_mb as f32 / st.mem_total_mb as f32) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let cpu_h = self
+            .cpu_history
+            .entry(host.to_string())
+            .or_insert_with(|| motion::SparklineHistory::new(30, 100.0));
+        if cpu_h.is_empty() {
+            for k in 0..6 {
+                let jitter = ((k as f32 * 1.7).sin() * 2.5).clamp(-4.0, 4.0);
+                cpu_h.push((cpu_pct + jitter).clamp(2.0, 100.0));
+            }
+        }
+        cpu_h.push(cpu_pct);
+
+        let ram_h = self
+            .ram_history
+            .entry(host.to_string())
+            .or_insert_with(|| motion::SparklineHistory::new(30, 100.0));
+        if ram_h.is_empty() {
+            for k in 0..6 {
+                let jitter = ((k as f32 * 1.1).cos() * 1.2).clamp(-2.0, 2.0);
+                ram_h.push((ram_pct + jitter).clamp(2.0, 100.0));
+            }
+        }
+        ram_h.push(ram_pct);
+    }
+
+    /// Unified self-terminating 60Hz workspace motion driver (springs, Dynamic Island,
+    /// Chameleon wash, split equalize morph, closing context menu). Exits cleanly to 0% CPU once settled.
+    fn ensure_workspace_motion_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.motion_ticking {
+            return;
+        }
+        self.motion_ticking = true;
+        self.last_motion_tick = std::time::Instant::now();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |ws, cx| {
+                        let dt = ws.last_motion_tick.elapsed().as_secs_f32().clamp(0.001, 0.05);
+                        ws.last_motion_tick = std::time::Instant::now();
+                        let instant = ws.settings.reduced_motion || theme::reduced_motion();
+                        if instant {
+                            ws.sidebar_spring.snap(ws.sidebar_spring.target);
+                            ws.composer_spring.snap(ws.composer_spring.target);
+                            ws.chameleon_wash.snap(1.0);
+                            ws.island_spring.snap(ws.island_spring.target);
+                            if let Some((slot, sid, starts, _)) = ws.split_ratio_anim.take() {
+                                if let Some(layout) = ws.groups[slot].splits.get_mut(&sid) {
+                                    for (bid, _) in starts {
+                                        let _ = layout.root.set_branch_ratio(bid, 0.50);
+                                    }
+                                }
+                            }
+                            ws.context_menu.prune_closing();
+                            ws.motion_ticking = false;
+                            cx.notify();
+                            return false;
+                        }
+
+                        let mut active = false;
+                        active |= ws.sidebar_spring.step(dt);
+                        active |= ws.composer_spring.step(dt);
+                        active |= ws.chameleon_wash.step(dt);
+                        active |= ws.island_spring.step(dt);
+
+                        if let Some((slot, sid, ref starts, ref mut sp)) = ws.split_ratio_anim {
+                            let still = sp.step(dt);
+                            let t = sp.value.clamp(0.0, 1.0);
+                            if let Some(layout) = ws.groups[slot].splits.get_mut(&sid) {
+                                for &(bid, start_r) in starts {
+                                    let r = start_r + (0.50 - start_r) * t;
+                                    let _ = layout.root.set_branch_ratio(bid, r);
+                                }
+                            }
+                            if still {
+                                active = true;
+                            } else {
+                                ws.split_ratio_anim = None;
+                            }
+                        }
+
+                        ws.context_menu.prune_closing();
+                        if ws.context_menu.is_closing() {
+                            active = true;
+                        }
+
+                        if ws.groups.iter().any(|g| {
+                            g.tabs.iter().any(|t| {
+                                t.terminal_pane()
+                                    .is_some_and(|p| p.read(cx).activity_energy() > 0.04)
+                            })
+                        }) {
+                            active = true;
+                        }
+
+                        cx.notify();
+                        if !active {
+                            ws.motion_ticking = false;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn apply_ambient_seed(
         &mut self,
         seed: Option<u32>,
@@ -5408,6 +5597,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let animating = theme::set_ambient_target(seed, instant);
+        if animating
+            && seed.is_some()
+            && !instant
+            && !self.settings.reduced_motion
+            && !theme::reduced_motion()
+        {
+            self.chameleon_wash.snap(0.0);
+            self.chameleon_wash.set_target(1.0, false);
+            self.ensure_workspace_motion_ticker(cx);
+        } else {
+            self.chameleon_wash.snap(1.0);
+        }
         if !from_render {
             cx.refresh_windows();
         }
@@ -5709,6 +5910,9 @@ impl Workspace {
             }
             SettingsAction::ToggleCopyOnSelect => {
                 self.settings.copy_on_select = !self.settings.copy_on_select;
+            }
+            SettingsAction::ToggleSmoothCursor => {
+                self.settings.smooth_cursor = !self.settings.smooth_cursor;
             }
             SettingsAction::ToggleReducedMotion => {
                 self.settings.reduced_motion = !self.settings.reduced_motion;
@@ -6678,6 +6882,15 @@ impl Workspace {
             )
         });
         let visible_flag = pane.read(cx).visible_flag();
+        cx.observe(&pane, |ws, p, cx| {
+            if !ws.settings.reduced_motion
+                && !theme::reduced_motion()
+                && p.read(cx).activity_energy() > 0.04
+            {
+                ws.ensure_workspace_motion_ticker(cx);
+            }
+        })
+        .detach();
         let dir_for_hint = dir_for_files;
         let host_for_cbs = host.clone();
         let ws_ctx = cx.entity().clone();
@@ -12140,13 +12353,14 @@ impl Workspace {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette.open = !self.palette.open;
-        self.palette.selected = 0;
         if self.palette.open {
+            self.palette.open = false;
+            self.palette.selected = 0;
+            self.restore_focus(window, cx);
+        } else {
+            self.palette.open();
             self.palette.input.update(cx, |i, cx| i.clear(cx));
             self.palette.input.read(cx).focus_handle.focus(window);
-        } else {
-            self.restore_focus(window, cx);
         }
         cx.notify();
     }
@@ -12675,6 +12889,7 @@ impl Workspace {
 
         div()
             .id("ws-titlebar")
+            .relative()
             .h(theme::s(if cfg!(target_os = "macos") { 38.0 } else { 40.0 }))
             .pl(if is_macos_chrome {
                 px(78.0)
@@ -12689,6 +12904,12 @@ impl Workspace {
             .justify_between()
             .gap(theme::s(8.0))
             .overflow_hidden()
+            .when(
+                !self.settings.reduced_motion
+                    && !theme::reduced_motion()
+                    && self.chameleon_wash.value < 0.99,
+                |el| el.child(motion::render_chameleon_wash(self.chameleon_wash.value, theme::accent())),
+            )
             // Leading edge: sidebar toggle + subtle server status dot & title (aligned over sidebar)
             .child(
                 div()
@@ -14171,6 +14392,14 @@ impl Workspace {
                     .border_color(theme::border_strong())
                     .bg(theme::bg_rail())
                     .opacity(0.66)
+                    .when(!self.settings.reduced_motion && !theme::reduced_motion(), |el| {
+                        el.child(motion::render_cursor_glint(
+                            0.5,
+                            0.0,
+                            theme::accent_link(),
+                            theme::s(8.0),
+                        ))
+                    })
                     .drag_over::<DragTab>(|s, _, _, _| {
                         s.opacity(0.94)
                             .bg(theme::bg_list_active())
@@ -14273,7 +14502,12 @@ impl Workspace {
                         .right(relative(0.25))
                         .h(relative(0.24)),
                 };
-                z.into_any_element()
+                ui::maybe_animate(
+                    z,
+                    SharedString::from(format!("chrome-drop-in-{slot}-{tag}")),
+                    Animation::new(Duration::from_millis(130)).with_easing(theme::ease_apple_spring),
+                    |el, d| el.opacity(0.15 + 0.51 * d),
+                )
             })
             .collect()
     }
@@ -14347,6 +14581,17 @@ impl Workspace {
                     })
                     .bg(theme::bg_rail())
                     .opacity(if is_center { 0.42 } else { 0.58 })
+                    .when(
+                        !is_center && !self.settings.reduced_motion && !theme::reduced_motion(),
+                        |el| {
+                            el.child(motion::render_cursor_glint(
+                                0.5,
+                                0.0,
+                                theme::accent_link(),
+                                theme::s(6.0),
+                            ))
+                        },
+                    )
                     .drag_over::<DragTab>(|s, _, _, _| {
                         s.opacity(0.94)
                             .bg(theme::bg_list_active())
@@ -14456,7 +14701,13 @@ impl Workspace {
                         .left(relative(0.24))
                         .right(relative(0.24)),
                 };
-                z.into_any_element()
+                let target_op = if is_center { 0.42 } else { 0.58 };
+                ui::maybe_animate(
+                    z,
+                    SharedString::from(format!("pane-drop-in-{slot}-{tab_id}-{tag}")),
+                    Animation::new(Duration::from_millis(130)).with_easing(theme::ease_apple_spring),
+                    move |el, d| el.opacity(0.12 + (target_op - 0.12) * d),
+                )
             })
             .collect()
     }
@@ -14556,13 +14807,16 @@ impl Workspace {
         let tab = &self.groups[slot].tabs[tab_idx];
         let tab_id = tab.id;
         let ws_drag = cx.entity().clone();
-        let (pane_icon, icon_color, dot, title) = match &tab.kind {
+        let (pane_icon, icon_color, dot, title, pane_activity) = match &tab.kind {
             TabKind::Terminal {
                 session_id,
                 pane,
                 fallback_title,
                 ..
             } => {
+                let p = pane.read(cx);
+                let act_energy = p.activity_energy();
+                let act_bars = p.activity_bars();
                 let live = self
                     .sessions_by_server
                     .get(&tab.server_host)
@@ -14570,7 +14824,6 @@ impl Workspace {
                 let (exited, waiting, title, agent) = if let Some(s) = live {
                     (s.exited, s.waiting, s.display_title(), s.agent.clone())
                 } else {
-                    let p = pane.read(cx);
                     (
                         p.exited,
                         p.session.waiting,
@@ -14591,7 +14844,9 @@ impl Workspace {
                     theme::ready()
                 };
                 let (_, brand_fg) = theme::agent_semantic_colors(&agent);
-                (icons::agent_icon(&agent), brand_fg, dot, title)
+                let act = (!exited && !waiting && act_energy > 0.04)
+                    .then_some((act_bars, act_energy, brand_fg));
+                (icons::agent_icon(&agent), brand_fg, dot, title, act)
             }
             TabKind::Editor { pane, .. } => {
                 let ed = pane.read(cx);
@@ -14602,7 +14857,7 @@ impl Workspace {
                 } else {
                     theme::ready()
                 };
-                (ic, col, dot, name)
+                (ic, col, dot, name, None)
             }
         };
         let eff_pt = self.pane_effective_font_size(tab);
@@ -14712,6 +14967,20 @@ impl Workspace {
                                 theme::ink_secondary()
                             })
                             .child(SharedString::from(title)),
+                    )
+                    .when_some(
+                        pane_activity.filter(|_| {
+                            !self.settings.reduced_motion && !theme::reduced_motion()
+                        }),
+                        |row, (bars, energy, col)| {
+                            row.child(motion::render_activity_bars(
+                                bars,
+                                energy,
+                                theme::s(12.0),
+                                theme::s(10.0),
+                                col,
+                            ))
+                        },
                     ),
             )
             // Right controls: compact - 11pt + stepper, gear Pane Settings, close pane
@@ -14928,6 +15197,21 @@ impl Workspace {
                     cx,
                 );
                 let pane_el = group.tabs[tab_idx].into_pane_element();
+                let beam_info = if !self.settings.reduced_motion && !theme::reduced_motion() {
+                    group.tabs[tab_idx].terminal_pane().and_then(|p| {
+                        let r = p.read(cx);
+                        let e = r.activity_energy();
+                        (!r.exited && e > 0.04).then(|| {
+                            (
+                                r.activity_phase() / std::f32::consts::TAU,
+                                e,
+                                theme::agent_semantic_colors(&r.session.agent).1,
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
                 let leaf_el = div()
                     .id(SharedString::from(format!("cs-leaf-{slot}-{tab_id}")))
                     .relative()
@@ -14971,6 +15255,9 @@ impl Workspace {
                     )
                     .when(show_drop_zones, |el| {
                         el.children(self.render_pane_drop_zones(slot, tab_id, leaf_count, cx))
+                    })
+                    .when_some(beam_info, |el, (phase, energy, col)| {
+                        el.child(motion::render_border_beam(phase, energy, col, px(0.0)))
                     });
 
                 if let Some(ps) =
@@ -15195,6 +15482,7 @@ impl Workspace {
                                     .clamp(0.18, 0.82)
                             };
                             if let Some(layout) = ws.groups[slot].splits.get_mut(&split_id) {
+                                ws.split_ratio_anim = None;
                                 if layout.root.set_branch_ratio(branch_id, rel) {
                                     ws.settings.split_ratio = rel;
                                     cx.notify();
@@ -16543,17 +16831,7 @@ impl Workspace {
                             .child("Send"),
                     ),
             );
-        if self.settings.reduced_motion || theme::reduced_motion() {
-            panel.into_any_element()
-        } else {
-            panel
-                .with_animation(
-                    SharedString::from(format!("comp-anim-{}", self.composer_anim_seq)),
-                    Animation::new(Duration::from_millis(180)).with_easing(theme::ease_out_cubic),
-                    |el, d| el.opacity(0.18 + 0.82 * d),
-                )
-                .into_any_element()
-        }
+        panel.into_any_element()
     }
 
     /// Scaled Bottom Status Bar with high-contrast Remote corner & live transfer HUD.
@@ -16996,6 +17274,14 @@ impl Workspace {
                             .child(SharedString::from(format!("v{}", updater::app_version()))),
                     )
                     .when_some(telemetry_stats, |el, (cpu_s, cpu_p, ram_s, ram_p, disk_s, disk_p)| {
+                        let cpu_pts = self
+                            .cpu_history
+                            .get(&self.active_server)
+                            .map(|h| h.normalized_points());
+                        let ram_pts = self
+                            .ram_history
+                            .get(&self.active_server)
+                            .map(|h| h.normalized_points());
                         el.child(
                             div()
                                 .h_full()
@@ -17003,9 +17289,9 @@ impl Workspace {
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(9.0))
-                                .child(status_stat_meter("CPU", cpu_s, cpu_p))
-                                .child(status_stat_meter("RAM", ram_s, ram_p))
-                                .child(status_stat_meter("Disk", disk_s, disk_p)),
+                                .child(status_stat_meter("CPU", cpu_s, cpu_p, cpu_pts))
+                                .child(status_stat_meter("RAM", ram_s, ram_p, ram_pts))
+                                .child(status_stat_meter("Disk", disk_s, disk_p, None)),
                         )
                     })
                     .child(
@@ -18062,6 +18348,381 @@ impl Workspace {
                 .into_any_element(),
         )
     }
+
+    fn resolve_island_waiting(&mut self, active_sid: Option<&str>) -> Option<(String, SessionInfo)> {
+        let mut first_match: Option<(String, SessionInfo)> = None;
+        let mut dismissed_still_waiting = false;
+        let dismissed = self.island_dismissed_sid.as_deref();
+
+        // Check active server first so local workspace alerts take priority.
+        let mut hosts: Vec<&String> = Vec::with_capacity(self.sessions_by_server.len());
+        if self.sessions_by_server.contains_key(&self.active_server) {
+            hosts.push(&self.active_server);
+        }
+        for h in self.sessions_by_server.keys() {
+            if h != &self.active_server {
+                hosts.push(h);
+            }
+        }
+        for host in hosts {
+            if let Some(list) = self.sessions_by_server.get(host) {
+                for s in list {
+                    if s.exited || !s.waiting {
+                        continue;
+                    }
+                    if dismissed == Some(s.id.as_str()) {
+                        dismissed_still_waiting = true;
+                        continue;
+                    }
+                    if active_sid == Some(s.id.as_str()) {
+                        continue;
+                    }
+                    if first_match.is_none() {
+                        first_match = Some((host.clone(), s.clone()));
+                    }
+                }
+            }
+        }
+        if dismissed.is_some() && !dismissed_still_waiting {
+            self.island_dismissed_sid = None;
+        }
+        first_match
+    }
+
+    fn render_dynamic_island(
+        &self,
+        waiting_alert: Option<(String, SessionInfo)>,
+        bottom_offset_px: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let spring_v = self.island_spring.value.clamp(0.0, 1.0);
+        if spring_v <= 0.02 {
+            return None;
+        }
+        let no_motion = self.settings.reduced_motion || theme::reduced_motion();
+        let running_xfer = self
+            .transfers
+            .iter()
+            .find(|t| t.state == TransferState::Running);
+
+        enum IslandKind {
+            Transfer {
+                label: String,
+                pct: String,
+                speed: String,
+                spark: Vec<(f32, f32)>,
+            },
+            Update {
+                label: String,
+                can_restart: bool,
+            },
+            Waiting {
+                host: String,
+                sid: String,
+                agent: String,
+                title: String,
+            },
+        }
+
+        let payload = if let Some(t) = running_xfer {
+            let arrow = if t.direction == TransferDir::Download {
+                "↓"
+            } else {
+                "↑"
+            };
+            IslandKind::Transfer {
+                label: format!("{arrow} {}", t.name),
+                pct: format!("{:.0}%", (t.progress() * 100.0).clamp(0.0, 100.0)),
+                speed: transfer_engine::format_speed(t.speed_bps),
+                spark: if !self.transfer_speed_history.is_empty() {
+                    self.transfer_speed_history.normalized_points()
+                } else {
+                    Vec::new()
+                },
+            }
+        } else if let UpdateStatus::Applied { version, .. } = &self.update_status {
+            let v = version.as_deref().unwrap_or("new");
+            IslandKind::Update {
+                label: format!("Update {v} ready · Restart"),
+                can_restart: true,
+            }
+        } else if let UpdateStatus::Downloading {
+            bytes_done,
+            bytes_total,
+            ..
+        } = &self.update_status
+        {
+            let tot = (*bytes_total).max(*bytes_done).max(1);
+            let pct = (((*bytes_done as f64) / (tot as f64)) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32;
+            IslandKind::Update {
+                label: format!("Downloading update · {pct}%"),
+                can_restart: false,
+            }
+        } else if let Some((host, sess)) = waiting_alert {
+            IslandKind::Waiting {
+                host,
+                sid: sess.id.clone(),
+                agent: sess.agent.clone(),
+                title: sess.display_title(),
+            }
+        } else {
+            return None;
+        };
+
+        let accent_col = match &payload {
+            IslandKind::Transfer { .. } => theme::ready(),
+            IslandKind::Update { can_restart, .. } => {
+                if *can_restart {
+                    theme::ready()
+                } else {
+                    theme::accent_link()
+                }
+            }
+            IslandKind::Waiting { agent, .. } => theme::agent_semantic_colors(agent).1,
+        };
+        let mut border_col = accent_col;
+        border_col.a = 0.45;
+        let mut fill_tint = accent_col;
+        fill_tint.a = 0.22;
+
+        let capsule = match payload {
+            IslandKind::Transfer {
+                label,
+                pct,
+                speed,
+                spark,
+            } => div()
+                .id("dynamic-island-xfer")
+                .relative()
+                .overflow_hidden()
+                .h(theme::s(28.0))
+                .max_w(theme::s(360.0))
+                .px(theme::s(11.0))
+                .rounded_full()
+                .bg(theme::glass_surface())
+                .border_1()
+                .border_color(border_col)
+                .shadow_lg()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .flex()
+                .items_center()
+                .gap(theme::s(7.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.transfers_open = !ws.transfers_open;
+                        if ws.transfers_open {
+                            ws.transfers_anim_seq = ws.transfers_anim_seq.wrapping_add(1);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .when(!no_motion, |el| {
+                    el.child(motion::render_cursor_glint(0.5, 0.0, accent_col, theme::s(14.0)))
+                })
+                .child(
+                    div()
+                        .w(theme::s(6.0))
+                        .h(theme::s(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(accent_col),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(theme::s(140.0))
+                        .truncate()
+                        .text_size(theme::st(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::ink_bright())
+                        .child(SharedString::from(label)),
+                )
+                .when(spark.len() >= 2, |row| {
+                    row.child(motion::render_sparkline(
+                        spark,
+                        theme::s(36.0),
+                        theme::s(14.0),
+                        accent_col,
+                        fill_tint,
+                    ))
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(accent_col)
+                        .child(SharedString::from(format!("{pct} · {speed}"))),
+                ),
+            IslandKind::Update { label, can_restart } => div()
+                .id("dynamic-island-update")
+                .relative()
+                .overflow_hidden()
+                .h(theme::s(28.0))
+                .max_w(theme::s(320.0))
+                .px(theme::s(12.0))
+                .rounded_full()
+                .bg(theme::glass_surface())
+                .border_1()
+                .border_color(border_col)
+                .shadow_lg()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .flex()
+                .items_center()
+                .gap(theme::s(7.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |ws, _, _, cx| {
+                        cx.stop_propagation();
+                        if can_restart {
+                            ws.restart_for_update(cx);
+                        } else {
+                            ws.open_settings_window(Some(SettingsTab::Updates), cx);
+                        }
+                    }),
+                )
+                .when(!no_motion, |el| {
+                    el.child(motion::render_cursor_glint(0.5, 0.0, accent_col, theme::s(14.0)))
+                })
+                .child(
+                    div()
+                        .w(theme::s(6.0))
+                        .h(theme::s(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(accent_col),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme::st(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::ink_bright())
+                        .child(SharedString::from(label)),
+                ),
+            IslandKind::Waiting {
+                host,
+                sid,
+                agent,
+                title,
+            } => {
+                let h_jump = host.clone();
+                let s_jump = sid.clone();
+                let s_dis = sid.clone();
+                let wait_badge = ui::maybe_animate(
+                    div()
+                        .px(theme::s(5.0))
+                        .py(theme::s(1.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(theme::waiting_tint())
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(9.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::waiting())
+                        .child("WAIT"),
+                    SharedString::from(format!("island-wait-pulse-{sid}")),
+                    Animation::new(Duration::from_millis(1400))
+                        .repeat()
+                        .with_easing(gpui::pulsating_between(0.72, 1.0)),
+                    |el, d| el.opacity(d),
+                );
+                div()
+                    .id("dynamic-island-wait")
+                    .relative()
+                    .overflow_hidden()
+                    .h(theme::s(28.0))
+                    .max_w(theme::s(340.0))
+                    .pl(theme::s(10.0))
+                    .pr(theme::s(6.0))
+                    .rounded_full()
+                    .bg(theme::glass_surface())
+                    .border_1()
+                    .border_color(border_col)
+                    .shadow_lg()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_elevated()))
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(6.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ws, _, w, cx| {
+                            cx.stop_propagation();
+                            ws.jump_to_notification_session(&h_jump, &s_jump, w, cx);
+                        }),
+                    )
+                    .when(!no_motion, |el| {
+                        el.child(motion::render_cursor_glint(0.5, 0.0, accent_col, theme::s(14.0)))
+                    })
+                    .child(icons::icon(icons::agent_icon(&agent), 12.0, accent_col))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(theme::s(155.0))
+                            .truncate()
+                            .text_size(theme::st(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::ink_bright())
+                            .child(SharedString::from(title)),
+                    )
+                    .child(wait_badge)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(theme::st(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::accent_link())
+                            .child("Jump"),
+                    )
+                    .child(
+                        div()
+                            .id("dynamic-island-dismiss")
+                            .w(theme::s(18.0))
+                            .h(theme::s(18.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme::bg_surface()))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.island_dismissed_sid = Some(s_dis.clone());
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icons::icon(icons::CLOSE, 10.0, theme::ink_muted())),
+                    )
+            }
+        };
+
+        let slide_y = px(theme::sf((1.0 - spring_v) * -10.0));
+        Some(
+            div()
+                .absolute()
+                .bottom(theme::s(bottom_offset_px))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(capsule.mb(slide_y).opacity(spring_v))
+                .into_any_element(),
+        )
+    }
 }
 
 impl Focusable for Workspace {
@@ -18143,11 +18804,56 @@ impl Render for Workspace {
 
         let ws_entity = cx.entity().clone();
 
-        // Floating Inset macOS Tahoe Source-List Sidebar (hidden in Arcade and fallback Settings)
-        let sb_ent = ws_entity.clone();
+        // Collect live PTY activity meters across open terminals for sidebar & header equalizers
+        let mut session_activity: HashMap<String, ([f32; 3], f32)> = HashMap::new();
+        for group in &self.groups {
+            for tab in &group.tabs {
+                if let TabKind::Terminal {
+                    session_id, pane, ..
+                } = &tab.kind
+                {
+                    let p = pane.read(cx);
+                    let energy = p.activity_energy();
+                    if energy > 0.04 {
+                        session_activity.insert(session_id.clone(), (p.activity_bars(), energy));
+                    }
+                }
+            }
+        }
+
+        // Sync spring targets for Sidebar, Composer, and Dynamic Island; kick 60Hz ticker only when moving
         let show_sidebar = self.sidebar_open
             && !matches!(self.view_mode, ViewMode::Arcade | ViewMode::Settings);
-        let sidebar_el = if show_sidebar {
+        let island_waiting = if self.view_mode == ViewMode::Terminal {
+            self.resolve_island_waiting(active_session_id.as_deref())
+        } else {
+            None
+        };
+        let has_island = self.transfers.iter().any(|t| t.state == TransferState::Running)
+            || matches!(
+                self.update_status,
+                UpdateStatus::Downloading { .. } | UpdateStatus::Applied { .. }
+            )
+            || island_waiting.is_some();
+        let instant_motion = self.settings.reduced_motion || theme::reduced_motion();
+        let mut need_motion = false;
+        need_motion |= self
+            .sidebar_spring
+            .set_target(if show_sidebar { 1.0 } else { 0.0 }, instant_motion);
+        need_motion |= self
+            .composer_spring
+            .set_target(if self.composer_open { 1.0 } else { 0.0 }, instant_motion);
+        need_motion |= self
+            .island_spring
+            .set_target(if has_island { 1.0 } else { 0.0 }, instant_motion);
+        if need_motion || self.context_menu.is_closing() {
+            self.ensure_workspace_motion_ticker(cx);
+        }
+
+        // Floating Inset macOS Tahoe Source-List Sidebar (smooth interruptible spring glide, zero reflow)
+        let sb_ent = ws_entity.clone();
+        let sb_spring_v = self.sidebar_spring.value.clamp(0.0, 1.0);
+        let sidebar_el = if sb_spring_v > 0.02 {
             let inner = sidebar::render_sidebar(
                 SidebarProps {
                     servers: &self.config.servers,
@@ -18178,6 +18884,7 @@ impl Render for Workspace {
                     session_hover: &self.session_hover,
                     file_hover: &self.file_hover,
                     server_accents: &self.settings.server_accents,
+                    session_activity: &session_activity,
                 },
                 move |act, w, cx| {
                     sb_ent.update(cx, |ws, cx| ws.handle_sidebar_action(act, w, cx));
@@ -18212,12 +18919,29 @@ impl Render for Workspace {
                         .child(self.render_sidebar_settings_footer(cx)),
                 )
                 .into_any_element();
-            Some(floating_card)
+            if (sb_spring_v - 1.0).abs() < 0.005 {
+                Some(floating_card)
+            } else {
+                let clip_w = (sidebar_w * sb_spring_v).round().max(1.0);
+                Some(
+                    div()
+                        .w(px(clip_w))
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .opacity(sb_spring_v)
+                        .flex()
+                        .when(sidebar_right, |el| el.justify_start())
+                        .when(!sidebar_right, |el| el.justify_end())
+                        .child(floating_card)
+                        .into_any_element(),
+                )
+            }
         } else {
             None
         };
 
-        let sidebar_splitter = if show_sidebar {
+        let sidebar_splitter = if sb_spring_v > 0.85 {
             Some(
                 div()
                     .id("sidebar-resize-handle")
@@ -18231,6 +18955,8 @@ impl Render for Workspace {
         } else {
             None
         };
+
+        let dynamic_island_el = self.render_dynamic_island(island_waiting, 12.0, cx);
 
         // Main center content: fallback single-sidebar Settings OR Access Control OR Workbench Stage
         let main_area: AnyElement = if self.view_mode == ViewMode::Settings {
@@ -18608,10 +19334,15 @@ impl Render for Workspace {
                                                             let ico_path = icons::agent_icon(&id);
                                                             let (badge_bg, icon_fg) =
                                                                 theme::agent_semantic_colors(&id);
+                                                            let is_glint = self
+                                                                .hub_glint_card
+                                                                .is_some_and(|(i, _)| i == idx);
                                                             div()
                                                                 .id(SharedString::from(format!(
                                                                     "hub-ag-{idx}"
                                                                 )))
+                                                                .relative()
+                                                                .overflow_hidden()
                                                                 .flex_1()
                                                                 .min_w_0()
                                                                 .px(theme::s(12.0))
@@ -18627,6 +19358,37 @@ impl Render for Workspace {
                                                                 .flex()
                                                                 .items_center()
                                                                 .gap(theme::s(9.0))
+                                                                .on_hover(cx.listener(
+                                                                    move |ws, &entered, _, cx| {
+                                                                        if entered {
+                                                                            ws.hub_glint_card =
+                                                                                Some((idx, 0.5));
+                                                                            cx.notify();
+                                                                        } else if ws
+                                                                            .hub_glint_card
+                                                                            .is_some_and(|(i, _)| {
+                                                                                i == idx
+                                                                            })
+                                                                        {
+                                                                            ws.hub_glint_card =
+                                                                                None;
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                .when(
+                                                                    is_glint && !instant_motion,
+                                                                    |el| {
+                                                                        el.child(
+                                                                            motion::render_cursor_glint(
+                                                                                0.5,
+                                                                                0.0,
+                                                                                icon_fg,
+                                                                                theme::s(12.0),
+                                                                            ),
+                                                                        )
+                                                                    },
+                                                                )
                                                                 .on_mouse_down(
                                                                     MouseButton::Left,
                                                                     cx.listener(
@@ -18798,15 +19560,41 @@ impl Render for Workspace {
                     .into_any_element()
             };
 
+            let comp_v = self.composer_spring.value.clamp(0.0, 1.0);
             div()
                 .flex_1()
                 .h_full()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(blocks_area)
-                .when(self.composer_open, |col| {
-                    col.child(self.render_bottom_panel(cx))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(blocks_area)
+                        .when_some(dynamic_island_el, |el, isl| el.child(isl)),
+                )
+                .when(comp_v > 0.02, |col| {
+                    let inner = self.render_bottom_panel(cx);
+                    if (comp_v - 1.0).abs() < 0.005 {
+                        col.child(inner)
+                    } else {
+                        let clip_h = (self.settings.composer_height * comp_v).round().max(1.0);
+                        col.child(
+                            div()
+                                .w_full()
+                                .h(px(clip_h))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .opacity(comp_v)
+                                .child(inner),
+                        )
+                    }
                 })
                 .into_any_element()
         };
@@ -19040,10 +19828,13 @@ impl Render for Workspace {
                     e_cm.update(cx, |ws, cx| {
                         ws.context_menu.close();
                         ws.context_menu_window = None;
+                        ws.ensure_workspace_motion_ticker(cx);
                         cx.notify();
                     });
                 },
             ))
+        } else if self.context_menu.is_closing() {
+            context_menu::render_closing_context_menu(&self.context_menu, window.viewport_size())
         } else {
             None
         };
@@ -19295,6 +20086,7 @@ impl Render for Workspace {
         let view_seq = self.view_anim_seq;
         let main_stage_dock = div()
             .id("main-stage-dock")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -19695,6 +20487,14 @@ fn render_pane_settings_popover(
         .gap(theme::s(9.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .when(!reduced_motion, |el| {
+            el.child(motion::render_cursor_glint(
+                0.5,
+                0.0,
+                theme::accent_link(),
+                theme::s(10.0),
+            ))
+        })
         // Header
         .child(
             div()
@@ -20174,8 +20974,8 @@ fn render_pane_settings_popover(
     } else {
         card.with_animation(
             SharedString::from(format!("pane-settings-pop-{seq}")),
-            Animation::new(Duration::from_millis(130)).with_easing(theme::ease_out_quart),
-            |el, d| el.opacity(0.2 + 0.8 * d),
+            Animation::new(Duration::from_millis(155)).with_easing(theme::ease_apple_spring),
+            move |el, d| el.opacity(0.15 + 0.85 * d).top(px(y + theme::sf((1.0 - d) * -6.0))),
         )
         .into_any_element()
     };
@@ -21793,7 +22593,27 @@ fn secondary_btn(
         .child(label)
 }
 
-fn status_stat_meter(label: &'static str, value: String, pct: f64) -> impl IntoElement {
+fn collect_branch_ratios(node: &SplitNode, out: &mut Vec<(u64, f32)>) {
+    if let SplitNode::Branch {
+        id,
+        ratio,
+        first,
+        second,
+        ..
+    } = node
+    {
+        out.push((*id, *ratio));
+        collect_branch_ratios(first, out);
+        collect_branch_ratios(second, out);
+    }
+}
+
+fn status_stat_meter(
+    label: &'static str,
+    value: String,
+    pct: f64,
+    sparkline: Option<Vec<(f32, f32)>>,
+) -> impl IntoElement {
     let clamped = pct.clamp(0.0, 100.0);
     let bar_w = 24.0_f32;
     let fill_w = (bar_w * (clamped as f32 / 100.0)).max(if clamped > 0.5 { 2.0 } else { 0.0 });
@@ -21803,6 +22623,27 @@ fn status_stat_meter(label: &'static str, value: String, pct: f64) -> impl IntoE
         theme::waiting()
     } else {
         theme::accent()
+    };
+    let mut area_tint = fill_color;
+    area_tint.a = 0.22;
+    let viz: AnyElement = match sparkline {
+        Some(pts) if pts.len() >= 2 => {
+            motion::render_sparkline(pts, theme::s(30.0), theme::s(13.0), fill_color, area_tint)
+        }
+        _ => div()
+            .w(theme::s(bar_w))
+            .h(theme::s(3.5))
+            .rounded(theme::s(2.0))
+            .bg(theme::bg_elevated())
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(theme::s(fill_w))
+                    .h_full()
+                    .rounded(theme::s(2.0))
+                    .bg(fill_color),
+            )
+            .into_any_element(),
     };
     div()
         .flex()
@@ -21815,21 +22656,7 @@ fn status_stat_meter(label: &'static str, value: String, pct: f64) -> impl IntoE
                 .text_color(theme::ink_muted())
                 .child(label),
         )
-        .child(
-            div()
-                .w(theme::s(bar_w))
-                .h(theme::s(3.5))
-                .rounded(theme::s(2.0))
-                .bg(theme::bg_elevated())
-                .overflow_hidden()
-                .child(
-                    div()
-                        .w(theme::s(fill_w))
-                        .h_full()
-                        .rounded(theme::s(2.0))
-                        .bg(fill_color),
-                ),
-        )
+        .child(viz)
         .child(
             div()
                 .whitespace_nowrap()

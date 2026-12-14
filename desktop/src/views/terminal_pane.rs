@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::client::{NodeClient, SessionInfo, TerminalOutbound, TerminalStreamEvent};
 use crate::icons;
+use crate::motion::{ActivityMeter, SmearCursorState};
 use crate::settings::DesktopSettings;
 use crate::terminal::clipboard::{self, ClipboardPayload};
 use crate::terminal::element::{RowShapeCache, TerminalElement};
@@ -253,6 +254,11 @@ pub struct TerminalPane {
     visible: Arc<AtomicBool>,
     snapshot_dirty: bool,
     follow_agent_code: bool,
+    smear: SmearCursorState,
+    smooth_cursor: bool,
+    activity: ActivityMeter,
+    motion_ticking: bool,
+    last_motion_tick: Instant,
 }
 
 impl TerminalPane {
@@ -366,6 +372,11 @@ impl TerminalPane {
             visible: Arc::new(AtomicBool::new(true)),
             snapshot_dirty: false,
             follow_agent_code: settings.follow_agent_code,
+            smear: SmearCursorState::new(),
+            smooth_cursor: settings.smooth_cursor,
+            activity: ActivityMeter::new(),
+            motion_ticking: false,
+            last_motion_tick: Instant::now(),
         };
 
         pane.connect_stream(cx);
@@ -410,6 +421,59 @@ impl TerminalPane {
 
     pub fn visible_flag(&self) -> Arc<AtomicBool> {
         self.visible.clone()
+    }
+
+    pub fn activity_energy(&self) -> f32 {
+        self.activity.energy()
+    }
+
+    pub fn activity_bars(&self) -> [f32; 3] {
+        self.activity.bar_heights()
+    }
+
+    pub fn activity_phase(&self) -> f32 {
+        self.activity.phase()
+    }
+
+    fn ensure_motion_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.motion_ticking || theme::reduced_motion() {
+            return;
+        }
+        self.motion_ticking = true;
+        self.last_motion_tick = Instant::now();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |pane, cx| {
+                        if theme::reduced_motion() {
+                            pane.activity = ActivityMeter::new();
+                            pane.smear = SmearCursorState::new();
+                            pane.motion_ticking = false;
+                            cx.notify();
+                            return false;
+                        }
+                        let dt = pane.last_motion_tick.elapsed().as_secs_f32();
+                        pane.last_motion_tick = Instant::now();
+                        let a = pane.smear.step(dt);
+                        let b = pane.activity.step(dt);
+                        cx.notify();
+                        if !a && !b {
+                            pane.motion_ticking = false;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn set_on_context_menu(
@@ -632,6 +696,17 @@ impl TerminalPane {
             .and_then(|o| o.copy_on_select)
             .unwrap_or(s.copy_on_select);
         self.follow_agent_code = s.follow_agent_code;
+        if self.smooth_cursor != s.smooth_cursor {
+            self.smooth_cursor = s.smooth_cursor;
+            if !self.smooth_cursor {
+                self.smear = SmearCursorState::new();
+            }
+            cx.notify();
+        }
+        if theme::reduced_motion() {
+            self.smear = SmearCursorState::new();
+            self.activity = ActivityMeter::new();
+        }
         if theme_changed {
             self.refresh_theme(cx);
         }
@@ -760,6 +835,10 @@ impl TerminalPane {
                                     pane.emulator.resize(frame.cols, frame.rows);
                                 }
                                 if !frame.data.is_empty() {
+                                    if !theme::reduced_motion() {
+                                        pane.activity.pulse(frame.data.len());
+                                        pane.ensure_motion_ticker(cx);
+                                    }
                                     if pane.saw_initial_frame {
                                         if let Some(msg) =
                                             crate::notifications::extract_osc_notification(&frame.data)
@@ -1562,6 +1641,79 @@ impl Render for TerminalPane {
             .map(|lnk| compact_link_preview(&lnk.kind));
         let link_hover_seq = self.link_hover_seq;
 
+        let (cw, lh) = self
+            .row_cache
+            .borrow()
+            .cell_metrics_px(self.font_size, self.line_height_mult);
+        let cursor = self.snapshot.cursor;
+        let virt_pred_row =
+            if !cursor.visible && self.prediction.is_active() && self.prediction.virtual_mode {
+                self.prediction.row
+            } else {
+                None
+            };
+        let active_cursor = if self.snapshot.display_offset > 0 {
+            None
+        } else if cursor.visible {
+            let col = self
+                .prediction
+                .predicted_cursor_col(cursor.col, self.snapshot.cols);
+            let shape = if cursor.shape == CursorShape::Hidden {
+                CursorShape::Hidden
+            } else {
+                self.cursor_shape_override.unwrap_or(cursor.shape)
+            };
+            Some((col, cursor.row, shape))
+        } else if let Some(pr) = virt_pred_row {
+            let base_col = self
+                .snapshot
+                .effective_cursor()
+                .map(|(c, _, _)| c)
+                .unwrap_or(cursor.col);
+            let col = self
+                .prediction
+                .predicted_cursor_col(base_col, self.snapshot.cols);
+            Some((col, pr, CursorShape::Block))
+        } else if let Some((vc, vr)) = self.snapshot.virtual_cursor {
+            let col = self
+                .prediction
+                .predicted_cursor_col(vc, self.snapshot.cols);
+            Some((col, vr, CursorShape::Block))
+        } else {
+            None
+        };
+
+        if let Some((cursor_col, draw_row, draw_shape)) = active_cursor {
+            if draw_shape != CursorShape::Hidden {
+                let base_x = cw * (cursor_col as f32);
+                let base_y = lh * (draw_row as f32);
+                let (cx_local, cy_local, cw_cur, ch_cur) = match draw_shape {
+                    CursorShape::Beam => (base_x, base_y, 2.5, lh),
+                    CursorShape::Underline => (base_x, base_y + lh - 2.5, cw, 2.5),
+                    CursorShape::Block | CursorShape::HollowBlock => (base_x, base_y, cw, lh),
+                    CursorShape::Hidden => (base_x, base_y, cw, lh),
+                };
+                let instant =
+                    !self.smooth_cursor || theme::reduced_motion() || !focused || !was_visible;
+                if self
+                    .smear
+                    .update_target(cx_local, cy_local, cw_cur, ch_cur, instant)
+                {
+                    self.ensure_motion_ticker(cx);
+                }
+            }
+        }
+
+        let smear_trail = if self.smooth_cursor
+            && !theme::reduced_motion()
+            && focused
+            && self.snapshot.display_offset == 0
+        {
+            self.smear.trail()
+        } else {
+            None
+        };
+
         let term_el = TerminalElement::new(
             SharedString::from(format!("term-{}", self.session.id)),
             self.snapshot.clone(),
@@ -1575,7 +1727,8 @@ impl Render for TerminalPane {
             self.row_cache.clone(),
             focused,
             Some(on_resize),
-        );
+        )
+        .with_smear_trail(smear_trail);
 
         let scrolled = self.snapshot.display_offset;
 

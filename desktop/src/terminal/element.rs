@@ -58,6 +58,23 @@ impl RowShapeCache {
         self.by_hash = HashMap::new();
     }
 
+    /// Returns measured `(cell_width, line_height)` in pixels, falling back to font metrics before first paint.
+    pub fn cell_metrics_px(&self, font_size: Pixels, line_height_mult: f32) -> (f32, f32) {
+        let lh_mult = line_height_mult.clamp(1.10, 1.60);
+        let cw = f32::from(self.cell_width);
+        let lh = f32::from(self.line_height);
+        if self.font_size_bits == f32::from(font_size).to_bits()
+            && self.line_height_bits == lh_mult.to_bits()
+            && cw >= 1.0
+            && lh >= 1.0
+        {
+            (cw, lh)
+        } else {
+            let fs = f32::from(font_size);
+            ((fs * 0.6).max(3.5), (fs * lh_mult).round().max(7.0))
+        }
+    }
+
     /// Maps a window-space pointer position to 1-based terminal `(col, row)` cell coordinates.
     pub fn cell_coords_1based(
         &self,
@@ -172,6 +189,7 @@ pub struct TerminalElement {
     row_cache: Rc<RefCell<RowShapeCache>>,
     focused: bool,
     on_resize: Option<Rc<dyn Fn(usize, usize)>>,
+    smear_trail: Option<crate::motion::SmearTrail>,
 }
 
 impl TerminalElement {
@@ -203,7 +221,13 @@ impl TerminalElement {
             row_cache,
             focused,
             on_resize,
+            smear_trail: None,
         }
+    }
+
+    pub fn with_smear_trail(mut self, trail: Option<crate::motion::SmearTrail>) -> Self {
+        self.smear_trail = trail;
+        self
     }
 }
 
@@ -524,6 +548,24 @@ impl Element for TerminalElement {
                 }
                 let w = prepaint.cell_width * (len as f32);
                 window.paint_quad(fill(Bounds::new(point(x, y), size(w, px(1.2))), link_color));
+            }
+        }
+
+        if self.focused {
+            if let Some(trail) = self.smear_trail {
+                let ox = f32::from(origin_x);
+                let oy = f32::from(origin_y);
+                let mut pb = gpui::PathBuilder::fill();
+                pb.move_to(point(px(ox + trail.corners[0].0), px(oy + trail.corners[0].1)));
+                pb.line_to(point(px(ox + trail.corners[1].0), px(oy + trail.corners[1].1)));
+                pb.line_to(point(px(ox + trail.corners[2].0), px(oy + trail.corners[2].1)));
+                pb.line_to(point(px(ox + trail.corners[3].0), px(oy + trail.corners[3].1)));
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    let mut smear_color: gpui::Hsla = theme::terminal_cursor().into();
+                    smear_color.a = trail.intensity;
+                    window.paint_path(path, smear_color);
+                }
             }
         }
 

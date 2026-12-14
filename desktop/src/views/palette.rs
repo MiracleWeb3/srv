@@ -1,9 +1,10 @@
 use gpui::{
-    div, point, prelude::*, px, rgba, AnyElement, App, BoxShadow, Context, Entity, EntityId,
-    FontWeight, KeyDownEvent, MouseButton, SharedString, Window,
+    div, point, prelude::*, px, rgba, Animation, AnimationExt, AnyElement, App, BoxShadow,
+    Context, Entity, EntityId, FontWeight, KeyDownEvent, MouseButton, SharedString, Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::icons;
 use crate::theme::{self, ThemeId};
@@ -76,6 +77,7 @@ pub struct PaletteState {
     pub open: bool,
     pub input: Entity<TextInput>,
     pub selected: usize,
+    pub open_seq: u64,
     submit_selected: Rc<RefCell<Option<SubmitCallback>>>,
     search_view: SearchViewCache,
 }
@@ -103,9 +105,17 @@ impl PaletteState {
             open: false,
             input,
             selected: 0,
+            open_seq: 0,
             submit_selected,
             search_view: Rc::new(RefCell::new(None)),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn open(&mut self) {
+        self.open = true;
+        self.selected = 0;
+        self.open_seq = self.open_seq.wrapping_add(1);
     }
 
     pub fn filtered_items(&self, all: Vec<PaletteItem>, cx: &gpui::App) -> Vec<PaletteItem> {
@@ -588,7 +598,80 @@ pub fn render_palette(
         }
     }
 
-    // 0ms instant open (no enter animation, per Emil remove-animations)
+    // Single unified container entrance (no per-row stagger; 0ms snap under Reduce Motion).
+    let reduced = theme::reduced_motion();
+    let open_seq = state.open_seq;
+    let card = div()
+        .relative()
+        .w(theme::s(600.0))
+        .max_w(gpui::relative(0.92))
+        .max_h(theme::s(456.0))
+        .bg(theme::glass_surface())
+        .border_1()
+        .border_color(spotlight_rim())
+        .rounded(theme::s(16.0))
+        .shadow(vec![
+            BoxShadow {
+                color: rgba(0x0000005C).into(),
+                offset: point(px(0.0), px(22.0)),
+                blur_radius: px(48.0),
+                spread_radius: px(-8.0),
+            },
+            BoxShadow {
+                color: rgba(0x00000028).into(),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(14.0),
+                spread_radius: px(0.0),
+            },
+        ])
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .when(!reduced, |el| {
+            el.child(crate::motion::render_cursor_glint(
+                0.5,
+                0.0,
+                theme::accent_link(),
+                theme::s(14.0),
+            ))
+        })
+        // Borderless macOS Spotlight search header + 1px hairline divider
+        .child(SpotlightSearchHost {
+            input: state.input.clone(),
+            cache: state.search_view.clone(),
+        })
+        // Grouped Spotlight results list (zero footer bar!)
+        .child(
+            div()
+                .id("palette-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(theme::s(8.0))
+                .py(theme::s(8.0))
+                .flex()
+                .flex_col()
+                .gap(theme::s(1.0))
+                .children(list_children),
+        );
+
+    let animated_card: AnyElement = if reduced {
+        card.into_any_element()
+    } else {
+        card.with_animation(
+            SharedString::from(format!("palette-card-open-{open_seq}")),
+            Animation::new(Duration::from_millis(170)).with_easing(theme::ease_apple_spring),
+            |el, d| {
+                el.opacity(0.15 + 0.85 * d)
+                    .mt(px(theme::sf((1.0 - d) * -10.0)))
+            },
+        )
+        .into_any_element()
+    };
+
     div()
         .id("palette-backdrop")
         .absolute()
@@ -626,55 +709,7 @@ pub fn render_palette(
                 _ => {}
             }
         })
-        .child(
-            div()
-                .w(theme::s(600.0))
-                .max_w(gpui::relative(0.92))
-                .max_h(theme::s(456.0))
-                .bg(theme::glass_surface())
-                .border_1()
-                .border_color(spotlight_rim())
-                .rounded(theme::s(16.0))
-                .shadow(vec![
-                    BoxShadow {
-                        color: rgba(0x0000005C).into(),
-                        offset: point(px(0.0), px(22.0)),
-                        blur_radius: px(48.0),
-                        spread_radius: px(-8.0),
-                    },
-                    BoxShadow {
-                        color: rgba(0x00000028).into(),
-                        offset: point(px(0.0), px(4.0)),
-                        blur_radius: px(14.0),
-                        spread_radius: px(0.0),
-                    },
-                ])
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                // Borderless macOS Spotlight search header + 1px hairline divider
-                .child(SpotlightSearchHost {
-                    input: state.input.clone(),
-                    cache: state.search_view.clone(),
-                })
-                // Grouped Spotlight results list (zero footer bar!)
-                .child(
-                    div()
-                        .id("palette-list")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px(theme::s(8.0))
-                        .py(theme::s(8.0))
-                        .flex()
-                        .flex_col()
-                        .gap(theme::s(1.0))
-                        .children(list_children),
-                ),
-        )
+        .child(animated_card)
         .into_any_element()
 }
 

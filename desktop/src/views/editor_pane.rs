@@ -749,6 +749,7 @@ pub struct EditorPane {
     pub search_query: String,
     pub search_matches: Vec<usize>,
     pub search_idx: usize,
+    find_anim_seq: u64,
 
     pub font_size: Pixels,
     pub font_family: String,
@@ -855,6 +856,7 @@ impl EditorPane {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_idx: 0,
+            find_anim_seq: 0,
             font_size: px(eff_font_size),
             font_family: eff_font_family,
             editor_scroll_speed: eff_scroll,
@@ -1136,6 +1138,9 @@ impl EditorPane {
     }
 
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
+        if !self.search_open {
+            self.find_anim_seq = self.find_anim_seq.wrapping_add(1);
+        }
         self.search_open = true;
         self.search_focused = true;
         cx.notify();
@@ -1975,6 +1980,7 @@ impl EditorPane {
             if !self.search_open {
                 self.search_open = true;
                 self.search_focused = true;
+                self.find_anim_seq = self.find_anim_seq.wrapping_add(1);
                 self.recompute_search_matches();
             } else if !self.search_focused {
                 self.search_focused = true;
@@ -2881,7 +2887,8 @@ impl Render for EditorPane {
                 let find_active = self.search_focused && focused;
                 let query_empty = self.search_query.is_empty();
                 let query_text = self.search_query.clone();
-                el.child(
+                let find_anim_seq = self.find_anim_seq;
+                el.child(ui::maybe_animate(
                     div()
                         .h(theme::s(34.0))
                         .px(theme::s(10.0))
@@ -3081,7 +3088,11 @@ impl Render for EditorPane {
                                         .child(icons::icon(icons::CLOSE, 12.0, theme::ink_muted())),
                                 ),
                         ),
-                )
+                    SharedString::from(format!("ed-find-in-{find_anim_seq}")),
+                    Animation::new(Duration::from_millis(165))
+                        .with_easing(theme::ease_apple_spring),
+                    |bar, d| bar.opacity(0.15 + 0.85 * d).mt(px(theme::sf((1.0 - d) * -8.0))),
+                ))
             })
             // Inline top state banners (truncated preview, remote deletion, unsaved conflict)
             .when(self.truncated && !self.loading && !showing_image, |el| {

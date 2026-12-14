@@ -6,6 +6,7 @@
 mod client;
 mod config;
 mod icons;
+mod motion;
 mod notifications;
 mod settings;
 mod terminal;

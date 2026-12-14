@@ -1,9 +1,11 @@
 use gpui::{
-    div, point, prelude::*, px, relative, rgb, Animation, AnimationExt, AnyElement, App, BoxShadow,
-    ElementId, FontWeight, MouseButton, Pixels, Point, Rgba, SharedString, Size, Window,
+    div, point, prelude::*, px, radians, relative, rgb, svg, Animation, AnimationExt, AnyElement,
+    App, Bounds, BoxShadow, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
+    LayoutId, MouseButton, Pixels, Point, Rgba, SharedString, Size, Transformation, Window,
 };
+use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::icons;
 use crate::theme;
@@ -297,8 +299,7 @@ pub fn toggle_row(
         thumb_base
             .with_animation(
                 SharedString::from(format!("sw-knob-{label}-{seq}")),
-                Animation::new(Duration::from_millis(180))
-                    .with_easing(theme::ease_spring_critically_damped),
+                Animation::new(Duration::from_millis(185)).with_easing(theme::ease_apple_spring),
                 move |el, d| {
                     let x = (from_x + (to_x - from_x) * d).clamp(0.0, travel);
                     el.ml(px(x))
@@ -366,6 +367,7 @@ pub fn segmented_row(
     on_pick: impl Fn(String, &mut Window, &mut App) + 'static + Clone,
 ) -> AnyElement {
     let cur = current.to_string();
+    let reduced = theme::reduced_motion();
     let control = div()
         .p(px(2.0))
         .rounded(theme::s(8.0))
@@ -378,28 +380,63 @@ pub fn segmented_row(
             let active = cur == val;
             let cb = on_pick.clone();
             let val_s = val.to_string();
+            let active_pill: Option<AnyElement> = active.then(|| {
+                let pill = div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(theme::s(6.0))
+                    .bg(active_segment_bg())
+                    .border_1()
+                    .border_color(theme::glass_rim())
+                    .when(theme::is_light_theme(), |l| l.shadow_sm())
+                    .when(!reduced, |el| {
+                        let glint_color = if theme::is_light_theme() {
+                            theme::accent_link()
+                        } else {
+                            theme::glass_rim()
+                        };
+                        el.child(crate::motion::render_cursor_glint(
+                            0.5,
+                            0.0,
+                            glint_color,
+                            theme::s(6.0),
+                        ))
+                    });
+                if reduced {
+                    pill.into_any_element()
+                } else {
+                    pill.with_animation(
+                        SharedString::from(format!("seg-active-{label}-{val}")),
+                        Animation::new(Duration::from_millis(160))
+                            .with_easing(theme::ease_apple_spring),
+                        |el, d| {
+                            let inset_y = (1.0 - d) * 1.5;
+                            let inset_x = (1.0 - d) * 3.0;
+                            el.opacity(0.25 + 0.75 * d)
+                                .top(px(inset_y))
+                                .bottom(px(inset_y))
+                                .left(px(inset_x))
+                                .right(px(inset_x))
+                        },
+                    )
+                    .into_any_element()
+                }
+            });
+
             div()
                 .id(SharedString::from(format!("seg-{label}-{val}")))
+                .relative()
                 .flex_shrink_0()
-                .px(theme::s(10.0))
-                .py(theme::s(4.0))
+                .px(theme::s(10.0) + px(1.0))
+                .py(theme::s(4.0) + px(1.0))
                 .rounded(theme::s(6.0))
-                .border_1()
-                .border_color(if active {
-                    theme::glass_rim()
-                } else {
-                    gpui::rgba(0x00000000)
-                })
-                .when(active, |el| {
-                    el.bg(active_segment_bg())
-                        .when(theme::is_light_theme(), |l| l.shadow_sm())
-                })
                 .when(!active, |el| {
                     el.hover(|s| s.text_color(theme::ink_primary()))
+                        .active(|s| s.bg(theme::bg_input_hover()).opacity(0.82))
                 })
+                .when(active, |el| el.active(|s| s.opacity(0.76)))
                 .tab_index(0)
                 .focus(|s| s.shadow(focus_ring_shadow()))
-                .active(|s| s.opacity(0.78))
                 .cursor_pointer()
                 .whitespace_nowrap()
                 .text_size(theme::st(12.0))
@@ -415,7 +452,8 @@ pub fn segmented_row(
                     cx.stop_propagation();
                     cb(val_s.clone(), w, cx);
                 })
-                .child(title)
+                .when_some(active_pill, |el, pill| el.child(pill))
+                .child(div().relative().child(title))
         }))
         .into_any_element();
 
@@ -776,6 +814,152 @@ pub fn render_popup_menu(
         .into_any_element()
 }
 
+/// Interruptible GPU chevron rotation state (`0 <-> FRAC_PI_2`) for disclosure cards.
+/// Never spins on initial mount; turns smoothly from the exact current angle on rapid clicks.
+struct ChevronAnimState {
+    expanded: bool,
+    from: f32,
+    to: f32,
+    started_at: Option<Instant>,
+}
+
+impl ChevronAnimState {
+    const DURATION_SECS: f32 = 0.165;
+
+    fn settled(expanded: bool) -> Self {
+        let angle = if expanded { FRAC_PI_2 } else { 0.0 };
+        Self {
+            expanded,
+            from: angle,
+            to: angle,
+            started_at: None,
+        }
+    }
+
+    fn set_expanded(&mut self, expanded: bool, now: Instant, no_motion: bool) {
+        let target = if expanded { FRAC_PI_2 } else { 0.0 };
+        if self.expanded != expanded {
+            let (cur, _) = self.sample(now);
+            self.expanded = expanded;
+            if no_motion {
+                self.from = target;
+                self.to = target;
+                self.started_at = None;
+            } else {
+                self.from = cur;
+                self.to = target;
+                self.started_at = Some(now);
+            }
+        } else if no_motion {
+            self.from = target;
+            self.to = target;
+            self.started_at = None;
+        }
+    }
+
+    fn sample(&self, now: Instant) -> (f32, bool) {
+        let Some(start) = self.started_at else {
+            return (self.to, false);
+        };
+        let raw = now.saturating_duration_since(start).as_secs_f32() / Self::DURATION_SECS;
+        if raw >= 1.0 {
+            (self.to, false)
+        } else {
+            let d = theme::ease_apple_spring(raw);
+            (self.from + (self.to - self.from) * d, true)
+        }
+    }
+}
+
+struct RotatingChevron {
+    id: ElementId,
+    expanded: bool,
+    reduced_motion: bool,
+}
+
+impl IntoElement for RotatingChevron {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for RotatingChevron {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let expanded = self.expanded;
+        let no_motion = self.reduced_motion || theme::reduced_motion();
+        window.with_element_state(
+            global_id.unwrap(),
+            |state: Option<ChevronAnimState>, window| {
+                let now = Instant::now();
+                let mut st = state.unwrap_or_else(|| ChevronAnimState::settled(expanded));
+                st.set_expanded(expanded, now, no_motion);
+                let (angle, animating) = st.sample(now);
+                if animating {
+                    window.request_animation_frame();
+                } else {
+                    st.from = st.to;
+                    st.started_at = None;
+                }
+                let sz = theme::s(12.0);
+                let mut el = svg()
+                    .path(icons::CHEVRON_RIGHT)
+                    .w(sz)
+                    .h(sz)
+                    .text_color(theme::ink_muted())
+                    .flex_shrink_0()
+                    .with_transformation(Transformation::rotate(radians(angle)))
+                    .into_any_element();
+                let layout_id = el.request_layout(window, cx);
+                ((layout_id, el), st)
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        element: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        element.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        element: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.paint(window, cx);
+    }
+}
+
 /// Progressive disclosure inset card (`disclosure-controls.md`, `settings.md`).
 /// Keeps advanced/secondary tuning cleanly tucked away until expanded.
 pub fn disclosure_card(
@@ -841,15 +1025,11 @@ pub fn disclosure_card(
                         .child(sub),
                 ),
         )
-        .child(icons::icon(
-            if expanded {
-                icons::CHEVRON_DOWN
-            } else {
-                icons::CHEVRON_RIGHT
-            },
-            13.0,
-            theme::ink_muted(),
-        ))
+        .child(RotatingChevron {
+            id: ElementId::Name(SharedString::from(format!("disc-chev-{id}"))),
+            expanded,
+            reduced_motion,
+        })
         .into_any_element();
 
     let mut card = div()
@@ -881,9 +1061,8 @@ pub fn disclosure_card(
         {
             body.with_animation(
                 SharedString::from(format!("disc-reveal-{id}-{seq}")),
-                Animation::new(Duration::from_millis(145))
-                    .with_easing(theme::ease_spring_critically_damped),
-                |el, d| el.opacity(0.15 + 0.85 * d),
+                Animation::new(Duration::from_millis(165)).with_easing(theme::ease_apple_spring),
+                |el, d| el.mt(px(theme::sf((1.0 - d) * -6.0))).opacity(0.15 + 0.85 * d),
             )
             .into_any_element()
         } else {
@@ -1001,5 +1180,34 @@ mod tests {
             assert_eq!(pad_x + thumb_sz + pad_x, track_h, "scale={scale}");
             assert!(travel > 0.0, "scale={scale}");
         }
+    }
+
+    #[test]
+    fn chevron_anim_state_starts_settled_and_interrupts_from_current_angle() {
+        let t0 = Instant::now();
+        let mut st = ChevronAnimState::settled(false);
+        assert_eq!(st.sample(t0), (0.0, false));
+
+        // Expand starts animating from 0 -> FRAC_PI_2
+        st.set_expanded(true, t0, false);
+        let t_mid = t0 + Duration::from_millis(45);
+        let (mid_angle, animating) = st.sample(t_mid);
+        assert!(animating);
+        assert!(mid_angle > 0.0 && mid_angle < FRAC_PI_2);
+
+        // Interrupt mid-flight back to collapsed: starts from exact current angle (no jump)
+        st.set_expanded(false, t_mid, false);
+        let (turn_angle, animating2) = st.sample(t_mid);
+        assert!(animating2);
+        assert!((turn_angle - mid_angle).abs() < 1e-4);
+
+        // Settles cleanly at 0.0 after duration
+        let (end_angle, done) = st.sample(t_mid + Duration::from_millis(200));
+        assert!(!done);
+        assert_eq!(end_angle, 0.0);
+
+        // Reduced motion snaps immediately
+        st.set_expanded(true, t_mid, true);
+        assert_eq!(st.sample(t_mid), (FRAC_PI_2, false));
     }
 }

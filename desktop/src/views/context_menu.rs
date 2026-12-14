@@ -3,11 +3,14 @@ use gpui::{
     Point, SharedString, Size, Window,
 };
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::icons;
 use crate::theme;
 use crate::views::tooltip;
+
+const CLOSING_DURATION_MS: u64 = 125;
+const CLOSING_TTL_MS: u64 = 130;
 
 #[derive(Clone)]
 pub struct SwatchOption {
@@ -65,12 +68,20 @@ impl ContextEntry {
     }
 }
 
+pub struct ClosingContextMenu {
+    pub position: Point<Pixels>,
+    pub items: Vec<ContextEntry>,
+    pub anim_seq: u64,
+    pub started_at: Instant,
+}
+
 #[derive(Default)]
 pub struct ContextMenuState {
     pub open: bool,
     pub position: Point<Pixels>,
     pub items: Vec<ContextEntry>,
     pub anim_seq: u64,
+    pub closing_card: Option<ClosingContextMenu>,
 }
 
 impl ContextMenuState {
@@ -78,6 +89,7 @@ impl ContextMenuState {
         if items.is_empty() {
             return;
         }
+        self.closing_card = None;
         self.open = true;
         self.position = position;
         self.items = items;
@@ -85,9 +97,54 @@ impl ContextMenuState {
     }
 
     pub fn close(&mut self) {
+        if !self.open {
+            return;
+        }
         self.open = false;
-        self.items.clear();
+        if !self.items.is_empty() && !theme::reduced_motion() {
+            let items = std::mem::take(&mut self.items);
+            self.anim_seq = self.anim_seq.wrapping_add(1);
+            self.closing_card = Some(ClosingContextMenu {
+                position: self.position,
+                items,
+                anim_seq: self.anim_seq,
+                started_at: Instant::now(),
+            });
+        } else {
+            self.items.clear();
+            self.closing_card = None;
+        }
     }
+
+    #[allow(dead_code)]
+    pub fn is_closing(&self) -> bool {
+        self.closing_card
+            .as_ref()
+            .is_some_and(|c| c.started_at.elapsed() < Duration::from_millis(CLOSING_TTL_MS))
+    }
+
+    #[allow(dead_code)]
+    pub fn prune_closing(&mut self) {
+        if self
+            .closing_card
+            .as_ref()
+            .is_some_and(|c| c.started_at.elapsed() >= Duration::from_millis(CLOSING_TTL_MS))
+        {
+            self.closing_card = None;
+        }
+    }
+}
+
+fn estimate_menu_height(items: &[ContextEntry]) -> f32 {
+    items
+        .iter()
+        .map(|it| match it {
+            ContextEntry::Item { .. } => theme::sf(28.0),
+            ContextEntry::SwatchRow { .. } => theme::sf(48.0),
+            ContextEntry::Divider => theme::sf(9.0),
+        })
+        .sum::<f32>()
+        + theme::sf(12.0)
 }
 
 pub fn clamp_menu_origin(
@@ -116,16 +173,7 @@ pub fn render_context_menu(
     on_close: impl Fn(&mut Window, &mut App) + 'static + Clone,
 ) -> AnyElement {
     let menu_w = theme::sf(232.0);
-    let est_h: f32 = state
-        .items
-        .iter()
-        .map(|it| match it {
-            ContextEntry::Item { .. } => theme::sf(28.0),
-            ContextEntry::SwatchRow { .. } => theme::sf(48.0),
-            ContextEntry::Divider => theme::sf(9.0),
-        })
-        .sum::<f32>()
-        + theme::sf(12.0);
+    let est_h = estimate_menu_height(&state.items);
 
     let vh = f32::from(viewport.height).max(240.0);
     let clamped_h = est_h.min((vh - 16.0).max(160.0));
@@ -330,8 +378,11 @@ pub fn render_context_menu(
     } else {
         card.with_animation(
             SharedString::from(format!("ctx-pop-{seq}")),
-            Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_quart),
-            |el, d| el.opacity(0.2 + 0.8 * d),
+            Animation::new(Duration::from_millis(145)).with_easing(theme::ease_apple_spring),
+            move |el, d| {
+                el.opacity(0.15 + 0.85 * d)
+                    .top(px(y + theme::sf((1.0 - d) * -6.0)))
+            },
         )
         .into_any_element()
     };
@@ -352,6 +403,196 @@ pub fn render_context_menu(
         .into_any_element()
 }
 
+/// Renders a lightweight, 100% non-blocking exit ghost of the just-closed context menu.
+/// Contains ZERO backdrop and ZERO mouse/scroll handlers so clicks immediately reach the workspace behind it.
+#[allow(dead_code)]
+pub fn render_closing_context_menu(
+    state: &ContextMenuState,
+    viewport: Size<Pixels>,
+) -> Option<AnyElement> {
+    if state.open || theme::reduced_motion() {
+        return None;
+    }
+    let closing = state.closing_card.as_ref()?;
+    if closing.started_at.elapsed() >= Duration::from_millis(CLOSING_TTL_MS) {
+        return None;
+    }
+
+    let menu_w = theme::sf(232.0);
+    let est_h = estimate_menu_height(&closing.items);
+    let vh = f32::from(viewport.height).max(240.0);
+    let max_h = (vh - 16.0).max(160.0);
+    let clamped_h = est_h.min(max_h);
+    let (x, y) = clamp_menu_origin(closing.position, menu_w, clamped_h, viewport);
+    let seq = closing.anim_seq;
+
+    let card = div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(menu_w))
+        .max_h(px(max_h))
+        .overflow_hidden()
+        .py(theme::s(4.0))
+        .px(theme::s(4.0))
+        .rounded(theme::s(8.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_widget())
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .children(closing.items.iter().map(render_closing_entry));
+
+    Some(
+        card.with_animation(
+            SharedString::from(format!("ctx-close-{seq}")),
+            Animation::new(Duration::from_millis(CLOSING_DURATION_MS))
+                .with_easing(theme::ease_out_cubic),
+            move |el, d| el.opacity(1.0 - d).top(px(y + theme::sf(d * 5.0))),
+        )
+        .into_any_element(),
+    )
+}
+
+#[allow(dead_code)]
+fn render_closing_entry(entry: &ContextEntry) -> AnyElement {
+    match entry {
+        ContextEntry::Divider => div()
+            .my(theme::s(3.0))
+            .mx(theme::s(6.0))
+            .h(px(1.0))
+            .bg(theme::border_subtle())
+            .into_any_element(),
+        ContextEntry::SwatchRow { label, swatches } => div()
+            .px(theme::s(8.0))
+            .py(theme::s(5.0))
+            .flex()
+            .flex_col()
+            .gap(theme::s(5.0))
+            .child(
+                div()
+                    .text_size(theme::st(10.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::ink_muted())
+                    .child(SharedString::from(label.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(6.0))
+                    .children(swatches.iter().map(|sw| {
+                        let active = sw.active;
+                        let dot = match sw.color {
+                            Some(hex) => div()
+                                .w(theme::s(14.0))
+                                .h(theme::s(14.0))
+                                .rounded_full()
+                                .bg(rgb(hex))
+                                .border_1()
+                                .border_color(if active {
+                                    theme::ink_bright()
+                                } else {
+                                    theme::glass_rim()
+                                }),
+                            None => div()
+                                .w(theme::s(14.0))
+                                .h(theme::s(14.0))
+                                .rounded_full()
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(if active {
+                                    theme::accent_link()
+                                } else {
+                                    theme::border_widget()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(theme::st(8.5))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::ink_secondary())
+                                .child("A"),
+                        };
+                        div()
+                            .w(theme::s(20.0))
+                            .h(theme::s(20.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(active, |el| {
+                                el.bg(theme::bg_list_active())
+                                    .border_1()
+                                    .border_color(theme::accent())
+                            })
+                            .child(dot)
+                    })),
+            )
+            .into_any_element(),
+        ContextEntry::Item {
+            icon,
+            label,
+            shortcut,
+            danger,
+            ..
+        } => {
+            let is_danger = *danger;
+            div()
+                .h(theme::s(26.0))
+                .px(theme::s(8.0))
+                .rounded(theme::s(5.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(8.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(icons::icon(
+                            *icon,
+                            13.0,
+                            if is_danger {
+                                theme::danger()
+                            } else {
+                                theme::ink_secondary()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_size(theme::st(12.0))
+                                .text_color(if is_danger {
+                                    theme::danger()
+                                } else {
+                                    theme::ink_primary()
+                                })
+                                .child(SharedString::from(label.clone())),
+                        ),
+                )
+                .when_some(*shortcut, |el, keys| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(11.0))
+                            .text_color(theme::ink_muted())
+                            .child(SharedString::from(tooltip::format_shortcut(keys))),
+                    )
+                })
+                .into_any_element()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +606,44 @@ mod tests {
         assert!(x + 230.0 <= 1000.0);
         assert!(y + 220.0 <= 700.0);
         assert!(x >= 8.0 && y >= 8.0);
+    }
+
+    #[test]
+    fn context_menu_closing_lifecycle_is_non_blocking_and_prunes_cleanly() {
+        let mut st = ContextMenuState::default();
+        assert!(!st.is_closing());
+
+        st.show(
+            point(px(40.0), px(60.0)),
+            vec![ContextEntry::item(icons::COPY, "Copy", Some("Ctrl+C"), |_, _| {})],
+        );
+        assert!(st.open);
+        assert!(!st.is_closing());
+
+        st.close();
+        assert!(!st.open);
+        assert!(st.items.is_empty());
+        if !theme::reduced_motion() {
+            assert!(st.is_closing());
+            assert!(st.closing_card.is_some());
+            // Duplicate close() while already closed must not clobber the active exit animation.
+            st.close();
+            assert!(st.closing_card.is_some());
+            // Re-opening interrupts and clears any in-flight closing ghost.
+            st.show(
+                point(px(80.0), px(90.0)),
+                vec![ContextEntry::item(icons::COPY, "Copy", None, |_, _| {})],
+            );
+            assert!(!st.is_closing());
+            assert!(st.closing_card.is_none());
+            // Expired closing card prunes cleanly.
+            st.close();
+            if let Some(ref mut c) = st.closing_card {
+                c.started_at = Instant::now() - Duration::from_millis(CLOSING_TTL_MS + 10);
+            }
+            assert!(!st.is_closing());
+            st.prune_closing();
+            assert!(st.closing_card.is_none());
+        }
     }
 }

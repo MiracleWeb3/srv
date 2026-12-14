@@ -1,6 +1,7 @@
 use gpui::{
-    div, prelude::*, px, relative, rgb, AnyElement, Context, Entity, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, MouseButton, Pixels, Point, SharedString, Subscription, Window,
+    div, prelude::*, px, relative, rgb, Animation, AnimationExt, AnyElement, Context, Entity,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Pixels, Point, SharedString,
+    Subscription, Window,
 };
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -104,6 +105,7 @@ pub enum SettingsAction {
     SetEditorFont(String),
     SetUiFont(String),
     SetTerminalCursorShape(String),
+    ToggleSmoothCursor,
     SetTerminalScrollback(usize),
     ToggleShowFilesInExplorer,
     ToggleAutoOpenSession,
@@ -689,6 +691,7 @@ impl Render for SettingsWindow {
 fn toggle_action_key(act: &SettingsAction) -> Option<&'static str> {
     match act {
         SettingsAction::ToggleReducedMotion => Some("Reduced Motion"),
+        SettingsAction::ToggleSmoothCursor => Some("Smooth Smear Cursor"),
         SettingsAction::ToggleShowFilesInExplorer => Some("Show File Tree in Sidebar"),
         SettingsAction::ToggleAutoOpenSession => Some("Auto-Open First Session"),
         SettingsAction::ToggleOpenFilesInWindow => Some("Open Files in Separate Window"),
@@ -891,6 +894,31 @@ pub fn render_settings_view(
                 }),
         );
 
+    let detail_content = div()
+        .w_full()
+        .max_w(theme::s(540.0))
+        .flex_shrink_0()
+        .pb(theme::s(28.0))
+        .flex()
+        .flex_col()
+        .gap(theme::s(18.0))
+        .children(detail_sections);
+
+    let detail_content_el: AnyElement = if reduced_motion {
+        detail_content.into_any_element()
+    } else {
+        detail_content
+            .with_animation(
+                SharedString::from(format!("settings-pane-enter-{}", current_tab.index())),
+                Animation::new(Duration::from_millis(165)).with_easing(theme::ease_apple_spring),
+                |el, d| {
+                    el.mt(px(theme::sf((1.0 - d) * 8.0)))
+                        .opacity(0.25 + 0.75 * d)
+                },
+            )
+            .into_any_element()
+    };
+
     let detail_scroll = div()
         .id(SharedString::from(format!(
             "settings-scroll-{}",
@@ -905,17 +933,7 @@ pub fn render_settings_view(
         .flex()
         .flex_col()
         .items_center()
-        .child(
-            div()
-                .w_full()
-                .max_w(theme::s(540.0))
-                .flex_shrink_0()
-                .pb(theme::s(28.0))
-                .flex()
-                .flex_col()
-                .gap(theme::s(18.0))
-                .children(detail_sections),
-        );
+        .child(detail_content_el);
 
     let detail_pane = div()
         .flex_1()
@@ -1043,6 +1061,8 @@ fn render_appearance_pane(
     let term_reset_delta = theme::DEFAULT_FONT_SIZE - settings.terminal_font_size;
     let editor_reset_delta = theme::DEFAULT_FONT_SIZE - settings.editor_font_size;
 
+    let reduced_motion = settings.reduced_motion || theme::reduced_motion();
+
     // 1. Primary macOS Appearance card: Auto | Light | Dark + Dynamic Chameleon Chrome
     let appearance_card = ui::inset_group(
         None,
@@ -1051,7 +1071,11 @@ fn render_appearance_pane(
             div()
                 .px(theme::s(14.0))
                 .py(theme::s(14.0))
-                .child(render_primary_appearance_picker(&settings.theme, on_action.clone()))
+                .child(render_primary_appearance_picker(
+                    &settings.theme,
+                    reduced_motion,
+                    on_action.clone(),
+                ))
                 .into_any_element(),
             ui::segmented_row(
                 "Dynamic Chrome",
@@ -1230,7 +1254,11 @@ fn render_appearance_pane(
         vec![div()
             .px(theme::s(14.0))
             .py(theme::s(12.0))
-            .child(render_custom_theme_grid(&settings.theme, on_action.clone()))
+            .child(render_custom_theme_grid(
+                &settings.theme,
+                reduced_motion,
+                on_action.clone(),
+            ))
             .into_any_element()],
     );
 
@@ -1335,6 +1363,18 @@ fn render_terminal_pane(
                 {
                     let cb = on_action.clone();
                     move |val, w, cx| cb(SettingsAction::SetTerminalCursorShape(val), w, cx)
+                },
+            ),
+            ui::toggle_row(
+                "Smooth Smear Cursor",
+                Some("GPU cursor glide trail while typing or navigating"),
+                settings.smooth_cursor,
+                false,
+                ui_state.anim_seq_for("Smooth Smear Cursor"),
+                settings.reduced_motion,
+                {
+                    let cb = on_action.clone();
+                    move |w, cx| cb(SettingsAction::ToggleSmoothCursor, w, cx)
                 },
             ),
             ui::popup_row(
@@ -2620,6 +2660,7 @@ fn format_update_status_line(
 /// Iconic macOS System Settings 3-up Appearance Picker: Auto (split Light/Dark) | Light | Dark.
 fn render_primary_appearance_picker(
     theme_pref: &str,
+    reduced_motion: bool,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
     let is_auto = theme::is_auto_theme_key(theme_pref);
@@ -2655,6 +2696,7 @@ fn render_primary_appearance_picker(
             .gap(theme::s(7.0))
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .h(theme::s(72.0))
                     .rounded(theme::s(10.0))
@@ -2669,7 +2711,15 @@ fn render_primary_appearance_picker(
                     .when(!selected, |el| {
                         el.hover(|s| s.border_color(theme::border_widget()))
                     })
-                    .child(preview),
+                    .child(preview)
+                    .when(selected && !reduced_motion, |el| {
+                        el.child(crate::motion::render_cursor_glint(
+                            0.5,
+                            0.0,
+                            theme::accent_link(),
+                            theme::s(8.0),
+                        ))
+                    }),
             )
             .child(
                 div()
@@ -2900,6 +2950,7 @@ fn short_theme_label(id: ThemeId) -> &'static str {
 
 fn render_custom_theme_grid(
     theme_pref: &str,
+    reduced_motion: bool,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
     const CUSTOM_ROWS: &[&[ThemeId]] = &[
@@ -2932,6 +2983,7 @@ fn render_custom_theme_grid(
 
                     div()
                         .id(SharedString::from(format!("theme-card-{}", meta.key)))
+                        .relative()
                         .flex_1()
                         .min_w_0()
                         .h(theme::s(52.0))
@@ -3025,6 +3077,14 @@ fn render_custom_theme_grid(
                                     )
                                 }),
                         )
+                        .when(is_sel && !reduced_motion, |el| {
+                            el.child(crate::motion::render_cursor_glint(
+                                0.5,
+                                0.0,
+                                theme::accent_link(),
+                                theme::s(8.0),
+                            ))
+                        })
                 }))
         }))
         .into_any_element()
