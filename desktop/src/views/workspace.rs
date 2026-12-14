@@ -5434,39 +5434,27 @@ impl Workspace {
     }
 
     fn resolve_ambient_seed(&self, cx: &App) -> Option<u32> {
-        match self.view_mode {
-            ViewMode::Access => return Some(0xFF9F0A),
-            ViewMode::Arcade => return Some(0xBF5AF2),
-            ViewMode::Settings => return None,
-            ViewMode::Terminal => {}
-        }
         let target_host = self
             .active_tab()
             .map(|t| t.server_host.clone())
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| self.active_server.clone());
-        if !target_host.is_empty() {
-            if let Some(hex) = self
-                .settings
-                .server_accents
-                .get(&target_host)
-                .and_then(|v| theme::parse_accent_color(v))
-                .or_else(|| {
-                    self.config
-                        .server_by_host(&target_host)
-                        .and_then(|s| theme::parse_accent_color(&s.color))
-                })
-            {
-                return Some(hex);
-            }
-        }
-        if let Some(tab) = self.active_tab() {
-            if let Some(pane) = tab.terminal_pane() {
-                let agent = pane.read(cx).session.agent.as_str();
-                return theme::agent_ambient_seed(agent);
-            }
-        }
-        None
+        let active_agent = self
+            .active_tab()
+            .and_then(|t| t.terminal_pane())
+            .map(|p| p.read(cx).session.agent.clone());
+        let explicit_server = (!target_host.is_empty())
+            .then(|| self.settings.server_accents.get(&target_host).map(String::as_str))
+            .flatten();
+        let legacy_server_color = (!target_host.is_empty())
+            .then(|| self.config.server_by_host(&target_host).map(|s| s.color.as_str()))
+            .flatten();
+        resolve_ambient_seed_priority(
+            self.view_mode,
+            explicit_server,
+            active_agent.as_deref(),
+            legacy_server_color,
+        )
     }
 
     fn record_telemetry_sample(&mut self, host: &str, st: &SystemStats) {
@@ -22593,6 +22581,30 @@ fn secondary_btn(
         .child(label)
 }
 
+fn resolve_ambient_seed_priority(
+    view_mode: ViewMode,
+    explicit_server_accent: Option<&str>,
+    active_agent: Option<&str>,
+    legacy_server_color: Option<&str>,
+) -> Option<u32> {
+    match view_mode {
+        ViewMode::Access => return Some(0xFF9F0A),
+        ViewMode::Arcade => return Some(0xBF5AF2),
+        ViewMode::Settings => return None,
+        ViewMode::Terminal => {}
+    }
+    // 1. Explicit Desktop Server Accent pin (set via Server RMB menu; None = Auto).
+    if let Some(hex) = explicit_server_accent.and_then(theme::parse_accent_color) {
+        return Some(hex);
+    }
+    // 2. Active AI coding agent brand hue (takes precedence over config.yaml's auto-assigned badge color).
+    if let Some(hex) = active_agent.and_then(theme::agent_ambient_seed) {
+        return Some(hex);
+    }
+    // 3. Fallback for Welcome Hub / plain Shell / Editor tabs: legacy server.color from config.yaml.
+    legacy_server_color.and_then(theme::parse_accent_color)
+}
+
 fn collect_branch_ratios(node: &SplitNode, out: &mut Vec<(u64, f32)>) {
     if let SplitNode::Branch {
         id,
@@ -23969,5 +23981,50 @@ mod tests {
             Some(ActiveBlockingModal::NewSession),
             false
         ));
+    }
+
+    #[test]
+    fn active_agent_beats_legacy_config_server_color_unless_explicitly_pinned() {
+        // Legacy config.yaml assigns e.g. `#b4befe` / `#89b4fa` to every server automatically;
+        // opening Claude Code must still morph the chrome to Claude terracotta (`#D97757`).
+        assert_eq!(
+            resolve_ambient_seed_priority(
+                ViewMode::Terminal,
+                None,
+                Some("claude"),
+                Some("#b4befe"),
+            ),
+            Some(0xD97757)
+        );
+        // Switching to Codex morphs to emerald, even with legacy server.color set.
+        assert_eq!(
+            resolve_ambient_seed_priority(
+                ViewMode::Terminal,
+                None,
+                Some("codex"),
+                Some("#89b4fa"),
+            ),
+            Some(0x30D158)
+        );
+        // Explicit Server Accent pin from Desktop RMB menu overrides the active agent.
+        assert_eq!(
+            resolve_ambient_seed_priority(
+                ViewMode::Terminal,
+                Some("crimson"),
+                Some("claude"),
+                Some("#b4befe"),
+            ),
+            Some(0xE5484D)
+        );
+        // Plain shell / Welcome Hub falls back cleanly to legacy server.color.
+        assert_eq!(
+            resolve_ambient_seed_priority(
+                ViewMode::Terminal,
+                None,
+                Some("shell"),
+                Some("#b4befe"),
+            ),
+            Some(0xB4BEFE)
+        );
     }
 }

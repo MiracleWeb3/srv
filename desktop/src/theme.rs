@@ -1430,8 +1430,12 @@ fn tint_surface(
     lock_luminance: bool,
 ) -> u32 {
     let base_lab = rgb_u32_to_oklab(base_hex);
-    let mut ta = base_lab.a + (seed_lab.a - base_lab.a) * blend;
-    let mut tb = base_lab.b + (seed_lab.b - base_lab.b) * blend;
+    // Derive target chroma directly from `seed_lab` (not blended against `base_lab.a/b`)
+    // so strongly tinted base tokens (e.g. DarkModern's blue `#04395E`) never cancel warm
+    // complementary seeds (e.g. Claude `#D97757`) into muddy grey, while `strength == 0`
+    // remains byte-identical to `base_hex`.
+    let mut ta = seed_lab.a * blend;
+    let mut tb = seed_lab.b * blend;
     let tc = ta.hypot(tb);
     if tc > max_chroma && tc > 1e-6 {
         let scale = max_chroma / tc;
@@ -1738,28 +1742,28 @@ fn resolve_ambient_chrome(
     ) = match mode {
         AdaptiveChromeMode::Off => unreachable!(),
         AdaptiveChromeMode::Subtle => (
+            0.20,
+            if is_light { 0.026 } else { 0.036 },
             0.14,
-            if is_light { 0.022 } else { 0.028 },
-            0.10,
-            if is_light { 0.018 } else { 0.022 },
-            0.26,
-            0.044,
-            0.50,
-            if is_light { 0.048 } else { 0.068 },
-            0.82,
-            4.0_f32,
+            if is_light { 0.020 } else { 0.028 },
+            0.34,
+            0.052,
+            0.56,
+            if is_light { 0.052 } else { 0.078 },
+            0.94,
+            6.0_f32,
         ),
         AdaptiveChromeMode::Vivid => (
-            0.26,
-            if is_light { 0.038 } else { 0.052 },
-            0.20,
-            if is_light { 0.032 } else { 0.042 },
-            0.45,
-            0.072,
-            0.78,
-            if is_light { 0.065 } else { 0.095 },
+            0.30,
+            if is_light { 0.040 } else { 0.056 },
+            0.22,
+            if is_light { 0.034 } else { 0.046 },
+            0.50,
+            0.078,
+            0.84,
+            if is_light { 0.068 } else { 0.104 },
             1.00,
-            10.0_f32,
+            12.0_f32,
         ),
     };
 
