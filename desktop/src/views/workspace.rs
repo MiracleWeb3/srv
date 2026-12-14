@@ -1,7 +1,7 @@
 use gpui::{
     canvas, div, img, prelude::*, px, relative, size, Animation, AnimationExt, AnyElement,
     AnyWindowHandle, App, Bounds, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle,
-    Focusable, Image, KeyDownEvent, MouseButton, MouseMoveEvent, ObjectFit, Pixels, Point,
+    Focusable, Image, KeyDownEvent, MouseButton, MouseMoveEvent, ObjectFit, Pixels, Point, Rgba,
     SharedString, Subscription, Window, WindowAppearance, WindowBounds, WindowControlArea,
     WindowHandle, WindowOptions,
 };
@@ -22,7 +22,9 @@ use crate::client::{
 use crate::config::{self, Config, Server};
 use crate::icons;
 use crate::motion;
-use crate::notifications::{self, NotificationKind, SessionNotification, SessionNotifier};
+use crate::notifications::{
+    self, FoleyEvent, NotificationKind, SessionNotification, SessionNotifier,
+};
 use crate::settings::{self, DesktopSettings};
 use crate::terminal::{
     clipboard,
@@ -44,11 +46,14 @@ use crate::views::drag::{
 };
 use crate::views::editor_pane::{self, EditorPane};
 use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
-use crate::views::notification_overlay::{self, NotificationOverlay, ToastCardData, ToastTone};
+use crate::views::notification_overlay::{
+    self, NotificationOverlay, NotificationTier, ToastCardData, ToastTone,
+};
 use crate::views::onboard::{self, OnboardState, OnboardTab};
 use crate::views::palette::{self, PaletteAction, PaletteItem, PaletteState};
+use crate::views::radial_ring::{self, RadialRingAction};
 use crate::views::settings_view::{
-    self, SettingsAction, SettingsTab, SettingsUiState, SettingsWindow,
+    self, SettingsAction, SettingsTab, SettingsUiState, SettingsWindow, VoicePackViewState,
 };
 use crate::views::sidebar::{self, SidebarAction, SidebarProps, SidebarSection};
 use crate::views::terminal_pane::TerminalPane;
@@ -1546,6 +1551,12 @@ pub struct Workspace {
     settings_tab_dir: i8,
     pub(crate) settings_download_input: Entity<TextInput>,
     pub(crate) settings_mirror_input: Entity<TextInput>,
+    pub(crate) settings_voice_search_input: Entity<TextInput>,
+    pub(crate) voice_pack_catalog: Vec<crate::sound_packs::RegistryPack>,
+    pub(crate) voice_packs_installed: HashSet<String>,
+    pub(crate) voice_pack_installing: Option<String>,
+    pub(crate) voice_registry_loading: bool,
+    pub(crate) voice_pack_status: Option<String>,
     settings_ui_state: SettingsUiState,
     settings_window: Option<WindowHandle<SettingsWindow>>,
     settings_window_focus: Option<FocusHandle>,
@@ -1646,6 +1657,12 @@ pub struct Workspace {
     tab_bar_origin_x: Rc<Cell<f32>>,
     island_glint_x: Rc<Cell<f32>>,
     split_detent_active: Option<f32>,
+    radial_ring_open: bool,
+    radial_ring_sector: Option<usize>,
+    radial_ring_anim_seq: u64,
+    pane_sheen_pulses: HashMap<(String, String), (std::time::Instant, Rgba)>,
+    completion_streak: u8,
+    last_completion_at: Option<std::time::Instant>,
     motion_ticking: bool,
     last_motion_tick: std::time::Instant,
     _appearance_sub: Subscription,
@@ -1917,6 +1934,21 @@ impl Workspace {
             ti.set_value(initial_mir, cx);
             ti
         });
+        let ws_voice_change = cx.entity().clone();
+        let settings_voice_search_input = cx.new(|cx| {
+            TextInput::new(
+                "Search 397 voice packs (warcraft, peon, glados, dota, gta, ru…)",
+                cx,
+            )
+            .on_change(move |_, _, cx| {
+                ws_voice_change.update(cx, |_, cx| {
+                    cx.notify();
+                    cx.refresh_windows();
+                });
+            })
+        });
+        let voice_pack_catalog = crate::sound_packs::load_cached_registry();
+        let voice_packs_installed = crate::sound_packs::list_installed_pack_ids();
         let (transfer_tx, mut transfer_rx) = mpsc::unbounded_channel::<TransferUpdate>();
         let groups = if desktop_settings.swap_blocks {
             [PaneGroup::new(GroupRole::Agent), PaneGroup::new(GroupRole::Code)]
@@ -1961,6 +1993,12 @@ impl Workspace {
             settings_tab_dir: 1,
             settings_download_input,
             settings_mirror_input,
+            settings_voice_search_input,
+            voice_pack_catalog,
+            voice_packs_installed,
+            voice_pack_installing: None,
+            voice_registry_loading: false,
+            voice_pack_status: None,
             settings_ui_state,
             settings_window: None,
             settings_window_focus: None,
@@ -2056,6 +2094,12 @@ impl Workspace {
             tab_bar_origin_x: Rc::new(Cell::new(0.0)),
             island_glint_x: Rc::new(Cell::new(0.5)),
             split_detent_active: None,
+            radial_ring_open: false,
+            radial_ring_sector: None,
+            radial_ring_anim_seq: 0,
+            pane_sheen_pulses: HashMap::new(),
+            completion_streak: 0,
+            last_completion_at: None,
             motion_ticking: false,
             last_motion_tick: std::time::Instant::now(),
             _appearance_sub,
@@ -2944,6 +2988,171 @@ impl Workspace {
         .detach();
     }
 
+    fn play_foley(&self, event: FoleyEvent) {
+        if self.settings.notify_sound && self.settings.notify_sound_volume > 0.01 {
+            notifications::play_ui_foley(
+                event,
+                self.settings.foley_level(),
+                self.settings.notify_sound_volume,
+            );
+        }
+    }
+
+    fn trigger_pane_sheen(&mut self, host: &str, session_id: &str, color: Rgba, cx: &mut Context<Self>) {
+        if self.settings.reduced_motion || theme::reduced_motion() {
+            return;
+        }
+        self.pane_sheen_pulses.insert(
+            (host.to_string(), session_id.to_string()),
+            (std::time::Instant::now(), color),
+        );
+        self.ensure_workspace_motion_ticker(cx);
+    }
+
+    fn sync_voice_catalog(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.voice_registry_loading {
+            return;
+        }
+        self.voice_registry_loading = true;
+        if force {
+            self.voice_pack_status = Some("Syncing OpenPeon voice pack registry…".to_string());
+        }
+        cx.notify();
+        cx.refresh_windows();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { crate::sound_packs::fetch_and_cache_registry(force).await })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.voice_registry_loading = false;
+                ws.voice_packs_installed = crate::sound_packs::list_installed_pack_ids();
+                match res {
+                    Ok(Ok(catalog)) => {
+                        let count = catalog.len();
+                        ws.voice_pack_catalog = catalog;
+                        if force {
+                            ws.voice_pack_status =
+                                Some(format!("Catalog ready: {count} voice packs available"));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if force {
+                            ws.voice_pack_status =
+                                Some(format!("Catalog sync unavailable ({e}); showing cached packs"));
+                        }
+                    }
+                    Err(e) => {
+                        if force {
+                            ws.voice_pack_status = Some(format!("Catalog task failed: {e}"));
+                        }
+                    }
+                }
+                cx.notify();
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+
+    fn select_or_install_voice_pack(&mut self, pack_id: String, cx: &mut Context<Self>) {
+        if !crate::sound_packs::is_safe_pack_id(&pack_id) {
+            return;
+        }
+        if crate::sound_packs::is_pack_installed(&pack_id) {
+            self.voice_packs_installed.insert(pack_id.clone());
+            self.settings.notify_sound_preset = crate::sound_packs::pack_key(&pack_id);
+            self.save_and_apply_settings(cx);
+            let quote = notifications::play_notification_key(
+                NotificationKind::Completed,
+                &self.settings.notify_sound_preset,
+                self.settings.notify_sound_volume.max(0.25),
+                0,
+                true,
+            );
+            let title = crate::sound_packs::display_label_for_pack_id(&pack_id);
+            self.voice_pack_status = Some(match quote {
+                Some(q) => format!("{title}: “{q}”"),
+                None => format!("{title} active"),
+            });
+            cx.notify();
+            cx.refresh_windows();
+            return;
+        }
+        if self.voice_pack_installing.is_some() {
+            return;
+        }
+        let Some(pack) = self
+            .voice_pack_catalog
+            .iter()
+            .find(|p| p.name == pack_id)
+            .cloned()
+        else {
+            self.voice_pack_status = Some(format!("Pack {pack_id} not found in catalog"));
+            cx.notify();
+            cx.refresh_windows();
+            return;
+        };
+        let label = pack.title().to_string();
+        self.voice_pack_installing = Some(pack_id.clone());
+        self.voice_pack_status = Some(format!("Downloading {label}…"));
+        cx.notify();
+        cx.refresh_windows();
+
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { crate::sound_packs::install_pack(&pack).await })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.voice_pack_installing = None;
+                match res {
+                    Ok(Ok(_manifest)) => {
+                        ws.voice_packs_installed.insert(pack_id.clone());
+                        ws.settings.notify_sound_preset = crate::sound_packs::pack_key(&pack_id);
+                        ws.save_and_apply_settings(cx);
+                        let quote = notifications::play_notification_key(
+                            NotificationKind::Completed,
+                            &ws.settings.notify_sound_preset,
+                            ws.settings.notify_sound_volume.max(0.25),
+                            0,
+                            true,
+                        );
+                        ws.voice_pack_status = Some(match quote.as_deref() {
+                            Some(q) => format!("Installed {label} — “{q}”"),
+                            None => format!("Installed {label} and activated"),
+                        });
+                        ws.push_toast_rich(
+                            ToastTone::Success,
+                            Some("claude".to_string()),
+                            "Voice Pack Ready".to_string(),
+                            label.clone(),
+                            Some("Cached offline · random non-repeating voice lines".to_string()),
+                            None,
+                            quote,
+                            NotificationTier::Major,
+                            false,
+                            0,
+                            None,
+                            false,
+                            4600,
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        ws.voice_pack_status = Some(format!("Install failed for {label}: {e}"));
+                    }
+                    Err(e) => {
+                        ws.voice_pack_status = Some(format!("Install task error: {e}"));
+                    }
+                }
+                cx.notify();
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+
     fn emit_session_notification(&mut self, ev: &SessionNotification, cx: &mut Context<Self>) {
         if !self.settings.allows_notification_kind(ev.kind) {
             return;
@@ -2961,27 +3170,67 @@ impl Workspace {
         }
         let important = ev.kind.should_play_sound();
 
-        // Only important events (Question, Completed, Stalled/Exited) play audible chimes;
+        // Track consecutive completions within 180s for the gentle musical pitch-ladder & badge.
+        let streak = if matches!(ev.kind, NotificationKind::Completed) {
+            let now = std::time::Instant::now();
+            let next = match self.last_completion_at {
+                Some(prev) if now.duration_since(prev) <= Duration::from_secs(180) => {
+                    self.completion_streak.saturating_add(1).min(9)
+                }
+                _ => 1,
+            };
+            self.completion_streak = next;
+            self.last_completion_at = Some(now);
+            next
+        } else {
+            0
+        };
+        let streak_step = streak.saturating_sub(1).min(4);
+
+        // Only important events (Question, Completed, Stalled/Exited) play audible chimes / voice lines;
         // intermediate checkpoints (`Bell`) stay visual-only.
-        if sound && important {
-            notifications::play_notification_sound_with(
+        let voice_quote = if sound && important {
+            notifications::play_notification_key(
                 ev.kind,
-                self.settings.sound_preset(),
+                &self.settings.notify_sound_preset,
                 self.settings.notify_sound_volume,
+                streak_step,
                 false,
-            );
-        }
+            )
+        } else {
+            None
+        };
         if !visual {
             return;
         }
 
         let (tone, tag, ttl) = match ev.kind {
             NotificationKind::Question => (ToastTone::Attention, "Question", 6400),
-            NotificationKind::Completed => (ToastTone::Success, "Done", 4800),
+            NotificationKind::Completed => (ToastTone::Success, "Done", 5000),
             NotificationKind::Stalled => (ToastTone::Error, "Stopped", 6400),
             NotificationKind::Exited => (ToastTone::Error, "Exited", 5200),
-            NotificationKind::Bell => (ToastTone::Info, "Checkpoint", 3800),
+            NotificationKind::Bell => (ToastTone::Info, "Checkpoint", 3600),
         };
+        let is_question = matches!(ev.kind, NotificationKind::Question);
+        let tier = notification_overlay::tier_for_notification(tone, ev.elapsed_secs, streak);
+
+        // Diegetic pane perimeter sheen in Oklab agent / status color (0% CPU after ~520ms).
+        let sheen_color = match ev.kind {
+            NotificationKind::Question => theme::waiting(),
+            NotificationKind::Stalled | NotificationKind::Exited => theme::danger(),
+            NotificationKind::Completed => {
+                if !ev.agent.trim().is_empty() {
+                    theme::agent_semantic_colors(&ev.agent).1
+                } else {
+                    theme::ready()
+                }
+            }
+            NotificationKind::Bell => theme::accent_link(),
+        };
+        if important {
+            self.trigger_pane_sheen(&ev.server_host, &ev.session_id, sheen_color, cx);
+        }
+
         let label = if ev.title.is_empty() {
             ev.agent.clone()
         } else {
@@ -2996,9 +3245,6 @@ impl Workspace {
         let eyebrow = format!("{tag} · {}", ev.server_host);
 
         if app_focused {
-            // Inside focused SRV: ALWAYS show our Apple Communication Notification banner for every
-            // sound-worthy event (never play a phantom chime with no visible banner!), and show
-            // silent checkpoints only for background tabs.
             let is_active_tab = self
                 .active_tab()
                 .and_then(|t| {
@@ -3007,13 +3253,19 @@ impl Workspace {
                 })
                 .unwrap_or(false);
             if important || !is_active_tab {
-                self.push_toast_with_agent(
+                self.push_toast_rich(
                     tone,
                     agent,
                     eyebrow,
                     label,
                     ev.detail.clone(),
+                    ev.elapsed_secs,
+                    voice_quote,
+                    tier,
+                    is_question,
+                    streak,
                     target,
+                    false,
                     ttl,
                     cx,
                 );
@@ -3021,9 +3273,6 @@ impl Workspace {
         } else if !self.settings.notify_system_overlay {
             // User disabled floating desktop overlay / OS push — keep quiet when unfocused.
         } else if notification_overlay::supports_system_overlay() {
-            // Background on X11/Windows: render our own floating system-wide GPUI overlay banner
-            // directly on the desktop instead of the plain OS notification daemon (with automatic
-            // OS fallback if the WM/GPU refuses to open a popup window).
             self.toast_seq = self.toast_seq.wrapping_add(1);
             let card = ToastCardData {
                 id: self.toast_seq,
@@ -3032,6 +3281,11 @@ impl Workspace {
                 eyebrow,
                 title: label,
                 detail: ev.detail.clone(),
+                elapsed_secs: ev.elapsed_secs,
+                voice_quote,
+                tier,
+                is_question,
+                streak,
                 ttl_ms: ttl,
                 exiting: false,
                 target_session: target,
@@ -3044,7 +3298,6 @@ impl Workspace {
                 cx,
             );
         } else if important {
-            // Wayland background fallback: only for important events (never checkpoints, never while focused).
             notifications::dispatch_os_fallback(ev, sound);
         }
     }
@@ -5634,6 +5887,12 @@ impl Workspace {
                             active = true;
                         }
 
+                        ws.pane_sheen_pulses
+                            .retain(|_, (at, _)| at.elapsed().as_secs_f32() < 0.56);
+                        if !ws.pane_sheen_pulses.is_empty() {
+                            active = true;
+                        }
+
                         if ambient_still
                             && (ws.settings_window.is_some()
                                 || ws.code_window.is_some()
@@ -5887,6 +6146,12 @@ impl Workspace {
                     self.settings_tab = tab;
                     self.settings_tab_anim_seq = self.settings_tab_anim_seq.wrapping_add(1);
                     self.settings_ui_state.clear_transient_anims();
+                    if tab == SettingsTab::Notifications {
+                        self.voice_packs_installed = crate::sound_packs::list_installed_pack_ids();
+                        if !crate::sound_packs::registry_cache_fresh() {
+                            self.sync_voice_catalog(false, cx);
+                        }
+                    }
                     cx.notify();
                 }
                 return;
@@ -5998,10 +6263,11 @@ impl Workspace {
                     ((self.settings.notify_sound_volume + d) * 10.0).round() / 10.0;
                 self.settings.clamp();
                 if self.settings.notify_sound && self.settings.notify_sound_volume > 0.01 {
-                    notifications::play_notification_sound_with(
+                    let _ = notifications::play_notification_key(
                         NotificationKind::Question,
-                        self.settings.sound_preset(),
+                        &self.settings.notify_sound_preset,
                         self.settings.notify_sound_volume,
+                        0,
                         true,
                     );
                 }
@@ -6009,10 +6275,11 @@ impl Workspace {
             SettingsAction::NotifyVolumeReset => {
                 self.settings.notify_sound_volume = 0.75;
                 if self.settings.notify_sound {
-                    notifications::play_notification_sound_with(
+                    let _ = notifications::play_notification_key(
                         NotificationKind::Question,
-                        self.settings.sound_preset(),
+                        &self.settings.notify_sound_preset,
                         self.settings.notify_sound_volume,
+                        0,
                         true,
                     );
                 }
@@ -6020,24 +6287,51 @@ impl Workspace {
             SettingsAction::SetNotifySoundPreset(preset) => {
                 self.settings.notify_sound_preset = preset;
                 self.settings.clamp();
-                notifications::play_notification_sound_with(
+                self.voice_pack_status = None;
+                let _ = notifications::play_notification_key(
                     NotificationKind::Completed,
-                    self.settings.sound_preset(),
+                    &self.settings.notify_sound_preset,
                     self.settings.notify_sound_volume.max(0.25),
+                    0,
                     true,
                 );
             }
+            SettingsAction::SetNotifyStyle(style) => {
+                self.settings.notify_style = style;
+                self.settings.clamp();
+                self.play_foley(FoleyEvent::RingTick);
+            }
+            SettingsAction::SetUiFoley(level) => {
+                self.settings.ui_foley = level;
+                self.settings.clamp();
+                self.play_foley(FoleyEvent::DetentSnap);
+            }
+            SettingsAction::SelectVoicePack(pack_id) => {
+                self.select_or_install_voice_pack(pack_id, cx);
+                return;
+            }
+            SettingsAction::RefreshVoiceCatalog => {
+                self.sync_voice_catalog(true, cx);
+                return;
+            }
             SettingsAction::TestNotificationSound(kind) => {
-                notifications::play_notification_sound_with(
+                let quote = notifications::play_notification_key(
                     kind,
-                    self.settings.sound_preset(),
+                    &self.settings.notify_sound_preset,
                     self.settings.notify_sound_volume.max(0.25),
+                    0,
                     true,
                 );
+                if let Some(q) = quote {
+                    let lbl = self.settings.sound_display_label();
+                    self.voice_pack_status = Some(format!("{lbl}: “{q}”"));
+                    cx.notify();
+                    cx.refresh_windows();
+                }
                 return;
             }
             SettingsAction::TestNotification => {
-                let preset = self.settings.sound_preset();
+                let sound_label = self.settings.sound_display_label();
                 let preview_agent = if self.settings.default_agent.is_empty()
                     || self.settings.default_agent.eq_ignore_ascii_case("auto")
                 {
@@ -6045,15 +6339,19 @@ impl Workspace {
                 } else {
                     self.settings.default_agent.clone()
                 };
-                if self.settings.notify_sound && self.settings.notify_sound_volume > 0.01 {
-                    notifications::play_notification_sound_with(
+                let quote = if self.settings.notify_sound && self.settings.notify_sound_volume > 0.01
+                {
+                    notifications::play_notification_key(
                         NotificationKind::Question,
-                        preset,
+                        &self.settings.notify_sound_preset,
                         self.settings.notify_sound_volume,
+                        0,
                         true,
-                    );
-                }
-                let detail = format!("{} sound pack · hover to pause or dismiss", preset.label());
+                    )
+                } else {
+                    None
+                };
+                let detail = format!("{sound_label} · hover to pause or dismiss");
                 if self.settings.notify_system_overlay && notification_overlay::supports_system_overlay() {
                     self.toast_seq = self.toast_seq.wrapping_add(1);
                     let card = ToastCardData {
@@ -6063,21 +6361,32 @@ impl Workspace {
                         eyebrow: "Question · local".into(),
                         title: "Ready to apply changes?".into(),
                         detail: Some(detail),
-                        ttl_ms: 5200,
+                        elapsed_secs: Some(142),
+                        voice_quote: quote,
+                        tier: NotificationTier::Standard,
+                        is_question: true,
+                        streak: 0,
+                        ttl_ms: 5600,
                         exiting: false,
                         target_session: None,
                         restart_on_click: false,
                     };
                     self.push_system_overlay_card(card, None, self.settings.notify_sound, cx);
                 } else {
-                    self.push_toast_with_agent(
+                    self.push_toast_rich(
                         ToastTone::Attention,
                         Some(preview_agent),
                         "Question · local".into(),
                         "Ready to apply changes?".into(),
                         Some(detail),
+                        Some(142),
+                        quote,
+                        NotificationTier::Standard,
+                        true,
+                        0,
                         None,
-                        5000,
+                        false,
+                        5600,
                         cx,
                     );
                 }
@@ -8049,6 +8358,44 @@ impl Workspace {
         ttl_ms: u64,
         cx: &mut Context<Self>,
     ) {
+        let tier = notification_overlay::tier_for_notification(tone, None, 0);
+        let is_question = matches!(tone, ToastTone::Attention);
+        self.push_toast_rich(
+            tone,
+            agent,
+            eyebrow,
+            title,
+            detail,
+            None,
+            None,
+            tier,
+            is_question,
+            0,
+            target_session,
+            restart_on_click,
+            ttl_ms,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_toast_rich(
+        &mut self,
+        tone: ToastTone,
+        agent: Option<String>,
+        eyebrow: String,
+        title: String,
+        detail: Option<String>,
+        elapsed_secs: Option<u64>,
+        voice_quote: Option<String>,
+        tier: NotificationTier,
+        is_question: bool,
+        streak: u8,
+        target_session: Option<(String, String)>,
+        restart_on_click: bool,
+        ttl_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let id = self.toast_seq;
         self.toasts.push(ToastCardData {
@@ -8058,12 +8405,17 @@ impl Workspace {
             eyebrow,
             title,
             detail,
+            elapsed_secs,
+            voice_quote,
+            tier,
+            is_question,
+            streak,
             ttl_ms,
             exiting: false,
             target_session,
             restart_on_click,
         });
-        while self.toasts.len() > 3 {
+        while self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
         cx.notify();
@@ -11861,6 +12213,12 @@ impl Workspace {
                 action: PaletteAction::ToggleMissionControl,
             },
             PaletteItem {
+                title: "Radial Command Ring".into(),
+                subtitle: "visionOS Liquid Glass 6-sector command wheel (flick or press 1–6)".into(),
+                badge: "F2".into(),
+                action: PaletteAction::ToggleRadialRing,
+            },
+            PaletteItem {
                 title: "Quick Look Selected File".into(),
                 subtitle: "Floating Finder-style preview of the selected Explorer file".into(),
                 badge: "Space".into(),
@@ -12022,6 +12380,9 @@ impl Workspace {
             PaletteAction::ToggleMissionControl => {
                 self.toggle_mission_control(window, cx);
             }
+            PaletteAction::ToggleRadialRing => {
+                self.toggle_radial_ring(window, cx);
+            }
             PaletteAction::QuickLookSelectedFile => {
                 self.quick_look_selected_file(Some(window), cx);
             }
@@ -12153,6 +12514,7 @@ impl Workspace {
 
     fn has_blocking_overlay(&self, window: &Window) -> bool {
         self.mission_control_open
+            || self.radial_ring_open
             || self.quick_look.is_some()
             || should_block_background_hotkeys(
                 self.confirm_modal_in_window(window),
@@ -12183,6 +12545,11 @@ impl Workspace {
         } else if self.confirm_modal_in_window(window) {
             self.confirm_modal = None;
             self.confirm_modal_window = None;
+            true
+        } else if self.radial_ring_open {
+            self.radial_ring_open = false;
+            self.radial_ring_sector = None;
+            self.ensure_workspace_motion_ticker(cx);
             true
         } else if self.quick_look.is_some() {
             self.close_quick_look(cx);
@@ -12269,6 +12636,31 @@ impl Workspace {
             self.restore_focus(window, cx);
             cx.notify();
             return;
+        }
+        // Radial Command Ring keyboard navigation (1–6, Enter).
+        if self.radial_ring_open && !self.confirm_modal_in_window(window) {
+            if !mods.control && !mods.alt && !mods.platform {
+                let k = ks.key.to_ascii_lowercase();
+                if let Some(ch) = k.chars().next().filter(|c| k.len() == 1 && ('1'..='6').contains(c))
+                {
+                    let idx = (ch as u8 - b'1') as usize;
+                    if let Some(action) = RadialRingAction::from_index(idx) {
+                        cx.stop_propagation();
+                        self.execute_radial_action(action, window, cx);
+                        return;
+                    }
+                }
+                if (k == "enter" || k == "return") && self.radial_ring_sector.is_some() {
+                    if let Some(action) = self
+                        .radial_ring_sector
+                        .and_then(RadialRingAction::from_index)
+                    {
+                        cx.stop_propagation();
+                        self.execute_radial_action(action, window, cx);
+                        return;
+                    }
+                }
+            }
         }
         // Quick Look keyboard controls: Space closes, Enter opens full file in Editor.
         if let Some(ql) = self.quick_look.clone() {
@@ -12489,6 +12881,9 @@ impl Workspace {
                 || (cmd == WorkbenchHotkey::ToggleMissionControl
                     && self.mission_control_open
                     && !self.confirm_modal_in_window(window))
+                || (cmd == WorkbenchHotkey::ToggleRadialRing
+                    && self.radial_ring_open
+                    && !self.confirm_modal_in_window(window))
                 || (cmd == WorkbenchHotkey::ToggleShortcuts
                     && self.shortcuts_modal
                     && !self.confirm_modal_in_window(window));
@@ -12502,6 +12897,7 @@ impl Workspace {
             WorkbenchHotkey::CloseTab => self.close_focused_tab(window, cx),
             WorkbenchHotkey::TogglePalette => self.open_palette(window, cx),
             WorkbenchHotkey::ToggleMissionControl => self.toggle_mission_control(window, cx),
+            WorkbenchHotkey::ToggleRadialRing => self.toggle_radial_ring(window, cx),
             WorkbenchHotkey::ToggleComposer => self.toggle_composer(window, cx),
             WorkbenchHotkey::ToggleSidebar => self.toggle_sidebar(cx),
             WorkbenchHotkey::ToggleSplit => self.toggle_split(cx),
@@ -15542,6 +15938,18 @@ impl Workspace {
                 } else {
                     None
                 };
+                let sheen_info = if !self.settings.reduced_motion && !theme::reduced_motion() {
+                    group.tabs[tab_idx].session_id().and_then(|sid| {
+                        self.pane_sheen_pulses
+                            .get(&(group.tabs[tab_idx].server_host.clone(), sid.to_string()))
+                            .and_then(|(at, col)| {
+                                let p = at.elapsed().as_secs_f32() / 0.56;
+                                (p < 1.0).then_some((p, *col))
+                            })
+                    })
+                } else {
+                    None
+                };
                 let leaf_el = div()
                     .id(SharedString::from(format!("cs-leaf-{slot}-{tab_id}")))
                     .relative()
@@ -15588,6 +15996,9 @@ impl Workspace {
                     })
                     .when_some(beam_info, |el, (phase, energy, col)| {
                         el.child(motion::render_border_beam(phase, energy, col, px(0.0)))
+                    })
+                    .when_some(sheen_info, |el, (progress, col)| {
+                        el.child(motion::render_pane_completion_sheen(progress, col))
                     });
 
                 if let Some(ps) =
@@ -15821,6 +16232,9 @@ impl Workspace {
                                 0.015,
                             );
                             let rel = rel.clamp(0.14, 0.86);
+                            if hit.is_some() && hit != ws.split_detent_active {
+                                ws.play_foley(FoleyEvent::DetentSnap);
+                            }
                             ws.split_detent_active = hit;
                             if let Some(layout) = ws.groups[slot].splits.get_mut(&split_id) {
                                 ws.split_ratio_anim = None;
@@ -16311,12 +16725,29 @@ impl Workspace {
             }
             .into_any_element()
         } else if let Some(pane) = active_tab_el {
+            let single_sheen = if !self.settings.reduced_motion && !theme::reduced_motion() {
+                group.active_tab().and_then(|t| {
+                    let sid = t.session_id()?;
+                    self.pane_sheen_pulses
+                        .get(&(t.server_host.clone(), sid.to_string()))
+                        .and_then(|(at, col)| {
+                            let p = at.elapsed().as_secs_f32() / 0.56;
+                            (p < 1.0).then_some((p, *col))
+                        })
+                })
+            } else {
+                None
+            };
             div()
+                .relative()
                 .flex_1()
                 .w_full()
                 .min_h_0()
                 .overflow_hidden()
                 .child(pane)
+                .when_some(single_sheen, |el, (progress, col)| {
+                    el.child(motion::render_pane_completion_sheen(progress, col))
+                })
                 .into_any_element()
         } else {
             let hint = match role {
@@ -18657,6 +19088,8 @@ impl Workspace {
             36.0
         };
         let ws_ent = cx.entity().downgrade();
+        let notify_style = self.settings.notification_style();
+        let total_toasts = self.toasts.len();
         Some(
             div()
                 .id("global-toast-stack")
@@ -18666,17 +19099,20 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .items_end()
-                .gap(theme::s(2.0))
-                .children(self.toasts.iter().map(|t| {
+                .gap(theme::s(5.0))
+                .children(self.toasts.iter().enumerate().map(|(idx, t)| {
                     let id = t.id;
                     let target = t.target_session.clone();
                     let restart_on_click = t.restart_on_click;
+                    let compact_stack = total_toasts > 1 && idx + 1 < total_toasts;
                     let ws_h = ws_ent.clone();
                     let ws_c = ws_ent.clone();
                     let ws_d = ws_ent.clone();
-                    notification_overlay::render_toast_card(
+                    notification_overlay::render_toast_card_styled(
                         t,
                         "toast",
+                        notify_style,
+                        compact_stack,
                         move |_, _, cx| {
                             if let Some(ent) = ws_h.upgrade() {
                                 ent.update(cx, |_, cx| cx.notify());
@@ -19123,12 +19559,171 @@ impl Workspace {
         )
     }
 
+    fn count_waiting_sessions(&self) -> usize {
+        self.sessions_by_server
+            .values()
+            .flat_map(|list| list.iter())
+            .filter(|s| !s.exited && s.waiting)
+            .count()
+    }
+
+    fn jump_to_next_waiting_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let active_sid = self
+            .active_tab()
+            .and_then(|t| t.session_id().map(str::to_string));
+        let mut hosts: Vec<String> = Vec::new();
+        if !self.active_server.is_empty() {
+            hosts.push(self.active_server.clone());
+        }
+        for h in self.sessions_by_server.keys() {
+            if h != &self.active_server {
+                hosts.push(h.clone());
+            }
+        }
+        let mut first_other: Option<(String, String)> = None;
+        let mut fallback_any: Option<(String, String)> = None;
+        for host in hosts {
+            if let Some(list) = self.sessions_by_server.get(&host) {
+                for s in list {
+                    if s.exited || !s.waiting {
+                        continue;
+                    }
+                    if fallback_any.is_none() {
+                        fallback_any = Some((host.clone(), s.id.clone()));
+                    }
+                    if active_sid.as_deref() != Some(s.id.as_str()) && first_other.is_none() {
+                        first_other = Some((host.clone(), s.id.clone()));
+                    }
+                }
+            }
+        }
+        if let Some((host, sid)) = first_other.or(fallback_any) {
+            self.jump_to_notification_session(&host, &sid, window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn toggle_radial_ring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.radial_ring_open {
+            self.radial_ring_open = false;
+            self.radial_ring_sector = None;
+            self.restore_focus(window, cx);
+        } else {
+            self.palette.open = false;
+            self.mission_control_open = false;
+            self.quick_look = None;
+            self.transfers_open = false;
+            self.context_menu.close();
+            self.pane_settings_popover = None;
+            self.radial_ring_open = true;
+            self.radial_ring_sector = None;
+            self.radial_ring_anim_seq = self.radial_ring_anim_seq.wrapping_add(1);
+            self.root_focus.focus(window);
+            self.play_foley(FoleyEvent::RingOpen);
+        }
+        self.ensure_workspace_motion_ticker(cx);
+        cx.notify();
+    }
+
+    fn execute_radial_action(
+        &mut self,
+        action: RadialRingAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.radial_ring_open = false;
+        self.radial_ring_sector = None;
+        self.play_foley(FoleyEvent::RingConfirm);
+        match action {
+            RadialRingAction::JumpWaiting => {
+                if !self.jump_to_next_waiting_agent(window, cx) {
+                    self.show_toast("All agents clear — none waiting for input", false, cx);
+                    self.restore_focus(window, cx);
+                }
+            }
+            RadialRingAction::MissionControl => {
+                self.toggle_mission_control(window, cx);
+            }
+            RadialRingAction::SplitOrGrid => {
+                self.toggle_split(cx);
+                self.restore_focus(window, cx);
+            }
+            RadialRingAction::NewAgent => {
+                self.open_new_session_modal(window, cx);
+            }
+            RadialRingAction::QuickLook => {
+                if !self.quick_look_selected_file(Some(window), cx) {
+                    self.sidebar_open = true;
+                    self.files_expanded = true;
+                    self.show_toast("Select a file in Explorer, then press Space for Quick Look", false, cx);
+                    self.restore_focus(window, cx);
+                }
+            }
+            RadialRingAction::CommandPalette => {
+                self.open_palette(window, cx);
+            }
+        }
+        self.ensure_workspace_motion_ticker(cx);
+        cx.notify();
+    }
+
+    fn render_radial_ring_overlay_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.radial_ring_open {
+            return None;
+        }
+        let ws_h = cx.entity().downgrade();
+        let ws_s = cx.entity().downgrade();
+        let ws_c = cx.entity().downgrade();
+        let waiting_count = self.count_waiting_sessions();
+        let reduced = self.settings.reduced_motion || theme::reduced_motion();
+        Some(radial_ring::render_radial_ring_overlay(
+            self.radial_ring_sector,
+            waiting_count,
+            self.radial_ring_anim_seq,
+            reduced,
+            move |sector, _, cx| {
+                if let Some(ent) = ws_h.upgrade() {
+                    ent.update(cx, |ws, cx| {
+                        if ws.radial_ring_sector != sector {
+                            ws.radial_ring_sector = sector;
+                            if sector.is_some() {
+                                ws.play_foley(FoleyEvent::RingTick);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+            move |action, window, cx| {
+                if let Some(ent) = ws_s.upgrade() {
+                    ent.update(cx, |ws, cx| ws.execute_radial_action(action, window, cx));
+                }
+            },
+            move |window, cx| {
+                if let Some(ent) = ws_c.upgrade() {
+                    ent.update(cx, |ws, cx| {
+                        ws.radial_ring_open = false;
+                        ws.radial_ring_sector = None;
+                        ws.restore_focus(window, cx);
+                        ws.ensure_workspace_motion_ticker(cx);
+                        cx.notify();
+                    });
+                }
+            },
+        ))
+    }
+
     fn toggle_mission_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.play_foley(FoleyEvent::MissionToggle);
         if self.mission_control_open {
             self.mission_control_open = false;
             self.restore_focus(window, cx);
         } else {
             self.palette.open = false;
+            self.radial_ring_open = false;
+            self.radial_ring_sector = None;
             self.quick_look = None;
             self.transfers_open = false;
             self.context_menu.close();
@@ -19184,7 +19779,10 @@ impl Workspace {
             .to_string();
         self.quick_look_seq = self.quick_look_seq.wrapping_add(1);
         let seq = self.quick_look_seq;
+        self.play_foley(FoleyEvent::QuickLookPop);
         self.mission_control_open = false;
+        self.radial_ring_open = false;
+        self.radial_ring_sector = None;
         self.palette.open = false;
         self.context_menu.close();
         self.quick_look = Some(QuickLookState {
@@ -20253,6 +20851,7 @@ impl Render for Workspace {
             || island_waiting.is_some();
         let instant_motion = self.settings.reduced_motion || theme::reduced_motion();
         let has_depth_overlay = self.mission_control_open
+            || self.radial_ring_open
             || self.quick_look.is_some()
             || self.palette.open
             || self.new_session_modal.open
@@ -20409,6 +21008,14 @@ impl Render for Workspace {
         let main_area: AnyElement = if self.view_mode == ViewMode::Settings {
             let es = ws_entity.clone();
             let agent_choices = self.available_agents(&self.active_server);
+            let voice_state = VoicePackViewState {
+                catalog: self.voice_pack_catalog.clone(),
+                installed: self.voice_packs_installed.clone(),
+                installing: self.voice_pack_installing.clone(),
+                registry_loading: self.voice_registry_loading,
+                status_note: self.voice_pack_status.clone(),
+                search_query: self.settings_voice_search_input.read(cx).value.clone(),
+            };
             settings_view::render_settings_view(
                 &self.settings,
                 self.settings_tab,
@@ -20417,6 +21024,8 @@ impl Render for Workspace {
                 &agent_choices,
                 &self.settings_download_input,
                 &self.settings_mirror_input,
+                &self.settings_voice_search_input,
+                &voice_state,
                 &self.settings_ui_state,
                 true,
                 false,
@@ -20998,6 +21607,9 @@ impl Render for Workspace {
                                 0.015,
                             );
                             let rel = snapped.clamp(0.18, 0.82);
+                            if hit.is_some() && hit != ws.split_detent_active {
+                                ws.play_foley(FoleyEvent::DetentSnap);
+                            }
                             ws.split_detent_active = hit;
                             if (ws.settings.split_ratio - rel).abs() >= 0.002 {
                                 ws.settings.split_ratio = rel;
@@ -21617,6 +22229,7 @@ impl Render for Workspace {
         let pane_settings_el = render_pane_settings_popover(self, ws_entity.clone(), window, cx);
         let mission_control_el =
             self.render_mission_control_overlay(active_session_id.as_deref(), &session_activity, cx);
+        let radial_ring_el = self.render_radial_ring_overlay_el(cx);
         let quick_look_el = self.render_quick_look_overlay(cx);
 
         // Z-Depth Stage Recession (WWDC Fluid Interfaces): gently recede the workspace behind blocking modals/Mission Control.
@@ -21727,6 +22340,7 @@ impl Render for Workspace {
             )
             .when_some(transfers_popover, |root, p| root.child(p))
             .when_some(mission_control_el, |root, mc| root.child(mc))
+            .when_some(radial_ring_el, |root, rr| root.child(rr))
             .when_some(quick_look_el, |root, ql| root.child(ql))
             .when_some(onboard_modal, |root, m| root.child(m))
             .when_some(invite_modal, |root, m| root.child(m))
@@ -23598,6 +24212,8 @@ impl Render for CodeWindow {
             render_confirm_modal_view(m, reduced_motion, self.ws.clone(), handles)
         });
 
+        let cw_notify_style = self.ws.read(cx).settings.notification_style();
+        let cw_toast_total = toasts_snap.len();
         let toast_el = if toasts_snap.is_empty() {
             None
         } else {
@@ -23611,15 +24227,18 @@ impl Render for CodeWindow {
                     .flex()
                     .flex_col()
                     .items_end()
-                    .gap(theme::s(2.0))
-                    .children(toasts_snap.into_iter().map(|t| {
+                    .gap(theme::s(5.0))
+                    .children(toasts_snap.into_iter().enumerate().map(|(idx, t)| {
                         let id = t.id;
+                        let compact = cw_toast_total > 1 && idx + 1 < cw_toast_total;
                         let w0 = ws_weak.clone();
                         let w1 = ws_weak.clone();
                         let w2 = ws_weak.clone();
-                        notification_overlay::render_toast_card(
+                        notification_overlay::render_toast_card_styled(
                             &t,
                             "cw-toast",
+                            cw_notify_style,
+                            compact,
                             move |_, _, cx| {
                                 if let Some(ent) = w0.upgrade() {
                                     ent.update(cx, |_, cx| cx.notify());
@@ -24480,6 +25099,7 @@ enum WorkbenchHotkey {
     CloseTab,
     TogglePalette,
     ToggleMissionControl,
+    ToggleRadialRing,
     ToggleComposer,
     ToggleSidebar,
     ToggleSplit,
@@ -24508,8 +25128,14 @@ fn match_workbench_hotkey(
     if !ctrl && !alt && !shift && !platform && key == "f1" {
         return Some(WorkbenchHotkey::TogglePalette);
     }
+    if !ctrl && !alt && !shift && !platform && key == "f2" {
+        return Some(WorkbenchHotkey::ToggleRadialRing);
+    }
     if !ctrl && !alt && !shift && !platform && key == "f3" {
         return Some(WorkbenchHotkey::ToggleMissionControl);
+    }
+    if ((cmd && shift && !alt) || (alt && shift && !cmd)) && (key == "space" || key == " ") {
+        return Some(WorkbenchHotkey::ToggleRadialRing);
     }
     if cmd && shift && !alt {
         match norm {

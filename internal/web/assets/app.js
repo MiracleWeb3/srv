@@ -280,26 +280,52 @@ function notice(message) {
   toastTimer = setTimeout(() => { $('notice').textContent = ''; }, 3400);
 }
 
-// ── Apple & Game Web Audio Sound Engine + iOS Communication Banner ────────
+// ── Apple × Game Liquid Sound Engine (OpenPeon Voice Packs + WebAudio) & Trophy Banner ──
 const WEB_SOUND_PACKS = [
-  { id: 'glass',        label: 'Glass',         sub: 'macOS crystal shimmer',  cat: 'Apple Studio' },
-  { id: 'marimba',      label: 'Marimba',       sub: 'Warm wooden mallet',     cat: 'Apple Studio' },
-  { id: 'tri-tone',     label: 'Tri-Tone',      sub: 'Crisp three-note chime', cat: 'Apple Studio' },
-  { id: 'airy-tap',     label: 'Airy Tap',      sub: 'Soft focus tap',         cat: 'Apple Studio' },
-  { id: 'cyberpunk',    label: 'Cyberpunk',     sub: 'Neon synth arpeggio',    cat: 'Game Packs' },
-  { id: 'half-life',    label: 'Half-Life HEV', sub: 'HEV suit telemetry',     cat: 'Game Packs' },
-  { id: 'portal',       label: 'Portal',        sub: 'Aperture lab ping',      cat: 'Game Packs' },
-  { id: 'ps-trophy',    label: 'PS Trophy',     sub: 'Major-7th achievement',  cat: 'Game Packs' },
-  { id: 'minecraft-xp', label: 'Minecraft XP',  sub: 'Crystal orb cascade',    cat: 'Game Packs' },
-  { id: 'zelda-rpg',    label: 'Zelda / RPG',   sub: 'Quest clear fanfare',    cat: 'Game Packs' },
-  { id: 'pip-boy',      label: 'Pip-Boy',       sub: 'CRT click & tube chime', cat: 'Game Packs' },
-  { id: 'retro',        label: 'Arcade 8-Bit',  sub: 'Classic chiptune',       cat: 'Classic' }
+  { id: 'tahoe-trophy', label: 'Tahoe Trophy',  sub: 'Apple Liquid Glass × PS5 bloom', cat: 'Apple Studio' },
+  { id: 'glass',        label: 'Glass',         sub: 'macOS crystal shimmer',          cat: 'Apple Studio' },
+  { id: 'marimba',      label: 'Marimba',       sub: 'Warm wooden mallet',             cat: 'Apple Studio' },
+  { id: 'tri-tone',     label: 'Tri-Tone',      sub: 'Crisp three-note chime',         cat: 'Apple Studio' },
+  { id: 'airy-tap',     label: 'Airy Tap',      sub: 'Soft focus tap',                 cat: 'Apple Studio' },
+  { id: 'cyberpunk',    label: 'Cyberpunk',     sub: 'Neon synth arpeggio',            cat: 'Game Synths' },
+  { id: 'half-life',    label: 'Half-Life HEV', sub: 'HEV suit telemetry',             cat: 'Game Synths' },
+  { id: 'portal',       label: 'Portal',        sub: 'Aperture lab ping',              cat: 'Game Synths' },
+  { id: 'ps-trophy',    label: 'PS Trophy',     sub: 'Major-7th achievement',          cat: 'Game Synths' },
+  { id: 'minecraft-xp', label: 'Minecraft XP',  sub: 'Crystal orb cascade',            cat: 'Game Synths' },
+  { id: 'zelda-rpg',    label: 'Zelda / RPG',   sub: 'Quest clear fanfare',            cat: 'Game Synths' },
+  { id: 'pip-boy',      label: 'Pip-Boy',       sub: 'CRT click & tube chime',         cat: 'Game Synths' },
+  { id: 'retro',        label: 'Arcade 8-Bit',  sub: 'Classic chiptune',               cat: 'Classic' }
+];
+
+const FEATURED_VOICE_PACKS = [
+  { name: 'peon_ru', display_name: 'Орк-рабочий (Warcraft III · RU)', description: '«Готов вкалывать!», «Чё надо, хозяин?»', language: 'ru' },
+  { name: 'peasant_ru', display_name: 'Крестьянин (Warcraft III · RU)', description: '«Опять работа!», «Дело сделано!»', language: 'ru' },
+  { name: 'acolyte_ru', display_name: 'Послушник (Warcraft III · RU)', description: '«Жизнь за Нер\'зула!»', language: 'ru' },
+  { name: 'arthas_ru', display_name: 'Артас (Warcraft III · RU)', description: 'Рыцарь Смерти — русская озвучка', language: 'ru' },
+  { name: 'peon', display_name: 'Orc Peon (Warcraft III · EN)', description: '"Work, work!", "Job\'s done!"', language: 'en' },
+  { name: 'glados', display_name: 'GLaDOS (Portal)', description: 'Aperture Science deadpan voice lines', language: 'en' },
+  { name: 'hl2', display_name: 'Half-Life 2 (HEV Suit)', description: 'Black Mesa HEV telemetry & alerts', language: 'en' },
+  { name: 'dota2_invoker', display_name: 'Invoker (Dota 2)', description: 'Arcane voice lines & mastery', language: 'en' },
+  { name: 'dota2_axe', display_name: 'Axe (Dota 2)', description: '"Axe says good day, sir!"', language: 'en' },
+  { name: 'counterstrike', display_name: 'Counter-Strike', description: 'Classic tactical radio calls', language: 'en' },
+  { name: 'gta-san-andreas', display_name: 'GTA San Andreas', description: 'Mission Passed & Grove Street cues', language: 'en' },
+  { name: 'hd2_helldiver', display_name: 'Helldivers 2', description: 'Super Earth squad comms', language: 'en' },
+  { name: 'sc_scv', display_name: 'StarCraft SCV', description: '"SCV good to go, sir!"', language: 'en' },
+  { name: 'ds1-solaire', display_name: 'Solaire (Dark Souls)', description: '"Praise the Sun!"', language: 'en' },
+  { name: 'hal_2001', display_name: 'HAL 9000 (2001)', description: '"I\'m sorry, Dave"', language: 'en' },
+  { name: 'mr_meeseeks', display_name: 'Mr. Meeseeks (Rick & Morty)', description: '"I\'m Mr. Meeseeks, look at me!"', language: 'en' }
 ];
 
 let webAudioCtx = null;
 let notifBannerTimer = null;
 let notifBannerHover = false;
 let notifBannerTouchY = null;
+let voiceCatalogCache = null;
+const voiceManifestCache = new Map();
+const voiceLastPlayed = new Map();
+let webCompletionStreak = 0;
+let webLastCompletionAt = 0;
+let activeVoiceAudio = null;
 
 function ensureWebAudio() {
   const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -309,8 +335,121 @@ function ensureWebAudio() {
   return webAudioCtx;
 }
 
+function voicePackIdFromPreset(id) {
+  return typeof id === 'string' && id.startsWith('pack:') ? id.slice(5) : null;
+}
+
 function webSoundLabel(id) {
-  return WEB_SOUND_PACKS.find(p => p.id === id)?.label || 'Glass';
+  const packId = voicePackIdFromPreset(id);
+  if (packId) {
+    const m = voiceManifestCache.get(packId);
+    if (m?.display_name) return m.display_name;
+    const list = voiceCatalogCache || FEATURED_VOICE_PACKS;
+    const hit = list.find(p => p.name === packId);
+    return hit?.display_name || packId;
+  }
+  return WEB_SOUND_PACKS.find(p => p.id === id)?.label || 'Tahoe Trophy';
+}
+
+function notifyStyleLabel(style) {
+  if (style === 'classic-apple') return 'Classic Apple';
+  if (style === 'compact-feed') return 'Kill-Feed';
+  return 'Liquid Trophy';
+}
+
+function formatCompactDuration(secs) {
+  const s = Math.max(0, Math.floor(Number(secs) || 0));
+  if (s < 60) return s + 's';
+  if (s < 3600) {
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return r ? `${m}m ${String(r).padStart(2, '0')}s` : `${m}m`;
+  }
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+}
+
+async function fetchVoiceCatalog(refresh = false) {
+  if (!refresh && Array.isArray(voiceCatalogCache) && voiceCatalogCache.length) return voiceCatalogCache;
+  try {
+    const res = await api('sound-packs/catalog' + (refresh ? '?refresh=1' : ''));
+    if (Array.isArray(res?.packs) && res.packs.length) {
+      voiceCatalogCache = res.packs;
+      return voiceCatalogCache;
+    }
+  } catch {}
+  return voiceCatalogCache || FEATURED_VOICE_PACKS;
+}
+
+async function loadVoiceManifest(packId) {
+  if (voiceManifestCache.has(packId)) return voiceManifestCache.get(packId);
+  const m = await api('sound-packs/pack/' + encodeURIComponent(packId));
+  if (m && m.categories) {
+    voiceManifestCache.set(packId, m);
+    if (Array.isArray(voiceCatalogCache)) {
+      const hit = voiceCatalogCache.find(p => p.name === packId);
+      if (hit) hit.installed = true;
+    }
+    return m;
+  }
+  return null;
+}
+
+function pickVoiceClipFromManifest(packId, manifest, kind) {
+  if (!manifest?.categories) return null;
+  const order = kind === 'question'
+    ? ['input.required', 'session.start', 'task.acknowledge']
+    : kind === 'error'
+      ? ['task.error', 'resource.limit', 'user.spam']
+      : ['task.complete', 'task.acknowledge', 'session.start'];
+  let chosenCat = null;
+  let sounds = [];
+  for (const cat of order) {
+    const list = manifest.categories[cat]?.sounds;
+    if (Array.isArray(list) && list.length) {
+      chosenCat = cat;
+      sounds = list;
+      break;
+    }
+  }
+  if (!sounds.length) {
+    for (const [cat, obj] of Object.entries(manifest.categories)) {
+      if (Array.isArray(obj?.sounds) && obj.sounds.length) {
+        chosenCat = cat;
+        sounds = obj.sounds;
+        break;
+      }
+    }
+  }
+  if (!sounds.length) return null;
+  const histKey = packId + ':' + (chosenCat || 'any');
+  const prev = voiceLastPlayed.get(histKey);
+  const pool = sounds.length > 1 ? sounds.filter(s => s.file !== prev) : sounds;
+  const pick = (pool.length ? pool : sounds)[Math.floor(Math.random() * (pool.length ? pool.length : sounds.length))];
+  voiceLastPlayed.set(histKey, pick.file);
+  return pick;
+}
+
+async function playVoicePackClip(packId, kind = 'completed') {
+  try {
+    const manifest = await loadVoiceManifest(packId);
+    const clip = pickVoiceClipFromManifest(packId, manifest, kind);
+    if (!clip?.file) return null;
+    const rel = String(clip.file).split('/').map(encodeURIComponent).join('/');
+    const audioUrl = new URL(apiPrefix() + 'sound-packs/audio/' + encodeURIComponent(packId) + '/' + rel, base).toString();
+    if (activeVoiceAudio) {
+      try { activeVoiceAudio.pause(); } catch {}
+    }
+    const audio = new Audio(audioUrl);
+    audio.volume = 0.88;
+    activeVoiceAudio = audio;
+    audio.play().catch(() => playWebSound(kind, 'tahoe-trophy'));
+    return clip.label || null;
+  } catch {
+    playWebSound(kind, 'tahoe-trophy');
+    return null;
+  }
 }
 
 // Each voice: [startSec, durSec, freqStart, freqEnd, gain, waveType]
@@ -318,6 +457,10 @@ function webSoundNotes(preset, kind) {
   const q = kind === 'question';
   const e = kind === 'error';
   switch (preset) {
+    case 'tahoe-trophy':
+      return q ? [[0, .20, 440, 440, .14, 'triangle'], [0, .16, 784, 880, .22, 'sine'], [.085, .30, 1318.5, 1318.5, .24, 'sine'], [.11, .34, 1760, 1760, .14, 'sine']]
+        : e ? [[0, .24, 220, 220, .16, 'triangle'], [0, .20, 659.3, 659.3, .22, 'sine'], [.11, .32, 493.9, 493.9, .24, 'triangle']]
+        : [[0, .44, 261.6, 261.6, .14, 'triangle'], [0, .24, 1046.5, 1046.5, .22, 'sine'], [.035, .30, 1568, 1568, .22, 'sine'], [.06, .50, 523.3, 523.3, .14, 'sine'], [.075, .52, 659.3, 659.3, .14, 'sine'], [.09, .54, 784, 784, .16, 'sine'], [.105, .56, 1174.7, 1174.7, .18, 'sine']];
     case 'marimba':
       return q ? [[0, .16, 523.3, 523.3, .28, 'sine'], [.10, .22, 784, 784, .32, 'sine']]
         : e ? [[0, .16, 659.3, 659.3, .28, 'sine'], [.09, .16, 523.3, 523.3, .28, 'sine'], [.18, .22, 440, 440, .28, 'sine']]
@@ -369,11 +512,16 @@ function webSoundNotes(preset, kind) {
   }
 }
 
-function playWebSound(kind = 'completed', presetOverride = null) {
+function playWebSound(kind = 'completed', presetOverride = null, streakStep = 0) {
+  const preset = presetOverride || prefs('soundPreset', 'tahoe-trophy');
+  const packId = voicePackIdFromPreset(preset);
+  if (packId) {
+    return playVoicePackClip(packId, kind);
+  }
   const ctx = ensureWebAudio();
-  if (!ctx) return;
-  const preset = presetOverride || prefs('soundPreset', 'glass');
+  if (!ctx) return Promise.resolve(null);
   const voices = webSoundNotes(preset, kind);
+  const pitchMult = kind === 'completed' ? [1, 1.0595, 1.1225, 1.1892, 1.2599][Math.min(4, Math.max(0, streakStep))] : 1;
   const now = ctx.currentTime + 0.01;
   const master = ctx.createGain();
   const filter = ctx.createBiquadFilter();
@@ -387,8 +535,8 @@ function playWebSound(kind = 'completed', presetOverride = null) {
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = type;
-    osc.frequency.setValueAtTime(f0, now + start);
-    if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(Math.max(40, f1), now + start + dur);
+    osc.frequency.setValueAtTime(f0 * pitchMult, now + start);
+    if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(Math.max(40, f1 * pitchMult), now + start + dur);
     g.gain.setValueAtTime(0.0001, now + start);
     g.gain.linearRampToValueAtTime(vol, now + start + 0.006);
     g.gain.exponentialRampToValueAtTime(0.0001, now + start + dur);
@@ -397,13 +545,14 @@ function playWebSound(kind = 'completed', presetOverride = null) {
     osc.start(now + start);
     osc.stop(now + start + dur + 0.02);
   }
+  return Promise.resolve(null);
 }
 
 function dismissNotifBanner() {
   const host = $('notif-banner');
   if (!host) return;
   clearTimeout(notifBannerTimer);
-  host.classList.remove('open');
+  host.classList.remove('open', 'trophy', 'major', 'compact-feed');
   setTimeout(() => {
     if (!host.classList.contains('open')) {
       host.hidden = true;
@@ -412,11 +561,20 @@ function dismissNotifBanner() {
   }, 240);
 }
 
-function showNotifBanner({ session = null, kind = 'completed', titleText = '', detailText = '', agent = '' }) {
+function showNotifBanner({ session = null, kind = 'completed', titleText = '', detailText = '', agent = '', voiceQuote = '', elapsedSecs = 0, streak = 0 }) {
   const host = $('notif-banner');
   if (!host) return;
   clearTimeout(notifBannerTimer);
   host.textContent = '';
+  const style = prefs('notifyStyle', 'liquid-trophy');
+  const isTrophy = style === 'liquid-trophy';
+  const isCompact = style === 'compact-feed';
+  const isMajor = isTrophy && kind === 'completed' && (elapsedSecs >= 120 || streak >= 2);
+  host.classList.remove('trophy', 'major', 'compact-feed', 'open');
+  if (isTrophy) host.classList.add('trophy');
+  if (isMajor) host.classList.add('major');
+  if (isCompact) host.classList.add('compact-feed');
+
   const agentKey = agentBrandKey(agent || session?.agent || '');
   const pipIcon = kind === 'question' ? 'bell' : kind === 'error' ? 'close' : 'check';
   const metaText = kind === 'question' ? 'Question' : kind === 'error' ? 'Stopped' : 'Done';
@@ -426,19 +584,35 @@ function showNotifBanner({ session = null, kind = 'completed', titleText = '', d
   );
   const resolvedTitle = titleText || (session ? title(session) : 'SRV Notification');
   const resolvedDetail = detailText || (session?.preview ? String(session.preview).trim().split('\n').filter(Boolean).pop() : '') || (kind === 'question' ? 'Waiting for your input' : 'Finished working');
-  const body = el('div', { className: 'notif-body' },
+
+  const headRight = [
+    ...(isTrophy && kind === 'question' ? [el('span', { className: 'notif-codec', ariaHidden: 'true' }, el('i'), el('i'), el('i'))] : []),
+    ...(isTrophy && streak >= 2 && kind === 'completed' ? [el('span', { className: 'notif-streak' }, '×' + streak)] : []),
+    ...(elapsedSecs >= 10 ? [el('span', { className: 'notif-elapsed' + (isMajor ? ' major' : '') }, formatCompactDuration(elapsedSecs))] : []),
+    el('span', { className: 'notif-meta ' + kind }, metaText)
+  ];
+  const bodyChildren = [
     el('div', { className: 'notif-head' },
       el('span', { className: 'notif-title' }, resolvedTitle),
-      el('span', { className: 'notif-meta ' + kind }, metaText)
-    ),
-    el('div', { className: 'notif-detail' }, resolvedDetail)
-  );
+      el('span', { className: 'notif-head-meta' }, ...headRight)
+    )
+  ];
+  if (!isCompact && voiceQuote) {
+    bodyChildren.push(el('div', { className: 'notif-quote ' + kind }, '“' + voiceQuote + '”'));
+  }
+  if (!isCompact) {
+    bodyChildren.push(el('div', { className: 'notif-detail' }, resolvedDetail));
+  }
+  const body = el('div', { className: 'notif-body' }, ...bodyChildren);
   const closeBtn = el('button', {
     type: 'button',
     className: 'notif-close',
     ariaLabel: 'Dismiss notification',
     onclick: e => { e.stopPropagation(); dismissNotifBanner(); }
   }, ico('close'));
+  if (isTrophy) {
+    host.append(el('span', { className: 'notif-sheen', ariaHidden: 'true' }));
+  }
   host.append(avatar, body, closeBtn);
   host.onclick = () => {
     dismissNotifBanner();
@@ -464,18 +638,28 @@ function showNotifBanner({ session = null, kind = 'completed', titleText = '', d
   };
   host.hidden = false;
   requestAnimationFrame(() => host.classList.add('open'));
-  const ttl = kind === 'question' ? 5600 : 4200;
+  const ttl = kind === 'question' ? 5800 : 4400;
   notifBannerTimer = setTimeout(() => { if (!notifBannerHover) dismissNotifBanner(); }, ttl);
 }
 
 function triggerSessionAlert(session, kind) {
   const viewingSame = appMode === 'terminal' && session.id === active && (!isMobileViewport() || mobileInChat) && !document.hidden;
-  if (prefs('notifySound', true)) playWebSound(kind);
+  let streak = 0;
+  if (kind === 'completed') {
+    const now = Date.now();
+    webCompletionStreak = (now - webLastCompletionAt <= 180000) ? Math.min(9, webCompletionStreak + 1) : 1;
+    webLastCompletionAt = now;
+    streak = webCompletionStreak;
+  }
+  const streakStep = Math.max(0, streak - 1);
   if (prefs('vibrate', false)) {
     navigator.vibrate?.(kind === 'question' ? [18, 35, 24] : kind === 'error' ? [45, 35, 45] : 38);
   }
+  const playPromise = prefs('notifySound', true) ? playWebSound(kind, null, streakStep) : Promise.resolve(null);
   if (prefs('notifyBanner', true) && !viewingSame) {
-    showNotifBanner({ session, kind });
+    Promise.resolve(playPromise).then(quote => {
+      showNotifBanner({ session, kind, voiceQuote: quote || '', streak });
+    });
   }
 }
 
@@ -2999,10 +3183,71 @@ function settings(opts = {}) {
   ));
 
   let soundPackRow = null;
+  let bannerStyleRow = null;
+  let voiceSearchQuery = '';
   const openSoundPackPicker = () => {
     const groups = [];
-    const curPack = prefs('soundPreset', 'glass');
-    for (const cat of ['Apple Studio', 'Game Packs', 'Classic']) {
+    const curPack = prefs('soundPreset', 'tahoe-trophy');
+    const catalog = Array.isArray(voiceCatalogCache) && voiceCatalogCache.length ? voiceCatalogCache : FEATURED_VOICE_PACKS;
+    const q = voiceSearchQuery.trim().toLowerCase();
+    const filteredVoice = q
+      ? catalog.filter(p => {
+          const hay = [p.name, p.display_name, p.description, p.language, ...(p.tags || [])].join(' ').toLowerCase();
+          return q.split(/\s+/).every(t => hay.includes(t));
+        }).slice(0, 24)
+      : catalog.slice(0, 16);
+
+    const searchInput = el('input', {
+      type: 'search',
+      className: 'voice-pack-search',
+      value: voiceSearchQuery,
+      placeholder: `Search ${catalog.length} voice packs (warcraft, peon, glados, dota, ru…)`,
+      oninput: e => {
+        voiceSearchQuery = e.target.value;
+        openSoundPackPicker();
+        requestAnimationFrame(() => {
+          const inp = dialog.querySelector('.voice-pack-search');
+          if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        });
+      }
+    });
+    const voiceRows = [
+      el('div', { className: 'voice-pack-search-row' }, searchInput),
+      ...filteredVoice.map(p => {
+        const key = 'pack:' + p.name;
+        const selected = curPack === key;
+        const langTag = p.language ? String(p.language).toUpperCase() : '';
+        const statusTag = selected ? 'Active' : (p.installed ? 'Ready' : (langTag || 'Install'));
+        const rowEl = makeSheetRow(
+          selected ? 'check' : 'bell',
+          p.display_name || p.name,
+          async () => {
+            save('soundPreset', key);
+            const hintEl = soundPackRow?.querySelector('.sheet-row-hint');
+            if (hintEl) hintEl.textContent = p.display_name || p.name;
+            notice('Loading ' + (p.display_name || p.name) + '…');
+            const quote = await playVoicePackClip(p.name, 'completed');
+            if (quote) notice((p.display_name || p.name) + ': “' + quote + '”');
+            openSoundPackPicker();
+          },
+          { hint: statusTag, selected, chevron: false }
+        );
+        if (p.description) {
+          const lbl = rowEl.querySelector('.sheet-row-label');
+          if (lbl) {
+            const stack = el('span', { className: 'sheet-row-stack' },
+              el('span', { className: 'sheet-row-title' }, p.display_name || p.name),
+              el('span', { className: 'sheet-row-sub' }, p.description)
+            );
+            lbl.replaceWith(stack);
+          }
+        }
+        return rowEl;
+      })
+    ];
+    groups.push(makeSheetGroup(`Game & Media Voice Packs (${catalog.length})`, voiceRows));
+
+    for (const cat of ['Apple Studio', 'Game Synths', 'Classic']) {
       const catRows = WEB_SOUND_PACKS.filter(p => p.cat === cat).map(p =>
         makeSheetRow(
           p.id === curPack ? 'check' : 'bell',
@@ -3010,7 +3255,7 @@ function settings(opts = {}) {
           () => {
             save('soundPreset', p.id);
             playWebSound('completed', p.id);
-            const hintEl = soundPackRow?.querySelector('.ui-row-hint');
+            const hintEl = soundPackRow?.querySelector('.sheet-row-hint');
             if (hintEl) hintEl.textContent = p.label;
             openSoundPackPicker();
           },
@@ -3020,27 +3265,57 @@ function settings(opts = {}) {
       groups.push(makeSheetGroup(cat, catRows));
     }
     groups.push(makeSheetGroup('Audition', [
-      makeSheetRow('bell', 'Preview Question Tone', () => playWebSound('question')),
-      makeSheetRow('check', 'Preview Done Tone', () => playWebSound('completed')),
-      makeSheetRow('bolt', 'Test Notification Banner', () => {
+      makeSheetRow('bell', 'Preview Question', () => playWebSound('question')),
+      makeSheetRow('check', 'Preview Done', () => playWebSound('completed')),
+      makeSheetRow('bolt', 'Test Liquid Trophy Banner', async () => {
         dialog.close();
-        if (prefs('notifySound', true)) playWebSound('question');
+        const quote = prefs('notifySound', true) ? await playWebSound('question') : null;
         showNotifBanner({
           kind: 'question',
           agent: current()?.agent || 'claude',
           titleText: 'Ready to apply changes?',
-          detailText: webSoundLabel(prefs('soundPreset', 'glass')) + ' sound pack · tap to jump or swipe up'
+          detailText: webSoundLabel(prefs('soundPreset', 'tahoe-trophy')) + ' · tap to jump or swipe up',
+          voiceQuote: quote || '',
+          elapsedSecs: 142
         });
       })
     ]));
     pane('Alert Sound', groups, 'sound-packs');
+    if (!voiceCatalogCache) {
+      fetchVoiceCatalog(false).then(list => {
+        if (list.length > FEATURED_VOICE_PACKS.length && dialog.open && dialog.dataset.pane === 'sound-packs') {
+          openSoundPackPicker();
+        }
+      });
+    }
   };
 
-  soundPackRow = makeSheetRow('bell', 'Sound Pack', openSoundPackPicker, { hint: webSoundLabel(prefs('soundPreset', 'glass')) });
+  const openBannerStylePicker = () => {
+    const curStyle = prefs('notifyStyle', 'liquid-trophy');
+    const opts = [
+      { id: 'liquid-trophy', label: 'Liquid Trophy', hint: 'Apple Glass + specular sheen & Codec wave' },
+      { id: 'classic-apple', label: 'Classic Apple', hint: 'Quiet macOS / iOS Communication banner' },
+      { id: 'compact-feed',  label: 'Kill-Feed',     hint: 'Slim single-row multi-agent ticker' }
+    ];
+    pane('Banner Style', [
+      makeSheetGroup('Presentation', opts.map(o =>
+        makeSheetRow(o.id === curStyle ? 'check' : 'bell', o.label, () => {
+          save('notifyStyle', o.id);
+          const hintEl = bannerStyleRow?.querySelector('.sheet-row-hint');
+          if (hintEl) hintEl.textContent = o.label;
+          openBannerStylePicker();
+        }, { hint: o.hint, selected: o.id === curStyle })
+      ))
+    ], 'banner-style');
+  };
+
+  soundPackRow = makeSheetRow('bell', 'Sound & Voice Pack', openSoundPackPicker, { hint: webSoundLabel(prefs('soundPreset', 'tahoe-trophy')) });
+  bannerStyleRow = makeSheetRow('bolt', 'Banner Style', openBannerStylePicker, { hint: notifyStyleLabel(prefs('notifyStyle', 'liquid-trophy')) });
   sections.push(makeSheetGroup(
     'Notifications',
     [
       makeSwitchRow('bell', 'Alert Banners', prefs('notifyBanner', true), on => save('notifyBanner', on)),
+      bannerStyleRow,
       makeSwitchRow('bolt', 'Alert Sounds', prefs('notifySound', true), on => {
         save('notifySound', on);
         if (on) playWebSound('completed');
@@ -3051,7 +3326,7 @@ function settings(opts = {}) {
         if (on) navigator.vibrate?.(30);
       })
     ],
-    'Apple Studio and game-inspired alert sounds synthesized live with Web Audio.'
+    'Apple Liquid Trophy banners paired with 397 real game & media voice packs (Warcraft III, Portal, Dota, HL2) or studio Web Audio.'
   ));
 
   // Only non-tab utilities live here — Files, Grid, and Access live in the Tab Bar / Sidebar.

@@ -85,6 +85,31 @@ pub fn editor_pane_settings_key(server_host: &str, path: &str) -> String {
     format!("file:{server_host}:{path}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationStyle {
+    LiquidTrophy,
+    ClassicApple,
+    CompactFeed,
+}
+
+impl NotificationStyle {
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "classic-apple" | "classic" | "apple" => Self::ClassicApple,
+            "compact-feed" | "compact" | "kill-feed" | "feed" => Self::CompactFeed,
+            _ => Self::LiquidTrophy,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::LiquidTrophy => "liquid-trophy",
+            Self::ClassicApple => "classic-apple",
+            Self::CompactFeed => "compact-feed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopSettings {
     #[serde(default = "default_theme")]
@@ -178,6 +203,10 @@ pub struct DesktopSettings {
     pub notify_sound_volume: f32,
     #[serde(default = "default_sound_preset")]
     pub notify_sound_preset: String,
+    #[serde(default = "default_notify_style")]
+    pub notify_style: String,
+    #[serde(default = "default_ui_foley")]
+    pub ui_foley: String,
     #[serde(default = "default_auto")]
     pub default_agent: String,
     #[serde(default = "default_auto")]
@@ -298,7 +327,13 @@ fn default_notify_volume() -> f32 {
     0.75
 }
 fn default_sound_preset() -> String {
-    "glass".to_string()
+    "tahoe-trophy".to_string()
+}
+fn default_notify_style() -> String {
+    "liquid-trophy".to_string()
+}
+fn default_ui_foley() -> String {
+    "subtle".to_string()
 }
 fn default_arcade_lang() -> String {
     "ru".to_string()
@@ -367,6 +402,8 @@ impl Default for DesktopSettings {
             notify_on_bell: true,
             notify_sound_volume: default_notify_volume(),
             notify_sound_preset: default_sound_preset(),
+            notify_style: default_notify_style(),
+            ui_foley: default_ui_foley(),
             default_agent: default_auto(),
             update_source: default_auto(),
             custom_release_url: String::new(),
@@ -431,7 +468,18 @@ impl DesktopSettings {
         } else {
             default_notify_volume()
         };
-        self.notify_sound_preset = crate::notifications::SoundPreset::from_key(&self.notify_sound_preset)
+        if let Some(pack_id) = crate::sound_packs::pack_id_from_key(&self.notify_sound_preset) {
+            self.notify_sound_preset = crate::sound_packs::pack_key(pack_id);
+        } else {
+            self.notify_sound_preset =
+                crate::notifications::SoundPreset::from_key(&self.notify_sound_preset)
+                    .key()
+                    .to_string();
+        }
+        self.notify_style = NotificationStyle::from_key(&self.notify_style)
+            .key()
+            .to_string();
+        self.ui_foley = crate::notifications::FoleyLevel::from_key(&self.ui_foley)
             .key()
             .to_string();
         self.update_source = match self.update_source.trim().to_ascii_lowercase().as_str() {
@@ -560,6 +608,26 @@ impl DesktopSettings {
 
     pub fn sound_preset(&self) -> crate::notifications::SoundPreset {
         crate::notifications::SoundPreset::from_key(&self.notify_sound_preset)
+    }
+
+    pub fn active_voice_pack_id(&self) -> Option<&str> {
+        crate::sound_packs::pack_id_from_key(&self.notify_sound_preset)
+    }
+
+    pub fn sound_display_label(&self) -> String {
+        if let Some(pack_id) = self.active_voice_pack_id() {
+            crate::sound_packs::display_label_for_pack_id(pack_id)
+        } else {
+            self.sound_preset().label().to_string()
+        }
+    }
+
+    pub fn notification_style(&self) -> NotificationStyle {
+        NotificationStyle::from_key(&self.notify_style)
+    }
+
+    pub fn foley_level(&self) -> crate::notifications::FoleyLevel {
+        crate::notifications::FoleyLevel::from_key(&self.ui_foley)
     }
 
     pub fn resolved_download_dir(&self) -> PathBuf {

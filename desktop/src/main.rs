@@ -9,6 +9,7 @@ mod icons;
 mod motion;
 mod notifications;
 mod settings;
+mod sound_packs;
 mod terminal;
 mod theme;
 mod transfer;

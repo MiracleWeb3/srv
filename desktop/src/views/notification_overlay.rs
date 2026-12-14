@@ -11,7 +11,8 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions,
 };
 
-use crate::{icons, theme};
+use crate::settings::NotificationStyle;
+use crate::{icons, motion, theme};
 
 const MAX_QUEUED_CARDS: usize = 16;
 const HOVER_TICK_MS: u64 = 200;
@@ -181,6 +182,22 @@ pub enum ToastTone {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationTier {
+    /// Quick checkpoint or <15s ping.
+    Micro,
+    /// Standard agent completion, question, or error.
+    Standard,
+    /// Major milestone (long autonomous run >= 2m or multi-agent completion streak >= 2).
+    Major,
+}
+
+impl Default for NotificationTier {
+    fn default() -> Self {
+        Self::Standard
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastCardData {
     pub id: u64,
@@ -189,10 +206,257 @@ pub struct ToastCardData {
     pub eyebrow: String,
     pub title: String,
     pub detail: Option<String>,
+    /// Elapsed active work time in seconds when known.
+    pub elapsed_secs: Option<u64>,
+    /// Exact spoken quote from an installed game/media voice pack (e.g. `«Готов вкалывать!»`).
+    pub voice_quote: Option<String>,
+    pub tier: NotificationTier,
+    pub is_question: bool,
+    pub streak: u8,
     pub ttl_ms: u64,
     pub exiting: bool,
     pub target_session: Option<(String, String)>,
     pub restart_on_click: bool,
+}
+
+pub fn tier_for_notification(
+    tone: ToastTone,
+    elapsed_secs: Option<u64>,
+    streak: u8,
+) -> NotificationTier {
+    if matches!(tone, ToastTone::Info) {
+        return NotificationTier::Micro;
+    }
+    if matches!(tone, ToastTone::Success) && (elapsed_secs.unwrap_or(0) >= 120 || streak >= 2) {
+        return NotificationTier::Major;
+    }
+    NotificationTier::Standard
+}
+
+/// Compact 3-bar Apple Codec wave shown inside Question banners (fuses MGS Codec signal with
+/// macOS Siri/Liquid Glass minimalism).
+fn render_codec_wave(color: Rgba, id: u64) -> AnyElement {
+    let base = div().flex_shrink_0().child(motion::render_activity_bars(
+        [0.42, 0.92, 0.58],
+        0.92,
+        theme::s(13.0),
+        theme::s(11.0),
+        color,
+    ));
+    if theme::reduced_motion() {
+        return base.into_any_element();
+    }
+    div()
+        .flex_shrink_0()
+        .with_animation(
+            SharedString::from(format!("codec-wave-{id}")),
+            Animation::new(Duration::from_millis(860))
+                .repeat()
+                .with_easing(gpui::pulsating_between(0.0, 1.0)),
+            move |el, d| {
+                let p = d * std::f32::consts::TAU;
+                let h0 = 0.28 + 0.64 * (0.5 + 0.5 * (p + 0.2).sin());
+                let h1 = 0.34 + 0.66 * (0.5 + 0.5 * (p * 1.4 + 1.5).sin());
+                let h2 = 0.26 + 0.64 * (0.5 + 0.5 * (p * 1.1 + 3.0).sin());
+                el.child(motion::render_activity_bars(
+                    [h0, h1, h2],
+                    0.95,
+                    theme::s(13.0),
+                    theme::s(11.0),
+                    color,
+                ))
+            },
+        )
+        .into_any_element()
+}
+
+fn render_elapsed_pill(secs: u64, tone: ToastTone, is_major: bool) -> AnyElement {
+    let fg = if is_major {
+        theme::ready()
+    } else if matches!(tone, ToastTone::Attention) {
+        theme::waiting()
+    } else {
+        theme::ink_secondary()
+    };
+    let bg = if is_major {
+        theme::ready_tint()
+    } else {
+        theme::bg_surface()
+    };
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(theme::s(6.0))
+        .py(theme::s(1.5))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(if is_major {
+            theme::ready()
+        } else {
+            theme::border_subtle()
+        })
+        .font_family(theme::mono_font_family())
+        .text_size(theme::st(10.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(SharedString::from(motion::format_duration_compact(secs)))
+        .into_any_element()
+}
+
+/// Ultra-slim single-row Apple Liquid Glass Kill-Feed chip used both for `CompactFeed` mode
+/// and for older stacked alerts beneath the primary Liquid Trophy banner.
+fn render_compact_feed_chip(
+    t: &ToastCardData,
+    id_prefix: &str,
+    on_hover: impl Fn(bool, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = t.id;
+    let exiting = t.exiting;
+    let hovered = is_toast_hovered(id);
+    let (tone_color, badge_bg, icon_svg, card_bg, border_color) = tone_tokens(t.tone);
+    let title_text = truncate_chars(&t.title, 34);
+    let dur_text = t
+        .elapsed_secs
+        .filter(|&s| s >= 10)
+        .map(motion::format_duration_compact);
+    let agent_clean = t.agent.as_deref().map(str::trim).filter(|a| !a.is_empty());
+
+    let chip = div()
+        .id(SharedString::from(format!("{id_prefix}-feed-{id}")))
+        .max_w(theme::s(336.0))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(card_bg)
+        .border_1()
+        .border_color(if hovered {
+            theme::accent_link()
+        } else {
+            border_color
+        })
+        .shadow(crate::views::ui::elevation_card())
+        .cursor_pointer()
+        .occlude()
+        .px(theme::s(9.0))
+        .py(theme::s(5.5))
+        .flex()
+        .items_center()
+        .gap(theme::s(7.5))
+        .on_hover(move |&entered, window, cx| {
+            if entered {
+                set_hovered_toast(Some(id));
+            } else {
+                clear_hovered_toast(id);
+            }
+            on_hover(entered, window, cx);
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(if let Some(agent_id) = agent_clean {
+            let (brand_bg, brand_fg) = theme::agent_semantic_colors(agent_id);
+            div()
+                .w(theme::s(20.0))
+                .h(theme::s(20.0))
+                .rounded(theme::s(6.0))
+                .flex_shrink_0()
+                .bg(brand_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon(icons::agent_icon(agent_id), 12.0, brand_fg))
+        } else {
+            div()
+                .w(theme::s(20.0))
+                .h(theme::s(20.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(badge_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon(icon_svg, 11.0, tone_color))
+        })
+        .child(
+            div()
+                .w(theme::s(6.0))
+                .h(theme::s(6.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(tone_color),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::st(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::ink_bright())
+                .child(SharedString::from(title_text)),
+        )
+        .when(t.is_question, |row| {
+            row.child(render_codec_wave(tone_color, id))
+        })
+        .when_some(dur_text, |row, d| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_family(theme::mono_font_family())
+                    .text_size(theme::st(10.0))
+                    .text_color(theme::ink_secondary())
+                    .child(SharedString::from(d)),
+            )
+        })
+        .when(hovered && !exiting, |row| {
+            row.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-feed-x-{id}")))
+                    .w(theme::s(16.0))
+                    .h(theme::s(16.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(theme::bg_surface())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_dismiss(window, cx);
+                    })
+                    .child(icons::icon(icons::CLOSE, 8.5, theme::ink_primary())),
+            )
+        });
+
+    if theme::reduced_motion() {
+        return if exiting {
+            chip.opacity(0.0).into_any_element()
+        } else {
+            chip.into_any_element()
+        };
+    }
+    if exiting {
+        chip.with_animation(
+            SharedString::from(format!("{id_prefix}-feed-out-{id}")),
+            Animation::new(Duration::from_millis(140)).with_easing(theme::ease_out_cubic),
+            |c, d| c.opacity(1.0 - d).mr(px(theme::sf(-d * 14.0))),
+        )
+        .into_any_element()
+    } else {
+        chip.with_animation(
+            SharedString::from(format!("{id_prefix}-feed-in-{id}")),
+            Animation::new(Duration::from_millis(190))
+                .with_easing(theme::ease_spring_critically_damped),
+            |c, d| c.opacity(d).mr(px(theme::sf((1.0 - d) * -16.0))),
+        )
+        .into_any_element()
+    }
 }
 
 /// Returns true when the current desktop backend can render a real positioned borderless
@@ -220,6 +484,7 @@ pub fn supports_system_overlay() -> bool {
 /// and Code Window: concentric 16px squircle geometry, 36×36 agent avatar with status pip,
 /// 13pt macOS title + compact metadata, hover-revealed circular macOS close pill, and no
 /// distracting linear countdown bar (`notifications.md`, `accessibility.md › Cognitive`).
+#[allow(dead_code)]
 pub fn render_toast_card(
     t: &ToastCardData,
     id_prefix: &str,
@@ -227,45 +492,141 @@ pub fn render_toast_card(
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    render_toast_card_styled(
+        t,
+        id_prefix,
+        NotificationStyle::LiquidTrophy,
+        false,
+        on_hover,
+        on_click,
+        on_dismiss,
+    )
+}
+
+/// Renders an in-app notification banner in the chosen Apple × Game presentation style:
+/// - `LiquidTrophy`: Apple Liquid Glass concentric capsule with GPU specular sheen sweep,
+///   live Codec equalizer bars for `Question`, compact elapsed-time & streak pills for `Major`
+///   completions, spoken voice-pack quote line, and compact Kill-Feed stacking for older items.
+/// - `CompactFeed`: ultra-slim 1-row Apple Glass Kill-Feed chips for high-concurrency multi-agent work.
+/// - `ClassicApple`: quiet macOS Communication Notification banner.
+pub fn render_toast_card_styled(
+    t: &ToastCardData,
+    id_prefix: &str,
+    style: NotificationStyle,
+    compact_stack_item: bool,
+    on_hover: impl Fn(bool, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    if matches!(style, NotificationStyle::CompactFeed)
+        || (matches!(style, NotificationStyle::LiquidTrophy) && compact_stack_item)
+    {
+        return render_compact_feed_chip(t, id_prefix, on_hover, on_click, on_dismiss);
+    }
+
     let id = t.id;
     let exiting = t.exiting;
     let hovered = is_toast_hovered(id);
-    let (tone_color, badge_bg, icon_svg, card_bg, border_color) = tone_tokens(t.tone);
-    let title_text = truncate_chars(&t.title, 46);
+    let is_trophy = matches!(style, NotificationStyle::LiquidTrophy);
+    let is_major = is_trophy && matches!(t.tier, NotificationTier::Major);
+    let (tone_color, badge_bg, icon_svg, card_bg, base_border) = tone_tokens(t.tone);
+    let border_color = if is_major {
+        let mut c = tone_color;
+        c.a = 0.62;
+        c
+    } else if is_trophy && t.is_question {
+        let mut c = theme::waiting();
+        c.a = 0.48;
+        c
+    } else {
+        base_border
+    };
+    let sheen_accent = t
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(|a| theme::agent_semantic_colors(a).1)
+        .unwrap_or(tone_color);
+    let title_text = truncate_chars(&t.title, 42);
     let meta_text = t.eyebrow.trim();
     let meta_str = if meta_text.is_empty() {
         None
     } else {
         Some(truncate_chars(meta_text, 24))
     };
+    let quote_text = t
+        .voice_quote
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("“{}”", truncate_chars(q, 58)));
     let detail_text = t
         .detail
         .as_deref()
         .map(str::trim)
         .filter(|d| !d.is_empty())
-        .map(|d| truncate_chars(d, 118));
+        .map(|d| truncate_chars(d, 110));
+    let elapsed_badge = t.elapsed_secs.filter(|&s| s >= 10);
+    let show_streak = is_trophy && t.streak >= 2 && matches!(t.tone, ToastTone::Success);
     let meta_color = match t.tone {
         ToastTone::Error => theme::danger_ink(),
         ToastTone::Attention => theme::waiting(),
+        ToastTone::Success if is_major => theme::ready(),
         _ => theme::ink_secondary(),
     };
     let action_hint = if t.restart_on_click {
         Some("Restart")
     } else if t.target_session.is_some() {
-        Some("Open")
+        Some(if t.is_question { "Jump" } else { "Open" })
+    } else {
+        None
+    };
+
+    let corner_r = if is_trophy {
+        theme::s(18.0)
+    } else {
+        theme::s(16.0)
+    };
+
+    let sheen_overlay = if is_trophy && !theme::reduced_motion() && !exiting {
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .with_animation(
+                    SharedString::from(format!("{id_prefix}-sheen-{id}")),
+                    Animation::new(Duration::from_millis(if is_major { 760 } else { 560 }))
+                        .with_easing(theme::ease_out_cubic),
+                    move |el, d| {
+                        el.child(motion::render_trophy_sheen(
+                            d,
+                            sheen_accent,
+                            is_major,
+                            corner_r,
+                        ))
+                    },
+                )
+                .into_any_element(),
+        )
     } else {
         None
     };
 
     let banner = div()
         .id(SharedString::from(format!("{id_prefix}-card-{id}")))
-        .w(theme::s(348.0))
-        .rounded(theme::s(16.0))
+        .relative()
+        .w(theme::s(if is_trophy { 398.0 } else { 348.0 }))
+        .rounded(corner_r)
         .overflow_hidden()
         .bg(card_bg)
         .border_1()
         .border_color(border_color)
-        .shadow(crate::views::ui::elevation_popover())
+        .shadow(if is_major {
+            crate::views::ui::elevation_island()
+        } else {
+            crate::views::ui::elevation_popover()
+        })
         .cursor_pointer()
         .occlude()
         .active(|s| s.opacity(0.92))
@@ -274,11 +635,12 @@ pub fn render_toast_card(
             cx.stop_propagation();
             on_click(window, cx);
         })
-        .px(theme::s(12.0))
+        .px(theme::s(13.0))
         .py(theme::s(11.0))
         .flex()
         .items_center()
         .gap(theme::s(11.0))
+        .when_some(sheen_overlay, |el, s| el.child(s))
         .child(render_notification_avatar(
             t.agent.as_deref(),
             t.tone,
@@ -300,13 +662,12 @@ pub fn render_toast_card(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(theme::s(8.0))
+                        .gap(theme::s(6.0))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .whitespace_nowrap()
-                                .overflow_hidden()
+                                .truncate()
                                 .text_size(theme::st(13.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if matches!(t.tone, ToastTone::Error) {
@@ -315,6 +676,29 @@ pub fn render_toast_card(
                                     theme::ink_bright()
                                 })
                                 .child(SharedString::from(title_text)),
+                        )
+                        .when(is_trophy && t.is_question && !hovered, |row| {
+                            row.child(render_codec_wave(theme::waiting(), id))
+                        })
+                        .when(show_streak && !hovered, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(theme::s(5.5))
+                                    .py(theme::s(1.0))
+                                    .rounded_full()
+                                    .bg(theme::accent_tint())
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(9.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::accent_link())
+                                    .child(SharedString::from(format!("×{}", t.streak))),
+                            )
+                        })
+                        .when_some(
+                            if !hovered { elapsed_badge } else { None },
+                            |row, secs| row.child(render_elapsed_pill(secs, t.tone, is_major)),
                         )
                         .when_some(
                             if hovered {
@@ -329,7 +713,7 @@ pub fn render_toast_card(
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .when(is_action, |el| {
-                                            el.px(theme::s(7.0))
+                                            el.px(theme::s(7.5))
                                                 .py(theme::s(1.5))
                                                 .rounded_full()
                                                 .bg(theme::accent_tint())
@@ -343,6 +727,22 @@ pub fn render_toast_card(
                             },
                         ),
                 )
+                .when_some(quote_text, |col, q| {
+                    col.child(
+                        div()
+                            .truncate()
+                            .text_size(theme::st(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if t.is_question {
+                                theme::waiting()
+                            } else if is_major {
+                                theme::ready()
+                            } else {
+                                theme::accent_link()
+                            })
+                            .child(SharedString::from(q)),
+                    )
+                })
                 .when_some(detail_text, |col, d| {
                     col.child(
                         div()
@@ -463,22 +863,32 @@ fn render_overlay_card_row(
 ) -> AnyElement {
     let id = t.id;
     let (tone_color, badge_bg, icon_svg, card_bg, _) = tone_tokens(t.tone);
-    let title_text = truncate_chars(&t.title, 34);
+    let is_major = matches!(t.tier, NotificationTier::Major);
+    let title_text = truncate_chars(&t.title, 30);
     let meta_text = t.eyebrow.trim();
     let meta_str = if meta_text.is_empty() {
         None
     } else {
-        Some(truncate_chars(meta_text, 20))
+        Some(truncate_chars(meta_text, 18))
     };
-    let detail_text = t
-        .detail
+    let quote_or_detail = t
+        .voice_quote
         .as_deref()
         .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(|d| truncate_chars(d, 86));
+        .filter(|q| !q.is_empty())
+        .map(|q| (true, format!("“{}”", truncate_chars(q, 54))))
+        .or_else(|| {
+            t.detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(|d| (false, truncate_chars(d, 86)))
+        });
+    let elapsed_badge = t.elapsed_secs.filter(|&s| s >= 10);
     let meta_color = match t.tone {
         ToastTone::Error => theme::danger_ink(),
         ToastTone::Attention => theme::waiting(),
+        ToastTone::Success if is_major => theme::ready(),
         _ => theme::ink_secondary(),
     };
 
@@ -542,6 +952,12 @@ fn render_overlay_card_row(
                                 .whitespace_nowrap()
                                 .child(SharedString::from(title_text)),
                         )
+                        .when(t.is_question, |row| {
+                            row.child(render_codec_wave(theme::waiting(), id))
+                        })
+                        .when_some(elapsed_badge, |row, secs| {
+                            row.child(render_elapsed_pill(secs, t.tone, is_major))
+                        })
                         .when_some(meta_str, |row, m| {
                             row.child(
                                 div()
@@ -557,12 +973,17 @@ fn render_overlay_card_row(
                             row.child(render_extra_badge(extra_count))
                         }),
                 )
-                .when_some(detail_text, |col, d| {
+                .when_some(quote_or_detail, |col, (is_quote, d)| {
                     col.child(
                         div()
                             .text_size(theme::st(12.0))
                             .line_height(theme::st(15.5))
-                            .text_color(theme::ink_secondary())
+                            .when(is_quote, |el| el.font_weight(gpui::FontWeight::MEDIUM))
+                            .text_color(if is_quote {
+                                theme::accent_link()
+                            } else {
+                                theme::ink_secondary()
+                            })
                             .overflow_hidden()
                             .child(SharedString::from(d)),
                     )

@@ -20,6 +20,7 @@ pub enum PaletteAction {
     RenameActiveSession,
     ToggleSplit,
     ToggleMissionControl,
+    ToggleRadialRing,
     QuickLookSelectedFile,
     ToggleCodeWindow,
     ToggleBrowserWindow,
@@ -48,6 +49,7 @@ impl PaletteAction {
             PaletteAction::RenameActiveSession => icons::EDIT,
             PaletteAction::ToggleSplit => icons::SPLIT_HORIZONTAL,
             PaletteAction::ToggleMissionControl => icons::SPLIT_GRID,
+            PaletteAction::ToggleRadialRing => icons::SCREEN_FULL,
             PaletteAction::QuickLookSelectedFile => icons::EYE,
             PaletteAction::ToggleCodeWindow => icons::OPEN_EXTERNAL,
             PaletteAction::ToggleBrowserWindow => icons::GLOBE,
@@ -334,6 +336,10 @@ fn display_copy(item: &PaletteItem) -> (String, String) {
         PaletteAction::ToggleMissionControl => (
             "Agent Mission Control".to_string(),
             "Spatial overview of all live agent sessions".to_string(),
+        ),
+        PaletteAction::ToggleRadialRing => (
+            "Radial Command Ring".to_string(),
+            "6-sector Apple Liquid Glass command wheel".to_string(),
         ),
         PaletteAction::QuickLookSelectedFile => (
             "Quick Look Selected File".to_string(),

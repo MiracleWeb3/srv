@@ -456,7 +456,7 @@ func (s *server) handler(private bool) http.Handler {
 		isBrowserRoute := parts[0] == "browser" && role == "owner" && (len(parts) == 1 && r.Method == http.MethodGet ||
 			len(parts) == 2 && (((parts[1] == "status" || parts[1] == "stream") && r.Method == http.MethodGet) ||
 				((parts[1] == "start" || parts[1] == "navigate") && r.Method == http.MethodPost)))
-		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts)
+		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts) || isSoundPacksRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream":
@@ -505,6 +505,10 @@ func (s *server) handler(private bool) http.Handler {
 		}
 		if parts[0] == "admin" {
 			s.handleAdmin(w, r, parts)
+			return
+		}
+		if parts[0] == "sound-packs" {
+			s.handleSoundPacks(w, r, parts)
 			return
 		}
 		if route == "team-invite" {

@@ -908,6 +908,168 @@ pub fn render_cursor_glint(rel_x: f32, _rel_y: f32, color: Rgba, radius: Pixels)
         .into_any_element()
 }
 
+/// One-shot diagonal specular glass sweep across an Apple Liquid Glass Trophy banner
+/// (inspired by PS5 Trophy / Apple Pay glass catch-light). Zero GPU cost once `progress >= 0.99`.
+pub fn render_trophy_sheen(
+    progress: f32,
+    accent: Rgba,
+    is_major: bool,
+    radius: Pixels,
+) -> AnyElement {
+    let p = progress.clamp(0.0, 1.0);
+    let envelope = (p * std::f32::consts::PI).sin().max(0.0);
+    let mut clear = accent;
+    clear.a = 0.0;
+    let mut band = gpui::rgb(0xFFFFFF);
+    band.a = (if is_major { 0.22 } else { 0.14 } * envelope).clamp(0.0, 0.26);
+    let mut rim = accent;
+    rim.a = (if is_major { 0.65 } else { 0.42 } * envelope).clamp(0.0, 0.72);
+    let mut static_rim = accent;
+    static_rim.a = if is_major { 0.34 } else { 0.16 };
+
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(radius)
+        .overflow_hidden()
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window, _| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let bw = f32::from(bounds.size.width);
+                    let bh = f32::from(bounds.size.height);
+                    if bw < 20.0 || bh < 14.0 {
+                        return;
+                    }
+                    // Subtle resting top glass hairline (full-width, zero vertical seams)
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox), px(oy)), size(px(bw), px(1.0))),
+                        linear_gradient(
+                            90.0,
+                            linear_color_stop(clear, 0.0),
+                            linear_color_stop(static_rim, 0.5),
+                        ),
+                    ));
+                    if envelope < 0.01 {
+                        return;
+                    }
+                    // Diagonal specular band sweeping left -> right
+                    let band_w = (bw * 0.34).clamp(52.0, 140.0);
+                    let skew = (bh * 0.35).clamp(14.0, 34.0);
+                    let x0 = ox - band_w - skew + (bw + band_w + skew * 2.0) * p;
+                    let mut pb = PathBuilder::fill();
+                    pb.move_to(point(px(x0 + skew), px(oy)));
+                    pb.line_to(point(px(x0 + skew + band_w), px(oy)));
+                    pb.line_to(point(px(x0 + band_w), px(oy + bh)));
+                    pb.line_to(point(px(x0), px(oy + bh)));
+                    pb.close();
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, band);
+                    }
+                    // Synchronized 1.5px top-rim specular glint following the sweep
+                    let l = (x0 + skew).max(ox);
+                    let r = (x0 + skew + band_w).min(ox + bw);
+                    if r > l {
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(l), px(oy)), size(px(r - l), px(1.5))),
+                            linear_gradient(
+                                90.0,
+                                linear_color_stop(clear, 0.0),
+                                linear_color_stop(rim, 1.0),
+                            ),
+                        ));
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// One-shot diegetic perimeter light pulse on a split pane / terminal stage when an agent
+/// finishes a task or raises a question. Decays smoothly to zero GPU cost in ~520ms.
+pub fn render_pane_completion_sheen(progress: f32, accent: Rgba) -> AnyElement {
+    let p = progress.clamp(0.0, 1.0);
+    let fade = (1.0 - p) * (1.0 - p);
+    let mut clear = accent;
+    clear.a = 0.0;
+    let mut edge = accent;
+    edge.a = (0.58 * fade).clamp(0.0, 0.64);
+    let mut wash = accent;
+    wash.a = (0.11 * fade).clamp(0.0, 0.14);
+
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window, _| {
+                    if fade < 0.01 {
+                        return;
+                    }
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let bw = f32::from(bounds.size.width);
+                    let bh = f32::from(bounds.size.height);
+                    if bw < 24.0 || bh < 24.0 {
+                        return;
+                    }
+                    let thick = 2.0f32;
+                    let wash_h = (bh * 0.12).clamp(12.0, 44.0);
+                    // Top soft inner atmospheric wash + crisp perimeter frame
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox), px(oy)), size(px(bw), px(wash_h))),
+                        linear_gradient(
+                            180.0,
+                            linear_color_stop(wash, 0.0),
+                            linear_color_stop(clear, 1.0),
+                        ),
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox), px(oy)), size(px(bw), px(thick))),
+                        edge,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox), px(oy + bh - thick)), size(px(bw), px(thick))),
+                        edge,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox), px(oy)), size(px(thick), px(bh))),
+                        edge,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox + bw - thick), px(oy)), size(px(thick), px(bh))),
+                        edge,
+                    ));
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Formats active agent work duration cleanly in Apple compact style (`18s`, `4m 12s`, `1h 05m`).
+pub fn format_duration_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m {s:02}s")
+        }
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h}h {m:02}m")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,5 +1219,13 @@ mod tests {
         }
         assert!((pill.x.value - 10.0).abs() < 1e-3);
         assert!((pill.width.value - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn format_duration_compact_handles_seconds_minutes_hours() {
+        assert_eq!(format_duration_compact(9), "9s");
+        assert_eq!(format_duration_compact(60), "1m");
+        assert_eq!(format_duration_compact(134), "2m 14s");
+        assert_eq!(format_duration_compact(3900), "1h 05m");
     }
 }

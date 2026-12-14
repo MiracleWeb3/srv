@@ -50,6 +50,8 @@ pub struct SessionNotification {
     pub agent: String,
     pub kind: NotificationKind,
     pub detail: Option<String>,
+    /// Elapsed active work time in seconds when known (used for Apple × Game magnitude tiers).
+    pub elapsed_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +157,9 @@ impl SessionNotifier {
 
                 if is_initialized {
                     if !was_exited && s.exited {
+                        let elapsed_secs = prev
+                            .active_started_at
+                            .map(|t| now.duration_since(t).as_secs());
                         prev.was_busy = false;
                         prev.notified_idle = true;
                         prev.active_started_at = None;
@@ -174,9 +179,13 @@ impl SessionNotifier {
                                 agent,
                                 kind: NotificationKind::Exited,
                                 detail: non_empty(prev.last_preview_line.as_str()),
+                                elapsed_secs,
                             });
                         }
                     } else if is_waiting {
+                        let elapsed_secs = prev
+                            .active_started_at
+                            .map(|t| now.duration_since(t).as_secs());
                         let new_question = !was_waiting
                             || (q_sig != 0
                                 && q_sig != prev_q_sig
@@ -197,6 +206,7 @@ impl SessionNotifier {
                                 agent,
                                 kind: NotificationKind::Question,
                                 detail: detected_question.or_else(|| non_empty(&last_line)),
+                                elapsed_secs,
                             });
                         }
                     } else if actively_working {
@@ -208,6 +218,9 @@ impl SessionNotifier {
                         prev.was_busy = true;
                         prev.notified_idle = false;
                     } else if let Some(err_detail) = detected_error {
+                        let elapsed_secs = prev
+                            .active_started_at
+                            .map(|t| now.duration_since(t).as_secs());
                         let new_error = err_sig != 0
                             && err_sig != prev_err_sig
                             && prev
@@ -228,6 +241,7 @@ impl SessionNotifier {
                                 agent,
                                 kind: NotificationKind::Stalled,
                                 detail: Some(err_detail),
+                                elapsed_secs,
                             });
                         }
                     } else if !s.exited && content_changed {
@@ -306,6 +320,7 @@ impl SessionNotifier {
                         agent,
                         kind: NotificationKind::Question,
                         detail: detected_question.or_else(|| non_empty(&last_line)),
+                        elapsed_secs: None,
                     });
                 }
                 self.sessions.insert(key, tr);
@@ -328,6 +343,9 @@ impl SessionNotifier {
             if now.duration_since(tr.last_activity_at) < IDLE_DONE_QUIET {
                 continue;
             }
+            let elapsed_secs = tr
+                .active_started_at
+                .map(|t| tr.last_activity_at.saturating_duration_since(t).as_secs());
             tr.was_busy = false;
             tr.notified_idle = true;
             tr.active_started_at = None;
@@ -349,6 +367,7 @@ impl SessionNotifier {
                 agent: tr.agent.clone(),
                 kind: NotificationKind::Completed,
                 detail: non_empty(tr.last_preview_line.as_str()),
+                elapsed_secs,
             });
         }
         events
@@ -392,6 +411,7 @@ impl SessionNotifier {
         let cleaned = custom_body.as_deref().and_then(clean_excerpt);
         let mut kind = classify_terminal_alert(cleaned.as_deref());
 
+        let mut elapsed_secs = None;
         if let Some(tr) = self.sessions.get_mut(&key) {
             // If the agent is still mid-task (e.g. step 4/6), downgrade non-urgent alerts to
             // a silent visual checkpoint (`Bell`) and preserve `was_busy` so real completion still alerts!
@@ -421,6 +441,9 @@ impl SessionNotifier {
                 {
                     return None;
                 }
+                elapsed_secs = tr
+                    .active_started_at
+                    .map(|t| now.duration_since(t).as_secs());
                 tr.was_busy = false;
                 tr.notified_idle = true;
                 tr.active_started_at = None;
@@ -444,6 +467,7 @@ impl SessionNotifier {
             agent: agent.to_string(),
             kind,
             detail: cleaned.or(fallback_detail),
+            elapsed_secs,
         })
     }
 }
@@ -874,7 +898,8 @@ pub enum SoundCategory {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundPreset {
-    // Apple-inspired studio series
+    // Apple × Game flagship fusion + Apple studio series
+    TahoeTrophy,
     Glass,
     Marimba,
     TriTone,
@@ -897,6 +922,7 @@ pub enum SoundPreset {
 
 impl SoundPreset {
     pub const ALL: &'static [Self] = &[
+        Self::TahoeTrophy,
         Self::Glass,
         Self::Marimba,
         Self::TriTone,
@@ -917,6 +943,7 @@ impl SoundPreset {
 
     pub fn from_key(key: &str) -> Self {
         match key.trim().to_ascii_lowercase().as_str() {
+            "tahoe-trophy" | "tahoetrophy" | "liquid-trophy" => Self::TahoeTrophy,
             "glass" => Self::Glass,
             "marimba" => Self::Marimba,
             "tri-tone" | "tritone" => Self::TriTone,
@@ -939,6 +966,7 @@ impl SoundPreset {
 
     pub fn key(self) -> &'static str {
         match self {
+            Self::TahoeTrophy => "tahoe-trophy",
             Self::Glass => "glass",
             Self::Marimba => "marimba",
             Self::TriTone => "tri-tone",
@@ -960,6 +988,7 @@ impl SoundPreset {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::TahoeTrophy => "Tahoe Trophy",
             Self::Glass => "Glass",
             Self::Marimba => "Marimba",
             Self::TriTone => "Tri-Tone",
@@ -981,6 +1010,7 @@ impl SoundPreset {
 
     pub fn tagline(self) -> &'static str {
         match self {
+            Self::TahoeTrophy => "Apple Liquid Glass × PS5 bloom",
             Self::Glass => "macOS crystal shimmer",
             Self::Marimba => "Warm wooden mallet",
             Self::TriTone => "Crisp three-note chime",
@@ -1002,7 +1032,9 @@ impl SoundPreset {
 
     pub fn category(self) -> SoundCategory {
         match self {
-            Self::Glass | Self::Marimba | Self::TriTone | Self::AiryTap => SoundCategory::Apple,
+            Self::TahoeTrophy | Self::Glass | Self::Marimba | Self::TriTone | Self::AiryTap => {
+                SoundCategory::Apple
+            }
             Self::Cyberpunk
             | Self::HalfLife
             | Self::Portal
@@ -1015,6 +1047,49 @@ impl SoundPreset {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoleyLevel {
+    Off,
+    Subtle,
+    Tactile,
+}
+
+impl FoleyLevel {
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Self::Off,
+            "tactile" | "full" | "high" => Self::Tactile,
+            _ => Self::Subtle,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Subtle => "subtle",
+            Self::Tactile => "tactile",
+        }
+    }
+
+    pub fn gain(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Subtle => 0.24,
+            Self::Tactile => 0.44,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoleyEvent {
+    DetentSnap,
+    RingOpen,
+    RingTick,
+    RingConfirm,
+    MissionToggle,
+    QuickLookPop,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1095,10 +1170,31 @@ pub fn synthesize_chime_wav(kind: NotificationKind) -> Vec<u8> {
     synthesize_chime_wav_with(kind, SoundPreset::Glass, 0.75)
 }
 
+#[allow(dead_code)]
 pub fn synthesize_chime_wav_with(
     kind: NotificationKind,
     preset: SoundPreset,
     volume: f32,
+) -> Vec<u8> {
+    synthesize_chime_wav_with_streak(kind, preset, volume, 0)
+}
+
+/// Musical pentatonic pitch-ladder multiplier for consecutive agent completions (0..=4).
+pub fn streak_pitch_multiplier(streak_step: u8) -> f32 {
+    match streak_step.min(4) {
+        0 => 1.0,
+        1 => 1.0595, // +1 semitone (warm lift)
+        2 => 1.1225, // +2 semitones (major 2nd)
+        3 => 1.1892, // +3 semitones
+        _ => 1.2599, // +4 semitones (major 3rd bloom)
+    }
+}
+
+pub fn synthesize_chime_wav_with_streak(
+    kind: NotificationKind,
+    preset: SoundPreset,
+    volume: f32,
+    streak_step: u8,
 ) -> Vec<u8> {
     use NotificationKind as K;
     use SoundPreset as P;
@@ -1107,8 +1203,53 @@ pub fn synthesize_chime_wav_with(
     const TWO_PI: f32 = std::f32::consts::TAU;
     let dt = 1.0 / SAMPLE_RATE as f32;
     let gain = volume.clamp(0.0, 1.0);
+    let pitch_mult = if matches!(kind, K::Completed) {
+        streak_pitch_multiplier(streak_step)
+    } else {
+        1.0
+    };
 
     let (voices, reverb_wet): (&[SynthVoice], f32) = match (preset, kind) {
+        // ── Apple Liquid Glass × PS5 Trophy Flagship ─────────────────────
+        (P::TahoeTrophy, K::Question) => (
+            &[
+                // Soft incoming codec pulse + crystal glass harmonic bloom
+                SynthVoice::tone(0.00, 0.20, 440.00, 0.22, 0.005, 5.2, TrophyPad),
+                SynthVoice::glide(0.00, 0.16, 783.99, 880.00, 0.36, 0.003, 5.4, CrystalGlass),
+                SynthVoice::tone(0.085, 0.32, 1318.51, 0.40, 0.003, 4.2, CrystalGlass),
+                SynthVoice::tone(0.11, 0.36, 1760.00, 0.22, 0.005, 4.4, TrophyPad),
+            ],
+            0.30,
+        ),
+        (P::TahoeTrophy, K::Completed) => (
+            &[
+                // Apple crystal ping + lush major-9th PS5 trophy bloom with warm sub body
+                SynthVoice::tone(0.00, 0.50, 261.63, 0.22, 0.012, 3.6, TrophyPad),
+                SynthVoice::tone(0.00, 0.26, 1046.50, 0.36, 0.003, 5.0, CrystalGlass),
+                SynthVoice::tone(0.035, 0.34, 1567.98, 0.36, 0.003, 4.4, CrystalGlass),
+                SynthVoice::tone(0.06, 0.56, 523.25, 0.22, 0.014, 3.2, TrophyPad),
+                SynthVoice::tone(0.075, 0.58, 659.25, 0.22, 0.015, 3.1, TrophyPad),
+                SynthVoice::tone(0.09, 0.60, 783.99, 0.24, 0.015, 3.0, TrophyPad),
+                SynthVoice::tone(0.105, 0.62, 1174.66, 0.26, 0.014, 2.9, CrystalGlass),
+            ],
+            0.34,
+        ),
+        (P::TahoeTrophy, K::Stalled | K::Exited) => (
+            &[
+                SynthVoice::tone(0.00, 0.26, 220.00, 0.24, 0.008, 4.8, TrophyPad),
+                SynthVoice::tone(0.00, 0.22, 659.25, 0.36, 0.004, 5.0, CrystalGlass),
+                SynthVoice::tone(0.11, 0.34, 493.88, 0.38, 0.005, 4.2, TrophyPad),
+            ],
+            0.24,
+        ),
+        (P::TahoeTrophy, K::Bell) => (
+            &[
+                SynthVoice::tone(0.00, 0.16, 1318.51, 0.30, 0.003, 6.8, CrystalGlass),
+                SynthVoice::tone(0.02, 0.18, 1975.53, 0.18, 0.004, 6.4, CrystalGlass),
+            ],
+            0.22,
+        ),
+
         // ── Apple Studio Series ──────────────────────────────────────────
         (P::Glass, K::Question) => (
             &[
@@ -1575,10 +1716,12 @@ pub fn synthesize_chime_wav_with(
                 break;
             }
             let u = i as f32 / len as f32;
-            let freq = if (v.freq_start - v.freq_end).abs() < 0.05 {
-                v.freq_start
+            let f0 = v.freq_start * pitch_mult;
+            let f1 = v.freq_end * pitch_mult;
+            let freq = if (f0 - f1).abs() < 0.05 {
+                f0
             } else {
-                v.freq_start * (v.freq_end / v.freq_start).powf(u)
+                f0 * (f1 / f0).powf(u)
             };
             phase += TWO_PI * freq * dt;
             detune_phase += TWO_PI * (freq * 1.0045) * dt;
@@ -1719,24 +1862,34 @@ pub fn synthesize_chime_wav_with(
     wav
 }
 
-fn cached_chime_path(kind: NotificationKind, preset: SoundPreset, volume: f32) -> Option<PathBuf> {
+fn cached_chime_path(
+    kind: NotificationKind,
+    preset: SoundPreset,
+    volume: f32,
+    streak_step: u8,
+) -> Option<PathBuf> {
     let slug = match kind {
         NotificationKind::Question => "question",
         NotificationKind::Completed => "completed",
         NotificationKind::Stalled | NotificationKind::Exited => "exited",
         NotificationKind::Bell => "bell",
     };
+    let step = if matches!(kind, NotificationKind::Completed) {
+        streak_step.min(4)
+    } else {
+        0
+    };
     let vol_pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
     let path = std::env::temp_dir().join(format!(
-        "srv-sfx-{slug}-{}-{vol_pct}-v3.wav",
+        "srv-sfx-{slug}-{}-{vol_pct}-s{step}-v4.wav",
         preset.key()
     ));
     if path.is_file() {
         return Some(path);
     }
-    let wav = synthesize_chime_wav_with(kind, preset, volume);
+    let wav = synthesize_chime_wav_with_streak(kind, preset, volume, step);
     let tmp = std::env::temp_dir().join(format!(
-        "srv-sfx-{slug}-{}-{vol_pct}-{}.tmp",
+        "srv-sfx-{slug}-{}-{vol_pct}-s{step}-{}.tmp",
         preset.key(),
         std::process::id()
     ));
@@ -1751,6 +1904,109 @@ fn cached_chime_path(kind: NotificationKind, preset: SoundPreset, volume: f32) -
     } else {
         None
     }
+}
+
+/// Synthesizes a 15–30ms Taptic-style micro-foley WAV for spatial Apple × Game landmarks.
+pub fn synthesize_foley_wav(event: FoleyEvent, volume: f32) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 44_100;
+    const TWO_PI: f32 = std::f32::consts::TAU;
+    let dt = 1.0 / SAMPLE_RATE as f32;
+    let gain = volume.clamp(0.0, 1.0);
+
+    let (dur_sec, f0, f1, decay, overtone): (f32, f32, f32, f32, f32) = match event {
+        FoleyEvent::DetentSnap => (0.028, 760.0, 420.0, 11.5, 0.25),
+        FoleyEvent::RingOpen => (0.048, 420.0, 860.0, 7.2, 0.30),
+        FoleyEvent::RingTick => (0.020, 980.0, 680.0, 14.0, 0.22),
+        FoleyEvent::RingConfirm => (0.056, 660.0, 1180.0, 6.5, 0.34),
+        FoleyEvent::MissionToggle => (0.052, 340.0, 620.0, 7.4, 0.26),
+        FoleyEvent::QuickLookPop => (0.036, 540.0, 920.0, 9.2, 0.28),
+    };
+    let n = (dur_sec * SAMPLE_RATE as f32).ceil().max(1.0) as usize;
+    let data_bytes = (n * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let mut phase = 0.0f32;
+    let attack = (0.002 * SAMPLE_RATE as f32).max(1.0);
+    for i in 0..n {
+        let u = i as f32 / n as f32;
+        let freq = f0 * (f1 / f0).powf(u);
+        phase += TWO_PI * freq * dt;
+        let env = if (i as f32) < attack {
+            (i as f32) / attack
+        } else {
+            (-decay * u).exp() * (1.0 - u).clamp(0.0, 1.0)
+        };
+        let s = (0.78 * phase.sin() + overtone * (2.0 * phase).sin()) * env * gain;
+        let pcm = (s.tanh().clamp(-0.95, 0.95) * i16::MAX as f32) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    wav
+}
+
+fn cached_foley_path(event: FoleyEvent, volume: f32) -> Option<PathBuf> {
+    let slug = match event {
+        FoleyEvent::DetentSnap => "detent",
+        FoleyEvent::RingOpen => "ring-open",
+        FoleyEvent::RingTick => "ring-tick",
+        FoleyEvent::RingConfirm => "ring-ok",
+        FoleyEvent::MissionToggle => "mission",
+        FoleyEvent::QuickLookPop => "quicklook",
+    };
+    let vol_pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let path = std::env::temp_dir().join(format!("srv-foley-{slug}-{vol_pct}-v1.wav"));
+    if path.is_file() {
+        return Some(path);
+    }
+    let wav = synthesize_foley_wav(event, volume);
+    let tmp = std::env::temp_dir().join(format!(
+        "srv-foley-{slug}-{vol_pct}-{}.tmp",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, &wav).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        return Some(path);
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&path, &wav).ok().map(|_| path)
+}
+
+pub fn play_ui_foley(event: FoleyEvent, level: FoleyLevel, master_volume: f32) {
+    if matches!(level, FoleyLevel::Off) || master_volume <= 0.01 {
+        return;
+    }
+    static LAST_FOLEY_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_FOLEY_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 48 {
+        return;
+    }
+    if LAST_FOLEY_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let vol = (level.gain() * master_volume.clamp(0.0, 1.0)).clamp(0.05, 0.70);
+    std::thread::spawn(move || {
+        if let Some(wav_path) = cached_foley_path(event, vol) {
+            play_audio_file_blocking(&wav_path, 1.0, NotificationKind::Bell);
+        }
+    });
 }
 
 fn should_play_sound_now() -> bool {
@@ -1774,37 +2030,86 @@ pub fn play_notification_sound_with(
     volume: f32,
     bypass_cooldown: bool,
 ) {
+    let _ = play_notification_key(kind, preset.key(), volume, 0, bypass_cooldown);
+}
+
+/// Plays either an installed real game/media CESP voice pack (`pack:<id>`) or a built-in studio
+/// synth preset with optional completion pitch-ladder (`streak_step`).
+/// Returns the spoken voice quote label (e.g. `«Чё надо, хозяин?»`) when a voice clip was selected.
+pub fn play_notification_key(
+    kind: NotificationKind,
+    preset_key: &str,
+    volume: f32,
+    streak_step: u8,
+    bypass_cooldown: bool,
+) -> Option<String> {
     if volume <= 0.01 {
-        return;
+        return None;
     }
     if !bypass_cooldown && (!kind.should_play_sound() || !should_play_sound_now()) {
-        return;
+        return None;
     }
+    if let Some(pack_id) = crate::sound_packs::pack_id_from_key(preset_key) {
+        if let Some(clip) = crate::sound_packs::pick_voice_clip(pack_id, kind) {
+            let path = clip.path.clone();
+            let quote = clip.label.clone();
+            let vol = volume.clamp(0.0, 1.0);
+            std::thread::spawn(move || {
+                play_audio_file_blocking(&path, vol, kind);
+            });
+            return quote;
+        }
+    }
+    let preset = if crate::sound_packs::pack_id_from_key(preset_key).is_some() {
+        SoundPreset::TahoeTrophy
+    } else {
+        SoundPreset::from_key(preset_key)
+    };
     std::thread::spawn(move || {
-        let Some(wav_path) = cached_chime_path(kind, preset, volume) else {
+        let Some(wav_path) = cached_chime_path(kind, preset, volume, streak_step) else {
             return;
         };
-        play_wav_blocking(&wav_path, kind);
+        play_audio_file_blocking(&wav_path, 1.0, kind);
     });
+    None
 }
 
 #[cfg(target_os = "linux")]
-fn play_wav_blocking(wav_path: &std::path::Path, kind: NotificationKind) {
+fn play_audio_file_blocking(audio_path: &std::path::Path, volume: f32, kind: NotificationKind) {
     use std::process::{Command, Stdio};
 
-    let path_str = wav_path.to_string_lossy();
-    let players: &[(&str, &[&str])] = &[
-        ("pw-play", &[path_str.as_ref()]),
-        ("paplay", &[path_str.as_ref()]),
-        ("aplay", &["-q", path_str.as_ref()]),
+    let path_str = audio_path.to_string_lossy().to_string();
+    let vol = volume.clamp(0.0, 1.0);
+    let pw_vol = format!("{vol:.2}");
+    let pa_vol = format!("{}", (vol * 65536.0).round() as u32);
+    let ff_vol = format!("{}", (vol * 100.0).round() as u32);
+    let is_wav = audio_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+
+    let mut players: Vec<(&str, Vec<String>)> = vec![
+        ("pw-play", vec!["--volume".into(), pw_vol, path_str.clone()]),
+        ("paplay", vec![format!("--volume={pa_vol}"), path_str.clone()]),
         (
             "ffplay",
-            &["-nodisp", "-autoexit", "-loglevel", "quiet", path_str.as_ref()],
+            vec![
+                "-nodisp".into(),
+                "-autoexit".into(),
+                "-loglevel".into(),
+                "quiet".into(),
+                "-volume".into(),
+                ff_vol,
+                path_str.clone(),
+            ],
         ),
     ];
+    if is_wav {
+        players.push(("aplay", vec!["-q".into(), path_str.clone()]));
+    }
     for (bin, args) in players {
         if let Ok(status) = Command::new(bin)
-            .args(*args)
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1830,10 +2135,12 @@ fn play_wav_blocking(wav_path: &std::path::Path, kind: NotificationKind) {
 }
 
 #[cfg(target_os = "macos")]
-fn play_wav_blocking(wav_path: &std::path::Path, _kind: NotificationKind) {
+fn play_audio_file_blocking(audio_path: &std::path::Path, volume: f32, _kind: NotificationKind) {
     use std::process::{Command, Stdio};
+    let vol = format!("{:.2}", volume.clamp(0.0, 1.0));
     let _ = Command::new("afplay")
-        .arg(wav_path)
+        .args(["-v", &vol])
+        .arg(audio_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1841,30 +2148,64 @@ fn play_wav_blocking(wav_path: &std::path::Path, _kind: NotificationKind) {
 }
 
 #[cfg(target_os = "windows")]
-fn play_wav_blocking(wav_path: &std::path::Path, _kind: NotificationKind) {
+fn play_audio_file_blocking(audio_path: &std::path::Path, volume: f32, _kind: NotificationKind) {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "winmm")]
     extern "system" {
         fn PlaySoundW(psz_sound: *const u16, hmod: isize, fdw_sound: u32) -> i32;
+        fn mciSendStringW(
+            lpsz_command: *const u16,
+            lpsz_return_string: *mut u16,
+            cch_return: u32,
+            hwnd_callback: isize,
+        ) -> u32;
     }
 
-    const SND_SYNC: u32 = 0x0000;
-    const SND_NODEFAULT: u32 = 0x0002;
-    const SND_FILENAME: u32 = 0x0002_0000;
+    let is_wav = audio_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
 
-    let wide: Vec<u16> = wav_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let _ = PlaySoundW(wide.as_ptr(), 0, SND_FILENAME | SND_SYNC | SND_NODEFAULT);
+    // Use MCI (in winmm.dll) for MP3/M4A or volume-scaled voice clips; PlaySoundW fast path for pre-scaled WAV.
+    let use_mci = !is_wav || (volume - 1.0).abs() > 0.05;
+    if use_mci {
+        static MCI_SEQ: AtomicU64 = AtomicU64::new(1);
+        let alias = format!("srvsfx{}", MCI_SEQ.fetch_add(1, Ordering::Relaxed));
+        let path_s = audio_path.to_string_lossy().replace('"', "");
+        let vol_mci = (volume.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        let run_mci = |cmd: &str| -> u32 {
+            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe { mciSendStringW(wide.as_ptr(), std::ptr::null_mut(), 0, 0) }
+        };
+        if run_mci(&format!("open \"{path_s}\" alias {alias}")) == 0 {
+            let _ = run_mci(&format!("setaudio {alias} volume to {vol_mci}"));
+            let rc = run_mci(&format!("play {alias} wait"));
+            let _ = run_mci(&format!("close {alias}"));
+            if rc == 0 {
+                return;
+            }
+        }
+    }
+
+    if is_wav {
+        const SND_SYNC: u32 = 0x0000;
+        const SND_NODEFAULT: u32 = 0x0002;
+        const SND_FILENAME: u32 = 0x0002_0000;
+
+        let wide: Vec<u16> = audio_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = PlaySoundW(wide.as_ptr(), 0, SND_FILENAME | SND_SYNC | SND_NODEFAULT);
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn play_wav_blocking(_wav_path: &std::path::Path, _kind: NotificationKind) {}
+fn play_audio_file_blocking(_audio_path: &std::path::Path, _volume: f32, _kind: NotificationKind) {}
 
 #[cfg(target_os = "linux")]
 fn resolve_notification_icon() -> String {
@@ -2486,10 +2827,30 @@ mod tests {
             }
         }
         // Legacy and alias keys resolve cleanly.
+        assert_eq!(SoundPreset::from_key("tahoe-trophy"), SoundPreset::TahoeTrophy);
         assert_eq!(SoundPreset::from_key("deus-ex"), SoundPreset::Cyberpunk);
         assert_eq!(SoundPreset::from_key("hev"), SoundPreset::HalfLife);
         assert_eq!(SoundPreset::from_key("fallout"), SoundPreset::PipBoy);
         assert_eq!(SoundPreset::from_key("chime"), SoundPreset::Chime);
         assert_eq!(SoundPreset::from_key("unknown-key"), SoundPreset::Glass);
+
+        // Streak pitch ladder climbs smoothly and clamps.
+        assert!(streak_pitch_multiplier(0) < streak_pitch_multiplier(1));
+        assert!(streak_pitch_multiplier(1) < streak_pitch_multiplier(4));
+        assert_eq!(streak_pitch_multiplier(4), streak_pitch_multiplier(9));
+
+        // Tactile micro-foley synthesizes clean non-silent short WAVs.
+        for ev in [
+            FoleyEvent::DetentSnap,
+            FoleyEvent::RingOpen,
+            FoleyEvent::RingTick,
+            FoleyEvent::RingConfirm,
+            FoleyEvent::MissionToggle,
+            FoleyEvent::QuickLookPop,
+        ] {
+            let wav = synthesize_foley_wav(ev, 0.35);
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert!(peak(&wav) > 300, "foley {ev:?} too quiet");
+        }
     }
 }

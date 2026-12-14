@@ -127,6 +127,10 @@ pub enum SettingsAction {
     NotifyVolumeDelta(f32),
     NotifyVolumeReset,
     SetNotifySoundPreset(String),
+    SetNotifyStyle(String),
+    SetUiFoley(String),
+    SelectVoicePack(String),
+    RefreshVoiceCatalog,
     TestNotificationSound(crate::notifications::NotificationKind),
     TestNotification,
     SetEditorTabSize(usize),
@@ -165,6 +169,16 @@ pub enum DisclosureSection {
     EditorAdvanced,
     TransfersAdvanced,
     UpdatesAdvanced,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VoicePackViewState {
+    pub catalog: Vec<crate::sound_packs::RegistryPack>,
+    pub installed: std::collections::HashSet<String>,
+    pub installing: Option<String>,
+    pub registry_loading: bool,
+    pub status_note: Option<String>,
+    pub search_query: String,
 }
 
 /// UI-only disclosure, pop-up menu, and toggle animation state for Settings.
@@ -456,6 +470,11 @@ impl SettingsWindow {
                     .read(cx)
                     .focus_handle
                     .is_focused(window)
+                || ws_r
+                    .settings_voice_search_input
+                    .read(cx)
+                    .focus_handle
+                    .is_focused(window)
         };
 
         if !mods.control && !mods.alt && !mods.platform && key == "escape" {
@@ -577,10 +596,13 @@ impl Render for SettingsWindow {
             agent_choices,
             download_input,
             mirror_input,
+            voice_search_input,
+            voice_state,
             confirm_modal,
         ) = {
             let ws_r = self.ws.read(cx);
             let show_confirm = ws_r.confirm_modal_window == Some(window.window_handle());
+            let search_query = ws_r.settings_voice_search_input.read(cx).value.clone();
             (
                 ws_r.settings.clone(),
                 ws_r.settings_tab.normalized(),
@@ -588,6 +610,15 @@ impl Render for SettingsWindow {
                 ws_r.available_agents(&ws_r.active_server),
                 ws_r.settings_download_input.clone(),
                 ws_r.settings_mirror_input.clone(),
+                ws_r.settings_voice_search_input.clone(),
+                VoicePackViewState {
+                    catalog: ws_r.voice_pack_catalog.clone(),
+                    installed: ws_r.voice_packs_installed.clone(),
+                    installing: ws_r.voice_pack_installing.clone(),
+                    registry_loading: ws_r.voice_registry_loading,
+                    status_note: ws_r.voice_pack_status.clone(),
+                    search_query,
+                },
                 if show_confirm {
                     ws_r.confirm_modal.clone()
                 } else {
@@ -615,6 +646,8 @@ impl Render for SettingsWindow {
             &agent_choices,
             &download_input,
             &mirror_input,
+            &voice_search_input,
+            &voice_state,
             &self.ui_state,
             false,
             macos_traffic_lights,
@@ -721,6 +754,8 @@ pub fn render_settings_view(
     agent_choices: &[(String, String)],
     download_input: &Entity<TextInput>,
     mirror_input: &Entity<TextInput>,
+    voice_search_input: &Entity<TextInput>,
+    voice_state: &VoicePackViewState,
     ui_state: &SettingsUiState,
     show_done_button: bool,
     macos_traffic_lights: bool,
@@ -745,9 +780,13 @@ pub fn render_settings_view(
         SettingsTab::Workbench => {
             render_workspace_pane(settings, &default_agent_opts, ui_state, on_action.clone())
         }
-        SettingsTab::Notifications => {
-            render_notifications_pane(settings, ui_state, on_action.clone())
-        }
+        SettingsTab::Notifications => render_notifications_pane(
+            settings,
+            voice_search_input,
+            voice_state,
+            ui_state,
+            on_action.clone(),
+        ),
         SettingsTab::Transfers => {
             render_transfers_pane(settings, download_input, ui_state, on_action.clone())
         }
@@ -1702,6 +1741,8 @@ fn render_workspace_pane(
 
 fn render_notifications_pane(
     settings: &DesktopSettings,
+    voice_search_input: &Entity<TextInput>,
+    voice_state: &VoicePackViewState,
     ui_state: &SettingsUiState,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> Vec<AnyElement> {
@@ -1710,7 +1751,12 @@ fn render_notifications_pane(
     let notif_disabled = !settings.notify_on_waiting;
     let sound_disabled = !settings.notify_sound;
     let vol_non_default = (settings.notify_sound_volume - 0.75).abs() > 0.01;
-    let active_preset = settings.sound_preset();
+    let active_voice_pack = settings.active_voice_pack_id().map(str::to_string);
+    let active_preset = if active_voice_pack.is_some() {
+        None
+    } else {
+        Some(settings.sound_preset())
+    };
 
     let delivery_card = ui::inset_group(
         Some("Delivery"),
@@ -1718,7 +1764,7 @@ fn render_notifications_pane(
         vec![
             ui::toggle_row(
                 "Enable Notifications",
-                Some("In-app banners, floating overlays, and system alerts"),
+                Some("In-app Liquid Glass banners, floating overlays, and system alerts"),
                 settings.notify_on_waiting,
                 false,
                 ui_state.anim_seq_for("Enable Notifications"),
@@ -1726,6 +1772,20 @@ fn render_notifications_pane(
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::ToggleNotifyOnWaiting, w, cx)
+                },
+            ),
+            ui::segmented_row(
+                "Banner Style",
+                Some("Liquid Trophy adds specular sheen, Codec wave, elapsed time & Kill-Feed stack"),
+                &settings.notify_style,
+                &[
+                    ("Liquid Trophy", "liquid-trophy"),
+                    ("Classic", "classic-apple"),
+                    ("Kill-Feed", "compact-feed"),
+                ],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetNotifyStyle(val), w, cx)
                 },
             ),
             ui::toggle_row(
@@ -1821,7 +1881,7 @@ fn render_notifications_pane(
             .map(|pair| {
                 let mut row = div().w_full().flex().gap(theme::s(6.0));
                 for &preset in pair {
-                    let selected = preset == active_preset;
+                    let selected = active_preset == Some(preset);
                     let key = preset.key().to_string();
                     let cb = on_action.clone();
                     row = row.child(
@@ -1951,6 +2011,262 @@ fn render_notifications_pane(
             .into_any_element()
     };
 
+    // ── Real Game & Pop-Media Voice Packs (OpenPeon CESP v1.0 · 397 packs) ──
+    let visible_voice_packs = crate::sound_packs::filter_packs(
+        &voice_state.catalog,
+        &voice_state.search_query,
+        if voice_state.search_query.trim().is_empty() {
+            16
+        } else {
+            24
+        },
+    );
+    let voice_pack_rows: Vec<AnyElement> = visible_voice_packs
+        .chunks(2)
+        .map(|pair| {
+            let mut row = div().w_full().flex().gap(theme::s(6.0));
+            for pack in pair {
+                let pack_id = pack.name.clone();
+                let selected = active_voice_pack.as_deref() == Some(pack_id.as_str());
+                let installed = voice_state.installed.contains(&pack_id) || pack.is_custom;
+                let installing = voice_state.installing.as_deref() == Some(pack_id.as_str());
+                let status_label = if installing {
+                    "Installing…"
+                } else if selected && installed {
+                    "Active"
+                } else if installed {
+                    "Ready"
+                } else {
+                    "Install"
+                };
+                let cb = on_action.clone();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("voice-pack-{pack_id}")))
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .px(theme::s(10.0))
+                        .py(theme::s(7.5))
+                        .rounded(theme::s(8.0))
+                        .bg(if selected {
+                            theme::accent_tint()
+                        } else {
+                            theme::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            theme::accent_link()
+                        } else if installing {
+                            theme::waiting()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .when(!sound_disabled && !installing, |el| {
+                            el.tab_index(0)
+                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(if selected {
+                                        theme::accent_tint()
+                                    } else {
+                                        theme::bg_elevated()
+                                    })
+                                })
+                                .active(|s| s.opacity(0.82))
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default();
+                                })
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    cb(SettingsAction::SelectVoicePack(pack_id.clone()), w, cx);
+                                })
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(8.0))
+                        .child(
+                            div()
+                                .w(theme::s(15.0))
+                                .h(theme::s(15.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(if selected {
+                                    theme::accent_link()
+                                } else if installed {
+                                    theme::ready_tint()
+                                } else {
+                                    theme::bg_elevated()
+                                })
+                                .border_1()
+                                .border_color(if selected {
+                                    theme::accent_link()
+                                } else if installed {
+                                    theme::ready()
+                                } else {
+                                    theme::border_strong()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |el| {
+                                    el.child(icons::icon(
+                                        icons::CHECK,
+                                        9.5,
+                                        theme::btn_primary_fg(),
+                                    ))
+                                })
+                                .when(!selected && installed, |el| {
+                                    el.child(icons::icon(icons::CHECK, 8.5, theme::ready()))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(theme::s(5.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(theme::st(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if selected {
+                                                    theme::ink_bright()
+                                                } else {
+                                                    theme::ink_primary()
+                                                })
+                                                .child(SharedString::from(pack.title().to_string())),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px(theme::s(5.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(if installing {
+                                                    theme::waiting_tint()
+                                                } else if selected {
+                                                    theme::accent_tint()
+                                                } else if installed {
+                                                    theme::ready_tint()
+                                                } else {
+                                                    theme::bg_elevated()
+                                                })
+                                                .text_size(theme::st(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if installing {
+                                                    theme::waiting()
+                                                } else if selected {
+                                                    theme::accent_link()
+                                                } else if installed {
+                                                    theme::ready()
+                                                } else {
+                                                    theme::ink_secondary()
+                                                })
+                                                .child(status_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(theme::st(10.5))
+                                        .text_color(theme::ink_secondary())
+                                        .child(SharedString::from(pack.subtitle())),
+                                ),
+                        ),
+                );
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1().w_full().min_w_0());
+            }
+            row.into_any_element()
+        })
+        .collect();
+
+    let cb_refresh_packs = on_action.clone();
+    let total_catalog = voice_state.catalog.len();
+    let voice_packs_section = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(theme::s(7.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(6.0))
+                .child(
+                    div()
+                        .text_size(theme::st(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::ink_secondary())
+                        .child(SharedString::from(format!(
+                            "Game & Media Voice Packs (Warcraft III, Portal, Dota, HL2 · {total_catalog} packs)"
+                        ))),
+                )
+                .child(ui::push_button(
+                    "voice-packs-sync-btn",
+                    if voice_state.registry_loading {
+                        "Syncing…"
+                    } else if total_catalog > 30 {
+                        "Refresh"
+                    } else {
+                        "Browse All 397"
+                    },
+                    ButtonStyle::Secondary,
+                    voice_state.registry_loading,
+                    move |w, cx| cb_refresh_packs(SettingsAction::RefreshVoiceCatalog, w, cx),
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(theme::s(8.0))
+                .child(icons::icon(icons::SEARCH, 13.0, theme::ink_muted()))
+                .child(div().flex_1().min_w_0().child(voice_search_input.clone())),
+        )
+        .when_some(voice_state.status_note.clone(), |col, note| {
+            col.child(
+                div()
+                    .text_size(theme::st(11.0))
+                    .text_color(theme::accent_link())
+                    .child(SharedString::from(note)),
+            )
+        })
+        .when(voice_pack_rows.is_empty(), |col| {
+            col.child(
+                div()
+                    .py(theme::s(8.0))
+                    .text_size(theme::st(11.5))
+                    .text_color(theme::ink_secondary())
+                    .child("No voice packs match this filter. Click \"Browse All 397\" to sync full OpenPeon catalog."),
+            )
+        })
+        .children(voice_pack_rows)
+        .child(
+            div()
+                .text_size(theme::st(10.5))
+                .text_color(theme::ink_muted())
+                .child("1-click download & SHA-256 local cache. Drop custom .wav/.mp3/.ogg folders in ~/.config/srv/sound-packs/."),
+        );
+
     let sound_gallery_row = div()
         .w_full()
         .px(theme::s(14.0))
@@ -1981,11 +2297,12 @@ fn render_notifications_pane(
                         .min_w_0()
                         .text_size(theme::st(11.5))
                         .text_color(theme::ink_secondary())
-                        .child("Click any pack to select and preview"),
+                        .child("Click any voice pack or studio tone to select & preview"),
                 ),
         )
+        .child(voice_packs_section)
         .child(render_sound_group("Apple Studio", SoundCategory::Apple))
-        .child(render_sound_group("Game Packs", SoundCategory::Game))
+        .child(render_sound_group("Game Synths", SoundCategory::Game))
         .child(render_sound_group("Classic SRV", SoundCategory::Classic))
         .into_any_element();
 
@@ -1995,7 +2312,7 @@ fn render_notifications_pane(
     let cb_card = on_action.clone();
 
     let sounds_card = ui::inset_group(
-        Some("Sounds"),
+        Some("Sounds & Tactile Foley"),
         None,
         vec![
             ui::toggle_row(
@@ -2027,6 +2344,16 @@ fn render_notifications_pane(
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::NotifyVolumeReset, w, cx)
+                },
+            ),
+            ui::segmented_row(
+                "Tactile UI Foley",
+                Some("Quiet Taptic clicks on split 50/50 snaps, Radial Ring & Mission Control"),
+                &settings.ui_foley,
+                &[("Off", "off"), ("Subtle", "subtle"), ("Tactile", "tactile")],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetUiFoley(val), w, cx)
                 },
             ),
             sound_gallery_row,

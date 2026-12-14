@@ -8,6 +8,7 @@ pub mod file_tree;
 pub mod notification_overlay;
 pub mod onboard;
 pub mod palette;
+pub mod radial_ring;
 pub mod settings_view;
 pub mod sidebar;
 pub mod terminal_pane;
