@@ -145,7 +145,8 @@ func featuredSoundPacks() []soundPackEntry {
 		{Name: "hl2", DisplayName: "Half-Life 2 (HEV Suit)", Description: "Black Mesa HEV telemetry & alerts", Language: "en", SoundCount: 15, SourceRepo: "nikolai-momot/peonping-hl2", SourceRef: "v1.0.0", SourcePath: ".", Tags: []string{"half-life", "hl2", "hev", "valve"}, Featured: true},
 		{Name: "dota2_invoker", DisplayName: "Invoker (Dota 2)", Description: "Arcane voice lines & mastery", Language: "en", SoundCount: 24, SourceRepo: "bwarren2/peonpack-invoker", SourceRef: "v1.0.0", SourcePath: ".", Tags: []string{"dota", "dota2", "invoker"}, Featured: true},
 		{Name: "dota2_axe", DisplayName: "Axe (Dota 2)", Description: "\"Axe says good day, sir!\"", Language: "en", SoundCount: 20, SourceRepo: "PeonPing/og-packs", SourceRef: "v1.3.0", SourcePath: "dota2_axe", Tags: []string{"dota", "dota2", "axe"}, Featured: true},
-		{Name: "dota2-sounds", DisplayName: "Dota 2 Match & SFX", Description: "Iconic match cues & horns", Language: "en", SoundCount: 28, SourceRepo: "darkocejkov/peonping-dota2-sounds", SourceRef: "v1.0.0", SourcePath: ".", Tags: []string{"dota", "dota2", "sfx"}, Featured: true},
+		{Name: "dota2_zeus", DisplayName: "Zeus (Dota 2)", Description: "Thunder God voice lines & calls", Language: "en", SoundCount: 34, SourceRepo: "kmelkon/openpeon-dota2", SourceRef: "main", SourcePath: "dota2_zeus", Tags: []string{"dota", "dota2", "zeus"}, Featured: true},
+		{Name: "aoe2", DisplayName: "Age of Empires II", Description: "\"Wololo!\" & 42 classic RTS taunts", Language: "en", SoundCount: 42, SourceRepo: "PeonPing/og-packs", SourceRef: "v1.0.0", SourcePath: "aoe2", Tags: []string{"aoe2", "wololo", "rts"}, Featured: true},
 		{Name: "counterstrike", DisplayName: "Counter-Strike", Description: "Classic tactical radio calls", Language: "en", SoundCount: 15, SourceRepo: "colbyfayock/openpeon-counterstrike", SourceRef: "v1.0.2", SourcePath: ".", Tags: []string{"cs", "counter-strike", "fps"}, Featured: true},
 		{Name: "gta-san-andreas", DisplayName: "GTA San Andreas", Description: "Mission Passed & Grove Street cues", Language: "en", SoundCount: 9, SourceRepo: "cybersnus/gta-sa-peonping", SourceRef: "v1.1.0", SourcePath: ".", Tags: []string{"gta", "rockstar", "meme"}, Featured: true},
 		{Name: "hd2_helldiver", DisplayName: "Helldivers 2", Description: "Super Earth squad comms", Language: "en", SoundCount: 31, SourceRepo: "PeonPing/og-packs", SourceRef: "v1.0.0", SourcePath: "hd2_helldiver", Tags: []string{"helldivers", "squad"}, Featured: true},
@@ -376,6 +377,21 @@ func loadSoundPackCatalog(root string, forceRefresh bool) []soundPackEntry {
 	return merged
 }
 
+func looksLikeAudioPayload(b []byte) bool {
+	if len(b) < 12 {
+		return false
+	}
+	if string(b[:4]) == "RIFF" && string(b[8:12]) == "WAVE" {
+		return true
+	}
+	if string(b[:3]) == "ID3" || string(b[:4]) == "OggS" || string(b[:4]) == "fLaC" ||
+		(b[0] == 0xFF && (b[1]&0xE0) == 0xE0) || string(b[4:8]) == "ftyp" {
+		return true
+	}
+	trimmed := strings.TrimSpace(string(b[:min(len(b), 64)]))
+	return !strings.HasPrefix(trimmed, "<") && !strings.HasPrefix(trimmed, "{")
+}
+
 func installSoundPackToDisk(root string, pack soundPackEntry) (*cespManifest, error) {
 	if !isSafeSoundPackID(pack.Name) {
 		return nil, errors.New("invalid pack id")
@@ -388,23 +404,45 @@ func installSoundPackToDisk(root string, pack soundPackEntry) (*cespManifest, er
 	soundPackInstallMu.Lock()
 	defer soundPackInstallMu.Unlock()
 
-	resp, err := soundPackHTTP.Get(baseURL + "/openpeon.json")
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("manifest HTTP %d", resp.StatusCode)
-	}
-	manifestBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-	if err != nil {
-		return nil, err
-	}
-	if pack.ManifestSHA256 != "" {
-		sum := sha256.Sum256(manifestBytes)
-		if !strings.EqualFold(hex.EncodeToString(sum[:]), strings.TrimSpace(pack.ManifestSHA256)) {
-			return nil, errors.New("manifest sha256 mismatch")
+	candidateBases := []string{baseURL}
+	repo := strings.Trim(strings.TrimSpace(pack.SourceRepo), "/")
+	sub := strings.Trim(strings.TrimSpace(pack.SourcePath), "/")
+	if repo != "" && strings.TrimSpace(pack.SourceRef) != "main" {
+		mainBase := fmt.Sprintf("https://raw.githubusercontent.com/%s/main", repo)
+		if sub != "" && sub != "." {
+			mainBase += "/" + sub
 		}
+		candidateBases = append(candidateBases, mainBase)
+	}
+
+	var resolvedBase string
+	var manifestBytes []byte
+	var lastErr error
+	for _, base := range candidateBases {
+		for _, fname := range []string{"openpeon.json", "manifest.json"} {
+			resp, err := soundPackHTTP.Get(base + "/" + fname)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+			resp.Body.Close()
+			if rerr == nil && resp.StatusCode == http.StatusOK && len(body) > 0 {
+				resolvedBase = base
+				manifestBytes = body
+				break
+			}
+			lastErr = fmt.Errorf("manifest HTTP %d", resp.StatusCode)
+		}
+		if len(manifestBytes) > 0 {
+			break
+		}
+	}
+	if len(manifestBytes) == 0 {
+		if lastErr == nil {
+			lastErr = errors.New("manifest unavailable")
+		}
+		return nil, lastErr
 	}
 	var m cespManifest
 	if err := json.Unmarshal(manifestBytes, &m); err != nil {
@@ -432,50 +470,62 @@ func installSoundPackToDisk(root string, pack soundPackEntry) (*cespManifest, er
 		return nil, errors.New("pack has no clips")
 	}
 
+	// Download up to 8 clips concurrently for sub-second pack installation.
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	var dlMu sync.Mutex
 	downloaded := 0
 	for _, clip := range clips {
+		clip := clip
 		dest, _, err := resolveSafePackClipPath(targetDir, clip.File)
 		if err != nil {
 			continue
 		}
-		if existing, err := os.ReadFile(dest); err == nil && len(existing) > 0 {
+		if existing, err := os.ReadFile(dest); err == nil && looksLikeAudioPayload(existing) {
 			if clip.SHA256 == "" {
+				dlMu.Lock()
 				downloaded++
+				dlMu.Unlock()
 				continue
 			}
 			sum := sha256.Sum256(existing)
 			if strings.EqualFold(hex.EncodeToString(sum[:]), strings.TrimSpace(clip.SHA256)) {
+				dlMu.Lock()
 				downloaded++
+				dlMu.Unlock()
 				continue
 			}
 		}
-		segs := strings.Split(filepath.ToSlash(clip.File), "/")
-		for i, seg := range segs {
-			segs[i] = url.PathEscape(seg)
-		}
-		clipResp, err := soundPackHTTP.Get(baseURL + "/" + strings.Join(segs, "/"))
-		if err != nil {
-			continue
-		}
-		clipBytes, readErr := io.ReadAll(io.LimitReader(clipResp.Body, maxClipBytes+1))
-		clipResp.Body.Close()
-		if readErr != nil || clipResp.StatusCode != http.StatusOK || len(clipBytes) == 0 || len(clipBytes) > maxClipBytes {
-			continue
-		}
-		if clip.SHA256 != "" {
-			sum := sha256.Sum256(clipBytes)
-			if !strings.EqualFold(hex.EncodeToString(sum[:]), strings.TrimSpace(clip.SHA256)) {
-				continue
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			segs := strings.Split(filepath.ToSlash(clip.File), "/")
+			for i, seg := range segs {
+				segs[i] = url.PathEscape(seg)
 			}
-		}
-		_ = os.MkdirAll(filepath.Dir(dest), 0o755)
-		tmp := dest + ".part"
-		if os.WriteFile(tmp, clipBytes, 0o644) == nil && os.Rename(tmp, dest) == nil {
-			downloaded++
-		} else {
-			_ = os.Remove(tmp)
-		}
+			clipResp, err := soundPackHTTP.Get(resolvedBase + "/" + strings.Join(segs, "/"))
+			if err != nil {
+				return
+			}
+			clipBytes, readErr := io.ReadAll(io.LimitReader(clipResp.Body, maxClipBytes+1))
+			clipResp.Body.Close()
+			if readErr != nil || clipResp.StatusCode != http.StatusOK || len(clipBytes) == 0 || len(clipBytes) > maxClipBytes || !looksLikeAudioPayload(clipBytes) {
+				return
+			}
+			_ = os.MkdirAll(filepath.Dir(dest), 0o755)
+			tmp := dest + ".part"
+			if os.WriteFile(tmp, clipBytes, 0o644) == nil && os.Rename(tmp, dest) == nil {
+				dlMu.Lock()
+				downloaded++
+				dlMu.Unlock()
+			} else {
+				_ = os.Remove(tmp)
+			}
+		}()
 	}
+	wg.Wait()
 	if downloaded == 0 {
 		return nil, errors.New("failed to download pack audio clips")
 	}

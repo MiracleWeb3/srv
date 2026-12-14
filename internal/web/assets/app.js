@@ -307,6 +307,8 @@ const FEATURED_VOICE_PACKS = [
   { name: 'hl2', display_name: 'Half-Life 2 (HEV Suit)', description: 'Black Mesa HEV telemetry & alerts', language: 'en' },
   { name: 'dota2_invoker', display_name: 'Invoker (Dota 2)', description: 'Arcane voice lines & mastery', language: 'en' },
   { name: 'dota2_axe', display_name: 'Axe (Dota 2)', description: '"Axe says good day, sir!"', language: 'en' },
+  { name: 'dota2_zeus', display_name: 'Zeus (Dota 2)', description: 'Thunder God voice lines & calls', language: 'en' },
+  { name: 'aoe2', display_name: 'Age of Empires II', description: '"Wololo!" & 42 classic RTS taunts', language: 'en' },
   { name: 'counterstrike', display_name: 'Counter-Strike', description: 'Classic tactical radio calls', language: 'en' },
   { name: 'gta-san-andreas', display_name: 'GTA San Andreas', description: 'Mission Passed & Grove Street cues', language: 'en' },
   { name: 'hd2_helldiver', display_name: 'Helldivers 2', description: 'Super Earth squad comms', language: 'en' },

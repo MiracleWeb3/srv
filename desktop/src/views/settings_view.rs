@@ -2243,10 +2243,16 @@ fn render_notifications_pane(
                 .child(div().flex_1().min_w_0().child(voice_search_input.clone())),
         )
         .when_some(voice_state.status_note.clone(), |col, note| {
+            let is_err = note.to_ascii_lowercase().contains("failed")
+                || note.to_ascii_lowercase().contains("error");
             col.child(
                 div()
                     .text_size(theme::st(11.0))
-                    .text_color(theme::accent_link())
+                    .text_color(if is_err {
+                        theme::danger_ink()
+                    } else {
+                        theme::accent_link()
+                    })
                     .child(SharedString::from(note)),
             )
         })

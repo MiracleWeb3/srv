@@ -2082,16 +2082,21 @@ fn play_audio_file_blocking(audio_path: &std::path::Path, volume: f32, kind: Not
     let vol = volume.clamp(0.0, 1.0);
     let pw_vol = format!("{vol:.2}");
     let pa_vol = format!("{}", (vol * 65536.0).round() as u32);
-    let ff_vol = format!("{}", (vol * 100.0).round() as u32);
-    let is_wav = audio_path
+    let pct_vol = format!("{}", (vol * 100.0).round() as u32);
+    let mpg_scale = format!("{}", (vol * 32768.0).round() as u32);
+    let ext = audio_path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_wav = ext == "wav";
 
-    let mut players: Vec<(&str, Vec<String>)> = vec![
-        ("pw-play", vec!["--volume".into(), pw_vol, path_str.clone()]),
-        ("paplay", vec![format!("--volume={pa_vol}"), path_str.clone()]),
-        (
+    let mut players: Vec<(&str, Vec<String>)> = Vec::new();
+    if is_wav {
+        players.push(("pw-play", vec!["--volume".into(), pw_vol.clone(), path_str.clone()]));
+        players.push(("paplay", vec![format!("--volume={pa_vol}"), path_str.clone()]));
+        players.push(("aplay", vec!["-q".into(), path_str.clone()]));
+        players.push((
             "ffplay",
             vec![
                 "-nodisp".into(),
@@ -2099,13 +2104,48 @@ fn play_audio_file_blocking(audio_path: &std::path::Path, volume: f32, kind: Not
                 "-loglevel".into(),
                 "quiet".into(),
                 "-volume".into(),
-                ff_vol,
+                pct_vol.clone(),
                 path_str.clone(),
             ],
-        ),
-    ];
-    if is_wav {
-        players.push(("aplay", vec!["-q".into(), path_str.clone()]));
+        ));
+        players.push((
+            "mpv",
+            vec![
+                "--no-video".into(),
+                "--really-quiet".into(),
+                format!("--volume={pct_vol}"),
+                path_str.clone(),
+            ],
+        ));
+    } else {
+        // Non-WAV voice clips (.mp3/.ogg/.m4a): prefer decoders with reliable MP3/AAC support first.
+        players.push((
+            "ffplay",
+            vec![
+                "-nodisp".into(),
+                "-autoexit".into(),
+                "-loglevel".into(),
+                "quiet".into(),
+                "-volume".into(),
+                pct_vol.clone(),
+                path_str.clone(),
+            ],
+        ));
+        players.push((
+            "mpv",
+            vec![
+                "--no-video".into(),
+                "--really-quiet".into(),
+                format!("--volume={pct_vol}"),
+                path_str.clone(),
+            ],
+        ));
+        if ext == "mp3" {
+            players.push(("mpg123", vec!["-q".into(), "-f".into(), mpg_scale, path_str.clone()]));
+        }
+        players.push(("gst-play-1.0", vec!["--quiet".into(), format!("--volume={pw_vol}"), path_str.clone()]));
+        players.push(("pw-play", vec!["--volume".into(), pw_vol, path_str.clone()]));
+        players.push(("paplay", vec![format!("--volume={pa_vol}"), path_str.clone()]));
     }
     for (bin, args) in players {
         if let Ok(status) = Command::new(bin)
@@ -2178,7 +2218,9 @@ fn play_audio_file_blocking(audio_path: &std::path::Path, volume: f32, _kind: No
             let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe { mciSendStringW(wide.as_ptr(), std::ptr::null_mut(), 0, 0) }
         };
-        if run_mci(&format!("open \"{path_s}\" alias {alias}")) == 0 {
+        let opened = run_mci(&format!("open \"{path_s}\" type mpegvideo alias {alias}")) == 0
+            || run_mci(&format!("open \"{path_s}\" alias {alias}")) == 0;
+        if opened {
             let _ = run_mci(&format!("setaudio {alias} volume to {vol_mci}"));
             let rc = run_mci(&format!("play {alias} wait"));
             let _ = run_mci(&format!("close {alias}"));

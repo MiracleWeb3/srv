@@ -56,4 +56,10 @@ func TestSoundPackPathSafetyAndLocalFolderDiscovery(t *testing.T) {
 	if !packHasClipsOnDisk(tmp, "custom_memes") {
 		t.Fatal("expected packHasClipsOnDisk=true")
 	}
+	if !looksLikeAudioPayload([]byte("RIFF\x24\x00\x00\x00WAVEfmt ")) ||
+		!looksLikeAudioPayload([]byte("ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00")) ||
+		looksLikeAudioPayload([]byte("<!DOCTYPE html><html>404</html>")) ||
+		looksLikeAudioPayload([]byte(`{"error":"not found"}`)) {
+		t.Fatal("looksLikeAudioPayload mismatch")
+	}
 }

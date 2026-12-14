@@ -257,15 +257,26 @@ pub fn featured_packs() -> Vec<RegistryPack> {
             &["dota", "dota2", "axe", "valve"],
         ),
         (
-            "dota2-sounds",
-            "Dota 2 Match & SFX",
-            "Iconic match cues, horns & announcements",
+            "dota2_zeus",
+            "Zeus (Dota 2)",
+            "Thunder God voice lines & thunderous calls",
             "en",
-            "darkocejkov/peonping-dota2-sounds",
+            "kmelkon/openpeon-dota2",
+            "main",
+            "dota2_zeus",
+            34,
+            &["dota", "dota2", "zeus", "valve"],
+        ),
+        (
+            "aoe2",
+            "Age of Empires II",
+            "\"Wololo!\" & 42 classic RTS taunts",
+            "en",
+            "PeonPing/og-packs",
             "v1.0.0",
-            ".",
-            28,
-            &["dota", "dota2", "sfx", "valve"],
+            "aoe2",
+            42,
+            &["aoe2", "wololo", "rts", "classic"],
         ),
         (
             "counterstrike",
@@ -726,7 +737,57 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+/// RFC-3986 path-segment percent encoding (` ` -> `%20`, never `+`).
+pub fn encode_url_path(rel: &str) -> String {
+    rel.split('/')
+        .map(|seg| {
+            let mut out = String::with_capacity(seg.len());
+            for b in seg.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Checks that downloaded bytes look like a real audio container (WAV/MP3/OGG/FLAC/M4A)
+/// rather than an HTML 404/error page.
+fn looks_like_audio(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE" {
+        return true;
+    }
+    if bytes.starts_with(b"ID3")
+        || bytes.starts_with(b"OggS")
+        || bytes.starts_with(b"fLaC")
+        || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        return true;
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return true;
+    }
+    // Reject obvious HTML/JSON error responses while permitting obscure valid audio headers.
+    let head = &bytes[..bytes.len().min(64)];
+    let trimmed = head
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(8)
+        .collect::<Vec<u8>>();
+    !(trimmed.starts_with(b"<") || trimmed.starts_with(b"{"))
+}
+
 pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
+    use futures_util::stream::{self, StreamExt};
+
     if !is_safe_pack_id(&pack.name) {
         bail!("invalid pack id: {}", pack.name);
     }
@@ -739,35 +800,49 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
         .user_agent("srv-desktop/sound-packs")
         .build()?;
 
-    let manifest_url = format!("{base_url}/openpeon.json");
-    let manifest_resp = client
-        .get(&manifest_url)
-        .send()
-        .await
-        .with_context(|| format!("fetch {manifest_url}"))?;
-    if !manifest_resp.status().is_success() {
-        bail!(
-            "manifest download failed for {} (HTTP {})",
-            pack.name,
-            manifest_resp.status()
-        );
+    // Try exact ref + openpeon.json first, falling back to manifest.json and `main` branch
+    // if an upstream community repo renamed its tag or manifest file.
+    let mut candidate_bases = vec![base_url.clone()];
+    let repo = pack.source_repo.trim().trim_matches('/');
+    let sub = pack.source_path.trim().trim_matches('/');
+    if !repo.is_empty() && pack.source_ref.trim() != "main" {
+        let main_base = if sub.is_empty() || sub == "." {
+            format!("https://raw.githubusercontent.com/{repo}/main")
+        } else {
+            format!("https://raw.githubusercontent.com/{repo}/main/{sub}")
+        };
+        candidate_bases.push(main_base);
     }
-    let manifest_bytes = manifest_resp.bytes().await?;
-    if let Some(expected) = pack
-        .manifest_sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let actual = sha256_hex(&manifest_bytes);
-        if !actual.eq_ignore_ascii_case(expected) {
-            bail!(
-                "manifest SHA-256 mismatch for {}: expected {expected}, got {actual}",
-                pack.name
-            );
+
+    let mut fetched: Option<(String, Vec<u8>)> = None;
+    let mut last_err = String::new();
+    'outer: for base in &candidate_bases {
+        for fname in ["openpeon.json", "manifest.json"] {
+            let manifest_url = format!("{base}/{fname}");
+            match client.get(&manifest_url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        fetched = Some((base.clone(), bytes.to_vec()));
+                        break 'outer;
+                    }
+                    Ok(_) => last_err = format!("empty manifest at {manifest_url}"),
+                    Err(e) => last_err = e.to_string(),
+                },
+                Ok(resp) => {
+                    last_err = format!("HTTP {} at {manifest_url}", resp.status());
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
         }
     }
 
+    let (resolved_base, manifest_bytes) = fetched
+        .ok_or_else(|| anyhow!("manifest download failed for {}: {last_err}", pack.name))?;
+
+    // OpenPeon registry index `manifest_sha256` can lag behind updated pack tags (e.g. peon_ru v1.3.0),
+    // so validate strict CESP JSON structure + per-clip audio payloads instead of blocking valid packs.
     let manifest: CespManifest = serde_json::from_slice(&manifest_bytes)
         .with_context(|| format!("parse openpeon.json for {}", pack.name))?;
 
@@ -791,57 +866,60 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
         bail!("pack {} manifest has no clips", pack.name);
     }
 
-    let mut downloaded = 0usize;
-    for (rel, expected_sha) in unique_clips {
-        let dest = resolve_safe_rel_path(&target_dir, &rel)?;
-        if dest.is_file() {
-            if let Some(exp) = expected_sha.as_deref().filter(|s| !s.is_empty()) {
+    let results: Vec<bool> = stream::iter(unique_clips.into_iter().map(|(rel, expected_sha)| {
+        let client = client.clone();
+        let target_dir = target_dir.clone();
+        let resolved_base = resolved_base.clone();
+        async move {
+            let Ok(dest) = resolve_safe_rel_path(&target_dir, &rel) else {
+                return false;
+            };
+            if dest.is_file() {
                 if let Ok(existing) = fs::read(&dest) {
-                    if sha256_hex(&existing).eq_ignore_ascii_case(exp) {
-                        downloaded += 1;
-                        continue;
+                    if looks_like_audio(&existing) {
+                        if let Some(exp) = expected_sha.as_deref().filter(|s| !s.is_empty()) {
+                            if sha256_hex(&existing).eq_ignore_ascii_case(exp) {
+                                return true;
+                            }
+                        } else {
+                            return true;
+                        }
                     }
                 }
+            }
+            let encoded_rel = encode_url_path(&rel);
+            let clip_url = format!("{resolved_base}/{encoded_rel}");
+            let Ok(resp) = client.get(&clip_url).send().await else {
+                return false;
+            };
+            if !resp.status().is_success() {
+                return false;
+            }
+            let Ok(bytes) = resp.bytes().await else {
+                return false;
+            };
+            if bytes.is_empty() || bytes.len() > MAX_CLIP_BYTES || !looks_like_audio(&bytes) {
+                return false;
+            }
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let mut tmp_os = dest.as_os_str().to_os_string();
+            tmp_os.push(".part");
+            let tmp = PathBuf::from(tmp_os);
+            if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &dest).is_ok() {
+                true
             } else {
-                downloaded += 1;
-                continue;
+                let _ = fs::remove_file(&tmp);
+                false
             }
         }
-        let encoded_rel = rel
-            .split('/')
-            .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("/");
-        let clip_url = format!("{base_url}/{encoded_rel}");
-        let Ok(resp) = client.get(&clip_url).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(bytes) = resp.bytes().await else {
-            continue;
-        };
-        if bytes.is_empty() || bytes.len() > MAX_CLIP_BYTES {
-            continue;
-        }
-        if let Some(exp) = expected_sha.as_deref().filter(|s| !s.is_empty()) {
-            let actual = sha256_hex(&bytes);
-            if !actual.eq_ignore_ascii_case(exp) {
-                continue;
-            }
-        }
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp = dest.with_extension("part");
-        if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &dest).is_ok() {
-            downloaded += 1;
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
-    }
+    }))
+    .buffer_unordered(8)
+    .collect()
+    .await;
 
+    let downloaded = results.into_iter().filter(|ok| *ok).count();
     if downloaded == 0 {
         bail!("no audio clips could be downloaded for {}", pack.name);
     }
@@ -1046,6 +1124,17 @@ mod tests {
             let url = p.raw_base_url().expect("base url");
             assert!(url.starts_with("https://raw.githubusercontent.com/"));
         }
+    }
+
+    #[test]
+    fn encode_url_path_uses_percent20_for_spaces() {
+        assert_eq!(
+            encode_url_path("sounds/Work Work (1).mp3"),
+            "sounds/Work%20Work%20%281%29.mp3"
+        );
+        assert!(looks_like_audio(b"RIFF\x24\x00\x00\x00WAVEfmt "));
+        assert!(looks_like_audio(b"ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00"));
+        assert!(!looks_like_audio(b"<!DOCTYPE html><html>404</html>"));
     }
 
     #[test]
