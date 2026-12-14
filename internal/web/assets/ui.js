@@ -613,7 +613,95 @@ const Fluid = (() => {
     return { setOpen, isOpen: () => open };
   }
 
-  return { reduced, project, rubberband, spring, velocityTracker, gesture, attachSwipeRow, attachSheet, attachDrawer };
+  // Shared-geometry gliding pill (matchedGeometryEffect) for tab bars & segmented controls.
+  function syncSlidingPill(container, activeEl, className = 'fluid-glide') {
+    if (!container) return;
+    let glide = container.querySelector(':scope > .' + className);
+    if (!activeEl || activeEl.hidden || !activeEl.offsetWidth) {
+      if (glide) glide.style.opacity = '0';
+      return;
+    }
+    if (!glide) {
+      glide = document.createElement('span');
+      glide.className = className;
+      glide.setAttribute('aria-hidden', 'true');
+      container.prepend(glide);
+    }
+    const x = activeEl.offsetLeft;
+    const y = activeEl.offsetTop;
+    const w = activeEl.offsetWidth;
+    const h = activeEl.offsetHeight;
+    const first = !glide.dataset.ready || reduced();
+    if (first) glide.classList.add('is-snap');
+    glide.style.width = `${w}px`;
+    glide.style.height = `${h}px`;
+    glide.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    glide.style.opacity = '1';
+    if (first) {
+      glide.dataset.ready = '1';
+      void glide.offsetWidth;
+      glide.classList.remove('is-snap');
+    }
+  }
+
+  // Real pointer-tracked Liquid Glass Fresnel specular highlight (--gx) on fine-pointer desktops.
+  let glintInstalled = false;
+  function installSpecularGlint() {
+    if (glintInstalled || !matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+    glintInstalled = true;
+    const SEL = '.session-card, .sheet, .empty-card, .hub-quick-tile';
+    let pendingTarget = null;
+    let pendingX = 0;
+    let raf = 0;
+    document.addEventListener('pointermove', e => {
+      if (reduced() || e.pointerType === 'touch') return;
+      const target = e.target?.closest?.(SEL);
+      if (!target) return;
+      pendingTarget = target;
+      pendingX = e.clientX;
+      if (!raf) {
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          if (!pendingTarget || !pendingTarget.isConnected) return;
+          const r = pendingTarget.getBoundingClientRect();
+          if (r.width < 16) return;
+          const pct = Math.max(6, Math.min(94, ((pendingX - r.left) / r.width) * 100));
+          pendingTarget.style.setProperty('--gx', pct.toFixed(1) + '%');
+        });
+      }
+    }, { passive: true });
+  }
+
+  // Z-depth background recession sync whenever the modal/sheet <dialog> opens or closes.
+  function installDialogDepthSync(dialogEl) {
+    if (!dialogEl || dialogEl.dataset.depthSynced) return;
+    dialogEl.dataset.depthSynced = '1';
+    const sync = () => {
+      document.documentElement.classList.toggle('has-dialog-open', !!dialogEl.open);
+    };
+    const obs = new MutationObserver(sync);
+    obs.observe(dialogEl, { attributes: true, attributeFilter: ['open'] });
+    dialogEl.addEventListener('close', sync);
+    sync();
+  }
+
+  if (typeof document !== 'undefined') {
+    const boot = () => {
+      installSpecularGlint();
+      installDialogDepthSync(document.getElementById('dialog'));
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', boot, { once: true });
+    } else {
+      boot();
+    }
+  }
+
+  return {
+    reduced, project, rubberband, spring, velocityTracker, gesture,
+    attachSwipeRow, attachSheet, attachDrawer, syncSlidingPill,
+    installSpecularGlint, installDialogDepthSync
+  };
 })();
 
 // =====================================================================

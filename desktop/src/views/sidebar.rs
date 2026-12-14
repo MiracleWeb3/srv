@@ -251,7 +251,7 @@ pub fn render_sidebar(
                     .flex_col()
                     .child(section_header(
                         SidebarSection::Servers,
-                        "SERVERS".into(),
+                        "Servers".into(),
                         Some(props.servers.len()),
                         props.servers_expanded,
                         top_border,
@@ -372,9 +372,6 @@ pub fn render_sidebar(
                                         } else {
                                             theme::bg_rail()
                                         })
-                                        .when_some(server_accent_hex, |el, hex| {
-                                            el.border_l_2().border_color(rgb(hex))
-                                        })
                                         .on_hover(move |&entered, w, cx| {
                                             act_hov(
                                                 SidebarAction::HoverServer(
@@ -392,15 +389,10 @@ pub fn render_sidebar(
                                         .items_center()
                                         .justify_between()
                                         .gap(theme::s(6.0))
-                                        .when(is_active && !theme::reduced_motion(), |el| {
-                                            el.child(crate::motion::render_cursor_glint(
-                                                0.32,
-                                                0.0,
-                                                theme::accent_link(),
-                                                theme::s(6.0),
-                                            ))
-                                        })
                                         .when_some(srv_hov_bg, |el, b| el.child(b))
+                                        .when_some(server_accent_hex, |el, hex| {
+                                            el.child(ui::left_accent_pill(rgb(hex), theme::s(5.0)))
+                                        })
                                         .on_click(move |_, w, cx| {
                                             cx.stop_propagation();
                                             act(SidebarAction::SelectServer(host.clone()), w, cx);
@@ -478,7 +470,7 @@ pub fn render_sidebar(
                     .flex_col()
                     .child(section_header(
                         SidebarSection::Personal,
-                        "SESSIONS".into(),
+                        "Sessions".into(),
                         Some(personal.len()),
                         props.personal_expanded,
                         top_border,
@@ -582,7 +574,7 @@ pub fn render_sidebar(
                     .when(!team_groups.is_empty(), |col| {
                         col.child(section_header(
                             SidebarSection::Team,
-                            "TEAM SESSIONS".into(),
+                            "Team Sessions".into(),
                             Some(team_total),
                             props.team_expanded,
                             true,
@@ -1106,18 +1098,39 @@ pub fn render_sidebar(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // Scrollable macOS Source List body (clean airy disclosure sections, no VS Code header bar)
+        // Scrollable macOS Source List body with Liquid Glass scroll-edge fades
         .child(
             div()
-                .id("sidebar-scroll")
+                .relative()
                 .flex_1()
+                .w_full()
                 .min_h_0()
-                .overflow_y_scroll()
-                .px(theme::s(6.0))
-                .pb(theme::s(10.0))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .children(rendered_sections),
+                .child(
+                    div()
+                        .id("sidebar-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(theme::s(6.0))
+                        .pt(theme::s(2.0))
+                        .pb(theme::s(14.0))
+                        .flex()
+                        .flex_col()
+                        .children(rendered_sections),
+                )
+                .child(crate::motion::render_scroll_edge_fade(
+                    true,
+                    theme::bg_rail(),
+                    theme::s(8.0),
+                ))
+                .child(crate::motion::render_scroll_edge_fade(
+                    false,
+                    theme::bg_rail(),
+                    theme::s(14.0),
+                )),
         )
         .into_any_element()
 }
@@ -1213,9 +1226,6 @@ fn render_tree_row(
         } else {
             theme::bg_rail()
         })
-        .when(is_split_file && !is_selected, |el| {
-            el.border_l_2().border_color(theme::accent())
-        })
         .on_hover(move |&entered, w, cx| {
             act_hov(SidebarAction::HoverFile(path_hov.clone(), entered), w, cx);
         })
@@ -1224,6 +1234,9 @@ fn render_tree_row(
         .flex()
         .items_center()
         .when_some(row_hov_backdrop, |el, b| el.child(b))
+        .when(is_split_file && !is_selected, |el| {
+            el.child(ui::left_accent_pill(theme::accent(), theme::s(4.0)))
+        })
         .when(!is_dir, |el| {
             el.on_drag(
                 DragFile {
@@ -1693,9 +1706,6 @@ fn render_session_row(
         } else {
             theme::bg_rail()
         })
-        .when(is_split_partner, |el| {
-            el.border_l_2().border_color(theme::accent())
-        })
         .on_hover(move |&entered, w, cx| {
             act_hov(SidebarAction::HoverSession(id_hov.clone(), entered), w, cx);
         })
@@ -1704,15 +1714,10 @@ fn render_session_row(
         .flex()
         .items_center()
         .gap(theme::s(6.0))
-        .when(is_active && !theme::reduced_motion(), |el| {
-            el.child(crate::motion::render_cursor_glint(
-                0.32,
-                0.0,
-                theme::accent_link(),
-                theme::s(6.0),
-            ))
-        })
         .when_some(row_hov_backdrop, |el, b| el.child(b))
+        .when(is_split_partner, |el| {
+            el.child(ui::left_accent_pill(theme::accent(), theme::s(6.0)))
+        })
         .drag_over::<DragSession>(|s, _, _, _| {
             s.border_t_2()
                 .border_color(theme::accent())
@@ -1760,42 +1765,42 @@ fn render_session_row(
             } else {
                 theme::agent_semantic_colors(&s.agent)
             };
-            let pip_ring = if highlighted {
+            let pip_ring = if is_active {
                 theme::bg_list_active()
+            } else if is_split_partner || hover_entering.is_some() {
+                theme::bg_elevated()
             } else {
                 theme::bg_rail()
             };
-            div()
-                .relative()
-                .w(theme::s(24.0))
-                .h(theme::s(24.0))
-                .rounded(theme::s(6.5))
-                .flex_shrink_0()
-                .bg(badge_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icons::icon(
-                    if is_split_partner {
-                        icons::SPLIT_HORIZONTAL
-                    } else {
-                        icons::agent_icon(&s.agent)
-                    },
-                    13.5,
-                    badge_fg,
-                ))
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(-1.5))
-                        .bottom(px(-1.5))
-                        .w(theme::s(8.0))
-                        .h(theme::s(8.0))
-                        .rounded(theme::s(4.0))
-                        .bg(dot)
-                        .border(px(1.5))
-                        .border_color(pip_ring),
-                )
+            ui::squircle_with_corner_badge(
+                theme::s(24.0),
+                div()
+                    .size_full()
+                    .rounded(theme::s(6.5))
+                    .bg(badge_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon(
+                        if is_split_partner {
+                            icons::SPLIT_HORIZONTAL
+                        } else {
+                            icons::agent_icon(&s.agent)
+                        },
+                        13.5,
+                        badge_fg,
+                    ))
+                    .into_any_element(),
+                theme::s(10.0),
+                px(theme::sf(-2.0)),
+                pip_ring,
+                div()
+                    .w(theme::s(6.0))
+                    .h(theme::s(6.0))
+                    .rounded_full()
+                    .bg(dot)
+                    .into_any_element(),
+            )
         })
         .child(
             div()

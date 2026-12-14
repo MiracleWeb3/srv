@@ -336,8 +336,13 @@ function renderWorkspaceTabbar() {
   cmdBtn.title = 'Command palette (Ctrl+K)';
 
   const spacer = el('div', { className: 'ws-tab-spacer' });
-  bar.replaceChildren(...nodes, addBtn, spacer, splitBtn, cmdBtn);
+  const prevGlide = bar.querySelector(':scope > .ws-tab-glide');
+  bar.replaceChildren(...(prevGlide ? [prevGlide] : []), ...nodes, addBtn, spacer, splitBtn, cmdBtn);
   bar.scrollLeft = keepScroll;
+  const activeTab = bar.querySelector('.ws-tab[data-active="true"]');
+  if (typeof Fluid !== 'undefined' && Fluid.syncSlidingPill) {
+    requestAnimationFrame(() => Fluid.syncSlidingPill(bar, activeTab, 'ws-tab-glide'));
+  }
 }
 
 function closeSplitPane() {
@@ -472,5 +477,10 @@ document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
     e.preventDefault();
     openCommandPalette();
+  }
+  if (((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === 'g' || e.key === 'G'))
+      || (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key === 'F3')) {
+    e.preventDefault();
+    if (typeof setMode === 'function') setMode(appMode === 'grid' ? 'terminal' : 'grid');
   }
 });

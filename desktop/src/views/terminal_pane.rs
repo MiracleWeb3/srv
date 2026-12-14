@@ -174,13 +174,13 @@ pub(crate) fn should_bubble_terminal_shortcut(
     if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r')) {
         return true;
     }
-    if !ctrl && !alt && !shift && !platform && matches!(lower.as_str(), "f1" | "f11") {
+    if !ctrl && !alt && !shift && !platform && matches!(lower.as_str(), "f1" | "f3" | "f11") {
         return true;
     }
     if (ctrl || platform)
         && shift
         && !alt
-        && matches!(norm, Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm'))
+        && matches!(norm, Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm' | 'g'))
     {
         return true;
     }
@@ -433,6 +433,27 @@ impl TerminalPane {
 
     pub fn activity_phase(&self) -> f32 {
         self.activity.phase()
+    }
+
+    /// Extracts up to `max_lines` trailing non-empty trimmed lines from the live terminal snapshot
+    /// for Agent Mission Control cards without extra memory or background work.
+    pub fn preview_lines(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = self
+            .snapshot
+            .plain_lines()
+            .into_iter()
+            .rev()
+            .filter_map(|line| {
+                let trimmed = line.trim_end();
+                (!trimmed.trim().is_empty()).then(|| trimmed.to_string())
+            })
+            .take(max_lines)
+            .collect();
+        out.reverse();
+        out
     }
 
     fn ensure_motion_ticker(&mut self, cx: &mut Context<Self>) {
@@ -1566,8 +1587,10 @@ mod tests {
             ("w", "W"),
             ("n", "N"),
             ("m", "M"),
+            ("g", "G"),
             ("щ", "Щ"), // RU Ctrl+Shift+O
             ("з", "З"), // RU Ctrl+Shift+P
+            ("п", "П"), // RU Ctrl+Shift+G
         ] {
             assert!(
                 should_bubble_terminal_shortcut(k, Some(ch), true, false, true, false),
@@ -1587,6 +1610,7 @@ mod tests {
         assert!(should_bubble_terminal_shortcut("9", Some("9"), false, true, false, false));
         assert!(should_bubble_terminal_shortcut("r", Some("r"), false, true, false, false));
         assert!(should_bubble_terminal_shortcut("f1", None, false, false, false, false));
+        assert!(should_bubble_terminal_shortcut("f3", None, false, false, false, false));
         assert!(should_bubble_terminal_shortcut("f11", None, false, false, false, false));
     }
 }
@@ -2112,9 +2136,9 @@ impl Render for TerminalPane {
                     format!("Connecting to {host_lbl}")
                 };
                 let dot_color = if reason.is_some() {
-                    theme::waiting()
+                    theme::danger()
                 } else {
-                    theme::accent()
+                    theme::waiting()
                 };
                 let card_bg = if theme::is_light_theme() {
                     theme::bg_surface()
@@ -2140,7 +2164,7 @@ impl Render for TerminalPane {
                                 .bg(card_bg)
                                 .border_1()
                                 .border_color(theme::glass_rim())
-                                .shadow_lg()
+                                .shadow(ui::elevation_popover())
                                 .flex()
                                 .flex_col()
                                 .child(
@@ -2160,13 +2184,11 @@ impl Render for TerminalPane {
                                                 .flex()
                                                 .items_center()
                                                 .gap(theme::s(11.0))
-                                                .child(
+                                                .child(ui::squircle_with_corner_badge(
+                                                    theme::s(36.0),
                                                     div()
-                                                        .relative()
-                                                        .w(theme::s(36.0))
-                                                        .h(theme::s(36.0))
+                                                        .size_full()
                                                         .rounded(theme::s(9.5))
-                                                        .flex_shrink_0()
                                                         .bg(brand_bg)
                                                         .border_1()
                                                         .border_color(theme::border_subtle())
@@ -2178,30 +2200,27 @@ impl Render for TerminalPane {
                                                             19.0,
                                                             brand_fg,
                                                         ))
-                                                        .child(ui::maybe_animate(
-                                                            div()
-                                                                .absolute()
-                                                                .right(px(-3.0))
-                                                                .bottom(px(-3.0))
-                                                                .w(theme::s(11.0))
-                                                                .h(theme::s(11.0))
-                                                                .rounded_full()
-                                                                .bg(dot_color)
-                                                                .border(px(2.0))
-                                                                .border_color(card_bg),
-                                                            SharedString::from(format!(
-                                                                "term-conn-dot-{stream_gen}"
-                                                            )),
-                                                            Animation::new(Duration::from_millis(
-                                                                950,
-                                                            ))
+                                                        .into_any_element(),
+                                                    theme::s(12.0),
+                                                    px(theme::sf(-2.5)),
+                                                    card_bg,
+                                                    ui::maybe_animate(
+                                                        div()
+                                                            .w(theme::s(8.0))
+                                                            .h(theme::s(8.0))
+                                                            .rounded_full()
+                                                            .bg(dot_color),
+                                                        SharedString::from(format!(
+                                                            "term-conn-dot-{stream_gen}"
+                                                        )),
+                                                        Animation::new(Duration::from_millis(950))
                                                             .repeat()
                                                             .with_easing(gpui::pulsating_between(
-                                                                0.35, 1.0,
+                                                                0.42, 1.0,
                                                             )),
-                                                            |d_el, v| d_el.opacity(v),
-                                                        )),
-                                                )
+                                                        |d_el, v| d_el.opacity(v),
+                                                    ),
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -2277,7 +2296,7 @@ impl Render for TerminalPane {
                             SharedString::from(format!("term-conn-in-{stream_gen}")),
                             Animation::new(Duration::from_millis(200))
                                 .with_easing(theme::ease_spring_critically_damped),
-                            |c, d| c.opacity(d).mt(theme::s((1.0 - d) * 6.0)),
+                            |c, d| c.opacity(d).mt(px(theme::sf((1.0 - d) * 6.0))),
                         )),
                 )
             })
@@ -2339,7 +2358,7 @@ impl Render for TerminalPane {
                                     } else {
                                         theme::glass_rim()
                                     })
-                                    .shadow_lg()
+                                    .shadow(ui::elevation_popover())
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -2447,7 +2466,7 @@ impl Render for TerminalPane {
                                         } else {
                                             theme::waiting()
                                         })
-                                        .shadow_lg()
+                                        .shadow(ui::elevation_card())
                                         .px(theme::s(11.0))
                                         .py(theme::s(5.5))
                                         .flex()
@@ -2559,7 +2578,7 @@ impl Render for TerminalPane {
                                         .bg(pill_surface)
                                         .border_1()
                                         .border_color(theme::glass_rim())
-                                        .shadow_md()
+                                        .shadow(ui::elevation_card())
                                         .flex()
                                         .items_center()
                                         .gap(theme::s(6.0))
@@ -2591,7 +2610,7 @@ impl Render for TerminalPane {
                                         .bg(pill_surface)
                                         .border_1()
                                         .border_color(theme::glass_rim())
-                                        .shadow_md()
+                                        .shadow(ui::elevation_card())
                                         .hover(|s| {
                                             s.bg(theme::bg_surface())
                                                 .text_color(theme::ink_bright())
@@ -2636,7 +2655,7 @@ impl Render for TerminalPane {
                                                     .bg(theme::bg_surface())
                                                     .border_1()
                                                     .border_color(theme::border_widget())
-                                                    .shadow_lg()
+                                                    .shadow(ui::elevation_popover())
                                                     .flex()
                                                     .items_center()
                                                     .gap(theme::s(7.0))

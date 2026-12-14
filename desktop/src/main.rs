@@ -48,6 +48,7 @@ actions!(
         EditSelectAll,
         ToggleSidebar,
         CommandPalette,
+        ToggleMissionControl,
         ToggleSplit,
         ToggleComposer,
         RemoteBrowser,
@@ -128,6 +129,7 @@ pub(crate) fn update_native_menus(sidebar_open: bool, is_fullscreen: bool, cx: &
             items: vec![
                 MenuItem::action(sidebar_label, ToggleSidebar),
                 MenuItem::action("Command Palette…", CommandPalette),
+                MenuItem::action("Agent Mission Control", ToggleMissionControl),
                 MenuItem::action("Toggle Split View", ToggleSplit),
                 MenuItem::action("Toggle Prompt Composer", ToggleComposer),
                 MenuItem::action("Remote Browser", RemoteBrowser),
@@ -203,6 +205,7 @@ fn register_native_menus(main_win: WindowHandle<Workspace>, cx: &mut App) {
         KeyBinding::new("cmd-shift-b", ToggleSidebar, None),
         KeyBinding::new("cmd-shift-p", CommandPalette, None),
         KeyBinding::new("cmd-k", CommandPalette, None),
+        KeyBinding::new("cmd-shift-g", ToggleMissionControl, None),
         KeyBinding::new("cmd-\\", ToggleSplit, None),
         KeyBinding::new("cmd-shift-m", ToggleComposer, None),
         KeyBinding::new("cmd-shift-u", RemoteBrowser, None),
@@ -304,6 +307,13 @@ fn register_native_menus(main_win: WindowHandle<Workspace>, cx: &mut App) {
         let _ = w.update(cx, |ws, window, cx| {
             window.activate_window();
             ws.menu_open_palette(window, cx);
+        });
+    });
+    let w = main_win;
+    cx.on_action(move |_: &ToggleMissionControl, cx: &mut App| {
+        let _ = w.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.menu_toggle_mission_control(window, cx);
         });
     });
     let w = main_win;

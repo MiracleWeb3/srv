@@ -1,8 +1,8 @@
 use gpui::{
-    div, point, prelude::*, px, rgba, Animation, AnimationExt, AnyElement, App, BoxShadow,
-    Context, Entity, EntityId, FontWeight, KeyDownEvent, MouseButton, SharedString, Window,
+    div, prelude::*, px, rgba, Animation, AnimationExt, AnyElement, App, Context, Entity, EntityId,
+    FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent, SharedString, Window,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -19,6 +19,8 @@ pub enum PaletteAction {
     PrevTab,
     RenameActiveSession,
     ToggleSplit,
+    ToggleMissionControl,
+    QuickLookSelectedFile,
     ToggleCodeWindow,
     ToggleBrowserWindow,
     ToggleOpenFilesInWindow,
@@ -45,6 +47,8 @@ impl PaletteAction {
             PaletteAction::PrevTab => icons::ARROW_LEFT,
             PaletteAction::RenameActiveSession => icons::EDIT,
             PaletteAction::ToggleSplit => icons::SPLIT_HORIZONTAL,
+            PaletteAction::ToggleMissionControl => icons::SPLIT_GRID,
+            PaletteAction::QuickLookSelectedFile => icons::EYE,
             PaletteAction::ToggleCodeWindow => icons::OPEN_EXTERNAL,
             PaletteAction::ToggleBrowserWindow => icons::GLOBE,
             PaletteAction::ToggleOpenFilesInWindow => icons::OPEN_EXTERNAL,
@@ -78,6 +82,7 @@ pub struct PaletteState {
     pub input: Entity<TextInput>,
     pub selected: usize,
     pub open_seq: u64,
+    pub glint_x: Rc<Cell<f32>>,
     submit_selected: Rc<RefCell<Option<SubmitCallback>>>,
     search_view: SearchViewCache,
 }
@@ -106,6 +111,7 @@ impl PaletteState {
             input,
             selected: 0,
             open_seq: 0,
+            glint_x: Rc::new(Cell::new(0.5)),
             submit_selected,
             search_view: Rc::new(RefCell::new(None)),
         }
@@ -324,6 +330,14 @@ fn display_copy(item: &PaletteItem) -> (String, String) {
         PaletteAction::ToggleSplit => (
             "Toggle Split View".to_string(),
             "Pair panes side-by-side or stacked".to_string(),
+        ),
+        PaletteAction::ToggleMissionControl => (
+            "Agent Mission Control".to_string(),
+            "Spatial overview of all live agent sessions".to_string(),
+        ),
+        PaletteAction::QuickLookSelectedFile => (
+            "Quick Look Selected File".to_string(),
+            "Preview file without opening a tab".to_string(),
         ),
         PaletteAction::ToggleCodeWindow => {
             let title = if item.title.starts_with("Dock") {
@@ -601,6 +615,8 @@ pub fn render_palette(
     // Single unified container entrance (no per-row stagger; 0ms snap under Reduce Motion).
     let reduced = theme::reduced_motion();
     let open_seq = state.open_seq;
+    let glint_cell = state.glint_x.clone();
+    let glint_val = glint_cell.get();
     let card = div()
         .relative()
         .w(theme::s(600.0))
@@ -610,20 +626,7 @@ pub fn render_palette(
         .border_1()
         .border_color(spotlight_rim())
         .rounded(theme::s(16.0))
-        .shadow(vec![
-            BoxShadow {
-                color: rgba(0x0000005C).into(),
-                offset: point(px(0.0), px(22.0)),
-                blur_radius: px(48.0),
-                spread_radius: px(-8.0),
-            },
-            BoxShadow {
-                color: rgba(0x00000028).into(),
-                offset: point(px(0.0), px(4.0)),
-                blur_radius: px(14.0),
-                spread_radius: px(0.0),
-            },
-        ])
+        .shadow(crate::views::ui::elevation_modal())
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -631,8 +634,19 @@ pub fn render_palette(
             cx.stop_propagation();
         })
         .when(!reduced, |el| {
-            el.child(crate::motion::render_cursor_glint(
-                0.5,
+            let gc = glint_cell.clone();
+            el.on_mouse_move(move |ev: &MouseMoveEvent, window, _| {
+                let vw = f32::from(window.viewport_size().width).max(1.0);
+                let cw = theme::sf(600.0).min(vw * 0.92).max(1.0);
+                let left = (vw - cw) * 0.5;
+                let rel = ((f32::from(ev.position.x) - left) / cw).clamp(0.06, 0.94);
+                if (rel - gc.get()).abs() > 0.015 {
+                    gc.set(rel);
+                    window.refresh();
+                }
+            })
+            .child(crate::motion::render_cursor_glint(
+                glint_val,
                 0.0,
                 theme::accent_link(),
                 theme::s(14.0),
@@ -643,19 +657,39 @@ pub fn render_palette(
             input: state.input.clone(),
             cache: state.search_view.clone(),
         })
-        // Grouped Spotlight results list (zero footer bar!)
+        // Grouped Spotlight results list with soft scroll-edge fades (zero footer bar!)
         .child(
             div()
-                .id("palette-list")
+                .relative()
                 .flex_1()
+                .w_full()
                 .min_h_0()
-                .overflow_y_scroll()
-                .px(theme::s(8.0))
-                .py(theme::s(8.0))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap(theme::s(1.0))
-                .children(list_children),
+                .child(
+                    div()
+                        .id("palette-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(theme::s(8.0))
+                        .py(theme::s(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(theme::s(1.0))
+                        .children(list_children),
+                )
+                .child(crate::motion::render_scroll_edge_fade(
+                    true,
+                    theme::glass_surface(),
+                    theme::s(8.0),
+                ))
+                .child(crate::motion::render_scroll_edge_fade(
+                    false,
+                    theme::glass_surface(),
+                    theme::s(14.0),
+                )),
         );
 
     let animated_card: AnyElement = if reduced {

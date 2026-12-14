@@ -84,7 +84,7 @@ impl Render for TooltipView {
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_widget())
-            .shadow_md()
+            .shadow(crate::views::ui::elevation_card())
             .flex()
             .items_center()
             .gap(theme::s(8.0))

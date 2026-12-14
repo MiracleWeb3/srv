@@ -274,17 +274,35 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds bounds,
     return float4(device_position, 0.0, 1.0);
 }
 
-// Implementation of quad signed distance field
-float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
+// Implementation of quad signed distance field with Apple G² continuous squircle curvature
+float quad_sdf_impl(float2 corner_center_to_point, float corner_radius, float2 half_size) {
     if (corner_radius == 0.0) {
         // Fast path for unrounded corners
         return max(corner_center_to_point.x, corner_center_to_point.y);
     } else {
+        float2 q = max(float2(0.0, 0.0), corner_center_to_point);
+        float min_half = min(half_size.x, half_size.y);
+        float r_ratio = corner_radius / max(min_half, 1.0);
+        float size_blend = clamp((corner_radius - 3.0) / 5.0, 0.0, 1.0);
+        float pill_fade = 1.0 - clamp((r_ratio - 0.72) / 0.22, 0.0, 1.0);
+        float exp_n = 2.0 + 0.78 * size_blend * pill_fade;
+
+        if (exp_n > 2.01 && q.x > 0.0 && q.y > 0.0) {
+            float m = max(q.x, q.y);
+            float a = max(q.x / m, 1e-6);
+            float b = max(q.y / m, 1e-6);
+            float s_unit = pow(pow(a, exp_n) + pow(b, exp_n), 1.0 / exp_n);
+            float u = max(a / s_unit, 1e-6);
+            float v = max(b / s_unit, 1e-6);
+            float grad_len = sqrt(pow(u, 2.0 * exp_n - 2.0) + pow(v, 2.0 * exp_n - 2.0));
+            return (m * s_unit - corner_radius) / max(grad_len, 0.5);
+        }
+
         // Signed distance of the point from a quad that is inset by corner_radius
         // It is negative inside this quad, and positive outside
         float signed_distance_to_inset_quad =
             // 0 inside the inset quad, and positive outside
-            length(max(float2(0.0, 0.0), corner_center_to_point)) +
+            length(q) +
             // 0 outside the inset quad, and negative inside
             min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
 
@@ -299,7 +317,7 @@ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
     float corner_radius = pick_corner_radius(center_to_point, corner_radii);
     float2 corner_to_point = abs(center_to_point) - half_size;
     float2 corner_center_to_point = corner_to_point + corner_radius;
-    return quad_sdf_impl(corner_center_to_point, corner_radius);
+    return quad_sdf_impl(corner_center_to_point, corner_radius, half_size);
 }
 
 GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, LinearColorStop colors[2]) {
@@ -595,7 +613,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     }
 
     // Signed distance of the point to the outside edge of the quad's border
-    float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius, half_size);
 
     // Approximate signed distance of the point to the inside edge of the quad's
     // border. It is negative outside this edge (within the border), and

@@ -338,19 +338,39 @@ fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners) -> f32 {
     let corner_radius = pick_corner_radius(center_to_point, corner_radii);
     let corner_to_point = abs(center_to_point) - half_size;
     let corner_center_to_point = corner_to_point + corner_radius;
-    return quad_sdf_impl(corner_center_to_point, corner_radius);
+    return quad_sdf_impl(corner_center_to_point, corner_radius, half_size);
 }
 
-fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
+fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32, half_size: vec2<f32>) -> f32 {
     if (corner_radius == 0.0) {
         // Fast path for unrounded corners.
         return max(corner_center_to_point.x, corner_center_to_point.y);
     } else {
+        let q = max(vec2<f32>(0.0), corner_center_to_point);
+        // Apple G² continuous squircle curvature (superellipse n≈2.78) for cards, tabs & modals,
+        // smoothly falling back to exact circles (n=2.0) for tiny radii and full pills/circles.
+        let min_half = min(half_size.x, half_size.y);
+        let r_ratio = corner_radius / max(min_half, 1.0);
+        let size_blend = clamp((corner_radius - 3.0) / 5.0, 0.0, 1.0);
+        let pill_fade = 1.0 - clamp((r_ratio - 0.72) / 0.22, 0.0, 1.0);
+        let exp_n = 2.0 + 0.78 * size_blend * pill_fade;
+
+        if (exp_n > 2.01 && q.x > 0.0 && q.y > 0.0) {
+            let m = max(q.x, q.y);
+            let a = q.x / m;
+            let b = q.y / m;
+            let s_unit = pow(pow(a, exp_n) + pow(b, exp_n), 1.0 / exp_n);
+            let u = a / s_unit;
+            let v = b / s_unit;
+            let grad_len = sqrt(pow(u, 2.0 * exp_n - 2.0) + pow(v, 2.0 * exp_n - 2.0));
+            return (m * s_unit - corner_radius) / max(grad_len, 0.5);
+        }
+
         // Signed distance of the point from a quad that is inset by corner_radius.
         // It is negative inside this quad, and positive outside.
         let signed_distance_to_inset_quad =
             // 0 inside the inset quad, and positive outside.
-            length(max(vec2<f32>(0.0), corner_center_to_point)) +
+            length(q) +
             // 0 outside the inset quad, and negative inside.
             min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
 
@@ -615,7 +635,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
 
     // Signed distance of the point to the outside edge of the quad's border. It
     // is positive outside this edge, and negative inside.
-    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius, half_size);
 
     // Approximate signed distance of the point to the inside edge of the quad's
     // border. It is negative outside this edge (within the border), and

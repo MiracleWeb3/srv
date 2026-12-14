@@ -192,11 +192,11 @@ pub fn render_context_menu(
         .overflow_y_scroll()
         .py(theme::s(4.0))
         .px(theme::s(4.0))
-        .rounded(theme::s(8.0))
-        .bg(theme::bg_surface())
+        .rounded(theme::s(10.0))
+        .bg(theme::glass_surface())
         .border_1()
-        .border_color(theme::border_widget())
-        .shadow_lg()
+        .border_color(theme::glass_rim())
+        .shadow(crate::views::ui::elevation_popover())
         .flex()
         .flex_col()
         .gap(px(1.0))
@@ -373,6 +373,10 @@ pub fn render_context_menu(
             }
         }));
 
+    // Anchor motion to pointer origin: emerge upward when flipped above cursor, downward otherwise.
+    let opened_above = y < f32::from(state.position.y) - 4.0;
+    let slide_from = if opened_above { 6.0 } else { -6.0 };
+
     let animated_card: AnyElement = if theme::reduced_motion() {
         card.into_any_element()
     } else {
@@ -381,7 +385,7 @@ pub fn render_context_menu(
             Animation::new(Duration::from_millis(145)).with_easing(theme::ease_apple_spring),
             move |el, d| {
                 el.opacity(0.15 + 0.85 * d)
-                    .top(px(y + theme::sf((1.0 - d) * -6.0)))
+                    .top(px(y + theme::sf((1.0 - d) * slide_from)))
             },
         )
         .into_any_element()
@@ -435,11 +439,11 @@ pub fn render_closing_context_menu(
         .overflow_hidden()
         .py(theme::s(4.0))
         .px(theme::s(4.0))
-        .rounded(theme::s(8.0))
-        .bg(theme::bg_surface())
+        .rounded(theme::s(10.0))
+        .bg(theme::glass_surface())
         .border_1()
-        .border_color(theme::border_widget())
-        .shadow_lg()
+        .border_color(theme::glass_rim())
+        .shadow(crate::views::ui::elevation_popover())
         .flex()
         .flex_col()
         .gap(px(1.0))

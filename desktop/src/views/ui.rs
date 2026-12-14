@@ -40,6 +40,194 @@ pub fn focus_ring_shadow() -> Vec<BoxShadow> {
     }]
 }
 
+/// Dual-layer physical Apple elevation shadow (tight contact + soft ambient) for cards & surfaces.
+pub fn elevation_card() -> Vec<BoxShadow> {
+    if theme::is_light_theme() {
+        vec![
+            BoxShadow {
+                color: gpui::rgba(0x00000014).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: gpui::rgba(0x00000012).into(),
+                offset: point(px(0.0), px(6.0)),
+                blur_radius: px(18.0),
+                spread_radius: px(-2.0),
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: gpui::rgba(0x00000048).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: gpui::rgba(0x00000038).into(),
+                offset: point(px(0.0), px(8.0)),
+                blur_radius: px(22.0),
+                spread_radius: px(-3.0),
+            },
+        ]
+    }
+}
+
+/// Dual-layer physical Apple popover shadow (context menus, transfers, pane settings).
+pub fn elevation_popover() -> Vec<BoxShadow> {
+    if theme::is_light_theme() {
+        vec![
+            BoxShadow {
+                color: gpui::rgba(0x0000001A).into(),
+                offset: point(px(0.0), px(1.5)),
+                blur_radius: px(4.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: gpui::rgba(0x00000024).into(),
+                offset: point(px(0.0), px(12.0)),
+                blur_radius: px(30.0),
+                spread_radius: px(-3.0),
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: gpui::rgba(0x00000066).into(),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(5.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: gpui::rgba(0x0000007A).into(),
+                offset: point(px(0.0), px(16.0)),
+                blur_radius: px(38.0),
+                spread_radius: px(-4.0),
+            },
+        ]
+    }
+}
+
+/// Deep floating Apple sheet/modal shadow (Spotlight Palette, Quick Look, New Session, Mission Control).
+pub fn elevation_modal() -> Vec<BoxShadow> {
+    if theme::is_light_theme() {
+        vec![
+            BoxShadow {
+                color: gpui::rgba(0x0000001F).into(),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: gpui::rgba(0x00000033).into(),
+                offset: point(px(0.0), px(20.0)),
+                blur_radius: px(48.0),
+                spread_radius: px(-4.0),
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: gpui::rgba(0x00000080).into(),
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: gpui::rgba(0x000000A6).into(),
+                offset: point(px(0.0), px(24.0)),
+                blur_radius: px(56.0),
+                spread_radius: px(-4.0),
+            },
+        ]
+    }
+}
+
+/// Crisp floating capsule elevation for Dynamic Island & HUD pills.
+pub fn elevation_island() -> Vec<BoxShadow> {
+    if theme::is_light_theme() {
+        vec![
+            BoxShadow {
+                color: gpui::rgba(0x00000018).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(4.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: gpui::rgba(0x00000022).into(),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(24.0),
+                spread_radius: px(-2.0),
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: gpui::rgba(0x00000066).into(),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: gpui::rgba(0x0000008A).into(),
+                offset: point(px(0.0), px(12.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-2.0),
+            },
+        ]
+    }
+}
+
+/// Paints a squircle icon with a bottom-right corner badge as a later sibling outside the
+/// squircle's border, using an opaque cutout disc so GPUI's border-after-children pass and
+/// inner dot pulse animations can never slice or bleed through the badge.
+pub fn squircle_with_corner_badge(
+    size: Pixels,
+    squircle: AnyElement,
+    badge_outer: Pixels,
+    offset: Pixels,
+    ring_bg: Rgba,
+    badge_inner: AnyElement,
+) -> AnyElement {
+    div()
+        .relative()
+        .w(size)
+        .h(size)
+        .flex_shrink_0()
+        .child(squircle)
+        .child(
+            div()
+                .absolute()
+                .right(offset)
+                .bottom(offset)
+                .w(badge_outer)
+                .h(badge_outer)
+                .rounded_full()
+                .bg(ring_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(badge_inner),
+        )
+        .into_any_element()
+}
+
+/// Crisp straight left accent bar for rounded list rows (avoids GPUI's curved single-edge
+/// border artifact when `.border_l_2()` is combined with `.rounded(...)`).
+pub fn left_accent_pill(color: Rgba, inset_y: Pixels) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(2.0))
+        .top(inset_y)
+        .bottom(inset_y)
+        .w(px(2.5))
+        .rounded_full()
+        .bg(color)
+        .into_any_element()
+}
+
 /// Applies a GPUI animation when Reduce Motion is off; otherwise renders the settled (`delta = 1.0`) element
 /// without scheduling animation frames.
 pub fn maybe_animate<E: IntoElement + 'static>(
@@ -118,7 +306,12 @@ pub fn push_button(
         .when(!disabled, |el| {
             el.tab_index(0)
                 .focus(|s| s.shadow(focus_ring_shadow()))
-                .active(|s| s.opacity(0.78))
+                .active(move |s| match style {
+                    ButtonStyle::Prominent => s.bg(theme::btn_primary_hover()).opacity(0.90),
+                    ButtonStyle::Secondary => s.bg(theme::bg_elevated()).opacity(0.92),
+                    ButtonStyle::Destructive => s.bg(theme::danger_tint()).opacity(0.88),
+                    ButtonStyle::Plain => s.bg(theme::bg_input_hover()).opacity(0.88),
+                })
                 .cursor_pointer()
                 // Apple HIG: pointer clicks trigger immediate :active press without sticking a keyboard focus ring.
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -714,7 +907,7 @@ pub fn render_popup_menu(
         .bg(panel_bg)
         .border_1()
         .border_color(theme::glass_rim())
-        .shadow_lg()
+        .shadow(elevation_popover())
         .flex()
         .flex_col()
         .gap(px(1.0))
@@ -781,6 +974,9 @@ pub fn render_popup_menu(
                 .child(div().flex_1().min_w_0().truncate().child(label))
         }));
 
+    let opened_above = y < f32::from(state.anchor.y) - 4.0;
+    let slide_from = if opened_above { 5.0 } else { -5.0 };
+
     let animated_panel: AnyElement = if reduced_motion || theme::reduced_motion() {
         menu_panel.into_any_element()
     } else {
@@ -789,7 +985,10 @@ pub fn render_popup_menu(
                 SharedString::from(format!("popup-menu-reveal-{seq}")),
                 Animation::new(Duration::from_millis(140))
                     .with_easing(theme::ease_spring_critically_damped),
-                move |el, d| el.opacity(0.25 + 0.75 * d).top(px(y - 4.0 * (1.0 - d))),
+                move |el, d| {
+                    el.opacity(0.25 + 0.75 * d)
+                        .top(px(y + theme::sf((1.0 - d) * slide_from)))
+                },
             )
             .into_any_element()
     };
@@ -1209,5 +1408,114 @@ mod tests {
         // Reduced motion snaps immediately
         st.set_expanded(true, t_mid, true);
         assert_eq!(st.sample(t_mid), (FRAC_PI_2, false));
+    }
+
+    /// Scans `desktop/src/views/*.rs` to prevent recurring GPUI rendering micro-bugs:
+    /// 1. Negative or zero-endpoint animation offsets passed to `theme::s(...)` (clamps to +1px).
+    /// 2. `.border_[lrtb]_2()` directly on a `.rounded(...)` container outside `.drag_over(...)`.
+    /// 3. Negative corner badge offsets nested inside a bordered parent (GPUI paints borders over children).
+    /// 4. Pulsing `.opacity(...)` on a circular badge that draws a `.border(px(...))` cutout ring.
+    #[test]
+    fn ui_hygiene_source_guard() {
+        let views_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        let mut violations: Vec<String> = Vec::new();
+        let mut entries: Vec<_> = std::fs::read_dir(&views_dir)
+            .expect("read src/views")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("rs"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            let path = entry.path();
+            let file_name = path.file_name().unwrap().to_string_lossy().to_string();
+            let full = std::fs::read_to_string(&path).expect("read view file");
+            // Exclude unit-test modules at the bottom of view files.
+            let prod = full.split("\n#[cfg(test)]").next().unwrap_or(&full);
+            let lines: Vec<&str> = prod.lines().collect();
+
+            for (i, line) in lines.iter().enumerate() {
+                let ln = i + 1;
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+
+                // 1. Negative or zero-endpoint animation offset clamped by theme::s(...)
+                let mut rest = *line;
+                while let Some(pos) = rest.find("theme::s(") {
+                    let after = &rest[pos + "theme::s(".len()..];
+                    let mut depth = 1usize;
+                    let mut end = after.len();
+                    for (idx, ch) in after.char_indices() {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end = idx;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let arg = after[..end].trim();
+                    if arg.starts_with('-') || arg.contains("1.0 -") || arg.contains("* -") {
+                        violations.push(format!(
+                            "{file_name}:{ln}: theme::s({arg}) clamps <= 0 to 1px — use px(theme::sf(...))"
+                        ));
+                    }
+                    rest = &after[end.min(after.len())..];
+                }
+
+                // 2. Curved single-edge thick border on a rounded div (outside drag_over)
+                if trimmed.contains(".border_l_2()")
+                    || trimmed.contains(".border_r_2()")
+                    || trimmed.contains(".border_t_2()")
+                    || trimmed.contains(".border_b_2()")
+                {
+                    let start = i.saturating_sub(14);
+                    let window = lines[start..=i].join("\n");
+                    if let Some(last_div) = window.rsplit("div()").next() {
+                        if last_div.contains(".rounded") && !last_div.contains("drag_over") {
+                            violations.push(format!(
+                                "{file_name}:{ln}: single-edge *_2 border on a .rounded() div curves around corners — use ui::left_accent_pill"
+                            ));
+                        }
+                    }
+                }
+
+                // 3. Negative corner pip offset inside a bordered parent div
+                if (trimmed.contains(".right(px(-") || trimmed.contains(".bottom(px(-"))
+                    && !file_name.ends_with("ui.rs")
+                {
+                    let start = i.saturating_sub(24);
+                    let prior = lines[start..i].join("\n");
+                    if prior.contains(".border_1()") || prior.contains(".border_2()") {
+                        violations.push(format!(
+                            "{file_name}:{ln}: negative corner offset inside bordered parent gets sliced by GPUI border-after-children — use ui::squircle_with_corner_badge"
+                        ));
+                    }
+                }
+
+                // 4. Pulsing opacity on an element that directly paints a cutout border ring
+                if trimmed.contains("pulsating_between(") {
+                    let start = i.saturating_sub(18);
+                    let prior = lines[start..i].join("\n");
+                    if prior.contains(".rounded_full()") && prior.contains(".border(px(") {
+                        violations.push(format!(
+                            "{file_name}:{ln}: pulsing opacity on a .border(px(...)) cutout ring causes background bleed-through — keep cutout opaque and pulse only inner dot"
+                        ));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "GPUI UI hygiene violations found:\n{}",
+            violations.join("\n")
+        );
     }
 }

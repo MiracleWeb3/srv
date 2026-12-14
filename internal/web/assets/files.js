@@ -107,10 +107,46 @@ function joinFilePath(dir, name) {
   return (dir === '/' ? '' : dir.replace(/\/$/, '')) + '/' + name;
 }
 
+function isPreviewableImageName(name) {
+  return /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i.test(String(name || ''));
+}
+
 async function openFilePreviewModal(filePath, fileName, startEditing = false) {
   try {
+    const isImage = !startEditing && isPreviewableImageName(fileName || filePath);
+    const dlUrl = new URL(apiPrefix() + 'files/download?' + new URLSearchParams({ path: filePath }), base).toString();
+    const dl = el('a', {
+      className: 'secondary btn-link',
+      href: dlUrl,
+      download: fileName || '',
+      text: '↓ Download'
+    });
+    const closeBtn = button('Close', () => dialog.close());
+    closeBtn.className = 'secondary';
+
+    if (isImage) {
+      const meta = el('div', { className: 'form-hint', text: `${filePath} · Quick Look Image Preview` });
+      const img = el('img', { className: 'ql-image', src: dlUrl, alt: fileName || 'Image preview' });
+      const stage = el('div', { className: 'ql-image-stage' }, img);
+      img.onload = () => {
+        if (img.naturalWidth && img.naturalHeight) {
+          meta.textContent = `${filePath} · ${img.naturalWidth} × ${img.naturalHeight} px`;
+        }
+      };
+      img.onerror = () => {
+        stage.replaceChildren(el('div', { className: 'form-hint', text: 'Could not render image preview — use Download.' }));
+      };
+      const actions = el('div', { className: 'modal-actions' }, closeBtn, dl);
+      pane(fileName || 'Quick Look', [meta, stage, actions], 'file-preview', 'modal');
+      return;
+    }
+
     const res = await apiReq('GET', 'files/preview?' + new URLSearchParams({ path: filePath }));
-    const meta = el('div', { className: 'form-hint', text: `${res.path} · ${formatFileSize(res.size)}${res.truncated ? ' (showing first 256 KB)' : ''}` });
+    const lineCount = res.binary ? 0 : String(res.content || '').split('\n').length;
+    const meta = el('div', {
+      className: 'form-hint',
+      text: `${res.path} · ${res.binary ? 'Binary · ' : lineCount + ' lines · '}${formatFileSize(res.size)}${res.truncated ? ' (first 256 KB)' : ''}`
+    });
     const pre = el('pre', { className: 'file-preview-code', text: res.binary ? '(Binary file — use Download)' : (res.content || '(Empty file)') });
     const editor = el('textarea', {
       className: 'file-editor-area',
@@ -122,15 +158,6 @@ async function openFilePreviewModal(filePath, fileName, startEditing = false) {
     });
     editor.value = res.content || '';
     editor.hidden = true;
-
-    const dl = el('a', {
-      className: 'secondary btn-link',
-      href: new URL(apiPrefix() + 'files/download?' + new URLSearchParams({ path: filePath }), base).toString(),
-      download: fileName || '',
-      text: '↓ Download'
-    });
-    const closeBtn = button('Close', () => dialog.close());
-    closeBtn.className = 'secondary';
 
     const actions = el('div', { className: 'modal-actions' }, closeBtn, dl);
     if (!res.binary && !res.truncated) {
@@ -454,6 +481,16 @@ async function renderFilesView(pathArg) {
           return openFilePreviewModal(full, entry.name);
         });
         mainBtn.className = 'file-row-main';
+        if (!entry.is_dir) {
+          mainBtn.dataset.qlPath = full;
+          mainBtn.dataset.qlName = entry.name;
+          mainBtn.onkeydown = e => {
+            if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+              e.preventDefault();
+              openFilePreviewModal(full, entry.name);
+            }
+          };
+        }
         const iconWrap = el('span', { className: 'file-row-ico is-' + kind }, ico(kind));
         const textWrap = el('span', { className: 'file-row-text' },
           el('span', { className: 'file-row-name' + (entry.is_dir ? ' is-dir' : ''), text: entry.name }),

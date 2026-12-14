@@ -129,36 +129,33 @@ fn render_notification_avatar(
             ToastTone::Error => icons::CLOSE,
             ToastTone::Attention | ToastTone::Info => icons::BELL,
         };
-        div()
-            .relative()
-            .w(theme::s(36.0))
-            .h(theme::s(36.0))
-            .rounded(theme::s(9.5))
-            .flex_shrink_0()
-            .bg(brand_bg)
-            .border_1()
-            .border_color(theme::border_subtle())
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icons::icon(icons::agent_icon(agent_id), 19.0, brand_fg))
-            .child(
-                div()
-                    .absolute()
-                    .right(px(-3.0))
-                    .bottom(px(-3.0))
-                    .w(theme::s(16.0))
-                    .h(theme::s(16.0))
-                    .rounded_full()
-                    .bg(tone_color)
-                    .border(px(2.0))
-                    .border_color(ring_bg)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icons::icon(pip_icon, 8.5, pip_fg)),
-            )
-            .into_any_element()
+        crate::views::ui::squircle_with_corner_badge(
+            theme::s(36.0),
+            div()
+                .size_full()
+                .rounded(theme::s(9.5))
+                .bg(brand_bg)
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon(icons::agent_icon(agent_id), 19.0, brand_fg))
+                .into_any_element(),
+            theme::s(18.0),
+            px(theme::sf(-3.0)),
+            ring_bg,
+            div()
+                .w(theme::s(14.0))
+                .h(theme::s(14.0))
+                .rounded_full()
+                .bg(tone_color)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon(pip_icon, 8.5, pip_fg))
+                .into_any_element(),
+        )
     } else {
         div()
             .w(theme::s(34.0))
@@ -268,7 +265,7 @@ pub fn render_toast_card(
         .bg(card_bg)
         .border_1()
         .border_color(border_color)
-        .shadow_lg()
+        .shadow(crate::views::ui::elevation_popover())
         .cursor_pointer()
         .occlude()
         .active(|s| s.opacity(0.92))
@@ -387,7 +384,7 @@ pub fn render_toast_card(
                     .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::border_strong())
-                    .shadow_md()
+                    .shadow(crate::views::ui::elevation_card())
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -415,7 +412,7 @@ pub fn render_toast_card(
         card.with_animation(
             SharedString::from(format!("{id_prefix}-out-{id}")),
             Animation::new(Duration::from_millis(160)).with_easing(theme::ease_out_cubic),
-            |c, d| c.opacity(1.0 - d).mr(theme::s(-d * 18.0)),
+            |c, d| c.opacity(1.0 - d).mr(px(theme::sf(-d * 18.0))),
         )
         .into_any_element()
     } else {
@@ -423,7 +420,7 @@ pub fn render_toast_card(
             SharedString::from(format!("{id_prefix}-in-{id}")),
             Animation::new(Duration::from_millis(220))
                 .with_easing(theme::ease_spring_critically_damped),
-            |c, d| c.opacity(d).mr(theme::s((1.0 - d) * -20.0)),
+            |c, d| c.opacity(d).mr(px(theme::sf((1.0 - d) * -20.0))),
         )
         .into_any_element()
     }

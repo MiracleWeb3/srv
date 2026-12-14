@@ -511,8 +511,153 @@ pub fn render_activity_bars(
         .into_any_element()
 }
 
+/// Apple WWDC *Designing Fluid Interfaces* progressive boundary resistance.
+/// The further past an edge the pointer moves, the stronger the resistance feels.
+pub fn rubberband(overshoot: f32, dimension: f32, constant: f32) -> f32 {
+    let dim = dimension.abs().max(1.0);
+    let c = constant.clamp(0.05, 0.95);
+    (overshoot * dim * c) / (dim + c * overshoot.abs())
+}
+
+/// Clamps `value` to `[min, max]` with soft elastic rubber-banding outside the range.
+/// Inside `[min, max]` returns `value` 1:1; outside, resists asymptotically up to `span`.
+pub fn rubberband_clamp(value: f32, min: f32, max: f32, span: f32) -> f32 {
+    if value < min {
+        min - rubberband(min - value, span.max(0.01), 0.55)
+    } else if value > max {
+        max + rubberband(value - max, span.max(0.01), 0.55)
+    } else {
+        value
+    }
+}
+
+/// Apple *Designing Fluid Interfaces* exponential scroll/flick momentum projection.
+/// `deceleration_rate` ≈ `0.998` for normal scroll feel, `0.99` for snappier snaps.
+#[allow(dead_code)]
+pub fn project_momentum(initial_velocity: f32, deceleration_rate: f32) -> f32 {
+    let d = deceleration_rate.clamp(0.90, 0.9995);
+    (initial_velocity / 1000.0) * d / (1.0 - d)
+}
+
+/// Applies magnetic snap detents (e.g. 50/50 split) when `raw` enters `±snap_radius` of a detent.
+/// Returns `(adjusted_value, Some(detent))` when snapped, or `(raw, None)` when free.
+pub fn apply_magnetic_detent(raw: f32, detents: &[f32], snap_radius: f32) -> (f32, Option<f32>) {
+    let r = snap_radius.max(0.0);
+    let mut best: Option<(f32, f32)> = None;
+    for &d in detents {
+        let dist = (raw - d).abs();
+        if dist <= r && best.is_none_or(|(_, bd)| dist < bd) {
+            best = Some((d, dist));
+        }
+    }
+    if let Some((d, _)) = best {
+        (d, Some(d))
+    } else {
+        (raw, None)
+    }
+}
+
+/// Shared-geometry gliding pill (`matchedGeometryEffect`-style) driven by two critically-damped
+/// springs (`x`, `width`). 100% interruptible mid-flight, strictly 0% CPU once settled.
+#[derive(Debug, Clone)]
+pub struct SlidingPillState {
+    pub initialized: bool,
+    pub x: Spring,
+    pub width: Spring,
+    pub active_key: Option<u64>,
+}
+
+impl Default for SlidingPillState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlidingPillState {
+    pub fn new() -> Self {
+        Self {
+            initialized: false,
+            x: Spring::snappy(0.0),
+            width: Spring::snappy(0.0),
+            active_key: None,
+        }
+    }
+
+    /// Retargets the pill to `(key, x, width)`. Snaps on first layout or when `instant` is true;
+    /// glides smoothly when `key` changes (preserving live velocity if interrupted mid-flight).
+    pub fn set_rect(&mut self, key: u64, x: f32, width: f32, instant: bool) -> bool {
+        let width = width.max(4.0);
+        if !self.initialized || instant {
+            self.initialized = true;
+            self.active_key = Some(key);
+            self.x.snap(x);
+            self.width.snap(width);
+            return false;
+        }
+        let key_changed = self.active_key != Some(key);
+        self.active_key = Some(key);
+        if !key_changed && self.is_settled() {
+            // Track passive resizes (window/sidebar resize) immediately with zero needless animation.
+            self.x.snap(x);
+            self.width.snap(width);
+            return false;
+        }
+        let mx = self.x.set_target(x, false);
+        let mw = self.width.set_target(width, false);
+        mx || mw
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        let mx = self.x.step(dt);
+        let mw = self.width.step(dt);
+        mx || mw
+    }
+
+    pub fn is_settled(&self) -> bool {
+        !self.initialized || (self.x.is_settled() && self.width.is_settled())
+    }
+}
+
+/// Apple Liquid Glass Scroll Edge Effect (`liquid-glass.md`):
+/// soft non-blocking gradient fade where scrollable content meets floating chrome.
+pub fn render_scroll_edge_fade(top: bool, surface_bg: Rgba, height: Pixels) -> AnyElement {
+    let mut solid = surface_bg;
+    solid.a = 0.92;
+    let mut clear = surface_bg;
+    clear.a = 0.0;
+    let angle = if top { 180.0 } else { 0.0 };
+
+    let mut strip = div().absolute().left_0().right_0().h(height);
+    strip = if top { strip.top_0() } else { strip.bottom_0() };
+    strip
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window, _| {
+                    if f32::from(bounds.size.width) < 4.0 || f32::from(bounds.size.height) < 2.0 {
+                        return;
+                    }
+                    window.paint_quad(fill(
+                        bounds,
+                        linear_gradient(
+                            angle,
+                            linear_color_stop(solid, 0.0),
+                            linear_color_stop(clear, 1.0),
+                        ),
+                    ));
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
 /// Draws a sleek luminous border beam gliding continuously along the 4 edges of its container.
-/// Pure GPU quads with linear gradient taper; zero pointer interception.
+/// On Apple Glass/Light themes, automatically refines into a calm, delicate Liquid Glass filament;
+/// on expressive themes, keeps full vivid contrast. Zero pointer interception.
 pub fn render_border_beam(
     phase_0_to_1: f32,
     intensity: f32,
@@ -521,12 +666,17 @@ pub fn render_border_beam(
 ) -> AnyElement {
     let t = phase_0_to_1.rem_euclid(1.0);
     let alpha = intensity.clamp(0.0, 1.0);
+    let apple_calm = matches!(
+        crate::theme::current_theme(),
+        crate::theme::ThemeId::AppleGlass | crate::theme::ThemeId::AppleLight
+    );
     let mut clear = color;
     clear.a = 0.0;
     let mut core = color;
-    core.a = (0.92 * alpha).clamp(0.0, 1.0);
+    core.a = (if apple_calm { 0.44 } else { 0.90 } * alpha).clamp(0.0, 1.0);
     let mut glow = color;
-    glow.a = (0.28 * alpha).clamp(0.0, 1.0);
+    glow.a = (if apple_calm { 0.11 } else { 0.26 } * alpha).clamp(0.0, 1.0);
+    let thick = if apple_calm { 1.5_f32 } else { 2.0_f32 };
     let _ = radius;
 
     div()
@@ -549,7 +699,6 @@ pub fn render_border_beam(
                     let perim = 2.0 * (bw + bh);
                     let pos = t * perim;
                     let beam_len = (perim * 0.14).clamp(48.0, 180.0);
-                    let thick = 2.0_f32;
 
                     // Paint beam segment on whichever edge `pos` currently traverses.
                     if pos < bw {
@@ -859,5 +1008,54 @@ mod tests {
         assert_eq!(pts[0].0, 0.0);
         assert_eq!(pts[7].0, 1.0);
         assert!((pts[7].1 - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rubberband_and_magnetic_detents_follow_fluid_interfaces_physics() {
+        // Inside bounds: 1:1 tracking
+        assert_eq!(rubberband_clamp(0.50, 0.18, 0.82, 0.20), 0.50);
+        // Past upper bound: monotonic resistance strictly below hard overshoot
+        let past_a = rubberband_clamp(0.92, 0.18, 0.82, 0.20);
+        let past_b = rubberband_clamp(1.20, 0.18, 0.82, 0.20);
+        assert!(past_a > 0.82 && past_a < 0.92);
+        assert!(past_b > past_a && past_b < 1.02);
+
+        // Magnetic detent snaps within radius and stays free outside
+        let (snapped, hit) = apply_magnetic_detent(0.511, &[0.333, 0.50, 0.667], 0.016);
+        assert_eq!(hit, Some(0.50));
+        assert!((snapped - 0.50).abs() < 1e-6);
+        let (free, hit_none) = apply_magnetic_detent(0.56, &[0.333, 0.50, 0.667], 0.016);
+        assert_eq!(hit_none, None);
+        assert!((free - 0.56).abs() < 1e-6);
+
+        // Momentum projection scales linearly with velocity
+        assert!(project_momentum(1000.0, 0.998) > 400.0);
+        assert!(project_momentum(-1000.0, 0.998) < -400.0);
+    }
+
+    #[test]
+    fn sliding_pill_snaps_initially_then_glides_and_settles_to_zero_cpu() {
+        let mut pill = SlidingPillState::new();
+        assert!(!pill.set_rect(1, 10.0, 100.0, false));
+        assert_eq!(pill.x.value, 10.0);
+        assert_eq!(pill.width.value, 100.0);
+
+        // Retarget to tab 2: starts gliding continuously from x=10
+        assert!(pill.set_rect(2, 120.0, 140.0, false));
+        pill.step(1.0 / 60.0);
+        assert!(pill.x.value > 10.0 && pill.x.value < 120.0);
+
+        // Interrupt mid-flight back to tab 1: no teleport
+        let mid_x = pill.x.value;
+        assert!(pill.set_rect(1, 10.0, 100.0, false));
+        assert_eq!(pill.x.value, mid_x);
+
+        let mut steps = 0;
+        while pill.step(1.0 / 60.0) {
+            steps += 1;
+            assert!(steps < 120);
+        }
+        assert!((pill.x.value - 10.0).abs() < 1e-3);
+        assert!((pill.width.value - 100.0).abs() < 1e-3);
     }
 }

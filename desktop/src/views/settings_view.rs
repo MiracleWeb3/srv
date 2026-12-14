@@ -945,7 +945,27 @@ pub fn render_settings_view(
         .flex_col()
         .overflow_hidden()
         .child(detail_header)
-        .child(detail_scroll);
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(detail_scroll)
+                .child(crate::motion::render_scroll_edge_fade(
+                    true,
+                    theme::bg_canvas(),
+                    theme::s(10.0),
+                ))
+                .child(crate::motion::render_scroll_edge_fade(
+                    false,
+                    theme::bg_canvas(),
+                    theme::s(18.0),
+                )),
+        );
 
     div()
         .flex_1()

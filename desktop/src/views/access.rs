@@ -800,7 +800,7 @@ fn render_worker_card(
                             .text_size(theme::st(10.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::ink_muted())
-                            .child("LIVE SESSIONS"),
+                            .child("Live Sessions"),
                     )
                     .children(worker_sessions.iter().map(|sess| {
                         let s_open = sess.id.clone();
@@ -939,7 +939,7 @@ pub fn render_invite_qr_modal(
                 .border_1()
                 .border_color(theme::border_widget())
                 .rounded(theme::s(12.0))
-                .shadow_lg()
+                .shadow(crate::views::ui::elevation_modal())
                 .flex()
                 .flex_col()
                 .overflow_hidden()

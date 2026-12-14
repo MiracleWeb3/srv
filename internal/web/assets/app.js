@@ -883,6 +883,13 @@ function syncMobileShell() {
   syncNavTab('tab-grid', appMode === 'grid');
   syncNavTab('tab-access', appMode === 'access');
 
+  const pillWrap = tabbar?.querySelector('.mobile-tab-pill');
+  if (pillWrap && !tabbar.hidden && typeof Fluid !== 'undefined' && Fluid.syncSlidingPill) {
+    const activeTab = pillWrap.querySelector('.m-tab[aria-current="page"]');
+    pillWrap.classList.add('has-glide');
+    requestAnimationFrame(() => Fluid.syncSlidingPill(pillWrap, activeTab, 'm-tab-glide'));
+  }
+
   const chatBadge = $('tab-chats-badge');
   if (chatBadge) {
     const waitingCnt = sessions.filter(s => s.waiting).length;
@@ -1460,18 +1467,54 @@ function renderBoard() {
   const grid = $('session-grid');
   const keep = grid.scrollTop;
 
-  const cards = sessions.map(s => {
+  const cards = sessions.map((s, idx) => {
+    const isAct = s.id === active;
+    const st = status(s);
+    const isLiveBusy = !s.waiting && !s.exited && (st === 'Active' || st === 'Running' || st === 'Live');
     const card = button('', () => openMobileChat(s.id));
-    card.className = 'session-card' + (s.waiting ? ' is-waiting' : '');
+    card.className = 'session-card' + (s.waiting ? ' is-waiting' : '') + (isAct ? ' is-active' : '');
     card.dataset.id = s.id;
+    card.style.setProperty('--mc-i', String(Math.min(idx, 10)));
+    card.onkeydown = e => {
+      const all = Array.from(grid.querySelectorAll('.session-card'));
+      const i = all.indexOf(card);
+      if (i < 0) return;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        all[(i + 1) % all.length]?.focus();
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        all[(i - 1 + all.length) % all.length]?.focus();
+      }
+    };
 
     const head = document.createElement('div');
     head.className = 'session-card-head';
+    if (typeof agentIcon === 'function' && typeof agentBrandKey === 'function') {
+      const badge = document.createElement('span');
+      badge.className = 'mc-agent-badge';
+      badge.dataset.agent = agentBrandKey(s.agent);
+      badge.append(agentIcon(s.agent));
+      head.append(badge);
+    }
     const dot = document.createElement('i');
-    dot.className = dotClass(status(s));
+    dot.className = dotClass(st);
     const name = document.createElement('strong');
     name.textContent = title(s);
     head.append(dot, name);
+    if (isLiveBusy) {
+      const eq = document.createElement('span');
+      eq.className = 'mc-eq';
+      eq.setAttribute('aria-hidden', 'true');
+      eq.append(document.createElement('i'), document.createElement('i'), document.createElement('i'));
+      head.append(eq);
+    }
+    if (isAct) {
+      const curChip = document.createElement('span');
+      curChip.className = 'mc-active-chip';
+      curChip.textContent = 'Active';
+      head.append(curChip);
+    }
     if (s.worker) {
       const chip = document.createElement('span');
       chip.className = 'worker-chip';
@@ -1480,7 +1523,6 @@ function renderBoard() {
     }
 
     const meta = document.createElement('small');
-    const st = status(s);
     meta.textContent = st + ' · ' + uptime(s) + (s.shared ? ' · Team' : ' · Personal');
 
     const preview = document.createElement('pre');
@@ -3114,7 +3156,19 @@ async function init() {
   syncMobileShell();
 
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && drawerOpen) setDrawer(false);
+    if (e.key === 'Escape') {
+      if (drawerOpen) {
+        setDrawer(false);
+      } else if (!dialog.open && appMode === 'grid') {
+        setMode('terminal');
+      }
+    } else if (e.key === ' ' && dialog.open && dialog.dataset.view === 'file-preview') {
+      const tag = document.activeElement?.tagName;
+      if (tag !== 'TEXTAREA' && tag !== 'INPUT') {
+        e.preventDefault();
+        dialog.close();
+      }
+    }
   });
 
   if (activeServer !== 'local-pc') connectEvents();
