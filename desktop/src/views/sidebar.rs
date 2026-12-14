@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::*, px, Animation, AnyElement, Entity, ExternalPaths, MouseButton, Pixels, Point,
-    SharedString, Stateful, Window,
+    div, prelude::*, px, rgb, Animation, AnyElement, Entity, ExternalPaths, MouseButton, Pixels,
+    Point, SharedString, Stateful, Window,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -114,6 +114,7 @@ pub struct SidebarProps<'a> {
     pub server_hover: &'a theme::HoverCrossfade<String>,
     pub session_hover: &'a theme::HoverCrossfade<String>,
     pub file_hover: &'a theme::HoverCrossfade<String>,
+    pub server_accents: &'a HashMap<String, String>,
 }
 
 pub fn sort_sessions_by_order(list: &mut [SessionInfo], order: &[String]) {
@@ -334,6 +335,11 @@ pub fn render_sidebar(
                                     } else {
                                         theme::ready()
                                     };
+                                    let server_accent_hex = props
+                                        .server_accents
+                                        .get(&srv.host)
+                                        .and_then(|s| theme::parse_accent_color(s))
+                                        .or_else(|| theme::parse_accent_color(&srv.color));
                                     let host = srv.host.clone();
                                     let host_ctx = srv.host.clone();
                                     let host_hov = srv.host.clone();
@@ -359,10 +365,14 @@ pub fn render_sidebar(
                                         .mx(theme::s(6.0))
                                         .px(theme::s(8.0))
                                         .rounded(theme::s(6.0))
+                                        .overflow_hidden()
                                         .bg(if is_active {
                                             theme::bg_list_active()
                                         } else {
                                             theme::bg_rail()
+                                        })
+                                        .when_some(server_accent_hex, |el, hex| {
+                                            el.border_l_2().border_color(rgb(hex))
                                         })
                                         .on_hover(move |&entered, w, cx| {
                                             act_hov(
@@ -416,7 +426,7 @@ pub fn render_sidebar(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .whitespace_nowrap()
+                                                        .truncate()
                                                         .text_size(theme::st(12.5))
                                                         .font_weight(if is_active {
                                                             gpui::FontWeight::MEDIUM
@@ -430,7 +440,6 @@ pub fn render_sidebar(
                                                         } else {
                                                             theme::ink_primary()
                                                         })
-                                                        .overflow_hidden()
                                                         .child(SharedString::from(
                                                             srv.host.clone(),
                                                         )),
@@ -602,6 +611,7 @@ pub fn render_sidebar(
                                                     .h(theme::s(22.0))
                                                     .pl(theme::s(14.0))
                                                     .pr(theme::s(10.0))
+                                                    .overflow_hidden()
                                                     .flex()
                                                     .items_center()
                                                     .gap(theme::s(5.0))
@@ -612,6 +622,9 @@ pub fn render_sidebar(
                                                     ))
                                                     .child(
                                                         div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .text_size(theme::st(11.0))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
                                                             .text_color(theme::ink_secondary())
@@ -904,6 +917,7 @@ pub fn render_sidebar(
                                             if cidx > 0 {
                                                 items.push(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .text_size(theme::st(10.5))
                                                         .text_color(theme::ink_muted())
                                                         .child("/")
@@ -1131,11 +1145,6 @@ fn render_tree_row(
         file_tree::file_icon_and_color(&row.name, row.is_dir, row.is_expanded);
     let hover_entering = file_hover.entering(&row.path);
     let hover_leaving = file_hover.leaving(&row.path);
-    let hover_bg = if is_selected {
-        theme::bg_list_active()
-    } else {
-        theme::bg_elevated()
-    };
     let row_hov_backdrop = if is_selected {
         None
     } else {
@@ -1185,6 +1194,7 @@ fn render_tree_row(
         .pl(theme::s(4.0))
         .pr(theme::s(6.0))
         .rounded(theme::s(5.0))
+        .overflow_hidden()
         .bg(if is_selected {
             theme::bg_list_active()
         } else if is_split_file {
@@ -1296,8 +1306,7 @@ fn render_tree_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .truncate()
                 .text_size(theme::st(12.0))
                 .font_weight(if row.is_dir && row.is_expanded {
                     gpui::FontWeight::MEDIUM
@@ -1313,7 +1322,7 @@ fn render_tree_row(
                 })
                 .child(SharedString::from(row.name)),
         )
-        // Inline row hover actions (open/root, insert path, and confirmed delete)
+        // Inline flex hover actions so the filename cleanly truncates with ellipsis instead of colliding
         .when_some(hover_entering, |row_el, seq| {
             let del_tip = if row.is_dir {
                 "Delete Folder"
@@ -1322,16 +1331,11 @@ fn render_tree_row(
             };
             row_el.child(ui::maybe_animate(
                 div()
-                    .absolute()
-                    .right(theme::s(3.0))
-                    .top_0()
-                    .bottom_0()
-                    .pl(theme::s(8.0))
-                    .rounded_r(theme::s(5.0))
-                    .bg(hover_bg)
+                    .flex_shrink_0()
+                    .pl(theme::s(4.0))
                     .flex()
                     .items_center()
-                    .gap(theme::s(2.0))
+                    .gap(theme::s(1.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(!row.is_dir, |actions| {
                         actions
@@ -1493,6 +1497,7 @@ fn section_header(
             }
         })
         .cursor_pointer()
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_between()
@@ -1517,9 +1522,9 @@ fn section_header(
                 ))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .text_size(theme::st(11.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::ink_muted())
@@ -1528,6 +1533,8 @@ fn section_header(
                 .when_some(count.filter(|&n| n > 0), |el, n| {
                     el.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .ml(theme::s(3.0))
                             .text_size(theme::st(10.5))
                             .text_color(theme::ink_muted())
@@ -1558,9 +1565,9 @@ fn sidebar_mini_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .w(theme::s(24.0))
-        .h(theme::s(24.0))
-        .rounded(theme::s(6.0))
+        .w(theme::s(20.0))
+        .h(theme::s(20.0))
+        .rounded(theme::s(5.0))
         .bg(if active {
             theme::bg_input()
         } else {
@@ -1579,7 +1586,7 @@ fn sidebar_mini_btn(
         })
         .child(icons::icon(
             icon_path,
-            13.0,
+            12.0,
             if active {
                 theme::accent_link()
             } else {
@@ -1619,11 +1626,6 @@ fn render_session_row(
     let hover_entering = session_hover.entering(&s.id);
     let hover_leaving = session_hover.leaving(&s.id);
     let highlighted = is_active || is_split_partner;
-    let hover_bg = if is_active {
-        theme::bg_list_active()
-    } else {
-        theme::bg_elevated()
-    };
     let row_hov_backdrop = if is_active {
         None
     } else {
@@ -1654,6 +1656,7 @@ fn render_session_row(
         .pr(theme::s(8.0))
         .py(theme::s(4.0))
         .rounded(theme::s(6.0))
+        .overflow_hidden()
         .bg(if is_active {
             theme::bg_list_active()
         } else if is_split_partner {
@@ -1766,19 +1769,22 @@ fn render_session_row(
                 .flex_col()
                 .child(
                     div()
-                        .whitespace_nowrap()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
                         .text_size(theme::st(12.5))
                         .text_color(if highlighted {
                             theme::ink_bright()
                         } else {
                             theme::ink_primary()
                         })
-                        .overflow_hidden()
                         .child(SharedString::from(title)),
                 )
                 .child(
                     div()
-                        .whitespace_nowrap()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
                         .font_family(theme::mono_font_family())
                         .text_size(theme::st(10.0))
                         .text_color(if highlighted {
@@ -1786,11 +1792,10 @@ fn render_session_row(
                         } else {
                             theme::ink_muted()
                         })
-                        .overflow_hidden()
                         .child(SharedString::from(sub)),
                 ),
         )
-        .when(!s.exited && s.waiting, |row_el| {
+        .when(!s.exited && s.waiting && hover_entering.is_none(), |row_el| {
             row_el.child(
                 div()
                     .flex_shrink_0()
@@ -1810,13 +1815,7 @@ fn render_session_row(
         .when_some(hover_entering, |row_el, seq| {
             row_el.child(ui::maybe_animate(
                 div()
-                    .absolute()
-                    .right(theme::s(4.0))
-                    .top_0()
-                    .bottom_0()
-                    .pl(theme::s(8.0))
-                    .rounded_r(theme::s(6.0))
-                    .bg(hover_bg)
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(theme::s(2.0))

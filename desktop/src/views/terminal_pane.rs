@@ -1973,6 +1973,7 @@ impl Render for TerminalPane {
                     div()
                         .absolute()
                         .inset_0()
+                        .px(theme::s(12.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1980,6 +1981,7 @@ impl Render for TerminalPane {
                             div()
                                 .id(SharedString::from(format!("term-conn-card-{stream_gen}")))
                                 .w(theme::s(344.0))
+                                .max_w_full()
                                 .rounded(theme::s(16.0))
                                 .overflow_hidden()
                                 .bg(card_bg)
@@ -1993,13 +1995,15 @@ impl Render for TerminalPane {
                                         .px(theme::s(12.0))
                                         .py(theme::s(11.0))
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .justify_between()
                                         .gap(theme::s(11.0))
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .min_w_0()
+                                                .min_w(theme::s(110.0))
+                                                .max_w_full()
                                                 .flex()
                                                 .items_center()
                                                 .gap(theme::s(11.0))
@@ -2054,21 +2058,23 @@ impl Render for TerminalPane {
                                                         .gap(theme::s(2.0))
                                                         .child(
                                                             div()
+                                                                .w_full()
+                                                                .min_w_0()
+                                                                .truncate()
                                                                 .text_size(theme::st(13.0))
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
                                                                 .text_color(theme::ink_bright())
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
                                                                 .child(SharedString::from(title)),
                                                         )
                                                         .child(
                                                             div()
+                                                                .w_full()
+                                                                .min_w_0()
+                                                                .truncate()
                                                                 .text_size(theme::st(11.5))
                                                                 .text_color(theme::ink_secondary())
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
                                                                 .child(SharedString::from(
                                                                     sess_lbl,
                                                                 )),
@@ -2090,6 +2096,7 @@ impl Render for TerminalPane {
                                                         .border_color(theme::accent_link())
                                                 })
                                                 .active(|s| s.opacity(0.75))
+                                                .whitespace_nowrap()
                                                 .text_size(theme::st(11.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme::ink_bright())
@@ -2104,12 +2111,13 @@ impl Render for TerminalPane {
                                 .when_some(reason, |card, err| {
                                     card.child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate()
                                             .px(theme::s(12.0))
                                             .pb(theme::s(10.0))
                                             .text_size(theme::st(11.0))
                                             .text_color(theme::waiting())
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
                                             .child(SharedString::from(err)),
                                     )
                                 }),
@@ -2143,12 +2151,14 @@ impl Render for TerminalPane {
                         div()
                             .absolute()
                             .top(theme::s(10.0))
+                            .left(theme::s(12.0))
                             .right(theme::s(12.0))
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .items_end()
                             .gap(theme::s(6.0))
-                            // 1. Floating Apple capsule toast (zero countdown-bar clutter)
+                            // 1. Floating Apple toast (rounded rect so multi-line text wraps cleanly)
                             .when_some(toast_state, |stack, (msg, is_err, seq, exiting)| {
                                 let accent_col = if is_err {
                                     theme::danger()
@@ -2162,8 +2172,8 @@ impl Render for TerminalPane {
                                 };
                                 let card = div()
                                     .id(SharedString::from(format!("term-toast-{seq}")))
-                                    .max_w(theme::s(360.0))
-                                    .rounded_full()
+                                    .max_w_full()
+                                    .rounded(theme::s(12.0))
                                     .overflow_hidden()
                                     .bg(if is_err {
                                         theme::danger_surface()
@@ -2213,6 +2223,7 @@ impl Render for TerminalPane {
                                     .child(
                                         div()
                                             .min_w_0()
+                                            .overflow_hidden()
                                             .text_size(theme::st(12.5))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(if is_err {
@@ -2223,7 +2234,7 @@ impl Render for TerminalPane {
                                             .child(SharedString::from(msg)),
                                     );
 
-                                stack.child(if theme::reduced_motion() {
+                                let toast_el = if theme::reduced_motion() {
                                     if exiting {
                                         card.opacity(0.0).into_any_element()
                                     } else {
@@ -2245,7 +2256,15 @@ impl Render for TerminalPane {
                                         |c, d| c.opacity(d),
                                     )
                                     .into_any_element()
-                                })
+                                };
+                                stack.child(
+                                    div()
+                                        .w_full()
+                                        .max_w(theme::s(360.0))
+                                        .flex()
+                                        .justify_end()
+                                        .child(toast_el),
+                                )
                             })
                             // 2. Live status / exited / reconnect capsule
                             .when(show_live_chip, |stack| {
@@ -2265,6 +2284,8 @@ impl Render for TerminalPane {
                                 stack.child(ui::maybe_animate(
                                     div()
                                         .id("term-live-status-chip")
+                                        .max_w_full()
+                                        .overflow_hidden()
                                         .rounded_full()
                                         .bg(pill_surface)
                                         .border_1()
@@ -2289,6 +2310,9 @@ impl Render for TerminalPane {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .whitespace_nowrap()
                                                 .text_size(theme::st(12.0))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme::ink_bright())
@@ -2298,6 +2322,7 @@ impl Render for TerminalPane {
                                             bar.child(
                                                 div()
                                                     .id("term-chip-retry")
+                                                    .flex_shrink_0()
                                                     .px(theme::s(9.0))
                                                     .py(theme::s(2.5))
                                                     .rounded_full()
@@ -2308,6 +2333,7 @@ impl Render for TerminalPane {
                                                         s.bg(theme::bg_elevated())
                                                             .border_color(theme::accent_link())
                                                     })
+                                                    .whitespace_nowrap()
                                                     .text_size(theme::st(11.0))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::ink_bright())
@@ -2326,6 +2352,7 @@ impl Render for TerminalPane {
                                             bar.child(
                                                 div()
                                                     .id("term-chip-close-tab")
+                                                    .flex_shrink_0()
                                                     .px(theme::s(9.0))
                                                     .py(theme::s(2.5))
                                                     .rounded_full()
@@ -2336,6 +2363,7 @@ impl Render for TerminalPane {
                                                         s.bg(theme::bg_elevated())
                                                             .border_color(theme::accent_link())
                                                     })
+                                                    .whitespace_nowrap()
                                                     .text_size(theme::st(11.0))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::ink_bright())
@@ -2370,6 +2398,8 @@ impl Render for TerminalPane {
                                 stack.child(
                                     div()
                                         .id("term-readonly-pill")
+                                        .max_w_full()
+                                        .overflow_hidden()
                                         .px(theme::s(10.0))
                                         .py(theme::s(4.5))
                                         .rounded_full()
@@ -2383,6 +2413,9 @@ impl Render for TerminalPane {
                                         .child(icons::icon(icons::EYE, 12.0, theme::waiting()))
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .whitespace_nowrap()
                                                 .text_size(theme::st(11.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme::ink_primary())
@@ -2395,6 +2428,10 @@ impl Render for TerminalPane {
                                 stack.child(
                                     div()
                                         .id("term-scrollback-pill")
+                                        .max_w_full()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
                                         .px(theme::s(11.0))
                                         .py(theme::s(4.5))
                                         .rounded_full()
@@ -2428,143 +2465,154 @@ impl Render for TerminalPane {
                             .when_some(
                                 link_hint,
                                 |stack, (icon_svg, crumb, primary_name, is_file)| {
-                                    stack.child(ui::maybe_animate(
+                                    stack.child(
                                         div()
-                                            .id(SharedString::from(format!(
-                                                "term-link-chip-{link_hover_seq}"
-                                            )))
+                                            .w_full()
                                             .max_w(theme::s(620.0))
-                                            .px(theme::s(8.0))
-                                            .py(theme::s(5.0))
-                                            .rounded(theme::s(7.0))
-                                            .bg(theme::bg_surface())
-                                            .border_1()
-                                            .border_color(theme::border_widget())
-                                            .shadow_lg()
                                             .flex()
-                                            .items_center()
-                                            .gap(theme::s(7.0))
-                                            .overflow_hidden()
-                                            .child(
+                                            .justify_end()
+                                            .child(ui::maybe_animate(
                                                 div()
-                                                    .w(theme::s(20.0))
-                                                    .h(theme::s(20.0))
-                                                    .rounded(theme::s(5.0))
-                                                    .flex_shrink_0()
-                                                    .bg(theme::accent_tint())
+                                                    .id(SharedString::from(format!(
+                                                        "term-link-chip-{link_hover_seq}"
+                                                    )))
+                                                    .max_w_full()
+                                                    .px(theme::s(8.0))
+                                                    .py(theme::s(5.0))
+                                                    .rounded(theme::s(7.0))
+                                                    .bg(theme::bg_surface())
+                                                    .border_1()
+                                                    .border_color(theme::border_widget())
+                                                    .shadow_lg()
                                                     .flex()
                                                     .items_center()
-                                                    .justify_center()
-                                                    .child(icons::icon(
-                                                        icon_svg,
-                                                        12.0,
-                                                        theme::accent_link(),
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
+                                                    .gap(theme::s(7.0))
                                                     .overflow_hidden()
-                                                    .flex()
-                                                    .items_center()
-                                                    .when(!crumb.is_empty(), |row| {
-                                                        row.child(
-                                                            div()
-                                                                .font_family(
-                                                                    theme::mono_font_family(),
+                                                    .child(
+                                                        div()
+                                                            .w(theme::s(20.0))
+                                                            .h(theme::s(20.0))
+                                                            .rounded(theme::s(5.0))
+                                                            .flex_shrink_0()
+                                                            .bg(theme::accent_tint())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(icons::icon(
+                                                                icon_svg,
+                                                                12.0,
+                                                                theme::accent_link(),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .flex()
+                                                            .items_center()
+                                                            .when(!crumb.is_empty(), |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .font_family(
+                                                                            theme::mono_font_family(),
+                                                                        )
+                                                                        .text_size(theme::st(10.5))
+                                                                        .text_color(theme::ink_muted())
+                                                                        .child(SharedString::from(crumb)),
                                                                 )
-                                                                .text_size(theme::st(10.5))
-                                                                .text_color(theme::ink_muted())
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
-                                                                .child(SharedString::from(crumb)),
-                                                        )
-                                                    })
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .font_family(theme::mono_font_family())
+                                                                    .text_size(theme::st(11.0))
+                                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                                    .text_color(theme::ink_bright())
+                                                                    .child(SharedString::from(
+                                                                        primary_name,
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(1.0))
+                                                            .h(theme::s(12.0))
+                                                            .flex_shrink_0()
+                                                            .bg(theme::border_subtle()),
+                                                    )
                                                     .child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .font_family(theme::mono_font_family())
-                                                            .text_size(theme::st(11.0))
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(theme::ink_bright())
-                                                            .whitespace_nowrap()
-                                                            .child(SharedString::from(
-                                                                primary_name,
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(1.0))
-                                                    .h(theme::s(12.0))
-                                                    .flex_shrink_0()
-                                                    .bg(theme::border_subtle()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(theme::s(5.0))
-                                                    .child(
-                                                        div()
-                                                            .px(theme::s(5.0))
-                                                            .py(theme::s(1.0))
-                                                            .rounded(theme::s(4.0))
-                                                            .bg(theme::bg_input())
-                                                            .border_1()
-                                                            .border_color(theme::border_subtle())
-                                                            .text_size(theme::st(10.5))
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(theme::ink_primary())
-                                                            .child("Click"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(theme::st(10.5))
-                                                            .text_color(theme::ink_secondary())
-                                                            .whitespace_nowrap()
-                                                            .child(if is_file {
-                                                                "File View"
-                                                            } else {
-                                                                "Browser"
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(theme::s(5.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px(theme::s(5.0))
+                                                                    .py(theme::s(1.0))
+                                                                    .rounded(theme::s(4.0))
+                                                                    .bg(theme::bg_input())
+                                                                    .border_1()
+                                                                    .border_color(theme::border_subtle())
+                                                                    .whitespace_nowrap()
+                                                                    .text_size(theme::st(10.5))
+                                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                                    .text_color(theme::ink_primary())
+                                                                    .child("Click"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_size(theme::st(10.5))
+                                                                    .text_color(theme::ink_secondary())
+                                                                    .whitespace_nowrap()
+                                                                    .child(if is_file {
+                                                                        "File View"
+                                                                    } else {
+                                                                        "Browser"
+                                                                    }),
+                                                            )
+                                                            .when(is_file, |acts| {
+                                                                acts.child(
+                                                                    div()
+                                                                        .w(px(1.0))
+                                                                        .h(theme::s(10.0))
+                                                                        .flex_shrink_0()
+                                                                        .bg(theme::border_subtle()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px(theme::s(5.0))
+                                                                        .py(theme::s(1.0))
+                                                                        .rounded(theme::s(4.0))
+                                                                        .bg(theme::bg_input())
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            theme::border_subtle(),
+                                                                        )
+                                                                        .text_size(theme::st(10.5))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(theme::ink_primary())
+                                                                        .whitespace_nowrap()
+                                                                        .child("⇧Click: PC"),
+                                                                )
                                                             }),
-                                                    )
-                                                    .when(is_file, |acts| {
-                                                        acts.child(
-                                                            div()
-                                                                .w(px(1.0))
-                                                                .h(theme::s(10.0))
-                                                                .bg(theme::border_subtle()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .px(theme::s(5.0))
-                                                                .py(theme::s(1.0))
-                                                                .rounded(theme::s(4.0))
-                                                                .bg(theme::bg_input())
-                                                                .border_1()
-                                                                .border_color(
-                                                                    theme::border_subtle(),
-                                                                )
-                                                                .text_size(theme::st(10.5))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::MEDIUM,
-                                                                )
-                                                                .text_color(theme::ink_primary())
-                                                                .whitespace_nowrap()
-                                                                .child("Shift+Click: Open on PC"),
-                                                        )
-                                                    }),
-                                            ),
-                                        SharedString::from(format!(
-                                            "term-link-in-{link_hover_seq}"
-                                        )),
-                                        Animation::new(Duration::from_millis(155))
-                                            .with_easing(theme::ease_out_quart),
-                                        |c, d| c.opacity(d),
-                                    ))
+                                                    ),
+                                                SharedString::from(format!(
+                                                    "term-link-in-{link_hover_seq}"
+                                                )),
+                                                Animation::new(Duration::from_millis(155))
+                                                    .with_easing(theme::ease_out_quart),
+                                                |c, d| c.opacity(d),
+                                            )),
+                                    )
                                 },
                             ),
                     )

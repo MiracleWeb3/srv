@@ -4,7 +4,8 @@ use gpui::{
     WindowBackgroundAppearance,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::time::Duration;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 pub const AUTO_THEME_KEY: &str = "auto";
 
@@ -678,6 +679,10 @@ static OS_REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
 static OS_REDUCED_TRANSPARENCY: AtomicBool = AtomicBool::new(false);
 static OS_INCREASED_CONTRAST: AtomicBool = AtomicBool::new(false);
 static MACOS_HAS_SF_MONO: AtomicBool = AtomicBool::new(false);
+static ADAPTIVE_CHROME_MODE: AtomicU8 = AtomicU8::new(AdaptiveChromeMode::Subtle as u8);
+static AMBIENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AMBIENT_ANIMATING: AtomicBool = AtomicBool::new(false);
+static AMBIENT: OnceLock<RwLock<AmbientState>> = OnceLock::new();
 
 /// Detects whether Apple's optional `SF Mono` font family is installed on the system;
 /// otherwise macOS monospace defaults safely to `/System/Library/Fonts/Menlo.ttc` so GPUI
@@ -855,11 +860,16 @@ pub fn palette_for(id: ThemeId) -> &'static ThemePalette {
 }
 
 pub fn current_theme() -> ThemeId {
-    ThemeId::from_u8(ACTIVE_THEME.load(Ordering::Relaxed))
+    ThemeId::from_u8(ACTIVE_THEME.load(Ordering::Acquire))
 }
 
 pub fn set_theme(id: ThemeId) {
-    ACTIVE_THEME.store(id as u8, Ordering::Relaxed);
+    ACTIVE_THEME.store(id as u8, Ordering::Release);
+    if let Some(lock) = AMBIENT.get() {
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        guard.cached_key = None;
+        guard.cached = None;
+    }
 }
 
 pub fn set_theme_by_key(key: &str) {
@@ -890,6 +900,7 @@ pub fn apply_settings(settings: &crate::settings::DesktopSettings) {
     set_ui_scale(settings.ui_scale);
     set_theme_by_key(&settings.theme);
     set_user_reduced_motion(settings.reduced_motion);
+    set_adaptive_chrome_mode(AdaptiveChromeMode::from_key(&settings.adaptive_chrome));
 }
 
 /// Global UI scale helpers so 100% of chrome elements scale uniformly.
@@ -1066,19 +1077,1083 @@ fn hex_to_rgb_tuple(hex: u32) -> (u8, u8, u8) {
     )
 }
 
+// ============================================================================
+// Chameleon Chrome — dynamic Oklab adaptive chrome & WCAG AA calibration
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AdaptiveChromeMode {
+    Off = 0,
+    Subtle = 1,
+    Vivid = 2,
+}
+
+impl AdaptiveChromeMode {
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Self::Off,
+            "vivid" | "rich" | "strong" => Self::Vivid,
+            _ => Self::Subtle,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            2 => Self::Vivid,
+            _ => Self::Subtle,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Subtle => "subtle",
+            Self::Vivid => "vivid",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Subtle => "Subtle",
+            Self::Vivid => "Vivid",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerAccentPreset {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub hex: u32,
+}
+
+#[allow(dead_code)]
+pub const SERVER_ACCENT_PRESETS: &[ServerAccentPreset] = &[
+    ServerAccentPreset {
+        key: "crimson",
+        label: "Crimson (Prod)",
+        hex: 0xE5484D,
+    },
+    ServerAccentPreset {
+        key: "amber",
+        label: "Amber (Staging)",
+        hex: 0xF5A623,
+    },
+    ServerAccentPreset {
+        key: "emerald",
+        label: "Emerald",
+        hex: 0x30D158,
+    },
+    ServerAccentPreset {
+        key: "azure",
+        label: "Azure",
+        hex: 0x0A84FF,
+    },
+    ServerAccentPreset {
+        key: "indigo",
+        label: "Indigo",
+        hex: 0x5E5CE6,
+    },
+    ServerAccentPreset {
+        key: "terracotta",
+        label: "Terracotta",
+        hex: 0xD97757,
+    },
+    ServerAccentPreset {
+        key: "violet",
+        label: "Violet",
+        hex: 0xBF5AF2,
+    },
+];
+
+fn parse_hex_color(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex_part.len() == 6 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(hex_part, 16).ok()
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub fn parse_accent_color(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(preset) = SERVER_ACCENT_PRESETS
+        .iter()
+        .find(|p| p.key.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(preset.hex);
+    }
+    parse_hex_color(trimmed)
+}
+
+pub fn normalize_accent_pref(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(preset) = SERVER_ACCENT_PRESETS
+        .iter()
+        .find(|p| p.key.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(preset.key.to_string());
+    }
+    parse_hex_color(trimmed).map(|hex| format!("#{hex:06X}"))
+}
+
+#[allow(dead_code)]
+pub fn agent_ambient_seed(agent_id: &str) -> Option<u32> {
+    let k = agent_id.trim().to_ascii_lowercase();
+    if k.is_empty() || k.contains("shell") || k.contains("bash") || k.contains("zsh") || k == "sh" {
+        None
+    } else if k.contains("claude") {
+        Some(0xD97757)
+    } else if k.contains("codex") || k.contains("openai") || k.contains("gpt") {
+        Some(0x30D158)
+    } else if k.contains("agy") || k.contains("antigravity") {
+        Some(0x5E5CE6)
+    } else if k.contains("gemini") {
+        Some(0x0A84FF)
+    } else if k.contains("jcode") {
+        Some(0xBF5AF2)
+    } else if k.contains("opencode") {
+        Some(0x6E829C)
+    } else if k == "pi" || k.starts_with("pi-") || k.ends_with("-pi") {
+        Some(0xFF375F)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let c = channel as f64 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn relative_luminance(hex: u32) -> f64 {
+    let (r, g, b) = hex_to_rgb_tuple(hex);
+    0.2126 * srgb_channel_to_linear(r)
+        + 0.7152 * srgb_channel_to_linear(g)
+        + 0.0722 * srgb_channel_to_linear(b)
+}
+
+#[inline]
+fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Oklab {
+    l: f32,
+    a: f32,
+    b: f32,
+}
+
+#[inline]
+fn srgb_to_linear_f32(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_f32(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn rgb_u32_to_oklab(hex: u32) -> Oklab {
+    let r = srgb_to_linear_f32(((hex >> 16) & 0xFF) as f32 / 255.0);
+    let g = srgb_to_linear_f32(((hex >> 8) & 0xFF) as f32 / 255.0);
+    let b = srgb_to_linear_f32((hex & 0xFF) as f32 / 255.0);
+
+    let l = 0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b;
+    let m = 0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b;
+    let s = 0.088_302_46 * r + 0.281_718_84 * g + 0.629_978_7 * b;
+
+    let l_ = l.cbrt();
+    let m_ = m.cbrt();
+    let s_ = s.cbrt();
+
+    Oklab {
+        l: 0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_,
+        a: 1.977_998_5 * l_ - 2.428_592_2 * m_ + 0.450_593_7 * s_,
+        b: 0.025_904_037 * l_ + 0.782_771_77 * m_ - 0.808_675_77 * s_,
+    }
+}
+
+#[inline]
+fn oklab_to_linear_rgb(c: Oklab) -> (f32, f32, f32) {
+    let l_ = c.l + 0.396_337_78 * c.a + 0.215_803_76 * c.b;
+    let m_ = c.l - 0.105_561_35 * c.a - 0.063_854_17 * c.b;
+    let s_ = c.l - 0.089_484_18 * c.a - 1.291_485_5 * c.b;
+
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+
+    let r = 4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_93 * s;
+    let g = -1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s;
+    let b = -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s;
+    (r, g, b)
+}
+
+#[inline]
+fn linear_rgb_in_gamut(r: f32, g: f32, b: f32) -> bool {
+    const EPS: f32 = 1e-4;
+    (-EPS..=1.0 + EPS).contains(&r)
+        && (-EPS..=1.0 + EPS).contains(&g)
+        && (-EPS..=1.0 + EPS).contains(&b)
+}
+
+fn oklab_to_rgb_u32(c: Oklab) -> u32 {
+    let l = c.l.clamp(0.0, 1.0);
+    let (mut r, mut g, mut b) = oklab_to_linear_rgb(Oklab { l, a: c.a, b: c.b });
+    // Preserve exact Oklab hue & lightness when shifting L pushes chroma outside sRGB.
+    if !linear_rgb_in_gamut(r, g, b) {
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..14 {
+            let mid = 0.5 * (lo + hi);
+            let (rr, gg, bb) = oklab_to_linear_rgb(Oklab {
+                l,
+                a: c.a * mid,
+                b: c.b * mid,
+            });
+            if linear_rgb_in_gamut(rr, gg, bb) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (r, g, b) = oklab_to_linear_rgb(Oklab {
+            l,
+            a: c.a * lo,
+            b: c.b * lo,
+        });
+    }
+    let ru = (linear_to_srgb_f32(r) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let gu = (linear_to_srgb_f32(g) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let bu = (linear_to_srgb_f32(b) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (ru << 16) | (gu << 8) | bu
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedChrome {
+    chrome_bg: u32,
+    titlebar_bg: u32,
+    surface: u32,
+    elevated: u32,
+    input_bg: u32,
+    input_hover: u32,
+    list_active: u32,
+    selection: u32,
+    border_subtle: u32,
+    border_strong: u32,
+    border_widget: u32,
+    apple_hairline_rgb: u32,
+    apple_hairline_alpha: u8,
+    glass_rim_rgb: u32,
+    glass_rim_alpha: u8,
+    accent: u32,
+    accent_hover: u32,
+    accent_fg: u32,
+    accent_link: u32,
+}
+
+impl ResolvedChrome {
+    #[inline]
+    fn from_palette(id: ThemeId) -> Self {
+        let p = palette_for(id);
+        let is_light = id == ThemeId::AppleLight;
+        Self {
+            chrome_bg: p.chrome_bg,
+            titlebar_bg: p.editor_bg,
+            surface: p.surface,
+            elevated: p.elevated,
+            input_bg: p.input_bg,
+            input_hover: p.input_hover,
+            list_active: p.list_active,
+            selection: p.selection,
+            border_subtle: p.border_subtle,
+            border_strong: p.border_strong,
+            border_widget: p.border_widget,
+            apple_hairline_rgb: if is_light { 0x000000 } else { 0xFFFFFF },
+            apple_hairline_alpha: if is_light { 0x12 } else { 0x14 },
+            glass_rim_rgb: if is_light { 0x000000 } else { 0xFFFFFF },
+            glass_rim_alpha: match id {
+                ThemeId::AppleGlass | ThemeId::AppleLight => 0x14,
+                _ => 0x20,
+            },
+            accent: p.accent,
+            accent_hover: p.accent_hover,
+            accent_fg: p.accent_fg,
+            accent_link: p.accent_link,
+        }
+    }
+}
+
+fn tint_surface(
+    base_hex: u32,
+    seed_lab: Oklab,
+    strength: f32,
+    blend: f32,
+    max_chroma: f32,
+    is_light: bool,
+    lock_luminance: bool,
+) -> u32 {
+    let base_lab = rgb_u32_to_oklab(base_hex);
+    let mut ta = base_lab.a + (seed_lab.a - base_lab.a) * blend;
+    let mut tb = base_lab.b + (seed_lab.b - base_lab.b) * blend;
+    let tc = ta.hypot(tb);
+    if tc > max_chroma && tc > 1e-6 {
+        let scale = max_chroma / tc;
+        ta *= scale;
+        tb *= scale;
+    }
+    let a = base_lab.a + (ta - base_lab.a) * strength;
+    let b = base_lab.b + (tb - base_lab.b) * strength;
+
+    // Pure white cards (0xFFFFFF on AppleLight) sit at the tip of sRGB with 0 chroma;
+    // step L down ~1-2% so elevated light cards pick up a whisper tint while keeping > 5:1 CR.
+    let cand_l = if is_light && base_hex == 0xFFFFFF {
+        let dip = if max_chroma <= 0.020 { 0.012 } else { 0.020 };
+        1.0 - dip * strength
+    } else {
+        base_lab.l
+    };
+
+    let mut hex = oklab_to_rgb_u32(Oklab { l: cand_l, a, b });
+    if !lock_luminance {
+        return hex;
+    }
+
+    let base_lum = relative_luminance(base_hex);
+    if !is_light {
+        if relative_luminance(hex) > base_lum {
+            let mut lo = 0.0_f32;
+            let mut hi = cand_l;
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                let cand = oklab_to_rgb_u32(Oklab { l: mid, a, b });
+                if relative_luminance(cand) <= base_lum {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            hex = oklab_to_rgb_u32(Oklab { l: lo, a, b });
+        }
+    } else if base_hex != 0xFFFFFF && relative_luminance(hex) < base_lum {
+        let mut lo = cand_l;
+        let mut hi = 1.0_f32;
+        for _ in 0..16 {
+            let mid = 0.5 * (lo + hi);
+            let cand = oklab_to_rgb_u32(Oklab { l: mid, a, b });
+            if relative_luminance(cand) >= base_lum {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hex = oklab_to_rgb_u32(Oklab { l: hi, a, b });
+    }
+    hex
+}
+
+fn tint_specular_edge(
+    is_dark_edge: bool,
+    seed_lab: Oklab,
+    strength: f32,
+    blend: f32,
+    max_chroma: f32,
+) -> u32 {
+    let mut ta = seed_lab.a * blend;
+    let mut tb = seed_lab.b * blend;
+    let tc = ta.hypot(tb);
+    if tc > max_chroma && tc > 1e-6 {
+        let scale = max_chroma / tc;
+        ta *= scale;
+        tb *= scale;
+    }
+    let a = ta * strength;
+    let b = tb * strength;
+    let l = if is_dark_edge {
+        0.28 * strength
+    } else {
+        1.0 - 0.10 * strength
+    };
+    oklab_to_rgb_u32(Oklab { l, a, b })
+}
+
+fn solve_accent_pair(blended: Oklab) -> (u32, u32, u32) {
+    const WHITE_INK: u32 = 0xFFFFFF;
+    const DARK_INK: u32 = 0x101012;
+
+    let mut prefer_dark = blended.l > 0.72;
+    let mut accent = 0_u32;
+    let mut chosen_l = blended.l.clamp(0.0, 1.0);
+    let mut fg = WHITE_INK;
+
+    if !prefer_dark {
+        let cand = oklab_to_rgb_u32(blended);
+        if contrast_ratio(WHITE_INK, cand) >= 4.70 {
+            accent = cand;
+        } else {
+            let mut lo = 0.0_f32;
+            let mut hi = chosen_l;
+            for _ in 0..18 {
+                let mid = 0.5 * (lo + hi);
+                let c = oklab_to_rgb_u32(Oklab {
+                    l: mid,
+                    a: blended.a,
+                    b: blended.b,
+                });
+                if contrast_ratio(WHITE_INK, c) >= 4.70 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo >= 0.44 {
+                chosen_l = lo;
+                accent = oklab_to_rgb_u32(Oklab {
+                    l: lo,
+                    a: blended.a,
+                    b: blended.b,
+                });
+            } else {
+                prefer_dark = true;
+            }
+        }
+    }
+
+    if prefer_dark {
+        fg = DARK_INK;
+        let cand = oklab_to_rgb_u32(blended);
+        if contrast_ratio(DARK_INK, cand) >= 4.70 {
+            accent = cand;
+        } else {
+            let mut lo = chosen_l;
+            let mut hi = 1.0_f32;
+            for _ in 0..18 {
+                let mid = 0.5 * (lo + hi);
+                let c = oklab_to_rgb_u32(Oklab {
+                    l: mid,
+                    a: blended.a,
+                    b: blended.b,
+                });
+                if contrast_ratio(DARK_INK, c) >= 4.70 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            chosen_l = hi;
+            accent = oklab_to_rgb_u32(Oklab {
+                l: hi,
+                a: blended.a,
+                b: blended.b,
+            });
+        }
+    }
+
+    let accent_hover = if fg == WHITE_INK {
+        let hl = (chosen_l - 0.04).max(0.0);
+        let mut h = oklab_to_rgb_u32(Oklab {
+            l: hl,
+            a: blended.a,
+            b: blended.b,
+        });
+        if contrast_ratio(fg, h) < 4.65 {
+            let mut lo = 0.0_f32;
+            let mut hi = hl;
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                let c = oklab_to_rgb_u32(Oklab {
+                    l: mid,
+                    a: blended.a,
+                    b: blended.b,
+                });
+                if contrast_ratio(fg, c) >= 4.65 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            h = oklab_to_rgb_u32(Oklab {
+                l: lo,
+                a: blended.a,
+                b: blended.b,
+            });
+        }
+        h
+    } else {
+        let hl = (chosen_l + 0.04).min(1.0);
+        let mut h = oklab_to_rgb_u32(Oklab {
+            l: hl,
+            a: blended.a,
+            b: blended.b,
+        });
+        if contrast_ratio(fg, h) < 4.65 {
+            let mut lo = hl;
+            let mut hi = 1.0_f32;
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                let c = oklab_to_rgb_u32(Oklab {
+                    l: mid,
+                    a: blended.a,
+                    b: blended.b,
+                });
+                if contrast_ratio(fg, c) >= 4.65 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            h = oklab_to_rgb_u32(Oklab {
+                l: hi,
+                a: blended.a,
+                b: blended.b,
+            });
+        }
+        h
+    };
+
+    (accent, accent_hover, fg)
+}
+
+fn solve_accent_link(
+    blended: Oklab,
+    list_active: u32,
+    surface: u32,
+    input_bg: u32,
+    is_light: bool,
+) -> u32 {
+    let ok = |hex: u32| -> bool {
+        contrast_ratio(hex, list_active) >= 4.65
+            && contrast_ratio(hex, surface) >= 4.65
+            && contrast_ratio(hex, input_bg) >= 3.15
+    };
+    let start = oklab_to_rgb_u32(blended);
+    if ok(start) {
+        return start;
+    }
+    if !is_light {
+        let mut lo = blended.l.clamp(0.0, 1.0);
+        let mut hi = 1.0_f32;
+        for _ in 0..18 {
+            let mid = 0.5 * (lo + hi);
+            let cand = oklab_to_rgb_u32(Oklab {
+                l: mid,
+                a: blended.a,
+                b: blended.b,
+            });
+            if ok(cand) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        oklab_to_rgb_u32(Oklab {
+            l: hi,
+            a: blended.a,
+            b: blended.b,
+        })
+    } else {
+        let mut lo = 0.0_f32;
+        let mut hi = blended.l.clamp(0.0, 1.0);
+        for _ in 0..18 {
+            let mid = 0.5 * (lo + hi);
+            let cand = oklab_to_rgb_u32(Oklab {
+                l: mid,
+                a: blended.a,
+                b: blended.b,
+            });
+            if ok(cand) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        oklab_to_rgb_u32(Oklab {
+            l: lo,
+            a: blended.a,
+            b: blended.b,
+        })
+    }
+}
+
+fn resolve_ambient_chrome(
+    id: ThemeId,
+    mode: AdaptiveChromeMode,
+    seed_lab: Oklab,
+    strength: f32,
+) -> ResolvedChrome {
+    let strength = strength.clamp(0.0, 1.0);
+    if mode == AdaptiveChromeMode::Off || strength <= 1e-4 {
+        return ResolvedChrome::from_palette(id);
+    }
+
+    let p = palette_for(id);
+    let is_light = id == ThemeId::AppleLight;
+    let (
+        l1_blend,
+        l1_chroma,
+        l2_blend,
+        l2_chroma,
+        border_blend,
+        border_chroma,
+        active_blend,
+        active_chroma,
+        accent_blend,
+        glass_alpha_boost,
+    ) = match mode {
+        AdaptiveChromeMode::Off => unreachable!(),
+        AdaptiveChromeMode::Subtle => (
+            0.14,
+            if is_light { 0.022 } else { 0.028 },
+            0.10,
+            if is_light { 0.018 } else { 0.022 },
+            0.26,
+            0.044,
+            0.50,
+            if is_light { 0.048 } else { 0.068 },
+            0.82,
+            4.0_f32,
+        ),
+        AdaptiveChromeMode::Vivid => (
+            0.26,
+            if is_light { 0.038 } else { 0.052 },
+            0.20,
+            if is_light { 0.032 } else { 0.042 },
+            0.45,
+            0.072,
+            0.78,
+            if is_light { 0.065 } else { 0.095 },
+            1.00,
+            10.0_f32,
+        ),
+    };
+
+    // Layer 1: Structural chrome (sidebar & titlebar; editor_bg/bg_canvas stays pure)
+    let chrome_bg = tint_surface(p.chrome_bg, seed_lab, strength, l1_blend, l1_chroma, is_light, true);
+    let titlebar_bg = tint_surface(p.editor_bg, seed_lab, strength, l1_blend, l1_chroma, is_light, true);
+
+    // Layer 2: Cards, elevated surfaces, inputs, borders & active rows
+    let surface = tint_surface(p.surface, seed_lab, strength, l2_blend, l2_chroma, is_light, true);
+    let elevated = tint_surface(p.elevated, seed_lab, strength, l2_blend, l2_chroma, is_light, true);
+    let input_bg = tint_surface(p.input_bg, seed_lab, strength, l2_blend, l2_chroma, is_light, true);
+    let input_hover = tint_surface(p.input_hover, seed_lab, strength, l2_blend, l2_chroma, is_light, true);
+    let list_active = tint_surface(p.list_active, seed_lab, strength, active_blend, active_chroma, is_light, true);
+    let selection = tint_surface(p.selection, seed_lab, strength, active_blend, active_chroma, is_light, true);
+
+    let border_subtle = tint_surface(p.border_subtle, seed_lab, strength, border_blend, border_chroma, is_light, false);
+    let border_strong = tint_surface(p.border_strong, seed_lab, strength, border_blend, border_chroma, is_light, false);
+    let border_widget = tint_surface(p.border_widget, seed_lab, strength, border_blend, border_chroma, is_light, false);
+
+    let specular_rgb = tint_specular_edge(is_light, seed_lab, strength, border_blend, border_chroma);
+    let alpha_boost = (glass_alpha_boost * strength).round().clamp(0.0, 16.0) as u8;
+    let apple_hairline_alpha = if is_light {
+        0x12_u8.saturating_add(alpha_boost.min(8))
+    } else {
+        0x14_u8.saturating_add(alpha_boost)
+    };
+    let glass_rim_alpha = match id {
+        ThemeId::AppleGlass => 0x14_u8.saturating_add(alpha_boost),
+        ThemeId::AppleLight => 0x14_u8.saturating_add(alpha_boost.min(8)),
+        _ => 0x20_u8.saturating_add(alpha_boost.min(6)),
+    };
+
+    // Layer 3: Focal accents (primary buttons, links & focus rings)
+    let base_acc = rgb_u32_to_oklab(p.accent);
+    let tb = accent_blend * strength;
+    let blended_acc = Oklab {
+        l: base_acc.l + (seed_lab.l - base_acc.l) * tb,
+        a: base_acc.a + (seed_lab.a - base_acc.a) * tb,
+        b: base_acc.b + (seed_lab.b - base_acc.b) * tb,
+    };
+    let (accent, accent_hover, accent_fg) = solve_accent_pair(blended_acc);
+    let accent_link = solve_accent_link(blended_acc, list_active, surface, input_bg, is_light);
+
+    ResolvedChrome {
+        chrome_bg,
+        titlebar_bg,
+        surface,
+        elevated,
+        input_bg,
+        input_hover,
+        list_active,
+        selection,
+        border_subtle,
+        border_strong,
+        border_widget,
+        apple_hairline_rgb: specular_rgb,
+        apple_hairline_alpha,
+        glass_rim_rgb: specular_rgb,
+        glass_rim_alpha,
+        accent,
+        accent_hover,
+        accent_fg,
+        accent_link,
+    }
+}
+
+const AMBIENT_SPRING_RESPONSE: f32 = 0.42;
+const AMBIENT_SPRING_OMEGA: f32 = std::f32::consts::TAU / AMBIENT_SPRING_RESPONSE;
+const AMBIENT_SETTLE_EPS: f32 = 1e-4;
+
+fn step_critically_damped(x: &mut f32, v: &mut f32, target: f32, omega: f32, dt: f32) {
+    let dx = *x - target;
+    let e = (-omega * dt).exp();
+    let c = *v + omega * dx;
+    *x = target + (dx + c * dt) * e;
+    *v = (c - omega * (dx + c * dt)) * e;
+}
+
+struct AmbientState {
+    cur: Oklab,
+    vel: Oklab,
+    target: Oklab,
+    strength: f32,
+    v_strength: f32,
+    target_strength: f32,
+    target_seed: Option<u32>,
+    animating: bool,
+    last_tick: Instant,
+    cached_key: Option<(ThemeId, AdaptiveChromeMode)>,
+    cached: Option<ResolvedChrome>,
+}
+
+impl AmbientState {
+    fn new() -> Self {
+        let neutral = Oklab {
+            l: 0.5,
+            a: 0.0,
+            b: 0.0,
+        };
+        Self {
+            cur: neutral,
+            vel: Oklab {
+                l: 0.0,
+                a: 0.0,
+                b: 0.0,
+            },
+            target: neutral,
+            strength: 0.0,
+            v_strength: 0.0,
+            target_strength: 0.0,
+            target_seed: None,
+            animating: false,
+            last_tick: Instant::now(),
+            cached_key: None,
+            cached: None,
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        (self.cur.l - self.target.l).abs() < AMBIENT_SETTLE_EPS
+            && (self.cur.a - self.target.a).abs() < AMBIENT_SETTLE_EPS
+            && (self.cur.b - self.target.b).abs() < AMBIENT_SETTLE_EPS
+            && (self.strength - self.target_strength).abs() < AMBIENT_SETTLE_EPS
+            && self.vel.l.abs() < AMBIENT_SETTLE_EPS
+            && self.vel.a.abs() < AMBIENT_SETTLE_EPS
+            && self.vel.b.abs() < AMBIENT_SETTLE_EPS
+            && self.v_strength.abs() < AMBIENT_SETTLE_EPS
+    }
+
+    fn snap_to_target(&mut self) {
+        self.cur = self.target;
+        self.vel = Oklab {
+            l: 0.0,
+            a: 0.0,
+            b: 0.0,
+        };
+        self.strength = self.target_strength;
+        self.v_strength = 0.0;
+        self.animating = false;
+    }
+
+    fn recompute_cache(&mut self, theme: ThemeId, mode: AdaptiveChromeMode) {
+        let resolved = resolve_ambient_chrome(theme, mode, self.cur, self.strength);
+        self.cached_key = Some((theme, mode));
+        self.cached = Some(resolved);
+    }
+
+    fn set_target(
+        &mut self,
+        seed: Option<u32>,
+        instant: bool,
+        theme: ThemeId,
+        mode: AdaptiveChromeMode,
+        is_reduced_motion: bool,
+    ) -> bool {
+        let snap = instant || is_reduced_motion || mode == AdaptiveChromeMode::Off;
+        if seed == self.target_seed {
+            if snap && self.animating {
+                self.snap_to_target();
+                self.recompute_cache(theme, mode);
+                return false;
+            }
+            return self.animating && !snap;
+        }
+
+        self.target_seed = seed;
+        match seed {
+            Some(hex) => {
+                let seed_lab = rgb_u32_to_oklab(hex);
+                self.target = seed_lab;
+                self.target_strength = 1.0;
+                // Bloom cleanly from base theme without sweeping through a stale hue.
+                if self.strength < 0.01 {
+                    self.cur = seed_lab;
+                    self.vel = Oklab {
+                        l: 0.0,
+                        a: 0.0,
+                        b: 0.0,
+                    };
+                }
+            }
+            None => {
+                // Hold hue steady while springing strength smoothly back to 0.0.
+                self.target = self.cur;
+                self.vel = Oklab {
+                    l: 0.0,
+                    a: 0.0,
+                    b: 0.0,
+                };
+                self.target_strength = 0.0;
+            }
+        }
+
+        if snap || self.is_settled() {
+            self.snap_to_target();
+            self.recompute_cache(theme, mode);
+            return false;
+        }
+
+        if !self.animating {
+            self.last_tick = Instant::now();
+        }
+        self.animating = true;
+        self.recompute_cache(theme, mode);
+        true
+    }
+
+    fn tick_with_dt(&mut self, dt: f32, theme: ThemeId, mode: AdaptiveChromeMode) -> bool {
+        if !self.animating {
+            return false;
+        }
+        if mode == AdaptiveChromeMode::Off {
+            self.snap_to_target();
+            self.recompute_cache(theme, mode);
+            return false;
+        }
+        let dt = dt.clamp(0.001, 0.05);
+        step_critically_damped(
+            &mut self.cur.l,
+            &mut self.vel.l,
+            self.target.l,
+            AMBIENT_SPRING_OMEGA,
+            dt,
+        );
+        step_critically_damped(
+            &mut self.cur.a,
+            &mut self.vel.a,
+            self.target.a,
+            AMBIENT_SPRING_OMEGA,
+            dt,
+        );
+        step_critically_damped(
+            &mut self.cur.b,
+            &mut self.vel.b,
+            self.target.b,
+            AMBIENT_SPRING_OMEGA,
+            dt,
+        );
+        step_critically_damped(
+            &mut self.strength,
+            &mut self.v_strength,
+            self.target_strength,
+            AMBIENT_SPRING_OMEGA,
+            dt,
+        );
+        if self.is_settled() {
+            self.snap_to_target();
+        }
+        self.recompute_cache(theme, mode);
+        self.animating
+    }
+}
+
+#[inline]
+fn ambient_lock() -> &'static RwLock<AmbientState> {
+    AMBIENT.get_or_init(|| RwLock::new(AmbientState::new()))
+}
+
+#[inline]
+fn resolved_chrome_with_strength(theme: ThemeId) -> (ResolvedChrome, f32) {
+    let mode = adaptive_chrome_mode();
+    if mode == AdaptiveChromeMode::Off || !AMBIENT_ACTIVE.load(Ordering::Acquire) {
+        return (ResolvedChrome::from_palette(theme), 0.0);
+    }
+    let lock = ambient_lock();
+    {
+        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+        if guard.strength <= 1e-4 {
+            return (ResolvedChrome::from_palette(theme), 0.0);
+        }
+        if guard.cached_key == Some((theme, mode)) {
+            if let Some(cached) = guard.cached {
+                return (cached, guard.strength);
+            }
+        }
+    }
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    if guard.strength <= 1e-4 {
+        return (ResolvedChrome::from_palette(theme), 0.0);
+    }
+    let resolved = resolve_ambient_chrome(theme, mode, guard.cur, guard.strength);
+    guard.cached_key = Some((theme, mode));
+    guard.cached = Some(resolved);
+    (resolved, guard.strength)
+}
+
+#[inline]
+fn resolved_chrome() -> ResolvedChrome {
+    resolved_chrome_with_strength(current_theme()).0
+}
+
+pub fn adaptive_chrome_mode() -> AdaptiveChromeMode {
+    AdaptiveChromeMode::from_u8(ADAPTIVE_CHROME_MODE.load(Ordering::Acquire))
+}
+
+pub fn set_adaptive_chrome_mode(mode: AdaptiveChromeMode) {
+    ADAPTIVE_CHROME_MODE.store(mode as u8, Ordering::Release);
+    if let Some(lock) = AMBIENT.get() {
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        guard.cached_key = None;
+        guard.cached = None;
+        if mode == AdaptiveChromeMode::Off && guard.animating {
+            guard.snap_to_target();
+            AMBIENT_ANIMATING.store(false, Ordering::Release);
+            AMBIENT_ACTIVE.store(guard.strength > 1e-4, Ordering::Release);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn set_ambient_target(seed: Option<u32>, instant: bool) -> bool {
+    let theme = current_theme();
+    let mode = adaptive_chrome_mode();
+    let rm = reduced_motion();
+    let mut guard = ambient_lock().write().unwrap_or_else(|e| e.into_inner());
+    let animating = guard.set_target(seed, instant, theme, mode, rm);
+    AMBIENT_ANIMATING.store(animating, Ordering::Release);
+    AMBIENT_ACTIVE.store(animating || guard.strength > 1e-4, Ordering::Release);
+    animating
+}
+
+#[allow(dead_code)]
+pub fn tick_ambient_chrome() -> bool {
+    if !AMBIENT_ANIMATING.load(Ordering::Acquire) {
+        return false;
+    }
+    let theme = current_theme();
+    let mode = adaptive_chrome_mode();
+    let mut guard = ambient_lock().write().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let dt = now.saturating_duration_since(guard.last_tick).as_secs_f32();
+    guard.last_tick = now;
+    let animating = guard.tick_with_dt(dt, theme, mode);
+    AMBIENT_ANIMATING.store(animating, Ordering::Release);
+    AMBIENT_ACTIVE.store(animating || guard.strength > 1e-4, Ordering::Release);
+    animating
+}
+
+#[allow(dead_code)]
+pub fn ambient_is_animating() -> bool {
+    AMBIENT_ANIMATING.load(Ordering::Acquire)
+}
+
+#[allow(dead_code)]
+pub fn current_ambient_seed() -> Option<u32> {
+    if adaptive_chrome_mode() == AdaptiveChromeMode::Off
+        || !AMBIENT_ACTIVE.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let guard = ambient_lock().read().unwrap_or_else(|e| e.into_inner());
+    if guard.strength <= 0.01 {
+        return None;
+    }
+    if !guard.animating {
+        if let Some(seed) = guard.target_seed {
+            return Some(seed);
+        }
+    }
+    Some(oklab_to_rgb_u32(guard.cur))
+}
+
+#[allow(dead_code)]
+pub fn ambient_accent_glow(alpha: u8) -> Rgba {
+    if alpha == 0 {
+        return rgba(0);
+    }
+    let (chrome, strength) = resolved_chrome_with_strength(current_theme());
+    if strength <= 1e-4 {
+        return rgba(0);
+    }
+    let eff_alpha = ((alpha as f32) * strength.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    if eff_alpha == 0 {
+        rgba(0)
+    } else {
+        with_alpha(chrome.accent, eff_alpha)
+    }
+}
+
 // Core surface helpers
 pub fn bg_canvas() -> Rgba {
     rgb(pal().editor_bg)
 }
 pub fn bg_rail() -> Rgba {
-    rgb(pal().chrome_bg)
+    rgb(resolved_chrome().chrome_bg)
 }
 /// Translucent sidebar backing on macOS when vibrancy is enabled; opaque when Reduce Transparency is on.
 pub fn bg_rail_vibrant() -> Rgba {
     #[cfg(target_os = "macos")]
     {
         if !reduced_transparency() {
-            return with_alpha(pal().chrome_bg, 0xD8);
+            return with_alpha(resolved_chrome().chrome_bg, 0xD8);
         }
     }
     bg_rail()
@@ -1094,30 +2169,31 @@ pub fn bg_window_root() -> Rgba {
     }
     bg_canvas()
 }
-/// Translucent unified titlebar fill on macOS when vibrancy is active; opaque canvas otherwise.
+/// Translucent unified titlebar fill on macOS when vibrancy is active; opaque titlebar chrome otherwise.
 pub fn bg_titlebar_vibrant() -> Rgba {
+    let titlebar_bg = resolved_chrome().titlebar_bg;
     #[cfg(target_os = "macos")]
     {
         if !reduced_transparency() {
-            return with_alpha(pal().editor_bg, 0xD8);
+            return with_alpha(titlebar_bg, 0xD8);
         }
     }
-    bg_canvas()
+    rgb(titlebar_bg)
 }
 pub fn bg_surface() -> Rgba {
-    rgb(pal().surface)
+    rgb(resolved_chrome().surface)
 }
 pub fn bg_elevated() -> Rgba {
-    rgb(pal().elevated)
+    rgb(resolved_chrome().elevated)
 }
 pub fn bg_input() -> Rgba {
-    rgb(pal().input_bg)
+    rgb(resolved_chrome().input_bg)
 }
 pub fn bg_input_hover() -> Rgba {
-    rgb(pal().input_hover)
+    rgb(resolved_chrome().input_hover)
 }
 pub fn bg_list_active() -> Rgba {
-    rgb(pal().list_active)
+    rgb(resolved_chrome().list_active)
 }
 pub fn bg_overlay() -> Rgba {
     rgba(0x0000008C)
@@ -1135,7 +2211,7 @@ pub fn glass_surface() -> Rgba {
     if reduced_transparency() {
         bg_surface()
     } else {
-        with_alpha(pal().surface, 0xEE)
+        with_alpha(resolved_chrome().surface, 0xEE)
     }
 }
 
@@ -1144,11 +2220,8 @@ pub fn glass_rim() -> Rgba {
     if increased_contrast() {
         return border_widget();
     }
-    match current_theme() {
-        ThemeId::AppleGlass => with_alpha(0xFFFFFF, 0x14), // rgba(255,255,255,0.08)
-        ThemeId::AppleLight => with_alpha(0x000000, 0x14), // rgba(0,0,0,0.08)
-        _ => with_alpha(0xFFFFFF, 0x20),
-    }
+    let c = resolved_chrome();
+    with_alpha(c.glass_rim_rgb, c.glass_rim_alpha)
 }
 
 /// Distinct, Apple HIG semantic (badge background, icon foreground) tints for Quick Launch agents.
@@ -1204,27 +2277,31 @@ pub fn switch_on_bg() -> Rgba {
 
 // Borders
 pub fn border_subtle() -> Rgba {
+    let theme = current_theme();
+    let c = resolved_chrome_with_strength(theme).0;
     if increased_contrast() {
-        return rgb(pal().border_strong);
+        return rgb(c.border_strong);
     }
-    match current_theme() {
-        ThemeId::AppleGlass => with_alpha(0xFFFFFF, 0x14), // rgba(255,255,255,0.08)
-        ThemeId::AppleLight => with_alpha(0x000000, 0x12), // rgba(0,0,0,0.07)
-        _ => rgb(pal().border_subtle),
+    match theme {
+        ThemeId::AppleGlass | ThemeId::AppleLight => {
+            with_alpha(c.apple_hairline_rgb, c.apple_hairline_alpha)
+        }
+        _ => rgb(c.border_subtle),
     }
 }
 pub fn border_strong() -> Rgba {
+    let c = resolved_chrome();
     if increased_contrast() {
-        rgb(pal().border_widget)
+        rgb(c.border_widget)
     } else {
-        rgb(pal().border_strong)
+        rgb(c.border_strong)
     }
 }
 pub fn border_widget() -> Rgba {
-    rgb(pal().border_widget)
+    rgb(resolved_chrome().border_widget)
 }
 pub fn tree_indent_guide() -> Rgba {
-    with_alpha(pal().border_strong, 0x99)
+    with_alpha(resolved_chrome().border_strong, 0x99)
 }
 
 // Ink / foreground
@@ -1254,26 +2331,26 @@ pub fn ink_placeholder() -> Rgba {
 
 // Primary button & theme accent
 pub fn btn_primary_bg() -> Rgba {
-    rgb(pal().accent)
+    rgb(resolved_chrome().accent)
 }
 pub fn btn_primary_hover() -> Rgba {
-    rgb(pal().accent_hover)
+    rgb(resolved_chrome().accent_hover)
 }
 pub fn btn_primary_fg() -> Rgba {
-    rgb(pal().accent_fg)
+    rgb(resolved_chrome().accent_fg)
 }
 pub fn accent() -> Rgba {
-    rgb(pal().accent)
+    rgb(resolved_chrome().accent)
 }
 #[allow(dead_code)]
 pub fn accent_hover() -> Rgba {
-    rgb(pal().accent_hover)
+    rgb(resolved_chrome().accent_hover)
 }
 pub fn accent_fg() -> Rgba {
-    rgb(pal().accent_fg)
+    rgb(resolved_chrome().accent_fg)
 }
 pub fn accent_link() -> Rgba {
-    rgb(pal().accent_link)
+    rgb(resolved_chrome().accent_link)
 }
 
 // Operational states
@@ -1284,7 +2361,7 @@ pub fn ready_tint() -> Rgba {
     with_alpha(pal().ready, 0x24)
 }
 pub fn accent_tint() -> Rgba {
-    with_alpha(pal().accent, 0x24)
+    with_alpha(resolved_chrome().accent, 0x24)
 }
 pub fn waiting() -> Rgba {
     rgb(pal().waiting)
@@ -1294,13 +2371,13 @@ pub fn waiting_tint() -> Rgba {
 }
 pub fn focus() -> Rgba {
     // High-luminance accent ring so focused controls exceed WCAG non-text contrast on bg_input.
-    rgb(pal().accent_link)
+    rgb(resolved_chrome().accent_link)
 }
 pub fn selection_tint() -> Rgba {
-    rgb(pal().selection)
+    rgb(resolved_chrome().selection)
 }
 pub fn selection_match_tint() -> Rgba {
-    with_alpha(pal().selection, 0x66)
+    with_alpha(resolved_chrome().selection, 0x66)
 }
 pub fn danger() -> Rgba {
     rgb(pal().danger)
@@ -1532,8 +2609,11 @@ pub fn syn_ident() -> Rgba {
 mod tests {
     use super::*;
 
+    static TEST_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn themes_have_distinct_palettes_and_scale_clamps() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut accents = std::collections::HashSet::new();
         for meta in ALL_THEMES {
             assert_eq!(ThemeId::from_key(meta.key), meta.id);
@@ -1632,29 +2712,6 @@ mod tests {
         assert!(hc.leaving(&"b").is_some());
     }
 
-    fn srgb_channel_to_linear(channel: u8) -> f64 {
-        let c = channel as f64 / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    }
-
-    fn relative_luminance(hex: u32) -> f64 {
-        let (r, g, b) = hex_to_rgb_tuple(hex);
-        0.2126 * srgb_channel_to_linear(r)
-            + 0.7152 * srgb_channel_to_linear(g)
-            + 0.0722 * srgb_channel_to_linear(b)
-    }
-
-    fn contrast_ratio(a: u32, b: u32) -> f64 {
-        let la = relative_luminance(a);
-        let lb = relative_luminance(b);
-        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-        (hi + 0.05) / (lo + 0.05)
-    }
-
     #[test]
     fn all_themes_meet_wcag_aa_contrast_on_core_surfaces() {
         for meta in ALL_THEMES {
@@ -1743,6 +2800,7 @@ mod tests {
 
     #[test]
     fn quick_launch_agents_have_distinct_semantic_tints() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let agents = ["claude", "opencode", "jcode", "agy", "codex", "shell"];
         for theme_id in [ThemeId::AppleGlass, ThemeId::AppleLight] {
             set_theme(theme_id);
@@ -1759,6 +2817,332 @@ mod tests {
                 .collect();
             assert_eq!(fgs.len(), agents.len(), "expected 6 distinct tints in {theme_id:?}");
         }
+        set_theme(ThemeId::AppleGlass);
+    }
+
+    #[test]
+    fn oklab_roundtrip_accuracy() {
+        let samples = [
+            0x000000, 0xFFFFFF, 0x808080, 0x1E1E1E, 0xF5F5F7,
+            0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0x00FFFF, 0xFF00FF,
+            0xE5484D, 0xF5A623, 0x30D158, 0x0A84FF, 0x5E5CE6, 0xD97757,
+            0xBF5AF2, 0xFF375F, 0x6E829C,
+        ];
+        for hex in samples {
+            let rt = oklab_to_rgb_u32(rgb_u32_to_oklab(hex));
+            let (r0, g0, b0) = hex_to_rgb_tuple(hex);
+            let (r1, g1, b1) = hex_to_rgb_tuple(rt);
+            assert!(
+                r0.abs_diff(r1) <= 1 && g0.abs_diff(g1) <= 1 && b0.abs_diff(b1) <= 1,
+                "Oklab roundtrip drift > 1 for #{hex:06X}: got #{rt:06X}"
+            );
+        }
+    }
+
+    #[test]
+    fn accent_parsing_and_agent_ambient_seeds() {
+        assert_eq!(AdaptiveChromeMode::from_key("off"), AdaptiveChromeMode::Off);
+        assert_eq!(AdaptiveChromeMode::from_key("NONE"), AdaptiveChromeMode::Off);
+        assert_eq!(AdaptiveChromeMode::from_key("disabled"), AdaptiveChromeMode::Off);
+        assert_eq!(AdaptiveChromeMode::from_key("vivid"), AdaptiveChromeMode::Vivid);
+        assert_eq!(AdaptiveChromeMode::from_key("RICH"), AdaptiveChromeMode::Vivid);
+        assert_eq!(AdaptiveChromeMode::from_key("strong"), AdaptiveChromeMode::Vivid);
+        assert_eq!(AdaptiveChromeMode::from_key("subtle"), AdaptiveChromeMode::Subtle);
+        assert_eq!(AdaptiveChromeMode::from_key("unknown"), AdaptiveChromeMode::Subtle);
+        assert_eq!(AdaptiveChromeMode::Off.key(), "off");
+        assert_eq!(AdaptiveChromeMode::Subtle.key(), "subtle");
+        assert_eq!(AdaptiveChromeMode::Vivid.key(), "vivid");
+        assert_eq!(AdaptiveChromeMode::Off.label(), "Off");
+        assert_eq!(AdaptiveChromeMode::Subtle.label(), "Subtle");
+        assert_eq!(AdaptiveChromeMode::Vivid.label(), "Vivid");
+
+        assert_eq!(SERVER_ACCENT_PRESETS.len(), 7);
+        for preset in SERVER_ACCENT_PRESETS {
+            assert_eq!(parse_accent_color(preset.key), Some(preset.hex));
+            assert_eq!(
+                parse_accent_color(&preset.key.to_ascii_uppercase()),
+                Some(preset.hex)
+            );
+            assert_eq!(
+                normalize_accent_pref(&preset.key.to_ascii_uppercase()).as_deref(),
+                Some(preset.key)
+            );
+        }
+        assert_eq!(parse_accent_color("#d97757"), Some(0xD97757));
+        assert_eq!(parse_accent_color("0x0A84ff"), Some(0x0A84FF));
+        assert_eq!(parse_accent_color("30d158"), Some(0x30D158));
+        assert_eq!(parse_accent_color("#fff"), None);
+        assert_eq!(parse_accent_color("+12345"), None);
+        assert_eq!(parse_accent_color("not-a-color"), None);
+        assert_eq!(normalize_accent_pref("  #a1b2c3 "), Some("#A1B2C3".into()));
+        assert_eq!(normalize_accent_pref("0x00ffaa"), Some("#00FFAA".into()));
+        assert_eq!(normalize_accent_pref("bad"), None);
+
+        assert_eq!(agent_ambient_seed("claude"), Some(0xD97757));
+        assert_eq!(agent_ambient_seed("Claude-Code"), Some(0xD97757));
+        assert_eq!(agent_ambient_seed("codex"), Some(0x30D158));
+        assert_eq!(agent_ambient_seed("openai"), Some(0x30D158));
+        assert_eq!(agent_ambient_seed("gpt-5"), Some(0x30D158));
+        assert_eq!(agent_ambient_seed("agy"), Some(0x5E5CE6));
+        assert_eq!(agent_ambient_seed("antigravity"), Some(0x5E5CE6));
+        assert_eq!(agent_ambient_seed("gemini"), Some(0x0A84FF));
+        assert_eq!(agent_ambient_seed("pi"), Some(0xFF375F));
+        assert_eq!(agent_ambient_seed("pi-agent"), Some(0xFF375F));
+        assert_eq!(agent_ambient_seed("mini-pi"), Some(0xFF375F));
+        assert_eq!(agent_ambient_seed("pip"), None);
+        assert_eq!(agent_ambient_seed("jcode"), Some(0xBF5AF2));
+        assert_eq!(agent_ambient_seed("opencode"), Some(0x6E829C));
+        assert_eq!(agent_ambient_seed("shell"), None);
+        assert_eq!(agent_ambient_seed("bash"), None);
+        assert_eq!(agent_ambient_seed("zsh"), None);
+        assert_eq!(agent_ambient_seed("sh"), None);
+        assert_eq!(agent_ambient_seed(""), None);
+        assert_eq!(agent_ambient_seed("custom-tool"), None);
+    }
+
+    #[test]
+    fn chameleon_spring_converges_without_overshoot_and_interrupts_cleanly() {
+        let theme = ThemeId::AppleGlass;
+        let mode = AdaptiveChromeMode::Vivid;
+        let seed_a = 0xD97757; // Terracotta
+        let seed_b = 0x0A84FF; // Azure
+        let seed_c = 0x30D158; // Emerald
+        let lab_a = rgb_u32_to_oklab(seed_a);
+        let lab_c = rgb_u32_to_oklab(seed_c);
+
+        // 1. None -> Some(a): snaps color immediately to a and blooms strength 0 -> 1 monotonically.
+        let mut st = AmbientState::new();
+        assert!(st.set_target(Some(seed_a), false, theme, mode, false));
+        assert!((st.cur.l - lab_a.l).abs() < 1e-6);
+        assert!((st.cur.a - lab_a.a).abs() < 1e-6);
+        assert!((st.cur.b - lab_a.b).abs() < 1e-6);
+        assert_eq!(st.strength, 0.0);
+
+        let mut prev_strength = 0.0_f32;
+        let mut ticks = 0;
+        while st.tick_with_dt(1.0 / 60.0, theme, mode) {
+            ticks += 1;
+            assert!(
+                st.strength >= prev_strength - 1e-6,
+                "strength decreased during bloom: {} < {prev_strength}",
+                st.strength
+            );
+            assert!(
+                st.strength <= 1.0 + 1e-5,
+                "strength overshot 1.0: {}",
+                st.strength
+            );
+            prev_strength = st.strength;
+            assert!(ticks < 240, "spring failed to converge within 4s");
+        }
+        assert!(!st.animating);
+        assert_eq!(st.strength, 1.0);
+        assert!(ticks > 15 && ticks < 120);
+
+        // 2. Some(a) -> Some(b) interrupted mid-flight by Some(c): continuous velocity, no jump.
+        assert!(st.set_target(Some(seed_b), false, theme, mode, false));
+        for _ in 0..8 {
+            assert!(st.tick_with_dt(1.0 / 60.0, theme, mode));
+        }
+        let mid_before = st.cur;
+        let vel_before = st.vel;
+        assert!(vel_before.a.abs() > 1e-3 || vel_before.b.abs() > 1e-3);
+
+        assert!(st.set_target(Some(seed_c), false, theme, mode, false));
+        // Retargeting must not jump position or discard velocity.
+        assert_eq!(st.cur, mid_before);
+        assert_eq!(st.vel, vel_before);
+        assert!(st.tick_with_dt(1.0 / 60.0, theme, mode));
+        assert!((st.cur.a - mid_before.a).abs() < 0.08);
+        assert!((st.cur.b - mid_before.b).abs() < 0.08);
+
+        let mut retarget_ticks = 0;
+        while st.tick_with_dt(1.0 / 60.0, theme, mode) {
+            retarget_ticks += 1;
+            assert!(retarget_ticks < 240, "retargeted spring failed to converge");
+        }
+        assert!(!st.animating);
+        assert!((st.cur.l - lab_c.l).abs() < 1e-5);
+        assert!((st.cur.a - lab_c.a).abs() < 1e-5);
+        assert!((st.cur.b - lab_c.b).abs() < 1e-5);
+
+        // 3. Some(c) -> None: holds hue steady while fading strength monotonically 1 -> 0.
+        assert!(st.set_target(None, false, theme, mode, false));
+        let mut prev_fade = 1.0_f32;
+        let mut fade_ticks = 0;
+        while st.tick_with_dt(1.0 / 60.0, theme, mode) {
+            fade_ticks += 1;
+            assert!(st.strength <= prev_fade + 1e-6);
+            assert!(st.strength >= -1e-5);
+            assert!((st.cur.a - lab_c.a).abs() < 1e-5);
+            assert!((st.cur.b - lab_c.b).abs() < 1e-5);
+            prev_fade = st.strength;
+            assert!(fade_ticks < 240, "fade-out spring failed to converge");
+        }
+        assert!(!st.animating);
+        assert_eq!(st.strength, 0.0);
+
+        // 4. reduced_motion, instant, and Off mode snap immediately without animating.
+        let mut rm = AmbientState::new();
+        assert!(!rm.set_target(Some(seed_a), false, theme, mode, true));
+        assert!(!rm.animating);
+        assert_eq!(rm.strength, 1.0);
+        assert!((rm.cur.a - lab_a.a).abs() < 1e-5);
+
+        let mut inst = AmbientState::new();
+        assert!(!inst.set_target(Some(seed_b), true, theme, mode, false));
+        assert!(!inst.animating);
+        assert_eq!(inst.strength, 1.0);
+
+        let mut off = AmbientState::new();
+        assert!(!off.set_target(Some(seed_c), false, theme, AdaptiveChromeMode::Off, false));
+        assert!(!off.animating);
+    }
+
+    #[test]
+    fn chameleon_wcag_aa_matrix_all_themes_and_seeds() {
+        let mut seeds: Vec<(&str, u32)> = SERVER_ACCENT_PRESETS
+            .iter()
+            .map(|p| (p.key, p.hex))
+            .collect();
+        for agent in ["claude", "codex", "agy", "gemini", "pi", "jcode", "opencode"] {
+            let hex = agent_ambient_seed(agent).expect("known agent must have ambient seed");
+            seeds.push((agent, hex));
+        }
+
+        for meta in ALL_THEMES {
+            let p = palette_for(meta.id);
+            let base_resolved = ResolvedChrome::from_palette(meta.id);
+
+            for &(seed_name, seed_hex) in &seeds {
+                let seed_lab = rgb_u32_to_oklab(seed_hex);
+
+                // Off mode and zero strength return exact byte-identical base palette.
+                assert_eq!(
+                    resolve_ambient_chrome(meta.id, AdaptiveChromeMode::Off, seed_lab, 1.0),
+                    base_resolved,
+                    "{}/{seed_name}: Off mode drifted from base palette",
+                    meta.key
+                );
+                assert_eq!(
+                    resolve_ambient_chrome(meta.id, AdaptiveChromeMode::Vivid, seed_lab, 0.0),
+                    base_resolved,
+                    "{}/{seed_name}: strength=0 drifted from base palette",
+                    meta.key
+                );
+
+                for mode in [AdaptiveChromeMode::Subtle, AdaptiveChromeMode::Vivid] {
+                    let c = resolve_ambient_chrome(meta.id, mode, seed_lab, 1.0);
+
+                    // Protected editor_bg / bg_canvas invariant (never modified by Chameleon Chrome).
+                    assert_eq!(palette_for(meta.id).editor_bg, p.editor_bg);
+
+                    // Muted ink on all chrome & card surfaces >= 4.5:1.
+                    for (surf_name, bg) in [
+                        ("chrome_bg", c.chrome_bg),
+                        ("titlebar_bg", c.titlebar_bg),
+                        ("surface", c.surface),
+                        ("elevated", c.elevated),
+                        ("editor_bg", p.editor_bg),
+                    ] {
+                        let cr = contrast_ratio(p.ink_muted, bg);
+                        assert!(
+                            cr >= 4.5,
+                            "{}/{seed_name}/{mode:?}: ink_muted (#{:06X}) on {surf_name} (#{bg:06X}) = {cr:.2}:1 (< 4.5)",
+                            meta.key, p.ink_muted
+                        );
+                    }
+
+                    // Placeholder on tinted input_bg >= 4.5:1.
+                    let cr_placeholder = contrast_ratio(p.ink_placeholder, c.input_bg);
+                    assert!(
+                        cr_placeholder >= 4.5,
+                        "{}/{seed_name}/{mode:?}: ink_placeholder on input_bg (#{:06X}) = {cr_placeholder:.2}:1 (< 4.5)",
+                        meta.key, c.input_bg
+                    );
+
+                    // Danger ink on tinted surface & elevated >= 4.5:1.
+                    for (surf_name, bg) in [("surface", c.surface), ("elevated", c.elevated)] {
+                        let cr = contrast_ratio(p.danger, bg);
+                        assert!(
+                            cr >= 4.5,
+                            "{}/{seed_name}/{mode:?}: danger on {surf_name} (#{bg:06X}) = {cr:.2}:1 (< 4.5)",
+                            meta.key
+                        );
+                    }
+
+                    // Accent link on tinted list_active & surface >= 4.5:1.
+                    for (surf_name, bg) in [("list_active", c.list_active), ("surface", c.surface)] {
+                        let cr = contrast_ratio(c.accent_link, bg);
+                        assert!(
+                            cr >= 4.5,
+                            "{}/{seed_name}/{mode:?}: accent_link (#{:06X}) on {surf_name} (#{bg:06X}) = {cr:.2}:1 (< 4.5)",
+                            meta.key, c.accent_link
+                        );
+                    }
+
+                    // Focus ring (accent_link) on tinted input_bg >= 3.0:1 (WCAG 1.4.11).
+                    let cr_focus = contrast_ratio(c.accent_link, c.input_bg);
+                    assert!(
+                        cr_focus >= 3.0,
+                        "{}/{seed_name}/{mode:?}: focus (#{:06X}) on input_bg (#{:06X}) = {cr_focus:.2}:1 (< 3.0)",
+                        meta.key, c.accent_link, c.input_bg
+                    );
+
+                    // Primary button fg on accent & accent_hover >= 4.5:1.
+                    let cr_btn = contrast_ratio(c.accent_fg, c.accent);
+                    assert!(
+                        cr_btn >= 4.5,
+                        "{}/{seed_name}/{mode:?}: accent_fg (#{:06X}) on accent (#{:06X}) = {cr_btn:.2}:1 (< 4.5)",
+                        meta.key, c.accent_fg, c.accent
+                    );
+                    let cr_btn_hover = contrast_ratio(c.accent_fg, c.accent_hover);
+                    assert!(
+                        cr_btn_hover >= 4.5,
+                        "{}/{seed_name}/{mode:?}: accent_fg (#{:06X}) on accent_hover (#{:06X}) = {cr_btn_hover:.2}:1 (< 4.5)",
+                        meta.key, c.accent_fg, c.accent_hover
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chameleon_global_getters_respect_mode_and_protect_canvas() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_theme(ThemeId::AppleGlass);
+        set_adaptive_chrome_mode(AdaptiveChromeMode::Vivid);
+        assert!(!set_ambient_target(Some(0xD97757), true));
+        assert!(!ambient_is_animating());
+        assert_eq!(current_ambient_seed(), Some(0xD97757));
+        assert!(ambient_accent_glow(0x40).a > 0.0);
+
+        let dark_pal = palette_for(ThemeId::AppleGlass);
+        assert_eq!(bg_canvas(), rgb(dark_pal.editor_bg));
+        assert_ne!(bg_rail(), rgb(dark_pal.chrome_bg));
+        assert_ne!(accent(), rgb(dark_pal.accent));
+
+        // Switching themes invalidates cached chrome immediately.
+        set_theme(ThemeId::AppleLight);
+        let light_pal = palette_for(ThemeId::AppleLight);
+        assert_eq!(bg_canvas(), rgb(light_pal.editor_bg));
+        assert_ne!(bg_rail(), rgb(light_pal.chrome_bg));
+
+        // Off mode returns exact byte-identical base palette colors.
+        set_adaptive_chrome_mode(AdaptiveChromeMode::Off);
+        assert_eq!(current_ambient_seed(), None);
+        assert_eq!(ambient_accent_glow(0x40), rgba(0));
+        assert_eq!(bg_rail(), rgb(light_pal.chrome_bg));
+        assert_eq!(bg_surface(), rgb(light_pal.surface));
+        assert_eq!(bg_elevated(), rgb(light_pal.elevated));
+        assert_eq!(bg_input(), rgb(light_pal.input_bg));
+        assert_eq!(bg_list_active(), rgb(light_pal.list_active));
+        assert_eq!(accent(), rgb(light_pal.accent));
+        assert_eq!(accent_link(), rgb(light_pal.accent_link));
+
+        // Cleanly restore default global state for sibling tests.
+        set_ambient_target(None, true);
+        set_adaptive_chrome_mode(AdaptiveChromeMode::Subtle);
         set_theme(ThemeId::AppleGlass);
     }
 }

@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::*, px, Animation, AnimationExt, AnyElement, App, MouseButton, Pixels, Point,
-    SharedString, Size, Window,
+    div, prelude::*, px, rgb, Animation, AnimationExt, AnyElement, App, MouseButton, Pixels,
+    Point, SharedString, Size, Window,
 };
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,6 +10,14 @@ use crate::theme;
 use crate::views::tooltip;
 
 #[derive(Clone)]
+pub struct SwatchOption {
+    pub label: String,
+    pub color: Option<u32>,
+    pub active: bool,
+    pub on_select: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+#[derive(Clone)]
 pub enum ContextEntry {
     Item {
         icon: &'static str,
@@ -17,6 +25,10 @@ pub enum ContextEntry {
         shortcut: Option<&'static str>,
         danger: bool,
         on_select: Rc<dyn Fn(&mut Window, &mut App)>,
+    },
+    SwatchRow {
+        label: String,
+        swatches: Vec<SwatchOption>,
     },
     Divider,
 }
@@ -109,6 +121,7 @@ pub fn render_context_menu(
         .iter()
         .map(|it| match it {
             ContextEntry::Item { .. } => theme::sf(28.0),
+            ContextEntry::SwatchRow { .. } => theme::sf(48.0),
             ContextEntry::Divider => theme::sf(9.0),
         })
         .sum::<f32>()
@@ -148,6 +161,90 @@ pub fn render_context_menu(
                 .h(px(1.0))
                 .bg(theme::border_subtle())
                 .into_any_element(),
+            ContextEntry::SwatchRow { label, swatches } => {
+                let lbl = label.clone();
+                let cls_base = on_close.clone();
+                div()
+                    .px(theme::s(8.0))
+                    .py(theme::s(5.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(5.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(10.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::ink_muted())
+                            .child(SharedString::from(lbl)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(6.0))
+                            .children(swatches.iter().enumerate().map(|(sidx, sw)| {
+                                let cb = sw.on_select.clone();
+                                let cls = cls_base.clone();
+                                let active = sw.active;
+                                let tip = sw.label.clone();
+                                let dot = match sw.color {
+                                    Some(hex) => div()
+                                        .w(theme::s(14.0))
+                                        .h(theme::s(14.0))
+                                        .rounded_full()
+                                        .bg(rgb(hex))
+                                        .border_1()
+                                        .border_color(if active {
+                                            theme::ink_bright()
+                                        } else {
+                                            theme::glass_rim()
+                                        }),
+                                    None => div()
+                                        .w(theme::s(14.0))
+                                        .h(theme::s(14.0))
+                                        .rounded_full()
+                                        .bg(theme::bg_elevated())
+                                        .border_1()
+                                        .border_color(if active {
+                                            theme::accent_link()
+                                        } else {
+                                            theme::border_widget()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(theme::st(8.5))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(theme::ink_secondary())
+                                        .child("A"),
+                                };
+                                div()
+                                    .id(SharedString::from(format!("ctx-sw-{seq}-{idx}-{sidx}")))
+                                    .w(theme::s(20.0))
+                                    .h(theme::s(20.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(active, |el| {
+                                        el.bg(theme::bg_list_active())
+                                            .border_1()
+                                            .border_color(theme::accent())
+                                    })
+                                    .when(!active, |el| el.hover(|s| s.bg(theme::bg_elevated())))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip(tip, None))
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        cls(w, cx);
+                                        cb(w, cx);
+                                    })
+                                    .child(dot)
+                            })),
+                    )
+                    .into_any_element()
+            }
             ContextEntry::Item {
                 icon,
                 label,

@@ -190,6 +190,10 @@ pub struct DesktopSettings {
     pub arcade_theme: String,
     #[serde(default)]
     pub reduced_motion: bool,
+    #[serde(default = "default_adaptive_chrome")]
+    pub adaptive_chrome: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub server_accents: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pane_settings: HashMap<String, PaneSettingsOverride>,
 }
@@ -300,6 +304,9 @@ fn default_arcade_lang() -> String {
 fn default_arcade_theme() -> String {
     "ronin-ink".to_string()
 }
+fn default_adaptive_chrome() -> String {
+    "subtle".to_string()
+}
 fn default_download_dir() -> String {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -364,6 +371,8 @@ impl Default for DesktopSettings {
             arcade_lang: default_arcade_lang(),
             arcade_theme: default_arcade_theme(),
             reduced_motion: false,
+            adaptive_chrome: default_adaptive_chrome(),
+            server_accents: HashMap::new(),
             pane_settings: HashMap::new(),
         }
     }
@@ -372,6 +381,9 @@ impl Default for DesktopSettings {
 impl DesktopSettings {
     pub fn clamp(&mut self) {
         self.theme = crate::theme::normalize_theme_pref(&self.theme).to_string();
+        self.adaptive_chrome = crate::theme::AdaptiveChromeMode::from_key(&self.adaptive_chrome)
+            .key()
+            .to_string();
         self.ui_scale = self
             .ui_scale
             .clamp(crate::theme::MIN_UI_SCALE, crate::theme::MAX_UI_SCALE);
@@ -498,6 +510,17 @@ impl DesktopSettings {
             ov.clamp();
             !ov.is_empty()
         });
+        let mut clean_accents = HashMap::new();
+        for (host, val) in std::mem::take(&mut self.server_accents) {
+            let host = host.trim();
+            if host.is_empty() {
+                continue;
+            }
+            if let Some(norm) = crate::theme::normalize_accent_pref(&val) {
+                clean_accents.insert(host.to_string(), norm);
+            }
+        }
+        self.server_accents = clean_accents;
     }
 
     pub fn record_recent_dir(&mut self, server_host: &str, dir: &str) -> bool {
@@ -724,5 +747,63 @@ mod tests {
         assert_eq!(ov.predictive_echo, Some(false));
         assert_eq!(ov.copy_on_select, Some(true));
         assert_eq!(ov.tab_size, Some(8));
+    }
+
+    #[test]
+    fn adaptive_chrome_and_server_accents_roundtrip_clamp_and_prune() {
+        let dir = std::env::temp_dir().join(format!("srv-dset-chameleon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("desktop.json");
+
+        let mut s = DesktopSettings::default();
+        assert_eq!(s.adaptive_chrome, "subtle");
+        assert!(s.server_accents.is_empty());
+
+        // Empty server_accents is omitted when serialized.
+        let default_json = serde_json::to_string(&s).expect("serialize default");
+        assert!(!default_json.contains("server_accents"));
+
+        s.adaptive_chrome = "VIVID".into();
+        s.clamp();
+        assert_eq!(s.adaptive_chrome, "vivid");
+
+        s.adaptive_chrome = "disabled".into();
+        s.clamp();
+        assert_eq!(s.adaptive_chrome, "off");
+
+        s.adaptive_chrome = "bogus".into();
+        s.clamp();
+        assert_eq!(s.adaptive_chrome, "subtle");
+
+        s.adaptive_chrome = "rich".into();
+        s.server_accents.insert("prod.example.com".into(), "CRIMSON".into());
+        s.server_accents.insert("  staging.local ".into(), "#a1b2c3".into());
+        s.server_accents.insert("dev".into(), "0x0a84ff".into());
+        s.server_accents.insert("raw".into(), "ff00aa".into());
+        s.server_accents.insert("".into(), "crimson".into());
+        s.server_accents.insert("   ".into(), "azure".into());
+        s.server_accents.insert("bad".into(), "not-a-color".into());
+        s.server_accents.insert("short".into(), "#fff".into());
+        s.clamp();
+
+        assert_eq!(s.adaptive_chrome, "vivid");
+        assert_eq!(s.server_accents.len(), 4);
+        assert_eq!(s.server_accents.get("prod.example.com").map(String::as_str), Some("crimson"));
+        assert_eq!(s.server_accents.get("staging.local").map(String::as_str), Some("#A1B2C3"));
+        assert_eq!(s.server_accents.get("dev").map(String::as_str), Some("#0A84FF"));
+        assert_eq!(s.server_accents.get("raw").map(String::as_str), Some("#FF00AA"));
+
+        save_atomic(&path, &s).expect("save");
+        let loaded = load_or_default(&path);
+        assert_eq!(loaded.adaptive_chrome, "vivid");
+        assert_eq!(loaded.server_accents, s.server_accents);
+
+        // Legacy JSON missing new fields migrates cleanly to defaults.
+        fs::write(&path, r#"{"theme":"apple-glass"}"#).unwrap();
+        let legacy = load_or_default(&path);
+        assert_eq!(legacy.adaptive_chrome, "subtle");
+        assert!(legacy.server_accents.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

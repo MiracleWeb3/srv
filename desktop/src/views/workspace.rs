@@ -34,7 +34,7 @@ use crate::views::access::{
 };
 use crate::views::arcade_view::ArcadeView;
 use crate::views::browser_window::BrowserWindow;
-use crate::views::context_menu::{self, ContextEntry, ContextMenuState};
+use crate::views::context_menu::{self, ContextEntry, ContextMenuState, SwatchOption};
 use crate::views::drag::{
     DragBlock, DragFile, DragGhost, DragSession, DragSidebar, DragSplitter, DragTab, EmptyDrag,
 };
@@ -1601,6 +1601,9 @@ pub struct Workspace {
     arcade_view: Option<Entity<ArcadeView>>,
     root_focus: FocusHandle,
     last_menu_fullscreen: bool,
+    last_ambient_seed: Option<Option<u32>>,
+    ambient_animating: bool,
+    ambient_debounce_seq: u64,
     _appearance_sub: Subscription,
     _activation_sub: Subscription,
     _focus_lost_sub: Subscription,
@@ -1983,6 +1986,9 @@ impl Workspace {
             arcade_view: None,
             root_focus,
             last_menu_fullscreen,
+            last_ambient_seed: None,
+            ambient_animating: false,
+            ambient_debounce_seq: 0,
             _appearance_sub,
             _activation_sub,
             _focus_lost_sub,
@@ -2135,9 +2141,10 @@ impl Workspace {
         let initial_title = self.settings_tab.normalized().label().to_string();
         cx.spawn(async move |this, cx| {
             let _ = cx.update(|cx| {
-                let w = theme::sf(760.0).clamp(680.0, 920.0).round();
-                let h = theme::sf(580.0).clamp(500.0, 720.0).round();
+                let w = theme::sf(760.0).clamp(680.0, 1200.0).round();
+                let h = theme::sf(580.0).clamp(500.0, 900.0).round();
                 let win_size = size(px(w), px(h));
+                let min_size = size(px(640.0), px(460.0));
                 let bounds = Bounds::centered(None, win_size, cx);
                 let opened = cx.open_window(
                     WindowOptions {
@@ -2146,8 +2153,8 @@ impl Workspace {
                         window_background: theme::preferred_window_background(),
                         kind: gpui::WindowKind::Floating,
                         is_minimizable: false,
-                        is_resizable: false,
-                        window_min_size: Some(win_size),
+                        is_resizable: true,
+                        window_min_size: Some(min_size),
                         app_id: Some("srv-desktop".into()),
                         focus: true,
                         show: true,
@@ -4293,7 +4300,7 @@ impl Workspace {
             }
             let w_q = ws.clone();
             items.push(ContextEntry::item(
-                icons::LAYOUT_PANEL,
+                icons::SPLIT_GRID,
                 "Arrange 2×2 Grid (up to 4 Panes)",
                 None,
                 move |_, cx| {
@@ -4603,7 +4610,7 @@ impl Workspace {
             ));
             let w_q = ws.clone();
             items.push(ContextEntry::item(
-                icons::LAYOUT_PANEL,
+                icons::SPLIT_GRID,
                 "Arrange 2×2 Grid",
                 None,
                 move |_, cx| {
@@ -5357,18 +5364,153 @@ impl Workspace {
         cx.notify();
     }
 
+    fn resolve_ambient_seed(&self, cx: &App) -> Option<u32> {
+        match self.view_mode {
+            ViewMode::Access => return Some(0xFF9F0A),
+            ViewMode::Arcade => return Some(0xBF5AF2),
+            ViewMode::Settings => return None,
+            ViewMode::Terminal => {}
+        }
+        let target_host = self
+            .active_tab()
+            .map(|t| t.server_host.clone())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| self.active_server.clone());
+        if !target_host.is_empty() {
+            if let Some(hex) = self
+                .settings
+                .server_accents
+                .get(&target_host)
+                .and_then(|v| theme::parse_accent_color(v))
+                .or_else(|| {
+                    self.config
+                        .server_by_host(&target_host)
+                        .and_then(|s| theme::parse_accent_color(&s.color))
+                })
+            {
+                return Some(hex);
+            }
+        }
+        if let Some(tab) = self.active_tab() {
+            if let Some(pane) = tab.terminal_pane() {
+                let agent = pane.read(cx).session.agent.as_str();
+                return theme::agent_ambient_seed(agent);
+            }
+        }
+        None
+    }
+
+    fn apply_ambient_seed(
+        &mut self,
+        seed: Option<u32>,
+        instant: bool,
+        from_render: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let animating = theme::set_ambient_target(seed, instant);
+        if !from_render {
+            cx.refresh_windows();
+        }
+        if animating && !self.ambient_animating {
+            self.ambient_animating = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |ws, cx| {
+                            let still = theme::tick_ambient_chrome();
+                            cx.refresh_windows();
+                            if !still {
+                                ws.ambient_animating = false;
+                            }
+                            still
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn sync_ambient_chrome(
+        &mut self,
+        instant: bool,
+        debounced: bool,
+        from_render: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let seed = self.resolve_ambient_seed(cx);
+        if !instant && self.last_ambient_seed == Some(seed) {
+            return;
+        }
+        self.last_ambient_seed = Some(seed);
+        self.ambient_debounce_seq = self.ambient_debounce_seq.wrapping_add(1);
+        let seq = self.ambient_debounce_seq;
+        if debounced && !instant && !self.settings.reduced_motion && !theme::reduced_motion() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(70))
+                    .await;
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.ambient_debounce_seq == seq {
+                        ws.apply_ambient_seed(seed, false, false, cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.apply_ambient_seed(seed, instant, from_render, cx);
+        }
+    }
+
+    fn set_server_accent(&mut self, host: String, color_key: Option<String>, cx: &mut Context<Self>) {
+        match color_key {
+            Some(ref key) => {
+                if let Some(norm) = theme::normalize_accent_pref(key) {
+                    self.settings.server_accents.insert(host.clone(), norm);
+                    let label = theme::SERVER_ACCENT_PRESETS
+                        .iter()
+                        .find(|p| p.key == key.as_str())
+                        .map(|p| p.label)
+                        .unwrap_or(key.as_str());
+                    self.show_toast(format!("{host}: accent set to {label}"), false, cx);
+                }
+            }
+            None => {
+                self.settings.server_accents.remove(&host);
+                self.show_toast(format!("{host}: accent reset to Auto"), false, cx);
+            }
+        }
+        self.persist_layout();
+        self.last_ambient_seed = None;
+        self.sync_ambient_chrome(false, false, false, cx);
+        cx.notify();
+    }
+
     fn save_and_apply_settings(&mut self, cx: &mut Context<Self>) {
         let prev_theme = theme::current_theme();
         let prev_scale = theme::ui_scale();
         let prev_reduced = theme::reduced_motion();
+        let prev_adaptive = theme::adaptive_chrome_mode();
         self.settings.clamp();
         theme::apply_settings(&self.settings);
         let theme_changed = theme::current_theme() != prev_theme;
+        let adaptive_changed = theme::adaptive_chrome_mode() != prev_adaptive;
         let global_visual_changed = theme_changed
+            || adaptive_changed
             || (theme::ui_scale() - prev_scale).abs() > 0.001
             || theme::reduced_motion() != prev_reduced;
         if theme_changed {
             self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
+        }
+        if theme_changed || adaptive_changed {
+            self.last_ambient_seed = None;
+            self.sync_ambient_chrome(false, false, false, cx);
         }
         // Persist settings asynchronously so every toggle/stepper click stays 0ms-latency on the UI thread.
         let path = self.settings_path.clone();
@@ -5508,6 +5650,9 @@ impl Workspace {
                     self.settings_tab_anim_seq = self.settings_tab_anim_seq.wrapping_add(1);
                     self.view_anim_seq = self.view_anim_seq.wrapping_add(1);
                 }
+            }
+            SettingsAction::SetAdaptiveChrome(mode) => {
+                self.settings.adaptive_chrome = mode;
             }
             SettingsAction::UiScaleDelta(d) => self.settings.ui_scale += d,
             SettingsAction::UiScaleReset => self.settings.ui_scale = theme::DEFAULT_UI_SCALE,
@@ -7545,6 +7690,7 @@ impl Workspace {
             delta,
         ) {
             self.activate_tab_in_group(slot, idx, Some(window), cx);
+            self.sync_ambient_chrome(false, true, false, cx);
         }
     }
 
@@ -7553,6 +7699,7 @@ impl Workspace {
         let single_slot = self.visible_single_slot();
         if let Some((slot, idx)) = nth_tab_slot(lengths, self.split_open, single_slot, target_idx) {
             self.activate_tab_in_group(slot, idx, Some(window), cx);
+            self.sync_ambient_chrome(false, true, false, cx);
         }
     }
 
@@ -9292,6 +9439,40 @@ impl Workspace {
         let w3 = ws.clone();
         let h4 = host.clone();
         let w4 = ws.clone();
+        let cur_accent_hex = self
+            .settings
+            .server_accents
+            .get(&host)
+            .and_then(|v| theme::parse_accent_color(v));
+        let mut swatches: Vec<SwatchOption> = Vec::with_capacity(theme::SERVER_ACCENT_PRESETS.len() + 1);
+        {
+            let w_auto = ws.clone();
+            let h_auto = host.clone();
+            swatches.push(SwatchOption {
+                label: "Auto (match active agent)".to_string(),
+                color: None,
+                active: cur_accent_hex.is_none(),
+                on_select: std::rc::Rc::new(move |_, cx| {
+                    w_auto.update(cx, |ws, cx| ws.set_server_accent(h_auto.clone(), None, cx));
+                }),
+            });
+        }
+        for preset in theme::SERVER_ACCENT_PRESETS {
+            let w_p = ws.clone();
+            let h_p = host.clone();
+            let k_p = preset.key.to_string();
+            swatches.push(SwatchOption {
+                label: preset.label.to_string(),
+                color: Some(preset.hex),
+                active: cur_accent_hex == Some(preset.hex),
+                on_select: std::rc::Rc::new(move |_, cx| {
+                    w_p.update(cx, |ws, cx| {
+                        ws.set_server_accent(h_p.clone(), Some(k_p.clone()), cx)
+                    });
+                }),
+            });
+        }
+
         let h5 = host;
         let w5 = ws;
 
@@ -9324,6 +9505,11 @@ impl Workspace {
                     ws.load_tree_root(&h4, &dir, cx);
                 });
             }),
+            ContextEntry::Divider,
+            ContextEntry::SwatchRow {
+                label: "Server Accent Color".to_string(),
+                swatches,
+            },
             ContextEntry::Divider,
             ContextEntry::danger(icons::TRASH, "Remove Server", None, move |_, cx| {
                 w5.update(cx, |ws, cx| {
@@ -9470,7 +9656,7 @@ impl Workspace {
                     ));
                     let w_q = ws.clone();
                     items.push(ContextEntry::item(
-                        icons::LAYOUT_PANEL,
+                        icons::SPLIT_GRID,
                         "Arrange 2×2 Grid",
                         None,
                         move |_, cx| {
@@ -9623,7 +9809,7 @@ impl Workspace {
                     ));
                     let w_q = ws.clone();
                     items.push(ContextEntry::item(
-                        icons::LAYOUT_PANEL,
+                        icons::SPLIT_GRID,
                         "Arrange 2×2 Grid",
                         None,
                         move |_, cx| {
@@ -10045,7 +10231,7 @@ impl Workspace {
                 ));
                 let w_q = ws.clone();
                 items.push(ContextEntry::item(
-                    icons::LAYOUT_PANEL,
+                    icons::SPLIT_GRID,
                     "Arrange 2×2 Grid",
                     None,
                     move |_, cx| {
@@ -12371,15 +12557,80 @@ impl Workspace {
         let center_el: AnyElement = if let Some(slot) = unified_slot {
             let tab_elements = self.render_group_tab_items(slot, true, cx);
             div()
-                .id(SharedString::from(format!("unified-tabs-scroll-{slot}")))
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .flex()
                 .items_center()
                 .gap(theme::s(4.0))
-                .overflow_x_scroll()
-                .children(tab_elements)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("unified-tabs-scroll-{slot}")))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(4.0))
+                        .overflow_x_scroll()
+                        .children(tab_elements)
+                        // Remaining empty bar space: drag window on macOS + drop target for tabs/sessions
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("tab-trail-{slot}")))
+                                .flex_1()
+                                .min_w(theme::s(20.0))
+                                .h_full()
+                                .when(cfg!(target_os = "macos"), |el| {
+                                    el.window_control_area(WindowControlArea::Drag)
+                                        .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                            if ev.click_count == 2 {
+                                                window.titlebar_double_click();
+                                            }
+                                        })
+                                })
+                                .drag_over::<DragTab>(|s, _, _, _| s.bg(theme::bg_elevated()))
+                                .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
+                                    cx.stop_propagation();
+                                    ws.split_drag_active = false;
+                                    ws.move_tab(dragged.from_group, dragged.tab_idx, slot, None, w, cx);
+                                }))
+                                .drag_over::<DragSession>(|s, _, _, _| s.bg(theme::bg_elevated()))
+                                .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
+                                    cx.stop_propagation();
+                                    ws.split_drag_active = false;
+                                    if let Some(sess) = ws
+                                        .sessions_by_server
+                                        .get(&dragged.server_host)
+                                        .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
+                                        .cloned()
+                                    {
+                                        ws.open_session_tab_into_slot(
+                                            &dragged.server_host,
+                                            sess,
+                                            slot,
+                                            cx,
+                                        );
+                                        if let Some(tab) = ws.groups[slot].active_tab() {
+                                            tab.focus(w, cx);
+                                        }
+                                    }
+                                }))
+                                .drag_over::<DragFile>(|s, _, _, _| s.bg(theme::bg_elevated()))
+                                .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                                    cx.stop_propagation();
+                                    ws.split_drag_active = false;
+                                    ws.open_file_into_slot(
+                                        &dragged.server_host,
+                                        dragged.path.clone(),
+                                        slot,
+                                        Some(w),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
                 .when(!self.config.servers.is_empty() && !server_offline, |row| {
                     row.child(
                         div()
@@ -12405,61 +12656,6 @@ impl Workspace {
                             .child(icons::icon(icons::ADD, 13.5, theme::ink_secondary())),
                     )
                 })
-                // Remaining empty bar space: drag window on macOS + drop target for tabs/sessions
-                .child(
-                    div()
-                        .id(SharedString::from(format!("tab-trail-{slot}")))
-                        .flex_1()
-                        .min_w(theme::s(20.0))
-                        .h_full()
-                        .when(cfg!(target_os = "macos"), |el| {
-                            el.window_control_area(WindowControlArea::Drag)
-                                .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                                    if ev.click_count == 2 {
-                                        window.titlebar_double_click();
-                                    }
-                                })
-                        })
-                        .drag_over::<DragTab>(|s, _, _, _| s.bg(theme::bg_elevated()))
-                        .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
-                            cx.stop_propagation();
-                            ws.split_drag_active = false;
-                            ws.move_tab(dragged.from_group, dragged.tab_idx, slot, None, w, cx);
-                        }))
-                        .drag_over::<DragSession>(|s, _, _, _| s.bg(theme::bg_elevated()))
-                        .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
-                            cx.stop_propagation();
-                            ws.split_drag_active = false;
-                            if let Some(sess) = ws
-                                .sessions_by_server
-                                .get(&dragged.server_host)
-                                .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
-                                .cloned()
-                            {
-                                ws.open_session_tab_into_slot(
-                                    &dragged.server_host,
-                                    sess,
-                                    slot,
-                                    cx,
-                                );
-                                if let Some(tab) = ws.groups[slot].active_tab() {
-                                    tab.focus(w, cx);
-                                }
-                            }
-                        }))
-                        .drag_over::<DragFile>(|s, _, _, _| s.bg(theme::bg_elevated()))
-                        .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
-                            cx.stop_propagation();
-                            ws.split_drag_active = false;
-                            ws.open_file_into_slot(
-                                &dragged.server_host,
-                                dragged.path.clone(),
-                                slot,
-                                Some(w),
-                                cx,
-                            );
-                        })),
-                )
                 .into_any_element()
         } else {
             div()
@@ -12497,7 +12693,8 @@ impl Workspace {
             .child(
                 div()
                     .flex_shrink_0()
-                    .when(leading_min_w > 0.0, |el| el.min_w(px(leading_min_w)))
+                    .when(leading_min_w > 0.0, |el| el.min_w(px(leading_min_w.min(theme::sf(260.0)))))
+                    .max_w(theme::s(280.0))
                     .flex()
                     .items_center()
                     .gap(theme::s(6.0))
@@ -12525,6 +12722,8 @@ impl Workspace {
                     .child(
                         div()
                             .id("tb-node-title")
+                            .min_w_0()
+                            .overflow_hidden()
                             .px(theme::s(6.0))
                             .py(theme::s(4.0))
                             .rounded(theme::s(7.0))
@@ -12553,7 +12752,9 @@ impl Workspace {
                             })
                             .child(
                                 div()
-                                    .whitespace_nowrap()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(theme::st(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::ink_bright())
@@ -12915,6 +13116,7 @@ impl Workspace {
                 .h(theme::s(30.0))
                 .px(theme::s(10.0))
                 .rounded(theme::s(8.0))
+                .overflow_hidden()
                 .when(active, |el| el.bg(theme::bg_list_active()))
                 .when(!active, |el| el.hover(|s| s.bg(theme::bg_elevated())))
                 .active(|s| s.opacity(0.78))
@@ -12929,14 +13131,18 @@ impl Workspace {
                 })
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(theme::s(9.0))
-                        .min_w_0()
                         .child(icons::icon(icon_path, 14.5, theme::accent_link()))
                         .child(
                             div()
-                                .whitespace_nowrap()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(theme::st(13.0))
                                 .font_weight(if active {
                                     gpui::FontWeight::SEMIBOLD
@@ -12954,6 +13160,8 @@ impl Workspace {
                 .when_some(badge, |el, n| {
                     el.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_size(theme::st(11.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::ink_muted())
@@ -13027,6 +13235,7 @@ impl Workspace {
                     .h(theme::s(30.0))
                     .px(theme::s(10.0))
                     .rounded(theme::s(8.0))
+                    .overflow_hidden()
                     .when(in_settings, |el| el.bg(theme::bg_list_active()))
                     .when(!in_settings, |el| el.hover(|s| s.bg(theme::bg_elevated())))
                     .active(|s| s.opacity(0.78))
@@ -13042,10 +13251,12 @@ impl Workspace {
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(theme::s(9.0))
-                            .min_w_0()
                             .child(icons::icon(
                                 icons::SETTINGS_GEAR,
                                 14.0,
@@ -13057,7 +13268,9 @@ impl Workspace {
                             ))
                             .child(
                                 div()
-                                    .whitespace_nowrap()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(theme::st(13.0))
                                     .font_weight(if in_settings {
                                         gpui::FontWeight::SEMIBOLD
@@ -13074,6 +13287,7 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .whitespace_nowrap()
                             .font_family(theme::mono_font_family())
                             .text_size(theme::st(10.5))
@@ -13195,11 +13409,14 @@ impl Workspace {
         let mut chip = div()
             .id(SharedString::from(format!("tab-{slot}-{idx}")))
             .relative()
-            .flex_shrink_0();
+            .flex_shrink_0()
+            .max_w(theme::s(if in_split_capsule { 160.0 } else { 232.0 }))
+            .overflow_hidden();
 
         if unified_pill {
             chip = chip
-                .h(theme::s(28.0))
+                .when(in_split_capsule, |el| el.h_full())
+                .when(!in_split_capsule, |el| el.h(theme::s(28.0)))
                 .px(theme::s(if in_split_capsule { 8.0 } else { 10.0 }))
                 .when(!in_split_capsule, |el| el.rounded(theme::s(8.0)))
                 .when(is_active, |el| {
@@ -13343,7 +13560,9 @@ impl Workspace {
         ))
         .child(
             div()
-                .whitespace_nowrap()
+                .flex_1()
+                .min_w_0()
+                .truncate()
                 .text_size(theme::st(12.0))
                 .font_weight(if is_active && unified_pill {
                     gpui::FontWeight::MEDIUM
@@ -13369,6 +13588,7 @@ impl Workspace {
         })
         .child(
             div()
+                .flex_shrink_0()
                 .ml(theme::s(1.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -13514,7 +13734,6 @@ impl Workspace {
             .flex()
             .flex_col()
             .items_center()
-            .justify_center()
             .p(theme::s(12.0))
             .drag_over::<DragTab>(|s, _, _, _| s.border_2().border_color(theme::accent()))
             .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
@@ -13842,7 +14061,10 @@ impl Workspace {
                                 div()
                                     .id("split-picker-new")
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .h(theme::s(28.0))
+                                    .px(theme::s(6.0))
                                     .rounded(theme::s(6.0))
                                     .bg(theme::btn_primary_bg())
                                     .hover(|s| s.bg(theme::btn_primary_hover()))
@@ -13852,6 +14074,7 @@ impl Workspace {
                                     .items_center()
                                     .justify_center()
                                     .gap(theme::s(6.0))
+                                    .whitespace_nowrap()
                                     .text_size(theme::st(11.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::btn_primary_fg())
@@ -13869,7 +14092,10 @@ impl Workspace {
                                 div()
                                     .id("split-picker-browse-files")
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .h(theme::s(28.0))
+                                    .px(theme::s(6.0))
                                     .rounded(theme::s(6.0))
                                     .bg(theme::bg_surface())
                                     .border_1()
@@ -13884,6 +14110,7 @@ impl Workspace {
                                     .items_center()
                                     .justify_center()
                                     .gap(theme::s(6.0))
+                                    .whitespace_nowrap()
                                     .text_size(theme::st(11.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::ink_primary())
@@ -13933,6 +14160,8 @@ impl Workspace {
                 let mut z = div()
                     .id(SharedString::from(format!("chrome-drop-{slot}-{tag}")))
                     .absolute()
+                    .overflow_hidden()
+                    .p(theme::s(2.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -14008,6 +14237,8 @@ impl Workspace {
                     }))
                     .child(
                         div()
+                            .max_w_full()
+                            .overflow_hidden()
                             .px(theme::s(10.0))
                             .py(theme::s(5.0))
                             .rounded(theme::s(8.0))
@@ -14020,7 +14251,8 @@ impl Workspace {
                             .child(icons::icon(icons::ADD, 13.0, theme::accent_link()))
                             .child(
                                 div()
-                                    .whitespace_nowrap()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(theme::st(11.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::ink_bright())
@@ -14056,36 +14288,43 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let can_grow = leaf_count < MAX_SPLIT_PANES;
+        let compact = leaf_count >= 3;
         let zones: [(&str, &str, SplitSide, SplitOrientation, bool); 5] = [
             (
                 "left",
-                if can_grow { "Left" } else { "Move Left" },
+                if compact { "←" } else if can_grow { "Left" } else { "Move L" },
                 SplitSide::First,
                 SplitOrientation::Horizontal,
                 false,
             ),
             (
                 "right",
-                if can_grow { "Right" } else { "Move Right" },
+                if compact { "→" } else if can_grow { "Right" } else { "Move R" },
                 SplitSide::Second,
                 SplitOrientation::Horizontal,
                 false,
             ),
             (
                 "top",
-                if can_grow { "Top" } else { "Move Top" },
+                if compact { "↑" } else if can_grow { "Top" } else { "Move T" },
                 SplitSide::First,
                 SplitOrientation::Vertical,
                 false,
             ),
             (
                 "bottom",
-                if can_grow { "Bottom" } else { "Move Bottom" },
+                if compact { "↓" } else if can_grow { "Bottom" } else { "Move B" },
                 SplitSide::Second,
                 SplitOrientation::Vertical,
                 false,
             ),
-            ("center", "Swap / Replace", SplitSide::Second, SplitOrientation::Horizontal, true),
+            (
+                "center",
+                if compact { "Swap" } else { "Swap / Replace" },
+                SplitSide::Second,
+                SplitOrientation::Horizontal,
+                true,
+            ),
         ];
         zones
             .into_iter()
@@ -14093,6 +14332,8 @@ impl Workspace {
                 let mut z = div()
                     .id(SharedString::from(format!("pane-drop-{slot}-{tab_id}-{tag}")))
                     .absolute()
+                    .overflow_hidden()
+                    .p(theme::s(2.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -14178,17 +14419,23 @@ impl Workspace {
                     }))
                     .child(
                         div()
+                            .max_w_full()
+                            .overflow_hidden()
                             .px(theme::s(7.0))
                             .py(theme::s(3.0))
                             .rounded(theme::s(6.0))
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::accent())
-                            .text_size(theme::st(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::ink_bright())
-                            .whitespace_nowrap()
-                            .child(label),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(theme::st(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink_bright())
+                                    .child(label),
+                            ),
                     );
                 z = match tag {
                     "left" => z.top_0().bottom_0().left_0().w(relative(0.24)),
@@ -14369,6 +14616,7 @@ impl Workspace {
 
         div()
             .id(SharedString::from(format!("sp-hdr-{slot}-{tab_id}")))
+            .relative()
             .h(theme::s(25.0))
             .px(theme::s(6.0))
             .flex_shrink_0()
@@ -14379,6 +14627,17 @@ impl Workspace {
             })
             .border_b_1()
             .border_color(theme::border_subtle())
+            .when(is_focused, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(theme::accent()),
+                )
+            })
             .flex()
             .items_center()
             .justify_between()
@@ -14438,9 +14697,9 @@ impl Workspace {
                     .child(icons::icon(pane_icon, 11.5, icon_color))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .truncate()
                             .text_size(theme::st(11.0))
                             .font_weight(if is_focused {
                                 gpui::FontWeight::SEMIBOLD
@@ -14464,6 +14723,7 @@ impl Workspace {
                     .gap(theme::s(2.0))
                     .child(
                         div()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .rounded(theme::s(5.0))
@@ -14509,6 +14769,7 @@ impl Workspace {
                                     .id(SharedString::from(format!("sp-fval-{slot}-{tab_id}")))
                                     .h(theme::s(18.0))
                                     .px(theme::s(4.0))
+                                    .whitespace_nowrap()
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -14663,6 +14924,7 @@ impl Workspace {
                 let bc = self.render_tab_breadcrumbs(
                     &group.tabs[tab_idx],
                     &format!("{slot}-t{tab_id}"),
+                    true,
                     cx,
                 );
                 let pane_el = group.tabs[tab_idx].into_pane_element();
@@ -14997,7 +15259,7 @@ impl Workspace {
             let scope = format!("{slot}-s");
             group
                 .active_tab()
-                .and_then(|t| self.render_tab_breadcrumbs(t, &scope, cx))
+                .and_then(|t| self.render_tab_breadcrumbs(t, &scope, show_both, cx))
         } else {
             None
         };
@@ -15018,16 +15280,112 @@ impl Workspace {
             .overflow_hidden()
             .child(
                 div()
-                    .id(SharedString::from(format!("main-tabs-scroll-{slot}")))
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
                     .items_center()
-                    .overflow_x_scroll()
-                    // Draggable Tabs & Chrome Split View capsules belonging to this group
-                    .children(tab_elements)
-                    // Inline `+` right next to the last tab to start a new session without crossing the screen
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("main-tabs-scroll-{slot}")))
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .overflow_x_scroll()
+                            // Draggable Tabs & Chrome Split View capsules belonging to this group
+                            .children(tab_elements)
+                            // Trailing Tab Bar Zone: drag empty bar to swap groups, or drop a tab/session to append
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("tab-trail-{slot}")))
+                                    .flex_1()
+                                    .min_w(theme::s(24.0))
+                                    .h_full()
+                                    .border_b_1()
+                                    .border_color(theme::border_subtle())
+                                    .when(show_both, |el| el.cursor(CursorStyle::OpenHand))
+                                    .on_drag(
+                                        DragBlock {
+                                            from_slot: slot,
+                                            title: format!("{role_label} Group"),
+                                            icon: role_icon,
+                                        },
+                                        move |d, _, _, cx| {
+                                            let lbl = d.title.clone();
+                                            let ic = d.icon;
+                                            cx.new(|_| DragGhost {
+                                                icon: ic,
+                                                label: lbl,
+                                            })
+                                        },
+                                    )
+                                    .drag_over::<DragTab>(|s, _, _, _| {
+                                        s.bg(theme::bg_elevated()).border_color(theme::accent())
+                                    })
+                                    .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
+                                        cx.stop_propagation();
+                                        ws.split_drag_active = false;
+                                        ws.move_tab(
+                                            dragged.from_group,
+                                            dragged.tab_idx,
+                                            slot,
+                                            None,
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                                    .drag_over::<DragSession>(|s, _, _, _| {
+                                        s.bg(theme::bg_elevated()).border_color(theme::accent())
+                                    })
+                                    .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
+                                        cx.stop_propagation();
+                                        ws.split_drag_active = false;
+                                        if let Some(sess) = ws
+                                            .sessions_by_server
+                                            .get(&dragged.server_host)
+                                            .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
+                                            .cloned()
+                                        {
+                                            ws.open_session_tab_into_slot(
+                                                &dragged.server_host,
+                                                sess,
+                                                slot,
+                                                cx,
+                                            );
+                                            if let Some(tab) = ws.groups[slot].active_tab() {
+                                                tab.focus(w, cx);
+                                            }
+                                        }
+                                    }))
+                                    .drag_over::<DragFile>(|s, _, _, _| {
+                                        s.bg(theme::bg_elevated()).border_color(theme::accent())
+                                    })
+                                    .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                                        cx.stop_propagation();
+                                        ws.split_drag_active = false;
+                                        ws.open_file_into_slot(
+                                            &dragged.server_host,
+                                            dragged.path.clone(),
+                                            slot,
+                                            Some(w),
+                                            cx,
+                                        );
+                                    }))
+                                    .drag_over::<DragBlock>(|s, _, _, _| {
+                                        s.bg(theme::bg_list_active()).border_color(theme::accent())
+                                    })
+                                    .on_drop(cx.listener(move |ws, dragged: &DragBlock, _, cx| {
+                                        cx.stop_propagation();
+                                        if dragged.from_slot != slot {
+                                            ws.swap_blocks(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    // Pinned `+` button outside scroll strip so it never scrolls off-screen
                     .when(role == GroupRole::Agent || !show_both, |row| {
                         row.child(
                             div()
@@ -15062,87 +15420,7 @@ impl Workspace {
                                         .child(icons::icon(icons::ADD, 13.5, theme::ink_primary())),
                                 ),
                         )
-                    })
-                    // Trailing Tab Bar Zone: drag empty bar to swap groups, or drop a tab/session to append
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("tab-trail-{slot}")))
-                            .flex_1()
-                            .min_w(theme::s(24.0))
-                            .h_full()
-                            .border_b_1()
-                            .border_color(theme::border_subtle())
-                            .when(show_both, |el| el.cursor(CursorStyle::OpenHand))
-                            .on_drag(
-                                DragBlock {
-                                    from_slot: slot,
-                                    title: format!("{role_label} Group"),
-                                    icon: role_icon,
-                                },
-                                move |d, _, _, cx| {
-                                    let lbl = d.title.clone();
-                                    let ic = d.icon;
-                                    cx.new(|_| DragGhost {
-                                        icon: ic,
-                                        label: lbl,
-                                    })
-                                },
-                            )
-                            .drag_over::<DragTab>(|s, _, _, _| {
-                                s.bg(theme::bg_elevated()).border_color(theme::accent())
-                            })
-                            .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
-                                cx.stop_propagation();
-                                ws.split_drag_active = false;
-                                ws.move_tab(dragged.from_group, dragged.tab_idx, slot, None, w, cx);
-                            }))
-                            .drag_over::<DragSession>(|s, _, _, _| {
-                                s.bg(theme::bg_elevated()).border_color(theme::accent())
-                            })
-                            .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
-                                cx.stop_propagation();
-                                ws.split_drag_active = false;
-                                if let Some(sess) = ws
-                                    .sessions_by_server
-                                    .get(&dragged.server_host)
-                                    .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
-                                    .cloned()
-                                {
-                                    ws.open_session_tab_into_slot(
-                                        &dragged.server_host,
-                                        sess,
-                                        slot,
-                                        cx,
-                                    );
-                                    if let Some(tab) = ws.groups[slot].active_tab() {
-                                        tab.focus(w, cx);
-                                    }
-                                }
-                            }))
-                            .drag_over::<DragFile>(|s, _, _, _| {
-                                s.bg(theme::bg_elevated()).border_color(theme::accent())
-                            })
-                            .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
-                                cx.stop_propagation();
-                                ws.split_drag_active = false;
-                                ws.open_file_into_slot(
-                                    &dragged.server_host,
-                                    dragged.path.clone(),
-                                    slot,
-                                    Some(w),
-                                    cx,
-                                );
-                            }))
-                            .drag_over::<DragBlock>(|s, _, _, _| {
-                                s.bg(theme::bg_list_active()).border_color(theme::accent())
-                            })
-                            .on_drop(cx.listener(move |ws, dragged: &DragBlock, _, cx| {
-                                cx.stop_propagation();
-                                if dragged.from_slot != slot {
-                                    ws.swap_blocks(cx);
-                                }
-                            })),
-                    ),
+                    }),
             )
             // Right: Block Group Actions
             .child(
@@ -15590,6 +15868,7 @@ impl Workspace {
         &self,
         tab: &OpenTab,
         id_scope: &str,
+        in_split: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if let Some(editor) = tab.editor_pane() {
@@ -15639,21 +15918,22 @@ impl Workspace {
                             .items_center()
                             .gap(theme::s(5.0))
                             .overflow_hidden()
-                            .child(icons::icon(icons::SERVER, 12.0, theme::ink_muted()))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_size(theme::st(11.0))
-                                    .text_color(theme::ink_secondary())
-                                    .child(SharedString::from(host)),
-                            )
-                            .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
+                            .when(!in_split, |el| {
+                                el.child(icons::icon(icons::SERVER, 12.0, theme::ink_muted()))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(theme::st(11.0))
+                                            .text_color(theme::ink_secondary())
+                                            .child(SharedString::from(host)),
+                                    )
+                                    .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
+                            })
                             .child(
                                 div()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .truncate()
                                     .font_family(theme::mono_font_family())
                                     .text_size(theme::st(10.5))
                                     .text_color(theme::ink_primary())
@@ -15737,8 +16017,10 @@ impl Workspace {
                                 div()
                                     .id(SharedString::from(format!("ed-follow-agent-{id_scope}")))
                                     .h(theme::s(22.0))
-                                    .px(theme::s(7.0))
+                                    .px(theme::s(if in_split { 5.5 } else { 7.0 }))
                                     .rounded(theme::s(5.0))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .bg(if follow_agent {
                                         theme::bg_list_active()
                                     } else {
@@ -15771,7 +16053,9 @@ impl Workspace {
                                         ws.sync_dir_activity_watch(cx);
                                         cx.notify();
                                     }))
-                                    .child(if follow_agent {
+                                    .child(if in_split {
+                                        if follow_agent { "Auto✓" } else { "Auto" }
+                                    } else if follow_agent {
                                         "Auto-Open Files: ON"
                                     } else {
                                         "Auto-Open Files: OFF"
@@ -15781,8 +16065,10 @@ impl Workspace {
                                 div()
                                     .id(SharedString::from(format!("ed-follow-edits-{id_scope}")))
                                     .h(theme::s(22.0))
-                                    .px(theme::s(7.0))
+                                    .px(theme::s(if in_split { 5.5 } else { 7.0 }))
                                     .rounded(theme::s(5.0))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .bg(if follow {
                                         theme::bg_list_active()
                                     } else {
@@ -15808,7 +16094,9 @@ impl Workspace {
                                         cx.stop_propagation();
                                         ed_follow.update(cx, |e, cx| e.toggle_follow_edits(cx));
                                     })
-                                    .child(if follow {
+                                    .child(if in_split {
+                                        if follow { "Scroll✓" } else { "Scroll" }
+                                    } else if follow {
                                         "Auto-Scroll: ON"
                                     } else {
                                         "Auto-Scroll: OFF"
@@ -15827,7 +16115,7 @@ impl Workspace {
                             })
                             .child(breadcrumb_action(
                                 SharedString::from(format!("bc-ed-open-pc-{id_scope}")),
-                                "Open on PC",
+                                if in_split { "PC" } else { "Open on PC" },
                                 "Download and open this file in your OS default app",
                                 None,
                                 cx.listener(move |ws, _, _, cx| {
@@ -15840,6 +16128,8 @@ impl Workspace {
                                     .h(theme::s(22.0))
                                     .px(theme::s(8.0))
                                     .rounded(theme::s(5.0))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .bg(if saving {
                                         theme::bg_rail()
                                     } else if dirty {
@@ -15886,8 +16176,10 @@ impl Workspace {
                                 div()
                                     .id(SharedString::from(format!("ed-popout-window-{id_scope}")))
                                     .h(theme::s(22.0))
-                                    .px(theme::s(7.0))
+                                    .px(theme::s(if in_split { 6.0 } else { 7.0 }))
                                     .rounded(theme::s(5.0))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .bg(theme::bg_surface())
                                     .border_1()
                                     .border_color(theme::border_subtle())
@@ -15919,7 +16211,7 @@ impl Workspace {
                                         11.0,
                                         theme::accent_link(),
                                     ))
-                                    .child("Window"),
+                                    .when(!in_split, |el| el.child("Window")),
                             ),
                     )
                     .into_any_element(),
@@ -15956,33 +16248,38 @@ impl Workspace {
                         .items_center()
                         .gap(theme::s(4.0))
                         .overflow_hidden()
-                        .child(icons::icon(icons::SERVER, 12.0, theme::ink_muted()))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_size(theme::st(11.0))
-                                .text_color(theme::ink_secondary())
-                                .child(SharedString::from(host)),
-                        )
-                        .when(show_dir, |el| {
-                            el.child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
+                        .when(!in_split, |el| {
+                            el.child(icons::icon(icons::SERVER, 12.0, theme::ink_muted()))
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .font_family(theme::mono_font_family())
-                                        .text_size(theme::st(10.5))
+                                        .text_size(theme::st(11.0))
                                         .text_color(theme::ink_secondary())
-                                        .child(SharedString::from(short_dir)),
+                                        .child(SharedString::from(host)),
                                 )
+                                .when(show_dir, |el| {
+                                    el.child(icons::icon(
+                                        icons::CHEVRON_RIGHT,
+                                        12.0,
+                                        theme::ink_muted(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(10.5))
+                                            .text_color(theme::ink_secondary())
+                                            .child(SharedString::from(short_dir)),
+                                    )
+                                })
+                                .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
                         })
-                        .child(icons::icon(icons::CHEVRON_RIGHT, 12.0, theme::ink_muted()))
                         .child(
                             div()
                                 .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
+                                .truncate()
                                 .text_size(theme::st(11.0))
                                 .text_color(theme::ink_primary())
                                 .child(SharedString::from(title)),
@@ -16020,7 +16317,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap(theme::s(2.0))
-                        .when(show_agent_cmds, |row| {
+                        .when(show_agent_cmds && !in_split, |row| {
                             row.child(breadcrumb_action(
                                 SharedString::from(format!("bc-compact-{id_scope}")),
                                 "/compact",
@@ -16132,19 +16429,26 @@ impl Workspace {
                     .px(theme::s(12.0))
                     .border_b_1()
                     .border_color(theme::border_subtle())
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(theme::s(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .h_full()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
-                            .gap(theme::s(16.0))
+                            .gap(theme::s(12.0))
                             .child(
                                 div()
                                     .relative()
                                     .h_full()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .flex()
                                     .items_center()
                                     .text_size(theme::st(11.0))
@@ -16164,6 +16468,9 @@ impl Workspace {
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(theme::mono_font_family())
                                     .text_size(theme::st(10.0))
                                     .text_color(theme::ink_muted())
@@ -16176,6 +16483,7 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(theme::s(2.0))
@@ -16209,10 +16517,12 @@ impl Workspace {
                     .flex()
                     .items_end()
                     .gap(theme::s(8.0))
-                    .child(div().flex_1().child(self.composer_input.clone()))
+                    .child(div().flex_1().min_w_0().overflow_hidden().child(self.composer_input.clone()))
                     .child(
                         div()
                             .id("comp-send-btn")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .h(theme::s(29.0))
                             .px(theme::s(14.0))
                             .rounded(theme::s(6.0))
@@ -16297,22 +16607,21 @@ impl Workspace {
         let font_label = if editor_pos.is_some() {
             let (sz, custom) = active_pane_font.unwrap_or((self.settings.editor_font_size, false));
             let tag = if custom { " (pane)" } else { "" };
-            format!(
-                "{} {:.1}pt{} · {}",
-                self.settings.editor_font_family, sz, tag, theme_name
-            )
+            format!("{sz:.1}pt{tag} · {theme_name}")
         } else {
             let (sz, custom) = active_pane_font.unwrap_or((self.settings.terminal_font_size, false));
             let tag = if custom { " (pane)" } else { "" };
-            format!(
-                "{} {:.1}pt{} · UI {}% · {}",
-                self.settings.terminal_font_family,
-                sz,
-                tag,
-                (self.settings.ui_scale * 100.0).round() as i32,
-                theme_name
-            )
+            format!("{sz:.1}pt{tag} · {theme_name}")
         };
+        let font_tooltip = format!(
+            "Open Settings & Themes · {} · UI {}%",
+            if editor_pos.is_some() {
+                &self.settings.editor_font_family
+            } else {
+                &self.settings.terminal_font_family
+            },
+            (self.settings.ui_scale * 100.0).round() as i32,
+        );
         let any_running_xfer = self.transfers.iter().any(|t| t.state == TransferState::Running);
         let active_transfer_label = self
             .transfers
@@ -16458,7 +16767,9 @@ impl Workspace {
                                 ))
                                 .child(
                                     div()
-                                        .whitespace_nowrap()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(theme::st(11.0))
                                         .text_color(theme::ink_primary())
                                         .child(SharedString::from(session_status)),
@@ -16484,7 +16795,8 @@ impl Workspace {
             // Right status items
             .child(
                 div()
-                    .flex_shrink_0()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h_full()
                     .pr(theme::s(8.0))
                     .flex()
@@ -16565,6 +16877,8 @@ impl Workspace {
                         let pill = div()
                             .id("sb-xfer-btn")
                             .h_full()
+                            .max_w(theme::s(180.0))
+                            .overflow_hidden()
                             .px(theme::s(8.0))
                             .bg(if self.transfers_open {
                                 theme::bg_list_active()
@@ -16577,10 +16891,6 @@ impl Workspace {
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(10.0))
-                            .text_color(theme::ready())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|ws, _, _, cx| {
@@ -16592,7 +16902,15 @@ impl Workspace {
                                     cx.notify();
                                 }),
                             )
-                            .child(SharedString::from(xfer_txt));
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(10.0))
+                                    .text_color(theme::ready())
+                                    .child(SharedString::from(xfer_txt)),
+                            );
                         if any_running_xfer && !self.settings.reduced_motion && !theme::reduced_motion() {
                             el.child(pill.with_animation(
                                 "xfer-live-pulse",
@@ -16623,17 +16941,15 @@ impl Workspace {
                         div()
                             .id("sb-font-settings-btn")
                             .h_full()
+                            .max_w(theme::s(165.0))
+                            .overflow_hidden()
                             .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
                             .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip("Open Settings & Themes", Some("Ctrl+,")))
+                            .tooltip(tooltip::tip(font_tooltip, Some("Ctrl+,")))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(10.0))
-                            .text_color(theme::ink_secondary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|ws, _, _, cx| {
@@ -16641,7 +16957,15 @@ impl Workspace {
                                     ws.open_settings_window(None, cx);
                                 }),
                             )
-                            .child(SharedString::from(font_label)),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(10.0))
+                                    .text_color(theme::ink_secondary())
+                                    .child(SharedString::from(font_label)),
+                            ),
                     )
                     .child(
                         div()
@@ -16687,6 +17011,7 @@ impl Workspace {
                     .child(
                         div()
                             .id("sb-composer-btn")
+                            .flex_shrink_0()
                             .h_full()
                             .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
@@ -16717,6 +17042,7 @@ impl Workspace {
                     .child(
                         div()
                             .id("sb-shortcuts-btn")
+                            .flex_shrink_0()
                             .h_full()
                             .px(theme::s(7.0))
                             .bg(if self.shortcuts_modal {
@@ -16756,6 +17082,7 @@ impl Workspace {
                     .child(
                         div()
                             .id("sb-bell-btn")
+                            .flex_shrink_0()
                             .h_full()
                             .px(theme::s(7.0))
                             .hover(|s| s.bg(theme::bg_elevated()))
@@ -16810,6 +17137,7 @@ impl Workspace {
                             .when(!self.settings.notify_on_waiting && !self.settings.notify_sound, |el| {
                                 el.child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_size(theme::st(10.5))
                                         .text_color(theme::ink_muted())
                                         .child("OFF"),
@@ -16818,6 +17146,7 @@ impl Workspace {
                             .when(self.settings.notify_on_waiting && !self.settings.notify_sound, |el| {
                                 el.child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_size(theme::st(10.5))
                                         .text_color(theme::ink_muted())
                                         .child("MUTE"),
@@ -16826,6 +17155,7 @@ impl Workspace {
                             .when(waiting_cnt > 0, |el| {
                                 el.child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_size(theme::st(10.5))
                                         .text_color(theme::waiting())
                                         .child(SharedString::from(waiting_cnt.to_string())),
@@ -17673,7 +18003,10 @@ impl Workspace {
         if self.toasts.is_empty() {
             return None;
         }
-        let toast_bottom = if self.transfers_open && !self.transfers.is_empty() {
+        let toast_bottom = if !cfg!(target_os = "macos")
+            && self.transfers_open
+            && !self.transfers.is_empty()
+        {
             let popover_h = (52.0 + self.transfers.len() as f32 * 74.0).min(324.0);
             30.0 + popover_h + 12.0
         } else {
@@ -17746,6 +18079,11 @@ impl Render for Workspace {
         }
         if self.split_drag_active && !cx.has_active_drag() {
             self.split_drag_active = false;
+        }
+        // Keep Chameleon Chrome target continuously synced with the focused tab, server, or view mode.
+        let desired_ambient = self.resolve_ambient_seed(cx);
+        if self.last_ambient_seed != Some(desired_ambient) {
+            self.sync_ambient_chrome(false, false, true, cx);
         }
         // Sync terminal visibility atomics before rendering so background tabs skip snapshot & repaint work.
         let code_slot_vis = self.group_slot(GroupRole::Code);
@@ -17839,6 +18177,7 @@ impl Render for Workspace {
                     server_hover: &self.server_hover,
                     session_hover: &self.session_hover,
                     file_hover: &self.file_hover,
+                    server_accents: &self.settings.server_accents,
                 },
                 move |act, w, cx| {
                     sb_ent.update(cx, |ws, cx| ws.handle_sidebar_action(act, w, cx));
@@ -18139,6 +18478,7 @@ impl Render for Workspace {
                                     .hover(|s| s.bg(theme::bg_elevated()))
                                     .active(|s| s.bg(theme::bg_input_hover()))
                                     .cursor_pointer()
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -18156,10 +18496,12 @@ impl Render for Workspace {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .flex()
                                             .items_center()
                                             .gap(theme::s(10.0))
-                                            .min_w_0()
                                             .child(icons::icon(
                                                 icons::FOLDER,
                                                 16.0,
@@ -18167,7 +18509,9 @@ impl Render for Workspace {
                                             ))
                                             .child(
                                                 div()
-                                                    .whitespace_nowrap()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(theme::st(13.5))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::ink_bright())
@@ -18176,11 +18520,17 @@ impl Render for Workspace {
                                     )
                                     .child(
                                         div()
+                                            .max_w(relative(0.55))
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .flex()
                                             .items_center()
                                             .gap(theme::s(8.0))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(theme::st(12.0))
                                                     .text_color(theme::ink_muted())
                                                     .child(SharedString::from(dir)),
@@ -18804,11 +19154,16 @@ impl Render for Workspace {
                                     .gap(theme::s(4.0))
                                     .child(
                                         div()
+                                            .overflow_hidden()
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .gap(theme::s(6.0))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(theme::st(11.5))
                                                     .text_color(theme::ink_primary())
                                                     .child(SharedString::from(format!(
@@ -18823,6 +19178,8 @@ impl Render for Workspace {
                                                         .id(SharedString::from(format!(
                                                             "transfer-cancel-{tid}"
                                                         )))
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
                                                         .px(theme::s(6.0))
                                                         .py(theme::s(1.5))
                                                         .rounded(theme::s(4.0))
@@ -18851,6 +19208,8 @@ impl Render for Workspace {
                                                         .id(SharedString::from(format!(
                                                             "transfer-open-{tid}"
                                                         )))
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
                                                         .px(theme::s(7.0))
                                                         .py(theme::s(1.5))
                                                         .rounded(theme::s(4.0))
@@ -19144,8 +19503,8 @@ fn render_pane_settings_popover(
     let reduced_motion = ws.settings.reduced_motion || theme::reduced_motion();
 
     let viewport = window.viewport_size();
-    let card_w = theme::sf(292.0);
-    let est_h = theme::sf(if is_editor { 295.0 } else { 370.0 });
+    let card_w = theme::sf(292.0).min((f32::from(viewport.width) - 16.0).max(220.0));
+    let est_h = theme::sf(if is_editor { 315.0 } else { 445.0 });
     let vh = f32::from(viewport.height).max(260.0);
     let (x, y) = context_menu::clamp_menu_origin(pop.position, card_w, est_h.min(vh - 16.0), viewport);
 
@@ -19155,6 +19514,8 @@ fn render_pane_settings_popover(
                     on_click: Box<dyn Fn(&mut Window, &mut App)>| {
         div()
             .id(SharedString::from(id))
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .h(theme::s(21.0))
             .px(theme::s(6.5))
             .rounded(theme::s(5.0))
@@ -19205,6 +19566,9 @@ fn render_pane_settings_popover(
             .gap(theme::s(8.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_size(theme::st(11.5))
                     .text_color(if is_custom {
                         theme::ink_bright()
@@ -19215,6 +19579,8 @@ fn render_pane_settings_popover(
             )
             .child(
                 div()
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .rounded(theme::s(6.0))
@@ -19350,9 +19716,9 @@ fn render_pane_settings_popover(
                         .child(icons::icon(pane_icon, 13.0, icon_color))
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
+                                .truncate()
                                 .text_size(theme::st(12.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::ink_bright())
@@ -19425,6 +19791,7 @@ fn render_pane_settings_popover(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(theme::s(3.0))
                 .children(font_presets.into_iter().map(|(pt, lbl)| {
@@ -20296,6 +20663,8 @@ impl Render for CodeWindow {
                             .id(SharedString::from(format!("cw-tab-{idx}")))
                             .relative()
                             .h_full()
+                            .max_w(theme::s(210.0))
+                            .overflow_hidden()
                             .px(theme::s(11.0))
                             .flex_shrink_0()
                             .bg(if is_active {
@@ -20383,7 +20752,9 @@ impl Render for CodeWindow {
                             )
                             .child(
                                 div()
-                                    .whitespace_nowrap()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(theme::st(12.0))
                                     .text_color(if is_active {
                                         theme::ink_bright()
@@ -20395,6 +20766,7 @@ impl Render for CodeWindow {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("cw-tab-close-{idx}")))
+                                    .flex_shrink_0()
                                     .ml(theme::s(2.0))
                                     .w(theme::s(22.0))
                                     .h(theme::s(22.0))

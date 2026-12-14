@@ -71,9 +71,13 @@ fn insert_text_into_lines(
     Ok(())
 }
 
-fn clamp_agent_badge_left(cursor_x: f32, viewport_w: f32, badge_w: f32) -> f32 {
-    let max_left = (viewport_w - badge_w - 6.0).max(4.0);
-    (cursor_x + 8.0).clamp(4.0, max_left)
+const DIFF_BAR_WIDTH_PX: f32 = 4.0;
+
+fn compute_gutter_width(line_count: usize, char_w: f32, min_w: f32) -> f32 {
+    let digits = (line_count.max(1).ilog10() as usize + 1).max(3);
+    ((digits as f32) * char_w.max(3.5) + 16.0)
+        .ceil()
+        .max(min_w.round())
 }
 
 fn should_bubble_editor_shortcut(
@@ -1641,10 +1645,19 @@ impl EditorPane {
         (f32::from(self.font_size) * self.line_height_mult).round().max(7.5)
     }
 
+    fn gutter_width(&self) -> f32 {
+        compute_gutter_width(self.lines.len(), self.char_width_px(), theme::sf(44.0))
+    }
+
+    fn code_origin_offset_x(&self) -> f32 {
+        DIFF_BAR_WIDTH_PX + self.gutter_width()
+    }
+
     fn code_viewport_width(&self) -> f32 {
         let total = f32::from(self.scroll_handle.0.borrow().base_handle.bounds().size.width);
-        let fallback = if total > 60.0 { total } else { 520.0 };
-        (fallback - 58.0).max(120.0)
+        let origin = self.code_origin_offset_x();
+        let fallback = if total > origin + 12.0 { total } else { 520.0 };
+        (fallback - origin - 10.0).max(120.0)
     }
 
     fn content_width_px(&self) -> f32 {
@@ -1802,7 +1815,7 @@ impl EditorPane {
             return 0;
         }
         let base_x = f32::from(self.scroll_handle.0.borrow().base_handle.bounds().origin.x);
-        let code_origin_x = base_x + 48.0;
+        let code_origin_x = base_x + self.code_origin_offset_x();
         if f32::from(pos_x) < code_origin_x {
             return 0;
         }
@@ -2738,6 +2751,8 @@ impl Render for EditorPane {
         let agent_line = self.agent_line;
         let agent_col = self.agent_col;
         let cw = self.char_width_px();
+        let gutter_w = self.gutter_width();
+        let gutter_total_w = self.code_origin_offset_x();
         let search_q = if self.search_open && !self.search_query.trim().is_empty() {
             Some(self.search_query.trim().to_lowercase())
         } else {
@@ -2873,12 +2888,16 @@ impl Render for EditorPane {
                         .bg(theme::bg_surface())
                         .border_b_1()
                         .border_color(theme::border_strong())
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(theme::s(8.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(6.0))
@@ -2886,7 +2905,8 @@ impl Render for EditorPane {
                                 .child(
                                     div()
                                         .id("ed-find-input")
-                                        .min_w(theme::s(190.0))
+                                        .flex_1()
+                                        .min_w(theme::s(68.0))
                                         .max_w(theme::s(320.0))
                                         .h(theme::s(24.0))
                                         .px(theme::s(7.0))
@@ -2921,6 +2941,7 @@ impl Render for EditorPane {
                                                             .w(px(1.5))
                                                             .h(theme::s(13.0))
                                                             .mr(px(1.0))
+                                                            .flex_shrink_0()
                                                             .bg(theme::accent()),
                                                         SharedString::from("ed-find-caret-empty"),
                                                         Animation::new(Duration::from_millis(900))
@@ -2931,6 +2952,9 @@ impl Render for EditorPane {
                                                 })
                                                 .child(
                                                     div()
+                                                        .min_w_0()
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
                                                         .text_color(theme::ink_placeholder())
                                                         .child("Find..."),
                                                 )
@@ -2939,6 +2963,9 @@ impl Render for EditorPane {
                                             box_el
                                                 .child(
                                                     div()
+                                                        .min_w_0()
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
                                                         .text_color(theme::ink_bright())
                                                         .child(SharedString::from(query_text)),
                                                 )
@@ -2948,6 +2975,7 @@ impl Render for EditorPane {
                                                             .w(px(1.5))
                                                             .h(theme::s(13.0))
                                                             .ml(px(1.0))
+                                                            .flex_shrink_0()
                                                             .bg(theme::accent()),
                                                         SharedString::from("ed-find-caret"),
                                                         Animation::new(Duration::from_millis(900))
@@ -2960,6 +2988,8 @@ impl Render for EditorPane {
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .font_family(theme::mono_font_family())
                                         .text_size(theme::st(10.5))
                                         .text_color(theme::ink_muted())
@@ -2968,12 +2998,14 @@ impl Render for EditorPane {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(4.0))
                                 .child(
                                     div()
                                         .id("ed-find-prev")
+                                        .flex_shrink_0()
                                         .min_w(theme::s(24.0))
                                         .h(theme::s(24.0))
                                         .px(theme::s(8.0))
@@ -2982,6 +3014,7 @@ impl Render for EditorPane {
                                         .items_center()
                                         .justify_center()
                                         .hover(|s| s.bg(theme::bg_elevated()))
+                                        .whitespace_nowrap()
                                         .text_size(theme::st(10.5))
                                         .text_color(theme::ink_secondary())
                                         .cursor_pointer()
@@ -2999,6 +3032,7 @@ impl Render for EditorPane {
                                 .child(
                                     div()
                                         .id("ed-find-next")
+                                        .flex_shrink_0()
                                         .min_w(theme::s(24.0))
                                         .h(theme::s(24.0))
                                         .px(theme::s(8.0))
@@ -3007,6 +3041,7 @@ impl Render for EditorPane {
                                         .items_center()
                                         .justify_center()
                                         .hover(|s| s.bg(theme::bg_elevated()))
+                                        .whitespace_nowrap()
                                         .text_size(theme::st(10.5))
                                         .text_color(theme::ink_secondary())
                                         .cursor_pointer()
@@ -3024,6 +3059,7 @@ impl Render for EditorPane {
                                 .child(
                                     div()
                                         .id("ed-find-close")
+                                        .flex_shrink_0()
                                         .w(theme::s(24.0))
                                         .h(theme::s(24.0))
                                         .rounded(theme::s(5.0))
@@ -3057,14 +3093,17 @@ impl Render for EditorPane {
                         .bg(theme::waiting_tint())
                         .border_b_1()
                         .border_color(theme::border_strong())
+                        .overflow_hidden()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(theme::s(10.0))
+                        .gap(theme::s(8.0))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(theme::s(140.0))
+                                .max_w_full()
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(8.0))
@@ -3078,6 +3117,8 @@ impl Render for EditorPane {
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_size(theme::st(11.5))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::ink_bright())
@@ -3122,20 +3163,25 @@ impl Render for EditorPane {
                         .bg(theme::danger_surface())
                         .border_b_1()
                         .border_color(theme::danger())
+                        .overflow_hidden()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(theme::s(10.0))
+                        .gap(theme::s(8.0))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(theme::s(140.0))
+                                .max_w_full()
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(8.0))
                                 .child(icons::icon(icons::TRASH, 13.0, theme::danger()))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_size(theme::st(11.5))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::danger_ink())
@@ -3146,11 +3192,13 @@ impl Render for EditorPane {
                             div()
                                 .flex_shrink_0()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(theme::s(6.0))
                                 .child(
                                     div()
                                         .id("ed-deleted-save-copy")
+                                        .flex_shrink_0()
                                         .h(theme::s(24.0))
                                         .px(theme::s(9.0))
                                         .rounded(theme::s(5.0))
@@ -3175,6 +3223,7 @@ impl Render for EditorPane {
                                 .child(
                                     div()
                                         .id("ed-deleted-reload")
+                                        .flex_shrink_0()
                                         .h(theme::s(24.0))
                                         .px(theme::s(9.0))
                                         .rounded(theme::s(5.0))
@@ -3214,14 +3263,17 @@ impl Render for EditorPane {
                             .bg(theme::waiting_tint())
                             .border_b_1()
                             .border_color(theme::border_strong())
+                            .overflow_hidden()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(theme::s(10.0))
+                            .gap(theme::s(8.0))
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(theme::s(140.0))
+                                    .max_w_full()
                                     .flex()
                                     .items_center()
                                     .gap(theme::s(8.0))
@@ -3235,6 +3287,8 @@ impl Render for EditorPane {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_size(theme::st(11.5))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme::ink_bright())
@@ -3245,11 +3299,13 @@ impl Render for EditorPane {
                                 div()
                                     .flex_shrink_0()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(theme::s(6.0))
                                     .child(
                                         div()
                                             .id("ed-conflict-reload")
+                                            .flex_shrink_0()
                                             .h(theme::s(24.0))
                                             .px(theme::s(9.0))
                                             .rounded(theme::s(5.0))
@@ -3274,6 +3330,7 @@ impl Render for EditorPane {
                                     .child(
                                         div()
                                             .id("ed-conflict-overwrite")
+                                            .flex_shrink_0()
                                             .h(theme::s(24.0))
                                             .px(theme::s(9.0))
                                             .rounded(theme::s(5.0))
@@ -3310,11 +3367,15 @@ impl Render for EditorPane {
                         .bg(theme::bg_rail())
                         .border_b_1()
                         .border_color(theme::border_subtle())
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(theme::s(8.0))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(theme::st(10.5))
                                 .text_color(theme::ink_muted())
                                 .child("SVG Source"),
@@ -3322,6 +3383,7 @@ impl Render for EditorPane {
                         .child(
                             div()
                                 .id("img-toggle-svg-preview")
+                                .flex_shrink_0()
                                 .px(theme::s(7.0))
                                 .py(theme::s(2.0))
                                 .rounded(theme::s(5.0))
@@ -3329,6 +3391,7 @@ impl Render for EditorPane {
                                 .border_1()
                                 .border_color(theme::border_subtle())
                                 .hover(|s| s.bg(theme::bg_elevated()))
+                                .whitespace_nowrap()
                                 .text_size(theme::st(10.5))
                                 .text_color(theme::accent_link())
                                 .cursor_pointer()
@@ -3363,18 +3426,25 @@ impl Render for EditorPane {
                             .bg(theme::bg_rail())
                             .border_b_1()
                             .border_color(theme::border_subtle())
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(theme::s(8.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .gap(theme::s(8.0))
                                     .child(icons::icon(icons::FILE_MEDIA, 13.0, theme::accent_link()))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family(theme::mono_font_family())
                                             .text_size(theme::st(11.0))
                                             .text_color(theme::ink_primary())
@@ -3385,6 +3455,7 @@ impl Render for EditorPane {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap(theme::s(4.0))
@@ -3392,6 +3463,7 @@ impl Render for EditorPane {
                                         bar.child(
                                             div()
                                                 .id("img-toggle-svg-src")
+                                                .flex_shrink_0()
                                                 .px(theme::s(7.0))
                                                 .py(theme::s(2.0))
                                                 .rounded(theme::s(5.0))
@@ -3399,6 +3471,7 @@ impl Render for EditorPane {
                                                 .border_1()
                                                 .border_color(theme::border_subtle())
                                                 .hover(|s| s.bg(theme::bg_elevated()))
+                                                .whitespace_nowrap()
                                                 .text_size(theme::st(10.5))
                                                 .text_color(theme::ink_primary())
                                                 .cursor_pointer()
@@ -3416,10 +3489,12 @@ impl Render for EditorPane {
                                     .child(
                                         div()
                                             .id("img-zoom-out")
+                                            .flex_shrink_0()
                                             .px(theme::s(6.0))
                                             .py(theme::s(2.0))
                                             .rounded(theme::s(5.0))
                                             .hover(|s| s.bg(theme::bg_elevated()))
+                                            .whitespace_nowrap()
                                             .font_family(theme::mono_font_family())
                                             .text_size(theme::st(11.0))
                                             .text_color(theme::ink_secondary())
@@ -3442,6 +3517,7 @@ impl Render for EditorPane {
                                     .child(
                                         div()
                                             .id("img-zoom-fit")
+                                            .flex_shrink_0()
                                             .px(theme::s(7.0))
                                             .py(theme::s(2.0))
                                             .rounded(theme::s(5.0))
@@ -3449,6 +3525,7 @@ impl Render for EditorPane {
                                             .border_1()
                                             .border_color(theme::border_subtle())
                                             .hover(|s| s.bg(theme::bg_elevated()))
+                                            .whitespace_nowrap()
                                             .font_family(theme::mono_font_family())
                                             .text_size(theme::st(10.5))
                                             .text_color(theme::ink_primary())
@@ -3473,10 +3550,12 @@ impl Render for EditorPane {
                                     .child(
                                         div()
                                             .id("img-zoom-in")
+                                            .flex_shrink_0()
                                             .px(theme::s(6.0))
                                             .py(theme::s(2.0))
                                             .rounded(theme::s(5.0))
                                             .hover(|s| s.bg(theme::bg_elevated()))
+                                            .whitespace_nowrap()
                                             .font_family(theme::mono_font_family())
                                             .text_size(theme::st(11.0))
                                             .text_color(theme::ink_secondary())
@@ -3958,8 +4037,7 @@ impl Render for EditorPane {
                             code_box = code_box.child(line_content);
                             if let Some(ax) = agent_x_px {
                                 let raw_left = ax - scroll_x;
-                                let badge_left =
-                                    clamp_agent_badge_left(raw_left, vp_w, theme::sf(54.0));
+                                let badge_font = px((f32::from(font_sz) * 0.72).clamp(8.5, 11.5));
                                 code_box = code_box
                                     .child(
                                         div()
@@ -3975,7 +4053,7 @@ impl Render for EditorPane {
                                             .absolute()
                                             .top(px(1.0))
                                             .bottom(px(1.0))
-                                            .left(px(badge_left))
+                                            .right(theme::s(8.0))
                                             .flex()
                                             .items_center()
                                             .child(
@@ -3984,7 +4062,10 @@ impl Render for EditorPane {
                                                     .py(px(1.0))
                                                     .rounded(theme::s(3.0))
                                                     .bg(theme::accent())
-                                                    .text_size(theme::st(10.0))
+                                                    .opacity(0.92)
+                                                    .whitespace_nowrap()
+                                                    .text_size(badge_font)
+                                                    .line_height(relative(1.0))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme::accent_fg())
                                                     .child("AGENT"),
@@ -4004,16 +4085,16 @@ impl Render for EditorPane {
                             }
 
                             row = row
-                                // 3px VS Code Diff Gutter Bar
+                                // 4px VS Code Diff Gutter Bar
                                 .child(
                                     div()
-                                        .w(px(4.0))
+                                        .w(px(DIFF_BAR_WIDTH_PX))
                                         .h_full()
                                         .flex_shrink_0()
                                         .when(diff == LineDiff::DeletedAbove && !is_agent_hot, |g| {
                                             g.child(
                                                 div()
-                                                    .w(px(4.0))
+                                                    .w(px(DIFF_BAR_WIDTH_PX))
                                                     .h(px(3.0))
                                                     .bg(theme::diff_deleted_bar()),
                                             )
@@ -4024,12 +4105,14 @@ impl Render for EditorPane {
                                             |g| g.bg(gutter_bar.unwrap()),
                                         ),
                                 )
-                                // Line number column
+                                // Dynamic line number column
                                 .child(
                                     div()
-                                        .w(px(44.0))
+                                        .w(px(gutter_w))
                                         .pr(px(10.0))
                                         .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
                                         .flex()
                                         .justify_end()
                                         .font_family(theme::mono_font_family())
@@ -4139,7 +4222,7 @@ impl Render for EditorPane {
                         .items_center()
                         .child(
                             div()
-                                .w(px(48.0))
+                                .w(px(gutter_total_w))
                                 .h_full()
                                 .flex_shrink_0()
                                 .border_r_1()
@@ -4160,8 +4243,9 @@ impl Render for EditorPane {
                                     cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
                                         let b = this.scroll_handle.0.borrow().base_handle.bounds();
-                                        let track_x = f32::from(b.origin.x) + 48.0;
-                                        let track_w = (f32::from(b.size.width) - 48.0).max(1.0);
+                                        let gutter_total = this.code_origin_offset_x();
+                                        let track_x = f32::from(b.origin.x) + gutter_total;
+                                        let track_w = (f32::from(b.size.width) - gutter_total).max(1.0);
                                         let rel = ((f32::from(ev.position.x) - track_x) / track_w)
                                             .clamp(0.0, 1.0);
                                         let max_x = this.max_scroll_x();
@@ -4385,12 +4469,13 @@ mod tests {
     }
 
     #[test]
-    fn agent_badge_left_clamps_inside_viewport() {
-        // Normal position stays just right of cursor.
-        assert_eq!(clamp_agent_badge_left(100.0, 500.0, 54.0), 108.0);
-        // Near right edge clamps so the badge never clips.
-        assert_eq!(clamp_agent_badge_left(490.0, 500.0, 54.0), 440.0);
-        // Scrolled past left edge clamps inside left bound.
-        assert_eq!(clamp_agent_badge_left(-40.0, 500.0, 54.0), 4.0);
+    fn dynamic_gutter_width_scales_with_digits_and_font_size() {
+        // Small files keep the 44px baseline at normal font size.
+        assert_eq!(compute_gutter_width(120, 7.8, 44.0), 44.0);
+        // 5-digit files expand beyond 44px so digits never collide with the diff bar or code.
+        assert_eq!(compute_gutter_width(10_000, 7.8, 44.0), 55.0);
+        // Large fonts (e.g. 24pt, ~14.4px char width) expand cleanly even for 3-digit files.
+        assert_eq!(compute_gutter_width(100, 14.4, 44.0), 60.0);
+        assert_eq!(compute_gutter_width(10_000, 14.4, 44.0), 88.0);
     }
 }

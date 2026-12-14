@@ -90,6 +90,7 @@ pub enum SettingsAction {
     SelectTab(SettingsTab),
     HoverTab(SettingsTab, bool),
     SetTheme(String),
+    SetAdaptiveChrome(String),
     ToggleReducedMotion,
     UiScaleDelta(f32),
     UiScaleReset,
@@ -760,7 +761,7 @@ pub fn render_settings_view(
         .when(macos_traffic_lights, |el| el.pt(px(36.0)))
         .child(
             div()
-                .w(theme::s(196.0))
+                .w(px(theme::sf(196.0).min(240.0).round()))
                 .h_full()
                 .rounded(theme::s(14.0))
                 .bg(if cfg!(target_os = "macos") && !show_done_button {
@@ -1042,15 +1043,27 @@ fn render_appearance_pane(
     let term_reset_delta = theme::DEFAULT_FONT_SIZE - settings.terminal_font_size;
     let editor_reset_delta = theme::DEFAULT_FONT_SIZE - settings.editor_font_size;
 
-    // 1. Primary macOS Appearance card: Auto | Light | Dark (HIG dark-mode.md)
+    // 1. Primary macOS Appearance card: Auto | Light | Dark + Dynamic Chameleon Chrome
     let appearance_card = ui::inset_group(
         None,
-        Some("Auto adapts smoothly whenever your system switches between Light and Dark Mode."),
-        vec![div()
-            .px(theme::s(14.0))
-            .py(theme::s(14.0))
-            .child(render_primary_appearance_picker(&settings.theme, on_action.clone()))
-            .into_any_element()],
+        Some("Auto adapts to system Light/Dark Mode. Dynamic Chrome tints chrome and accents smoothly from the active agent or server."),
+        vec![
+            div()
+                .px(theme::s(14.0))
+                .py(theme::s(14.0))
+                .child(render_primary_appearance_picker(&settings.theme, on_action.clone()))
+                .into_any_element(),
+            ui::segmented_row(
+                "Dynamic Chrome",
+                Some("Tint sidebar, titlebar, and accents from active agent or server"),
+                &settings.adaptive_chrome,
+                &[("Off", "off"), ("Subtle", "subtle"), ("Vivid", "vivid")],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetAdaptiveChrome(val), w, cx)
+                },
+            ),
+        ],
     );
 
     // 2. Typography card with native macOS Pop-Up buttons (zero web pill clutter)
@@ -1889,11 +1902,15 @@ fn render_notifications_pane(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(theme::s(8.0))
+                .overflow_hidden()
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_size(theme::st(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::ink_bright())
@@ -1901,6 +1918,7 @@ fn render_notifications_pane(
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(theme::st(11.5))
                         .text_color(theme::ink_secondary())
                         .child("Click any pack to select and preview"),
@@ -1958,6 +1976,8 @@ fn render_notifications_pane(
                 sound_disabled && notif_disabled,
                 div()
                     .flex()
+                    .flex_wrap()
+                    .justify_end()
                     .items_center()
                     .gap(theme::s(6.0))
                     .child(ui::push_button(
@@ -2036,6 +2056,7 @@ fn render_transfers_pane(
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(theme::s(10.0))
@@ -2242,11 +2263,15 @@ fn render_updates_pane(
                                         .gap(theme::s(2.0))
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .overflow_hidden()
                                                 .flex()
                                                 .items_center()
                                                 .gap(theme::s(8.0))
                                                 .child(
                                                     div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
                                                         .text_size(theme::st(14.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme::ink_bright())
@@ -2254,6 +2279,9 @@ fn render_updates_pane(
                                                 )
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
                                                         .text_size(theme::st(11.5))
                                                         .text_color(theme::ink_muted())
                                                         .child(SharedString::from(format!(
@@ -2298,7 +2326,7 @@ fn render_updates_pane(
                                         },
                                     ))
                                 })
-                                .when(!is_busy, |row| {
+                                .when(!is_busy && !is_applied, |row| {
                                     row.child(ui::push_button(
                                         "settings-check-update-btn",
                                         "Check for Updates",
@@ -2659,14 +2687,17 @@ fn render_primary_appearance_picker(
     let auto_preview = div()
         .size_full()
         .rounded(theme::s(8.0))
+        .overflow_hidden()
         .flex()
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .rounded_l(theme::s(8.0))
                 .bg(rgb(light_p.editor_bg))
-                .p(theme::s(7.0))
+                .p(theme::s(6.0))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(theme::s(5.0))
@@ -2681,7 +2712,7 @@ fn render_primary_appearance_picker(
                 )
                 .child(
                     div()
-                        .w(theme::s(32.0))
+                        .w(relative(0.65))
                         .h(theme::s(4.0))
                         .rounded(theme::s(2.0))
                         .bg(rgb(light_p.accent)),
@@ -2690,10 +2721,12 @@ fn render_primary_appearance_picker(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .rounded_r(theme::s(8.0))
                 .bg(rgb(dark_p.editor_bg))
-                .p(theme::s(7.0))
+                .p(theme::s(6.0))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .justify_center()
@@ -2707,7 +2740,7 @@ fn render_primary_appearance_picker(
                 )
                 .child(
                     div()
-                        .w(theme::s(36.0))
+                        .w(relative(0.72))
                         .h(theme::s(4.0))
                         .rounded(theme::s(2.0))
                         .bg(rgb(dark_p.accent)),
@@ -2719,29 +2752,31 @@ fn render_primary_appearance_picker(
         div()
             .size_full()
             .rounded(theme::s(8.0))
+            .overflow_hidden()
             .bg(rgb(p.editor_bg))
             .flex()
             .child(
                 div()
-                    .w(theme::s(40.0))
+                    .w(relative(0.32))
                     .h_full()
                     .rounded_l(theme::s(8.0))
                     .bg(rgb(p.chrome_bg))
-                    .p(theme::s(6.0))
+                    .p(theme::s(5.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(theme::s(4.0))
                     .child(traffic_dots())
                     .child(
                         div()
-                            .w(theme::s(24.0))
+                            .w(relative(0.85))
                             .h(theme::s(4.0))
                             .rounded(theme::s(2.0))
                             .bg(rgb(p.list_active)),
                     )
                     .child(
                         div()
-                            .w(theme::s(18.0))
+                            .w(relative(0.65))
                             .h(theme::s(3.0))
                             .rounded(theme::s(1.5))
                             .bg(rgb(p.ink_muted)),
@@ -2750,8 +2785,10 @@ fn render_primary_appearance_picker(
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
-                    .p(theme::s(7.0))
+                    .p(theme::s(6.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .justify_center()
@@ -2762,20 +2799,22 @@ fn render_primary_appearance_picker(
                             .h(theme::s(16.0))
                             .rounded(theme::s(4.0))
                             .bg(rgb(p.surface))
-                            .px(theme::s(6.0))
+                            .px(theme::s(5.0))
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(theme::s(4.0))
                             .child(
                                 div()
-                                    .w(theme::s(34.0))
+                                    .w(relative(0.55))
                                     .h(theme::s(3.5))
                                     .rounded(theme::s(2.0))
                                     .bg(rgb(p.ink_secondary)),
                             )
                             .child(
                                 div()
-                                    .w(theme::s(14.0))
+                                    .w(relative(0.24))
                                     .h(theme::s(6.0))
                                     .rounded(theme::s(3.0))
                                     .bg(rgb(p.accent)),
@@ -2783,18 +2822,19 @@ fn render_primary_appearance_picker(
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .gap(theme::s(4.0))
                             .child(
                                 div()
-                                    .w(theme::s(24.0))
+                                    .w(relative(0.36))
                                     .h(theme::s(3.0))
                                     .rounded(theme::s(1.5))
                                     .bg(rgb(p.syn_keyword)),
                             )
                             .child(
                                 div()
-                                    .w(theme::s(30.0))
+                                    .w(relative(0.48))
                                     .h(theme::s(3.0))
                                     .rounded(theme::s(1.5))
                                     .bg(rgb(p.syn_string)),
@@ -2960,11 +3000,15 @@ fn render_custom_theme_grid(
                                 .px(theme::s(8.0))
                                 .rounded_b(theme::s(6.0))
                                 .bg(rgb(p.chrome_bg))
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(theme::s(4.0))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .truncate()
                                         .text_size(theme::st(11.0))
                                         .font_weight(FontWeight::MEDIUM)
@@ -2972,7 +3016,13 @@ fn render_custom_theme_grid(
                                         .child(short_theme_label(tid)),
                                 )
                                 .when(is_sel, |el| {
-                                    el.child(icons::icon(icons::CHECK, 10.0, rgb(p.accent_link)))
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(icons::icon(icons::CHECK, 10.0, rgb(p.accent_link))),
+                                    )
                                 }),
                         )
                 }))

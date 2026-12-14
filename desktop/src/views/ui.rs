@@ -181,6 +181,9 @@ pub fn inset_group_with_inset(
     if let Some(heading) = title {
         wrap = wrap.child(
             div()
+                .w_full()
+                .min_w_0()
+                .truncate()
                 .px(theme::s(12.0))
                 .text_size(theme::st(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -194,6 +197,8 @@ pub fn inset_group_with_inset(
     if let Some(note) = footer {
         wrap = wrap.child(
             div()
+                .min_w_0()
+                .overflow_hidden()
                 .px(theme::s(12.0))
                 .text_size(theme::st(11.0))
                 .text_color(theme::ink_muted())
@@ -214,9 +219,11 @@ pub fn form_row(
     let label_s: SharedString = label.into();
     let sub_s = sub.map(|s| SharedString::from(s.to_string()));
     div()
+        .w_full()
         .px(theme::s(14.0))
         .py(theme::s(10.0))
         .min_h(theme::s(40.0))
+        .overflow_hidden()
         .when(disabled, |el| el.opacity(0.42))
         .flex()
         .items_center()
@@ -226,11 +233,15 @@ pub fn form_row(
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(theme::s(2.0))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
                         .text_size(theme::st(13.0))
                         .text_color(theme::ink_primary())
                         .child(label_s),
@@ -238,6 +249,8 @@ pub fn form_row(
                 .when_some(sub_s, |el, caption| {
                     el.child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(theme::st(11.0))
                             .text_color(theme::ink_muted())
                             .child(caption),
@@ -246,6 +259,15 @@ pub fn form_row(
         )
         .child(div().flex_shrink_0().child(control))
         .into_any_element()
+}
+
+fn toggle_metrics(scale: f32) -> (f32, f32, f32, f32, f32) {
+    let track_w = (38.0 * scale).round().max(1.0);
+    let pad_x = (2.0 * scale).round().max(1.0);
+    let thumb_sz = (18.0 * scale).round().max(1.0);
+    let track_h = thumb_sz + 2.0 * pad_x;
+    let travel = (track_w - 2.0 * pad_x - thumb_sz).max(0.0);
+    (track_w, track_h, pad_x, thumb_sz, travel)
 }
 
 /// Shared macOS Toggle Switch row with optional spring-eased knob animation.
@@ -259,11 +281,12 @@ pub fn toggle_row(
     reduced_motion: bool,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let travel = theme::sf(16.0);
+    let (track_w, track_h, pad_x, thumb_sz, travel) = toggle_metrics(theme::ui_scale());
     let thumb_base = div()
-        .w(theme::s(18.0))
-        .h(theme::s(18.0))
-        .rounded(theme::s(9.0))
+        .flex_shrink_0()
+        .w(px(thumb_sz))
+        .h(px(thumb_sz))
+        .rounded(px(thumb_sz * 0.5))
         .bg(rgb(0xFFFFFF))
         .shadow_sm();
 
@@ -291,10 +314,10 @@ pub fn toggle_row(
     let switch_el = div()
         .id(SharedString::from(format!("toggle-{label}")))
         .flex_shrink_0()
-        .w(theme::s(38.0))
-        .h(theme::s(22.0))
-        .px(theme::s(2.0))
-        .rounded(theme::s(11.0))
+        .w(px(track_w))
+        .h(px(track_h))
+        .px(px(pad_x))
+        .rounded(px(track_h * 0.5))
         .bg(if enabled {
             theme::switch_on_bg()
         } else {
@@ -347,15 +370,17 @@ pub fn segmented_row(
         .p(px(2.0))
         .rounded(theme::s(8.0))
         .bg(recessed_control_bg())
+        .overflow_hidden()
         .flex()
         .items_center()
-        .gap(px(1.0))
+        .gap(theme::s(2.0))
         .children(options.iter().map(|&(title, val)| {
             let active = cur == val;
             let cb = on_pick.clone();
             let val_s = val.to_string();
             div()
                 .id(SharedString::from(format!("seg-{label}-{val}")))
+                .flex_shrink_0()
                 .px(theme::s(10.0))
                 .py(theme::s(4.0))
                 .rounded(theme::s(6.0))
@@ -416,6 +441,7 @@ pub fn stepper_row(
     let step_btn = |sym: &'static str, is_left: bool, cb: StepCallback| {
         div()
             .id(SharedString::from(format!("step-{label}-{sym}")))
+            .flex_shrink_0()
             .w(theme::s(26.0))
             .h_full()
             .when(is_left, |el| el.rounded_l(theme::s(7.0)))
@@ -435,6 +461,7 @@ pub fn stepper_row(
                         cb(w, cx);
                     })
             })
+            .whitespace_nowrap()
             .text_size(theme::st(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme::ink_secondary())
@@ -442,6 +469,7 @@ pub fn stepper_row(
     };
 
     let control = div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(theme::s(8.0))
@@ -459,23 +487,26 @@ pub fn stepper_row(
                 .h(theme::s(26.0))
                 .rounded(theme::s(7.0))
                 .bg(recessed_control_bg())
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .child(step_btn("−", true, Box::new(on_minus)))
-                .child(div().w(px(1.0)).h(theme::s(12.0)).bg(theme::border_subtle()))
+                .child(div().w(px(1.0)).h(theme::s(12.0)).flex_shrink_0().bg(theme::border_subtle()))
                 .child(
                     div()
                         .min_w(theme::s(58.0))
                         .px(theme::s(8.0))
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_center()
+                        .whitespace_nowrap()
                         .text_size(theme::st(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::ink_bright())
                         .child(SharedString::from(value)),
                 )
-                .child(div().w(px(1.0)).h(theme::s(12.0)).bg(theme::border_subtle()))
+                .child(div().w(px(1.0)).h(theme::s(12.0)).flex_shrink_0().bg(theme::border_subtle()))
                 .child(step_btn("+", false, Box::new(on_plus))),
         )
         .into_any_element();
@@ -574,6 +605,7 @@ pub fn popup_row(
         .max_w(theme::s(210.0))
         .px(theme::s(9.0))
         .rounded(theme::s(7.0))
+        .overflow_hidden()
         .bg(recessed_control_bg())
         .when(theme::is_light_theme(), |el| el.shadow_sm())
         .when(!disabled, |el| {
@@ -662,6 +694,7 @@ pub fn render_popup_menu(
                 .h(theme::s(26.0))
                 .px(theme::s(8.0))
                 .rounded(theme::s(6.0))
+                .overflow_hidden()
                 .when(is_hl, |el| {
                     el.bg(theme::btn_primary_bg())
                         .text_color(theme::btn_primary_fg())
@@ -761,6 +794,7 @@ pub fn disclosure_card(
         .px(theme::s(14.0))
         .py(theme::s(10.0))
         .min_h(theme::s(40.0))
+        .overflow_hidden()
         // GPUI clips overflow_hidden by axis-aligned rects, so header MUST carry the card's
         // corner radius explicitly (all corners when collapsed, top corners when expanded).
         .when(!expanded, |el| el.rounded(header_radius))
@@ -784,11 +818,15 @@ pub fn disclosure_card(
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(theme::s(2.0))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
                         .text_size(theme::st(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::ink_primary())
@@ -796,6 +834,8 @@ pub fn disclosure_card(
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
                         .text_size(theme::st(11.0))
                         .text_color(theme::ink_muted())
                         .child(sub),
@@ -866,6 +906,7 @@ pub fn empty_state(
         .w_full()
         .max_w(theme::s(420.0))
         .py(theme::s(40.0))
+        .overflow_hidden()
         .flex()
         .flex_col()
         .items_center()
@@ -873,6 +914,7 @@ pub fn empty_state(
         .child(icon_el)
         .child(
             div()
+                .max_w_full()
                 .text_size(theme::st(19.0))
                 .line_height(relative(1.15))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -893,6 +935,7 @@ pub fn empty_state(
                 div()
                     .mt(theme::s(6.0))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_center()
                     .gap(theme::s(10.0))
@@ -948,5 +991,15 @@ mod tests {
         st.close();
         assert!(!st.open);
         assert!(st.options.is_empty());
+    }
+
+    #[test]
+    fn toggle_metrics_keeps_thumb_inside_track_across_fractional_scales() {
+        for scale in [0.75_f32, 0.85, 1.0, 1.25, 1.5] {
+            let (track_w, track_h, pad_x, thumb_sz, travel) = toggle_metrics(scale);
+            assert_eq!(pad_x + travel + thumb_sz + pad_x, track_w, "scale={scale}");
+            assert_eq!(pad_x + thumb_sz + pad_x, track_h, "scale={scale}");
+            assert!(travel > 0.0, "scale={scale}");
+        }
     }
 }
