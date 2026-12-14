@@ -1603,7 +1603,6 @@ pub struct Workspace {
     root_focus: FocusHandle,
     last_menu_fullscreen: bool,
     last_ambient_seed: Option<Option<u32>>,
-    ambient_animating: bool,
     ambient_debounce_seq: u64,
     sidebar_spring: motion::Spring,
     composer_spring: motion::Spring,
@@ -2000,7 +1999,6 @@ impl Workspace {
             root_focus,
             last_menu_fullscreen,
             last_ambient_seed: None,
-            ambient_animating: false,
             ambient_debounce_seq: 0,
             sidebar_spring: motion::Spring::snappy(1.0),
             composer_spring: motion::Spring::snappy(0.0),
@@ -5434,6 +5432,12 @@ impl Workspace {
     }
 
     fn resolve_ambient_seed(&self, cx: &App) -> Option<u32> {
+        // Live Chameleon preview while picking an agent in the New Session modal!
+        if self.new_session_modal.open {
+            if let Some(hex) = theme::agent_ambient_seed(&self.new_session_modal.selected_agent) {
+                return Some(hex);
+            }
+        }
         let target_host = self
             .active_tab()
             .map(|t| t.server_host.clone())
@@ -5490,8 +5494,9 @@ impl Workspace {
         ram_h.push(ram_pct);
     }
 
-    /// Unified self-terminating 60Hz workspace motion driver (springs, Dynamic Island,
-    /// Chameleon wash, split equalize morph, closing context menu). Exits cleanly to 0% CPU once settled.
+    /// Unified self-terminating vsync-paced workspace motion driver (Chameleon Oklab cross-fade,
+    /// springs, Dynamic Island, titlebar wash, split equalize morph, closing context menu).
+    /// Runs at 8ms cadence so 60Hz/120Hz compositors never miss a vsync, and exits to 0% CPU once settled.
     fn ensure_workspace_motion_ticker(&mut self, cx: &mut Context<Self>) {
         if self.motion_ticking {
             return;
@@ -5501,7 +5506,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(8))
                     .await;
                 let keep_going = this
                     .update(cx, |ws, cx| {
@@ -5513,6 +5518,7 @@ impl Workspace {
                             ws.composer_spring.snap(ws.composer_spring.target);
                             ws.chameleon_wash.snap(1.0);
                             ws.island_spring.snap(ws.island_spring.target);
+                            let _ = theme::tick_ambient_chrome();
                             if let Some((slot, sid, starts, _)) = ws.split_ratio_anim.take() {
                                 if let Some(layout) = ws.groups[slot].splits.get_mut(&sid) {
                                     for (bid, _) in starts {
@@ -5527,6 +5533,8 @@ impl Workspace {
                         }
 
                         let mut active = false;
+                        let ambient_still = theme::tick_ambient_chrome();
+                        active |= ambient_still;
                         active |= ws.sidebar_spring.step(dt);
                         active |= ws.composer_spring.step(dt);
                         active |= ws.chameleon_wash.step(dt);
@@ -5562,7 +5570,15 @@ impl Workspace {
                             active = true;
                         }
 
-                        cx.notify();
+                        if ambient_still
+                            && (ws.settings_window.is_some()
+                                || ws.code_window.is_some()
+                                || ws.browser_window.is_some())
+                        {
+                            cx.refresh_windows();
+                        } else {
+                            cx.notify();
+                        }
                         if !active {
                             ws.motion_ticking = false;
                         }
@@ -5586,43 +5602,27 @@ impl Workspace {
     ) {
         let animating = theme::set_ambient_target(seed, instant);
         if animating
-            && seed.is_some()
             && !instant
             && !self.settings.reduced_motion
             && !theme::reduced_motion()
         {
-            self.chameleon_wash.snap(0.0);
-            self.chameleon_wash.set_target(1.0, false);
+            if seed.is_some() {
+                self.chameleon_wash = motion::Spring::new(0.0, 9.5, 1.0);
+                self.chameleon_wash.set_target(1.0, false);
+            }
             self.ensure_workspace_motion_ticker(cx);
         } else {
             self.chameleon_wash.snap(1.0);
         }
         if !from_render {
-            cx.refresh_windows();
-        }
-        if animating && !self.ambient_animating {
-            self.ambient_animating = true;
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
-                    let keep_going = this
-                        .update(cx, |ws, cx| {
-                            let still = theme::tick_ambient_chrome();
-                            cx.refresh_windows();
-                            if !still {
-                                ws.ambient_animating = false;
-                            }
-                            still
-                        })
-                        .unwrap_or(false);
-                    if !keep_going {
-                        break;
-                    }
-                }
-            })
-            .detach();
+            if self.settings_window.is_some()
+                || self.code_window.is_some()
+                || self.browser_window.is_some()
+            {
+                cx.refresh_windows();
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -12766,72 +12766,19 @@ impl Workspace {
                 .items_center()
                 .gap(theme::s(4.0))
                 .overflow_hidden()
+                // Scrollable tabs shrink-wrap to content width so `+` stays right next to the last tab
+                // and still stays pinned (never clipped) when many tabs overflow and scroll horizontally.
                 .child(
                     div()
                         .id(SharedString::from(format!("unified-tabs-scroll-{slot}")))
-                        .flex_1()
                         .min_w_0()
+                        .flex_shrink()
                         .h_full()
                         .flex()
                         .items_center()
                         .gap(theme::s(4.0))
                         .overflow_x_scroll()
-                        .children(tab_elements)
-                        // Remaining empty bar space: drag window on macOS + drop target for tabs/sessions
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("tab-trail-{slot}")))
-                                .flex_1()
-                                .min_w(theme::s(20.0))
-                                .h_full()
-                                .when(cfg!(target_os = "macos"), |el| {
-                                    el.window_control_area(WindowControlArea::Drag)
-                                        .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                                            if ev.click_count == 2 {
-                                                window.titlebar_double_click();
-                                            }
-                                        })
-                                })
-                                .drag_over::<DragTab>(|s, _, _, _| s.bg(theme::bg_elevated()))
-                                .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
-                                    cx.stop_propagation();
-                                    ws.split_drag_active = false;
-                                    ws.move_tab(dragged.from_group, dragged.tab_idx, slot, None, w, cx);
-                                }))
-                                .drag_over::<DragSession>(|s, _, _, _| s.bg(theme::bg_elevated()))
-                                .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
-                                    cx.stop_propagation();
-                                    ws.split_drag_active = false;
-                                    if let Some(sess) = ws
-                                        .sessions_by_server
-                                        .get(&dragged.server_host)
-                                        .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
-                                        .cloned()
-                                    {
-                                        ws.open_session_tab_into_slot(
-                                            &dragged.server_host,
-                                            sess,
-                                            slot,
-                                            cx,
-                                        );
-                                        if let Some(tab) = ws.groups[slot].active_tab() {
-                                            tab.focus(w, cx);
-                                        }
-                                    }
-                                }))
-                                .drag_over::<DragFile>(|s, _, _, _| s.bg(theme::bg_elevated()))
-                                .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
-                                    cx.stop_propagation();
-                                    ws.split_drag_active = false;
-                                    ws.open_file_into_slot(
-                                        &dragged.server_host,
-                                        dragged.path.clone(),
-                                        slot,
-                                        Some(w),
-                                        cx,
-                                    );
-                                })),
-                        ),
+                        .children(tab_elements),
                 )
                 .when(!self.config.servers.is_empty() && !server_offline, |row| {
                     row.child(
@@ -12855,9 +12802,64 @@ impl Workspace {
                                     ws.open_new_session_modal(window, cx);
                                 }),
                             )
-                            .child(icons::icon(icons::ADD, 13.5, theme::ink_secondary())),
+                            .child(icons::icon(icons::ADD, 14.0, theme::ink_primary())),
                     )
                 })
+                // Remaining empty bar space AFTER `+`: drag window on macOS + drop target for tabs/sessions
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tab-trail-{slot}")))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full()
+                        .when(cfg!(target_os = "macos"), |el| {
+                            el.window_control_area(WindowControlArea::Drag)
+                                .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                    if ev.click_count == 2 {
+                                        window.titlebar_double_click();
+                                    }
+                                })
+                        })
+                        .drag_over::<DragTab>(|s, _, _, _| s.bg(theme::bg_elevated()))
+                        .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
+                            cx.stop_propagation();
+                            ws.split_drag_active = false;
+                            ws.move_tab(dragged.from_group, dragged.tab_idx, slot, None, w, cx);
+                        }))
+                        .drag_over::<DragSession>(|s, _, _, _| s.bg(theme::bg_elevated()))
+                        .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
+                            cx.stop_propagation();
+                            ws.split_drag_active = false;
+                            if let Some(sess) = ws
+                                .sessions_by_server
+                                .get(&dragged.server_host)
+                                .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
+                                .cloned()
+                            {
+                                ws.open_session_tab_into_slot(
+                                    &dragged.server_host,
+                                    sess,
+                                    slot,
+                                    cx,
+                                );
+                                if let Some(tab) = ws.groups[slot].active_tab() {
+                                    tab.focus(w, cx);
+                                }
+                            }
+                        }))
+                        .drag_over::<DragFile>(|s, _, _, _| s.bg(theme::bg_elevated()))
+                        .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                            cx.stop_propagation();
+                            ws.split_drag_active = false;
+                            ws.open_file_into_slot(
+                                &dragged.server_host,
+                                dragged.path.clone(),
+                                slot,
+                                Some(w),
+                                cx,
+                            );
+                        })),
+                )
                 .into_any_element()
         } else {
             div()
@@ -15565,103 +15567,16 @@ impl Workspace {
                     .child(
                         div()
                             .id(SharedString::from(format!("main-tabs-scroll-{slot}")))
-                            .flex_1()
                             .min_w_0()
+                            .flex_shrink()
                             .h_full()
                             .flex()
                             .items_center()
                             .overflow_x_scroll()
                             // Draggable Tabs & Chrome Split View capsules belonging to this group
-                            .children(tab_elements)
-                            // Trailing Tab Bar Zone: drag empty bar to swap groups, or drop a tab/session to append
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tab-trail-{slot}")))
-                                    .flex_1()
-                                    .min_w(theme::s(24.0))
-                                    .h_full()
-                                    .border_b_1()
-                                    .border_color(theme::border_subtle())
-                                    .when(show_both, |el| el.cursor(CursorStyle::OpenHand))
-                                    .on_drag(
-                                        DragBlock {
-                                            from_slot: slot,
-                                            title: format!("{role_label} Group"),
-                                            icon: role_icon,
-                                        },
-                                        move |d, _, _, cx| {
-                                            let lbl = d.title.clone();
-                                            let ic = d.icon;
-                                            cx.new(|_| DragGhost {
-                                                icon: ic,
-                                                label: lbl,
-                                            })
-                                        },
-                                    )
-                                    .drag_over::<DragTab>(|s, _, _, _| {
-                                        s.bg(theme::bg_elevated()).border_color(theme::accent())
-                                    })
-                                    .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
-                                        cx.stop_propagation();
-                                        ws.split_drag_active = false;
-                                        ws.move_tab(
-                                            dragged.from_group,
-                                            dragged.tab_idx,
-                                            slot,
-                                            None,
-                                            w,
-                                            cx,
-                                        );
-                                    }))
-                                    .drag_over::<DragSession>(|s, _, _, _| {
-                                        s.bg(theme::bg_elevated()).border_color(theme::accent())
-                                    })
-                                    .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
-                                        cx.stop_propagation();
-                                        ws.split_drag_active = false;
-                                        if let Some(sess) = ws
-                                            .sessions_by_server
-                                            .get(&dragged.server_host)
-                                            .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
-                                            .cloned()
-                                        {
-                                            ws.open_session_tab_into_slot(
-                                                &dragged.server_host,
-                                                sess,
-                                                slot,
-                                                cx,
-                                            );
-                                            if let Some(tab) = ws.groups[slot].active_tab() {
-                                                tab.focus(w, cx);
-                                            }
-                                        }
-                                    }))
-                                    .drag_over::<DragFile>(|s, _, _, _| {
-                                        s.bg(theme::bg_elevated()).border_color(theme::accent())
-                                    })
-                                    .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
-                                        cx.stop_propagation();
-                                        ws.split_drag_active = false;
-                                        ws.open_file_into_slot(
-                                            &dragged.server_host,
-                                            dragged.path.clone(),
-                                            slot,
-                                            Some(w),
-                                            cx,
-                                        );
-                                    }))
-                                    .drag_over::<DragBlock>(|s, _, _, _| {
-                                        s.bg(theme::bg_list_active()).border_color(theme::accent())
-                                    })
-                                    .on_drop(cx.listener(move |ws, dragged: &DragBlock, _, cx| {
-                                        cx.stop_propagation();
-                                        if dragged.from_slot != slot {
-                                            ws.swap_blocks(cx);
-                                        }
-                                    })),
-                            ),
+                            .children(tab_elements),
                     )
-                    // Pinned `+` button outside scroll strip so it never scrolls off-screen
+                    // `+` sits right next to the last tab and stays pinned (flex_shrink_0) when overflowing
                     .when(role == GroupRole::Agent || !show_both, |row| {
                         row.child(
                             div()
@@ -15696,7 +15611,94 @@ impl Workspace {
                                         .child(icons::icon(icons::ADD, 13.5, theme::ink_primary())),
                                 ),
                         )
-                    }),
+                    })
+                    // Trailing Tab Bar Zone AFTER `+`: drag empty bar to swap groups, or drop a tab/session to append
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tab-trail-{slot}")))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .border_b_1()
+                            .border_color(theme::border_subtle())
+                            .when(show_both, |el| el.cursor(CursorStyle::OpenHand))
+                            .on_drag(
+                                DragBlock {
+                                    from_slot: slot,
+                                    title: format!("{role_label} Group"),
+                                    icon: role_icon,
+                                },
+                                move |d, _, _, cx| {
+                                    let lbl = d.title.clone();
+                                    let ic = d.icon;
+                                    cx.new(|_| DragGhost {
+                                        icon: ic,
+                                        label: lbl,
+                                    })
+                                },
+                            )
+                            .drag_over::<DragTab>(|s, _, _, _| {
+                                s.bg(theme::bg_elevated()).border_color(theme::accent())
+                            })
+                            .on_drop(cx.listener(move |ws, dragged: &DragTab, w, cx| {
+                                cx.stop_propagation();
+                                ws.split_drag_active = false;
+                                ws.move_tab(
+                                    dragged.from_group,
+                                    dragged.tab_idx,
+                                    slot,
+                                    None,
+                                    w,
+                                    cx,
+                                );
+                            }))
+                            .drag_over::<DragSession>(|s, _, _, _| {
+                                s.bg(theme::bg_elevated()).border_color(theme::accent())
+                            })
+                            .on_drop(cx.listener(move |ws, dragged: &DragSession, w, cx| {
+                                cx.stop_propagation();
+                                ws.split_drag_active = false;
+                                if let Some(sess) = ws
+                                    .sessions_by_server
+                                    .get(&dragged.server_host)
+                                    .and_then(|l| l.iter().find(|s| s.id == dragged.session_id))
+                                    .cloned()
+                                {
+                                    ws.open_session_tab_into_slot(
+                                        &dragged.server_host,
+                                        sess,
+                                        slot,
+                                        cx,
+                                    );
+                                    if let Some(tab) = ws.groups[slot].active_tab() {
+                                        tab.focus(w, cx);
+                                    }
+                                }
+                            }))
+                            .drag_over::<DragFile>(|s, _, _, _| {
+                                s.bg(theme::bg_elevated()).border_color(theme::accent())
+                            })
+                            .on_drop(cx.listener(move |ws, dragged: &DragFile, w, cx| {
+                                cx.stop_propagation();
+                                ws.split_drag_active = false;
+                                ws.open_file_into_slot(
+                                    &dragged.server_host,
+                                    dragged.path.clone(),
+                                    slot,
+                                    Some(w),
+                                    cx,
+                                );
+                            }))
+                            .drag_over::<DragBlock>(|s, _, _, _| {
+                                s.bg(theme::bg_list_active()).border_color(theme::accent())
+                            })
+                            .on_drop(cx.listener(move |ws, dragged: &DragBlock, _, cx| {
+                                cx.stop_propagation();
+                                if dragged.from_slot != slot {
+                                    ws.swap_blocks(cx);
+                                }
+                            })),
+                    ),
             )
             // Right: Block Group Actions
             .child(

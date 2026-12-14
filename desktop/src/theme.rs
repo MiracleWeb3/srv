@@ -869,6 +869,9 @@ pub fn set_theme(id: ThemeId) {
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         guard.cached_key = None;
         guard.cached = None;
+        guard.from_chrome = None;
+        guard.to_chrome = None;
+        guard.blend_key = None;
     }
 }
 
@@ -1830,8 +1833,65 @@ fn resolve_ambient_chrome(
     }
 }
 
-const AMBIENT_SPRING_RESPONSE: f32 = 0.42;
+fn lerp_hex_oklab(a: u32, b: u32, t: f32) -> u32 {
+    if a == b || t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let la = rgb_u32_to_oklab(a);
+    let lb = rgb_u32_to_oklab(b);
+    oklab_to_rgb_u32(Oklab {
+        l: la.l + (lb.l - la.l) * t,
+        a: la.a + (lb.a - la.a) * t,
+        b: la.b + (lb.b - la.b) * t,
+    })
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+/// Smoothly interpolates every resolved chrome token directly in perceptual Oklab space.
+/// Avoids intermediate chroma-clamp kinks and zero-crossing snaps when crossing opposing hues.
+fn lerp_chrome_oklab(a: &ResolvedChrome, b: &ResolvedChrome, t: f32) -> ResolvedChrome {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return *a;
+    }
+    if t >= 1.0 {
+        return *b;
+    }
+    ResolvedChrome {
+        chrome_bg: lerp_hex_oklab(a.chrome_bg, b.chrome_bg, t),
+        titlebar_bg: lerp_hex_oklab(a.titlebar_bg, b.titlebar_bg, t),
+        surface: lerp_hex_oklab(a.surface, b.surface, t),
+        elevated: lerp_hex_oklab(a.elevated, b.elevated, t),
+        input_bg: lerp_hex_oklab(a.input_bg, b.input_bg, t),
+        input_hover: lerp_hex_oklab(a.input_hover, b.input_hover, t),
+        list_active: lerp_hex_oklab(a.list_active, b.list_active, t),
+        selection: lerp_hex_oklab(a.selection, b.selection, t),
+        border_subtle: lerp_hex_oklab(a.border_subtle, b.border_subtle, t),
+        border_strong: lerp_hex_oklab(a.border_strong, b.border_strong, t),
+        border_widget: lerp_hex_oklab(a.border_widget, b.border_widget, t),
+        apple_hairline_rgb: lerp_hex_oklab(a.apple_hairline_rgb, b.apple_hairline_rgb, t),
+        apple_hairline_alpha: lerp_u8(a.apple_hairline_alpha, b.apple_hairline_alpha, t),
+        glass_rim_rgb: lerp_hex_oklab(a.glass_rim_rgb, b.glass_rim_rgb, t),
+        glass_rim_alpha: lerp_u8(a.glass_rim_alpha, b.glass_rim_alpha, t),
+        accent: lerp_hex_oklab(a.accent, b.accent, t),
+        accent_hover: lerp_hex_oklab(a.accent_hover, b.accent_hover, t),
+        accent_fg: if t < 0.5 { a.accent_fg } else { b.accent_fg },
+        accent_link: lerp_hex_oklab(a.accent_link, b.accent_link, t),
+    }
+}
+
+const AMBIENT_SPRING_RESPONSE: f32 = 0.62;
 const AMBIENT_SPRING_OMEGA: f32 = std::f32::consts::TAU / AMBIENT_SPRING_RESPONSE;
+const AMBIENT_TRANSITION_SECS: f32 = 0.56;
 const AMBIENT_SETTLE_EPS: f32 = 1e-4;
 
 fn step_critically_damped(x: &mut f32, v: &mut f32, target: f32, omega: f32, dt: f32) {
@@ -1854,6 +1914,10 @@ struct AmbientState {
     last_tick: Instant,
     cached_key: Option<(ThemeId, AdaptiveChromeMode)>,
     cached: Option<ResolvedChrome>,
+    from_chrome: Option<ResolvedChrome>,
+    to_chrome: Option<ResolvedChrome>,
+    blend_key: Option<(ThemeId, AdaptiveChromeMode)>,
+    blend_progress: f32,
 }
 
 impl AmbientState {
@@ -1879,6 +1943,10 @@ impl AmbientState {
             last_tick: Instant::now(),
             cached_key: None,
             cached: None,
+            from_chrome: None,
+            to_chrome: None,
+            blend_key: None,
+            blend_progress: 1.0,
         }
     }
 
@@ -1891,6 +1959,7 @@ impl AmbientState {
             && self.vel.a.abs() < AMBIENT_SETTLE_EPS
             && self.vel.b.abs() < AMBIENT_SETTLE_EPS
             && self.v_strength.abs() < AMBIENT_SETTLE_EPS
+            && self.blend_progress >= 1.0 - 1e-4
     }
 
     fn snap_to_target(&mut self) {
@@ -1902,11 +1971,27 @@ impl AmbientState {
         };
         self.strength = self.target_strength;
         self.v_strength = 0.0;
+        self.blend_progress = 1.0;
+        self.from_chrome = None;
+        self.to_chrome = None;
+        self.blend_key = None;
         self.animating = false;
     }
 
     fn recompute_cache(&mut self, theme: ThemeId, mode: AdaptiveChromeMode) {
-        let resolved = resolve_ambient_chrome(theme, mode, self.cur, self.strength);
+        let resolved = if self.animating
+            && self.blend_key == Some((theme, mode))
+            && self.blend_progress < 1.0
+        {
+            if let (Some(from), Some(to)) = (self.from_chrome, self.to_chrome) {
+                let eased = ease_out_cubic(self.blend_progress);
+                lerp_chrome_oklab(&from, &to, eased)
+            } else {
+                resolve_ambient_chrome(theme, mode, self.cur, self.strength)
+            }
+        } else {
+            resolve_ambient_chrome(theme, mode, self.cur, self.strength)
+        };
         self.cached_key = Some((theme, mode));
         self.cached = Some(resolved);
     }
@@ -1928,6 +2013,15 @@ impl AmbientState {
             }
             return self.animating && !snap;
         }
+
+        // Snapshot exact current rendered chrome BEFORE changing target so interruptions
+        // glide seamlessly from the exact on-screen pixel color with zero snap or jump.
+        let prev_chrome = if self.cached_key == Some((theme, mode)) {
+            self.cached
+                .unwrap_or_else(|| resolve_ambient_chrome(theme, mode, self.cur, self.strength))
+        } else {
+            resolve_ambient_chrome(theme, mode, self.cur, self.strength)
+        };
 
         self.target_seed = seed;
         match seed {
@@ -1957,17 +2051,24 @@ impl AmbientState {
             }
         }
 
-        if snap || self.is_settled() {
+        let next_chrome = resolve_ambient_chrome(theme, mode, self.target, self.target_strength);
+        if snap || (prev_chrome == next_chrome && self.is_settled()) {
             self.snap_to_target();
-            self.recompute_cache(theme, mode);
+            self.cached_key = Some((theme, mode));
+            self.cached = Some(next_chrome);
             return false;
         }
 
+        self.from_chrome = Some(prev_chrome);
+        self.to_chrome = Some(next_chrome);
+        self.blend_key = Some((theme, mode));
+        self.blend_progress = 0.0;
         if !self.animating {
             self.last_tick = Instant::now();
         }
         self.animating = true;
-        self.recompute_cache(theme, mode);
+        self.cached_key = Some((theme, mode));
+        self.cached = Some(prev_chrome);
         true
     }
 
@@ -2009,10 +2110,27 @@ impl AmbientState {
             AMBIENT_SPRING_OMEGA,
             dt,
         );
-        if self.is_settled() {
-            self.snap_to_target();
+        self.blend_progress = (self.blend_progress + dt / AMBIENT_TRANSITION_SECS).min(1.0);
+        if self.blend_key != Some((theme, mode)) {
+            let start = self
+                .cached
+                .unwrap_or_else(|| ResolvedChrome::from_palette(theme));
+            let end = resolve_ambient_chrome(theme, mode, self.target, self.target_strength);
+            self.from_chrome = Some(start);
+            self.to_chrome = Some(end);
+            self.blend_key = Some((theme, mode));
         }
-        self.recompute_cache(theme, mode);
+        if self.is_settled() {
+            let final_chrome = self
+                .to_chrome
+                .filter(|_| self.blend_key == Some((theme, mode)))
+                .unwrap_or_else(|| resolve_ambient_chrome(theme, mode, self.target, self.target_strength));
+            self.snap_to_target();
+            self.cached_key = Some((theme, mode));
+            self.cached = Some(final_chrome);
+        } else {
+            self.recompute_cache(theme, mode);
+        }
         self.animating
     }
 }
@@ -2031,7 +2149,7 @@ fn resolved_chrome_with_strength(theme: ThemeId) -> (ResolvedChrome, f32) {
     let lock = ambient_lock();
     {
         let guard = lock.read().unwrap_or_else(|e| e.into_inner());
-        if guard.strength <= 1e-4 {
+        if !guard.animating && guard.strength <= 1e-4 {
             return (ResolvedChrome::from_palette(theme), 0.0);
         }
         if guard.cached_key == Some((theme, mode)) {
@@ -2041,7 +2159,7 @@ fn resolved_chrome_with_strength(theme: ThemeId) -> (ResolvedChrome, f32) {
         }
     }
     let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
-    if guard.strength <= 1e-4 {
+    if !guard.animating && guard.strength <= 1e-4 {
         return (ResolvedChrome::from_palette(theme), 0.0);
     }
     let resolved = resolve_ambient_chrome(theme, mode, guard.cur, guard.strength);
@@ -2065,6 +2183,9 @@ pub fn set_adaptive_chrome_mode(mode: AdaptiveChromeMode) {
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         guard.cached_key = None;
         guard.cached = None;
+        guard.from_chrome = None;
+        guard.to_chrome = None;
+        guard.blend_key = None;
         if mode == AdaptiveChromeMode::Off && guard.animating {
             guard.snap_to_target();
             AMBIENT_ANIMATING.store(false, Ordering::Release);
@@ -3148,5 +3269,57 @@ mod tests {
         set_ambient_target(None, true);
         set_adaptive_chrome_mode(AdaptiveChromeMode::Subtle);
         set_theme(ThemeId::AppleGlass);
+    }
+
+    #[test]
+    fn chameleon_crossfade_is_smooth_zero_kink_and_interruptible() {
+        let theme = ThemeId::DarkModern;
+        let mode = AdaptiveChromeMode::Subtle;
+        let agy = 0x5E5CE6;
+        let claude = 0xD97757;
+        let codex = 0x30D158;
+
+        let mut st = AmbientState::new();
+        assert!(!st.set_target(Some(agy), true, theme, mode, false));
+        let start_chrome = st.cached.expect("settled agy chrome");
+
+        // Trigger opposing-hue transition Agy -> Claude: frame 0 must stay at exact start color (zero snap).
+        assert!(st.set_target(Some(claude), false, theme, mode, false));
+        assert_eq!(st.cached, Some(start_chrome));
+
+        // Step frame-by-frame at 60Hz: verify small smooth Oklab deltas (no sudden 2-frame kink)
+        // and verify actual intermediate colors differ from both endpoints.
+        let end_chrome = resolve_ambient_chrome(theme, mode, rgb_u32_to_oklab(claude), 1.0);
+        let mut prev_list = rgb_u32_to_oklab(start_chrome.list_active);
+        let total_dist = (rgb_u32_to_oklab(end_chrome.list_active).a - prev_list.a)
+            .hypot(rgb_u32_to_oklab(end_chrome.list_active).b - prev_list.b);
+        let mut distinct_mid_colors = 0usize;
+        for _ in 0..16 {
+            assert!(st.tick_with_dt(1.0 / 60.0, theme, mode));
+            let cur_c = st.cached.unwrap();
+            let cur_lab = rgb_u32_to_oklab(cur_c.list_active);
+            let step_dist = (cur_lab.a - prev_list.a).hypot(cur_lab.b - prev_list.b);
+            assert!(
+                step_dist < total_dist * 0.14,
+                "single-frame hue jump too abrupt: {step_dist:.4} vs total {total_dist:.4}"
+            );
+            if cur_c.list_active != start_chrome.list_active
+                && cur_c.list_active != end_chrome.list_active
+            {
+                distinct_mid_colors += 1;
+            }
+            prev_list = cur_lab;
+        }
+        assert!(distinct_mid_colors >= 12, "transition must smoothly traverse intermediate hues");
+
+        // Interrupt mid-flight toward Codex: frame 0 must keep exact mid-flight pixel color (zero jump).
+        let mid_chrome = st.cached.unwrap();
+        assert!(st.set_target(Some(codex), false, theme, mode, false));
+        assert_eq!(st.cached, Some(mid_chrome));
+        while st.tick_with_dt(1.0 / 60.0, theme, mode) {}
+        assert_eq!(
+            st.cached,
+            Some(resolve_ambient_chrome(theme, mode, rgb_u32_to_oklab(codex), 1.0))
+        );
     }
 }
