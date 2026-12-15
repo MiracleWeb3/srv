@@ -40,6 +40,7 @@ type session struct {
 	transcript *vt.Emulator
 	lines      [historyLines]string
 	count      uint64
+	ioSeq      uint64
 	changed    chan struct{}
 	done       chan struct{}
 	procMu     sync.Mutex
@@ -202,6 +203,7 @@ func (s *session) read() {
 				s.count++
 			}
 			s.transcript.ClearScrollback()
+			s.ioSeq++
 			s.info.Updated = time.Now().UnixMilli()
 			s.signal()
 			s.mu.Unlock()

@@ -505,7 +505,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			check := "/api/session-access/" + parts[1]
 			var meta Info
 			if !workerJSON(r, primary, check, v, &meta) {
-				if s.ownerProxy != nil && r.Method == http.MethodGet && parts[2] == "stream" && workerJSON(r, s.ownerProxy, check, v, &meta) {
+				if s.ownerProxy != nil && r.Method == http.MethodGet && (parts[2] == "stream" || parts[2] == "output") && workerJSON(r, s.ownerProxy, check, v, &meta) {
 					primary = s.ownerProxy
 				} else {
 					missing(w)
@@ -543,7 +543,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 					return
 				}
 			}
-			if primary == s.ownerProxy && (r.Method != http.MethodGet || parts[2] != "stream") {
+			if primary == s.ownerProxy && (r.Method != http.MethodGet || (parts[2] != "stream" && parts[2] != "output")) {
 				missing(w)
 				return
 			}
@@ -631,6 +631,9 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 	r.URL.RawPath = ""
 	if (v.policy != nil || shareForWorker != "") && s.adminClient != nil && (route == "sessions" && r.Method == http.MethodPost || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "restart" || parts[2] == "shell"))) {
 		_ = s.adminClient.prepareTools(r.Context())
+	}
+	if len(parts) == 3 && parts[0] == "sessions" && parts[2] == "ask" && r.Method == http.MethodPost {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	}
 	primary.ServeHTTP(w, r)
 	if r.Method == http.MethodPost && (route == "sessions" || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "close" || parts[2] == "restart" || parts[2] == "shell" || parts[2] == "visibility" || parts[2] == "name"))) {

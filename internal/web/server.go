@@ -459,9 +459,9 @@ func (s *server) handler(private bool) http.Handler {
 		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts) || isSoundPacksRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
-			case "stream":
+			case "stream", "output":
 				known = r.Method == "GET"
-			case "input", "png", "close", "restart", "resize", "redraw", "shell", "visibility", "name":
+			case "input", "ask", "png", "close", "restart", "resize", "redraw", "shell", "visibility", "name":
 				known = r.Method == "POST"
 			}
 		}
@@ -695,9 +695,15 @@ func (s *server) handler(private bool) http.Handler {
 			missing(w)
 			return
 		}
-		if parts[2] == "stream" && r.Method == "GET" {
-			s.stream(w, r, sess, private, v)
-			return
+		if r.Method == "GET" {
+			switch parts[2] {
+			case "stream":
+				s.stream(w, r, sess, private, v)
+				return
+			case "output":
+				s.sessionOutput(w, r, sess)
+				return
+			}
 		}
 		if r.Method != "POST" || !s.writable(sess, v) {
 			missing(w)
@@ -794,6 +800,8 @@ func (s *server) handler(private bool) http.Handler {
 				return
 			}
 			w.WriteHeader(204)
+		case "ask":
+			s.sessionAsk(w, r, sess)
 		case "resize":
 			var size struct{ Cols, Rows int }
 			if !decode(w, r, &size) {

@@ -40,18 +40,17 @@ func readProcStat(pid int) (procStat, bool) {
 	return procStat{pid: pid, ppid: ppid, pgrp: pgrp, sid: sid, start: f[19]}, true
 }
 
-// Snapshot the full descendant tree (including agents in separate PGIDs or setsid children)
-// plus every process in the PTY session/pgrp before signalling, then kill every PID and PGID.
-func killPTYJobs(rootPid int) {
+// collectPTYProcessTree snapshots the descendant tree (including agents in separate
+// PGIDs or setsid children) plus every process sharing rootPid's session/pgrp.
+func collectPTYProcessTree(rootPid int) map[int]procStat {
 	if rootPid <= 1 {
-		return
+		return nil
 	}
 	selfPid := os.Getpid()
-	selfPgrp := syscall.Getpgrp()
 
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return
+		return nil
 	}
 	stats := make(map[int]procStat, len(entries))
 	children := make(map[int][]int)
@@ -93,6 +92,50 @@ func killPTYJobs(rootPid int) {
 			targets[pid] = st
 		}
 	}
+	return targets
+}
+
+func descendantPIDs(rootPid int) []int {
+	targets := collectPTYProcessTree(rootPid)
+	if len(targets) == 0 {
+		return nil
+	}
+	pids := make([]int, 0, len(targets)+1)
+	if rootPid > 1 {
+		pids = append(pids, rootPid)
+	}
+	for pid := range targets {
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+func processFDTargets(pid int) []string {
+	if pid <= 1 {
+		return nil
+	}
+	dir := "/proc/" + strconv.Itoa(pid) + "/fd"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if target, err := os.Readlink(dir + "/" + e.Name()); err == nil && target != "" {
+			out = append(out, target)
+		}
+	}
+	return out
+}
+
+// Snapshot the full descendant tree (including agents in separate PGIDs or setsid children)
+// plus every process in the PTY session/pgrp before signalling, then kill every PID and PGID.
+func killPTYJobs(rootPid int) {
+	targets := collectPTYProcessTree(rootPid)
+	if len(targets) == 0 {
+		return
+	}
+	selfPgrp := syscall.Getpgrp()
 
 	pgrps := make(map[int]struct{})
 	for _, st := range targets {

@@ -2256,6 +2256,14 @@ fn render_notifications_pane(
                     .child(SharedString::from(note)),
             )
         })
+        .when_some(crate::notifications::last_audio_error(), |col, err| {
+            col.child(
+                div()
+                    .text_size(theme::st(10.5))
+                    .text_color(theme::danger_ink())
+                    .child(SharedString::from(format!("Audio playback issue: {err}"))),
+            )
+        })
         .when(voice_pack_rows.is_empty(), |col| {
             col.child(
                 div()

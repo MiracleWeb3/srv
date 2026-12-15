@@ -48,7 +48,7 @@ Section: devel
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1
+Depends: libc6, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libasound2t64 | libasound2
 Maintainer: SRV <https://github.com/MiracleWeb3/srv>
 Homepage: https://github.com/MiracleWeb3/srv
 Description: Native GPU workspace for remote AI agents and SSH servers

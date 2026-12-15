@@ -49,7 +49,7 @@ func TestSessionVisibility(t *testing.T) {
 			t.Fatal("incorrect shared permissions", w.Code, info)
 		}
 		if personal {
-			for _, op := range []string{"input", "resize", "shell", "restart", "close", "png", "redraw", "visibility"} {
+			for _, op := range []string{"input", "ask", "resize", "shell", "restart", "close", "png", "redraw", "visibility"} {
 				if call(s, b, "POST", base+op, `{}`).Code != 404 {
 					t.Fatalf("team can execute %s on owner PTY", op)
 				}

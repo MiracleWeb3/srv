@@ -2074,117 +2074,270 @@ pub fn play_notification_key(
     None
 }
 
+fn last_audio_error_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn record_audio_result(res: Result<(), String>) {
+    if let Ok(mut guard) = last_audio_error_slot().lock() {
+        match res {
+            Ok(()) => *guard = None,
+            Err(msg) => {
+                eprintln!("[srv-audio] {msg}");
+                *guard = Some(msg);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn last_audio_error() -> Option<String> {
+    last_audio_error_slot().lock().ok().and_then(|g| g.clone())
+}
+
+/// Decodes any supported audio file (WAV/PCM/ADPCM, MP3, OGG, FLAC, M4A/AAC) using pure-Rust
+/// Symphonia via `rodio::Decoder` and renders a clean, volume-pre-scaled 16-bit PCM WAV buffer.
+/// Pre-scaling volume into PCM eliminates locale-dependent float CLI flags (e.g. `pw-play --volume 0.60`
+/// parsing as 0.0 under `LC_NUMERIC=ru_RU.UTF-8`) and lets simple WAV players play MP3/OGG/M4A clips.
+pub fn decode_to_scaled_wav_bytes(audio_path: &std::path::Path, volume: f32) -> Result<Vec<u8>, String> {
+    use rodio::Source;
+    use std::io::BufReader;
+
+    let file = std::fs::File::open(audio_path)
+        .map_err(|e| format!("open {}: {e}", audio_path.display()))?;
+    let decoder = rodio::Decoder::new(BufReader::new(file))
+        .map_err(|e| format!("decode {}: {e}", audio_path.display()))?;
+
+    let channels = decoder.channels().max(1);
+    let sample_rate = decoder.sample_rate().max(8_000);
+    let gain = volume.clamp(0.0, 1.0);
+    // Cap at 20 seconds to protect memory against malformed/huge files.
+    let max_samples = (sample_rate as usize)
+        .saturating_mul(channels as usize)
+        .saturating_mul(20);
+
+    let mut pcm: Vec<i16> = Vec::with_capacity((sample_rate as usize).min(max_samples));
+    for sample in decoder.convert_samples::<f32>().take(max_samples) {
+        let scaled = (sample * gain).clamp(-0.98, 0.98);
+        pcm.push((scaled * i16::MAX as f32) as i16);
+    }
+    if pcm.is_empty() {
+        return Err(format!("decoded 0 audio samples from {}", audio_path.display()));
+    }
+
+    let data_bytes = (pcm.len() * 2) as u32;
+    let byte_rate = sample_rate * (channels as u32) * 2;
+    let block_align = channels * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in pcm {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    Ok(wav)
+}
+
+struct TempAudioFile(PathBuf);
+
+impl Drop for TempAudioFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_temp_scaled_wav(audio_path: &std::path::Path, volume: f32) -> Result<TempAudioFile, String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let wav = decode_to_scaled_wav_bytes(audio_path, volume)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "srv-play-{}-{seq}.wav",
+        std::process::id()
+    ));
+    std::fs::write(&path, &wav).map_err(|e| format!("write temp wav: {e}"))?;
+    Ok(TempAudioFile(path))
+}
+
+/// Native in-process audio playback via `rodio` (WASAPI on Windows, CoreAudio on macOS, ALSA on Linux).
+/// Opens the current default output device per clip so headphone / Bluetooth switches work seamlessly,
+/// and decodes WAV/MP3/OGG/FLAC/M4A directly in Rust with zero subprocess or MCI/COM dependencies.
+fn play_via_rodio(audio_path: &std::path::Path, volume: f32) -> Result<(), String> {
+    use std::io::BufReader;
+
+    let file = std::fs::File::open(audio_path)
+        .map_err(|e| format!("open {}: {e}", audio_path.display()))?;
+    let source = rodio::Decoder::new(BufReader::new(file))
+        .map_err(|e| format!("decode {}: {e}", audio_path.display()))?;
+    let (_stream, handle) = rodio::OutputStream::try_default()
+        .map_err(|e| format!("open default audio output: {e}"))?;
+    let sink = rodio::Sink::try_new(&handle)
+        .map_err(|e| format!("create audio sink: {e}"))?;
+    sink.set_volume(volume.clamp(0.0, 1.0));
+    sink.append(source);
+    sink.sleep_until_end();
+    // Brief drain tail prevents WASAPI/CoreAudio buffer teardown from clipping ultra-short foley clicks.
+    std::thread::sleep(Duration::from_millis(35));
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn play_audio_file_blocking(audio_path: &std::path::Path, volume: f32, kind: NotificationKind) {
     use std::process::{Command, Stdio};
 
-    let path_str = audio_path.to_string_lossy().to_string();
     let vol = volume.clamp(0.0, 1.0);
-    let pw_vol = format!("{vol:.2}");
-    let pa_vol = format!("{}", (vol * 65536.0).round() as u32);
-    let pct_vol = format!("{}", (vol * 100.0).round() as u32);
-    let mpg_scale = format!("{}", (vol * 32768.0).round() as u32);
-    let ext = audio_path
+    let is_wav = audio_path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let is_wav = ext == "wav";
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
 
-    let mut players: Vec<(&str, Vec<String>)> = Vec::new();
-    if is_wav {
-        players.push(("pw-play", vec!["--volume".into(), pw_vol.clone(), path_str.clone()]));
-        players.push(("paplay", vec![format!("--volume={pa_vol}"), path_str.clone()]));
-        players.push(("aplay", vec!["-q".into(), path_str.clone()]));
-        players.push((
-            "ffplay",
-            vec![
-                "-nodisp".into(),
-                "-autoexit".into(),
-                "-loglevel".into(),
-                "quiet".into(),
-                "-volume".into(),
-                pct_vol.clone(),
-                path_str.clone(),
-            ],
-        ));
-        players.push((
-            "mpv",
-            vec![
-                "--no-video".into(),
-                "--really-quiet".into(),
-                format!("--volume={pct_vol}"),
-                path_str.clone(),
-            ],
-        ));
+    // Bake volume into a clean PCM WAV when volume < 100% or clip is MP3/OGG/FLAC/M4A so
+    // PipeWire (`pw-play`) and PulseAudio (`paplay`) never depend on locale-sensitive `--volume`
+    // float parsing (which silently mutes under `LC_NUMERIC=ru_RU.UTF-8`) or external MP3 codecs.
+    let temp_wav = if !is_wav || (vol - 1.0).abs() > 0.02 {
+        write_temp_scaled_wav(audio_path, vol).ok()
     } else {
-        // Non-WAV voice clips (.mp3/.ogg/.m4a): prefer decoders with reliable MP3/AAC support first.
-        players.push((
-            "ffplay",
-            vec![
-                "-nodisp".into(),
-                "-autoexit".into(),
-                "-loglevel".into(),
-                "quiet".into(),
-                "-volume".into(),
-                pct_vol.clone(),
-                path_str.clone(),
-            ],
-        ));
-        players.push((
-            "mpv",
-            vec![
-                "--no-video".into(),
-                "--really-quiet".into(),
-                format!("--volume={pct_vol}"),
-                path_str.clone(),
-            ],
-        ));
-        if ext == "mp3" {
-            players.push(("mpg123", vec!["-q".into(), "-f".into(), mpg_scale, path_str.clone()]));
-        }
-        players.push(("gst-play-1.0", vec!["--quiet".into(), format!("--volume={pw_vol}"), path_str.clone()]));
-        players.push(("pw-play", vec!["--volume".into(), pw_vol, path_str.clone()]));
-        players.push(("paplay", vec![format!("--volume={pa_vol}"), path_str.clone()]));
-    }
-    for (bin, args) in players {
-        if let Ok(status) = Command::new(bin)
-            .args(&args)
+        None
+    };
+    let wav_target = temp_wav
+        .as_ref()
+        .map(|t| t.0.as_path())
+        .unwrap_or(audio_path);
+    let wav_str = wav_target.to_string_lossy().to_string();
+
+    let run_cli = |bin: &str, args: &[String]| -> bool {
+        Command::new(bin)
+            .args(args)
+            .env("LC_NUMERIC", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-        {
-            if status.success() {
+            .is_ok_and(|s| s.success())
+    };
+
+    // 1. Prefer PipeWire / PulseAudio session utilities on clean pre-scaled PCM WAV so audio
+    //    always follows the user's active desktop sink (Bluetooth headphones, USB DAC, etc.).
+    if is_wav || temp_wav.is_some() {
+        for (bin, args) in [
+            ("pw-play", vec![wav_str.clone()]),
+            ("paplay", vec![wav_str.clone()]),
+        ] {
+            if run_cli(bin, &args) {
+                record_audio_result(Ok(()));
                 return;
             }
         }
     }
+
+    // 2. Native in-process ALSA playback via rodio (works with zero external audio binaries).
+    let rodio_err = match play_via_rodio(audio_path, vol) {
+        Ok(()) => {
+            record_audio_result(Ok(()));
+            return;
+        }
+        Err(e) => e,
+    };
+
+    // 3. Last-resort CLI fallbacks with forced C numeric locale.
+    let orig_str = audio_path.to_string_lossy().to_string();
+    let pct_vol = format!("{}", (vol * 100.0).round() as u32);
+    let pw_vol = format!("{vol:.2}");
+    let fallback_players: Vec<(&str, Vec<String>)> = vec![
+        ("aplay", vec!["-q".into(), wav_str.clone()]),
+        (
+            "ffplay",
+            vec![
+                "-nodisp".into(),
+                "-autoexit".into(),
+                "-loglevel".into(),
+                "quiet".into(),
+                "-volume".into(),
+                pct_vol.clone(),
+                orig_str.clone(),
+            ],
+        ),
+        (
+            "mpv",
+            vec![
+                "--no-video".into(),
+                "--really-quiet".into(),
+                format!("--volume={pct_vol}"),
+                orig_str.clone(),
+            ],
+        ),
+        (
+            "gst-play-1.0",
+            vec!["--quiet".into(), format!("--volume={pw_vol}"), orig_str],
+        ),
+    ];
+    for (bin, args) in &fallback_players {
+        if run_cli(bin, args) {
+            record_audio_result(Ok(()));
+            return;
+        }
+    }
+
     let sound_id = match kind {
         NotificationKind::Question => "dialog-information",
         NotificationKind::Completed => "complete",
         NotificationKind::Stalled | NotificationKind::Exited => "dialog-warning",
         NotificationKind::Bell => "bell",
     };
-    let _ = Command::new("canberra-gtk-play")
-        .args(["-i", sound_id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    if run_cli("canberra-gtk-play", &["-i".into(), sound_id.into()]) {
+        record_audio_result(Ok(()));
+        return;
+    }
+    record_audio_result(Err(format!(
+        "Linux audio failed (pw-play/paplay unavailable; rodio: {rodio_err})"
+    )));
 }
 
 #[cfg(target_os = "macos")]
 fn play_audio_file_blocking(audio_path: &std::path::Path, volume: f32, _kind: NotificationKind) {
     use std::process::{Command, Stdio};
-    let vol = format!("{:.2}", volume.clamp(0.0, 1.0));
-    let _ = Command::new("afplay")
-        .args(["-v", &vol])
-        .arg(audio_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+
+    let vol = volume.clamp(0.0, 1.0);
+    // 1. Primary: native CoreAudio via rodio (zero subprocess, PATH, or locale issues inside .app).
+    let rodio_err = match play_via_rodio(audio_path, vol) {
+        Ok(()) => {
+            record_audio_result(Ok(()));
+            return;
+        }
+        Err(e) => e,
+    };
+
+    // 2. Fallback: explicit /usr/bin/afplay with C numeric locale so `-v 0.60` always parses cleanly.
+    let vol_s = format!("{vol:.2}");
+    for bin in ["/usr/bin/afplay", "afplay"] {
+        if Command::new(bin)
+            .args(["-v", &vol_s])
+            .arg(audio_path)
+            .env("LC_NUMERIC", "C")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            record_audio_result(Ok(()));
+            return;
+        }
+    }
+    record_audio_result(Err(format!(
+        "macOS audio failed (rodio: {rodio_err}; /usr/bin/afplay failed)"
+    )));
 }
 
 #[cfg(target_os = "windows")]
@@ -2194,56 +2347,53 @@ fn play_audio_file_blocking(audio_path: &std::path::Path, volume: f32, _kind: No
     #[link(name = "winmm")]
     extern "system" {
         fn PlaySoundW(psz_sound: *const u16, hmod: isize, fdw_sound: u32) -> i32;
-        fn mciSendStringW(
-            lpsz_command: *const u16,
-            lpsz_return_string: *mut u16,
-            cch_return: u32,
-            hwnd_callback: isize,
-        ) -> u32;
     }
 
+    let vol = volume.clamp(0.0, 1.0);
+    // 1. Primary: native WASAPI via rodio — plays WAV/MP3/OGG/FLAC/M4A directly in-process
+    //    without fragile Win16 MCI (`mciSendStringW` fails silently on background threads / Unicode paths).
+    let rodio_err = match play_via_rodio(audio_path, vol) {
+        Ok(()) => {
+            record_audio_result(Ok(()));
+            return;
+        }
+        Err(e) => e,
+    };
+
+    // 2. Fallback: decode + volume-scale to temp PCM WAV in Rust and play via PlaySoundW.
     let is_wav = audio_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    let temp_wav = if !is_wav || (vol - 1.0).abs() > 0.02 {
+        write_temp_scaled_wav(audio_path, vol).ok()
+    } else {
+        None
+    };
+    let target = temp_wav
+        .as_ref()
+        .map(|t| t.0.as_path())
+        .or_else(|| is_wav.then_some(audio_path));
 
-    // Use MCI (in winmm.dll) for MP3/M4A or volume-scaled voice clips; PlaySoundW fast path for pre-scaled WAV.
-    let use_mci = !is_wav || (volume - 1.0).abs() > 0.05;
-    if use_mci {
-        static MCI_SEQ: AtomicU64 = AtomicU64::new(1);
-        let alias = format!("srvsfx{}", MCI_SEQ.fetch_add(1, Ordering::Relaxed));
-        let path_s = audio_path.to_string_lossy().replace('"', "");
-        let vol_mci = (volume.clamp(0.0, 1.0) * 1000.0).round() as u32;
-        let run_mci = |cmd: &str| -> u32 {
-            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe { mciSendStringW(wide.as_ptr(), std::ptr::null_mut(), 0, 0) }
-        };
-        let opened = run_mci(&format!("open \"{path_s}\" type mpegvideo alias {alias}")) == 0
-            || run_mci(&format!("open \"{path_s}\" alias {alias}")) == 0;
-        if opened {
-            let _ = run_mci(&format!("setaudio {alias} volume to {vol_mci}"));
-            let rc = run_mci(&format!("play {alias} wait"));
-            let _ = run_mci(&format!("close {alias}"));
-            if rc == 0 {
-                return;
-            }
-        }
-    }
-
-    if is_wav {
+    if let Some(wav_path) = target {
         const SND_SYNC: u32 = 0x0000;
         const SND_NODEFAULT: u32 = 0x0002;
         const SND_FILENAME: u32 = 0x0002_0000;
 
-        let wide: Vec<u16> = audio_path
+        let wide: Vec<u16> = wav_path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        unsafe {
-            let _ = PlaySoundW(wide.as_ptr(), 0, SND_FILENAME | SND_SYNC | SND_NODEFAULT);
+        let ok = unsafe { PlaySoundW(wide.as_ptr(), 0, SND_FILENAME | SND_SYNC | SND_NODEFAULT) } != 0;
+        if ok {
+            record_audio_result(Ok(()));
+            return;
         }
     }
+    record_audio_result(Err(format!(
+        "Windows audio failed (WASAPI rodio: {rodio_err}; PlaySoundW fallback failed)"
+    )));
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -2894,5 +3044,35 @@ mod tests {
             assert_eq!(&wav[0..4], b"RIFF");
             assert!(peak(&wav) > 300, "foley {ev:?} too quiet");
         }
+    }
+
+    #[test]
+    fn decodes_and_scales_audio_to_pcm_wav() {
+        let peak = |wav: &[u8]| {
+            wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        };
+        let src_wav = synthesize_chime_wav_with(NotificationKind::Completed, SoundPreset::TahoeTrophy, 1.0);
+        let dir = std::env::temp_dir().join(format!("srv-audio-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src_path = dir.join("clip.wav");
+        std::fs::write(&src_path, &src_wav).expect("write test wav");
+
+        let full = decode_to_scaled_wav_bytes(&src_path, 1.0).expect("decode full");
+        let half = decode_to_scaled_wav_bytes(&src_path, 0.45).expect("decode half");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(&full[0..4], b"RIFF");
+        assert_eq!(&full[8..12], b"WAVE");
+        assert!(peak(&full) > 5000, "decoded full peak too low: {}", peak(&full));
+        assert!(
+            peak(&full) > peak(&half) && peak(&half) > 1000,
+            "volume scaling failed: full={} half={}",
+            peak(&full),
+            peak(&half)
+        );
     }
 }
