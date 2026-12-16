@@ -107,6 +107,10 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(70 * time.Second))
 	})
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(4*time.Second))
+	})
 	go func() {
 		defer cancel()
 		for {
@@ -163,7 +167,7 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 
 	pollTicker := time.NewTicker(1 * time.Second)
 	defer pollTicker.Stop()
-	pingTicker := time.NewTicker(15 * time.Second)
+	pingTicker := time.NewTicker(10 * time.Second)
 	defer pingTicker.Stop()
 
 	closeRetired := func() {

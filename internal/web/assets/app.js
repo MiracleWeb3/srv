@@ -56,6 +56,8 @@ let gridPreviewTimer = null;
 let eventsSocket = null;
 let eventsConnected = false;
 let eventsRetry = null;
+let eventsWatchdog = null;
+let eventsLastRxAt = 0;
 let eventsBackoff = 500;
 
 const target = (op, id = active) => 'sessions/' + id + '/' + op;
@@ -914,6 +916,8 @@ async function refresh() {
 function disconnectEvents() {
   clearTimeout(eventsRetry);
   eventsRetry = null;
+  clearInterval(eventsWatchdog);
+  eventsWatchdog = null;
   eventsConnected = false;
   if (eventsSocket) {
     eventsSocket.onopen = eventsSocket.onmessage = eventsSocket.onclose = eventsSocket.onerror = null;
@@ -931,14 +935,24 @@ function connectEvents() {
   try { ws = new WebSocket(wsURL('api/events?preview=0')); }
   catch { scheduleEventsRetry(); return; }
   eventsSocket = ws;
+  eventsLastRxAt = Date.now();
+  clearInterval(eventsWatchdog);
+  eventsWatchdog = setInterval(() => {
+    if (ws !== eventsSocket) { clearInterval(eventsWatchdog); return; }
+    if (!document.hidden && navigator.onLine && Date.now() - eventsLastRxAt > 20000) {
+      refresh().catch(() => {});
+    }
+  }, 20000);
   ws.onopen = () => {
     if (ws !== eventsSocket) return;
     eventsConnected = true;
+    eventsLastRxAt = Date.now();
     eventsBackoff = 500;
     updateSyncIndicator();
   };
   ws.onmessage = e => {
     if (ws !== eventsSocket) return;
+    eventsLastRxAt = Date.now();
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
     if (msg.type === 'sessions' && Array.isArray(msg.sessions)) applySessions(msg.sessions);
@@ -946,12 +960,23 @@ function connectEvents() {
   };
   ws.onclose = () => {
     if (ws !== eventsSocket) return;
+    clearInterval(eventsWatchdog);
+    eventsWatchdog = null;
     eventsSocket = null;
     eventsConnected = false;
     updateSyncIndicator();
     scheduleEventsRetry();
   };
   ws.onerror = () => ws.close();
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && navigator.onLine) {
+      refresh().catch(() => {});
+      if (!eventsSocket || eventsSocket.readyState !== WebSocket.OPEN) connectEvents();
+    }
+  });
 }
 
 function scheduleEventsRetry() {

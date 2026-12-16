@@ -1520,6 +1520,8 @@ pub struct Workspace {
     rt: Arc<Runtime>,
     clients: HashMap<String, NodeClient>,
     event_stops: HashMap<String, mpsc::UnboundedSender<()>>,
+    last_events_rx_by_server: HashMap<String, std::time::Instant>,
+    last_events_heal_by_server: HashMap<String, std::time::Instant>,
     pub(crate) active_server: String,
     online_map: HashMap<String, bool>,
     catalog_by_server: HashMap<String, CatalogResponse>,
@@ -1963,6 +1965,8 @@ impl Workspace {
             rt,
             clients: HashMap::new(),
             event_stops: HashMap::new(),
+            last_events_rx_by_server: HashMap::new(),
+            last_events_heal_by_server: HashMap::new(),
             active_server,
             online_map: HashMap::new(),
             catalog_by_server: HashMap::new(),
@@ -2710,17 +2714,18 @@ impl Workspace {
         let host = srv.host.clone();
         self.clients.insert(host.clone(), client.clone());
 
-        // Fetch initial catalog & system stats.
+        // Fetch initial catalog, sessions snapshot, and system stats immediately.
         let cat_client = client.clone();
         let cat_host = host.clone();
         let (cat_tx, cat_rx) = tokio::sync::oneshot::channel();
         self.rt.spawn(async move {
             let cat = cat_client.catalog().await.ok();
             let stats = cat_client.system_stats().await.ok();
-            let _ = cat_tx.send((cat, stats));
+            let sessions = cat_client.list_sessions().await.ok();
+            let _ = cat_tx.send((cat, stats, sessions));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((cat, stats)) = cat_rx.await {
+            if let Ok((cat, stats, sessions)) = cat_rx.await {
                 let _ = this.update(cx, |ws, cx| {
                     if let Some(c) = cat {
                         ws.catalog_by_server.insert(cat_host.clone(), c);
@@ -2730,146 +2735,179 @@ impl Workspace {
                         ws.record_telemetry_sample(&cat_host, &st);
                         ws.stats_by_server.insert(cat_host.clone(), st);
                     }
+                    if let Some(list) = sessions {
+                        ws.apply_sessions_snapshot(&cat_host, list, cx);
+                    }
                     cx.notify();
                 });
             }
         })
         .detach();
 
-        // Subscribe to live `/api/events` WebSocket stream.
+        self.start_events_subscription(&host, client, cx);
+        true
+    }
+
+    /// Applies an authoritative session list snapshot (from `/api/events` WS or HTTP reconcile)
+    /// and returns `true` when visible sidebar/tab state changed and needs a repaint.
+    fn apply_sessions_snapshot(
+        &mut self,
+        ev_host: &str,
+        list: Vec<SessionInfo>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let was_online = self.online_map.insert(ev_host.to_string(), true);
+
+        // Retire closing markers once the server confirms the session is gone
+        // (or after 10s so a failed close never hides a live remote session forever).
+        let live_ids: HashSet<String> = list.iter().map(|s| s.id.clone()).collect();
+        let now_close = std::time::Instant::now();
+        self.closing_sessions.retain(|(h, sid), ts| {
+            h != ev_host
+                || (live_ids.contains(sid)
+                    && now_close.duration_since(*ts) < Duration::from_secs(10))
+        });
+
+        let list: Vec<SessionInfo> = list
+            .into_iter()
+            .filter(|s| {
+                !self
+                    .closing_sessions
+                    .contains_key(&(ev_host.to_string(), s.id.clone()))
+            })
+            .collect();
+
+        // Detect question/approval, exit, and work activity across all sessions.
+        let notif_events =
+            self.session_notifier
+                .update(ev_host, &list, std::time::Instant::now());
+        for nev in notif_events {
+            self.emit_session_notification(&nev, cx);
+        }
+
+        // Update metadata in open panes and remove tabs whose session closed on server.
+        let mut vanished: Vec<String> = Vec::new();
+        for group in &self.groups {
+            for tab in &group.tabs {
+                if tab.server_host == ev_host {
+                    if let (Some(sid), Some(pane)) = (tab.session_id(), tab.terminal_pane()) {
+                        if let Some(updated) = list.iter().find(|s| s.id == sid) {
+                            let u = updated.clone();
+                            pane.update(cx, |p, cx| {
+                                p.seen_in_server_list = true;
+                                p.update_session_meta(u, cx);
+                            });
+                        } else {
+                            let (seen, keep_open, age) = {
+                                let p = pane.read(cx);
+                                (
+                                    p.seen_in_server_list,
+                                    p.keep_open_on_exit,
+                                    p.opened_at.elapsed(),
+                                )
+                            };
+                            if should_close_vanished_tab(
+                                was_online == Some(true),
+                                seen,
+                                keep_open,
+                                age,
+                            ) {
+                                vanished.push(sid.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for sid in vanished {
+            self.close_tabs_for_remote_exit(ev_host, &sid, cx);
+        }
+
+        // Skip full Workspace re-render if nothing visible in sidebar/tabs changed
+        // (ignores rapidly changing `updated` timestamps and `preview` lines).
+        let visible_changed = was_online != Some(true)
+            || self
+                .sessions_by_server
+                .get(ev_host)
+                .map(|prev| {
+                    prev.len() != list.len()
+                        || prev.iter().zip(list.iter()).any(|(a, b)| {
+                            a.id != b.id
+                                || a.name != b.name
+                                || a.dir != b.dir
+                                || a.agent != b.agent
+                                || a.worker != b.worker
+                                || a.exited != b.exited
+                                || a.waiting != b.waiting
+                                || a.read_only != b.read_only
+                        })
+                })
+                .unwrap_or(true);
+
+        // Auto-open the first live session ONCE per server connection (never reopen closed last tab).
+        let can_auto_open = self.settings.auto_open_session
+            && ev_host == self.active_server
+            && !self.auto_opened_servers.contains(ev_host)
+            && self.total_tabs() == 0;
+        let first_live = list
+            .iter()
+            .find(|s| !s.exited)
+            .or_else(|| list.first())
+            .cloned();
+        self.sessions_by_server.insert(ev_host.to_string(), list);
+        let mut did_auto_open = false;
+        if can_auto_open {
+            if let Some(sess) = first_live {
+                self.auto_opened_servers.insert(ev_host.to_string());
+                self.open_session_tab(ev_host, sess, false, cx);
+                did_auto_open = true;
+            }
+        }
+        visible_changed || did_auto_open
+    }
+
+    /// Starts (or silently recycles) the `/api/events` WebSocket subscription for one server.
+    fn start_events_subscription(
+        &mut self,
+        host: &str,
+        client: NodeClient,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old_stop) = self.event_stops.remove(host) {
+            let _ = old_stop.send(());
+        }
         let (stop_tx, mut ev_rx) = client.spawn_events_stream(self.rt.handle());
-        self.event_stops.insert(host.clone(), stop_tx);
-        let ev_host = host;
+        self.event_stops.insert(host.to_string(), stop_tx);
+        self.last_events_rx_by_server
+            .insert(host.to_string(), std::time::Instant::now());
+        let ev_host = host.to_string();
         cx.spawn(async move |this, cx| {
             while let Some(ev) = ev_rx.recv().await {
                 let alive = this.update(cx, |ws, cx| {
                     match ev {
                         NodeEvent::Connected => {
+                            ws.last_events_rx_by_server
+                                .insert(ev_host.clone(), std::time::Instant::now());
                             ws.online_map.insert(ev_host.clone(), true);
+                        }
+                        NodeEvent::Heartbeat => {
+                            ws.last_events_rx_by_server
+                                .insert(ev_host.clone(), std::time::Instant::now());
+                            return;
                         }
                         NodeEvent::Disconnected(_) => {
                             ws.online_map.insert(ev_host.clone(), false);
                         }
                         NodeEvent::Sessions(list) => {
-                            let was_online = ws.online_map.insert(ev_host.clone(), true);
-
-                            // Retire closing markers once the server confirms the session is gone
-                            // (or after 10s so a failed close never hides a live remote session forever).
-                            let live_ids: HashSet<String> =
-                                list.iter().map(|s| s.id.clone()).collect();
-                            let now_close = std::time::Instant::now();
-                            ws.closing_sessions.retain(|(h, sid), ts| {
-                                h != &ev_host
-                                    || (live_ids.contains(sid)
-                                        && now_close.duration_since(*ts)
-                                            < Duration::from_secs(10))
-                            });
-
-                            let list: Vec<SessionInfo> = list
-                                .into_iter()
-                                .filter(|s| {
-                                    !ws.closing_sessions
-                                        .contains_key(&(ev_host.clone(), s.id.clone()))
-                                })
-                                .collect();
-
-                            // Detect question/approval, exit, and work activity across all sessions.
-                            let notif_events = ws.session_notifier.update(
-                                &ev_host,
-                                &list,
-                                std::time::Instant::now(),
-                            );
-                            for nev in notif_events {
-                                ws.emit_session_notification(&nev, cx);
-                            }
-
-                            // Update metadata in open panes and remove tabs whose session closed on server.
-                            let mut vanished: Vec<String> = Vec::new();
-                            for group in &ws.groups {
-                                for tab in &group.tabs {
-                                    if tab.server_host == ev_host {
-                                        if let (Some(sid), Some(pane)) =
-                                            (tab.session_id(), tab.terminal_pane())
-                                        {
-                                            if let Some(updated) =
-                                                list.iter().find(|s| s.id == sid)
-                                            {
-                                                let u = updated.clone();
-                                                pane.update(cx, |p, cx| {
-                                                    p.seen_in_server_list = true;
-                                                    p.update_session_meta(u, cx);
-                                                });
-                                            } else {
-                                                let (seen, keep_open, age) = {
-                                                    let p = pane.read(cx);
-                                                    (
-                                                        p.seen_in_server_list,
-                                                        p.keep_open_on_exit,
-                                                        p.opened_at.elapsed(),
-                                                    )
-                                                };
-                                                if should_close_vanished_tab(
-                                                    was_online == Some(true),
-                                                    seen,
-                                                    keep_open,
-                                                    age,
-                                                ) {
-                                                    vanished.push(sid.to_string());
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            for sid in vanished {
-                                ws.close_tabs_for_remote_exit(&ev_host, &sid, cx);
-                            }
-
-                            // Skip full Workspace re-render if nothing visible in sidebar/tabs changed
-                            // (ignores rapidly changing `updated` timestamps and `preview` lines).
-                            let visible_changed = was_online != Some(true)
-                                || ws
-                                    .sessions_by_server
-                                    .get(&ev_host)
-                                    .map(|prev| {
-                                        prev.len() != list.len()
-                                            || prev.iter().zip(list.iter()).any(|(a, b)| {
-                                                a.id != b.id
-                                                    || a.name != b.name
-                                                    || a.dir != b.dir
-                                                    || a.agent != b.agent
-                                                    || a.worker != b.worker
-                                                    || a.exited != b.exited
-                                                    || a.waiting != b.waiting
-                                                    || a.read_only != b.read_only
-                                            })
-                                    })
-                                    .unwrap_or(true);
-
-                            // Auto-open the first live session ONCE per server connection (never reopen closed last tab).
-                            let can_auto_open = ws.settings.auto_open_session
-                                && ev_host == ws.active_server
-                                && !ws.auto_opened_servers.contains(&ev_host)
-                                && ws.total_tabs() == 0;
-                            let first_live = list
-                                .iter()
-                                .find(|s| !s.exited)
-                                .or_else(|| list.first())
-                                .cloned();
-                            ws.sessions_by_server.insert(ev_host.clone(), list);
-                            let mut did_auto_open = false;
-                            if can_auto_open {
-                                if let Some(sess) = first_live {
-                                    ws.auto_opened_servers.insert(ev_host.clone());
-                                    ws.open_session_tab(&ev_host, sess, false, cx);
-                                    did_auto_open = true;
-                                }
-                            }
-                            if !visible_changed && !did_auto_open {
+                            ws.last_events_rx_by_server
+                                .insert(ev_host.clone(), std::time::Instant::now());
+                            if !ws.apply_sessions_snapshot(&ev_host, list, cx) {
                                 return;
                             }
                         }
                         NodeEvent::Grants(grants) => {
+                            ws.last_events_rx_by_server
+                                .insert(ev_host.clone(), std::time::Instant::now());
                             ws.grants_by_server.insert(ev_host.clone(), grants);
                         }
                     }
@@ -2881,11 +2919,11 @@ impl Workspace {
             }
         })
         .detach();
-        true
     }
 
     fn start_stats_loop(&mut self, cx: &mut Context<Self>) {
-        let (tx, mut rx) = mpsc::unbounded_channel::<(String, SystemStats)>();
+        let (tx, mut rx) =
+            mpsc::unbounded_channel::<(String, Option<SystemStats>, Option<Vec<SessionInfo>>)>();
         let clients_snapshot: Vec<(String, NodeClient)> = self
             .clients
             .iter()
@@ -2894,11 +2932,20 @@ impl Workspace {
         self.rt.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(6));
             interval.tick().await;
+            let mut tick: u64 = 0;
             loop {
                 interval.tick().await;
+                tick = tick.wrapping_add(1);
+                let reconcile_sessions = tick % 2 == 0;
                 for (host, client) in &clients_snapshot {
-                    if let Ok(st) = client.system_stats().await {
-                        if tx.send((host.clone(), st)).is_err() {
+                    let st = client.system_stats().await.ok();
+                    let sess = if reconcile_sessions {
+                        client.list_sessions().await.ok()
+                    } else {
+                        None
+                    };
+                    if st.is_some() || sess.is_some() {
+                        if tx.send((host.clone(), st, sess)).is_err() {
                             return;
                         }
                     }
@@ -2906,12 +2953,40 @@ impl Workspace {
             }
         });
         cx.spawn(async move |this, cx| {
-            while let Some((host, st)) = rx.recv().await {
+            while let Some((host, st, sess)) = rx.recv().await {
                 let alive = this.update(cx, |ws, cx| {
+                    let mut should_notify = false;
                     let is_active = ws.active_server == host;
-                    ws.record_telemetry_sample(&host, &st);
-                    ws.stats_by_server.insert(host, st);
-                    if is_active {
+                    if let Some(st) = st {
+                        ws.record_telemetry_sample(&host, &st);
+                        ws.stats_by_server.insert(host.clone(), st);
+                        if is_active {
+                            should_notify = true;
+                        }
+                    }
+                    if let Some(list) = sess {
+                        if ws.apply_sessions_snapshot(&host, list, cx) {
+                            should_notify = true;
+                        }
+                        // Self-heal: if HTTP is healthy while `/api/events` WS has been silent
+                        // for >=35s (e.g. post-sleep NAT drop), silently recycle the WS stream.
+                        let ws_stale = ws
+                            .last_events_rx_by_server
+                            .get(&host)
+                            .map_or(true, |t| t.elapsed() >= Duration::from_secs(35));
+                        let heal_ready = ws
+                            .last_events_heal_by_server
+                            .get(&host)
+                            .map_or(true, |t| t.elapsed() >= Duration::from_secs(30));
+                        if ws_stale && heal_ready {
+                            if let Some(cli) = ws.clients.get(&host).cloned() {
+                                ws.last_events_heal_by_server
+                                    .insert(host.clone(), std::time::Instant::now());
+                                ws.start_events_subscription(&host, cli, cx);
+                            }
+                        }
+                    }
+                    if should_notify {
                         cx.notify();
                     }
                 });

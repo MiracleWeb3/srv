@@ -40,44 +40,52 @@ pub struct CatalogResponse {
     pub is_admin: bool,
 }
 
+fn de_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub host: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub dir: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub agent: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub cols: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub rows: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub worker: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub started: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub updated: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub exited: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub shell: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub shared: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub read_only: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub can_share: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub share_read_only: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub preview: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub waiting: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub revision: String,
 }
 
@@ -409,6 +417,7 @@ pub enum TerminalOutbound {
 #[derive(Debug, Clone)]
 pub enum NodeEvent {
     Connected,
+    Heartbeat,
     Sessions(Vec<SessionInfo>),
     Grants(Vec<GrantView>),
     Disconnected(String),
@@ -691,20 +700,43 @@ impl NodeClient {
                     req.headers_mut().insert("Authorization", hv);
                 }
 
-                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
-                    Ok((ws_stream, _)) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio_tungstenite::connect_async_with_config(req, None, true),
+                )
+                .await
+                {
+                    Ok(Ok((ws_stream, _))) => {
                         backoff_ms = 350;
                         let _ = ev_tx.send(FileWatchEvent::Connected { live_ws: true });
                         let (mut write, mut read) = ws_stream.split();
+                        let mut last_rx = Instant::now();
+                        let mut ping_iv = tokio::time::interval_at(
+                            tokio::time::Instant::now() + Duration::from_secs(15),
+                            Duration::from_secs(15),
+                        );
+                        ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         loop {
                             tokio::select! {
                                 _ = stop_rx.recv() => {
-                                    let _ = write.send(Message::Close(None)).await;
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), write.send(Message::Close(None))).await;
                                     return;
+                                }
+                                _ = ping_iv.tick() => {
+                                    if last_rx.elapsed() >= Duration::from_secs(40) {
+                                        break;
+                                    }
+                                    if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Ping(b"srv-fw".to_vec().into())))
+                                        .await
+                                        .map_or(true, |r| r.is_err())
+                                    {
+                                        break;
+                                    }
                                 }
                                 msg = read.next() => {
                                     match msg {
                                         Some(Ok(Message::Text(txt))) => {
+                                            last_rx = Instant::now();
                                             #[derive(Deserialize)]
                                             struct RawEv {
                                                 #[serde(default)]
@@ -740,7 +772,16 @@ impl NodeClient {
                                             }
                                         }
                                         Some(Ok(Message::Ping(p))) => {
-                                            let _ = write.send(Message::Pong(p)).await;
+                                            last_rx = Instant::now();
+                                            if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Pong(p)))
+                                                .await
+                                                .map_or(true, |r| r.is_err())
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                                            last_rx = Instant::now();
                                         }
                                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                                         _ => {}
@@ -749,12 +790,12 @@ impl NodeClient {
                             }
                         }
                     }
-                    Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                    Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
                         if resp.status().as_u16() == 404 =>
                     {
                         break 'ws_loop;
                     }
-                    Err(_) => {}
+                    Ok(Err(_)) | Err(_) => {}
                 }
 
                 let _ = ev_tx.send(FileWatchEvent::Connected { live_ws: false });
@@ -840,19 +881,42 @@ impl NodeClient {
                 if let Ok(hv) = HeaderValue::from_str(&auth) {
                     req.headers_mut().insert("Authorization", hv);
                 }
-                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
-                    Ok((ws_stream, _)) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio_tungstenite::connect_async_with_config(req, None, true),
+                )
+                .await
+                {
+                    Ok(Ok((ws_stream, _))) => {
                         backoff_ms = 500;
                         let (mut write, mut read) = ws_stream.split();
+                        let mut last_rx = Instant::now();
+                        let mut ping_iv = tokio::time::interval_at(
+                            tokio::time::Instant::now() + Duration::from_secs(15),
+                            Duration::from_secs(15),
+                        );
+                        ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         loop {
                             tokio::select! {
                                 _ = stop_rx.recv() => {
-                                    let _ = write.send(Message::Close(None)).await;
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), write.send(Message::Close(None))).await;
                                     return;
+                                }
+                                _ = ping_iv.tick() => {
+                                    if last_rx.elapsed() >= Duration::from_secs(40) {
+                                        break;
+                                    }
+                                    if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Ping(b"srv-dw".to_vec().into())))
+                                        .await
+                                        .map_or(true, |r| r.is_err())
+                                    {
+                                        break;
+                                    }
                                 }
                                 msg = read.next() => {
                                     match msg {
                                         Some(Ok(Message::Text(txt))) => {
+                                            last_rx = Instant::now();
                                             #[derive(Deserialize)]
                                             struct ActEv {
                                                 #[serde(default)]
@@ -867,7 +931,16 @@ impl NodeClient {
                                             }
                                         }
                                         Some(Ok(Message::Ping(p))) => {
-                                            let _ = write.send(Message::Pong(p)).await;
+                                            last_rx = Instant::now();
+                                            if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Pong(p)))
+                                                .await
+                                                .map_or(true, |r| r.is_err())
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                                            last_rx = Instant::now();
                                         }
                                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                                         _ => {}
@@ -876,12 +949,12 @@ impl NodeClient {
                             }
                         }
                     }
-                    Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                    Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
                         if resp.status().as_u16() == 404 =>
                     {
                         return;
                     }
-                    Err(_) => {}
+                    Ok(Err(_)) | Err(_) => {}
                 }
                 tokio::select! {
                     _ = stop_rx.recv() => return,
@@ -1462,20 +1535,45 @@ impl NodeClient {
                     return;
                 };
 
-                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
-                    Ok((ws_stream, _)) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio_tungstenite::connect_async_with_config(req, None, true),
+                )
+                .await
+                {
+                    Ok(Ok((ws_stream, _))) => {
                         backoff_secs = 1;
                         let _ = ev_tx.send(NodeEvent::Connected);
                         let (mut write, mut read) = ws_stream.split();
+                        // Active liveness watchdog: server pings every 10-15s and answers client Pings,
+                        // so 25s of total silence guarantees a dead/half-open NAT/Wi-Fi socket.
+                        let mut last_rx = Instant::now();
+                        let mut ping_iv = tokio::time::interval_at(
+                            tokio::time::Instant::now() + Duration::from_secs(10),
+                            Duration::from_secs(10),
+                        );
+                        ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         loop {
                             tokio::select! {
                                 _ = stop_rx.recv() => {
-                                    let _ = write.send(Message::Close(None)).await;
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), write.send(Message::Close(None))).await;
                                     return;
+                                }
+                                _ = ping_iv.tick() => {
+                                    if last_rx.elapsed() >= Duration::from_secs(25) {
+                                        break;
+                                    }
+                                    if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Ping(b"srv-ev".to_vec().into())))
+                                        .await
+                                        .map_or(true, |r| r.is_err())
+                                    {
+                                        break;
+                                    }
                                 }
                                 msg = read.next() => {
                                     match msg {
                                         Some(Ok(Message::Text(txt))) => {
+                                            last_rx = Instant::now();
                                             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
                                                 match val.get("type").and_then(|v| v.as_str()) {
                                                     Some("sessions") => {
@@ -1501,7 +1599,22 @@ impl NodeClient {
                                             }
                                         }
                                         Some(Ok(Message::Ping(p))) => {
-                                            let _ = write.send(Message::Pong(p)).await;
+                                            last_rx = Instant::now();
+                                            if ev_tx.send(NodeEvent::Heartbeat).is_err() {
+                                                return;
+                                            }
+                                            if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Pong(p)))
+                                                .await
+                                                .map_or(true, |r| r.is_err())
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                                            last_rx = Instant::now();
+                                            if ev_tx.send(NodeEvent::Heartbeat).is_err() {
+                                                return;
+                                            }
                                         }
                                         Some(Ok(Message::Close(_))) | None => break,
                                         Some(Err(_)) => break,
@@ -1512,8 +1625,11 @@ impl NodeClient {
                         }
                         let _ = ev_tx.send(NodeEvent::Disconnected("reconnecting".into()));
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let _ = ev_tx.send(NodeEvent::Disconnected(e.to_string()));
+                    }
+                    Err(_) => {
+                        let _ = ev_tx.send(NodeEvent::Disconnected("events handshake timed out".into()));
                     }
                 }
 
@@ -1604,32 +1720,51 @@ impl NodeClient {
                             return;
                         }
                         let (mut write, mut read) = ws_stream.split();
-                        let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+                        let mut last_rx = Instant::now();
+                        let mut ping_iv = tokio::time::interval_at(
+                            tokio::time::Instant::now() + Duration::from_secs(15),
+                            Duration::from_secs(15),
+                        );
                         ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        ping_iv.tick().await;
                         loop {
                             tokio::select! {
                                 outbound = out_rx.recv() => {
                                     match outbound {
                                         Some(BrowserOutbound::Close) | None => {
-                                            let _ = write.send(Message::Close(None)).await;
+                                            let _ = tokio::time::timeout(Duration::from_secs(2), write.send(Message::Close(None))).await;
                                             return;
                                         }
                                         Some(BrowserOutbound::Json(payload)) => {
-                                            if write.send(Message::Text(payload.into())).await.is_err() {
+                                            if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Text(payload.into())))
+                                                .await
+                                                .map_or(true, |r| r.is_err())
+                                            {
                                                 break;
                                             }
                                         }
                                     }
                                 }
                                 _ = ping_iv.tick() => {
-                                    if write.send(Message::Text(r#"{"type":"ping"}"#.into())).await.is_err() {
+                                    if last_rx.elapsed() >= Duration::from_secs(40) {
+                                        break;
+                                    }
+                                    if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Ping(b"srv-br".to_vec().into())))
+                                        .await
+                                        .map_or(true, |r| r.is_err())
+                                    {
+                                        break;
+                                    }
+                                    if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Text(r#"{"type":"ping"}"#.into())))
+                                        .await
+                                        .map_or(true, |r| r.is_err())
+                                    {
                                         break;
                                     }
                                 }
                                 incoming = read.next() => {
                                     match incoming {
                                         Some(Ok(Message::Binary(bin))) => {
+                                            last_rx = Instant::now();
                                             if bin.len() > 1 && bin[0] == 1 {
                                                 if ev_tx.send(BrowserStreamEvent::Frame(bin[1..].to_vec())).is_err() {
                                                     return;
@@ -1637,6 +1772,7 @@ impl NodeClient {
                                             }
                                         }
                                         Some(Ok(Message::Text(txt))) => {
+                                            last_rx = Instant::now();
                                             if let Ok(st) = serde_json::from_str::<BrowserStateEvent>(&txt) {
                                                 if st.kind == "state" {
                                                     if ev_tx.send(BrowserStreamEvent::State(st)).is_err() {
@@ -1646,7 +1782,16 @@ impl NodeClient {
                                             }
                                         }
                                         Some(Ok(Message::Ping(p))) => {
-                                            let _ = write.send(Message::Pong(p)).await;
+                                            last_rx = Instant::now();
+                                            if tokio::time::timeout(Duration::from_secs(5), write.send(Message::Pong(p)))
+                                                .await
+                                                .map_or(true, |r| r.is_err())
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Pong(_))) => {
+                                            last_rx = Instant::now();
                                         }
                                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                                         _ => {}
@@ -1940,7 +2085,27 @@ pub(crate) fn split_ws_raw_chunks(bytes: &[u8], max_chunk: usize) -> Vec<&[u8]> 
 
 #[cfg(test)]
 mod ws_chunk_tests {
-    use super::split_ws_raw_chunks;
+    use super::{split_ws_raw_chunks, SessionInfo};
+
+    #[test]
+    fn session_info_handles_null_optional_fields() {
+        let raw = r#"{
+            "id": "abc123",
+            "host": null,
+            "dir": "/root/parserx-work",
+            "agent": "agy",
+            "name": "closing-core-v4",
+            "worker": null,
+            "preview": null,
+            "revision": null,
+            "exited": false
+        }"#;
+        let info: SessionInfo = serde_json::from_str(raw).expect("null optional fields must deserialize");
+        assert_eq!(info.id, "abc123");
+        assert_eq!(info.name, "closing-core-v4");
+        assert!(info.worker.is_empty());
+        assert!(info.preview.is_empty());
+    }
 
     #[test]
     fn chunks_large_utf8_paste_without_splitting_codepoints() {
