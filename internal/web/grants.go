@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"srv.local/launcher/internal/agents"
@@ -159,11 +160,41 @@ type grantsFile struct {
 	Grants []Grant `json:"grants"`
 }
 
+type grantWithHash struct {
+	grant Grant
+	hash  [32]byte
+}
+
+type grantSnapshot struct {
+	byID        map[string]Grant
+	byTokenHash map[[32]byte]grantWithHash
+	sorted      []Grant
+}
+
 type GrantStore struct {
 	mu      sync.Mutex
 	path    string
 	grants  map[string]Grant
 	retires map[string]chan struct{}
+	snap    atomic.Pointer[grantSnapshot]
+}
+
+func buildGrantSnapshot(m map[string]Grant) *grantSnapshot {
+	byID := make(map[string]Grant, len(m))
+	byHash := make(map[[32]byte]grantWithHash, len(m))
+	for id, gr := range m {
+		c := cloneGrant(gr)
+		byID[id] = c
+		if c.Token != "" {
+			h := sha256.Sum256([]byte(c.Token))
+			byHash[h] = grantWithHash{grant: c, hash: h}
+		}
+	}
+	return &grantSnapshot{
+		byID:        byID,
+		byTokenHash: byHash,
+		sorted:      sortedGrants(m),
+	}
 }
 
 func NewGrantStore(path string) (*GrantStore, error) {
@@ -172,6 +203,7 @@ func NewGrantStore(path string) (*GrantStore, error) {
 		grants:  make(map[string]Grant),
 		retires: make(map[string]chan struct{}),
 	}
+	store.snap.Store(buildGrantSnapshot(nil))
 	st, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return store, nil
@@ -199,6 +231,7 @@ func NewGrantStore(path string) (*GrantStore, error) {
 		}
 		store.grants[gr.ID] = cloneGrant(gr)
 	}
+	store.snap.Store(buildGrantSnapshot(store.grants))
 	return store, nil
 }
 
@@ -224,19 +257,39 @@ func (g *GrantStore) saveLocked(m map[string]Grant) error {
 	if err := config.Atomic(g.path, append(b, '\n')); err != nil {
 		return err
 	}
-	return os.Chmod(g.path, 0600)
+	if err := os.Chmod(g.path, 0600); err != nil {
+		return err
+	}
+	g.snap.Store(buildGrantSnapshot(m))
+	return nil
+}
+
+func (g *GrantStore) snapshot() *grantSnapshot {
+	if s := g.snap.Load(); s != nil {
+		return s
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if s := g.snap.Load(); s != nil {
+		return s
+	}
+	s := buildGrantSnapshot(g.grants)
+	g.snap.Store(s)
+	return s
 }
 
 func (g *GrantStore) List() []Grant {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return sortedGrants(g.grants)
+	s := g.snapshot()
+	out := make([]Grant, len(s.sorted))
+	for i := range s.sorted {
+		out[i] = cloneGrant(s.sorted[i])
+	}
+	return out
 }
 
 func (g *GrantStore) Get(id string) (Grant, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	gr, ok := g.grants[id]
+	s := g.snapshot()
+	gr, ok := s.byID[id]
 	if !ok {
 		return Grant{}, false
 	}
@@ -248,21 +301,15 @@ func (g *GrantStore) MatchToken(token string) (Grant, bool) {
 		return Grant{}, false
 	}
 	want := sha256.Sum256([]byte(token))
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	var matched Grant
-	var found bool
-	for _, gr := range g.grants {
-		if gr.Token == "" {
-			continue
-		}
-		got := sha256.Sum256([]byte(gr.Token))
-		if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
-			matched = cloneGrant(gr)
-			found = true
-		}
+	s := g.snapshot()
+	entry, ok := s.byTokenHash[want]
+	if !ok {
+		return Grant{}, false
 	}
-	return matched, found
+	if subtle.ConstantTimeCompare(entry.hash[:], want[:]) != 1 {
+		return Grant{}, false
+	}
+	return entry.grant, true
 }
 
 func (g *GrantStore) Upsert(gr Grant) error {

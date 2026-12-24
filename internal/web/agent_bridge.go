@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"srv.local/launcher/internal/command"
@@ -105,6 +106,50 @@ type transcriptSnapshot struct {
 	stopConfirmed     bool
 }
 
+type sessionTranscriptCache struct {
+	rootPID       int
+	agentKey      string
+	kind          string // "agy" or "claude"
+	path          string
+	fullPath      string
+	convID        string
+	missUntilNano int64
+
+	dev     uint64
+	ino     uint64
+	size    int64
+	modNano int64
+	offset  int64
+
+	messages               []TranscriptMessage
+	lastReply              string
+	lastUserStep           int
+	lastAssistantStep      int
+	lastAnyStep            int
+	assistantCount         int
+	lastAssistantStatus    string
+	lastAssistantTruncated bool
+
+	claudeStep       int
+	lastStopReason   string
+	lastStopHookStep int
+
+	hydratedStep    int
+	hydratedSize    int64
+	hydratedModNano int64
+	hydratedReply   string
+
+	readBuf    *bufio.Reader
+	cachedSnap *transcriptSnapshot
+}
+
+func statIdentity(st os.FileInfo) (dev, ino uint64) {
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok && sys != nil {
+		return uint64(sys.Dev), uint64(sys.Ino)
+	}
+	return 0, 0
+}
+
 func (p *session) cleanLines(maxLines int) (lines []string, info Info, count uint64) {
 	if maxLines <= 0 {
 		maxLines = defaultOutputLines
@@ -184,29 +229,343 @@ func (p *session) resolveTranscript() (*transcriptSnapshot, bool) {
 		return nil, false
 	}
 	agentLower := strings.ToLower(strings.TrimSpace(info.Agent))
-	pids := descendantPIDs(pid)
 
-	// 1. Antigravity (agy): exact conversation lock fd -> brain/<id>/.system_generated/logs/transcript.jsonl
-	if agentLower == "" || strings.Contains(agentLower, "agy") || strings.Contains(agentLower, "antigravity") {
-		if appDir, convID, ok := findAgyConversationFromPIDs(pids); ok {
-			tPath := filepath.Join(appDir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
-			fullPath := filepath.Join(appDir, "brain", convID, ".system_generated", "logs", "transcript_full.jsonl")
-			if snap, err := parseAgyTranscriptFile(tPath, fullPath, convID); err == nil {
-				return snap, true
+	p.transcriptMu.Lock()
+	defer p.transcriptMu.Unlock()
+
+	if p.tCache == nil {
+		p.tCache = &sessionTranscriptCache{
+			lastUserStep:      -1,
+			lastAssistantStep: -1,
+			lastAnyStep:       -1,
+			lastStopHookStep:  -1,
+			hydratedStep:      -1,
+		}
+	}
+	tc := p.tCache
+	if tc.rootPID != pid || tc.agentKey != agentLower {
+		*tc = sessionTranscriptCache{
+			rootPID:           pid,
+			agentKey:          agentLower,
+			lastUserStep:      -1,
+			lastAssistantStep: -1,
+			lastAnyStep:       -1,
+			lastStopHookStep:  -1,
+			hydratedStep:      -1,
+		}
+	}
+
+	// Fast path: reuse resolved transcript file path while it still exists on disk.
+	var st os.FileInfo
+	if tc.path != "" {
+		if fst, err := os.Stat(tc.path); err == nil && !fst.IsDir() {
+			// For Claude fallback cwd discovery, periodically check if a newer conversation file appeared only if idle >2s;
+			// for FD-bound files, the file handle is exact.
+			st = fst
+		} else {
+			tc.path = ""
+			tc.fullPath = ""
+			tc.convID = ""
+			tc.kind = ""
+			tc.cachedSnap = nil
+			tc.offset = 0
+		}
+	}
+
+	if tc.path == "" {
+		nowNano := time.Now().UnixNano()
+		if nowNano < tc.missUntilNano {
+			return nil, false
+		}
+		pids := descendantPIDs(pid)
+
+		if agentLower == "" || strings.Contains(agentLower, "agy") || strings.Contains(agentLower, "antigravity") {
+			if appDir, convID, ok := findAgyConversationFromPIDs(pids); ok {
+				tPath := filepath.Join(appDir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+				if fst, err := os.Stat(tPath); err == nil && !fst.IsDir() {
+					tc.kind = "agy"
+					tc.path = tPath
+					tc.fullPath = filepath.Join(appDir, "brain", convID, ".system_generated", "logs", "transcript_full.jsonl")
+					tc.convID = convID
+					st = fst
+				}
+			}
+		}
+
+		if tc.path == "" && (agentLower == "" || strings.Contains(agentLower, "claude")) {
+			if cPath, convID, ok := findClaudeTranscript(pids, info.Dir, info.Started); ok {
+				if fst, err := os.Stat(cPath); err == nil && !fst.IsDir() {
+					tc.kind = "claude"
+					tc.path = cPath
+					tc.fullPath = ""
+					tc.convID = convID
+					st = fst
+				}
+			}
+		}
+
+		if tc.path == "" {
+			tc.missUntilNano = nowNano + int64(250*time.Millisecond)
+			return nil, false
+		}
+	}
+
+	snap, err := tc.updateFromDisk(st)
+	if err != nil || snap == nil {
+		return nil, false
+	}
+	return snap, true
+}
+
+func (tc *sessionTranscriptCache) resetParseState() {
+	tc.offset = 0
+	tc.messages = tc.messages[:0]
+	tc.lastReply = ""
+	tc.lastUserStep = -1
+	tc.lastAssistantStep = -1
+	tc.lastAnyStep = -1
+	tc.assistantCount = 0
+	tc.lastAssistantStatus = ""
+	tc.lastAssistantTruncated = false
+	tc.claudeStep = 0
+	tc.lastStopReason = ""
+	tc.lastStopHookStep = -1
+	tc.hydratedStep = -1
+	tc.hydratedReply = ""
+	tc.cachedSnap = nil
+}
+
+func (tc *sessionTranscriptCache) updateFromDisk(st os.FileInfo) (*transcriptSnapshot, error) {
+	dev, ino := statIdentity(st)
+	sz := st.Size()
+	modNano := st.ModTime().UnixNano()
+
+	// Ultra-fast O(1) hit when transcript file metadata is completely unchanged!
+	if tc.cachedSnap != nil && tc.dev == dev && tc.ino == ino && tc.size == sz && tc.modNano == modNano {
+		if !tc.lastAssistantTruncated || tc.fullPath == "" {
+			return tc.cachedSnap, nil
+		}
+		if fst, err := os.Stat(tc.fullPath); err == nil && fst.Size() == tc.hydratedSize && fst.ModTime().UnixNano() == tc.hydratedModNano {
+			return tc.cachedSnap, nil
+		}
+	}
+
+	if tc.offset > 0 && (tc.dev != dev || tc.ino != ino || sz < tc.offset) {
+		tc.resetParseState()
+	}
+
+	f, err := os.Open(tc.path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if tc.offset > 0 {
+		if _, err := f.Seek(tc.offset, io.SeekStart); err != nil {
+			tc.resetParseState()
+			_, _ = f.Seek(0, io.SeekStart)
+		}
+	}
+
+	if tc.readBuf == nil {
+		tc.readBuf = bufio.NewReaderSize(f, 16*1024)
+	} else {
+		tc.readBuf.Reset(f)
+	}
+	r := tc.readBuf
+	var consumed int64
+	for {
+		line, rErr := r.ReadBytes('\n')
+		// Only commit complete newline-terminated JSONL records so partial concurrent writes are retried cleanly on next tick!
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			consumed += int64(len(line))
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				if tc.kind == "agy" {
+					tc.consumeAgyLine(trimmed)
+				} else {
+					tc.consumeClaudeLine(trimmed)
+				}
+			}
+		} else if len(line) > 0 && errors.Is(rErr, io.EOF) && tc.offset+consumed+int64(len(line)) == sz {
+			// Single non-newline-terminated line at EOF: parse without advancing offset if incomplete JSON, advance only if valid JSON!
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 && json.Valid(trimmed) {
+				consumed += int64(len(line))
+				if tc.kind == "agy" {
+					tc.consumeAgyLine(trimmed)
+				} else {
+					tc.consumeClaudeLine(trimmed)
+				}
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+			return nil, rErr
+		}
+	}
+
+	tc.offset += consumed
+	tc.dev = dev
+	tc.ino = ino
+	tc.size = sz
+	tc.modNano = modNano
+
+	if tc.kind == "agy" && tc.lastAssistantTruncated && tc.lastAssistantStep >= 0 && tc.fullPath != "" {
+		var fullSize, fullMod int64
+		if fst, err := os.Stat(tc.fullPath); err == nil && !fst.IsDir() {
+			fullSize = fst.Size()
+			fullMod = fst.ModTime().UnixNano()
+		}
+		if tc.hydratedStep != tc.lastAssistantStep || tc.hydratedSize != fullSize || tc.hydratedModNano != fullMod {
+			if fullContent, ok := loadAgyFullStepContent(tc.fullPath, tc.lastAssistantStep); ok && strings.TrimSpace(fullContent) != "" {
+				fullContent = strings.TrimSpace(fullContent)
+				tc.hydratedStep = tc.lastAssistantStep
+				tc.hydratedSize = fullSize
+				tc.hydratedModNano = fullMod
+				tc.hydratedReply = fullContent
+			}
+		}
+		if tc.hydratedStep == tc.lastAssistantStep && tc.hydratedReply != "" {
+			tc.lastReply = tc.hydratedReply
+			for i := len(tc.messages) - 1; i >= 0; i-- {
+				if tc.messages[i].StepIndex == tc.lastAssistantStep && tc.messages[i].Role == "assistant" {
+					tc.messages[i].Text = tc.hydratedReply
+					break
+				}
 			}
 		}
 	}
 
-	// 2. Claude Code (claude): open project jsonl fd or latest matching cwd jsonl
-	if agentLower == "" || strings.Contains(agentLower, "claude") {
-		if path, convID, ok := findClaudeTranscript(pids, info.Dir, info.Started); ok {
-			if snap, err := parseClaudeTranscriptFile(path, convID); err == nil {
-				return snap, true
+	// Retain at most maxTranscriptMsgs*2 in the rolling message window while preserving exact step counters.
+	if len(tc.messages) > maxTranscriptMsgs*2 {
+		copy(tc.messages, tc.messages[len(tc.messages)-maxTranscriptMsgs:])
+		tc.messages = tc.messages[:maxTranscriptMsgs]
+	}
+	msgSnap := make([]TranscriptMessage, min(len(tc.messages), maxTranscriptMsgs))
+	copy(msgSnap, tc.messages[max(0, len(tc.messages)-maxTranscriptMsgs):])
+
+	snap := &transcriptSnapshot{
+		conversationID:    tc.convID,
+		messages:          msgSnap,
+		lastReply:         tc.lastReply,
+		lastUserStep:      tc.lastUserStep,
+		lastAssistantStep: tc.lastAssistantStep,
+		assistantCount:    tc.assistantCount,
+	}
+	if tc.kind == "agy" {
+		snap.source = "agy_transcript"
+		if tc.lastUserStep >= 0 {
+			snap.busy = tc.lastAssistantStep <= tc.lastUserStep ||
+				tc.lastAnyStep > tc.lastAssistantStep ||
+				(tc.lastAssistantStatus != "" && tc.lastAssistantStatus != "DONE")
+		}
+	} else {
+		snap.source = "claude_transcript"
+		if tc.lastUserStep >= 0 {
+			doneByStopHook := tc.lastStopHookStep > tc.lastUserStep && tc.lastAssistantStep > tc.lastUserStep
+			doneByEndTurn := tc.lastAssistantStep > tc.lastUserStep && tc.lastStopReason != "tool_use"
+			snap.stopConfirmed = doneByStopHook
+			snap.busy = !(doneByStopHook || doneByEndTurn)
+		}
+	}
+	tc.cachedSnap = snap
+	return snap, nil
+}
+
+func (tc *sessionTranscriptCache) consumeAgyLine(line []byte) {
+	var e agyTranscriptEntry
+	if json.Unmarshal(line, &e) != nil {
+		return
+	}
+	if e.StepIndex >= tc.lastAnyStep {
+		tc.lastAnyStep = e.StepIndex
+	}
+	switch e.Type {
+	case "USER_INPUT":
+		text := stripAgyUserRequest(e.Content)
+		if text != "" {
+			tc.messages = append(tc.messages, TranscriptMessage{
+				Role:      "user",
+				Text:      text,
+				Timestamp: e.CreatedAt,
+				StepIndex: e.StepIndex,
+			})
+			tc.lastUserStep = e.StepIndex
+		}
+	case "PLANNER_RESPONSE":
+		text := strings.TrimSpace(e.Content)
+		if text != "" {
+			tc.messages = append(tc.messages, TranscriptMessage{
+				Role:      "assistant",
+				Text:      text,
+				Timestamp: e.CreatedAt,
+				StepIndex: e.StepIndex,
+			})
+			tc.lastReply = text
+			tc.lastAssistantStep = e.StepIndex
+			tc.assistantCount++
+			tc.lastAssistantStatus = e.Status
+			tc.lastAssistantTruncated = false
+			for _, tf := range e.TruncatedFields {
+				if tf == "content" {
+					tc.lastAssistantTruncated = true
+					break
+				}
 			}
 		}
 	}
+}
 
-	return nil, false
+func (tc *sessionTranscriptCache) consumeClaudeLine(line []byte) {
+	var rec struct {
+		Type        string `json:"type"`
+		Subtype     string `json:"subtype"`
+		Timestamp   string `json:"timestamp"`
+		IsSidechain bool   `json:"isSidechain"`
+		Message     struct {
+			Content    json.RawMessage `json:"content"`
+			StopReason string          `json:"stop_reason"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &rec) != nil || rec.IsSidechain {
+		return
+	}
+	tc.claudeStep++
+	step := tc.claudeStep
+	switch rec.Type {
+	case "user":
+		if text, ok := extractClaudeText(rec.Message.Content); ok {
+			tc.messages = append(tc.messages, TranscriptMessage{
+				Role:      "user",
+				Text:      text,
+				Timestamp: rec.Timestamp,
+				StepIndex: step,
+			})
+			tc.lastUserStep = step
+		}
+	case "assistant":
+		if rec.Message.StopReason != "" {
+			tc.lastStopReason = rec.Message.StopReason
+		}
+		if text, ok := extractClaudeText(rec.Message.Content); ok {
+			tc.messages = append(tc.messages, TranscriptMessage{
+				Role:      "assistant",
+				Text:      text,
+				Timestamp: rec.Timestamp,
+				StepIndex: step,
+			})
+			tc.lastReply = text
+			tc.lastAssistantStep = step
+			tc.assistantCount++
+		}
+	case "system":
+		if rec.Subtype == "stop_hook_summary" {
+			tc.lastStopHookStep = step
+		}
+	}
 }
 
 func findAgyConversationFromPIDs(pids []int) (appDir, convID string, ok bool) {
@@ -285,9 +644,46 @@ func loadAgyFullStepContent(fullPath string, targetStep int) (string, bool) {
 	if fullPath == "" {
 		return "", false
 	}
+	needle := []byte(`"step_index":` + strconv.Itoa(targetStep))
+	needleSpaced := []byte(`"step_index": ` + strconv.Itoa(targetStep))
+	matchesStepFast := func(line []byte) bool {
+		return bytes.Contains(line, needle) || bytes.Contains(line, needleSpaced)
+	}
+
+	// Fast tail window probe (last 512 KiB): latest assistant turn is virtually always near EOF of transcript_full.jsonl.
+	if f, err := os.Open(fullPath); err == nil {
+		if st, sErr := f.Stat(); sErr == nil && st.Size() > 512*1024 {
+			tailStart := st.Size() - 512*1024
+			if _, seekErr := f.Seek(tailStart, io.SeekStart); seekErr == nil {
+				r := bufio.NewReaderSize(f, 64*1024)
+				_, _ = r.ReadBytes('\n') // Discard partial leading line at seek boundary.
+				for {
+					line, rErr := r.ReadBytes('\n')
+					if len(line) > 0 {
+						trimmed := bytes.TrimSpace(line)
+						if len(trimmed) > 0 && matchesStepFast(trimmed) {
+							var e agyTranscriptEntry
+							if json.Unmarshal(trimmed, &e) == nil && e.StepIndex == targetStep {
+								_ = f.Close()
+								return e.Content, true
+							}
+						}
+					}
+					if rErr != nil {
+						break
+					}
+				}
+			}
+		}
+		_ = f.Close()
+	}
+
 	var found string
 	var ok bool
 	_ = readJSONLLines(fullPath, func(line []byte) error {
+		if !matchesStepFast(line) {
+			return nil
+		}
 		var e agyTranscriptEntry
 		if json.Unmarshal(line, &e) != nil {
 			return nil

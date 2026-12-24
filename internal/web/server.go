@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -49,6 +50,22 @@ type attempt struct {
 	count int
 	until time.Time
 }
+type catalogSnapshot struct {
+	envKey    string
+	role      string
+	personal  bool
+	expiresAt int64
+	payload   []byte
+}
+
+var (
+	hdrNoStore        = []string{"no-store"}
+	hdrNoReferrer     = []string{"no-referrer"}
+	hdrNoSniff        = []string{"nosniff"}
+	hdrDefaultCSP     = []string{"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:"}
+	hdrAppJSON        = []string{"application/json"}
+)
+
 type server struct {
 	personal      bool
 	worker        bool
@@ -66,6 +83,7 @@ type server struct {
 	proxy         *httputil.ReverseProxy
 	workerProxies map[string]cachedWorkerProxy
 	nextSweep     time.Time
+	catalogSnap   atomic.Pointer[catalogSnapshot]
 }
 
 func (s *server) hasTeamScope() bool {
@@ -345,16 +363,17 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 func jsonOut(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header()["Content-Type"] = hdrAppJSON
 	json.NewEncoder(w).Encode(v)
 }
 func missing(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }
 func (s *server) handler(private bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:")
+		hdr := w.Header()
+		hdr["Cache-Control"] = hdrNoStore
+		hdr["Referrer-Policy"] = hdrNoReferrer
+		hdr["X-Content-Type-Options"] = hdrNoSniff
+		hdr["Content-Security-Policy"] = hdrDefaultCSP
 		prefix := "/" + s.cfg.Path + "/"
 		if private && r.Method == "POST" && r.URL.Path == "/api/pair" {
 			jsonOut(w, s.pair())
@@ -447,7 +466,7 @@ func (s *server) handler(private bool) http.Handler {
 		isFilesRoute := parts[0] == "files" && (len(parts) == 1 && (r.Method == http.MethodGet || r.Method == http.MethodDelete) ||
 			len(parts) == 2 && (((parts[1] == "download" && (r.Method == http.MethodGet || r.Method == http.MethodHead)) ||
 				((parts[1] == "preview" || parts[1] == "watch" || parts[1] == "activity" || parts[1] == "hash") && r.Method == http.MethodGet)) ||
-				((parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write" || parts[1] == "edit" || parts[1] == "mkdir" || parts[1] == "upload-init" || parts[1] == "upload-commit" || parts[1] == "p2p-ticket") && r.Method == http.MethodPost) ||
+				((parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write" || parts[1] == "edit" || parts[1] == "mkdir" || parts[1] == "manifest" || parts[1] == "upload-init" || parts[1] == "upload-commit" || parts[1] == "p2p-ticket") && r.Method == http.MethodPost) ||
 				(parts[1] == "upload-chunk" && r.Method == http.MethodPut) ||
 				(parts[1] == "upload-abort" && r.Method == http.MethodDelete)))
 		isExecRoute := route == "exec" && r.Method == http.MethodPost
@@ -523,6 +542,15 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		if route == "catalog" && r.Method == "GET" {
+			if v.policy == nil && s.h != nil {
+				envKey := os.Getenv("PATH") + "\x00" + os.Getenv("HOME")
+				nowNano := time.Now().UnixNano()
+				if snap := s.catalogSnap.Load(); snap != nil && snap.envKey == envKey && snap.role == v.role && snap.personal == s.personal && nowNano < snap.expiresAt {
+					w.Header()["Content-Type"] = hdrAppJSON
+					_, _ = w.Write(snap.payload)
+					return
+				}
+			}
 			catalogAgents := slices.Clone(s.h.agents)
 			catalogHosts := maps.Clone(s.h.hosts)
 			canInvite := s.personal && role == "owner"
@@ -558,7 +586,23 @@ func (s *server) handler(private bool) http.Handler {
 				inst := agents.BinaryInstalled(cmd)
 				catalogAgents[i].Installed = &inst
 			}
-			jsonOut(w, map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite, "role": v.role, "isAdmin": v.role == "owner"})
+			respMap := map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite, "role": v.role, "isAdmin": v.role == "owner"}
+			if v.policy == nil {
+				if raw, err := json.Marshal(respMap); err == nil {
+					raw = append(raw, '\n')
+					s.catalogSnap.Store(&catalogSnapshot{
+						envKey:    os.Getenv("PATH") + "\x00" + os.Getenv("HOME"),
+						role:      v.role,
+						personal:  s.personal,
+						expiresAt: time.Now().UnixNano() + int64(5*time.Second),
+						payload:   raw,
+					})
+					w.Header()["Content-Type"] = hdrAppJSON
+					_, _ = w.Write(raw)
+					return
+				}
+			}
+			jsonOut(w, respMap)
 			return
 		}
 		if route == "dirs" {

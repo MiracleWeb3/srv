@@ -54,6 +54,20 @@ type session struct {
 	stack          []int
 	clipSeq        uint64
 	clipText       string
+
+	// Memoized preview snapshot invalidated whenever ioSeq, dimensions, or lifecycle flags change.
+	previewSeq     uint64
+	previewCols    int
+	previewRows    int
+	previewShell   bool
+	previewExited  bool
+	previewValid   bool
+	previewWaiting bool
+	previewLines   []string
+
+	// Incremental Dual-Plane transcript resolver state (process FD memo + append-only JSONL tail cursor).
+	transcriptMu sync.Mutex
+	tCache       *sessionTranscriptCache
 }
 
 func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
@@ -96,36 +110,7 @@ func spawnWithID(l Launch, cmd *exec.Cmd, id string) (*session, error) {
 		return false
 	})
 	s.registerOSC52()
-	s.transcript = vt.NewEmulator(l.Cols, l.Rows)
-	s.transcript.SetScrollbackSize(historyLines)
-	inAlternate := false
-	for _, final := range []byte{'h', 'l'} {
-		s.transcript.RegisterCsiHandler(ansi.Command('?', 0, final), func(params ansi.Params) bool {
-			if len(params) != 1 {
-				return false
-			}
-			n, _, _ := params.Param(0, 0)
-			if n != 47 && n != 1047 && n != 1049 {
-				return false
-			}
-			inAlternate = final == 'h'
-			return true
-		})
-	}
-	s.transcript.RegisterCsiHandler('J', func(params ansi.Params) bool {
-		mode, _, _ := params.Param(0, 0)
-		if !inAlternate || mode != 2 {
-			return false
-		}
-		for y := range s.transcript.Height() {
-			for x := range s.transcript.Width() {
-				s.transcript.SetCell(x, y, nil)
-			}
-		}
-		return true
-	})
-	go io.Copy(io.Discard, s.transcript)
-	s.vt.SetScrollbackSize(1)
+	s.vt.SetScrollbackSize(historyLines)
 	track := func(m ansi.Mode, on bool) {
 		switch m {
 		case ansi.ModeBracketedPaste:
@@ -134,7 +119,15 @@ func spawnWithID(l Launch, cmd *exec.Cmd, id string) (*session, error) {
 			s.mouse[m.Mode()] = on
 		}
 	}
-	s.vt.SetCallbacks(vt.Callbacks{EnableMode: func(m ansi.Mode) { track(m, true) }, DisableMode: func(m ansi.Mode) { track(m, false) }})
+	s.vt.SetCallbacks(vt.Callbacks{
+		EnableMode:  func(m ansi.Mode) { track(m, true) },
+		DisableMode: func(m ansi.Mode) { track(m, false) },
+		AltScreen: func(on bool) {
+			if on && s.transcript == nil {
+				s.initAltTranscriptLocked()
+			}
+		},
+	})
 
 	for _, mark := range []byte{'?', '>', '<', '='} {
 		s.vt.RegisterCsiHandler(ansi.Command(mark, 0, 'u'), func(p ansi.Params) bool {
@@ -185,20 +178,65 @@ func spawnWithID(l Launch, cmd *exec.Cmd, id string) (*session, error) {
 	go s.read()
 	return s, nil
 }
+func (s *session) initAltTranscriptLocked() {
+	if s.transcript != nil {
+		return
+	}
+	tr := vt.NewEmulator(max(20, s.info.Cols), max(6, s.info.Rows))
+	tr.SetScrollbackSize(historyLines)
+	inAlternate := true
+	for _, final := range []byte{'h', 'l'} {
+		fin := final
+		tr.RegisterCsiHandler(ansi.Command('?', 0, fin), func(params ansi.Params) bool {
+			if len(params) != 1 {
+				return false
+			}
+			n, _, _ := params.Param(0, 0)
+			if n != 47 && n != 1047 && n != 1049 {
+				return false
+			}
+			inAlternate = fin == 'h'
+			return true
+		})
+	}
+	tr.RegisterCsiHandler('J', func(params ansi.Params) bool {
+		mode, _, _ := params.Param(0, 0)
+		if !inAlternate || mode != 2 {
+			return false
+		}
+		for y := range tr.Height() {
+			for x := range tr.Width() {
+				tr.SetCell(x, y, nil)
+			}
+		}
+		return true
+	})
+	go io.Copy(io.Discard, tr)
+	s.transcript = tr
+}
+
 func (s *session) signal() { close(s.changed); s.changed = make(chan struct{}) }
 func (s *session) read() {
-	b := make([]byte, 8192)
+	b := make([]byte, 32768)
+	pushHistory := func(rendered string) {
+		s.lines[s.count%historyLines] = rendered
+		s.count++
+	}
 	for {
 		n, e := s.file.Read(b)
 		if n > 0 {
 			s.mu.Lock()
+			wasAlt := s.vt.IsAltScreen()
 			s.vt.Write(b[:n])
-			s.transcript.Write(b[:n])
-			for _, line := range s.transcript.Scrollback().Lines() {
-				s.lines[s.count%historyLines] = line.Render()
-				s.count++
+			// Drain main-screen scrolled lines directly from s.vt with zero duplicate emulator overhead!
+			s.vt.Scrollback().DrainRendered(pushHistory)
+			if wasAlt || s.vt.IsAltScreen() {
+				if s.transcript == nil {
+					s.initAltTranscriptLocked()
+				}
+				s.transcript.Write(b[:n])
+				s.transcript.Scrollback().DrainRendered(pushHistory)
 			}
-			s.transcript.ClearScrollback()
 			s.ioSeq++
 			s.info.Updated = time.Now().UnixMilli()
 			s.signal()
@@ -209,8 +247,10 @@ func (s *session) read() {
 		}
 	}
 	err := <-s.waited
-	if pipe, ok := s.transcript.InputPipe().(io.Closer); ok {
-		pipe.Close()
+	if s.transcript != nil {
+		if pipe, ok := s.transcript.InputPipe().(io.Closer); ok {
+			pipe.Close()
+		}
 	}
 	if pipe, ok := s.vt.InputPipe().(io.Closer); ok {
 		pipe.Close()
@@ -262,9 +302,12 @@ func (s *session) resize(cols, rows int) error {
 		return err
 	}
 	s.vt.Resize(cols, rows)
-	s.transcript.Resize(cols, rows)
+	if s.transcript != nil {
+		s.transcript.Resize(cols, rows)
+	}
 	s.info.Cols = cols
 	s.info.Rows = rows
+	s.previewValid = false
 	s.signal()
 	return nil
 }

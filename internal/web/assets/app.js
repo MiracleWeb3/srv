@@ -2275,6 +2275,7 @@ const LEGACY_MOUSE_BLOCK = /\x1b\[\?1000([hl])\x1b\[\?1002([hl])\x1b\[\?1003([hl
 
 function normalizeMouseModes(entry, data) {
   if (!data) return data;
+  if (data.indexOf('\x1b[?100') === -1) return data;
   const fixed = data.replace(LEGACY_MOUSE_BLOCK, (_, m0, m2, m3, m6) => {
     const off = [];
     const on = [];
@@ -2321,7 +2322,17 @@ function writeEntryFrame(entry, f) {
     entry.historyLines = [];
     entry.altScrollUp = 0;
   }
-  if (f.history) entry.historyLines = entry.historyLines.concat(f.history).slice(-termScrollbackLimit());
+  if (f.history && f.history.length) {
+    const limit = termScrollbackLimit();
+    if (f.history.length >= limit) {
+      entry.historyLines = f.history.slice(-limit);
+    } else {
+      for (let i = 0; i < f.history.length; i++) entry.historyLines.push(f.history[i]);
+      if (entry.historyLines.length > limit + 512) {
+        entry.historyLines.splice(0, entry.historyLines.length - limit);
+      }
+    }
+  }
   if (entry.id === active) historyLines = entry.historyLines;
 
   entry.term.write(payload, () => {

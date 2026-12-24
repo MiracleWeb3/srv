@@ -26,8 +26,18 @@ struct SelSpan {
     col_len: usize,
 }
 
-/// Content-addressed GPU text shaping cache: scrolling shifts rows without losing
-/// cached `ShapedLine` entries (97%+ hit rate during Claude Code / agent streaming).
+struct PtrRowCacheEntry {
+    frame_gen: u64,
+    default_bg: (u8, u8, u8),
+    _keep_alive: Arc<[SnapshotCell]>,
+    bg_spans: Vec<(usize, usize, (u8, u8, u8))>,
+    sel_spans: Vec<(usize, usize)>,
+    shaped: Option<ShapedLine>,
+}
+
+/// Content-addressed + pointer-memoized GPU text shaping cache: scrolling shifts rows
+/// without losing cached `ShapedLine` entries, while undamaged `Arc<[SnapshotCell]>` rows
+/// skip per-cell span scans and hashing altogether.
 #[derive(Default)]
 pub struct RowShapeCache {
     font_size_bits: u32,
@@ -40,6 +50,7 @@ pub struct RowShapeCache {
     last_pad_y: Pixels,
     frame_gen: u64,
     by_hash: HashMap<u64, (u64, ShapedLine)>,
+    by_ptr: HashMap<usize, PtrRowCacheEntry>,
 }
 
 impl RowShapeCache {
@@ -48,14 +59,16 @@ impl RowShapeCache {
         self.line_height_bits = 0;
         self.font_family.clear();
         self.by_hash.clear();
+        self.by_ptr.clear();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_hash.is_empty()
+        self.by_hash.is_empty() && self.by_ptr.is_empty()
     }
 
     pub fn clear_entries(&mut self) {
         self.by_hash = HashMap::new();
+        self.by_ptr = HashMap::new();
     }
 
     /// Returns measured `(cell_width, line_height)` in pixels, falling back to font metrics before first paint.
@@ -313,6 +326,7 @@ impl Element for TerminalElement {
             cache.line_height_bits = lh_bits;
             cache.font_family = self.font_family.clone();
             cache.by_hash.clear();
+            cache.by_ptr.clear();
         }
         if cache.by_hash.len() > 256 {
             cache
@@ -320,6 +334,14 @@ impl Element for TerminalElement {
                 .retain(|_, (g, _)| frame_gen.saturating_sub(*g) <= 2);
             if cache.by_hash.capacity() > 512 {
                 cache.by_hash.shrink_to(256);
+            }
+        }
+        if cache.by_ptr.len() > 256 {
+            cache
+                .by_ptr
+                .retain(|_, entry| frame_gen.saturating_sub(entry.frame_gen) <= 2);
+            if cache.by_ptr.capacity() > 512 {
+                cache.by_ptr.shrink_to(256);
             }
         }
 
@@ -350,9 +372,39 @@ impl Element for TerminalElement {
             let overlay =
                 self.prediction
                     .apply_to_row_at(row_idx, raw_row.as_ref(), now, self.srtt_ms);
+
+            if overlay.is_none() {
+                let ptr_key = raw_row.as_ptr() as usize;
+                if let Some(entry) = cache.by_ptr.get_mut(&ptr_key) {
+                    if entry.default_bg == default_bg {
+                        entry.frame_gen = frame_gen;
+                        for &(col_start, col_len, color) in &entry.bg_spans {
+                            bg_spans.push(BgSpan {
+                                row: row_idx,
+                                col_start,
+                                col_len,
+                                color,
+                            });
+                        }
+                        for &(col_start, col_len) in &entry.sel_spans {
+                            sel_spans.push(SelSpan {
+                                row: row_idx,
+                                col_start,
+                                col_len,
+                            });
+                        }
+                        if let Some(ref shaped) = entry.shaped {
+                            shaped_rows.push((row_idx, shaped.clone()));
+                        }
+                        continue;
+                    }
+                }
+            }
+
             let row: &[SnapshotCell] = overlay.as_deref().unwrap_or(raw_row.as_ref());
 
             // 1. Batch contiguous non-default background cells and selected cells into minimal quads.
+            let mut row_bgs: Vec<(usize, usize, (u8, u8, u8))> = Vec::new();
             let mut col = 0;
             while col < row.len() {
                 let bg = row[col].style.bg;
@@ -370,7 +422,11 @@ impl Element for TerminalElement {
                     col_len: col - start,
                     color: bg,
                 });
+                if overlay.is_none() {
+                    row_bgs.push((start, col - start, bg));
+                }
             }
+            let mut row_sels: Vec<(usize, usize)> = Vec::new();
             let mut scol = 0;
             while scol < row.len() {
                 if !row[scol].selected {
@@ -386,6 +442,9 @@ impl Element for TerminalElement {
                     col_start: start,
                     col_len: scol - start,
                 });
+                if overlay.is_none() {
+                    row_sels.push((start, scol - start));
+                }
             }
 
             // Trim trailing plain spaces so idle/empty rows cost zero text shaping.
@@ -401,13 +460,40 @@ impl Element for TerminalElement {
                 }
             }
             if last_non_blank == 0 {
+                if overlay.is_none() {
+                    cache.by_ptr.insert(
+                        raw_row.as_ptr() as usize,
+                        PtrRowCacheEntry {
+                            frame_gen,
+                            default_bg,
+                            _keep_alive: raw_row.clone(),
+                            bg_spans: row_bgs,
+                            sel_spans: row_sels,
+                            shaped: None,
+                        },
+                    );
+                }
                 continue;
             }
 
             let row_hash = hash_row(row, last_non_blank);
             if let Some((g, cached_line)) = cache.by_hash.get_mut(&row_hash) {
                 *g = frame_gen;
-                shaped_rows.push((row_idx, cached_line.clone()));
+                let shaped = cached_line.clone();
+                if overlay.is_none() {
+                    cache.by_ptr.insert(
+                        raw_row.as_ptr() as usize,
+                        PtrRowCacheEntry {
+                            frame_gen,
+                            default_bg,
+                            _keep_alive: raw_row.clone(),
+                            bg_spans: row_bgs,
+                            sel_spans: row_sels,
+                            shaped: Some(shaped.clone()),
+                        },
+                    );
+                }
+                shaped_rows.push((row_idx, shaped));
                 continue;
             }
 
@@ -451,6 +537,7 @@ impl Element for TerminalElement {
                 }
             }
 
+            let mut row_shaped_opt: Option<ShapedLine> = None;
             if !text.is_empty() && !runs.is_empty() {
                 let shaped = window.text_system().shape_line(
                     SharedString::from(text),
@@ -459,7 +546,21 @@ impl Element for TerminalElement {
                     Some(cell_width),
                 );
                 cache.by_hash.insert(row_hash, (frame_gen, shaped.clone()));
+                row_shaped_opt = Some(shaped.clone());
                 shaped_rows.push((row_idx, shaped));
+            }
+            if overlay.is_none() {
+                cache.by_ptr.insert(
+                    raw_row.as_ptr() as usize,
+                    PtrRowCacheEntry {
+                        frame_gen,
+                        default_bg,
+                        _keep_alive: raw_row.clone(),
+                        bg_spans: row_bgs,
+                        sel_spans: row_sels,
+                        shaped: row_shaped_opt,
+                    },
+                );
             }
         }
 

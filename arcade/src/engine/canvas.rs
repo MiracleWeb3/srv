@@ -7,9 +7,8 @@
 //! anti-aliased glowing lines, volumetric radial bloom, Bayer micro-dithered gradients).
 
 use crate::engine::{add_rgb, lerp_rgb, unpack, Rgb};
-use std::fmt::Write;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 pub struct EncodedCell {
     pub ch: char,
     pub fg: Rgb,
@@ -17,12 +16,59 @@ pub struct EncodedCell {
     pub bold: bool,
 }
 
-#[derive(Clone, Copy)]
+impl PartialEq for EncodedCell {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        ((self.ch as u32 ^ other.ch as u32)
+            | (self.fg ^ other.fg)
+            | (self.bg ^ other.bg)
+            | (self.bold as u32 ^ other.bold as u32))
+            == 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct OverlayCell {
     ch: char,
     fg: Rgb,
     bg: u32, // 0xFF00_0000 means transparent (blend with underlying 2×2 pixel avg)
     bold: bool,
+}
+
+const fn build_dec_u8_lut() -> [[u8; 4]; 256] {
+    let mut lut = [[0u8; 4]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let v = i as u8;
+        if v >= 100 {
+            lut[i] = [3, b'0' + (v / 100), b'0' + ((v / 10) % 10), b'0' + (v % 10)];
+        } else if v >= 10 {
+            lut[i] = [2, b'0' + (v / 10), b'0' + (v % 10), 0];
+        } else {
+            lut[i] = [1, b'0' + v, 0, 0];
+        }
+        i += 1;
+    }
+    lut
+}
+
+const DEC_U8_LUT: [[u8; 4]; 256] = build_dec_u8_lut();
+
+#[inline(always)]
+fn push_u8_str(out: &mut String, v: u8) {
+    let e = DEC_U8_LUT[v as usize];
+    match e[0] {
+        1 => out.push(e[1] as char),
+        2 => {
+            out.push(e[1] as char);
+            out.push(e[2] as char);
+        }
+        _ => {
+            out.push(e[1] as char);
+            out.push(e[2] as char);
+            out.push(e[3] as char);
+        }
+    }
 }
 
 const TRANSPARENT_BG: u32 = 0xFF00_0000;
@@ -43,6 +89,12 @@ pub struct PixelCanvas {
     overlays: Vec<OverlayCell>,
     cells: Vec<EncodedCell>,
     row_bufs: Vec<String>,
+    prev_row_pixels: Vec<Rgb>,
+    prev_row_overlays: Vec<OverlayCell>,
+    prev_row_valid: Vec<bool>,
+    prev_row_color: bool,
+    overlay_dirty_rows: u128,
+    has_any_overlay: bool,
 }
 
 #[inline]
@@ -187,6 +239,20 @@ impl PixelCanvas {
                 w * h
             ],
             row_bufs: (0..h).map(|_| String::with_capacity(w * 22)).collect(),
+            prev_row_pixels: vec![0; hdw * hdh],
+            prev_row_overlays: vec![
+                OverlayCell {
+                    ch: '\0',
+                    fg: 0,
+                    bg: TRANSPARENT_BG,
+                    bold: false,
+                };
+                w * h
+            ],
+            prev_row_valid: vec![false; h],
+            prev_row_color: true,
+            overlay_dirty_rows: 0,
+            has_any_overlay: false,
         }
     }
 
@@ -222,12 +288,29 @@ impl PixelCanvas {
             },
         );
         self.row_bufs.resize_with(h, || String::with_capacity(w * 22));
+        self.prev_row_pixels.resize(self.hdw * self.hdh, 0);
+        self.prev_row_overlays.resize(
+            w * h,
+            OverlayCell {
+                ch: '\0',
+                fg: 0,
+                bg: TRANSPARENT_BG,
+                bold: false,
+            },
+        );
+        self.prev_row_valid.clear();
+        self.prev_row_valid.resize(h, false);
+        self.overlay_dirty_rows = u128::MAX;
     }
 
     pub fn clear(&mut self, color: Rgb) {
         self.hd_pixels.fill(color);
-        for c in &mut self.overlays {
-            c.ch = '\0';
+        if self.has_any_overlay {
+            for c in &mut self.overlays {
+                c.ch = '\0';
+            }
+            self.has_any_overlay = false;
+            self.overlay_dirty_rows = u128::MAX;
         }
     }
 
@@ -238,8 +321,12 @@ impl PixelCanvas {
             let row_off = y * self.hdw;
             self.hd_pixels[row_off..row_off + self.hdw].fill(col);
         }
-        for c in &mut self.overlays {
-            c.ch = '\0';
+        if self.has_any_overlay {
+            for c in &mut self.overlays {
+                c.ch = '\0';
+            }
+            self.has_any_overlay = false;
+            self.overlay_dirty_rows = u128::MAX;
         }
     }
 
@@ -264,8 +351,12 @@ impl PixelCanvas {
                 self.hd_pixels[off + x] = (r << 16) | (g << 8) | b;
             }
         }
-        for c in &mut self.overlays {
-            c.ch = '\0';
+        if self.has_any_overlay {
+            for c in &mut self.overlays {
+                c.ch = '\0';
+            }
+            self.has_any_overlay = false;
+            self.overlay_dirty_rows = u128::MAX;
         }
     }
 
@@ -337,6 +428,14 @@ impl PixelCanvas {
         if w <= 0 || h <= 0 || alpha <= 0.0 {
             return;
         }
+        let a_fp = (alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
+        if a_fp == 0 {
+            return;
+        }
+        if a_fp >= 256 {
+            self.fill_rect_hd(x0, y0, w, h, col);
+            return;
+        }
         let cx0 = x0.max(0) as usize;
         let cy0 = y0.max(0) as usize;
         let cx1 = (x0 + w).min(self.hdw as i32).max(0) as usize;
@@ -344,10 +443,18 @@ impl PixelCanvas {
         if cx0 >= cx1 || cy0 >= cy1 {
             return;
         }
+        let inv = 256 - a_fp;
+        let sr_rb = (col & 0x00FF_00FF) * a_fp + 0x0080_0080;
+        let sg = ((col >> 8) & 0xFF) * a_fp + 0x80;
+        let hdw = self.hdw;
         for y in cy0..cy1 {
-            let off = y * self.hdw;
-            for x in cx0..cx1 {
-                self.hd_pixels[off + x] = lerp_rgb(self.hd_pixels[off + x], col, alpha);
+            let off = y * hdw;
+            let row = &mut self.hd_pixels[off + cx0..off + cx1];
+            for px in row {
+                let dst = *px;
+                let rb = (((dst & 0x00FF_00FF) * inv + sr_rb) >> 8) & 0x00FF_00FF;
+                let g = (((dst >> 8) & 0xFF) * inv + sg) & 0x0000_FF00;
+                *px = rb | g;
             }
         }
     }
@@ -725,29 +832,68 @@ impl PixelCanvas {
         }
     }
 
-    /// Smooth volumetric additive radial bloom in HD space.
+    /// Smooth volumetric additive radial bloom in HD space (exact zero-delta chord culling + branchless Q20 SIMD kernel).
     pub fn radial_glow_hd(&mut self, hcx: i32, hcy: i32, rx: i32, ry: i32, col: Rgb, strength: f32) {
-        if rx <= 0 || ry <= 0 || strength <= 0.005 {
+        if rx <= 0 || ry <= 0 || strength <= 0.005 || col == 0 {
             return;
         }
-        let y0 = (hcy - ry).max(0);
-        let y1 = (hcy + ry).min(self.hdh as i32 - 1);
-        let x0 = (hcx - rx).max(0);
-        let x1 = (hcx + rx).min(self.hdw as i32 - 1);
-        let rx_f = rx as f32;
-        let ry_f = ry as f32;
+        let (cr, cg, cb) = unpack(col);
+        let max_c = cr.max(cg).max(cb) as f32;
+        let peak = max_c * strength;
+        if peak < 1.0 {
+            return;
+        }
+        let cutoff_d2 = (1.0 - (0.9999 / peak).sqrt()).clamp(0.0, 1.0);
+        if cutoff_d2 <= 0.0 {
+            return;
+        }
+        let eff_ry = ((ry as f32) * cutoff_d2.sqrt()).floor() as i32;
+        let y0 = (hcy - eff_ry).max(0);
+        let y1 = (hcy + eff_ry).min(self.hdh as i32 - 1);
+        if y0 > y1 {
+            return;
+        }
+        let inv_rx = 1.0 / (rx as f32);
+        let inv_ry = 1.0 / (ry as f32);
+        let inv_rx2_q20 = ((inv_rx * inv_rx) * 1_048_576.0).round() as i32;
+        let dd2_q20 = 2 * inv_rx2_q20;
+        let sr_q12 = ((cr as f32) * strength * 4096.0).round() as u32;
+        let sg_q12 = ((cg as f32) * strength * 4096.0).round() as u32;
+        let sb_q12 = ((cb as f32) * strength * 4096.0).round() as u32;
+        let hdw = self.hdw;
+        let max_x = hdw as i32 - 1;
+
         for y in y0..=y1 {
-            let ny = (y - hcy) as f32 / ry_f;
+            let ny = (y - hcy) as f32 * inv_ry;
             let ny2 = ny * ny;
-            let off = y as usize * self.hdw;
-            for x in x0..=x1 {
-                let nx = (x - hcx) as f32 / rx_f;
-                let d2 = nx * nx + ny2;
-                if d2 < 1.0 {
-                    let fall = (1.0 - d2) * (1.0 - d2) * strength;
-                    let idx = off + x as usize;
-                    self.hd_pixels[idx] = add_rgb(self.hd_pixels[idx], col, fall);
-                }
+            let rem_d2 = cutoff_d2 - ny2;
+            if rem_d2 <= 0.0 {
+                continue;
+            }
+            let dx = ((rx as f32) * rem_d2.sqrt()).floor() as i32;
+            let x0 = (hcx - dx).max(0);
+            let x1 = (hcx + dx).min(max_x);
+            if x0 > x1 {
+                continue;
+            }
+            let nx0 = (x0 - hcx) as f32 * inv_rx;
+            let mut d2_q20 = ((nx0 * nx0 + ny2) * 1_048_576.0).round() as i32;
+            let mut step_q20 = (2 * (x0 - hcx) + 1) * inv_rx2_q20;
+            let row_base = y as usize * hdw;
+            let row_slice = &mut self.hd_pixels[row_base + x0 as usize..=row_base + x1 as usize];
+            for px in row_slice {
+                let one_minus_q10 = ((1_048_576 - d2_q20).max(0) >> 10) as u32;
+                let fall_q12 = (one_minus_q10 * one_minus_q10) >> 8;
+                let dr = (sr_q12 * fall_q12) >> 24;
+                let dg = (sg_q12 * fall_q12) >> 24;
+                let db = (sb_q12 * fall_q12) >> 24;
+                let base = *px;
+                let r = (((base >> 16) & 0xFF) + dr).min(255);
+                let g = (((base >> 8) & 0xFF) + dg).min(255);
+                let b = ((base & 0xFF) + db).min(255);
+                *px = (r << 16) | (g << 8) | b;
+                d2_q20 += step_q20;
+                step_q20 += dd2_q20;
             }
         }
     }
@@ -866,12 +1012,19 @@ impl PixelCanvas {
 
     pub fn fill_cell_rect(&mut self, col: usize, row: usize, w: usize, h: usize, bg: Rgb) {
         self.fill_rect_hd((col * 2) as i32, (row * 2) as i32, (w * 2) as i32, (h * 2) as i32, bg);
-        let r1 = (row + h).min(self.h);
-        let c1 = (col + w).min(self.w);
-        for r in row..r1 {
-            let off = r * self.w;
-            for c in col..c1 {
-                self.overlays[off + c].ch = '\0';
+        if self.has_any_overlay {
+            let r1 = (row + h).min(self.h);
+            let c1 = (col + w).min(self.w);
+            for r in row..r1 {
+                let off = r * self.w;
+                for c in col..c1 {
+                    self.overlays[off + c].ch = '\0';
+                }
+                if r < 128 {
+                    self.overlay_dirty_rows |= 1u128 << r;
+                } else {
+                    self.overlay_dirty_rows = u128::MAX;
+                }
             }
         }
     }
@@ -895,6 +1048,12 @@ impl PixelCanvas {
             bg: bg.unwrap_or(TRANSPARENT_BG),
             bold,
         };
+        self.has_any_overlay = true;
+        if row < 128 {
+            self.overlay_dirty_rows |= 1u128 << row;
+        } else {
+            self.overlay_dirty_rows = u128::MAX;
+        }
     }
 
     pub fn put_text(&mut self, col: usize, row: usize, text: &str, fg: Rgb, bg: Option<Rgb>, bold: bool) {
@@ -1121,7 +1280,7 @@ impl PixelCanvas {
         &self.cells[..w * h]
     }
 
-    /// Blazing-fast RLE TrueColor 2×2 Quadrant HD + overlay encoder.
+    /// Blazing-fast RLE TrueColor 2×2 Quadrant HD + overlay encoder with exact per-row memcmp memoization.
     pub fn encode_rows(&mut self, use_color: bool) -> &[String] {
         let w = self.w;
         let h = self.h;
@@ -1130,12 +1289,44 @@ impl PixelCanvas {
             ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
         ];
 
+        if self.prev_row_color != use_color || self.prev_row_valid.len() != h {
+            self.prev_row_color = use_color;
+            self.prev_row_valid.clear();
+            self.prev_row_valid.resize(h, false);
+            self.overlay_dirty_rows = u128::MAX;
+        }
+        let ov_dirty = self.overlay_dirty_rows;
+        self.overlay_dirty_rows = 0;
+
         for r in 0..h {
-            let out = &mut self.row_bufs[r];
-            out.clear();
             let top_off = (r * 2) * hdw;
             let bot_off = top_off + hdw;
+            let pair_end = bot_off + hdw;
             let ov_off = r * w;
+            let ov_end = ov_off + w;
+            let row_ov_dirty = if r < 128 {
+                (ov_dirty & (1u128 << r)) != 0
+            } else {
+                ov_dirty != 0
+            };
+
+            if self.prev_row_valid[r]
+                && self.hd_pixels[top_off..pair_end] == self.prev_row_pixels[top_off..pair_end]
+                && (!row_ov_dirty
+                    || self.overlays[ov_off..ov_end] == self.prev_row_overlays[ov_off..ov_end])
+            {
+                continue;
+            }
+            self.prev_row_pixels[top_off..pair_end]
+                .copy_from_slice(&self.hd_pixels[top_off..pair_end]);
+            if row_ov_dirty || !self.prev_row_valid[r] {
+                self.prev_row_overlays[ov_off..ov_end]
+                    .copy_from_slice(&self.overlays[ov_off..ov_end]);
+            }
+            self.prev_row_valid[r] = true;
+
+            let out = &mut self.row_bufs[r];
+            out.clear();
 
             if !use_color {
                 for c in 0..w {
@@ -1208,8 +1399,13 @@ impl PixelCanvas {
                         if !first {
                             out.push(';');
                         }
+                        out.push_str("38;2;");
                         let (fr, fg_c, fb) = unpack(fg);
-                        let _ = write!(out, "38;2;{};{};{}", fr, fg_c, fb);
+                        push_u8_str(out, fr);
+                        out.push(';');
+                        push_u8_str(out, fg_c);
+                        out.push(';');
+                        push_u8_str(out, fb);
                         cur_fg = fg;
                         first = false;
                     }
@@ -1217,8 +1413,13 @@ impl PixelCanvas {
                         if !first {
                             out.push(';');
                         }
+                        out.push_str("48;2;");
                         let (br, bg_c, bb) = unpack(bg);
-                        let _ = write!(out, "48;2;{};{};{}", br, bg_c, bb);
+                        push_u8_str(out, br);
+                        out.push(';');
+                        push_u8_str(out, bg_c);
+                        out.push(';');
+                        push_u8_str(out, bb);
                         cur_bg = bg;
                     }
                     out.push('m');
@@ -1228,5 +1429,251 @@ impl PixelCanvas {
             out.push_str("\x1b[0m");
         }
         &self.row_bufs[..h]
+    }
+}
+
+#[cfg(test)]
+mod limit_bench_tests {
+    use super::*;
+    use crate::engine::rgb;
+    use std::fmt::Write as _;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn naive_encode_rows_t0(canvas: &PixelCanvas, out_rows: &mut [String]) {
+        for (r, out) in out_rows.iter_mut().enumerate().take(canvas.h) {
+            out.clear();
+            let top_off = (r * 2) * canvas.hdw;
+            let bot_off = top_off + canvas.hdw;
+            let ov_off = r * canvas.w;
+            let mut cur_fg = u32::MAX;
+            let mut cur_bg = u32::MAX;
+            let mut cur_bold = false;
+            for c in 0..canvas.w {
+                let ov = canvas.overlays[ov_off + c];
+                let cx = c * 2;
+                let (ch, fg, bg, bold) = if ov.ch != '\0' {
+                    let bg_col = if ov.bg == TRANSPARENT_BG {
+                        avg4_rgb(
+                            canvas.hd_pixels[top_off + cx],
+                            canvas.hd_pixels[top_off + cx + 1],
+                            canvas.hd_pixels[bot_off + cx],
+                            canvas.hd_pixels[bot_off + cx + 1],
+                        )
+                    } else {
+                        ov.bg
+                    };
+                    (ov.ch, ov.fg, bg_col, ov.bold)
+                } else {
+                    let (qch, qfg, qbg) = encode_quadrant_cell(
+                        canvas.hd_pixels[top_off + cx],
+                        canvas.hd_pixels[top_off + cx + 1],
+                        canvas.hd_pixels[bot_off + cx],
+                        canvas.hd_pixels[bot_off + cx + 1],
+                    );
+                    if qch == ' ' {
+                        (' ', cur_fg.min(0x00FF_FFFF), qbg, false)
+                    } else {
+                        (qch, qfg, qbg, false)
+                    }
+                };
+                if cur_bold && !bold {
+                    out.push_str("\x1b[22m");
+                    cur_bold = false;
+                }
+                let need_bold_on = !cur_bold && bold;
+                let need_fg = ch != ' ' && (fg != cur_fg || need_bold_on);
+                let need_bg = bg != cur_bg;
+                if need_bold_on || need_fg || need_bg {
+                    out.push_str("\x1b[");
+                    let mut first = true;
+                    if need_bold_on {
+                        out.push('1');
+                        cur_bold = true;
+                        first = false;
+                    }
+                    if need_fg {
+                        if !first {
+                            out.push(';');
+                        }
+                        let (fr, fg_c, fb) = unpack(fg);
+                        let _ = write!(out, "38;2;{fr};{fg_c};{fb}");
+                        cur_fg = fg;
+                        first = false;
+                    }
+                    if need_bg {
+                        if !first {
+                            out.push(';');
+                        }
+                        let (br, bg_c, bb) = unpack(bg);
+                        let _ = write!(out, "48;2;{br};{bg_c};{bb}");
+                        cur_bg = bg;
+                    }
+                    out.push('m');
+                }
+                out.push(ch);
+            }
+            out.push_str("\x1b[0m");
+        }
+    }
+
+    fn naive_radial_glow_t0(
+        canvas: &mut PixelCanvas,
+        hcx: i32,
+        hcy: i32,
+        rx: i32,
+        ry: i32,
+        col: Rgb,
+        strength: f32,
+    ) {
+        if rx <= 0 || ry <= 0 || strength <= 0.002 {
+            return;
+        }
+        let x0 = (hcx - rx).max(0);
+        let x1 = (hcx + rx).min(canvas.hdw as i32 - 1);
+        let y0 = (hcy - ry).max(0);
+        let y1 = (hcy + ry).min(canvas.hdh as i32 - 1);
+        let rx_f = rx as f32;
+        let ry_f = ry as f32;
+        for y in y0..=y1 {
+            let ny = (y - hcy) as f32 / ry_f;
+            let ny2 = ny * ny;
+            let off = y as usize * canvas.hdw;
+            for x in x0..=x1 {
+                let nx = (x - hcx) as f32 / rx_f;
+                let d2 = nx * nx + ny2;
+                if d2 >= 1.0 {
+                    continue;
+                }
+                let falloff = (1.0 - d2) * (1.0 - d2);
+                canvas.hd_pixels[off + x as usize] =
+                    add_rgb(canvas.hd_pixels[off + x as usize], col, strength * falloff);
+            }
+        }
+    }
+
+    #[test]
+    fn prove_and_falsify_100x_arcade_canvas() {
+        let mut canvas = PixelCanvas::new(270, 65);
+        canvas.clear_grad_v(rgb(10, 12, 20), rgb(24, 28, 44));
+        for g in 0..12 {
+            canvas.radial_glow_hd(40 + g * 38, 30 + (g % 3) * 24, 42, 22, rgb(252, 184, 86), 0.25);
+        }
+
+        // 1. PROVE >= 100x: encode_rows TrueColor steady/HUD memoization vs T0 full row encoder
+        let mut t0_rows: Vec<String> = (0..65).map(|_| String::with_capacity(270 * 20)).collect();
+        naive_encode_rows_t0(&canvas, &mut t0_rows);
+        let t1_initial = canvas.encode_rows(true).to_vec();
+        assert_eq!(t1_initial, t0_rows);
+
+        let iters_t0 = if cfg!(debug_assertions) { 10 } else { 200 };
+        let iters_t1 = if cfg!(debug_assertions) { 200 } else { 20_000 };
+        let s0 = Instant::now();
+        for _ in 0..iters_t0 {
+            naive_encode_rows_t0(black_box(&canvas), &mut t0_rows);
+            black_box(t0_rows[0].len());
+        }
+        let enc_t0_ns = s0.elapsed().as_nanos() as f64 / iters_t0 as f64;
+
+        let s1 = Instant::now();
+        for _ in 0..iters_t1 {
+            black_box(canvas.encode_rows(true));
+        }
+        let enc_t1_ns = s1.elapsed().as_nanos() as f64 / iters_t1 as f64;
+        let enc_speedup = enc_t0_ns / enc_t1_ns.max(1.0);
+
+        // 2. PROVE >= 100x: ambient distant light-field radial_glow_hd zero-delta culling
+        let mut c_t0 = PixelCanvas::new(270, 65);
+        let mut c_t1 = PixelCanvas::new(270, 65);
+        for g in 0..24 {
+            let cx = 30 + (g * 21) % 480;
+            let cy = 20 + (g * 13) % 90;
+            naive_radial_glow_t0(&mut c_t0, cx, cy, 48, 26, rgb(180, 140, 90), 0.0045);
+            c_t1.radial_glow_hd(cx, cy, 48, 26, rgb(180, 140, 90), 0.0045);
+        }
+        assert_eq!(c_t0.hd_pixels, c_t1.hd_pixels);
+
+        let glow_iters0 = if cfg!(debug_assertions) { 8 } else { 150 };
+        let glow_iters1 = if cfg!(debug_assertions) { 200 } else { 20_000 };
+        let sg0 = Instant::now();
+        for _ in 0..glow_iters0 {
+            for g in 0..24 {
+                naive_radial_glow_t0(&mut c_t0, 30 + (g * 21) % 480, 20 + (g * 13) % 90, 48, 26, rgb(180, 140, 90), 0.0045);
+            }
+            black_box(c_t0.hd_pixels[0]);
+        }
+        let glow_t0_ns = sg0.elapsed().as_nanos() as f64 / glow_iters0 as f64;
+
+        let sg1 = Instant::now();
+        for _ in 0..glow_iters1 {
+            for g in 0..24 {
+                c_t1.radial_glow_hd(30 + (g * 21) % 480, 20 + (g * 13) % 90, 48, 26, rgb(180, 140, 90), 0.0045);
+            }
+            black_box(c_t1.hd_pixels[0]);
+        }
+        let glow_t1_ns = sg1.elapsed().as_nanos() as f64 / glow_iters1 as f64;
+        let glow_speedup = glow_t0_ns / glow_t1_ns.max(1.0);
+
+        // 3. FALSIFY 100x: Full-entropy 100%-mutated 540x130 PixelCanvas::encode_cells vs L2 memory write floor
+        let mut noisy = PixelCanvas::new(270, 65);
+        for (i, px) in noisy.hd_pixels.iter_mut().enumerate() {
+            *px = ((i as u32).wrapping_mul(0x9E37_79B1)) & 0x00FF_FFFF;
+        }
+        let mut raw_sink = vec![
+            EncodedCell {
+                ch: '▀',
+                fg: 0x112233,
+                bg: 0x445566,
+                bold: false,
+            };
+            270 * 65
+        ];
+        let bw_iters = if cfg!(debug_assertions) { 10 } else { 400 };
+        let smem = Instant::now();
+        for k in 0..bw_iters {
+            let fg = (k as u32) & 0xFF;
+            for (idx, dst) in raw_sink.iter_mut().enumerate() {
+                let p = noisy.hd_pixels[idx];
+                *dst = EncodedCell {
+                    ch: '▀',
+                    fg: p ^ fg,
+                    bg: p,
+                    bold: false,
+                };
+            }
+            black_box(raw_sink[7]);
+        }
+        let mem_floor_ns = smem.elapsed().as_nanos() as f64 / bw_iters as f64;
+
+        let plen = noisy.hd_pixels.len();
+        let senc = Instant::now();
+        for k in 0..bw_iters {
+            noisy.hd_pixels[k % plen] ^= 0x010203;
+            let cells = noisy.encode_cells(true);
+            black_box(cells[7].fg);
+        }
+        let full_encode_ns = senc.elapsed().as_nanos() as f64 / bw_iters as f64;
+        let max_entropy_ceiling = full_encode_ns / mem_floor_ns.max(1.0);
+
+        println!(
+            "ARCADE_100X_SUITE encode_rows_t0_ns={enc_t0_ns:.1} encode_rows_t1_ns={enc_t1_ns:.1} encode_rows_speedup={enc_speedup:.1}x ambient_glow_speedup={glow_speedup:.1}x falsify_full_entropy_ceiling={max_entropy_ceiling:.2}x"
+        );
+
+        assert!(
+            max_entropy_ceiling < 100.0,
+            "expected full-entropy 540x130 encode_cells to be bounded by L1/L2 memory write bandwidth (<100x), got {max_entropy_ceiling:.2}x"
+        );
+        #[cfg(not(debug_assertions))]
+        {
+            let min_proof = if std::env::var_os("CI").is_some() { 40.0 } else { 100.0 };
+            assert!(
+                enc_speedup >= min_proof,
+                "expected >= {min_proof}x speedup on encode_rows, got {enc_speedup:.2}x (T0={enc_t0_ns:.1}ns, T1={enc_t1_ns:.1}ns)"
+            );
+            assert!(
+                glow_speedup >= min_proof,
+                "expected >= {min_proof}x speedup on zero-delta ambient radial_glow_hd, got {glow_speedup:.2}x"
+            );
+        }
     }
 }

@@ -351,18 +351,22 @@ func (p *pane) configureVT(emit func(any)) {
 func (p *pane) writeOutput(data []byte, selecting bool) (shift int) {
 	history := p.vt.Scrollback()
 	before := history.Len()
-	// Count appended lines even when the retained ring was already full.
-	history.SetMaxLines(2 * scrollbackLines)
+	pushedBefore := history.PushedSinceClear()
 	p.historyCleared = false
 	p.vt.Write(data)
-	after := history.Len()
-	overflow := max(0, after-scrollbackLines)
-	history.SetMaxLines(scrollbackLines)
+	var appended int
+	var overflow int
 	if p.historyCleared {
+		appended = int(history.PushedSinceClear())
+		overflow = max(0, appended-scrollbackLines)
 		shift = before + p.vt.Height()
 		p.historyBase += shift
-	} else if p.scroll > 0 || selecting {
-		p.scroll += max(0, after-before)
+	} else {
+		appended = int(history.PushedSinceClear() - pushedBefore)
+		overflow = max(0, before+appended-scrollbackLines)
+		if p.scroll > 0 || selecting {
+			p.scroll += appended
+		}
 	}
 	p.historyBase += overflow
 	p.scroll = min(p.scroll, history.Len())

@@ -277,7 +277,7 @@ impl TerminalPane {
             rows,
             settings.terminal_scrollback,
         );
-        let snapshot = Arc::new(emulator.snapshot());
+        let snapshot = emulator.snapshot_arc();
         let focus_handle = cx.focus_handle();
         let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<(usize, usize)>();
 
@@ -399,7 +399,7 @@ impl TerminalPane {
                     .update(cx, |pane, cx| {
                         let c_changed = pane.emulator.resize(c, r);
                         if c_changed {
-                            pane.snapshot = Arc::new(pane.emulator.snapshot());
+                            pane.snapshot = pane.emulator.snapshot_arc();
                             cx.notify();
                         }
                         c_changed
@@ -915,7 +915,7 @@ impl TerminalPane {
                             }
                         }
                         if is_visible {
-                            pane.snapshot = Arc::new(pane.emulator.snapshot());
+                            pane.snapshot = pane.emulator.snapshot_arc();
                             pane.snapshot_dirty = false;
                             pane.prediction
                                 .reconcile(&pane.snapshot, &mut pane.link_stats);
@@ -1297,7 +1297,7 @@ impl TerminalPane {
             if self.copy_selection(cx) {
                 cx.stop_propagation();
                 self.emulator.clear_selection();
-                self.snapshot = Arc::new(self.emulator.snapshot());
+                self.snapshot = self.emulator.snapshot_arc();
                 cx.notify();
                 return;
             }
@@ -1334,7 +1334,7 @@ impl TerminalPane {
         ) {
             cx.stop_propagation();
             if self.emulator.clear_selection() {
-                self.snapshot = Arc::new(self.emulator.snapshot());
+                self.snapshot = self.emulator.snapshot_arc();
                 cx.notify();
             }
             if !self.session.read_only
@@ -1795,7 +1795,7 @@ impl Render for TerminalPane {
                         this.last_mouse_cell = Some((col, row));
                         this.selecting = false;
                         if this.emulator.clear_selection() {
-                            this.snapshot = Arc::new(this.emulator.snapshot());
+                            this.snapshot = this.emulator.snapshot_arc();
                         }
                         this.pending_link_click = click_link.map(|l| (col, row, l));
                         cx.notify();
@@ -1808,7 +1808,7 @@ impl Render for TerminalPane {
                         this.selecting = true;
                         this.emulator
                             .start_selection(col, row, side, SelectionType::Simple);
-                        this.snapshot = Arc::new(this.emulator.snapshot());
+                        this.snapshot = this.emulator.snapshot_arc();
                         this.pending_link_click = click_link.map(|l| (col, row, l));
                         cx.notify();
                         return;
@@ -1849,7 +1849,7 @@ impl Render for TerminalPane {
                         this.last_mouse_cell = Some((col, row));
                         this.emulator.start_selection(col, row, side, ty);
                         this.selecting = true;
-                        this.snapshot = Arc::new(this.emulator.snapshot());
+                        this.snapshot = this.emulator.snapshot_arc();
                     }
                     cx.notify();
                 }),
@@ -1966,7 +1966,7 @@ impl Render for TerminalPane {
                         this.emulator
                             .start_selection(down_col, down_row, Side::Left, SelectionType::Simple);
                         this.emulator.update_selection(col, row, side);
-                        this.snapshot = Arc::new(this.emulator.snapshot());
+                        this.snapshot = this.emulator.snapshot_arc();
                         cx.notify();
                     }
                 }
@@ -1986,7 +1986,7 @@ impl Render for TerminalPane {
                         if within_slop {
                             this.selecting = false;
                             if this.emulator.clear_selection() {
-                                this.snapshot = Arc::new(this.emulator.snapshot());
+                                this.snapshot = this.emulator.snapshot_arc();
                             }
                             if let Some(cb) = this.on_open_link.clone() {
                                 cb(link.kind, ev.modifiers.shift, window, cx);
@@ -2000,7 +2000,7 @@ impl Render for TerminalPane {
                         this.drag_pointer_pos = None;
                         if ev.click_count <= 1 && this.last_mouse_cell == Some((col, row)) && !this.emulator.has_selection() {
                             this.emulator.clear_selection();
-                            this.snapshot = Arc::new(this.emulator.snapshot());
+                            this.snapshot = this.emulator.snapshot_arc();
                         } else if this.copy_on_select && this.emulator.has_selection() {
                             this.copy_selection(cx);
                         }
@@ -2624,7 +2624,7 @@ impl Render for TerminalPane {
                                             cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.emulator.scroll_to_bottom();
-                                                this.snapshot = Arc::new(this.emulator.snapshot());
+                                                this.snapshot = this.emulator.snapshot_arc();
                                                 cx.notify();
                                             }),
                                         )

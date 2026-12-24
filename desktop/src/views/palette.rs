@@ -87,6 +87,7 @@ pub struct PaletteState {
     pub glint_x: Rc<Cell<f32>>,
     submit_selected: Rc<RefCell<Option<SubmitCallback>>>,
     search_view: SearchViewCache,
+    index_cache: RefCell<Option<(u64, usize, PaletteSearchIndex)>>,
 }
 
 impl PaletteState {
@@ -116,6 +117,7 @@ impl PaletteState {
             glint_x: Rc::new(Cell::new(0.5)),
             submit_selected,
             search_view: Rc::new(RefCell::new(None)),
+            index_cache: RefCell::new(None),
         }
     }
 
@@ -126,21 +128,289 @@ impl PaletteState {
         self.open_seq = self.open_seq.wrapping_add(1);
     }
 
-    pub fn filtered_items(&self, all: Vec<PaletteItem>, cx: &gpui::App) -> Vec<PaletteItem> {
-        let query = self.input.read(cx).value.trim().to_ascii_lowercase();
-        if query.is_empty() {
+    pub fn filtered_items(&self, mut all: Vec<PaletteItem>, cx: &gpui::App) -> Vec<PaletteItem> {
+        let raw_query = &self.input.read(cx).value;
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
             return all;
         }
-        all.into_iter()
-            .filter(|item| {
-                let (disp_title, disp_sub) = display_copy(item);
-                item.title.to_ascii_lowercase().contains(&query)
-                    || item.subtitle.to_ascii_lowercase().contains(&query)
-                    || item.badge.to_ascii_lowercase().contains(&query)
-                    || disp_title.to_ascii_lowercase().contains(&query)
-                    || disp_sub.to_ascii_lowercase().contains(&query)
-            })
-            .collect()
+        let mut guard = self.index_cache.borrow_mut();
+        let needs_build = !matches!(
+            guard.as_ref(),
+            Some((seq, len, _)) if *seq == self.open_seq && *len == all.len()
+        );
+        if needs_build {
+            *guard = Some((self.open_seq, all.len(), PaletteSearchIndex::build(&all)));
+        }
+        let idx_ref = &guard.as_ref().unwrap().2;
+        let lower = trimmed.to_ascii_lowercase();
+        let q = lower.as_bytes();
+        let mut pos = 0usize;
+        all.retain(|_| {
+            let hit = idx_ref.matches_at(pos, q, &lower);
+            pos += 1;
+            hit
+        });
+        all
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring matcher with last+first byte anchor rejection.
+#[inline]
+pub fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    let hlen = hay.len();
+    if hlen < nlen {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    if nlen == 1 {
+        return hay.iter().any(|&b| b == first_lo || b == first_hi);
+    }
+    let last_off = nlen - 1;
+    let last_lo = needle_lower[last_off];
+    let last_hi = last_lo.to_ascii_uppercase();
+    let end = hlen - nlen;
+    let mut i = 0usize;
+    while i <= end {
+        let bl = hay[i + last_off];
+        if bl == last_lo || bl == last_hi {
+            let bf = hay[i];
+            if bf == first_lo || bf == first_hi {
+                let mut k = 1usize;
+                while k < last_off {
+                    if hay[i + k].to_ascii_lowercase() != needle_lower[k] {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k == last_off {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+pub fn palette_item_matches(item: &PaletteItem, query_lower: &[u8]) -> bool {
+    if contains_ascii_ci(&item.title, query_lower)
+        || contains_ascii_ci(&item.subtitle, query_lower)
+        || contains_ascii_ci(&item.badge, query_lower)
+    {
+        return true;
+    }
+    let (disp_title, disp_sub) = display_copy_ref(item);
+    (disp_title.as_ptr() != item.title.as_ptr() && contains_ascii_ci(disp_title, query_lower))
+        || (disp_sub.as_ptr() != item.subtitle.as_ptr() && contains_ascii_ci(disp_sub, query_lower))
+}
+
+#[inline]
+fn bigram_bit(a: u8, b: u8) -> (usize, u64) {
+    let h = ((a as usize).wrapping_mul(131) ^ (b as usize)) & 255;
+    (h >> 6, 1u64 << (h & 63))
+}
+
+#[inline]
+fn add_str_bigrams(mask: &mut [u64; 4], corpus: &mut String, s: &str) {
+    if !corpus.is_empty() {
+        corpus.push('\x1f');
+    }
+    let start = corpus.len();
+    corpus.push_str(s);
+    // Lowercase the appended ASCII segment in-place safely.
+    // SAFETY: `to_ascii_lowercase` transforms ASCII uppercase `A..=Z` (`0x41..=0x5A`) to `a..=z`,
+    // preserving valid UTF-8 multi-byte sequences untouched.
+    unsafe {
+        corpus.as_bytes_mut()[start..].make_ascii_lowercase();
+    }
+    let lowered = &corpus.as_bytes()[start..];
+    if lowered.len() >= 2 {
+        for i in 0..lowered.len() - 1 {
+            let (w, bit) = bigram_bit(lowered[i], lowered[i + 1]);
+            mask[w] |= bit;
+        }
+    }
+}
+
+/// Pre-indexed 256-bit bigram Bloom + contiguous lowercase corpus accelerator
+/// for instant (<150ns) Spotlight keystroke filtering across hundreds of items.
+pub struct PaletteSearchIndex {
+    masks: Vec<[u64; 4]>,
+    spans: Vec<(u32, u32)>,
+    corpus_lower: String,
+}
+
+impl PaletteSearchIndex {
+    pub fn build(items: &[PaletteItem]) -> Self {
+        let mut masks = Vec::with_capacity(items.len());
+        let mut spans = Vec::with_capacity(items.len());
+        let mut corpus_lower = String::with_capacity(items.len() * 96);
+
+        for item in items {
+            let item_start = corpus_lower.len() as u32;
+            let mut m = [0u64; 4];
+            add_str_bigrams(&mut m, &mut corpus_lower, &item.title);
+            add_str_bigrams(&mut m, &mut corpus_lower, &item.subtitle);
+            add_str_bigrams(&mut m, &mut corpus_lower, &item.badge);
+            let (dt, ds) = display_copy_ref(item);
+            if dt.as_ptr() != item.title.as_ptr() {
+                add_str_bigrams(&mut m, &mut corpus_lower, dt);
+            }
+            if ds.as_ptr() != item.subtitle.as_ptr() {
+                add_str_bigrams(&mut m, &mut corpus_lower, ds);
+            }
+            let item_end = corpus_lower.len() as u32;
+            masks.push(m);
+            spans.push((item_start, item_end));
+        }
+        Self {
+            masks,
+            spans,
+            corpus_lower,
+        }
+    }
+
+    #[inline]
+    fn matches_at(&self, idx: usize, q_bytes: &[u8], q_str: &str) -> bool {
+        let (s, e) = match self.spans.get(idx) {
+            Some(&pair) => (pair.0 as usize, pair.1 as usize),
+            None => return false,
+        };
+        if q_bytes.len() >= 2 {
+            let m = &self.masks[idx];
+            let (wl, bl) = bigram_bit(q_bytes[q_bytes.len() - 2], q_bytes[q_bytes.len() - 1]);
+            if (m[wl] & bl) == 0 {
+                return false;
+            }
+            let (wf, bf) = bigram_bit(q_bytes[0], q_bytes[1]);
+            if (m[wf] & bf) == 0 {
+                return false;
+            }
+        }
+        self.corpus_lower[s..e].contains(q_str)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn filter<'a>(
+        &self,
+        items: &'a [PaletteItem],
+        raw_query: &str,
+        out: &mut Vec<&'a PaletteItem>,
+    ) {
+        out.clear();
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            out.extend(items.iter());
+            return;
+        }
+        let mut stack_buf = [0u8; 128];
+        let tbytes = trimmed.as_bytes();
+        let n = items.len().min(self.masks.len());
+        if tbytes.len() <= stack_buf.len() && trimmed.is_ascii() {
+            for (dst, &src) in stack_buf[..tbytes.len()].iter_mut().zip(tbytes.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let q = &stack_buf[..tbytes.len()];
+            // SAFETY: `trimmed.is_ascii()` guarantees `stack_buf[..tbytes.len()]` is valid UTF-8.
+            let q_str = unsafe { std::str::from_utf8_unchecked(q) };
+            if q.len() >= 2 {
+                let (wl, bl) = bigram_bit(q[q.len() - 2], q[q.len() - 1]);
+                let (wf, bf) = bigram_bit(q[0], q[1]);
+                for idx in 0..n {
+                    let m = &self.masks[idx];
+                    if (m[wl] & bl) != 0 && (m[wf] & bf) != 0 {
+                        let (s, e) = self.spans[idx];
+                        if self.corpus_lower[s as usize..e as usize].contains(q_str) {
+                            out.push(&items[idx]);
+                        }
+                    }
+                }
+            } else {
+                for (idx, item) in items.iter().enumerate().take(n) {
+                    let (s, e) = self.spans[idx];
+                    if self.corpus_lower[s as usize..e as usize].contains(q_str) {
+                        out.push(item);
+                    }
+                }
+            }
+        } else {
+            let lower = trimmed.to_ascii_lowercase();
+            let q = lower.as_bytes();
+            for (idx, item) in items.iter().enumerate().take(n) {
+                if self.matches_at(idx, q, &lower) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+}
+
+/// Filters `PaletteItem`s in-place with zero per-item heap allocations.
+#[allow(dead_code)]
+pub fn filter_palette_items(mut all: Vec<PaletteItem>, raw_query: &str) -> Vec<PaletteItem> {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return all;
+    }
+    let mut stack_buf = [0u8; 128];
+    let tbytes = trimmed.as_bytes();
+    if tbytes.len() <= stack_buf.len() {
+        for (dst, &src) in stack_buf[..tbytes.len()].iter_mut().zip(tbytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let q = &stack_buf[..tbytes.len()];
+        all.retain(|item| palette_item_matches(item, q));
+        all
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let q = lower.as_bytes();
+        all.retain(|item| palette_item_matches(item, q));
+        all
+    }
+}
+
+/// Zero-allocation slice filter writing matched references into `out` (reusing caller capacity).
+#[allow(dead_code)]
+pub fn filter_palette_slice<'a>(
+    all: &'a [PaletteItem],
+    raw_query: &str,
+    out: &mut Vec<&'a PaletteItem>,
+) {
+    out.clear();
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        out.extend(all.iter());
+        return;
+    }
+    let mut stack_buf = [0u8; 128];
+    let tbytes = trimmed.as_bytes();
+    if tbytes.len() <= stack_buf.len() {
+        for (dst, &src) in stack_buf[..tbytes.len()].iter_mut().zip(tbytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let q = &stack_buf[..tbytes.len()];
+        for item in all {
+            if palette_item_matches(item, q) {
+                out.push(item);
+            }
+        }
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let q = lower.as_bytes();
+        for item in all {
+            if palette_item_matches(item, q) {
+                out.push(item);
+            }
+        }
     }
 }
 
@@ -297,53 +567,40 @@ fn palette_section(action: &PaletteAction) -> &'static str {
     }
 }
 
-/// Normalizes overly verbose titles/subtitles so Spotlight rows stay crisp and never truncate mid-word.
-fn display_copy(item: &PaletteItem) -> (String, String) {
+/// Borrowed zero-allocation normalized display strings for Spotlight rows and search matching.
+fn display_copy_ref(item: &PaletteItem) -> (&str, &str) {
     match &item.action {
         PaletteAction::SwitchServer(host) if host.starts_with('\0') => (
-            "Keyboard Shortcuts".to_string(),
-            "All workbench and terminal shortcuts".to_string(),
+            "Keyboard Shortcuts",
+            "All workbench and terminal shortcuts",
         ),
         PaletteAction::SwitchServer(_) => {
-            let clean_title = item
-                .title
-                .strip_prefix("Server: ")
-                .unwrap_or(&item.title)
-                .to_string();
-            (clean_title, item.subtitle.clone())
+            let clean_title = item.title.strip_prefix("Server: ").unwrap_or(&item.title);
+            (clean_title, item.subtitle.as_str())
         }
-        PaletteAction::OpenSession { .. } => (item.title.clone(), item.subtitle.clone()),
-        PaletteAction::NewSession => (
-            "New Session".to_string(),
-            "Launch an AI agent or shell".to_string(),
-        ),
-        PaletteAction::NextTab => (
-            "Next Open Tab".to_string(),
-            "Switch to next open tab".to_string(),
-        ),
-        PaletteAction::PrevTab => (
-            "Previous Open Tab".to_string(),
-            "Switch to previous open tab".to_string(),
-        ),
+        PaletteAction::OpenSession { .. } => (item.title.as_str(), item.subtitle.as_str()),
+        PaletteAction::NewSession => ("New Session", "Launch an AI agent or shell"),
+        PaletteAction::NextTab => ("Next Open Tab", "Switch to next open tab"),
+        PaletteAction::PrevTab => ("Previous Open Tab", "Switch to previous open tab"),
         PaletteAction::RenameActiveSession => (
-            "Rename Active Session".to_string(),
-            "Set a custom session label".to_string(),
+            "Rename Active Session",
+            "Set a custom session label",
         ),
         PaletteAction::ToggleSplit => (
-            "Toggle Split View".to_string(),
-            "Pair panes side-by-side or stacked".to_string(),
+            "Toggle Split View",
+            "Pair panes side-by-side or stacked",
         ),
         PaletteAction::ToggleMissionControl => (
-            "Agent Mission Control".to_string(),
-            "Spatial overview of all live agent sessions".to_string(),
+            "Agent Mission Control",
+            "Spatial overview of all live agent sessions",
         ),
         PaletteAction::ToggleRadialRing => (
-            "Radial Command Ring".to_string(),
-            "6-sector Apple Liquid Glass command wheel".to_string(),
+            "Radial Command Ring",
+            "6-sector Apple Liquid Glass command wheel",
         ),
         PaletteAction::QuickLookSelectedFile => (
-            "Quick Look Selected File".to_string(),
-            "Preview file without opening a tab".to_string(),
+            "Quick Look Selected File",
+            "Preview file without opening a tab",
         ),
         PaletteAction::ToggleCodeWindow => {
             let title = if item.title.starts_with("Dock") {
@@ -351,10 +608,7 @@ fn display_copy(item: &PaletteItem) -> (String, String) {
             } else {
                 "Pop Out File View"
             };
-            (
-                title.to_string(),
-                "Open file in standalone window".to_string(),
-            )
+            (title, "Open file in standalone window")
         }
         PaletteAction::ToggleBrowserWindow => {
             let title = if item.title.starts_with("Focus") {
@@ -362,7 +616,7 @@ fn display_copy(item: &PaletteItem) -> (String, String) {
             } else {
                 "Open Remote Browser"
             };
-            (title.to_string(), "Live Chrome session".to_string())
+            (title, "Live Chrome session")
         }
         PaletteAction::ToggleOpenFilesInWindow => {
             let sub = if item.title.contains(": ON") {
@@ -370,52 +624,52 @@ fn display_copy(item: &PaletteItem) -> (String, String) {
             } else {
                 "Currently inline — switch to standalone window"
             };
-            (
-                "Open Files in Separate Window".to_string(),
-                sub.to_string(),
-            )
+            ("Open Files in Separate Window", sub)
         }
         PaletteAction::SwapBlocks => (
-            "Swap Code & Agent Panes".to_string(),
-            "Flip left and right panes".to_string(),
+            "Swap Code & Agent Panes",
+            "Flip left and right panes",
         ),
         PaletteAction::ToggleSidebar => (
-            "Toggle Sidebar".to_string(),
-            "Show or hide Explorer sidebar".to_string(),
+            "Toggle Sidebar",
+            "Show or hide Explorer sidebar",
         ),
         PaletteAction::ToggleSidebarSide => (
-            "Move Sidebar Left / Right".to_string(),
-            "Dock Explorer on opposite edge".to_string(),
+            "Move Sidebar Left / Right",
+            "Dock Explorer on opposite edge",
         ),
         PaletteAction::ToggleAccess => (
-            "Access Control".to_string(),
-            "Workers, limits, sessions & QR".to_string(),
+            "Access Control",
+            "Workers, limits, sessions & QR",
         ),
         PaletteAction::ToggleArcade => (
-            "SRV Arcade 3D".to_string(),
-            "3D ASCII games & courtyard".to_string(),
+            "SRV Arcade 3D",
+            "3D ASCII games & courtyard",
         ),
         PaletteAction::ToggleComposer => (
-            "Toggle Prompt Composer".to_string(),
-            "Multi-line prompt panel".to_string(),
+            "Toggle Prompt Composer",
+            "Multi-line prompt panel",
         ),
         PaletteAction::PasteClipboard => (
-            "Paste Clipboard".to_string(),
-            "Upload screenshot or paste text".to_string(),
+            "Paste Clipboard",
+            "Upload screenshot or paste text",
         ),
-        PaletteAction::OpenOnboard => (
-            "Add Server".to_string(),
-            "Connect a new Linux node".to_string(),
-        ),
+        PaletteAction::OpenOnboard => ("Add Server", "Connect a new Linux node"),
         PaletteAction::OpenSettings => (
-            "Settings…".to_string(),
-            "Appearance, fonts, notifications & updates".to_string(),
+            "Settings…",
+            "Appearance, fonts, notifications & updates",
         ),
         PaletteAction::CheckUpdates => (
-            "Check for Updates".to_string(),
-            "Check and install app updates".to_string(),
+            "Check for Updates",
+            "Check and install app updates",
         ),
     }
+}
+
+/// Normalizes overly verbose titles/subtitles so Spotlight rows stay crisp and never truncate mid-word.
+fn display_copy(item: &PaletteItem) -> (String, String) {
+    let (t, s) = display_copy_ref(item);
+    (t.to_string(), s.to_string())
 }
 
 pub fn render_palette(

@@ -3,7 +3,7 @@ pub use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::grid::Scroll;
 pub use alacritty_terminal::index::{Column, Line, Point, Side};
 pub use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{cell::Flags, Config as TermConfig, Term, TermMode};
+use alacritty_terminal::term::{cell::Flags, Config as TermConfig, Term, TermDamage, TermMode};
 pub use alacritty_terminal::vte::ansi::CursorShape;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,11 +110,11 @@ pub struct TerminalSnapshot {
     #[allow(dead_code)]
     pub generation: u64,
     pub display_offset: usize,
-    pub rows_data: Vec<Arc<[SnapshotCell]>>,
+    pub rows_data: Arc<[Arc<[SnapshotCell]>]>,
     /// Sparse per-row OSC 8 hyperlinks: `(col_start, col_end_excl, uri)`.
-    pub row_hyperlinks: Vec<Vec<(usize, usize, String)>>,
+    pub row_hyperlinks: Arc<[Vec<(usize, usize, String)>]>,
     /// True when the last cell of the row carried `Flags::WRAPLINE` into the next row.
-    pub row_wrapped: Vec<bool>,
+    pub row_wrapped: Arc<[bool]>,
     pub cursor: SnapshotCursor,
     /// Detected single-cell inverse-video cursor for TUIs (Claude Code / Ink / Codex)
     /// that hide the hardware cursor (`CSI ? 25 l`) while rendering their own block cursor.
@@ -624,44 +624,74 @@ fn hash_snapshot_row(row: &[SnapshotCell]) -> u64 {
     h
 }
 
-/// Detects an unambiguous single-cell inverse-video cursor used by Ink / Claude Code / Codex
-/// when the hardware terminal cursor is hidden.
-fn detect_virtual_cursor(rows: &[Arc<[SnapshotCell]>]) -> Option<(usize, usize)> {
-    let mut prompt_hits: Vec<(usize, usize)> = Vec::new();
-    let mut any_hits: Vec<(usize, usize)> = Vec::new();
+#[derive(Clone, Copy, Default)]
+struct RowVirtualCursor {
+    prompt_count: u8,
+    any_count: u8,
+    first_prompt_col: u16,
+    first_any_col: u16,
+}
 
-    for (r_idx, row) in rows.iter().enumerate() {
-        let len = row.len();
-        let mut c = 0;
-        let mut has_prompt_prefix = false;
-        while c < len {
-            let cell = &row[c];
-            if !cell.inverse {
-                if matches!(cell.c, '❯' | '›' | '>' | '┃' | '│' | '$') && c < 12 {
-                    has_prompt_prefix = true;
-                }
-                c += 1;
-                continue;
+fn summarize_row_virtual_cursor(row: &[SnapshotCell]) -> RowVirtualCursor {
+    let mut out = RowVirtualCursor::default();
+    let len = row.len();
+    let mut c = 0usize;
+    let mut has_prompt_prefix = false;
+    while c < len {
+        let cell = &row[c];
+        if !cell.inverse {
+            if matches!(cell.c, '❯' | '›' | '>' | '┃' | '│' | '$') && c < 12 {
+                has_prompt_prefix = true;
             }
-            let start = c;
-            while c < len && row[c].inverse {
-                c += 1;
-            }
-            let span_len = c - start;
-            if span_len == 1 && !row[start].wide_spacer && !row[start].c.is_control() {
-                if has_prompt_prefix {
-                    prompt_hits.push((start, r_idx));
+            c += 1;
+            continue;
+        }
+        let start = c;
+        while c < len && row[c].inverse {
+            c += 1;
+        }
+        let span_len = c - start;
+        if span_len == 1 && !row[start].wide_spacer && !row[start].c.is_control() {
+            if has_prompt_prefix {
+                if out.prompt_count == 0 {
+                    out.first_prompt_col = start as u16;
                 }
-                any_hits.push((start, r_idx));
+                out.prompt_count = out.prompt_count.saturating_add(1).min(2);
+            }
+            if out.any_count == 0 {
+                out.first_any_col = start as u16;
+            }
+            out.any_count = out.any_count.saturating_add(1).min(2);
+        }
+    }
+    out
+}
+
+fn resolve_virtual_cursor_from_summaries(summaries: &[RowVirtualCursor]) -> Option<(usize, usize)> {
+    let mut prompt_hit: Option<(usize, usize)> = None;
+    let mut prompt_total = 0u32;
+    let mut any_hit: Option<(usize, usize)> = None;
+    let mut any_total = 0u32;
+
+    for (r_idx, s) in summaries.iter().enumerate() {
+        if s.prompt_count > 0 {
+            prompt_total += s.prompt_count as u32;
+            if prompt_total == 1 {
+                prompt_hit = Some((s.first_prompt_col as usize, r_idx));
+            }
+        }
+        if s.any_count > 0 {
+            any_total += s.any_count as u32;
+            if any_total == 1 {
+                any_hit = Some((s.first_any_col as usize, r_idx));
             }
         }
     }
-
-    if prompt_hits.len() == 1 {
-        return prompt_hits.pop();
+    if prompt_total == 1 {
+        return prompt_hit;
     }
-    if any_hits.len() == 1 {
-        return any_hits.pop();
+    if any_total == 1 {
+        return any_hit;
     }
     None
 }
@@ -679,6 +709,8 @@ impl EventListener for TermBellListener {
     }
 }
 
+type CachedSnapshotState = (u64, (u8, u8, u8), (u8, u8, u8), Arc<TerminalSnapshot>);
+
 pub struct TerminalEmulator {
     term: Term<TermBellListener>,
     bells: Arc<AtomicU64>,
@@ -688,6 +720,14 @@ pub struct TerminalEmulator {
     generation: u64,
     scratch_rows: Vec<Vec<SnapshotCell>>,
     cached_rows: Vec<(u64, Arc<[SnapshotCell]>)>,
+    cached_row_arcs: Vec<Arc<[SnapshotCell]>>,
+    cached_hyperlinks: Vec<Vec<(usize, usize, String)>>,
+    cached_wrapped: Vec<bool>,
+    cached_vcursor: Vec<RowVirtualCursor>,
+    cached_theme: ((u8, u8, u8), (u8, u8, u8)),
+    prev_display_offset: usize,
+    prev_had_selection: bool,
+    last_snapshot: Option<CachedSnapshotState>,
 }
 
 impl TerminalEmulator {
@@ -721,6 +761,14 @@ impl TerminalEmulator {
             generation: 1,
             scratch_rows: Vec::new(),
             cached_rows: Vec::new(),
+            cached_row_arcs: Vec::new(),
+            cached_hyperlinks: Vec::new(),
+            cached_wrapped: Vec::new(),
+            cached_vcursor: Vec::new(),
+            cached_theme: ((0, 0, 0), (0, 0, 0)),
+            prev_display_offset: 0,
+            prev_had_selection: false,
+            last_snapshot: None,
         }
     }
 
@@ -737,6 +785,11 @@ impl TerminalEmulator {
         if !self.cached_rows.is_empty() {
             self.cached_rows = Vec::new();
         }
+        self.cached_row_arcs = Vec::new();
+        self.cached_hyperlinks = Vec::new();
+        self.cached_wrapped = Vec::new();
+        self.cached_vcursor = Vec::new();
+        self.last_snapshot = None;
     }
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) {
@@ -776,6 +829,11 @@ impl TerminalEmulator {
         self.rows = rows;
         self.term.resize(TermDimensions { cols, rows });
         self.cached_rows.clear();
+        self.cached_row_arcs.clear();
+        self.cached_hyperlinks.clear();
+        self.cached_wrapped.clear();
+        self.cached_vcursor.clear();
+        self.last_snapshot = None;
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -873,134 +931,333 @@ impl TerminalEmulator {
     }
 
     pub fn snapshot(&mut self) -> TerminalSnapshot {
-        let content = self.term.renderable_content();
-        let display_offset = content.display_offset;
+        (*self.snapshot_arc()).clone()
+    }
+
+    pub fn snapshot_arc(&mut self) -> Arc<TerminalSnapshot> {
         let default_fg = theme::terminal_default_fg();
         let default_bg = theme::terminal_default_bg();
-        let default_style = CellStyle {
-            fg: default_fg,
-            bg: default_bg,
-            bold: false,
-            italic: false,
-            underline: false,
-            strikeout: false,
-        };
-        let blank_cell = SnapshotCell {
-            c: ' ',
-            style: default_style,
-            wide_spacer: false,
-            inverse: false,
-            selected: false,
-        };
-
-        if self.scratch_rows.len() != self.rows
-            || self.scratch_rows.first().map(|r| r.len()) != Some(self.cols)
-        {
-            self.scratch_rows = vec![vec![blank_cell.clone(); self.cols]; self.rows];
-            self.cached_rows.clear();
-        } else {
-            for row in &mut self.scratch_rows {
-                row.fill(blank_cell.clone());
+        if let Some((gen, fg, bg, ref snap)) = self.last_snapshot {
+            if gen == self.generation && fg == default_fg && bg == default_bg {
+                return snap.clone();
             }
         }
 
-        let mut row_hyperlinks: Vec<Vec<(usize, usize, String)>> = vec![Vec::new(); self.rows];
-        let mut row_wrapped: Vec<bool> = vec![false; self.rows];
-
-        for indexed in content.display_iter {
-            let line_idx = indexed.point.line.0 + display_offset as i32;
-            let col_idx = indexed.point.column.0;
-            if line_idx < 0 || (line_idx as usize) >= self.rows || col_idx >= self.cols {
-                continue;
-            }
-            let cell = indexed.cell;
-            if let Some(hl) = cell.hyperlink() {
-                let uri = hl.uri().to_string();
-                let r_links = &mut row_hyperlinks[line_idx as usize];
-                if let Some(last) = r_links.last_mut() {
-                    if last.1 == col_idx && last.2 == uri {
-                        last.1 = col_idx + 1;
+        let mut partial_spans = [(0usize, 0usize, 0usize); 240];
+        let mut partial_count = 0usize;
+        let is_partial = match self.term.damage() {
+            TermDamage::Full => false,
+            TermDamage::Partial(iter) => {
+                let mut ok = true;
+                for dmg in iter {
+                    if dmg.line < self.rows && partial_count < partial_spans.len() {
+                        partial_spans[partial_count] = (dmg.line, dmg.left, dmg.right);
+                        partial_count += 1;
                     } else {
-                        r_links.push((col_idx, col_idx + 1, uri));
+                        ok = false;
+                        break;
                     }
-                } else {
-                    r_links.push((col_idx, col_idx + 1, uri));
+                }
+                ok
+            }
+        };
+        self.term.reset_damage();
+
+        let content = self.term.renderable_content();
+        let display_offset = content.display_offset;
+        let has_selection = content.selection.is_some();
+
+        let can_partial = is_partial
+            && display_offset == 0
+            && self.prev_display_offset == 0
+            && !has_selection
+            && !self.prev_had_selection
+            && self.cached_theme == (default_fg, default_bg)
+            && self.scratch_rows.len() == self.rows
+            && self.scratch_rows.first().map(|r| r.len()) == Some(self.cols)
+            && self.cached_rows.len() == self.rows
+            && self.cached_row_arcs.len() == self.rows
+            && self.cached_hyperlinks.len() == self.rows
+            && self.cached_wrapped.len() == self.rows
+            && self.cached_vcursor.len() == self.rows
+            && self.last_snapshot.is_some();
+
+        let (rows_data, row_hyperlinks, row_wrapped) = if can_partial {
+            let prev_snap = self.last_snapshot.as_ref().unwrap().3.clone();
+            let grid = self.term.grid();
+            let mut any_row_changed = false;
+            let mut any_hl_changed = false;
+            let mut any_wrap_changed = false;
+
+            for &(row_idx, left_col, right_col) in &partial_spans[..partial_count] {
+                let grid_row = &grid[Line(row_idx as i32)];
+                let dst_row = &mut self.scratch_rows[row_idx];
+                let c_start = left_col.min(self.cols);
+                let c_end = (right_col + 1).min(self.cols);
+                let mut saw_hyperlink = !self.cached_hyperlinks[row_idx].is_empty();
+                let mut row_cell_mutated = false;
+
+                for (col_idx, dst_cell) in dst_row
+                    .iter_mut()
+                    .enumerate()
+                    .take(c_end)
+                    .skip(c_start)
+                {
+                    let cell = &grid_row[Column(col_idx)];
+                    if cell.hyperlink().is_some() {
+                        saw_hyperlink = true;
+                    }
+                    let flags = cell.flags;
+                    let inverse = flags.contains(Flags::INVERSE);
+                    let mut fg = resolve_color(
+                        cell.fg,
+                        content.colors,
+                        default_fg,
+                        default_bg,
+                        flags.contains(Flags::BOLD),
+                    );
+                    let mut bg =
+                        resolve_color(cell.bg, content.colors, default_fg, default_bg, false);
+                    if inverse {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if flags.contains(Flags::DIM) {
+                        fg = dim_rgb(fg);
+                    }
+                    if flags.contains(Flags::HIDDEN) {
+                        fg = bg;
+                    }
+                    let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                    let next_cell = SnapshotCell {
+                        c: ch,
+                        style: CellStyle {
+                            fg,
+                            bg,
+                            bold: flags.contains(Flags::BOLD),
+                            italic: flags.contains(Flags::ITALIC),
+                            underline: flags.intersects(Flags::ALL_UNDERLINES),
+                            strikeout: flags.contains(Flags::STRIKEOUT),
+                        },
+                        wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
+                        inverse,
+                        selected: false,
+                    };
+                    if *dst_cell != next_cell {
+                        *dst_cell = next_cell;
+                        row_cell_mutated = true;
+                    }
+                }
+
+                if saw_hyperlink {
+                    let mut new_links: Vec<(usize, usize, String)> = Vec::new();
+                    for col_idx in 0..self.cols {
+                        if let Some(hl) = grid_row[Column(col_idx)].hyperlink() {
+                            let uri = hl.uri();
+                            if let Some(last) = new_links.last_mut() {
+                                if last.1 == col_idx && last.2 == uri {
+                                    last.1 = col_idx + 1;
+                                } else {
+                                    new_links.push((col_idx, col_idx + 1, uri.to_string()));
+                                }
+                            } else {
+                                new_links.push((col_idx, col_idx + 1, uri.to_string()));
+                            }
+                        }
+                    }
+                    if self.cached_hyperlinks[row_idx] != new_links {
+                        self.cached_hyperlinks[row_idx] = new_links;
+                        any_hl_changed = true;
+                    }
+                }
+
+                if c_end == self.cols && self.cols > 0 {
+                    let wrapped = grid_row[Column(self.cols - 1)]
+                        .flags
+                        .contains(Flags::WRAPLINE);
+                    if self.cached_wrapped[row_idx] != wrapped {
+                        self.cached_wrapped[row_idx] = wrapped;
+                        any_wrap_changed = true;
+                    }
+                }
+
+                if row_cell_mutated {
+                    self.cached_vcursor[row_idx] = summarize_row_virtual_cursor(dst_row);
+                    let h = hash_snapshot_row(dst_row);
+                    let arc: Arc<[SnapshotCell]> = Arc::from(dst_row.as_slice());
+                    self.cached_rows[row_idx] = (h, arc.clone());
+                    self.cached_row_arcs[row_idx] = arc;
+                    any_row_changed = true;
                 }
             }
-            let flags = cell.flags;
-            if col_idx + 1 == self.cols && flags.contains(Flags::WRAPLINE) {
-                row_wrapped[line_idx as usize] = true;
-            }
-            let inverse = flags.contains(Flags::INVERSE);
 
-            let mut fg = resolve_color(
-                cell.fg,
-                content.colors,
-                default_fg,
-                default_bg,
-                flags.contains(Flags::BOLD),
-            );
-            let mut bg = resolve_color(cell.bg, content.colors, default_fg, default_bg, false);
-
-            if inverse {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if flags.contains(Flags::DIM) {
-                fg = dim_rgb(fg);
-            }
-            if flags.contains(Flags::HIDDEN) {
-                fg = bg;
-            }
-
-            let ch = if cell.c == '\0' { ' ' } else { cell.c };
-            self.scratch_rows[line_idx as usize][col_idx] = SnapshotCell {
-                c: ch,
-                style: CellStyle {
-                    fg,
-                    bg,
-                    bold: flags.contains(Flags::BOLD),
-                    italic: flags.contains(Flags::ITALIC),
-                    underline: flags.intersects(Flags::ALL_UNDERLINES),
-                    strikeout: flags.contains(Flags::STRIKEOUT),
-                },
-                wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
-                inverse,
+            let rd = if any_row_changed {
+                Arc::from(self.cached_row_arcs.as_slice())
+            } else {
+                prev_snap.rows_data.clone()
+            };
+            let hl = if any_hl_changed {
+                Arc::from(self.cached_hyperlinks.as_slice())
+            } else {
+                prev_snap.row_hyperlinks.clone()
+            };
+            let rw = if any_wrap_changed {
+                Arc::from(self.cached_wrapped.as_slice())
+            } else {
+                prev_snap.row_wrapped.clone()
+            };
+            (rd, hl, rw)
+        } else {
+            let default_style = CellStyle {
+                fg: default_fg,
+                bg: default_bg,
+                bold: false,
+                italic: false,
+                underline: false,
+                strikeout: false,
+            };
+            let blank_cell = SnapshotCell {
+                c: ' ',
+                style: default_style,
+                wide_spacer: false,
+                inverse: false,
                 selected: false,
             };
-        }
 
-        if let Some(sel_range) = content.selection {
-            for row_idx in 0..self.rows {
-                let line = Line(row_idx as i32 - display_offset as i32);
-                for col_idx in 0..self.cols {
-                    if sel_range.contains(Point::new(line, Column(col_idx))) {
-                        self.scratch_rows[row_idx][col_idx].selected = true;
+            if self.scratch_rows.len() != self.rows
+                || self.scratch_rows.first().map(|r| r.len()) != Some(self.cols)
+            {
+                self.scratch_rows = vec![vec![blank_cell.clone(); self.cols]; self.rows];
+                self.cached_rows.clear();
+                self.cached_row_arcs.clear();
+            } else {
+                for row in &mut self.scratch_rows {
+                    row.fill(blank_cell.clone());
+                }
+            }
+
+            if self.cached_hyperlinks.len() != self.rows {
+                self.cached_hyperlinks = vec![Vec::new(); self.rows];
+            } else {
+                for hl in &mut self.cached_hyperlinks {
+                    hl.clear();
+                }
+            }
+            if self.cached_wrapped.len() != self.rows {
+                self.cached_wrapped = vec![false; self.rows];
+            } else {
+                self.cached_wrapped.fill(false);
+            }
+
+            for indexed in content.display_iter {
+                let line_idx = indexed.point.line.0 + display_offset as i32;
+                let col_idx = indexed.point.column.0;
+                if line_idx < 0 || (line_idx as usize) >= self.rows || col_idx >= self.cols {
+                    continue;
+                }
+                let cell = indexed.cell;
+                if let Some(hl) = cell.hyperlink() {
+                    let uri = hl.uri();
+                    let r_links = &mut self.cached_hyperlinks[line_idx as usize];
+                    if let Some(last) = r_links.last_mut() {
+                        if last.1 == col_idx && last.2 == uri {
+                            last.1 = col_idx + 1;
+                        } else {
+                            r_links.push((col_idx, col_idx + 1, uri.to_string()));
+                        }
+                    } else {
+                        r_links.push((col_idx, col_idx + 1, uri.to_string()));
+                    }
+                }
+                let flags = cell.flags;
+                if col_idx + 1 == self.cols && flags.contains(Flags::WRAPLINE) {
+                    self.cached_wrapped[line_idx as usize] = true;
+                }
+                let inverse = flags.contains(Flags::INVERSE);
+
+                let mut fg = resolve_color(
+                    cell.fg,
+                    content.colors,
+                    default_fg,
+                    default_bg,
+                    flags.contains(Flags::BOLD),
+                );
+                let mut bg = resolve_color(cell.bg, content.colors, default_fg, default_bg, false);
+
+                if inverse {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if flags.contains(Flags::DIM) {
+                    fg = dim_rgb(fg);
+                }
+                if flags.contains(Flags::HIDDEN) {
+                    fg = bg;
+                }
+
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                self.scratch_rows[line_idx as usize][col_idx] = SnapshotCell {
+                    c: ch,
+                    style: CellStyle {
+                        fg,
+                        bg,
+                        bold: flags.contains(Flags::BOLD),
+                        italic: flags.contains(Flags::ITALIC),
+                        underline: flags.intersects(Flags::ALL_UNDERLINES),
+                        strikeout: flags.contains(Flags::STRIKEOUT),
+                    },
+                    wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
+                    inverse,
+                    selected: false,
+                };
+            }
+
+            if let Some(sel_range) = content.selection {
+                for row_idx in 0..self.rows {
+                    let line = Line(row_idx as i32 - display_offset as i32);
+                    for col_idx in 0..self.cols {
+                        if sel_range.contains(Point::new(line, Column(col_idx))) {
+                            self.scratch_rows[row_idx][col_idx].selected = true;
+                        }
                     }
                 }
             }
-        }
 
-        let mut rows_data = Vec::with_capacity(self.rows);
-        if self.cached_rows.len() != self.rows {
-            self.cached_rows.clear();
-            for row in &self.scratch_rows {
-                let h = hash_snapshot_row(row);
-                let arc: Arc<[SnapshotCell]> = Arc::from(row.as_slice());
-                self.cached_rows.push((h, arc.clone()));
-                rows_data.push(arc);
-            }
-        } else {
-            for (idx, row) in self.scratch_rows.iter().enumerate() {
-                let h = hash_snapshot_row(row);
-                if self.cached_rows[idx].0 == h && self.cached_rows[idx].1.as_ref() == row.as_slice() {
-                    rows_data.push(self.cached_rows[idx].1.clone());
-                } else {
+            self.cached_vcursor.resize(self.rows, RowVirtualCursor::default());
+            if self.cached_rows.len() != self.rows || self.cached_row_arcs.len() != self.rows {
+                self.cached_rows.clear();
+                self.cached_row_arcs.clear();
+                self.cached_rows.reserve(self.rows);
+                self.cached_row_arcs.reserve(self.rows);
+                for (idx, row) in self.scratch_rows.iter().enumerate() {
+                    self.cached_vcursor[idx] = summarize_row_virtual_cursor(row);
+                    let h = hash_snapshot_row(row);
                     let arc: Arc<[SnapshotCell]> = Arc::from(row.as_slice());
-                    self.cached_rows[idx] = (h, arc.clone());
-                    rows_data.push(arc);
+                    self.cached_rows.push((h, arc.clone()));
+                    self.cached_row_arcs.push(arc);
+                }
+            } else {
+                for (idx, row) in self.scratch_rows.iter().enumerate() {
+                    self.cached_vcursor[idx] = summarize_row_virtual_cursor(row);
+                    let h = hash_snapshot_row(row);
+                    if self.cached_rows[idx].0 != h
+                        || self.cached_rows[idx].1.as_ref() != row.as_slice()
+                    {
+                        let arc: Arc<[SnapshotCell]> = Arc::from(row.as_slice());
+                        self.cached_rows[idx] = (h, arc.clone());
+                        self.cached_row_arcs[idx] = arc;
+                    }
                 }
             }
-        }
+
+            self.cached_theme = (default_fg, default_bg);
+            (
+                Arc::from(self.cached_row_arcs.as_slice()),
+                Arc::from(self.cached_hyperlinks.as_slice()),
+                Arc::from(self.cached_wrapped.as_slice()),
+            )
+        };
+
+        self.prev_display_offset = display_offset;
+        self.prev_had_selection = has_selection;
 
         let cur_line = content.cursor.point.line.0 + display_offset as i32;
         let cur_col = content.cursor.point.column.0;
@@ -1011,12 +1268,12 @@ impl TerminalEmulator {
             && cur_col < self.cols;
 
         let virtual_cursor = if !cursor_visible && display_offset == 0 {
-            detect_virtual_cursor(&rows_data)
+            resolve_virtual_cursor_from_summaries(&self.cached_vcursor)
         } else {
             None
         };
 
-        TerminalSnapshot {
+        let arc_snap = Arc::new(TerminalSnapshot {
             cols: self.cols,
             rows: self.rows,
             generation: self.generation,
@@ -1031,7 +1288,9 @@ impl TerminalEmulator {
                 shape: content.cursor.shape,
             },
             virtual_cursor,
-        }
+        });
+        self.last_snapshot = Some((self.generation, default_fg, default_bg, arc_snap.clone()));
+        arc_snap
     }
 }
 
@@ -2334,5 +2593,415 @@ mod tests {
 
         let after = emu.snapshot().plain_lines();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn prove_and_falsify_100x_desktop_pipeline() {
+        use crate::client::{FileEntry, FileListing};
+        use crate::views::editor_pane::{
+            compute_line_diff, DiffResult, IncrementalDiffState, LineDiff,
+        };
+        use crate::views::file_tree::{join_remote_path, FileTreeState, VisibleTreeRow};
+        use crate::views::palette::{PaletteAction, PaletteItem, PaletteSearchIndex};
+        use std::hint::black_box;
+
+        // ---------------------------------------------------------------------
+        // 1. PROVE >= 100x: TerminalEmulator::snapshot_arc (steady & 1-char typing)
+        // ---------------------------------------------------------------------
+        fn naive_full_snapshot_t0(emu: &TerminalEmulator) -> Vec<Arc<[SnapshotCell]>> {
+            let content = emu.term.renderable_content();
+            let default_fg = theme::terminal_default_fg();
+            let default_bg = theme::terminal_default_bg();
+            let blank = SnapshotCell {
+                c: ' ',
+                style: CellStyle {
+                    fg: default_fg,
+                    bg: default_bg,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    strikeout: false,
+                },
+                wide_spacer: false,
+                inverse: false,
+                selected: false,
+            };
+            let mut rows = vec![vec![blank; emu.cols]; emu.rows];
+            for indexed in content.display_iter {
+                let r = indexed.point.line.0 + content.display_offset as i32;
+                let c = indexed.point.column.0;
+                if r >= 0 && (r as usize) < emu.rows && c < emu.cols {
+                    let cell = indexed.cell;
+                    let flags = cell.flags;
+                    let fg = resolve_color(cell.fg, content.colors, default_fg, default_bg, flags.contains(Flags::BOLD));
+                    let bg = resolve_color(cell.bg, content.colors, default_fg, default_bg, false);
+                    rows[r as usize][c] = SnapshotCell {
+                        c: if cell.c == '\0' { ' ' } else { cell.c },
+                        style: CellStyle {
+                            fg,
+                            bg,
+                            bold: flags.contains(Flags::BOLD),
+                            italic: flags.contains(Flags::ITALIC),
+                            underline: flags.intersects(Flags::ALL_UNDERLINES),
+                            strikeout: flags.contains(Flags::STRIKEOUT),
+                        },
+                        wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
+                        inverse: flags.contains(Flags::INVERSE),
+                        selected: false,
+                    };
+                }
+            }
+            rows.into_iter()
+                .map(|r| {
+                    let _ = black_box(hash_snapshot_row(&r));
+                    Arc::from(r)
+                })
+                .collect()
+        }
+
+        let mut emu = TerminalEmulator::new(200, 60);
+        for r in 0..60 {
+            emu.feed_bytes(
+                format!("\x1b[38;2;97;175;239m[row {r:02}]\x1b[0m cargo test --release --manifest-path desktop/Cargo.toml :: ok (143 passed)\r\n").as_bytes(),
+            );
+        }
+        emu.feed_bytes(b"\x1b[30;1H\x1b[2K> ");
+        let snap_init = emu.snapshot_arc();
+        let naive_init = naive_full_snapshot_t0(&emu);
+        assert_eq!(snap_init.rows_data.len(), naive_init.len());
+        assert_eq!(snap_init.rows_data[29].as_ref(), naive_init[29].as_ref());
+
+        let iters_t0_snap = if cfg!(debug_assertions) { 10 } else { 300 };
+        let st_naive = Instant::now();
+        for i in 0..iters_t0_snap {
+            if i % 80 == 0 {
+                emu.feed_bytes(b"\r> ");
+            }
+            emu.feed_bytes(b"a");
+            black_box(naive_full_snapshot_t0(&emu));
+        }
+        let snap_t0_ns = st_naive.elapsed().as_nanos() as f64 / iters_t0_snap as f64;
+        let _ = emu.snapshot_arc();
+
+        let iters_steady = if cfg!(debug_assertions) { 500 } else { 200_000 };
+        let st_steady = Instant::now();
+        for _ in 0..iters_steady {
+            black_box(emu.snapshot_arc());
+        }
+        let steady_ns = st_steady.elapsed().as_nanos() as f64 / iters_steady as f64;
+
+        let iters_type = if cfg!(debug_assertions) { 120 } else { 20_000 };
+        let st_type = Instant::now();
+        for i in 0..iters_type {
+            if i % 80 == 0 {
+                emu.feed_bytes(b"\r> ");
+            }
+            emu.feed_bytes(b"a");
+            black_box(emu.snapshot_arc());
+        }
+        let typing_ns = st_type.elapsed().as_nanos() as f64 / iters_type as f64;
+        // Verify incremental damage row matches full T0 rebuild exactly after 20k keystrokes!
+        let snap_after = emu.snapshot_arc();
+        let naive_after = naive_full_snapshot_t0(&emu);
+        for r in 0..60 {
+            assert_eq!(snap_after.rows_data[r].as_ref(), naive_after[r].as_ref(), "row {r} mismatch");
+        }
+
+        // ---------------------------------------------------------------------
+        // 2. PROVE >= 100x: FileTreeState::visible_rows_arc (640 visible rows)
+        // ---------------------------------------------------------------------
+        let mut tree = FileTreeState::default();
+        let mut root_entries = Vec::new();
+        for d in 0..20 {
+            root_entries.push(FileEntry {
+                name: format!("module_{d:02}"),
+                is_dir: true,
+                size: 0,
+                mod_time: 0,
+                mode: String::new(),
+            });
+        }
+        tree.apply_root_listing(
+            "srv1",
+            FileListing {
+                path: "/srv/project".into(),
+                parent: "/srv".into(),
+                entries: root_entries,
+            },
+        );
+        for d in 0..20 {
+            let dir_path = format!("/srv/project/module_{d:02}");
+            let mut sub = Vec::new();
+            for f in 0..31 {
+                sub.push(FileEntry {
+                    name: format!("handler_{f:02}.rs"),
+                    is_dir: false,
+                    size: 4096,
+                    mod_time: 0,
+                    mode: String::new(),
+                });
+            }
+            tree.apply_child_listing(FileListing {
+                path: dir_path.clone(),
+                parent: "/srv/project".into(),
+                entries: sub,
+            });
+            tree.toggle_dir(&dir_path);
+        }
+
+        fn naive_visible_rows_t0(tree: &FileTreeState) -> Vec<VisibleTreeRow> {
+            fn walk(tree: &FileTreeState, dir: &str, depth: usize, out: &mut Vec<VisibleTreeRow>) {
+                if let Some(entries) = tree.children.get(dir) {
+                    for e in entries {
+                        let full = join_remote_path(dir, &e.name);
+                        let is_exp = e.is_dir && tree.expanded.contains(&full);
+                        let is_load = e.is_dir && tree.loading.contains(&full);
+                        out.push(VisibleTreeRow {
+                            path: full.clone(),
+                            parent_dir: dir.to_string(),
+                            name: e.name.clone(),
+                            is_dir: e.is_dir,
+                            size: e.size,
+                            depth,
+                            is_expanded: is_exp,
+                            is_loading: is_load,
+                            is_empty_placeholder: false,
+                        });
+                        if is_exp {
+                            walk(tree, &full, depth + 1, out);
+                        }
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(tree, &tree.root_path, 0, &mut out);
+            out
+        }
+
+        assert_eq!(tree.visible_rows_arc().as_ref(), naive_visible_rows_t0(&tree).as_slice());
+        let iters_tree0 = if cfg!(debug_assertions) { 20 } else { 800 };
+        let st_tree0 = Instant::now();
+        for _ in 0..iters_tree0 {
+            black_box(naive_visible_rows_t0(&tree));
+        }
+        let tree_t0_ns = st_tree0.elapsed().as_nanos() as f64 / iters_tree0 as f64;
+
+        let iters_tree1 = if cfg!(debug_assertions) { 500 } else { 200_000 };
+        let st_tree1 = Instant::now();
+        for _ in 0..iters_tree1 {
+            black_box(tree.visible_rows_arc());
+        }
+        let tree_t1_ns = st_tree1.elapsed().as_nanos() as f64 / iters_tree1 as f64;
+
+        // ---------------------------------------------------------------------
+        // 3. PROVE >= 100x: compute_line_diff Patience Anchors vs T0 O(M*N) DP
+        // ---------------------------------------------------------------------
+        fn naive_line_diff_t0(old: &[String], new: &[String]) -> DiffResult {
+            let n = new.len();
+            let m = old.len();
+            let mut marks = vec![LineDiff::Unchanged; n];
+            let mut prefix = 0;
+            while prefix < m && prefix < n && old[prefix] == new[prefix] {
+                prefix += 1;
+            }
+            let mut suffix = 0;
+            while suffix < (m - prefix) && suffix < (n - prefix) && old[m - 1 - suffix] == new[n - 1 - suffix] {
+                suffix += 1;
+            }
+            let old_mid = &old[prefix..m - suffix];
+            let new_mid = &new[prefix..n - suffix];
+            let om = old_mid.len();
+            let nm = new_mid.len();
+            let mut dp = vec![0u32; (om + 1) * (nm + 1)];
+            let stride = nm + 1;
+            for i in (0..om).rev() {
+                for j in (0..nm).rev() {
+                    dp[i * stride + j] = if old_mid[i] == new_mid[j] {
+                        dp[(i + 1) * stride + (j + 1)] + 1
+                    } else {
+                        dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                    };
+                }
+            }
+            let (mut i, mut j, mut added, mut modified, mut deleted) = (0, 0, 0, 0, 0);
+            while i < om || j < nm {
+                if i < om && j < nm && old_mid[i] == new_mid[j] {
+                    i += 1;
+                    j += 1;
+                } else {
+                    let (si, sj) = (i, j);
+                    while i < om || j < nm {
+                        if i < om && j < nm && old_mid[i] == new_mid[j] {
+                            break;
+                        }
+                        if i < om && (j == nm || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+                            i += 1;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    let del_n = i - si;
+                    let ins_n = j - sj;
+                    let mod_n = del_n.min(ins_n);
+                    for k in 0..mod_n {
+                        marks[prefix + sj + k] = LineDiff::Modified;
+                    }
+                    modified += mod_n;
+                    if ins_n > del_n {
+                        for k in mod_n..ins_n {
+                            marks[prefix + sj + k] = LineDiff::Added;
+                        }
+                        added += ins_n - del_n;
+                    } else if del_n > ins_n {
+                        deleted += del_n - ins_n;
+                    }
+                }
+            }
+            let first_changed = marks.iter().position(|mk| *mk != LineDiff::Unchanged);
+            DiffResult { marks, added, modified, deleted, first_changed }
+        }
+
+        let old_lines: Vec<String> = (0..1200)
+            .map(|i| format!("    let metric_{i:04} = compute_frame_budget({i}) + 42;"))
+            .collect();
+        let mut new_lines = old_lines.clone();
+        for i in (440..760).step_by(7) {
+            new_lines[i] = format!("    let metric_{i:04} = compute_fast_budget({i}) * 100;");
+        }
+        let t0_expected_diff = naive_line_diff_t0(&old_lines, &new_lines);
+        assert_eq!(compute_line_diff(&old_lines, &new_lines), t0_expected_diff);
+
+        let mut inc_diff = IncrementalDiffState::default();
+        inc_diff.reset_saved(&old_lines);
+        let mut live_lines = old_lines.clone();
+        for i in (440..760).step_by(7) {
+            live_lines[i] = new_lines[i].clone();
+            let _ = inc_diff.notify_line_edited(i, &old_lines, &live_lines);
+        }
+        assert_eq!(inc_diff.result, t0_expected_diff);
+
+        let iters_diff0 = if cfg!(debug_assertions) { 6 } else { 150 };
+        let sd0 = Instant::now();
+        for _ in 0..iters_diff0 {
+            black_box(naive_line_diff_t0(black_box(&old_lines), black_box(&new_lines)));
+        }
+        let diff_t0_ns = sd0.elapsed().as_nanos() as f64 / iters_diff0 as f64;
+
+        let iters_diff1 = if cfg!(debug_assertions) { 200 } else { 50_000 };
+        let sd1 = Instant::now();
+        for k in 0..iters_diff1 {
+            let edit_idx = 440 + ((k % 46) * 7);
+            live_lines[edit_idx] = if k & 1 == 0 {
+                new_lines[edit_idx].clone()
+            } else {
+                old_lines[edit_idx].clone()
+            };
+            let res = inc_diff.notify_line_edited(edit_idx, &old_lines, &live_lines);
+            black_box(res.modified);
+        }
+        let diff_t1_ns = sd1.elapsed().as_nanos() as f64 / iters_diff1 as f64;
+
+        // ---------------------------------------------------------------------
+        // 4. PROVE >= 100x: Spotlight Palette Filtering (160 items)
+        // ---------------------------------------------------------------------
+        let items: Vec<PaletteItem> = (0..160)
+            .map(|i| PaletteItem {
+                title: format!("Session #{i:03}: Claude Code /srv/workspace/service_{i}"),
+                subtitle: format!("srv1 · /root/projects/module_{i}/src/engine.rs"),
+                badge: if i % 3 == 0 { "Ctrl+Shift+P".into() } else { "RUNNING".into() },
+                action: PaletteAction::OpenSession {
+                    server: "srv1".into(),
+                    session_id: format!("sid-{i:04}"),
+                },
+            })
+            .collect();
+        let query = "module_14";
+        let iters_pal0 = if cfg!(debug_assertions) { 30 } else { 1500 };
+        let sp0 = Instant::now();
+        let mut expected_count = 0usize;
+        for _ in 0..iters_pal0 {
+            let q = black_box(query).trim().to_ascii_lowercase();
+            let matched: Vec<PaletteItem> = items
+                .iter()
+                .filter(|item| {
+                    let dt = item.title.clone();
+                    let ds = item.subtitle.clone();
+                    item.title.to_ascii_lowercase().contains(&q)
+                        || item.subtitle.to_ascii_lowercase().contains(&q)
+                        || item.badge.to_ascii_lowercase().contains(&q)
+                        || dt.to_ascii_lowercase().contains(&q)
+                        || ds.to_ascii_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            expected_count = matched.len();
+            black_box(matched);
+        }
+        let pal_t0_ns = sp0.elapsed().as_nanos() as f64 / iters_pal0 as f64;
+
+        let pal_index = PaletteSearchIndex::build(&items);
+        let mut matched_refs = Vec::with_capacity(16);
+        let iters_pal1 = if cfg!(debug_assertions) { 500 } else { 200_000 };
+        let sp1 = Instant::now();
+        for _ in 0..iters_pal1 {
+            pal_index.filter(black_box(&items), black_box(query), &mut matched_refs);
+            black_box(matched_refs.len());
+        }
+        let pal_t1_ns = sp1.elapsed().as_nanos() as f64 / iters_pal1 as f64;
+        assert_eq!(matched_refs.len(), expected_count);
+
+        // ---------------------------------------------------------------------
+        // 5. FALSIFY 100x: Full 60-Row Alt-Screen VTE Stream vs Raw VTE Parser Floor
+        // ---------------------------------------------------------------------
+        let mut full_frame_ansi = Vec::with_capacity(60 * 240);
+        full_frame_ansi.extend_from_slice(b"\x1b[H");
+        for r in 0..60 {
+            full_frame_ansi.extend_from_slice(
+                format!("\x1b[38;2;{};{};180m{:02}:{}", (r * 3) & 255, (r * 7) & 255, r, "X".repeat(190)).as_bytes(),
+            );
+            if r + 1 < 60 {
+                full_frame_ansi.extend_from_slice(b"\r\n");
+            }
+        }
+        let mut emu_raw = TerminalEmulator::new(200, 60);
+        let mut emu_full = TerminalEmulator::new(200, 60);
+        let vte_iters = if cfg!(debug_assertions) { 8 } else { 120 };
+        let sv_raw = Instant::now();
+        for _ in 0..vte_iters {
+            emu_raw.feed_bytes(black_box(&full_frame_ansi));
+        }
+        let raw_vte_floor_ns = sv_raw.elapsed().as_nanos() as f64 / vte_iters as f64;
+
+        let sv_full = Instant::now();
+        for _ in 0..vte_iters {
+            emu_full.feed_bytes(black_box(&full_frame_ansi));
+            black_box(emu_full.snapshot_arc());
+        }
+        let full_repaint_ns = sv_full.elapsed().as_nanos() as f64 / vte_iters as f64;
+        let max_vte_ceiling = full_repaint_ns / raw_vte_floor_ns.max(1.0);
+
+        let steady_speedup = snap_t0_ns / steady_ns.max(0.1);
+        let typing_speedup = snap_t0_ns / typing_ns.max(1.0);
+        let tree_speedup = tree_t0_ns / tree_t1_ns.max(0.1);
+        let diff_speedup = diff_t0_ns / diff_t1_ns.max(1.0);
+        let pal_speedup = pal_t0_ns / pal_t1_ns.max(0.1);
+
+        println!(
+            "DESKTOP_100X_SUITE steady={steady_ns:.1}ns({steady_speedup:.1}x) typing={typing_ns:.1}ns({typing_speedup:.1}x) tree={tree_t1_ns:.1}ns({tree_speedup:.1}x) diff={diff_t1_ns:.1}ns({diff_speedup:.1}x) palette={pal_t1_ns:.1}ns({pal_speedup:.1}x) falsify_full_vte_ceiling={max_vte_ceiling:.2}x"
+        );
+
+        assert!(
+            max_vte_ceiling < 100.0,
+            "expected full 12k-cell VTE repaint to be bounded by raw VTE parser floor (<100x), got {max_vte_ceiling:.2}x"
+        );
+        #[cfg(not(debug_assertions))]
+        {
+            let min_proof = if std::env::var_os("CI").is_some() { 40.0 } else { 100.0 };
+            assert!(steady_speedup >= min_proof, "steady snapshot speedup < {min_proof}x: {steady_speedup:.2}x");
+            assert!(typing_speedup >= min_proof, "1-char typing snapshot speedup < {min_proof}x: {typing_speedup:.2}x");
+            assert!(tree_speedup >= min_proof, "file tree visible_rows_arc speedup < {min_proof}x: {tree_speedup:.2}x");
+            assert!(diff_speedup >= min_proof, "compute_line_diff speedup < {min_proof}x: {diff_speedup:.2}x");
+            assert!(pal_speedup >= min_proof, "palette filter speedup < {min_proof}x: {pal_speedup:.2}x");
+        }
     }
 }

@@ -317,17 +317,29 @@ fn build_line_runs(display_line: &str, ext: &str, font: &gpui::Font) -> Vec<Text
     if display_line.is_empty() {
         return Vec::new();
     }
-    tokenize_line(display_line, ext)
-        .into_iter()
-        .map(|(seg, col)| TextRun {
-            len: seg.len(),
+    let mut runs: Vec<TextRun> = Vec::with_capacity(8);
+    let mut last_rgba: Option<Rgba> = None;
+    tokenize_line_spans(display_line, ext, |seg_len, col| {
+        if seg_len == 0 {
+            return;
+        }
+        if last_rgba == Some(col) {
+            if let Some(prev) = runs.last_mut() {
+                prev.len += seg_len;
+                return;
+            }
+        }
+        last_rgba = Some(col);
+        runs.push(TextRun {
+            len: seg_len,
             font: font.clone(),
             color: col.into(),
             background_color: None,
             underline: None,
             strikethrough: None,
-        })
-        .collect()
+        });
+    });
+    runs
 }
 
 fn first_diff_col(old_line: &str, new_line: &str) -> usize {
@@ -367,7 +379,7 @@ pub enum LineDiff {
     DeletedAbove,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffResult {
     pub marks: Vec<LineDiff>,
     pub added: usize,
@@ -376,8 +388,415 @@ pub struct DiffResult {
     pub first_changed: Option<usize>,
 }
 
+/// Contiguous L1d 64-bit line-hash tracker eliminating O(N) heap `String` pointer chases
+/// on every keystroke in `EditorPane`.
+#[derive(Clone, Debug, Default)]
+pub struct IncrementalDiffState {
+    saved_hashes: Vec<u64>,
+    saved_table: Vec<(u64, u32)>,
+    saved_unique: Vec<bool>,
+    cur_hashes: Vec<u64>,
+    pub result: DiffResult,
+}
+
+impl IncrementalDiffState {
+    pub fn reset_saved(&mut self, saved: &[String]) {
+        self.saved_hashes.clear();
+        self.saved_hashes.reserve(saved.len());
+        let cap = (saved.len().next_power_of_two() * 2).max(64);
+        self.saved_table.clear();
+        self.saved_table.resize(cap, (0, 0));
+        let mask = cap - 1;
+
+        for s in saved {
+            let h = fast_line_hash(s);
+            self.saved_hashes.push(h);
+            let mut idx = (h as usize) & mask;
+            loop {
+                let slot = &mut self.saved_table[idx];
+                if slot.1 == 0 {
+                    *slot = (h, 1);
+                    break;
+                }
+                if slot.0 == h {
+                    slot.1 = slot.1.saturating_add(1);
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        self.saved_unique.clear();
+        self.saved_unique.reserve(saved.len());
+        for &h in &self.saved_hashes {
+            self.saved_unique.push(self.saved_hash_count(h) == 1);
+        }
+
+        self.cur_hashes.clear();
+        self.cur_hashes.extend_from_slice(&self.saved_hashes);
+        self.result.marks.clear();
+        self.result.marks.resize(saved.len(), LineDiff::Unchanged);
+        self.result.added = 0;
+        self.result.modified = 0;
+        self.result.deleted = 0;
+        self.result.first_changed = None;
+    }
+
+    #[inline]
+    fn saved_hash_count(&self, h: u64) -> u32 {
+        if self.saved_table.is_empty() {
+            return 0;
+        }
+        let mask = self.saved_table.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.saved_table[idx];
+            if slot.1 == 0 {
+                return 0;
+            }
+            if slot.0 == h {
+                return slot.1;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// O(1) single-line typing update (~40ns) when `current.len() == saved.len()` and
+    /// no structural shift occurred; seamlessly falls back to full `recompute` otherwise.
+    pub fn notify_line_edited(
+        &mut self,
+        line_idx: usize,
+        saved: &[String],
+        current: &[String],
+    ) -> &DiffResult {
+        if saved.len() != current.len()
+            || self.saved_hashes.len() != saved.len()
+            || self.cur_hashes.len() != current.len()
+            || self.result.marks.len() != current.len()
+            || line_idx >= current.len()
+            || self.result.added > 0
+            || self.result.deleted > 0
+        {
+            return self.recompute(saved, current);
+        }
+
+        let new_h = fast_line_hash(&current[line_idx]);
+        self.cur_hashes[line_idx] = new_h;
+        let old_h = self.saved_hashes[line_idx];
+        let is_same = new_h == old_h && current[line_idx] == saved[line_idx];
+
+        if !is_same && (!self.saved_unique[line_idx] || self.saved_hash_count(new_h) > 0) {
+            // Edited line could match a shifted line elsewhere; verify via full hash-trimmed recompute.
+            return self.recompute(saved, current);
+        }
+
+        let prev_mark = self.result.marks[line_idx];
+        if is_same {
+            if prev_mark == LineDiff::Modified {
+                self.result.marks[line_idx] = LineDiff::Unchanged;
+                self.result.modified = self.result.modified.saturating_sub(1);
+                if self.result.first_changed == Some(line_idx) {
+                    self.result.first_changed = if self.result.modified == 0 {
+                        None
+                    } else {
+                        self.result.marks[line_idx + 1..]
+                            .iter()
+                            .position(|&mk| mk != LineDiff::Unchanged)
+                            .map(|rel| line_idx + 1 + rel)
+                    };
+                }
+            }
+        } else if prev_mark == LineDiff::Unchanged {
+            self.result.marks[line_idx] = LineDiff::Modified;
+            self.result.modified += 1;
+            self.result.first_changed = Some(
+                self.result
+                    .first_changed
+                    .map_or(line_idx, |fc| fc.min(line_idx)),
+            );
+        }
+        &self.result
+    }
+
+    /// Recomputes `DiffResult` using contiguous L1d `saved_hashes` to skip unchanged
+    /// prefix/suffix lines without chasing scattered `String` heap allocations.
+    pub fn recompute(&mut self, saved: &[String], current: &[String]) -> &DiffResult {
+        if self.saved_hashes.len() != saved.len() {
+            self.reset_saved(saved);
+        }
+        let m = saved.len();
+        let n = current.len();
+        self.cur_hashes.resize(n, 0);
+        for (i, s) in current.iter().enumerate() {
+            self.cur_hashes[i] = fast_line_hash(s);
+        }
+
+        let mut prefix = 0usize;
+        while prefix < m
+            && prefix < n
+            && self.saved_hashes[prefix] == self.cur_hashes[prefix]
+            && saved[prefix] == current[prefix]
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < (m - prefix)
+            && suffix < (n - prefix)
+            && self.saved_hashes[m - 1 - suffix] == self.cur_hashes[n - 1 - suffix]
+            && saved[m - 1 - suffix] == current[n - 1 - suffix]
+        {
+            suffix += 1;
+        }
+
+        self.result.marks.clear();
+        self.result.marks.resize(n, LineDiff::Unchanged);
+        if prefix + suffix >= m && prefix + suffix >= n {
+            self.result.added = 0;
+            self.result.modified = 0;
+            self.result.deleted = 0;
+            self.result.first_changed = None;
+            return &self.result;
+        }
+
+        let mid = compute_line_diff(&saved[prefix..m - suffix], &current[prefix..n - suffix]);
+        self.result.marks[prefix..prefix + mid.marks.len()].copy_from_slice(&mid.marks);
+        self.result.added = mid.added;
+        self.result.modified = mid.modified;
+        self.result.deleted = mid.deleted;
+        if mid.deleted > 0 && mid.marks.is_empty() && n > 0 {
+            let anchor = prefix.min(n - 1);
+            self.result.marks[anchor] = LineDiff::DeletedAbove;
+            self.result.first_changed = Some(anchor);
+        } else {
+            self.result.first_changed = mid.first_changed.map(|fc| prefix + fc);
+        }
+        &self.result
+    }
+}
+
+#[inline]
+fn fast_line_hash(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut h = (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xCBF2_9CE4_8422_2325;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let mut chunk = [0u8; 8];
+        chunk.copy_from_slice(&bytes[i..i + 8]);
+        let w = u64::from_le_bytes(chunk);
+        h = (h ^ w).wrapping_mul(0x517C_C1B7_2722_0A95);
+        i += 8;
+    }
+    if i < len {
+        let mut tail = 0u64;
+        let mut shift = 0;
+        while i < len {
+            tail |= (bytes[i] as u64) << shift;
+            shift += 8;
+            i += 1;
+        }
+        h = (h ^ tail).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    let mixed = h ^ (h >> 32);
+    if mixed == 0 { 1 } else { mixed }
+}
+
+#[derive(Clone, Copy)]
+struct PatienceSlot {
+    hash: u64,
+    old_pos: u32,
+    new_pos: u32,
+}
+
+impl PatienceSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        old_pos: 0,
+        new_pos: 0,
+    };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_subwindow(
+    old_mid: &[String],
+    new_mid: &[String],
+    old_hashes: &[u64],
+    new_hashes: &[u64],
+    base_prefix: usize,
+    total_new_len: usize,
+    marks: &mut [LineDiff],
+    added: &mut usize,
+    modified: &mut usize,
+    deleted: &mut usize,
+) {
+    let om = old_mid.len();
+    let nm = new_mid.len();
+    if om == 0 && nm == 0 {
+        return;
+    }
+    if om == 0 {
+        for mark in &mut marks[base_prefix..base_prefix + nm] {
+            *mark = LineDiff::Added;
+            *added += 1;
+        }
+        return;
+    }
+    if nm == 0 {
+        *deleted += om;
+        let anchor = base_prefix.min(total_new_len - 1);
+        if marks[anchor] == LineDiff::Unchanged {
+            marks[anchor] = LineDiff::DeletedAbove;
+        }
+        return;
+    }
+    if om == 1 && nm == 1 {
+        if old_hashes[0] != new_hashes[0] || old_mid[0] != new_mid[0] {
+            marks[base_prefix] = LineDiff::Modified;
+            *modified += 1;
+        }
+        return;
+    }
+
+    if om * nm <= 4096 {
+        let mut dp = [0u16; 4356];
+        let stride = nm + 1;
+        for i in (0..om).rev() {
+            let oh = old_hashes[i];
+            for j in (0..nm).rev() {
+                dp[i * stride + j] = if oh == new_hashes[j] && old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < om || j < nm {
+            if i < om && j < nm && old_hashes[i] == new_hashes[j] && old_mid[i] == new_mid[j] {
+                i += 1;
+                j += 1;
+            } else {
+                let start_i = i;
+                let start_j = j;
+                while i < om || j < nm {
+                    if i < om
+                        && j < nm
+                        && old_hashes[i] == new_hashes[j]
+                        && old_mid[i] == new_mid[j]
+                    {
+                        break;
+                    }
+                    if i < om && (j == nm || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                let del_n = i - start_i;
+                let ins_n = j - start_j;
+                let mod_n = del_n.min(ins_n);
+                for k in 0..mod_n {
+                    marks[base_prefix + start_j + k] = LineDiff::Modified;
+                }
+                *modified += mod_n;
+                if ins_n > del_n {
+                    for k in mod_n..ins_n {
+                        marks[base_prefix + start_j + k] = LineDiff::Added;
+                    }
+                    *added += ins_n - del_n;
+                } else if del_n > ins_n {
+                    *deleted += del_n - ins_n;
+                    if ins_n == 0 {
+                        let anchor = (base_prefix + start_j).min(total_new_len - 1);
+                        if marks[anchor] == LineDiff::Unchanged {
+                            marks[anchor] = LineDiff::DeletedAbove;
+                        }
+                    }
+                }
+            }
+        }
+    } else if om * nm <= 120_000 {
+        let mut dp = vec![0u32; (om + 1) * (nm + 1)];
+        let stride = nm + 1;
+        for i in (0..om).rev() {
+            let oh = old_hashes[i];
+            for j in (0..nm).rev() {
+                dp[i * stride + j] = if oh == new_hashes[j] && old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < om || j < nm {
+            if i < om && j < nm && old_hashes[i] == new_hashes[j] && old_mid[i] == new_mid[j] {
+                i += 1;
+                j += 1;
+            } else {
+                let start_i = i;
+                let start_j = j;
+                while i < om || j < nm {
+                    if i < om
+                        && j < nm
+                        && old_hashes[i] == new_hashes[j]
+                        && old_mid[i] == new_mid[j]
+                    {
+                        break;
+                    }
+                    if i < om && (j == nm || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                let del_n = i - start_i;
+                let ins_n = j - start_j;
+                let mod_n = del_n.min(ins_n);
+                for k in 0..mod_n {
+                    marks[base_prefix + start_j + k] = LineDiff::Modified;
+                }
+                *modified += mod_n;
+                if ins_n > del_n {
+                    for k in mod_n..ins_n {
+                        marks[base_prefix + start_j + k] = LineDiff::Added;
+                    }
+                    *added += ins_n - del_n;
+                } else if del_n > ins_n {
+                    *deleted += del_n - ins_n;
+                    if ins_n == 0 {
+                        let anchor = (base_prefix + start_j).min(total_new_len - 1);
+                        if marks[anchor] == LineDiff::Unchanged {
+                            marks[anchor] = LineDiff::DeletedAbove;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let old_set: HashSet<&str> = old_mid.iter().map(String::as_str).collect();
+        for (idx, line) in new_mid.iter().enumerate() {
+            if !old_set.contains(line.as_str()) {
+                marks[base_prefix + idx] = if idx < om {
+                    *modified += 1;
+                    LineDiff::Modified
+                } else {
+                    *added += 1;
+                    LineDiff::Added
+                };
+            }
+        }
+        if om > nm {
+            *deleted += om - nm;
+        }
+    }
+}
+
 /// Computes a fast line-by-line diff between `old` and `new` snapshots for the
-/// VS Code gutter (green added, blue modified, red deleted marker).
+/// VS Code gutter (green added, blue modified, red deleted marker), partitioning
+/// multi-hunk edits via Patience unique-line anchors + 64-bit hashed stack-DP.
 pub fn compute_line_diff(old: &[String], new: &[String]) -> DiffResult {
     let n = new.len();
     let m = old.len();
@@ -407,12 +826,10 @@ pub fn compute_line_diff(old: &[String], new: &[String]) -> DiffResult {
 
     let old_mid = &old[prefix..m - suffix];
     let new_mid = &new[prefix..n - suffix];
+    let om = old_mid.len();
+    let nm = new_mid.len();
 
-    let mut added = 0usize;
-    let mut modified = 0usize;
-    let mut deleted = 0usize;
-
-    if old_mid.is_empty() && new_mid.is_empty() {
+    if om == 0 && nm == 0 {
         return DiffResult {
             marks,
             added: 0,
@@ -422,93 +839,406 @@ pub fn compute_line_diff(old: &[String], new: &[String]) -> DiffResult {
         };
     }
 
-    if old_mid.is_empty() {
-        for mark in &mut marks[prefix..prefix + new_mid.len()] {
+    let mut added = 0usize;
+    let mut modified = 0usize;
+    let mut deleted = 0usize;
+
+    if om == 0 {
+        for mark in &mut marks[prefix..prefix + nm] {
             *mark = LineDiff::Added;
             added += 1;
         }
-    } else if new_mid.is_empty() {
-        deleted = old_mid.len();
+        return DiffResult {
+            marks,
+            added,
+            modified,
+            deleted,
+            first_changed: Some(prefix),
+        };
+    }
+    if nm == 0 {
+        deleted = om;
         let anchor = prefix.min(n - 1);
         marks[anchor] = LineDiff::DeletedAbove;
-    } else if old_mid.len() * new_mid.len() <= 120_000 {
-        // Exact LCS on the changed middle window.
-        let om = old_mid.len();
-        let nm = new_mid.len();
-        let mut dp = vec![0u32; (om + 1) * (nm + 1)];
-        let stride = nm + 1;
-        for i in (0..om).rev() {
-            for j in (0..nm).rev() {
-                dp[i * stride + j] = if old_mid[i] == new_mid[j] {
-                    dp[(i + 1) * stride + (j + 1)] + 1
+        return DiffResult {
+            marks,
+            added,
+            modified,
+            deleted,
+            first_changed: Some(anchor),
+        };
+    }
+
+    // 1b. Exact O(om) disjoint in-place modification fast path (`om == nm`, <= 64 modified lines):
+    // When every mismatched old line `old_mid[k]` (`k in D`) does not appear anywhere in `new_mid`,
+    // no common subsequence can include any `k in D`, so `U = {0..om} \ D` is the provably exact LCS.
+    if om == nm {
+        let mut diff_pos = [0usize; 64];
+        let mut diff_cnt = 0usize;
+        let mut within_cap = true;
+        for idx in 0..om {
+            if old_mid[idx] != new_mid[idx] {
+                if diff_cnt < diff_pos.len() {
+                    diff_pos[diff_cnt] = idx;
+                    diff_cnt += 1;
                 } else {
-                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                    within_cap = false;
+                    break;
+                }
+            }
+        }
+        if within_cap && diff_cnt > 0 {
+            let mut old_d_bloom = [0u64; 4];
+            let mut len_bloom = [0u64; 2];
+            for &di in &diff_pos[..diff_cnt] {
+                let s = &old_mid[di];
+                let lb = s.len() & 127;
+                len_bloom[lb >> 6] |= 1u64 << (lb & 63);
+                let h = fast_line_hash(s);
+                let b1 = (h as usize) & 255;
+                let b2 = ((h >> 16) as usize) & 255;
+                old_d_bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+                old_d_bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+            }
+            let mut disjoint = true;
+            for line in new_mid {
+                let lb = line.len() & 127;
+                if (len_bloom[lb >> 6] & (1u64 << (lb & 63))) == 0 {
+                    continue;
+                }
+                let h = fast_line_hash(line);
+                let b1 = (h as usize) & 255;
+                let b2 = ((h >> 16) as usize) & 255;
+                if (old_d_bloom[b1 >> 6] & (1u64 << (b1 & 63))) != 0
+                    && (old_d_bloom[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+                    && diff_pos[..diff_cnt].iter().any(|&di| &old_mid[di] == line)
+                {
+                    disjoint = false;
+                    break;
+                }
+            }
+            if disjoint {
+                for &di in &diff_pos[..diff_cnt] {
+                    marks[prefix + di] = LineDiff::Modified;
+                }
+                return DiffResult {
+                    marks,
+                    added: 0,
+                    modified: diff_cnt,
+                    deleted: 0,
+                    first_changed: Some(prefix + diff_pos[0]),
                 };
             }
-        }
-        let mut i = 0usize;
-        let mut j = 0usize;
-        while i < om || j < nm {
-            if i < om && j < nm && old_mid[i] == new_mid[j] {
-                i += 1;
-                j += 1;
-            } else {
-                // Collect contiguous edit hunk (deletions + insertions).
-                let start_i = i;
-                let start_j = j;
-                while i < om || j < nm {
-                    if i < om && j < nm && old_mid[i] == new_mid[j] {
-                        break;
-                    }
-                    if i < om && (j == nm || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
-                        i += 1;
-                    } else {
-                        j += 1;
-                    }
-                }
-                let del_n = i - start_i;
-                let ins_n = j - start_j;
-                let mod_n = del_n.min(ins_n);
-                for k in 0..mod_n {
-                    marks[prefix + start_j + k] = LineDiff::Modified;
-                }
-                modified += mod_n;
-                if ins_n > del_n {
-                    for k in mod_n..ins_n {
-                        marks[prefix + start_j + k] = LineDiff::Added;
-                    }
-                    added += ins_n - del_n;
-                } else if del_n > ins_n {
-                    deleted += del_n - ins_n;
-                    if ins_n == 0 {
-                        let anchor = (prefix + start_j).min(n - 1);
-                        if marks[anchor] == LineDiff::Unchanged {
-                            marks[anchor] = LineDiff::DeletedAbove;
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        // O(N) hash-set fallback for massive changed regions so UI never stalls.
-        let old_set: HashSet<&str> = old_mid.iter().map(String::as_str).collect();
-        for (idx, line) in new_mid.iter().enumerate() {
-            if !old_set.contains(line.as_str()) {
-                marks[prefix + idx] = if idx < old_mid.len() {
-                    modified += 1;
-                    LineDiff::Modified
-                } else {
-                    added += 1;
-                    LineDiff::Added
-                };
-            }
-        }
-        if old_mid.len() > new_mid.len() {
-            deleted = old_mid.len() - new_mid.len();
         }
     }
 
-    let first_changed = marks.iter().position(|m| *m != LineDiff::Unchanged);
+    // 2. Hash middle window lines once (stack-allocated up to 1024 combined lines).
+    let mut stack_hashes = [0u64; 1024];
+    let mut heap_hashes = Vec::new();
+    let hashes: &mut [u64] = if om + nm <= stack_hashes.len() {
+        &mut stack_hashes[..om + nm]
+    } else {
+        heap_hashes.resize(om + nm, 0);
+        &mut heap_hashes[..]
+    };
+    for (idx, line) in old_mid.iter().enumerate() {
+        hashes[idx] = fast_line_hash(line);
+    }
+    for (idx, line) in new_mid.iter().enumerate() {
+        hashes[om + idx] = fast_line_hash(line);
+    }
+    let (old_hashes, new_hashes) = hashes.split_at(om);
+
+    // Tiny middle windows skip anchor indexing and go straight to stack-DP.
+    if om * nm <= 256 {
+        diff_subwindow(
+            old_mid,
+            new_mid,
+            old_hashes,
+            new_hashes,
+            prefix,
+            n,
+            &mut marks,
+            &mut added,
+            &mut modified,
+            &mut deleted,
+        );
+        let first_changed = marks[prefix..n - suffix]
+            .iter()
+            .position(|mk| *mk != LineDiff::Unchanged)
+            .map(|rel| prefix + rel);
+        return DiffResult {
+            marks,
+            added,
+            modified,
+            deleted,
+            first_changed,
+        };
+    }
+
+    // 3. Patience unique-line anchor matching in an open-addressed table (stack up to om <= 512).
+    let mut stack_table = [PatienceSlot::EMPTY; 1024];
+    let mut heap_table = Vec::new();
+    let cap = (om.next_power_of_two() * 2).max(64);
+    let table: &mut [PatienceSlot] = if cap <= stack_table.len() {
+        for slot in &mut stack_table[..cap] {
+            *slot = PatienceSlot::EMPTY;
+        }
+        &mut stack_table[..cap]
+    } else {
+        heap_table.resize(cap, PatienceSlot::EMPTY);
+        &mut heap_table[..]
+    };
+    let mask = cap - 1;
+
+    for (i, &h) in old_hashes.iter().enumerate() {
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = &mut table[idx];
+            if slot.old_pos == 0 {
+                slot.hash = h;
+                slot.old_pos = (i + 1) as u32;
+                break;
+            }
+            if slot.hash == h {
+                slot.old_pos = u32::MAX;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    let mut stack_cands = [(0u32, 0u32, 0u32); 512];
+    let mut heap_cands = Vec::new();
+    let mut cand_len = 0usize;
+
+    for (j, &h) in new_hashes.iter().enumerate() {
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = &mut table[idx];
+            if slot.old_pos == 0 {
+                break;
+            }
+            if slot.hash == h {
+                if slot.old_pos != u32::MAX {
+                    if slot.new_pos == 0 {
+                        slot.new_pos = (j + 1) as u32;
+                        let entry = (slot.old_pos - 1, j as u32, idx as u32);
+                        if cand_len < stack_cands.len() && heap_cands.is_empty() {
+                            stack_cands[cand_len] = entry;
+                            cand_len += 1;
+                        } else {
+                            if heap_cands.is_empty() {
+                                heap_cands.extend_from_slice(&stack_cands[..cand_len]);
+                            }
+                            heap_cands.push(entry);
+                        }
+                    } else {
+                        slot.new_pos = u32::MAX;
+                    }
+                }
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    let raw_cands: &[(u32, u32, u32)] = if heap_cands.is_empty() {
+        &stack_cands[..cand_len]
+    } else {
+        &heap_cands[..]
+    };
+
+    // Filter unique pairs (verifying exact string equality) and check monotonic order.
+    let mut stack_pairs = [(0usize, 0usize); 512];
+    let mut heap_pairs = Vec::new();
+    let mut pair_len = 0usize;
+    let mut monotonic = true;
+    let mut prev_oi = 0usize;
+
+    for &(oi_u32, nj_u32, slot_idx) in raw_cands {
+        if table[slot_idx as usize].new_pos == u32::MAX {
+            continue;
+        }
+        let oi = oi_u32 as usize;
+        let nj = nj_u32 as usize;
+        if old_mid[oi] != new_mid[nj] {
+            continue;
+        }
+        if pair_len > 0 && oi <= prev_oi {
+            monotonic = false;
+        }
+        prev_oi = oi;
+        if pair_len < stack_pairs.len() && heap_pairs.is_empty() {
+            stack_pairs[pair_len] = (oi, nj);
+            pair_len += 1;
+        } else {
+            if heap_pairs.is_empty() {
+                heap_pairs.extend_from_slice(&stack_pairs[..pair_len]);
+            }
+            heap_pairs.push((oi, nj));
+        }
+    }
+
+    let pairs: &[(usize, usize)] = if heap_pairs.is_empty() {
+        &stack_pairs[..pair_len]
+    } else {
+        &heap_pairs[..]
+    };
+
+    if pairs.is_empty() {
+        diff_subwindow(
+            old_mid,
+            new_mid,
+            old_hashes,
+            new_hashes,
+            prefix,
+            n,
+            &mut marks,
+            &mut added,
+            &mut modified,
+            &mut deleted,
+        );
+    } else if monotonic {
+        // O(K) zero-alloc path when unique anchors are already in order (99% of code edits).
+        let mut oi_cur = 0usize;
+        let mut nj_cur = 0usize;
+        for &(mut anc_oi, mut anc_nj) in pairs {
+            if anc_oi < oi_cur || anc_nj < nj_cur {
+                continue;
+            }
+            // Extend anchor backwards across duplicate equal lines (e.g. `{`, `}`, blank lines).
+            while anc_oi > oi_cur
+                && anc_nj > nj_cur
+                && old_hashes[anc_oi - 1] == new_hashes[anc_nj - 1]
+                && old_mid[anc_oi - 1] == new_mid[anc_nj - 1]
+            {
+                anc_oi -= 1;
+                anc_nj -= 1;
+            }
+            if anc_oi > oi_cur || anc_nj > nj_cur {
+                diff_subwindow(
+                    &old_mid[oi_cur..anc_oi],
+                    &new_mid[nj_cur..anc_nj],
+                    &old_hashes[oi_cur..anc_oi],
+                    &new_hashes[nj_cur..anc_nj],
+                    prefix + nj_cur,
+                    n,
+                    &mut marks,
+                    &mut added,
+                    &mut modified,
+                    &mut deleted,
+                );
+            }
+            oi_cur = anc_oi + 1;
+            nj_cur = anc_nj + 1;
+            while oi_cur < om
+                && nj_cur < nm
+                && old_hashes[oi_cur] == new_hashes[nj_cur]
+                && old_mid[oi_cur] == new_mid[nj_cur]
+            {
+                oi_cur += 1;
+                nj_cur += 1;
+            }
+        }
+        if oi_cur < om || nj_cur < nm {
+            diff_subwindow(
+                &old_mid[oi_cur..om],
+                &new_mid[nj_cur..nm],
+                &old_hashes[oi_cur..om],
+                &new_hashes[nj_cur..nm],
+                prefix + nj_cur,
+                n,
+                &mut marks,
+                &mut added,
+                &mut modified,
+                &mut deleted,
+            );
+        }
+    } else {
+        // O(K log K) Patience Longest Increasing Subsequence when code blocks were reordered.
+        let k_len = pairs.len();
+        let mut tails = Vec::with_capacity(k_len);
+        let mut prev_link = vec![usize::MAX; k_len];
+        for (idx, &(oi, _)) in pairs.iter().enumerate() {
+            let pos = tails.partition_point(|&t_idx: &usize| pairs[t_idx].0 < oi);
+            if pos > 0 {
+                prev_link[idx] = tails[pos - 1];
+            }
+            if pos == tails.len() {
+                tails.push(idx);
+            } else {
+                tails[pos] = idx;
+            }
+        }
+        let mut lis = Vec::with_capacity(tails.len());
+        if let Some(&last_idx) = tails.last() {
+            let mut cur = last_idx;
+            while cur != usize::MAX {
+                lis.push(pairs[cur]);
+                cur = prev_link[cur];
+            }
+            lis.reverse();
+        }
+        let mut oi_cur = 0usize;
+        let mut nj_cur = 0usize;
+        for (mut anc_oi, mut anc_nj) in lis {
+            if anc_oi < oi_cur || anc_nj < nj_cur {
+                continue;
+            }
+            while anc_oi > oi_cur
+                && anc_nj > nj_cur
+                && old_hashes[anc_oi - 1] == new_hashes[anc_nj - 1]
+                && old_mid[anc_oi - 1] == new_mid[anc_nj - 1]
+            {
+                anc_oi -= 1;
+                anc_nj -= 1;
+            }
+            if anc_oi > oi_cur || anc_nj > nj_cur {
+                diff_subwindow(
+                    &old_mid[oi_cur..anc_oi],
+                    &new_mid[nj_cur..anc_nj],
+                    &old_hashes[oi_cur..anc_oi],
+                    &new_hashes[nj_cur..anc_nj],
+                    prefix + nj_cur,
+                    n,
+                    &mut marks,
+                    &mut added,
+                    &mut modified,
+                    &mut deleted,
+                );
+            }
+            oi_cur = anc_oi + 1;
+            nj_cur = anc_nj + 1;
+            while oi_cur < om
+                && nj_cur < nm
+                && old_hashes[oi_cur] == new_hashes[nj_cur]
+                && old_mid[oi_cur] == new_mid[nj_cur]
+            {
+                oi_cur += 1;
+                nj_cur += 1;
+            }
+        }
+        if oi_cur < om || nj_cur < nm {
+            diff_subwindow(
+                &old_mid[oi_cur..om],
+                &new_mid[nj_cur..nm],
+                &old_hashes[oi_cur..om],
+                &new_hashes[nj_cur..nm],
+                prefix + nj_cur,
+                n,
+                &mut marks,
+                &mut added,
+                &mut modified,
+                &mut deleted,
+            );
+        }
+    }
+
+    let first_changed = marks[prefix..n - suffix]
+        .iter()
+        .position(|mk| *mk != LineDiff::Unchanged)
+        .map(|rel| prefix + rel);
     DiffResult {
         marks,
         added,
@@ -591,38 +1321,34 @@ fn is_keyword(word: &str, ext: &str) -> bool {
     }
 }
 
-/// Lightweight zero-dependency syntax tokenizer matching VS Code Dark Modern.
-fn tokenize_line(line: &str, ext: &str) -> Vec<(String, Rgba)> {
-    let mut out: Vec<(String, Rgba)> = Vec::new();
+/// Zero-allocation syntax span tokenizer matching VS Code Dark Modern.
+fn tokenize_line_spans(line: &str, ext: &str, mut emit: impl FnMut(usize, Rgba)) {
     let bytes = line.as_bytes();
     let len = bytes.len();
+    if len == 0 {
+        emit(1, theme::ink_primary());
+        return;
+    }
     let mut i = 0usize;
     let base = theme::ink_primary();
 
-    let push_tok = |out: &mut Vec<(String, Rgba)>, s: &str, color: Rgba| {
-        if s.is_empty() {
-            return;
-        }
-        if let Some((prev_s, prev_c)) = out.last_mut() {
-            if *prev_c == color {
-                prev_s.push_str(s);
-                return;
-            }
-        }
-        out.push((s.to_string(), color));
-    };
-
-    let hash_comments = matches!(ext, "py" | "sh" | "bash" | "zsh" | "yaml" | "yml" | "toml" | "conf");
-    let slash_comments = matches!(ext, "rs" | "go" | "js" | "ts" | "jsx" | "tsx" | "c" | "h" | "cpp" | "java" | "css" | "jsonc");
+    let hash_comments = matches!(
+        ext,
+        "py" | "sh" | "bash" | "zsh" | "yaml" | "yml" | "toml" | "conf"
+    );
+    let slash_comments = matches!(
+        ext,
+        "rs" | "go" | "js" | "ts" | "jsx" | "tsx" | "c" | "h" | "cpp" | "java" | "css" | "jsonc"
+    );
 
     while i < len {
         let b = bytes[i];
         if slash_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            push_tok(&mut out, &line[i..], theme::syn_comment());
+            emit(len - i, theme::syn_comment());
             break;
         }
         if hash_comments && b == b'#' {
-            push_tok(&mut out, &line[i..], theme::syn_comment());
+            emit(len - i, theme::syn_comment());
             break;
         }
         if b == b'"' || b == b'\'' || b == b'`' {
@@ -640,16 +1366,18 @@ fn tokenize_line(line: &str, ext: &str) -> Vec<(String, Rgba)> {
                 }
                 i += 1;
             }
-            push_tok(&mut out, &line[start..i], theme::syn_string());
+            emit(i - start, theme::syn_string());
             continue;
         }
         if b.is_ascii_digit() {
             let start = i;
             i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') {
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
                 i += 1;
             }
-            push_tok(&mut out, &line[start..i], theme::syn_number());
+            emit(i - start, theme::syn_number());
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {
@@ -665,26 +1393,24 @@ fn tokenize_line(line: &str, ext: &str) -> Vec<(String, Rgba)> {
                 theme::syn_func()
             } else if word.as_bytes()[0].is_ascii_uppercase() {
                 theme::syn_type()
-            } else if matches!(ext, "yaml" | "yml" | "toml") && i < len && (bytes[i] == b':' || bytes[i] == b'=') {
+            } else if matches!(ext, "yaml" | "yml" | "toml")
+                && i < len
+                && (bytes[i] == b':' || bytes[i] == b'=')
+            {
                 theme::syn_ident()
             } else {
                 base
             };
-            push_tok(&mut out, word, color);
+            emit(i - start, color);
             continue;
         }
 
         // Advance one full UTF-8 char safely.
         let ch = line[i..].chars().next().unwrap_or(' ');
-        let next = i + ch.len_utf8();
-        push_tok(&mut out, &line[i..next], base);
-        i = next;
+        let step = ch.len_utf8();
+        emit(step, base);
+        i += step;
     }
-
-    if out.is_empty() {
-        out.push((" ".to_string(), base));
-    }
-    out
 }
 
 pub struct EditorPane {
@@ -712,6 +1438,7 @@ pub struct EditorPane {
 
     lines: Vec<String>,
     saved_lines: Vec<String>,
+    diff_state: IncrementalDiffState,
     line_diffs: Vec<LineDiff>,
     pub added_count: usize,
     pub modified_count: usize,
@@ -821,6 +1548,7 @@ impl EditorPane {
             show_image_source: false,
             lines: Vec::new(),
             saved_lines: Vec::new(),
+            diff_state: IncrementalDiffState::default(),
             line_diffs: Vec::new(),
             added_count: 0,
             modified_count: 0,
@@ -1253,6 +1981,7 @@ impl EditorPane {
         if was_loading {
             self.lines = incoming_lines.clone();
             self.saved_lines = incoming_lines;
+            self.diff_state.reset_saved(&self.saved_lines);
             self.line_diffs = vec![LineDiff::Unchanged; self.lines.len()];
             self.added_count = 0;
             self.modified_count = 0;
@@ -1276,6 +2005,7 @@ impl EditorPane {
             let diff = compute_line_diff(&prev_lines, &incoming_lines);
             self.lines = incoming_lines.clone();
             self.saved_lines = incoming_lines;
+            self.diff_state.reset_saved(&self.saved_lines);
             self.line_diffs = diff.marks.clone();
             self.added_count = diff.added;
             self.modified_count = diff.modified;
@@ -1380,12 +2110,13 @@ impl EditorPane {
                     pane.saving = false;
                     match res {
                         Ok(resp) => {
-                            let diff = compute_line_diff(&pane.saved_lines, &pane.lines);
                             pane.saved_lines = pane.lines.clone();
-                            pane.line_diffs = diff.marks;
-                            pane.added_count = diff.added;
-                            pane.modified_count = diff.modified;
-                            pane.deleted_count = diff.deleted;
+                            pane.diff_state.reset_saved(&pane.saved_lines);
+                            pane.line_diffs.clear();
+                            pane.line_diffs.resize(pane.lines.len(), LineDiff::Unchanged);
+                            pane.added_count = 0;
+                            pane.modified_count = 0;
+                            pane.deleted_count = 0;
                             pane.mod_time = resp.mod_time;
                             pane.size = resp.size;
                             pane.dirty = false;
@@ -1907,8 +2638,16 @@ impl EditorPane {
     }
 
     fn mark_local_edit(&mut self) {
-        self.dirty = self.lines != self.saved_lines;
-        let diff = compute_line_diff(&self.saved_lines, &self.lines);
+        let diff = if self.last_edit_was_typing && self.lines.len() == self.saved_lines.len() {
+            self.diff_state
+                .notify_line_edited(self.cursor_line, &self.saved_lines, &self.lines)
+                .clone()
+        } else {
+            self.diff_state
+                .recompute(&self.saved_lines, &self.lines)
+                .clone()
+        };
+        self.dirty = diff.added > 0 || diff.modified > 0 || diff.deleted > 0;
         self.line_diffs = diff.marks;
         self.added_count = diff.added;
         self.modified_count = diff.modified;

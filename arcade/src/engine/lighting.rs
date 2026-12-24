@@ -165,6 +165,21 @@ pub struct ShadowCaster {
     pub height: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PreparedShadow {
+    max_y: f32,
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    ax: f32,
+    az: f32,
+    abx: f32,
+    abz: f32,
+    inv_ab_sq: f32,
+    radius: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct LightRig {
     /// Direction *towards* the primary light source (normalized).
@@ -177,6 +192,9 @@ pub struct LightRig {
     pub shadow_tint: Rgb,
     pub lights: Vec<PointLight>,
     pub shadows: Vec<ShadowCaster>,
+    prepared_shadows: Vec<PreparedShadow>,
+    prepared_key_dir: Vec3,
+    prepared_count: usize,
 }
 
 impl Default for LightRig {
@@ -191,6 +209,9 @@ impl Default for LightRig {
             shadow_tint: rgb(118, 72, 74),
             lights: Vec::with_capacity(16),
             shadows: Vec::with_capacity(24),
+            prepared_shadows: Vec::with_capacity(24),
+            prepared_key_dir: Vec3::ZERO,
+            prepared_count: usize::MAX,
         }
     }
 }
@@ -199,6 +220,16 @@ impl LightRig {
     pub fn clear_dynamic(&mut self) {
         self.lights.clear();
         self.shadows.clear();
+        self.prepared_shadows.clear();
+        self.prepared_count = 0;
+        self.prepared_key_dir = self.key_dir;
+    }
+
+    pub fn release_scratch(&mut self) {
+        self.lights = Vec::new();
+        self.shadows = Vec::new();
+        self.prepared_shadows = Vec::new();
+        self.prepared_count = 0;
     }
 
     pub fn add_light(&mut self, light: PointLight) {
@@ -210,15 +241,83 @@ impl LightRig {
     pub fn add_shadow(&mut self, caster: ShadowCaster) {
         if self.shadows.len() < 48 && caster.radius > 0.01 {
             self.shadows.push(caster);
+            self.prepared_count = usize::MAX;
         }
     }
 
+    /// Precomputes XZ AABB bounds and projection reciprocals for all active shadow casters.
+    pub fn prepare(&mut self) {
+        if self.prepared_count == self.shadows.len() && self.prepared_key_dir == self.key_dir {
+            return;
+        }
+        self.prepared_shadows.clear();
+        self.prepared_shadows.reserve(self.shadows.len());
+        let sx_dir = -self.key_dir.x;
+        let sz_dir = -self.key_dir.z;
+        let ky = self.key_dir.y.max(0.25);
+        for c in &self.shadows {
+            let len = (c.height / ky).clamp(0.4, 6.0);
+            let ax = c.pos.x;
+            let az = c.pos.z;
+            let abx = sx_dir * len;
+            let abz = sz_dir * len;
+            let bx = ax + abx;
+            let bz = az + abz;
+            let pad = c.radius;
+            let ab_sq = (abx * abx + abz * abz).max(1e-5);
+            self.prepared_shadows.push(PreparedShadow {
+                max_y: c.pos.y + 0.35,
+                min_x: ax.min(bx) - pad,
+                max_x: ax.max(bx) + pad,
+                min_z: az.min(bz) - pad,
+                max_z: az.max(bz) + pad,
+                ax,
+                az,
+                abx,
+                abz,
+                inv_ab_sq: 1.0 / ab_sq,
+                radius: c.radius,
+            });
+        }
+        self.prepared_key_dir = self.key_dir;
+        self.prepared_count = self.shadows.len();
+    }
+
     /// Computes `[0.0, 1.0]` shadow factor on ground plane `y <= caster.pos.y` opposite `key_dir`.
+    #[inline]
     pub fn floor_shadow_factor(&self, world_pos: Vec3) -> f32 {
         if self.shadows.is_empty() {
             return 0.0;
         }
-        // Shadow projects away from key_dir onto XZ plane.
+        if self.prepared_count == self.shadows.len() && self.prepared_key_dir == self.key_dir {
+            let mut max_s = 0.0f32;
+            for ps in &self.prepared_shadows {
+                if world_pos.x < ps.min_x
+                    || world_pos.x > ps.max_x
+                    || world_pos.z < ps.min_z
+                    || world_pos.z > ps.max_z
+                    || world_pos.y > ps.max_y
+                {
+                    continue;
+                }
+                let t = (((world_pos.x - ps.ax) * ps.abx + (world_pos.z - ps.az) * ps.abz)
+                    * ps.inv_ab_sq)
+                    .clamp(0.0, 1.0);
+                let dx = world_pos.x - (ps.ax + ps.abx * t);
+                let dz = world_pos.z - (ps.az + ps.abz * t);
+                let r = ps.radius * (1.0 - 0.35 * t);
+                let d2 = dx * dx + dz * dz;
+                let r2 = r * r;
+                if d2 < r2 {
+                    let s = (1.0 - (d2 / r2).sqrt()).clamp(0.0, 1.0);
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+            }
+            return max_s;
+        }
+        // Fallback when called directly without `prepare()`.
         let sx_dir = -self.key_dir.x;
         let sz_dir = -self.key_dir.z;
         let ky = self.key_dir.y.max(0.25);
@@ -228,19 +327,14 @@ impl LightRig {
                 continue;
             }
             let len = (c.height / ky).clamp(0.4, 6.0);
-            // Distance from point to shadow segment from caster base to tip.
             let ax = c.pos.x;
             let az = c.pos.z;
-            let bx = ax + sx_dir * len;
-            let bz = az + sz_dir * len;
-            let abx = bx - ax;
-            let abz = bz - az;
+            let abx = sx_dir * len;
+            let abz = sz_dir * len;
             let ab_sq = (abx * abx + abz * abz).max(1e-5);
             let t = (((world_pos.x - ax) * abx + (world_pos.z - az) * abz) / ab_sq).clamp(0.0, 1.0);
-            let px = ax + abx * t;
-            let pz = az + abz * t;
-            let dx = world_pos.x - px;
-            let dz = world_pos.z - pz;
+            let dx = world_pos.x - (ax + abx * t);
+            let dz = world_pos.z - (az + abz * t);
             let r = c.radius * (1.0 - 0.35 * t);
             let d2 = dx * dx + dz * dz;
             let r2 = r * r;
@@ -270,38 +364,51 @@ impl LightRig {
         } else {
             0.0
         };
-        let n = normal.normalize();
+        let n = if (normal.len_sq() - 1.0).abs() < 1e-4 {
+            normal
+        } else {
+            normal.normalize()
+        };
         let ndotl = n.dot(self.key_dir).max(0.0) * (1.0 - shadow * 0.82);
 
         let (br, bg, bb) = unpack(base_color);
         let (kr, kg, kb) = unpack(self.key_color);
         let (ar, ag, ab) = unpack(self.ambient_color);
 
-        let mut lr = (ar as f32 / 255.0) * self.ambient_intensity
-            + (kr as f32 / 255.0) * (ndotl * self.key_intensity)
+        let mut lr = (ar as f32 * (1.0 / 255.0)) * self.ambient_intensity
+            + (kr as f32 * (1.0 / 255.0)) * (ndotl * self.key_intensity)
             + emissive;
-        let mut lg = (ag as f32 / 255.0) * self.ambient_intensity
-            + (kg as f32 / 255.0) * (ndotl * self.key_intensity)
+        let mut lg = (ag as f32 * (1.0 / 255.0)) * self.ambient_intensity
+            + (kg as f32 * (1.0 / 255.0)) * (ndotl * self.key_intensity)
             + emissive;
-        let mut lb = (ab as f32 / 255.0) * self.ambient_intensity
-            + (kb as f32 / 255.0) * (ndotl * self.key_intensity)
+        let mut lb = (ab as f32 * (1.0 / 255.0)) * self.ambient_intensity
+            + (kb as f32 * (1.0 / 255.0)) * (ndotl * self.key_intensity)
             + emissive;
 
         for pl in &self.lights {
-            let d = pl.pos.sub(pos);
-            let dist_sq = d.len_sq();
+            let dx = pl.pos.x - pos.x;
+            if dx.abs() >= pl.radius {
+                continue;
+            }
+            let dz = pl.pos.z - pos.z;
+            if dz.abs() >= pl.radius {
+                continue;
+            }
+            let dy = pl.pos.y - pos.y;
+            let dist_sq = dx * dx + dy * dy + dz * dz;
             let rad_sq = pl.radius * pl.radius;
             if dist_sq >= rad_sq {
                 continue;
             }
             let dist = dist_sq.sqrt().max(0.05);
+            let inv_dist = 1.0 / dist;
             let atten = (1.0 - dist / pl.radius).powi(2) * pl.intensity;
-            let p_ndotl = (n.dot(d.scale(1.0 / dist)) * 0.65 + 0.35).max(0.0);
-            let contrib = atten * p_ndotl;
+            let p_ndotl = ((n.x * dx + n.y * dy + n.z * dz) * inv_dist * 0.65 + 0.35).max(0.0);
+            let contrib = atten * p_ndotl * (1.0 / 255.0);
             let (pr, pg, pb) = unpack(pl.color);
-            lr += (pr as f32 / 255.0) * contrib;
-            lg += (pg as f32 / 255.0) * contrib;
-            lb += (pb as f32 / 255.0) * contrib;
+            lr += pr as f32 * contrib;
+            lg += pg as f32 * contrib;
+            lb += pb as f32 * contrib;
         }
 
         let mut out_r = (br as f32 * lr).clamp(0.0, 255.0);

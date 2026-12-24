@@ -8595,6 +8595,7 @@ impl Workspace {
             self.load_tree_root(host, dir, cx);
         } else {
             self.file_tree.expanded.insert(dir.to_string());
+            self.file_tree.invalidate_cache();
             self.load_tree_dir(host, dir, cx);
         }
     }
@@ -9270,6 +9271,7 @@ impl Workspace {
         let req_path_toast = req_path.clone();
         let hidden = self.file_tree.show_hidden;
         self.file_tree.loading.insert(req_path.clone());
+        self.file_tree.invalidate_cache();
         self.file_tree.error = None;
         cx.notify();
 
@@ -9293,6 +9295,7 @@ impl Workspace {
                         }
                         Err(e) => {
                             ws.file_tree.loading.clear();
+                            ws.file_tree.invalidate_cache();
                             ws.file_tree.error = Some(e.clone());
                             if notify_toast {
                                 ws.show_toast(format!("Cannot open {req_path_toast}: {e}"), true, cx);
@@ -9313,6 +9316,7 @@ impl Workspace {
         let req_path = dir_path.to_string();
         let hidden = self.file_tree.show_hidden;
         self.file_tree.loading.insert(req_path.clone());
+        self.file_tree.invalidate_cache();
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -9329,6 +9333,7 @@ impl Workspace {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
                     ws.file_tree.loading.remove(&req_path);
+                    ws.file_tree.invalidate_cache();
                     match res {
                         Ok(listing) => ws.file_tree.apply_child_listing(listing),
                         Err(e) => ws.file_tree.error = Some(e),
@@ -9487,6 +9492,7 @@ impl Workspace {
             SidebarAction::ToggleTreeHidden => {
                 self.file_tree.show_hidden = !self.file_tree.show_hidden;
                 self.file_tree.children.clear();
+                self.file_tree.invalidate_cache();
                 self.refresh_file_tree(cx);
             }
             SidebarAction::OpenFile(path, to_side) => {
@@ -14715,7 +14721,7 @@ impl Workspace {
             host.clone()
         };
         if !file_host.is_empty() && self.clients.contains_key(&file_host) {
-            for row in self.file_tree.visible_rows() {
+            for row in self.file_tree.visible_rows_arc().iter() {
                 if files.len() >= 12 {
                     break;
                 }
@@ -14726,9 +14732,9 @@ impl Workspace {
                 if seen_files.insert(key) {
                     files.push(PickerFile {
                         host: file_host.clone(),
-                        path: row.path,
-                        name: row.name,
-                        sub: row.parent_dir,
+                        path: row.path.clone(),
+                        name: row.name.clone(),
+                        sub: row.parent_dir.clone(),
                         is_open: false,
                     });
                 }

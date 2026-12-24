@@ -370,8 +370,7 @@ impl AsciiScene {
         self.hud_order = Vec::new();
         self.hits = Vec::new();
         self.mesh_dedup = Vec::new();
-        self.light_rig.lights = Vec::new();
-        self.light_rig.shadows = Vec::new();
+        self.light_rig.release_scratch();
         self.finalized = false;
     }
 
@@ -617,6 +616,7 @@ impl AsciiScene {
             return;
         }
         self.finalized = true;
+        self.light_rig.prepare();
 
         if let Some(backdrop) = self.backdrop {
             self.rasterize_backdrop(backdrop);
@@ -665,11 +665,7 @@ impl AsciiScene {
         }
 
         // Back-to-front sort: smaller depth drawn first, larger (closer) depth drawn on top.
-        self.glyphs.sort_unstable_by(|a, b| {
-            a.depth
-                .partial_cmp(&b.depth)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        self.glyphs.sort_unstable_by(|a, b| a.depth.total_cmp(&b.depth));
     }
 
     /// Blazing-fast analytic raycasted monospace world grid (fills 100% edge-to-edge on both GPU & TTY).

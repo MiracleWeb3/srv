@@ -213,7 +213,7 @@ pub fn render_sidebar(
     let team_total: usize = team_groups.values().map(|v| v.len()).sum();
 
     let tree = props.file_tree;
-    let visible_tree = tree.visible_rows();
+    let visible_tree = tree.visible_rows_arc();
     let root_name = tree.root_display_name();
     let root_path = if tree.root_path.is_empty() {
         "~".to_string()
@@ -1036,7 +1036,7 @@ pub fn render_sidebar(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .children(vis_c.into_iter().enumerate().map(
+                                        .children(vis_c.iter().enumerate().map(
                                             |(ridx, row)| {
                                                 let file_host = if !tree.server_host.is_empty() {
                                                     tree.server_host.as_str()
@@ -1138,7 +1138,7 @@ pub fn render_sidebar(
 fn render_tree_row(
     idx: usize,
     file_host: &str,
-    row: file_tree::VisibleTreeRow,
+    row: &file_tree::VisibleTreeRow,
     is_selected: bool,
     is_split_file: bool,
     file_hover: &theme::HoverCrossfade<String>,
@@ -1340,7 +1340,7 @@ fn render_tree_row(
                 } else {
                     theme::ink_secondary()
                 })
-                .child(SharedString::from(row.name)),
+                .child(SharedString::from(row.name.clone())),
         )
         // Inline flex hover actions so the filename cleanly truncates with ellipsis instead of colliding
         .when_some(hover_entering, |row_el, seq| {

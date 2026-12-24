@@ -108,6 +108,17 @@ func (p *session) preview() Info {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	info := p.info
+	if p.previewValid &&
+		p.previewSeq == p.ioSeq &&
+		p.previewCols == info.Cols &&
+		p.previewRows == info.Rows &&
+		p.previewShell == info.Shell &&
+		p.previewExited == info.Exited {
+		info.Preview = p.previewLines
+		info.Waiting = p.previewWaiting
+		return info
+	}
+
 	var lines []string
 	if p.vt != nil {
 		if screen := strings.TrimSpace(p.vt.String()); screen != "" {
@@ -142,6 +153,15 @@ func (p *session) preview() Info {
 		strings.Contains(last, "confirm?") ||
 		strings.Contains(last, "approve?") ||
 		strings.Contains(last, "login to openai?"))
+
+	p.previewSeq = p.ioSeq
+	p.previewCols = info.Cols
+	p.previewRows = info.Rows
+	p.previewShell = info.Shell
+	p.previewExited = info.Exited
+	p.previewLines = info.Preview
+	p.previewWaiting = info.Waiting
+	p.previewValid = true
 	return info
 }
 

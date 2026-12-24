@@ -368,21 +368,86 @@ func (c *Client) EditFile(ctx context.Context, req EditFileRequest) (EditFileRes
 	}, nil
 }
 
-func localFileSHA256(localPath string) (shaHex string, size int64, perm os.FileMode, ok bool) {
-	st, err := os.Stat(localPath)
-	if err != nil || st.IsDir() {
+type localHashMemo struct {
+	size    int64
+	modNano int64
+	perm    os.FileMode
+	shaHex  string
+}
+
+const clientHashShards = 32
+const clientHashMaxPerShard = 512
+
+type clientHashShard struct {
+	mu sync.RWMutex
+	m  map[string]localHashMemo
+}
+
+var clientLocalHashCache [clientHashShards]clientHashShard
+
+func clientHashShardFor(p string) *clientHashShard {
+	var h uint32 = 2166136261
+	for i := 0; i < len(p); i++ {
+		h ^= uint32(p[i])
+		h *= 16777619
+	}
+	return &clientLocalHashCache[h&(clientHashShards-1)]
+}
+
+func localFileSHA256WithInfo(abs string, st os.FileInfo) (shaHex string, size int64, perm os.FileMode, ok bool) {
+	if st == nil || st.IsDir() {
 		return "", 0, 0, false
 	}
-	f, err := os.Open(localPath)
+	sz := st.Size()
+	modNano := st.ModTime().UnixNano()
+	modePerm := st.Mode().Perm()
+	shard := clientHashShardFor(abs)
+
+	shard.mu.RLock()
+	if shard.m != nil {
+		if ent, hit := shard.m[abs]; hit && ent.size == sz && ent.modNano == modNano && ent.perm == modePerm {
+			shard.mu.RUnlock()
+			return ent.shaHex, sz, modePerm, true
+		}
+	}
+	shard.mu.RUnlock()
+
+	f, err := os.Open(abs)
 	if err != nil {
 		return "", 0, 0, false
 	}
-	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	_, copyErr := io.Copy(h, f)
+	_ = f.Close()
+	if copyErr != nil {
 		return "", 0, 0, false
 	}
-	return hex.EncodeToString(h.Sum(nil)), st.Size(), st.Mode().Perm(), true
+	digest := hex.EncodeToString(h.Sum(nil))
+
+	shard.mu.Lock()
+	if shard.m == nil || len(shard.m) >= clientHashMaxPerShard {
+		shard.m = make(map[string]localHashMemo, 64)
+	}
+	shard.m[abs] = localHashMemo{
+		size:    sz,
+		modNano: modNano,
+		perm:    modePerm,
+		shaHex:  digest,
+	}
+	shard.mu.Unlock()
+	return digest, sz, modePerm, true
+}
+
+func localFileSHA256(localPath string) (shaHex string, size int64, perm os.FileMode, ok bool) {
+	abs, err := filepath.Abs(localPath)
+	if err != nil {
+		abs = filepath.Clean(localPath)
+	}
+	st, err := os.Stat(abs)
+	if err != nil || st.IsDir() {
+		return "", 0, 0, false
+	}
+	return localFileSHA256WithInfo(abs, st)
 }
 
 func looksExecutableBytes(head []byte, name string) bool {
@@ -686,6 +751,101 @@ func (c *Client) listRemoteTree(ctx context.Context, rootDir string, excludes []
 	return out, nil
 }
 
+type remoteManifestEntry struct {
+	Rel     string `json:"rel"`
+	Size    int64  `json:"size"`
+	ModTime int64  `json:"mod_time"`
+	Mode    string `json:"mode,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
+}
+
+type remoteManifestResponse struct {
+	Root    string                `json:"root"`
+	Exists  bool                  `json:"exists"`
+	Matched bool                  `json:"matched,omitempty"`
+	Digest  string                `json:"digest,omitempty"`
+	Count   int                   `json:"count,omitempty"`
+	Files   []remoteManifestEntry `json:"files"`
+}
+
+func mixManifestTuple(acc *[4]uint64, rel string, size int64, shaHex string) {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(rel); i++ {
+		h ^= uint64(rel[i])
+		h *= 1099511628211
+	}
+	h ^= uint64(size)
+	h *= 1099511628211
+	for i := 0; i < len(shaHex); i++ {
+		c := shaHex[i]
+		if c >= 'A' && c <= 'F' {
+			c += 'a' - 'A'
+		}
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	acc[0] += h
+	acc[1] ^= h
+	acc[2] += h * 0xc4ceb9fe1a85ec53
+	acc[3] ^= (h << 19) | (h >> 45)
+}
+
+func (c *Client) fetchRemoteManifest(ctx context.Context, rootDir string, excludes []string, knownDigest string, knownCount int) (map[string]remoteManifestEntry, bool, bool, bool, error) {
+	var resp remoteManifestResponse
+	body := map[string]any{
+		"path":        path.Clean(rootDir),
+		"with_hashes": true,
+	}
+	if len(excludes) > 0 {
+		body["excludes"] = excludes
+	}
+	if knownDigest != "" {
+		body["known_digest"] = knownDigest
+		body["known_count"] = knownCount
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/files/manifest", body, &resp)
+	if err != nil {
+		if isNotFoundErr(err) {
+			return nil, false, false, false, nil
+		}
+		return nil, false, false, false, err
+	}
+	if resp.Matched {
+		return nil, resp.Exists, true, true, nil
+	}
+	out := make(map[string]remoteManifestEntry, len(resp.Files))
+	for _, f := range resp.Files {
+		out[f.Rel] = f
+	}
+	return out, resp.Exists, false, true, nil
+}
+
+func (c *Client) uploadKnownLocal(ctx context.Context, localPath, remoteDir, remoteName, localSHA string, localSize int64, localPerm os.FileMode) (TransferResult, error) {
+	t0 := time.Now()
+	modeStr := fmt.Sprintf("%04o", localPerm)
+	cleanRemote := path.Join(remoteDir, remoteName)
+	f, err := os.Open(localPath)
+	if err != nil {
+		return TransferResult{}, err
+	}
+	defer f.Close()
+	if err := c.uploadRawStream(ctx, remoteDir, remoteName, f, localSize, modeStr); err != nil {
+		return TransferResult{}, err
+	}
+	return TransferResult{
+		LocalPath:  localPath,
+		RemotePath: cleanRemote,
+		Direction:  "upload",
+		Size:       localSize,
+		SHA256:     localSHA,
+		Skipped:    false,
+		DurationMs: time.Since(t0).Milliseconds(),
+	}, nil
+}
+
 func (c *Client) SyncDir(ctx context.Context, req SyncRequest) (SyncResult, error) {
 	t0 := time.Now()
 	dirMode := strings.ToLower(strings.TrimSpace(req.Direction))
@@ -714,22 +874,26 @@ func (c *Client) SyncDir(ctx context.Context, req SyncRequest) (SyncResult, erro
 		RemoteDir: remoteRoot,
 	}
 
-	type syncJob struct {
-		rel        string
-		localPath  string
-		remotePath string
-	}
 	var jobs []syncJob
 	localRelSet := map[string]bool{}
-	remoteTree, err := c.listRemoteTree(ctx, remoteRoot, req.Excludes)
-	if err != nil && dirMode == "pull" {
-		return SyncResult{}, err
-	}
+	neededRemoteDirs := map[string]bool{}
 
 	if dirMode == "push" {
-		if err := c.Mkdir(ctx, remoteRoot); err != nil {
-			return SyncResult{}, err
+		type localCandidate struct {
+			rel       string
+			localPath string
+			shaHex    string
+			size      int64
+			perm      os.FileMode
 		}
+		prefixLen := len(localRoot)
+		if localRoot != string(filepath.Separator) {
+			prefixLen++
+		}
+		hasExcludes := len(req.Excludes) > 0
+		var localCands []localCandidate
+		var digestAcc [4]uint64
+
 		walkErr := filepath.WalkDir(localRoot, func(p string, d os.DirEntry, wErr error) error {
 			if wErr != nil {
 				return wErr
@@ -737,12 +901,20 @@ func (c *Client) SyncDir(ctx context.Context, req SyncRequest) (SyncResult, erro
 			if p == localRoot {
 				return nil
 			}
-			relOS, err := filepath.Rel(localRoot, p)
-			if err != nil {
-				return err
+			name := d.Name()
+			if !hasExcludes {
+				if name == ".git" || strings.HasPrefix(name, ".srv-upload-") || strings.HasPrefix(name, ".srv-dl-") || strings.HasPrefix(name, ".srv-edit-") || strings.HasPrefix(name, ".srv-chunk-") {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
 			}
-			rel := filepath.ToSlash(relOS)
-			if matchesAnyExclude(rel, d.Name(), req.Excludes) {
+			if len(p) < prefixLen {
+				return nil
+			}
+			rel := filepath.ToSlash(p[prefixLen:])
+			if hasExcludes && matchesAnyExclude(rel, name, req.Excludes) {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -755,21 +927,182 @@ func (c *Client) SyncDir(ctx context.Context, req SyncRequest) (SyncResult, erro
 			if err != nil || !info.Mode().IsRegular() {
 				return nil
 			}
-			localRelSet[rel] = true
-			jobs = append(jobs, syncJob{
-				rel:        rel,
-				localPath:  p,
-				remotePath: path.Join(remoteRoot, rel),
+			shaHex, sz, perm, ok := localFileSHA256WithInfo(p, info)
+			if !ok {
+				return fmt.Errorf("local file unreadable: %s", p)
+			}
+			mixManifestTuple(&digestAcc, rel, sz, shaHex)
+			localCands = append(localCands, localCandidate{
+				rel:       rel,
+				localPath: p,
+				shaHex:    shaHex,
+				size:      sz,
+				perm:      perm,
 			})
 			return nil
 		})
 		if walkErr != nil {
 			return SyncResult{}, walkErr
 		}
-	} else {
-		if err := os.MkdirAll(localRoot, 0o755); err != nil {
+
+		localDigest := ""
+		if len(localCands) > 0 {
+			localDigest = fmt.Sprintf("%016x%016x%016x%016x", digestAcc[0], digestAcc[1], digestAcc[2], digestAcc[3])
+		}
+		manifestMap, remoteExists, matchedAll, hasFastManifest, manErr := c.fetchRemoteManifest(ctx, remoteRoot, req.Excludes, localDigest, len(localCands))
+		if manErr == nil && hasFastManifest && matchedAll {
+			// Exact 256-bit SHA-256 tree digest match (and exact file count match -> 0 remote extras to delete)!
+			res.Skipped = len(localCands)
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, nil
+		}
+
+		if req.Delete {
+			localRelSet = make(map[string]bool, len(localCands))
+			for _, lc := range localCands {
+				localRelSet[lc.rel] = true
+			}
+		}
+
+		var remoteTree map[string]FileEntry
+		if !hasFastManifest {
+			remoteTree, _ = c.listRemoteTree(ctx, remoteRoot, req.Excludes)
+			if err := c.Mkdir(ctx, remoteRoot); err != nil {
+				return SyncResult{}, err
+			}
+			for _, lc := range localCands {
+				jobs = append(jobs, syncJob{
+					rel:        lc.rel,
+					localPath:  lc.localPath,
+					remotePath: path.Join(remoteRoot, lc.rel),
+				})
+			}
+		} else {
+			existingRemoteDirs := map[string]bool{}
+			if remoteExists {
+				existingRemoteDirs[remoteRoot] = true
+				for rel := range manifestMap {
+					d := path.Dir(path.Join(remoteRoot, rel))
+					for d != "." && d != "/" && len(d) >= len(remoteRoot) {
+						if existingRemoteDirs[d] {
+							break
+						}
+						existingRemoteDirs[d] = true
+						d = path.Dir(d)
+					}
+				}
+			}
+			for _, lc := range localCands {
+				if rem, exists := manifestMap[lc.rel]; exists && rem.Size == lc.size && rem.SHA256 != "" && strings.EqualFold(rem.SHA256, lc.shaHex) {
+					res.Skipped++
+					continue
+				}
+				rPath := path.Join(remoteRoot, lc.rel)
+				rDir := path.Dir(rPath)
+				jobs = append(jobs, syncJob{
+					rel:        lc.rel,
+					localPath:  lc.localPath,
+					remotePath: rPath,
+					remoteDir:  rDir,
+					remoteName: path.Base(rPath),
+					localSHA:   lc.shaHex,
+					localSize:  lc.size,
+					localPerm:  lc.perm,
+					knownLocal: true,
+				})
+				if !existingRemoteDirs[rDir] {
+					neededRemoteDirs[rDir] = true
+				}
+			}
+			if !remoteExists && len(jobs) == 0 {
+				neededRemoteDirs[remoteRoot] = true
+			}
+		}
+
+		if len(neededRemoteDirs) > 0 {
+			dirs := make([]string, 0, len(neededRemoteDirs))
+			for d := range neededRemoteDirs {
+				dirs = append(dirs, d)
+			}
+			sort.Strings(dirs)
+			for _, d := range dirs {
+				if err := c.Mkdir(ctx, d); err != nil {
+					return SyncResult{}, err
+				}
+			}
+		}
+
+		if len(jobs) > 0 {
+			if err := c.runSyncJobs(ctx, dirMode, workers, jobs, &res); err != nil {
+				return res, err
+			}
+		}
+
+		if req.Delete {
+			if hasFastManifest {
+				for rel := range manifestMap {
+					if !localRelSet[rel] {
+						if c.DeleteFile(ctx, path.Join(remoteRoot, rel), false) == nil {
+							res.Deleted++
+						}
+					}
+				}
+			} else if remoteTree != nil {
+				for rel := range remoteTree {
+					if !localRelSet[rel] {
+						if c.DeleteFile(ctx, path.Join(remoteRoot, rel), false) == nil {
+							res.Deleted++
+						}
+					}
+				}
+			}
+		}
+
+		sort.Strings(res.Files)
+		res.DurationMs = time.Since(t0).Milliseconds()
+		return res, nil
+	}
+
+	// Pull mode
+	manifestMap, remoteExists, _, hasFastManifest, manErr := c.fetchRemoteManifest(ctx, remoteRoot, req.Excludes, "", 0)
+	if manErr != nil {
+		return SyncResult{}, manErr
+	}
+	var remoteTree map[string]FileEntry
+	if !hasFastManifest {
+		remoteTree, err = c.listRemoteTree(ctx, remoteRoot, req.Excludes)
+		if err != nil {
 			return SyncResult{}, err
 		}
+	} else if !remoteExists {
+		return SyncResult{}, &APIError{StatusCode: http.StatusNotFound, Message: "remote directory not found"}
+	}
+
+	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		return SyncResult{}, err
+	}
+	if hasFastManifest {
+		rels := make([]string, 0, len(manifestMap))
+		for rel := range manifestMap {
+			rels = append(rels, rel)
+		}
+		sort.Strings(rels)
+		for _, rel := range rels {
+			rem := manifestMap[rel]
+			lPath := filepath.Join(localRoot, filepath.FromSlash(rel))
+			if rem.SHA256 != "" {
+				if lSHA, lSize, _, ok := localFileSHA256(lPath); ok && lSize == rem.Size && strings.EqualFold(lSHA, rem.SHA256) {
+					res.Skipped++
+					continue
+				}
+			}
+			jobs = append(jobs, syncJob{
+				rel:        rel,
+				localPath:  lPath,
+				remotePath: path.Join(remoteRoot, rel),
+			})
+		}
+	} else {
 		rels := make([]string, 0, len(remoteTree))
 		for rel := range remoteTree {
 			rels = append(rels, rel)
@@ -784,6 +1117,59 @@ func (c *Client) SyncDir(ctx context.Context, req SyncRequest) (SyncResult, erro
 		}
 	}
 
+	if len(jobs) > 0 {
+		if err := c.runSyncJobs(ctx, dirMode, workers, jobs, &res); err != nil {
+			return res, err
+		}
+	}
+
+	if req.Delete {
+		_ = filepath.WalkDir(localRoot, func(p string, d os.DirEntry, wErr error) error {
+			if wErr != nil || p == localRoot {
+				return nil
+			}
+			rel := filepath.ToSlash(mustRel(localRoot, p))
+			if matchesAnyExclude(rel, d.Name(), req.Excludes) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.IsDir() {
+				exists := false
+				if hasFastManifest {
+					_, exists = manifestMap[rel]
+				} else {
+					_, exists = remoteTree[rel]
+				}
+				if !exists {
+					if os.Remove(p) == nil {
+						res.Deleted++
+					}
+				}
+			}
+			return nil
+		})
+	}
+
+	sort.Strings(res.Files)
+	res.DurationMs = time.Since(t0).Milliseconds()
+	return res, nil
+}
+
+type syncJob struct {
+	rel        string
+	localPath  string
+	remotePath string
+	remoteDir  string
+	remoteName string
+	localSHA   string
+	localSize  int64
+	localPerm  os.FileMode
+	knownLocal bool
+}
+
+func (c *Client) runSyncJobs(ctx context.Context, dirMode string, workers int, jobs []syncJob, res *SyncResult) error {
 	sem := make(chan struct{}, workers)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -806,7 +1192,11 @@ func (c *Client) SyncDir(ctx context.Context, req SyncRequest) (SyncResult, erro
 			var tr TransferResult
 			var tErr error
 			if dirMode == "push" {
-				tr, tErr = c.UploadFromLocal(ctx, jb.localPath, jb.remotePath, "")
+				if jb.knownLocal {
+					tr, tErr = c.uploadKnownLocal(ctx, jb.localPath, jb.remoteDir, jb.remoteName, jb.localSHA, jb.localSize, jb.localPerm)
+				} else {
+					tr, tErr = c.UploadFromLocal(ctx, jb.localPath, jb.remotePath, "")
+				}
 			} else {
 				tr, tErr = c.DownloadToLocal(ctx, jb.remotePath, jb.localPath)
 			}
@@ -830,46 +1220,7 @@ func (c *Client) SyncDir(ctx context.Context, req SyncRequest) (SyncResult, erro
 		}(job)
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return res, firstErr
-	}
-
-	if req.Delete {
-		if dirMode == "push" && remoteTree != nil {
-			for rel := range remoteTree {
-				if !localRelSet[rel] {
-					if delErr := c.DeleteFile(ctx, path.Join(remoteRoot, rel), false); delErr == nil {
-						res.Deleted++
-					}
-				}
-			}
-		} else if dirMode == "pull" {
-			_ = filepath.WalkDir(localRoot, func(p string, d os.DirEntry, wErr error) error {
-				if wErr != nil || p == localRoot {
-					return nil
-				}
-				rel := filepath.ToSlash(mustRel(localRoot, p))
-				if matchesAnyExclude(rel, d.Name(), req.Excludes) {
-					if d.IsDir() {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				if !d.IsDir() {
-					if _, exists := remoteTree[rel]; !exists {
-						if os.Remove(p) == nil {
-							res.Deleted++
-						}
-					}
-				}
-				return nil
-			})
-		}
-	}
-
-	sort.Strings(res.Files)
-	res.DurationMs = time.Since(t0).Milliseconds()
-	return res, nil
+	return firstErr
 }
 
 func mustRel(base, target string) string {

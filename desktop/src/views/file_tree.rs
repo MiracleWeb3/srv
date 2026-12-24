@@ -1,9 +1,22 @@
 use gpui::{rgb, Rgba};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::client::{FileEntry, FileListing};
 use crate::icons;
 use crate::theme;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VisibleCacheKey {
+    revision: u64,
+    children_len: usize,
+    expanded_len: usize,
+    loading_len: usize,
+    root_len: usize,
+}
+
+type VisibleRowsCache = Option<(VisibleCacheKey, Arc<[VisibleTreeRow]>)>;
 
 /// VS Code-style nested Explorer tree state with cached lazy-loaded subdirectories.
 #[derive(Default)]
@@ -18,6 +31,8 @@ pub struct FileTreeState {
     pub show_hidden: bool,
     pub error: Option<String>,
     pub anim_seq: u64,
+    revision: u64,
+    cached_visible: RefCell<VisibleRowsCache>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +78,23 @@ fn sort_vscode_entries(entries: &mut [FileEntry]) {
 }
 
 impl FileTreeState {
+    #[inline]
+    pub fn invalidate_cache(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        *self.cached_visible.get_mut() = None;
+    }
+
+    #[inline]
+    fn cache_key(&self) -> VisibleCacheKey {
+        VisibleCacheKey {
+            revision: self.revision,
+            children_len: self.children.len(),
+            expanded_len: self.expanded.len(),
+            loading_len: self.loading.len(),
+            root_len: self.root_path.len(),
+        }
+    }
+
     pub fn reset_for_server(&mut self, host: &str) {
         if self.server_host != host {
             self.server_host = host.to_string();
@@ -74,6 +106,7 @@ impl FileTreeState {
             self.selected = None;
             self.error = None;
             self.anim_seq = self.anim_seq.wrapping_add(1);
+            self.invalidate_cache();
         }
     }
 
@@ -115,6 +148,7 @@ impl FileTreeState {
             self.anim_seq = self.anim_seq.wrapping_add(1);
         }
         self.children.insert(listing.path, listing.entries);
+        self.invalidate_cache();
     }
 
     pub fn apply_child_listing(&mut self, mut listing: FileListing) {
@@ -122,26 +156,31 @@ impl FileTreeState {
         self.error = None;
         sort_vscode_entries(&mut listing.entries);
         self.children.insert(listing.path, listing.entries);
+        self.invalidate_cache();
     }
 
     /// Toggles a directory's expanded state. Returns `true` if children should be fetched.
     pub fn toggle_dir(&mut self, dir_path: &str) -> bool {
         self.selected = Some(dir_path.to_string());
         if self.expanded.remove(dir_path) {
+            self.invalidate_cache();
             return false;
         }
         self.expanded.insert(dir_path.to_string());
-        if !self.children.contains_key(dir_path) {
+        let needs_fetch = if !self.children.contains_key(dir_path) {
             self.loading.insert(dir_path.to_string());
             true
         } else {
             false
-        }
+        };
+        self.invalidate_cache();
+        needs_fetch
     }
 
     pub fn collapse_all(&mut self) {
         if !self.expanded.is_empty() {
             self.expanded.clear();
+            self.invalidate_cache();
         }
     }
 
@@ -174,13 +213,24 @@ impl FileTreeState {
         fallback.to_string()
     }
 
-    pub fn visible_rows(&self) -> Vec<VisibleTreeRow> {
-        let mut out = Vec::new();
-        if self.root_path.is_empty() {
-            return out;
+    pub fn visible_rows_arc(&self) -> Arc<[VisibleTreeRow]> {
+        let key = self.cache_key();
+        if let Some((cached_key, ref arc)) = *self.cached_visible.borrow() {
+            if cached_key == key {
+                return arc.clone();
+            }
         }
-        self.collect_rows(&self.root_path, 0, &mut out);
-        out
+        let mut out = Vec::new();
+        if !self.root_path.is_empty() {
+            self.collect_rows(&self.root_path, 0, &mut out);
+        }
+        let arc: Arc<[VisibleTreeRow]> = Arc::from(out);
+        *self.cached_visible.borrow_mut() = Some((key, arc.clone()));
+        arc
+    }
+
+    pub fn visible_rows(&self) -> Vec<VisibleTreeRow> {
+        self.visible_rows_arc().to_vec()
     }
 
     fn collect_rows(&self, dir: &str, depth: usize, out: &mut Vec<VisibleTreeRow>) {
@@ -278,6 +328,7 @@ impl FileTreeState {
                 entries.retain(|e| e.name != name);
             }
         }
+        self.invalidate_cache();
     }
 }
 

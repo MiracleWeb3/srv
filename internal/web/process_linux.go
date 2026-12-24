@@ -95,15 +95,56 @@ func collectPTYProcessTree(rootPid int) map[int]procStat {
 	return targets
 }
 
+func collectFastDescendantPIDs(rootPid int) ([]int, bool) {
+	if rootPid <= 1 {
+		return nil, false
+	}
+	selfPid := os.Getpid()
+	pids := make([]int, 0, 8)
+	seen := map[int]bool{rootPid: true}
+	pids = append(pids, rootPid)
+	queue := []int{rootPid}
+
+	for len(queue) > 0 && len(pids) < 256 {
+		cur := queue[0]
+		queue = queue[1:]
+		taskDir := "/proc/" + strconv.Itoa(cur) + "/task"
+		tasks, err := os.ReadDir(taskDir)
+		if err != nil {
+			if cur == rootPid {
+				return nil, false
+			}
+			continue
+		}
+		for _, t := range tasks {
+			raw, err := os.ReadFile(taskDir + "/" + t.Name() + "/children")
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			for _, tok := range strings.Fields(string(raw)) {
+				ch, err := strconv.Atoi(tok)
+				if err != nil || ch <= 1 || ch == selfPid || seen[ch] {
+					continue
+				}
+				seen[ch] = true
+				pids = append(pids, ch)
+				queue = append(queue, ch)
+			}
+		}
+	}
+	return pids, true
+}
+
 func descendantPIDs(rootPid int) []int {
-	targets := collectPTYProcessTree(rootPid)
-	if len(targets) == 0 {
+	if rootPid <= 1 {
 		return nil
 	}
-	pids := make([]int, 0, len(targets)+1)
-	if rootPid > 1 {
-		pids = append(pids, rootPid)
+	if pids, ok := collectFastDescendantPIDs(rootPid); ok && len(pids) > 0 {
+		return pids
 	}
+	targets := collectPTYProcessTree(rootPid)
+	pids := make([]int, 0, len(targets)+1)
+	pids = append(pids, rootPid)
 	for pid := range targets {
 		pids = append(pids, pid)
 	}

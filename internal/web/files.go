@@ -14,10 +14,12 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -158,6 +160,8 @@ func (h *hub) handleFiles(w http.ResponseWriter, r *http.Request, parts []string
 		h.editFile(w, r, v)
 	case sub == "mkdir" && r.Method == http.MethodPost:
 		h.mkdirFile(w, r, v)
+	case sub == "manifest" && r.Method == http.MethodPost:
+		h.manifestFiles(w, r, v)
 	case sub == "rename" && r.Method == http.MethodPost:
 		h.renameFile(w, r, v)
 	default:
@@ -252,6 +256,75 @@ func (h *hub) downloadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	http.ServeContent(w, r, base, st.ModTime(), f)
 }
 
+type statHashEntry struct {
+	dev     uint64
+	ino     uint64
+	size    int64
+	modNano int64
+	shaHex  string
+}
+
+const serverHashShards = 32
+const serverHashMaxPerShard = 512 // 16,384 memoized file digests total
+
+type serverHashShard struct {
+	mu sync.RWMutex
+	m  map[string]statHashEntry
+}
+
+var serverFileHashCache [serverHashShards]serverHashShard
+
+func serverHashShardFor(p string) *serverHashShard {
+	var h uint32 = 2166136261
+	for i := 0; i < len(p); i++ {
+		h ^= uint32(p[i])
+		h *= 16777619
+	}
+	return &serverFileHashCache[h&(serverHashShards-1)]
+}
+
+func computeOrGetCachedFileSHA256(abs string, st os.FileInfo) (string, error) {
+	dev, ino := statIdentity(st)
+	sz := st.Size()
+	modNano := st.ModTime().UnixNano()
+	shard := serverHashShardFor(abs)
+
+	shard.mu.RLock()
+	if shard.m != nil {
+		if ent, ok := shard.m[abs]; ok && ent.dev == dev && ent.ino == ino && ent.size == sz && ent.modNano == modNano {
+			shard.mu.RUnlock()
+			return ent.shaHex, nil
+		}
+	}
+	shard.mu.RUnlock()
+
+	f, err := os.Open(abs)
+	if err != nil {
+		return "", err
+	}
+	hasher := sha256.New()
+	_, copyErr := io.Copy(hasher, f)
+	_ = f.Close()
+	if copyErr != nil {
+		return "", copyErr
+	}
+	shaHex := hex.EncodeToString(hasher.Sum(nil))
+
+	shard.mu.Lock()
+	if shard.m == nil || len(shard.m) >= serverHashMaxPerShard {
+		shard.m = make(map[string]statHashEntry, 64)
+	}
+	shard.m[abs] = statHashEntry{
+		dev:     dev,
+		ino:     ino,
+		size:    sz,
+		modNano: modNano,
+		shaHex:  shaHex,
+	}
+	shard.mu.Unlock()
+	return shaHex, nil
+}
+
 func (h *hub) hashFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	abs, _, err := h.resolveFilePath(r.URL.Query().Get("path"), v)
 	if err != nil {
@@ -267,14 +340,12 @@ func (h *hub) hashFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		http.Error(w, "path is a directory", http.StatusBadRequest)
 		return
 	}
-	f, err := os.Open(abs)
+	shaHex, err := computeOrGetCachedFileSHA256(abs, st)
 	if err != nil {
-		writePathError(w, err)
-		return
-	}
-	defer f.Close()
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, f); err != nil {
+		if os.IsNotExist(err) {
+			writePathError(w, err)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -283,7 +354,217 @@ func (h *hub) hashFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		"size":     st.Size(),
 		"mod_time": st.ModTime().Unix(),
 		"mode":     fmt.Sprintf("%04o", st.Mode().Perm()),
-		"sha256":   hex.EncodeToString(hasher.Sum(nil)),
+		"sha256":   shaHex,
+	})
+}
+
+type manifestFileEntry struct {
+	Rel     string `json:"rel"`
+	Size    int64  `json:"size"`
+	ModTime int64  `json:"mod_time"`
+	Mode    string `json:"mode"`
+	SHA256  string `json:"sha256,omitempty"`
+}
+
+func matchesManifestExclude(relPath, baseName string, excludes []string) bool {
+	if baseName == ".git" || strings.HasPrefix(baseName, ".srv-upload-") || strings.HasPrefix(baseName, ".srv-dl-") || strings.HasPrefix(baseName, ".srv-edit-") || strings.HasPrefix(baseName, ".srv-chunk-") {
+		return true
+	}
+	for _, pat := range excludes {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		if pat == baseName || pat == relPath {
+			return true
+		}
+		if ok, _ := path.Match(pat, baseName); ok {
+			return true
+		}
+		if ok, _ := path.Match(pat, relPath); ok {
+			return true
+		}
+		trimmed := strings.Trim(pat, "/")
+		if trimmed != "" && (relPath == trimmed || strings.HasPrefix(relPath, trimmed+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+func computeManifestDigest(entries []manifestFileEntry) string {
+	var acc [4]uint64
+	for _, e := range entries {
+		var h uint64 = 14695981039346656037
+		for i := 0; i < len(e.Rel); i++ {
+			h ^= uint64(e.Rel[i])
+			h *= 1099511628211
+		}
+		h ^= uint64(e.Size)
+		h *= 1099511628211
+		for i := 0; i < len(e.SHA256); i++ {
+			c := e.SHA256[i]
+			if c >= 'A' && c <= 'F' {
+				c += 'a' - 'A'
+			}
+			h ^= uint64(c)
+			h *= 1099511628211
+		}
+		// Order-independent commutative 256-bit mix across unique relative paths!
+		h ^= h >> 33
+		h *= 0xff51afd7ed558ccd
+		h ^= h >> 33
+		acc[0] += h
+		acc[1] ^= h
+		acc[2] += h * 0xc4ceb9fe1a85ec53
+		acc[3] ^= (h << 19) | (h >> 45)
+	}
+	return fmt.Sprintf("%016x%016x%016x%016x", acc[0], acc[1], acc[2], acc[3])
+}
+
+func (h *hub) manifestFiles(w http.ResponseWriter, r *http.Request, v viewer) {
+	var req struct {
+		Path        string   `json:"path"`
+		Excludes    []string `json:"excludes,omitempty"`
+		WithHashes  *bool    `json:"with_hashes,omitempty"`
+		KnownDigest string   `json:"known_digest,omitempty"`
+		KnownCount  int      `json:"known_count,omitempty"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	abs, home, err := h.resolveFilePath(req.Path, v)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			jsonOut(w, map[string]any{
+				"root":   abs,
+				"exists": false,
+				"files":  []manifestFileEntry{},
+			})
+			return
+		}
+		writePathError(w, err)
+		return
+	}
+	if !st.IsDir() {
+		http.Error(w, "path is not a directory", http.StatusBadRequest)
+		return
+	}
+
+	withHashes := true
+	if req.WithHashes != nil {
+		withHashes = *req.WithHashes
+	}
+
+	const maxManifestFiles = 50000
+	type candidate struct {
+		abs  string
+		rel  string
+		info os.FileInfo
+	}
+	prefixLen := len(abs)
+	if abs != "/" {
+		prefixLen++
+	}
+	cands := make([]candidate, 0, max(16, req.KnownCount))
+	hasExcludes := len(req.Excludes) > 0
+	walkErr := filepath.WalkDir(abs, func(p string, d os.DirEntry, wErr error) error {
+		if wErr != nil {
+			if p == abs {
+				return wErr
+			}
+			return nil
+		}
+		if p == abs {
+			return nil
+		}
+		name := d.Name()
+		if !hasExcludes {
+			if name == ".git" || strings.HasPrefix(name, ".srv-upload-") || strings.HasPrefix(name, ".srv-dl-") || strings.HasPrefix(name, ".srv-edit-") || strings.HasPrefix(name, ".srv-chunk-") {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+		if len(p) < prefixLen {
+			return nil
+		}
+		rel := filepath.ToSlash(p[prefixLen:])
+		if hasExcludes && matchesManifestExclude(rel, name, req.Excludes) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if v.policy != nil && !pathAllowed(home, p, v.policy.AllowedDirs) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		if len(cands) >= maxManifestFiles {
+			return errors.New("directory exceeds 50,000 files manifest limit")
+		}
+		cands = append(cands, candidate{abs: p, rel: rel, info: info})
+		return nil
+	})
+	if walkErr != nil {
+		writePathError(w, walkErr)
+		return
+	}
+
+	out := make([]manifestFileEntry, len(cands))
+	for i, c := range cands {
+		var shaHex string
+		if withHashes {
+			shaHex, _ = computeOrGetCachedFileSHA256(c.abs, c.info)
+		}
+		out[i] = manifestFileEntry{
+			Rel:    c.rel,
+			Size:   c.info.Size(),
+			SHA256: shaHex,
+		}
+		if req.KnownDigest == "" {
+			out[i].ModTime = c.info.ModTime().Unix()
+			out[i].Mode = fmt.Sprintf("%04o", c.info.Mode().Perm())
+		}
+	}
+
+	if withHashes && req.KnownDigest != "" && len(out) == req.KnownCount {
+		digest := computeManifestDigest(out)
+		if digest == req.KnownDigest {
+			jsonOut(w, map[string]any{
+				"root":    abs,
+				"exists":  true,
+				"matched": true,
+				"digest":  digest,
+				"count":   len(out),
+			})
+			return
+		}
+		for i, c := range cands {
+			out[i].ModTime = c.info.ModTime().Unix()
+			out[i].Mode = fmt.Sprintf("%04o", c.info.Mode().Perm())
+		}
+	}
+
+	jsonOut(w, map[string]any{
+		"root":   abs,
+		"exists": true,
+		"files":  out,
 	})
 }
 

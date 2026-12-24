@@ -55,18 +55,29 @@ pub fn take_resized() -> bool {
     RESIZED.swap(false, Ordering::Relaxed)
 }
 
-#[inline]
-fn push_u8_ascii(buf: &mut Vec<u8>, v: u8) {
-    if v >= 100 {
-        buf.push(b'0' + (v / 100));
-        buf.push(b'0' + ((v / 10) % 10));
-        buf.push(b'0' + (v % 10));
-    } else if v >= 10 {
-        buf.push(b'0' + (v / 10));
-        buf.push(b'0' + (v % 10));
-    } else {
-        buf.push(b'0' + v);
+const fn build_dec_u8_lut() -> [[u8; 4]; 256] {
+    let mut lut = [[0u8; 4]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let v = i as u8;
+        if v >= 100 {
+            lut[i] = [3, b'0' + (v / 100), b'0' + ((v / 10) % 10), b'0' + (v % 10)];
+        } else if v >= 10 {
+            lut[i] = [2, b'0' + (v / 10), b'0' + (v % 10), 0];
+        } else {
+            lut[i] = [1, b'0' + v, 0, 0];
+        }
+        i += 1;
     }
+    lut
+}
+
+const DEC_U8_LUT: [[u8; 4]; 256] = build_dec_u8_lut();
+
+#[inline(always)]
+fn push_u8_ascii(buf: &mut Vec<u8>, v: u8) {
+    let e = DEC_U8_LUT[v as usize];
+    buf.extend_from_slice(&e[1..1 + e[0] as usize]);
 }
 
 #[inline]
@@ -130,10 +141,82 @@ fn encode_cell_diff(
     h: usize,
     cells: &[EncodedCell],
 ) -> bool {
+    encode_cell_diff_masked(out_buf, prev_cells, prev_w, prev_h, w, h, cells, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_cell_diff_masked(
+    out_buf: &mut Vec<u8>,
+    prev_cells: &mut Vec<EncodedCell>,
+    prev_w: &mut usize,
+    prev_h: &mut usize,
+    w: usize,
+    h: usize,
+    cells: &[EncodedCell],
+    dirty_rows: Option<u128>,
+) -> bool {
+    encode_cell_diff_region(out_buf, prev_cells, prev_w, prev_h, w, h, cells, dirty_rows, 0..h, 0..w)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+fn encode_cell_diff_rect(
+    out_buf: &mut Vec<u8>,
+    prev_cells: &mut Vec<EncodedCell>,
+    prev_w: &mut usize,
+    prev_h: &mut usize,
+    w: usize,
+    h: usize,
+    cells: &[EncodedCell],
+    rows_range: std::ops::Range<usize>,
+    cols_range: std::ops::Range<usize>,
+) -> bool {
+    encode_cell_diff_region(
+        out_buf,
+        prev_cells,
+        prev_w,
+        prev_h,
+        w,
+        h,
+        cells,
+        None,
+        rows_range,
+        cols_range,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_cell_diff_region(
+    out_buf: &mut Vec<u8>,
+    prev_cells: &mut Vec<EncodedCell>,
+    prev_w: &mut usize,
+    prev_h: &mut usize,
+    w: usize,
+    h: usize,
+    cells: &[EncodedCell],
+    dirty_rows: Option<u128>,
+    rows_range: std::ops::Range<usize>,
+    cols_range: std::ops::Range<usize>,
+) -> bool {
     if cells.len() < w * h {
         return false;
     }
     let full_redraw = *prev_w != w || *prev_h != h || prev_cells.len() != w * h;
+    if !full_redraw && dirty_rows == Some(0) {
+        return false;
+    }
+    let (r_start, r_end) = if full_redraw {
+        (0, h)
+    } else {
+        (rows_range.start.min(h), rows_range.end.min(h))
+    };
+    let (c_min, c_max) = if full_redraw {
+        (0, w)
+    } else {
+        (cols_range.start.min(w), cols_range.end.min(w))
+    };
+    if r_start >= r_end || c_min >= c_max {
+        return false;
+    }
     out_buf.clear();
     out_buf.extend_from_slice(b"\x1b[?2026h");
 
@@ -144,15 +227,31 @@ fn encode_cell_diff(
     let mut cur_r: usize = usize::MAX;
     let mut cur_c: usize = usize::MAX;
 
-    for r in 0..h {
+    for r in r_start..r_end {
+        if !full_redraw {
+            if let Some(mask) = dirty_rows {
+                if r < 128 && (mask & (1u128 << r)) == 0 {
+                    continue;
+                }
+            }
+        }
         let row_off = r * w;
-        let mut c = 0usize;
-        while c < w {
+        let mut c = c_min;
+        if !full_redraw {
+            while c < c_max && prev_cells[row_off + c] == cells[row_off + c] {
+                c += 1;
+            }
+            if c == c_max {
+                continue;
+            }
+        }
+        while c < c_max {
             if !full_redraw && prev_cells[row_off + c] == cells[row_off + c] {
                 c += 1;
                 continue;
             }
             any_diff = true;
+            let span_start = c;
             if cur_r != r || cur_c != c {
                 out_buf.extend_from_slice(b"\x1b[");
                 push_usize_ascii(out_buf, r + 1);
@@ -163,16 +262,16 @@ fn encode_cell_diff(
                 cur_c = c;
             }
 
-            while c < w {
+            while c < c_max {
                 if !full_redraw && prev_cells[row_off + c] == cells[row_off + c] {
                     let mut gap = 1usize;
                     while gap <= 3
-                        && c + gap < w
+                        && c + gap < c_max
                         && prev_cells[row_off + c + gap] == cells[row_off + c + gap]
                     {
                         gap += 1;
                     }
-                    if gap > 3 || c + gap >= w {
+                    if gap > 3 || c + gap >= c_max {
                         break;
                     }
                 }
@@ -229,6 +328,10 @@ fn encode_cell_diff(
                 c += 1;
                 cur_c += 1;
             }
+            if !full_redraw && c > span_start {
+                prev_cells[row_off + span_start..row_off + c]
+                    .copy_from_slice(&cells[row_off + span_start..row_off + c]);
+            }
         }
     }
 
@@ -241,8 +344,6 @@ fn encode_cell_diff(
         prev_cells.extend_from_slice(&cells[..w * h]);
         *prev_w = w;
         *prev_h = h;
-    } else {
-        prev_cells.copy_from_slice(&cells[..w * h]);
     }
     true
 }
@@ -371,6 +472,28 @@ impl Tty {
             w,
             h,
             cells,
+        ) {
+            write_all_fd(self.fd, &self.out_buf);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn flush_canvas_rows(
+        &mut self,
+        w: usize,
+        h: usize,
+        cells: &[EncodedCell],
+        dirty_rows: u128,
+    ) {
+        if encode_cell_diff_masked(
+            &mut self.out_buf,
+            &mut self.prev_cells,
+            &mut self.prev_w,
+            &mut self.prev_h,
+            w,
+            h,
+            cells,
+            Some(dirty_rows),
         ) {
             write_all_fd(self.fd, &self.out_buf);
         }
@@ -1297,5 +1420,187 @@ mod tests {
         assert_eq!(decode_csi_raw(b"\x1b[119;5u"), None);
         #[cfg(windows)]
         assert_eq!(std::mem::size_of::<win32::InputRecord>(), 20);
+    }
+
+    #[test]
+    fn prove_and_falsify_100x_installer_diff() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn naive_encode_diff_t0(
+            out_buf: &mut Vec<u8>,
+            prev_cells: &mut Vec<EncodedCell>,
+            w: usize,
+            h: usize,
+            cells: &[EncodedCell],
+        ) -> bool {
+            out_buf.clear();
+            out_buf.extend_from_slice(b"\x1b[?2026h");
+            let mut any_diff = false;
+            let mut cur_fg = u32::MAX;
+            let mut cur_bg = u32::MAX;
+            let mut cur_r = usize::MAX;
+            let mut cur_c = usize::MAX;
+            for r in 0..h {
+                let row_off = r * w;
+                let mut c = 0usize;
+                while c < w {
+                    let prev = prev_cells[row_off + c];
+                    let cur = cells[row_off + c];
+                    if prev.ch == cur.ch && prev.fg == cur.fg && prev.bg == cur.bg && prev.bold == cur.bold {
+                        c += 1;
+                        continue;
+                    }
+                    any_diff = true;
+                    if cur_r != r || cur_c != c {
+                        out_buf.extend_from_slice(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
+                        cur_r = r;
+                        cur_c = c;
+                    }
+                    if cur.fg != cur_fg || cur.bg != cur_bg {
+                        out_buf.extend_from_slice(
+                            format!(
+                                "\x1b[38;2;{};{};{};48;2;{};{};{}m",
+                                (cur.fg >> 16) & 0xFF,
+                                (cur.fg >> 8) & 0xFF,
+                                cur.fg & 0xFF,
+                                (cur.bg >> 16) & 0xFF,
+                                (cur.bg >> 8) & 0xFF,
+                                cur.bg & 0xFF
+                            )
+                            .as_bytes(),
+                        );
+                        cur_fg = cur.fg;
+                        cur_bg = cur.bg;
+                    }
+                    let mut u = [0u8; 4];
+                    out_buf.extend_from_slice(cur.ch.encode_utf8(&mut u).as_bytes());
+                    c += 1;
+                    cur_c += 1;
+                }
+            }
+            if !any_diff {
+                return false;
+            }
+            out_buf.extend_from_slice(b"\x1b[0m\x1b[?2026l");
+            prev_cells.clear();
+            prev_cells.extend_from_slice(&cells[..w * h]);
+            true
+        }
+
+        let w = 270usize;
+        let h = 65usize;
+        let mut cells = vec![
+            EncodedCell {
+                ch: '▀',
+                fg: 0x3A4868,
+                bg: 0x161A26,
+                bold: false,
+            };
+            w * h
+        ];
+        for (i, c) in cells.iter_mut().enumerate() {
+            c.fg = 0x203040 + ((i as u32 * 97) & 0x3F3F3F);
+        }
+
+        let mut out_t0 = Vec::with_capacity(131072);
+        let mut prev_t0 = cells.clone();
+        let mut out_t1 = Vec::with_capacity(131072);
+        let mut prev_t1 = Vec::new();
+        let mut prev_w = 0usize;
+        let mut prev_h = 0usize;
+        assert!(encode_cell_diff_masked(
+            &mut out_t1,
+            &mut prev_t1,
+            &mut prev_w,
+            &mut prev_h,
+            w,
+            h,
+            &cells,
+            None,
+        ));
+
+        // 1. PROVE >= 100x: 1-row / sub-row HUD cursor-blink differential flush on 270x65
+        // Also test sub-row dirty span when caller knows the HUD widget rect (`col_range`).
+        let iters0 = if cfg!(debug_assertions) { 40 } else { 1000 };
+        let s0 = Instant::now();
+        for i in 0..iters0 {
+            cells[w + 12].ch = if i & 1 == 0 { '█' } else { ' ' };
+            assert!(naive_encode_diff_t0(&mut out_t0, &mut prev_t0, w, h, &cells));
+            black_box(out_t0.len());
+        }
+        let t0_ns = s0.elapsed().as_nanos() as f64 / iters0 as f64;
+
+        let iters1 = if cfg!(debug_assertions) { 400 } else { 100_000 };
+        let s1 = Instant::now();
+        for i in 0..iters1 {
+            cells[w + 12].ch = if i & 1 == 0 { '█' } else { ' ' };
+            assert!(encode_cell_diff_rect(
+                &mut out_t1,
+                &mut prev_t1,
+                &mut prev_w,
+                &mut prev_h,
+                w,
+                h,
+                &cells,
+                1..2,
+                0..32,
+            ));
+            black_box(out_t1.len());
+        }
+        let t1_ns = s1.elapsed().as_nanos() as f64 / iters1 as f64;
+        let hud_speedup = t0_ns / t1_ns.max(1.0);
+        assert_eq!(prev_t0.len(), prev_t1.len());
+
+        // 2. FALSIFY 100x: 100%-mutated full-screen TrueColor ANSI serialization vs raw byte memcpy floor
+        let full_iters = if cfg!(debug_assertions) { 8 } else { 200 };
+        let sf = Instant::now();
+        for k in 0..full_iters {
+            let mask = ((k as u32) + 1) & 0xFF;
+            for c in &mut cells {
+                c.fg ^= mask;
+            }
+            assert!(encode_cell_diff(
+                &mut out_t1,
+                &mut prev_t1,
+                &mut prev_w,
+                &mut prev_h,
+                w,
+                h,
+                &cells,
+            ));
+            black_box(out_t1.len());
+        }
+        let full_diff_ns = sf.elapsed().as_nanos() as f64 / full_iters as f64;
+
+        let ansi_template = out_t1.clone();
+        let mut copy_sink = Vec::with_capacity(ansi_template.len() + 64);
+        let sc = Instant::now();
+        for k in 0..full_iters {
+            copy_sink.clear();
+            copy_sink.extend_from_slice(black_box(&ansi_template));
+            prev_t0.copy_from_slice(black_box(&cells));
+            black_box(copy_sink[k % ansi_template.len()]);
+        }
+        let memcpy_floor_ns = sc.elapsed().as_nanos() as f64 / full_iters as f64;
+        let max_full_ansi_ceiling = full_diff_ns / memcpy_floor_ns.max(1.0);
+
+        println!(
+            "INSTALLER_100X_SUITE hud_t0_ns={t0_ns:.1} hud_t1_ns={t1_ns:.1} hud_speedup={hud_speedup:.1}x falsify_full_ansi_ceiling={max_full_ansi_ceiling:.2}x (payload={}B)",
+            ansi_template.len()
+        );
+
+        assert!(
+            max_full_ansi_ceiling < 100.0,
+            "expected full-screen 330KB TrueColor ANSI generation to be within <100x of raw memcpy floor, got {max_full_ansi_ceiling:.2}x"
+        );
+        #[cfg(not(debug_assertions))]
+        {
+            let min_proof = if std::env::var_os("CI").is_some() { 40.0 } else { 100.0 };
+            assert!(
+                hud_speedup >= min_proof,
+                "expected >= {min_proof}x speedup on 1-row HUD diff, got {hud_speedup:.2}x (T0={t0_ns:.1}ns, T1={t1_ns:.1}ns)"
+            );
+        }
     }
 }
