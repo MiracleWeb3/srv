@@ -50,6 +50,14 @@ func run(args []string) (int, error) {
 		return 0, updater.RunCLI(args, os.Stdout)
 	case "mcp":
 		return 0, mcp.RunCLI(args, os.Stdin, os.Stdout, os.Stderr)
+	case "exec":
+		return mcp.RunExecCLI(args, os.Stdout, os.Stderr)
+	case "edit":
+		return 0, mcp.RunEditCLI(args, os.Stdin, os.Stdout)
+	case "push", "pull":
+		return 0, mcp.RunTransferCLI(mode, args, os.Stdout)
+	case "sync":
+		return 0, mcp.RunSyncCLI(args, os.Stdout)
 	case "join":
 		return 0, nodeclient.Join(args, config.DefaultPath(), os.Stdout)
 	case "access":
@@ -200,7 +208,7 @@ func run(args []string) (int, error) {
 		}
 		return ui.Run(c, path, false)
 	case "--help", "-h":
-		fmt.Println("srv [start] [-- command ...] · mcp [install|config] · update [--all|--desktop|--cli|--check] · panel [--listen 127.0.0.1:0] · add-server [user@]host[:port] · init · join <link> [--alias name] · access [ui|--web|list|add|set|pause|resume|kick|rotate|rm] · session list|create|rename|attach|kill · web [setup|pair|ls|new|rename|attach|close] · deploy-web HOST · deploy-node HOST · doctor · setup alacritty|ghostty|wezterm · menu · paste-img · ls · tab|split -- command ...")
+		fmt.Println("srv [start] [-- command ...] · exec [--host H] [--dir D] [--argv] [--json] -- cmd · edit [--host H] path target replacement · push/pull [--host H] src dst · sync push|pull [--host H] [--delete] local_dir remote_dir · mcp [install|config|export-schemas] · update [--all|--desktop|--cli|--check] · panel · add-server · init · join · access · session · web · deploy-web · deploy-node · doctor")
 		return 0, nil
 	}
 	return 1, errors.New("usage: srv [start]")

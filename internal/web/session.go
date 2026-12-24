@@ -32,28 +32,28 @@ type session struct {
 	strictDir      bool
 	isolatedAgents []string
 	mu             sync.Mutex
-	inputMu    sync.Mutex
-	info       Info
-	file       *os.File
-	cmd        *exec.Cmd
-	vt         *vt.Emulator
-	transcript *vt.Emulator
-	lines      [historyLines]string
-	count      uint64
-	ioSeq      uint64
-	changed    chan struct{}
-	done       chan struct{}
-	procMu     sync.Mutex
-	finished   bool
-	killGroup  func()
-	waited     chan error
-	receipts   map[string][32]byte
-	mouse      map[int]bool
-	bracket    bool
-	keyboard   int
-	stack      []int
-	clipSeq    uint64
-	clipText   string
+	inputMu        sync.Mutex
+	info           Info
+	file           *os.File
+	cmd            *exec.Cmd
+	vt             *vt.Emulator
+	transcript     *vt.Emulator
+	lines          [historyLines]string
+	count          uint64
+	ioSeq          uint64
+	changed        chan struct{}
+	done           chan struct{}
+	procMu         sync.Mutex
+	finished       bool
+	killGroup      func()
+	waited         chan error
+	receipts       map[string][32]byte
+	mouse          map[int]bool
+	bracket        bool
+	keyboard       int
+	stack          []int
+	clipSeq        uint64
+	clipText       string
 }
 
 func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
@@ -96,8 +96,6 @@ func spawnWithID(l Launch, cmd *exec.Cmd, id string) (*session, error) {
 		return false
 	})
 	s.registerOSC52()
-	// The display follows alternate-screen semantics. A second VT records lines
-	// that scroll off either screen, even while a full-screen agent is active.
 	s.transcript = vt.NewEmulator(l.Cols, l.Rows)
 	s.transcript.SetScrollbackSize(historyLines)
 	inAlternate := false
@@ -114,8 +112,6 @@ func spawnWithID(l Launch, cmd *exec.Cmd, id string) (*session, error) {
 			return true
 		})
 	}
-	// Full-screen TUIs erase and redraw the same menu repeatedly. Preserve
-	// real scrollback, but do not append the old screen for every ED 2.
 	s.transcript.RegisterCsiHandler('J', func(params ansi.Params) bool {
 		mode, _, _ := params.Param(0, 0)
 		if !inAlternate || mode != 2 {
@@ -232,8 +228,6 @@ func (s *session) read() {
 }
 func (s *session) status() Info { s.mu.Lock(); defer s.mu.Unlock(); return s.info }
 func (s *session) terminate() {
-	// Snapshot and kill descendants + PGIDs BEFORE killing the leader so setsid/sub-pgid
-	// agents (e.g. agy + MCP children) are never orphaned to PID 1 before cleanup.
 	s.procMu.Lock()
 	if !s.finished {
 		killPTYJobs(s.cmd.Process.Pid)
@@ -247,7 +241,6 @@ func (s *session) terminate() {
 	select {
 	case <-s.done:
 	case <-time.After(600 * time.Millisecond):
-		// Unblock read() if a leaked external fd is still holding the PTY slave open.
 		_ = s.file.SetReadDeadline(time.Now())
 		<-s.done
 	}
@@ -330,6 +323,11 @@ func (s *session) writeOnce(in input, key string) error {
 	switch in.Type {
 	case "raw":
 		data = in.Text
+	case "fast_cmd":
+		if in.Text == "" || strings.ContainsAny(in.Text, "\x1b\x00") {
+			return errors.New("invalid text")
+		}
+		data = strings.TrimRight(strings.ReplaceAll(in.Text, "\r\n", "\n"), "\r\n") + "\n"
 	case "key":
 		var ok bool
 		data, ok = quickKeys[in.Text]
@@ -348,7 +346,6 @@ func (s *session) writeOnce(in input, key string) error {
 		return e
 	}
 	if in.Type == "prompt" {
-		// Complete an accepted submission even if the phone goes offline during paste.
 		select {
 		case <-s.done:
 			return io.EOF
@@ -428,8 +425,6 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 		first = true
 	}
 	if client != nil {
-		// Emit disables before enables: xterm/VT100 DECRST on 1002/1003 resets active
-		// mouse tracking to NONE even if 1000 was just enabled earlier in the frame.
 		for _, m := range []int{1000, 1002, 1003, 1006, 2004} {
 			if !(s.mouse[m] || m == 2004 && s.bracket) {
 				fmt.Fprintf(&b, "\x1b[?%dl", m)
@@ -478,8 +473,6 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 		}
 		b.WriteString(strings.Repeat("\x1b[2K\r\n", f.Rows-1))
 	}
-	// Repaint in place. ED2 on every frame would duplicate visible lines in
-	// the scrollback of desktop emulators that save the screen on erase.
 	lines := strings.Split(s.vt.Render(), "\n")
 	if client != nil && client.desktop && alt && !repaint && len(client.lines) == len(lines) {
 		writeAltScreenDiff(&b, client.lines, lines)
@@ -509,9 +502,6 @@ func (s *session) screenFrame(from uint64, first bool, client *streamScreen) (fr
 	return f, s.count, s.changed
 }
 
-// writeAltScreenDiff emits a DECSTBM scroll shift (SU/SD) when a contiguous
-// band of alternate-screen rows shifted vertically, then patches only the rows
-// that still differ.
 func writeAltScreenDiff(b *strings.Builder, prev, curr []string) {
 	top, bot := 0, len(curr)-1
 	for top <= bot && prev[top] == curr[top] {
@@ -561,7 +551,6 @@ func writeAltScreenDiff(b *strings.Builder, prev, curr []string) {
 		}
 		return
 	}
-	// Reset SGR before scrolling so exposed blank rows use default background.
 	if bestShift > 0 {
 		fmt.Fprintf(b, "\x1b[0m\x1b[%d;%dr\x1b[%dS\x1b[r", top+1, bot+1, bestShift)
 	} else {

@@ -15,8 +15,13 @@ import (
 const (
 	defaultProtocolVersion = "2024-11-05"
 	serverName             = "srv-mcp"
-	serverVersion          = "1.0.0"
+	serverVersion          = "2.0.0"
 )
+
+// MCPInstructions returns the built-in system instructions advertised during MCP initialize.
+func MCPInstructions() string {
+	return "SRV Swiss-Army-Knife MCP: use srv_exec for fast zero-idle (<1ms server) command or parallel batch execution (use argv for direct execve without shell overhead). Use srv_edit for atomic multi-hunk search-and-replace edits on remote files. Use srv_transfer (binary upload/download with SHA-256 zero-copy skip) and srv_sync (12-way parallel HTTP/2 directory push/pull delta sync) instead of external ssh/scp/rsync. Use srv_files for list/read (supports start_line/end_line and offset/limit)/write/stat/mkdir/delete/rename. Use srv_hosts, srv_sessions, srv_new_session, srv_session_ctl (close/restart/rename/resize/share), srv_ask (supports done_marker for 0ms wait), srv_read, and srv_send for live interactive SRV Desktop sessions."
+}
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -53,8 +58,8 @@ type toolCallResult struct {
 	IsError bool          `json:"isError,omitempty"`
 }
 
-// Server exposes SRV servers, live agent sessions, and remote files over
-// newline-delimited JSON-RPC 2.0 (Model Context Protocol stdio transport).
+// Server exposes SRV servers, fast execution, binary sync, surgical edits, and live agent sessions
+// over newline-delimited JSON-RPC 2.0 (Model Context Protocol stdio transport).
 type Server struct {
 	cfgPath     string
 	defaultHost string
@@ -100,7 +105,7 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 	if out == nil {
 		out = os.Stdout
 	}
-	reader := bufio.NewReaderSize(in, 64*1024)
+	reader := bufio.NewReaderSize(in, 256*1024)
 	for {
 		select {
 		case <-ctx.Done():
@@ -162,7 +167,6 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) *rpcResponse {
 		}
 	}
 
-	// Notifications have no id and expect no reply.
 	if !hasRPCID(req.ID) {
 		return nil
 	}
@@ -191,7 +195,7 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) *rpcResponse {
 					"name":    serverName,
 					"version": serverVersion,
 				},
-				"instructions": "Use srv_hosts or srv_sessions to discover remote SRV servers and active agent sessions (agy, claude, codex, shell). Use srv_ask to send a prompt to a live session and wait for its clean reply (pass session=\"active\" to target the currently active or latest agent session). If status is waiting_approval, either confirm with the user or use srv_send with key=\"y\" / \"Enter\" / \"Esc\". Use srv_read to inspect history/output and srv_files to browse or edit remote files.",
+				"instructions": MCPInstructions(),
 			},
 		}
 

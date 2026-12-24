@@ -28,7 +28,7 @@ const (
 	defaultAskTimeout   = 120
 	maxAskTimeout       = 600
 	defaultAskIdleMs    = 2200
-	minAskIdleMs        = 300
+	minAskIdleMs        = 15
 	maxAskIdleMs        = 15000
 	defaultMaxHops      = 3
 	hardMaxHops         = 10
@@ -69,6 +69,7 @@ type AskRequest struct {
 	Wait           *bool  `json:"wait,omitempty"`
 	TimeoutSec     int    `json:"timeout_sec,omitempty"`
 	IdleMs         int    `json:"idle_ms,omitempty"`
+	DoneMarker     string `json:"done_marker,omitempty"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 	MaxHops        int    `json:"max_hops,omitempty"`
 	Hop            int    `json:"hop,omitempty"`
@@ -214,7 +215,6 @@ func findAgyConversationFromPIDs(pids []int) (appDir, convID string, ok bool) {
 			if !strings.HasSuffix(target, ".lock") {
 				continue
 			}
-			// Expected: <appDataDir>/presence/<convID>.lock
 			dir := filepath.Dir(target)
 			if filepath.Base(dir) != "presence" {
 				continue
@@ -562,8 +562,6 @@ func diffTerminalLines(before, after []string, prompt string) string {
 	if len(after) == 0 {
 		return ""
 	}
-	// Find the longest suffix of `before` that appears in `after` so scrolling
-	// or redrawing doesn't repeat old lines.
 	start := 0
 	if len(before) > 0 {
 		anchor := before
@@ -597,7 +595,6 @@ func diffTerminalLines(before, after []string, prompt string) string {
 		tailN := min(len(after), 40)
 		diff = after[len(after)-tailN:]
 	}
-	// Strip leading echo of the prompt if present on the very first new line.
 	firstPromptLine := strings.TrimSpace(strings.Split(strings.ReplaceAll(prompt, "\r\n", "\n"), "\n")[0])
 	if firstPromptLine != "" && len(diff) > 1 {
 		if strings.TrimSpace(diff[0]) == firstPromptLine || strings.HasSuffix(strings.TrimSpace(diff[0]), firstPromptLine) {
@@ -605,6 +602,30 @@ func diffTerminalLines(before, after []string, prompt string) string {
 		}
 	}
 	return strings.TrimSpace(strings.Join(diff, "\n"))
+}
+
+func matchDoneMarkerInDiff(diffText, marker, prompt string) (cleaned string, matched bool) {
+	if marker == "" || diffText == "" {
+		return "", false
+	}
+	lines := strings.Split(diffText, "\n")
+	var kept []string
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		// Ignore echoed prompt line containing the marker literal inside printf/echo quotes.
+		if strings.Contains(prompt, marker) && (strings.Contains(trimmed, "printf") || strings.Contains(trimmed, "echo ")) && strings.Contains(trimmed, marker) {
+			continue
+		}
+		if idx := strings.Index(ln, marker); idx >= 0 {
+			prefix := strings.TrimRight(ln[:idx], " \t")
+			if prefix != "" {
+				kept = append(kept, prefix)
+			}
+			return strings.TrimSpace(strings.Join(kept, "\n")), true
+		}
+		kept = append(kept, ln)
+	}
+	return "", false
 }
 
 func parseIntQuery(r *http.Request, key string, fallback int) int {
@@ -719,6 +740,7 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 	if idleMs > maxAskIdleMs {
 		idleMs = maxAskIdleMs
 	}
+	doneMarker := strings.TrimSpace(req.DoneMarker)
 
 	if wait {
 		rc := http.NewResponseController(w)
@@ -748,7 +770,11 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 	if idempKey == "" {
 		idempKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
-	if err := sess.writeOnce(input{Type: "prompt", Text: req.Prompt}, idempKey); err != nil {
+	inputMode := "prompt"
+	if (baseInfo.Shell || strings.EqualFold(baseInfo.Agent, "shell")) && doneMarker != "" && idempKey == "" {
+		inputMode = "fast_cmd"
+	}
+	if err := sess.writeOnce(input{Type: inputMode, Text: req.Prompt}, idempKey); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -776,7 +802,7 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 
 	deadline := time.NewTimer(time.Duration(timeoutSec) * time.Second)
 	defer deadline.Stop()
-	poll := time.NewTicker(250 * time.Millisecond)
+	poll := time.NewTicker(40 * time.Millisecond)
 	defer poll.Stop()
 
 	idleDur := time.Duration(idleMs) * time.Millisecond
@@ -810,6 +836,22 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 			return
 		}
 
+		// Zero-idle sentinel fast path: return immediately when DoneMarker is emitted.
+		if sawActivity && doneMarker != "" {
+			afterLines, _, _ := sess.cleanLines(maxOutputLines)
+			diff := diffTerminalLines(baseLines, afterLines, req.Prompt)
+			if cleaned, ok := matchDoneMarkerInDiff(diff, doneMarker, req.Prompt); ok {
+				resp.Status = "completed"
+				resp.Source = "terminal_marker"
+				resp.Reply = cleaned
+				resp.Busy = false
+				resp.ElapsedMs = time.Since(startedAt).Milliseconds()
+				resp.Tail = tailSlice(afterLines, 24)
+				jsonOut(w, resp)
+				return
+			}
+		}
+
 		// After initial paste/echo settles, surface interactive approval prompts immediately.
 		if time.Since(sentAt) >= 400*time.Millisecond && curInfo.Waiting {
 			afterLines, _, _ := sess.cleanLines(100)
@@ -835,7 +877,6 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 				neededQuiet = 700 * time.Millisecond
 			}
 			if hasNewReply && !snap.busy && quietFor >= neededQuiet {
-				// Re-check once after settle to ensure no new tool call started in the gap.
 				if snap2, ok2 := sess.resolveTranscript(); ok2 && !snap2.busy && strings.TrimSpace(snap2.lastReply) != "" {
 					afterLines, _, _ := sess.cleanLines(60)
 					resp.Status = "completed"
@@ -850,7 +891,6 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 				}
 			}
 		} else if sawActivity && quietFor >= idleDur {
-			// Pure terminal / non-transcript agent fallback (shell, codex, opencode, etc.).
 			afterLines, _, _ := sess.cleanLines(maxOutputLines)
 			resp.Status = "completed"
 			resp.Source = "terminal"
@@ -866,7 +906,6 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 		case <-r.Context().Done():
 			return
 		case <-sess.done:
-			// Loop once more to return exited state cleanly.
 		case <-deadline.C:
 			afterLines, _, _ := sess.cleanLines(maxOutputLines)
 			resp.Status = "timeout"

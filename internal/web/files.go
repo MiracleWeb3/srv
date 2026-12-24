@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -30,6 +31,8 @@ const (
 	maxChunkBytes          = 16 << 20  // 16 MiB per chunk
 	defaultUploadChunkSize = 2 << 20   // 2 MiB
 	maxFilePreviewBytes    = 512 << 10 // 512 KiB
+	maxRangedPreviewBytes  = 2 << 20   // 2 MiB ranged read window
+	maxLineSliceFileBytes  = 16 << 20  // 16 MiB line-ranged read / surgical edit ceiling
 	maxFileWriteBytes      = 2 << 20   // 2 MiB
 )
 
@@ -56,6 +59,25 @@ type fileListing struct {
 	Path    string      `json:"path"`
 	Parent  string      `json:"parent"`
 	Entries []fileEntry `json:"entries"`
+}
+
+func parseOptionalPermMode(raw string, existingDst string, fallback os.FileMode) os.FileMode {
+	s := strings.TrimSpace(raw)
+	if s != "" {
+		s = strings.TrimPrefix(strings.TrimPrefix(s, "0o"), "0O")
+		if v, err := strconv.ParseUint(s, 8, 32); err == nil && v > 0 {
+			perm := os.FileMode(v) & 0o777
+			if perm != 0 {
+				return perm
+			}
+		}
+	}
+	if existingDst != "" {
+		if st, err := os.Stat(existingDst); err == nil && !st.IsDir() {
+			return st.Mode().Perm()
+		}
+	}
+	return fallback
 }
 
 func (h *hub) resolveFilePath(rawPath string, v viewer) (abs string, home string, err error) {
@@ -132,6 +154,8 @@ func (h *hub) handleFiles(w http.ResponseWriter, r *http.Request, parts []string
 		h.issueP2PTicket(w, r, v)
 	case sub == "write" && r.Method == http.MethodPost:
 		h.writeFile(w, r, v)
+	case sub == "edit" && r.Method == http.MethodPost:
+		h.editFile(w, r, v)
 	case sub == "mkdir" && r.Method == http.MethodPost:
 		h.mkdirFile(w, r, v)
 	case sub == "rename" && r.Method == http.MethodPost:
@@ -224,6 +248,7 @@ func (h *hub) downloadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("X-Srv-File-Size", strconv.FormatInt(st.Size(), 10))
 	w.Header().Set("X-Srv-Mod-Time", strconv.FormatInt(st.ModTime().Unix(), 10))
+	w.Header().Set("X-Srv-File-Mode", fmt.Sprintf("%04o", st.Mode().Perm()))
 	http.ServeContent(w, r, base, st.ModTime(), f)
 }
 
@@ -257,6 +282,7 @@ func (h *hub) hashFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		"path":     abs,
 		"size":     st.Size(),
 		"mod_time": st.ModTime().Unix(),
+		"mode":     fmt.Sprintf("%04o", st.Mode().Perm()),
 		"sha256":   hex.EncodeToString(hasher.Sum(nil)),
 	})
 }
@@ -412,6 +438,7 @@ func (h *hub) uploadCommit(w http.ResponseWriter, r *http.Request, v viewer) {
 	var req struct {
 		ID     string `json:"id"`
 		SHA256 string `json:"sha256,omitempty"`
+		Mode   string `json:"mode,omitempty"`
 	}
 	if !decode(w, r, &req) {
 		return
@@ -442,7 +469,8 @@ func (h *hub) uploadCommit(w http.ResponseWriter, r *http.Request, v viewer) {
 			return
 		}
 	}
-	if err := os.Chmod(u.tmpPath, 0o644); err != nil {
+	perm := parseOptionalPermMode(req.Mode, u.dst, 0o644)
+	if err := os.Chmod(u.tmpPath, perm); err != nil {
 		_ = os.Remove(u.tmpPath)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -557,7 +585,8 @@ func (h *hub) issueP2PTicket(w http.ResponseWriter, r *http.Request, v viewer) {
 }
 
 func (h *hub) previewFile(w http.ResponseWriter, r *http.Request, v viewer) {
-	abs, _, err := h.resolveFilePath(r.URL.Query().Get("path"), v)
+	q := r.URL.Query()
+	abs, _, err := h.resolveFilePath(q.Get("path"), v)
 	if err != nil {
 		writePathError(w, err)
 		return
@@ -571,12 +600,127 @@ func (h *hub) previewFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		http.Error(w, "path is a directory", http.StatusBadRequest)
 		return
 	}
+
+	startLine, _ := strconv.Atoi(strings.TrimSpace(q.Get("start_line")))
+	endLine, _ := strconv.Atoi(strings.TrimSpace(q.Get("end_line")))
+	hasOffset := strings.TrimSpace(q.Get("offset")) != ""
+	hasLimit := strings.TrimSpace(q.Get("limit")) != ""
+	offset, _ := strconv.ParseInt(strings.TrimSpace(q.Get("offset")), 10, 64)
+	limit, _ := strconv.ParseInt(strings.TrimSpace(q.Get("limit")), 10, 64)
+
 	f, err := os.Open(abs)
 	if err != nil {
 		writePathError(w, err)
 		return
 	}
 	defer f.Close()
+
+	// 1. Line-ranged read (`start_line` / `end_line`, 1-based inclusive).
+	if startLine > 0 || endLine > 0 {
+		if st.Size() > maxLineSliceFileBytes {
+			http.Error(w, "file exceeds 16 MiB line-slice limit; use offset/limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		buf, err := io.ReadAll(io.LimitReader(f, maxLineSliceFileBytes+1))
+		if err != nil {
+			writePathError(w, err)
+			return
+		}
+		binary := !utf8.Valid(buf) || strings.IndexByte(string(buf), 0) >= 0
+		if binary {
+			jsonOut(w, map[string]any{
+				"path":      abs,
+				"size":      st.Size(),
+				"mod_time":  st.ModTime().Unix(),
+				"truncated": false,
+				"binary":    true,
+				"content":   "",
+			})
+			return
+		}
+		text := string(buf)
+		lines := strings.Split(text, "\n")
+		if len(lines) > 0 && lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		totalLines := len(lines)
+		if startLine <= 0 {
+			startLine = 1
+		}
+		if endLine <= 0 || endLine > totalLines {
+			endLine = totalLines
+		}
+		content := ""
+		truncated := false
+		if startLine <= totalLines && startLine <= endLine {
+			slice := lines[startLine-1 : endLine]
+			content = strings.Join(slice, "\n")
+			if len(content) > maxRangedPreviewBytes {
+				content = content[:maxRangedPreviewBytes]
+				truncated = true
+			}
+			if endLine < totalLines || startLine > 1 {
+				truncated = truncated || endLine < totalLines
+			}
+		}
+		jsonOut(w, map[string]any{
+			"path":        abs,
+			"size":        st.Size(),
+			"mod_time":    st.ModTime().Unix(),
+			"start_line":  startLine,
+			"end_line":    endLine,
+			"total_lines": totalLines,
+			"truncated":   truncated,
+			"binary":      false,
+			"content":     content,
+		})
+		return
+	}
+
+	// 2. Byte-ranged read (`offset` / `limit`).
+	if hasOffset || hasLimit {
+		if offset < 0 {
+			offset = 0
+		}
+		if limit <= 0 {
+			limit = maxFilePreviewBytes
+		}
+		if limit > maxRangedPreviewBytes {
+			limit = maxRangedPreviewBytes
+		}
+		if offset > 0 {
+			if _, err := f.Seek(offset, io.SeekStart); err != nil {
+				writePathError(w, err)
+				return
+			}
+		}
+		buf, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			writePathError(w, err)
+			return
+		}
+		truncated := int64(len(buf)) > limit
+		if truncated {
+			buf = buf[:limit]
+		}
+		binary := !utf8.Valid(buf) || strings.IndexByte(string(buf), 0) >= 0
+		content := ""
+		if !binary {
+			content = string(buf)
+		}
+		jsonOut(w, map[string]any{
+			"path":      abs,
+			"size":      st.Size(),
+			"mod_time":  st.ModTime().Unix(),
+			"offset":    offset,
+			"truncated": truncated,
+			"binary":    binary,
+			"content":   content,
+		})
+		return
+	}
+
+	// 3. Default preview behavior (100% backward compatible).
 	buf, err := io.ReadAll(io.LimitReader(f, maxFilePreviewBytes+1))
 	if err != nil {
 		writePathError(w, err)
@@ -966,10 +1110,6 @@ func (h *hub) watchDirActivity(w http.ResponseWriter, r *http.Request, v viewer)
 }
 
 // isProtectedFileMutationPath guards destructive/write file API operations.
-// Restricted workers (`v.policy != nil`) remain strictly barred from all provisioning-protected
-// prefixes (including /root and /opt). Server owners (`v.policy == nil`) are still prevented from
-// mutating /, $HOME itself, /root itself, /opt itself, or core OS/daemon system trees (/etc, /usr,
-// /proc, /var/lib/srv-*, etc.), while freely editing project files inside /root/... and /opt/....
 func isProtectedFileMutationPath(abs, home string, v viewer) bool {
 	clean := filepath.Clean(abs)
 	if clean == "/" || (home != "" && clean == filepath.Clean(home)) {
@@ -1066,6 +1206,150 @@ func (h *hub) writeFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	})
 }
 
+type fileEditHunk struct {
+	Target        string `json:"target"`
+	Replacement   string `json:"replacement"`
+	AllowMultiple bool   `json:"allow_multiple,omitempty"`
+}
+
+func (h *hub) editFile(w http.ResponseWriter, r *http.Request, v viewer) {
+	if v.policy != nil && v.policy.ReadOnly {
+		http.Error(w, "Read-only access", http.StatusForbidden)
+		return
+	}
+	t0 := time.Now()
+	r.Body = http.MaxBytesReader(w, r.Body, maxLineSliceFileBytes)
+	var req struct {
+		Path            string         `json:"path,omitempty"`
+		Target          string         `json:"target,omitempty"`
+		Replacement     string         `json:"replacement,omitempty"`
+		AllowMultiple   bool           `json:"allow_multiple,omitempty"`
+		Edits           []fileEditHunk `json:"edits,omitempty"`
+		ExpectedModTime int64          `json:"expected_mod_time,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rawPath == "" {
+		rawPath = strings.TrimSpace(req.Path)
+	}
+	if rawPath == "" {
+		http.Error(w, "path is required", http.StatusBadRequest)
+		return
+	}
+	abs, home, err := h.resolveFilePath(rawPath, v)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	if isProtectedFileMutationPath(abs, home, v) {
+		http.Error(w, "system path is protected", http.StatusForbidden)
+		return
+	}
+
+	hunks := req.Edits
+	if len(hunks) == 0 && req.Target != "" {
+		hunks = []fileEditHunk{{
+			Target:        req.Target,
+			Replacement:   req.Replacement,
+			AllowMultiple: req.AllowMultiple,
+		}}
+	}
+	if len(hunks) == 0 {
+		http.Error(w, "at least one edit target is required", http.StatusBadRequest)
+		return
+	}
+
+	st, err := os.Stat(abs)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	if st.IsDir() {
+		http.Error(w, "path is a directory", http.StatusBadRequest)
+		return
+	}
+	if st.Size() > maxLineSliceFileBytes {
+		http.Error(w, "file exceeds 16 MiB surgical edit limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if req.ExpectedModTime > 0 && st.ModTime().Unix() != req.ExpectedModTime {
+		http.Error(w, "file was modified on disk", http.StatusConflict)
+		return
+	}
+
+	rawBytes, err := os.ReadFile(abs)
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	text := string(rawBytes)
+	totalReplacements := 0
+	for idx, hk := range hunks {
+		if hk.Target == "" {
+			http.Error(w, fmt.Sprintf("edit #%d target must not be empty", idx+1), http.StatusBadRequest)
+			return
+		}
+		count := strings.Count(text, hk.Target)
+		if count == 0 {
+			http.Error(w, fmt.Sprintf("edit #%d target not found in %s", idx+1, abs), http.StatusConflict)
+			return
+		}
+		if count > 1 && !hk.AllowMultiple {
+			http.Error(w, fmt.Sprintf("edit #%d target matched %d occurrences (set allow_multiple=true to replace all)", idx+1, count), http.StatusConflict)
+			return
+		}
+		if hk.AllowMultiple {
+			text = strings.ReplaceAll(text, hk.Target, hk.Replacement)
+			totalReplacements += count
+		} else {
+			text = strings.Replace(text, hk.Target, hk.Replacement, 1)
+			totalReplacements++
+		}
+	}
+
+	dir := filepath.Dir(abs)
+	tmp, err := os.CreateTemp(dir, ".srv-edit-*")
+	if err != nil {
+		writePathError(w, err)
+		return
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	_, writeErr := io.WriteString(tmp, text)
+	closeErr := tmp.Close()
+	if writeErr != nil || closeErr != nil {
+		if writeErr != nil {
+			http.Error(w, writeErr.Error(), http.StatusInternalServerError)
+		} else {
+			http.Error(w, closeErr.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+	if err := os.Chmod(tmpPath, st.Mode().Perm()); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := os.Rename(tmpPath, abs); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	modTime := time.Now().Unix()
+	if nst, err := os.Stat(abs); err == nil {
+		modTime = nst.ModTime().Unix()
+	}
+	jsonOut(w, map[string]any{
+		"path":         abs,
+		"size":         len(text),
+		"mod_time":     modTime,
+		"hunks":        len(hunks),
+		"replacements": totalReplacements,
+		"duration_us":  time.Since(t0).Microseconds(),
+	})
+}
+
 func (h *hub) uploadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 	if v.policy != nil && v.policy.ReadOnly {
 		http.Error(w, "Read-only access", http.StatusForbidden)
@@ -1082,10 +1366,11 @@ func (h *hub) uploadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	dst := filepath.Join(dirAbs, name)
-	if v.policy != nil && !pathAllowed(home, dst, v.policy.AllowedDirs) {
+	if isProtectedFileMutationPath(dst, home, v) || (v.policy != nil && !pathAllowed(home, dst, v.policy.AllowedDirs)) {
 		http.Error(w, errForbiddenPath.Error(), http.StatusForbidden)
 		return
 	}
+	perm := parseOptionalPermMode(r.URL.Query().Get("mode"), dst, 0o644)
 	tmp, err := os.CreateTemp(dirAbs, ".srv-upload-*")
 	if err != nil {
 		http.Error(w, "failed to create file: "+err.Error(), http.StatusBadRequest)
@@ -1103,7 +1388,7 @@ func (h *hub) uploadFile(w http.ResponseWriter, r *http.Request, v viewer) {
 		http.Error(w, closeErr.Error(), http.StatusInternalServerError)
 		return
 	}
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
+	if err := os.Chmod(tmpPath, perm); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

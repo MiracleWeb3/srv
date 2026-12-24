@@ -372,7 +372,7 @@ func serveZone(ctx context.Context, c settings, h *hub, z zones) error {
 				return
 			}
 			if !private && z.workerSocket != "" {
-				if r.URL.Path == "/api/catalog" || r.URL.Path == "/api/dirs" || r.URL.Path == "/api/files" || strings.HasPrefix(r.URL.Path, "/api/files/") || r.URL.Path == "/api/browser" || strings.HasPrefix(r.URL.Path, "/api/browser/") || r.URL.Path == "/api/system/stats" || r.URL.Path == "/api/sessions" || r.URL.Path == "/api/visible-sessions" || strings.HasPrefix(r.URL.Path, "/api/sessions/") || strings.HasPrefix(r.URL.Path, "/api/session-access/") {
+				if r.URL.Path == "/api/catalog" || r.URL.Path == "/api/dirs" || r.URL.Path == "/api/files" || strings.HasPrefix(r.URL.Path, "/api/files/") || r.URL.Path == "/api/exec" || r.URL.Path == "/api/browser" || strings.HasPrefix(r.URL.Path, "/api/browser/") || r.URL.Path == "/api/system/stats" || r.URL.Path == "/api/sessions" || r.URL.Path == "/api/visible-sessions" || strings.HasPrefix(r.URL.Path, "/api/sessions/") || strings.HasPrefix(r.URL.Path, "/api/session-access/") {
 					v := workerViewer(r)
 					r = withViewer(r, v)
 					if !z.personal && v.role == "owner" && r.Header.Get("X-Srv-Share") == "1" {
@@ -496,7 +496,6 @@ func attachSession(id string) error {
 		for {
 			n, e := os.Stdin.Read(b)
 			if n > 0 {
-				// Ctrl+] detaches this viewer. The server owns the child and its PTY.
 				if bytes.IndexByte(b[:n], 29) >= 0 {
 					cancel()
 					return

@@ -222,7 +222,6 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// A pairing link is issued only through the service owner's Unix socket.
 func (s *server) pair() string {
 	token := secret(32)
 	s.mu.Lock()
@@ -284,7 +283,6 @@ func (s *server) authenticate(w http.ResponseWriter, r *http.Request, key, pair 
 				valid = true
 				workerGrant = &gr
 			} else {
-				// Matched an inactive or web-disabled grant: deny without falling through to pairing.
 				pair = ""
 			}
 		}
@@ -449,14 +447,15 @@ func (s *server) handler(private bool) http.Handler {
 		isFilesRoute := parts[0] == "files" && (len(parts) == 1 && (r.Method == http.MethodGet || r.Method == http.MethodDelete) ||
 			len(parts) == 2 && (((parts[1] == "download" && (r.Method == http.MethodGet || r.Method == http.MethodHead)) ||
 				((parts[1] == "preview" || parts[1] == "watch" || parts[1] == "activity" || parts[1] == "hash") && r.Method == http.MethodGet)) ||
-				((parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write" || parts[1] == "mkdir" || parts[1] == "upload-init" || parts[1] == "upload-commit" || parts[1] == "p2p-ticket") && r.Method == http.MethodPost) ||
+				((parts[1] == "upload" || parts[1] == "rename" || parts[1] == "write" || parts[1] == "edit" || parts[1] == "mkdir" || parts[1] == "upload-init" || parts[1] == "upload-commit" || parts[1] == "p2p-ticket") && r.Method == http.MethodPost) ||
 				(parts[1] == "upload-chunk" && r.Method == http.MethodPut) ||
 				(parts[1] == "upload-abort" && r.Method == http.MethodDelete)))
+		isExecRoute := route == "exec" && r.Method == http.MethodPost
 		isStatsRoute := route == "system/stats" && r.Method == http.MethodGet && role == "owner"
 		isBrowserRoute := parts[0] == "browser" && role == "owner" && (len(parts) == 1 && r.Method == http.MethodGet ||
 			len(parts) == 2 && (((parts[1] == "status" || parts[1] == "stream") && r.Method == http.MethodGet) ||
 				((parts[1] == "start" || parts[1] == "navigate") && r.Method == http.MethodPost)))
-		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts) || isSoundPacksRoute(r, parts)
+		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isExecRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts) || isSoundPacksRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream", "output":
@@ -515,7 +514,7 @@ func (s *server) handler(private bool) http.Handler {
 			jsonOut(w, s.cfg.address()+"?key="+url.QueryEscape(s.cfg.TeamKey))
 			return
 		}
-		if v.policy != nil && v.policy.ReadOnly && (route == "sessions" || route == "dirs") && r.Method == http.MethodPost {
+		if v.policy != nil && v.policy.ReadOnly && (route == "sessions" || route == "dirs" || route == "exec") && r.Method == http.MethodPost {
 			http.Error(w, "Read-only access", http.StatusForbidden)
 			return
 		}
@@ -572,6 +571,10 @@ func (s *server) handler(private bool) http.Handler {
 		}
 		if parts[0] == "files" {
 			s.h.handleFiles(w, r, parts, v)
+			return
+		}
+		if route == "exec" {
+			s.handleExec(w, r, v)
 			return
 		}
 		if route == "system/stats" && role == "owner" {
@@ -868,7 +871,6 @@ func loadCachedAsset(name string) (*cachedAsset, bool) {
 		typ:       typ,
 		cacheable: ext != ".html",
 	}
-	// Pre-compress text assets once so every browser open pays zero per-request gzip CPU.
 	if ext != ".png" && len(b) >= 512 {
 		var buf bytes.Buffer
 		if gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression); err == nil {
@@ -966,7 +968,6 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 			}
 		}()
 	}
-	// Public Origin and session cookie were checked before the upgrade.
 	upgrader := websocket.Upgrader{
 		CheckOrigin:       func(*http.Request) bool { return true },
 		HandshakeTimeout:  5 * time.Second,
@@ -1048,7 +1049,6 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request, p *session, priv
 	var frameSeq, ackedSeq uint64
 	var hasAck bool
 	const (
-		// Allows 60fps streaming over 400ms+ RTT links instead of stalling at 4fps.
 		maxInFlight = 24
 		ackWaitMax  = 2 * time.Second
 	)

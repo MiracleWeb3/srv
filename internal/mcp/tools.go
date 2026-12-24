@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 
 	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/nodeclient"
+	"srv.local/launcher/internal/ptyio"
 	"srv.local/launcher/internal/sessionwire"
 )
 
@@ -20,12 +20,24 @@ type clientAPI interface {
 	Catalog(ctx context.Context) (nodeclient.Catalog, error)
 	ListSessions(ctx context.Context, preview bool) ([]sessionwire.Info, error)
 	CreateSession(ctx context.Context, req nodeclient.CreateRequest) (sessionwire.Info, error)
+	ChangeSession(ctx context.Context, id, op string) error
+	RenameSession(ctx context.Context, id, name string) error
+	ResizeSession(ctx context.Context, id string, size ptyio.Size) error
 	SendInput(ctx context.Context, id, inputType, text, idempotencyKey string) error
 	SessionOutput(ctx context.Context, id string, lines, messages int, source string) (nodeclient.SessionOutput, error)
 	AskSession(ctx context.Context, id string, req nodeclient.AskRequest, hop int) (nodeclient.AskResponse, error)
+	Exec(ctx context.Context, req nodeclient.ExecRequest) (nodeclient.ExecResponse, error)
 	ListFiles(ctx context.Context, dirPath string, showHidden bool) (nodeclient.FileListing, error)
-	ReadFile(ctx context.Context, filePath string) (nodeclient.FilePreview, error)
+	ReadFileRange(ctx context.Context, filePath string, opts nodeclient.ReadFileOptions) (nodeclient.FilePreview, error)
 	WriteFile(ctx context.Context, filePath, content string, expectedModTime int64) (nodeclient.FileWriteResult, error)
+	EditFile(ctx context.Context, req nodeclient.EditFileRequest) (nodeclient.EditFileResult, error)
+	HashFile(ctx context.Context, filePath string) (nodeclient.FileHashInfo, error)
+	Mkdir(ctx context.Context, dirPath string) error
+	DeleteFile(ctx context.Context, targetPath string, recursive bool) error
+	RenameFile(ctx context.Context, fromPath, toPath string) error
+	DownloadToLocal(ctx context.Context, remotePath, localPath string) (nodeclient.TransferResult, error)
+	UploadFromLocal(ctx context.Context, localPath, remotePath, modeOverride string) (nodeclient.TransferResult, error)
+	SyncDir(ctx context.Context, req nodeclient.SyncRequest) (nodeclient.SyncResult, error)
 }
 
 func defaultClientFactory(baseURL, token string) clientAPI {
@@ -82,8 +94,217 @@ func (s *Server) toolDefinitions() []toolDefinition {
 			},
 		},
 		{
+			Name:        "srv_exec",
+			Description: "Fast zero-idle (<1ms server overhead) non-PTY command or parallel batch execution on an SRV server. Returns clean stdout, stderr, exact exit_code, and microsecond duration_us immediately upon exit (no 2200ms PTY idle delay). Pass argv for direct execve without spawning a shell, or commands for concurrent multi-core batch execution.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host": map[string]any{
+						"type":        "string",
+						"description": "SRV server alias (optional if only one node is configured).",
+					},
+					"cmd": map[string]any{
+						"type":        "string",
+						"description": "Shell command string to execute via /bin/bash -c (mutually exclusive with argv).",
+					},
+					"argv": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Direct execve argv array [program, arg1, ...] for sub-millisecond zero-shell execution.",
+					},
+					"dir": map[string]any{
+						"type":        "string",
+						"description": "Remote working directory (default ~).",
+					},
+					"env": map[string]any{
+						"type":                 "object",
+						"additionalProperties": map[string]any{"type": "string"},
+						"description":          "Optional environment variable overrides.",
+					},
+					"stdin": map[string]any{
+						"type":        "string",
+						"description": "Optional stdin string.",
+					},
+					"timeout_sec": map[string]any{
+						"type":        "integer",
+						"description": "Execution timeout in seconds (default 120, max 1800).",
+					},
+					"parallel": map[string]any{
+						"type":        "boolean",
+						"description": "Run batch commands concurrently across server CPU cores (default true).",
+					},
+					"commands": map[string]any{
+						"type":        "array",
+						"description": "Optional batch of commands ({cmd, argv, dir, env, timeout_sec}) to run in one HTTP/2 round-trip.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"cmd":         map[string]any{"type": "string"},
+								"argv":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"dir":         map[string]any{"type": "string"},
+								"timeout_sec": map[string]any{"type": "integer"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Name:        "srv_edit",
+			Description: "Atomic server-side surgical search-and-replace on a remote text file (<0.5ms on server, avoids transferring the full file over JSON). Supports single target/replacement or multi-hunk edits array plus optimistic expected_mod_time concurrency control.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host": map[string]any{
+						"type":        "string",
+						"description": "SRV server alias (optional if only one node is configured).",
+					},
+					"path": map[string]any{
+						"type":        "string",
+						"description": "Remote file path to edit.",
+					},
+					"target": map[string]any{
+						"type":        "string",
+						"description": "Exact substring to replace (when using single-hunk shorthand).",
+					},
+					"replacement": map[string]any{
+						"type":        "string",
+						"description": "Replacement text (when using single-hunk shorthand).",
+					},
+					"allow_multiple": map[string]any{
+						"type":        "boolean",
+						"description": "Replace all occurrences of target instead of requiring a unique match (default false).",
+					},
+					"expected_mod_time": map[string]any{
+						"type":        "integer",
+						"description": "Optional Unix timestamp for optimistic concurrency check.",
+					},
+					"edits": map[string]any{
+						"type":        "array",
+						"description": "Ordered multi-hunk edits applied atomically in a single file pass.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"target":         map[string]any{"type": "string"},
+								"replacement":    map[string]any{"type": "string"},
+								"allow_multiple": map[string]any{"type": "boolean"},
+							},
+							"required": []string{"target", "replacement"},
+						},
+					},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "srv_transfer",
+			Description: "Binary-safe HTTP/2 streaming upload or download of a single file (ELF binaries, .so libraries, PNG screenshots, archives up to 16 GiB) between local disk and SRV server. Automatically skips unchanged files via SHA-256 check (0 bytes transferred) and preserves executable permissions.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host": map[string]any{
+						"type":        "string",
+						"description": "SRV server alias (optional if only one node is configured).",
+					},
+					"direction": map[string]any{
+						"type":        "string",
+						"enum":        []string{"upload", "download"},
+						"description": "Transfer direction: upload (local -> remote) or download (remote -> local).",
+					},
+					"local_path": map[string]any{
+						"type":        "string",
+						"description": "Local file path.",
+					},
+					"remote_path": map[string]any{
+						"type":        "string",
+						"description": "Remote file path on the SRV server.",
+					},
+					"mode": map[string]any{
+						"type":        "string",
+						"description": "Optional octal permission mode on upload (e.g. \"0755\").",
+					},
+				},
+				"required": []string{"direction", "local_path", "remote_path"},
+			},
+		},
+		{
+			Name:        "srv_sync",
+			Description: "High-speed parallel HTTP/2 directory delta synchronization (push local -> remote, or pull remote -> local) with SHA-256 skip for unchanged files, exclude patterns, executable bit preservation, and optional extraneous file deletion.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host": map[string]any{
+						"type":        "string",
+						"description": "SRV server alias (optional if only one node is configured).",
+					},
+					"direction": map[string]any{
+						"type":        "string",
+						"enum":        []string{"push", "pull"},
+						"description": "Sync direction: push (local_dir -> remote_dir) or pull (remote_dir -> local_dir).",
+					},
+					"local_dir": map[string]any{
+						"type":        "string",
+						"description": "Local directory path.",
+					},
+					"remote_dir": map[string]any{
+						"type":        "string",
+						"description": "Remote directory path.",
+					},
+					"delete": map[string]any{
+						"type":        "boolean",
+						"description": "Delete files at destination that do not exist at source (default false).",
+					},
+					"excludes": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional exclude patterns or directory names (e.g. [\"target\", \"*.log\"]).",
+					},
+					"concurrency": map[string]any{
+						"type":        "integer",
+						"description": "Number of concurrent HTTP/2 worker streams (default 12, max 32).",
+					},
+				},
+				"required": []string{"direction", "local_dir", "remote_dir"},
+			},
+		},
+		{
+			Name:        "srv_session_ctl",
+			Description: "Manage an existing SRV session lifecycle: close/kill, restart, switch to shell, rename, resize PTY, share, or unshare.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host": map[string]any{
+						"type":        "string",
+						"description": "SRV server alias (optional if only one node is configured).",
+					},
+					"session": map[string]any{
+						"type":        "string",
+						"description": "Explicit session ID, prefix, or exact session name to control (required; \"active\" is disallowed on destructive close/restart).",
+					},
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        []string{"close", "kill", "restart", "shell", "redraw", "rename", "resize", "share", "unshare"},
+						"description": "Lifecycle operation to perform.",
+					},
+					"name": map[string]any{
+						"type":        "string",
+						"description": "New session name when action is \"rename\".",
+					},
+					"cols": map[string]any{
+						"type":        "integer",
+						"description": "PTY columns (20-240) when action is \"resize\".",
+					},
+					"rows": map[string]any{
+						"type":        "integer",
+						"description": "PTY rows (6-240) when action is \"resize\".",
+					},
+				},
+				"required": []string{"session", "action"},
+			},
+		},
+		{
 			Name:        "srv_ask",
-			Description: "Send a prompt to a live remote agent or shell session inside SRV and wait for its reply. For Antigravity (agy) and Claude Code sessions, reads the clean structured transcript while keeping the conversation visible live in SRV Desktop. Pass session=\"active\" (or omit session) to target the active/latest session.",
+			Description: "Send a prompt to a live remote agent or shell session inside SRV and wait for its reply. Supports done_marker for 0ms instant completion on shell commands, and structured transcript reading for Antigravity (agy) and Claude Code sessions.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -109,7 +330,11 @@ func (s *Server) toolDefinitions() []toolDefinition {
 					},
 					"idle_ms": map[string]any{
 						"type":        "integer",
-						"description": "Milliseconds of PTY silence to confirm turn completion (default 2200).",
+						"description": "Milliseconds of PTY silence to confirm turn completion (min 15, default 2200 for chat agents).",
+					},
+					"done_marker": map[string]any{
+						"type":        "string",
+						"description": "Optional sentinel token: returns with 0ms idle wait the instant this marker appears in terminal output.",
 					},
 					"max_hops": map[string]any{
 						"type":        "integer",
@@ -205,7 +430,7 @@ func (s *Server) toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "srv_files",
-			Description: "List directory entries, read a text file (up to 256 KB preview), or write a text file on a remote SRV server via its authenticated files API.",
+			Description: "Authenticated SRV file Swiss-Army tool: list directory entries, read text files (with optional start_line/end_line or byte offset/limit), write, surgical edit, stat/hash (SHA-256), mkdir, delete, rename, binary upload/download, and directory sync_push/sync_pull.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -215,16 +440,56 @@ func (s *Server) toolDefinitions() []toolDefinition {
 					},
 					"action": map[string]any{
 						"type":        "string",
-						"enum":        []string{"list", "read", "write"},
+						"enum":        []string{"list", "read", "write", "edit", "stat", "hash", "mkdir", "delete", "rename", "upload", "download", "sync_push", "sync_pull"},
 						"description": "File operation to perform.",
 					},
 					"path": map[string]any{
 						"type":        "string",
-						"description": "Remote path (e.g. /root/srv or ~/project/file.go).",
+						"description": "Remote file or directory path.",
+					},
+					"local_path": map[string]any{
+						"type":        "string",
+						"description": "Local file or directory path (for upload, download, sync_push, sync_pull).",
+					},
+					"to_path": map[string]any{
+						"type":        "string",
+						"description": "Destination remote path when action is \"rename\".",
 					},
 					"content": map[string]any{
 						"type":        "string",
 						"description": "Full file content when action is \"write\".",
+					},
+					"target": map[string]any{
+						"type":        "string",
+						"description": "Exact substring to replace when action is \"edit\".",
+					},
+					"replacement": map[string]any{
+						"type":        "string",
+						"description": "Replacement text when action is \"edit\".",
+					},
+					"allow_multiple": map[string]any{
+						"type":        "boolean",
+						"description": "Allow replacing multiple occurrences when action is \"edit\".",
+					},
+					"start_line": map[string]any{
+						"type":        "integer",
+						"description": "Optional 1-based start line when action is \"read\".",
+					},
+					"end_line": map[string]any{
+						"type":        "integer",
+						"description": "Optional 1-based inclusive end line when action is \"read\".",
+					},
+					"offset": map[string]any{
+						"type":        "integer",
+						"description": "Optional byte offset when action is \"read\".",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Optional byte limit (up to 2 MiB) when action is \"read\".",
+					},
+					"recursive": map[string]any{
+						"type":        "boolean",
+						"description": "Recursive deletion when action is \"delete\" or Extraneous delete on sync.",
 					},
 					"hidden": map[string]any{
 						"type":        "boolean",
@@ -328,10 +593,9 @@ func (s *Server) resolveSession(ctx context.Context, srv config.Server, cli clie
 				}
 			}
 		}
-		// Pick the most recently updated non-exited session (prefer non-shell agents).
 		var alive []sessionwire.Info
 		for _, r := range rows {
-			if !r.Exited {
+			if !r.Exited && r.Name != "__srv_exec_runner__" {
 				alive = append(alive, r)
 			}
 		}
@@ -349,13 +613,11 @@ func (s *Server) resolveSession(ctx context.Context, srv config.Server, cli clie
 		return alive[0], nil
 	}
 
-	// 1. Exact ID match.
 	for _, r := range rows {
 		if r.ID == sel {
 			return r, nil
 		}
 	}
-	// 2. Unique ID prefix match.
 	low := strings.ToLower(sel)
 	var prefixMatches []sessionwire.Info
 	for _, r := range rows {
@@ -366,7 +628,6 @@ func (s *Server) resolveSession(ctx context.Context, srv config.Server, cli clie
 	if len(prefixMatches) == 1 {
 		return prefixMatches[0], nil
 	}
-	// 3. Exact or substring match on name / agent / dir.
 	var exactName []sessionwire.Info
 	var fuzzy []sessionwire.Info
 	for _, r := range rows {
@@ -519,6 +780,9 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 				continue
 			}
 			for _, r := range list {
+				if r.Name == "__srv_exec_runner__" {
+					continue
+				}
 				rows = append(rows, sessionRow{
 					Host:     n.Host,
 					ID:       r.ID,
@@ -542,6 +806,156 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			"errors":   errs,
 		})
 
+	case "srv_exec":
+		var args struct {
+			Host string `json:"host"`
+			nodeclient.ExecRequest
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return toolError("invalid arguments: " + err.Error())
+		}
+		srv, err := s.resolveHost(args.Host, false)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		timeoutSec := args.TimeoutSec
+		if timeoutSec <= 0 {
+			timeoutSec = 180
+		}
+		callCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec+20)*time.Second)
+		defer cancel()
+		res, err := s.clientFor(srv.URL, srv.Token).Exec(callCtx, args.ExecRequest)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		return toolJSON(res)
+
+	case "srv_edit":
+		var args struct {
+			Host string `json:"host"`
+			nodeclient.EditFileRequest
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return toolError("invalid arguments: " + err.Error())
+		}
+		srv, err := s.resolveHost(args.Host, false)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		res, err := s.clientFor(srv.URL, srv.Token).EditFile(callCtx, args.EditFileRequest)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		return toolJSON(res)
+
+	case "srv_transfer":
+		var args struct {
+			Host       string `json:"host"`
+			Direction  string `json:"direction"`
+			LocalPath  string `json:"local_path"`
+			RemotePath string `json:"remote_path"`
+			Mode       string `json:"mode"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return toolError("invalid arguments: " + err.Error())
+		}
+		srv, err := s.resolveHost(args.Host, false)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		cli := s.clientFor(srv.URL, srv.Token)
+		callCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+		switch strings.ToLower(strings.TrimSpace(args.Direction)) {
+		case "upload", "push":
+			res, err := cli.UploadFromLocal(callCtx, args.LocalPath, args.RemotePath, args.Mode)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(res)
+		case "download", "pull":
+			res, err := cli.DownloadToLocal(callCtx, args.RemotePath, args.LocalPath)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(res)
+		default:
+			return toolError(`direction must be "upload" or "download"`)
+		}
+
+	case "srv_sync":
+		var args struct {
+			Host string `json:"host"`
+			nodeclient.SyncRequest
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return toolError("invalid arguments: " + err.Error())
+		}
+		srv, err := s.resolveHost(args.Host, false)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		callCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
+		defer cancel()
+		res, err := s.clientFor(srv.URL, srv.Token).SyncDir(callCtx, args.SyncRequest)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		return toolJSON(res)
+
+	case "srv_session_ctl":
+		var args struct {
+			Host    string `json:"host"`
+			Session string `json:"session"`
+			Action  string `json:"action"`
+			Name    string `json:"name"`
+			Cols    int    `json:"cols"`
+			Rows    int    `json:"rows"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return toolError("invalid arguments: " + err.Error())
+		}
+		sel := strings.TrimSpace(args.Session)
+		act := strings.ToLower(strings.TrimSpace(args.Action))
+		if sel == "" {
+			return toolError("explicit session ID or name is required")
+		}
+		if (act == "close" || act == "kill" || act == "restart") && (strings.EqualFold(sel, "active") || strings.EqualFold(sel, "latest")) {
+			return toolError("refusing destructive " + act + " on implicit \"active\" selector; pass an explicit session ID or name")
+		}
+		srv, err := s.resolveHost(args.Host, false)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		cli := s.clientFor(srv.URL, srv.Token)
+		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		sess, err := s.resolveSession(callCtx, srv, cli, sel)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		switch act {
+		case "close", "kill", "restart", "shell", "redraw", "share", "unshare":
+			if err := cli.ChangeSession(callCtx, sess.ID, act); err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(map[string]any{"host": srv.Host, "session_id": sess.ID, "action": act, "ok": true})
+		case "rename":
+			if err := cli.RenameSession(callCtx, sess.ID, args.Name); err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(map[string]any{"host": srv.Host, "session_id": sess.ID, "name": args.Name, "ok": true})
+		case "resize":
+			if err := cli.ResizeSession(callCtx, sess.ID, ptyio.Size{Cols: args.Cols, Rows: args.Rows}); err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(map[string]any{"host": srv.Host, "session_id": sess.ID, "cols": args.Cols, "rows": args.Rows, "ok": true})
+		default:
+			return toolError("unsupported session action: " + act)
+		}
+
 	case "srv_ask":
 		var args struct {
 			Host       string `json:"host"`
@@ -550,6 +964,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Wait       *bool  `json:"wait"`
 			TimeoutSec int    `json:"timeout_sec"`
 			IdleMs     int    `json:"idle_ms"`
+			DoneMarker string `json:"done_marker"`
 			MaxHops    int    `json:"max_hops"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -598,6 +1013,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Wait:       args.Wait,
 			TimeoutSec: timeoutSec,
 			IdleMs:     args.IdleMs,
+			DoneMarker: args.DoneMarker,
 			MaxHops:    maxHops,
 			Hop:        s.baseHop,
 		}, s.baseHop)
@@ -745,11 +1161,25 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 
 	case "srv_files":
 		var args struct {
-			Host    string `json:"host"`
-			Action  string `json:"action"`
-			Path    string `json:"path"`
-			Content string `json:"content"`
-			Hidden  bool   `json:"hidden"`
+			Host            string                `json:"host"`
+			Action          string                `json:"action"`
+			Path            string                `json:"path"`
+			LocalPath       string                `json:"local_path"`
+			ToPath          string                `json:"to_path"`
+			Content         string                `json:"content"`
+			Target          string                `json:"target"`
+			Replacement     string                `json:"replacement"`
+			AllowMultiple   bool                  `json:"allow_multiple"`
+			Edits           []nodeclient.EditHunk `json:"edits"`
+			ExpectedModTime int64                 `json:"expected_mod_time"`
+			Offset          int64                 `json:"offset"`
+			Limit           int64                 `json:"limit"`
+			StartLine       int                   `json:"start_line"`
+			EndLine         int                   `json:"end_line"`
+			Recursive       bool                  `json:"recursive"`
+			Hidden          bool                  `json:"hidden"`
+			Mode            string                `json:"mode"`
+			Excludes        []string              `json:"excludes"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return toolError("invalid arguments: " + err.Error())
@@ -762,10 +1192,15 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			return toolError(err.Error())
 		}
 		cli := s.clientFor(srv.URL, srv.Token)
-		callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		act := strings.ToLower(strings.TrimSpace(args.Action))
+		timeout := 30 * time.Second
+		if act == "upload" || act == "download" || act == "sync_push" || act == "sync_pull" {
+			timeout = 15 * time.Minute
+		}
+		callCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 
-		switch strings.ToLower(strings.TrimSpace(args.Action)) {
+		switch act {
 		case "list":
 			res, err := cli.ListFiles(callCtx, args.Path, args.Hidden)
 			if err != nil {
@@ -773,19 +1208,86 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			}
 			return toolJSON(res)
 		case "read":
-			res, err := cli.ReadFile(callCtx, args.Path)
+			res, err := cli.ReadFileRange(callCtx, args.Path, nodeclient.ReadFileOptions{
+				Offset:    args.Offset,
+				Limit:     args.Limit,
+				StartLine: args.StartLine,
+				EndLine:   args.EndLine,
+			})
 			if err != nil {
 				return toolError(err.Error())
 			}
 			return toolJSON(res)
 		case "write":
-			res, err := cli.WriteFile(callCtx, args.Path, args.Content, 0)
+			res, err := cli.WriteFile(callCtx, args.Path, args.Content, args.ExpectedModTime)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(res)
+		case "edit":
+			res, err := cli.EditFile(callCtx, nodeclient.EditFileRequest{
+				Path:            args.Path,
+				Target:          args.Target,
+				Replacement:     args.Replacement,
+				AllowMultiple:   args.AllowMultiple,
+				Edits:           args.Edits,
+				ExpectedModTime: args.ExpectedModTime,
+			})
+			if err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(res)
+		case "stat", "hash":
+			res, err := cli.HashFile(callCtx, args.Path)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(res)
+		case "mkdir":
+			if err := cli.Mkdir(callCtx, args.Path); err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(map[string]any{"path": args.Path, "ok": true})
+		case "delete":
+			if err := cli.DeleteFile(callCtx, args.Path, args.Recursive); err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(map[string]any{"path": args.Path, "deleted": true})
+		case "rename":
+			if err := cli.RenameFile(callCtx, args.Path, args.ToPath); err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(map[string]any{"from": args.Path, "to": args.ToPath, "ok": true})
+		case "upload":
+			res, err := cli.UploadFromLocal(callCtx, args.LocalPath, args.Path, args.Mode)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(res)
+		case "download":
+			res, err := cli.DownloadToLocal(callCtx, args.Path, args.LocalPath)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(res)
+		case "sync_push", "sync_pull":
+			dir := "push"
+			if act == "sync_pull" {
+				dir = "pull"
+			}
+			res, err := cli.SyncDir(callCtx, nodeclient.SyncRequest{
+				Direction: dir,
+				LocalDir:  args.LocalPath,
+				RemoteDir: args.Path,
+				Delete:    args.Recursive,
+				Excludes:  args.Excludes,
+			})
 			if err != nil {
 				return toolError(err.Error())
 			}
 			return toolJSON(res)
 		default:
-			return toolError(errors.New("action must be list, read, or write").Error())
+			return toolError("unsupported srv_files action: " + act)
 		}
 
 	default:

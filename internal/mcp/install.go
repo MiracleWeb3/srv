@@ -16,7 +16,7 @@ import (
 	"srv.local/launcher/internal/config"
 )
 
-// RunCLI handles `srv mcp [install|config|--host ...|--max-hops ...]`.
+// RunCLI handles `srv mcp [install|config|export-schemas|--host ...|--max-hops ...]`.
 func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error {
 	if out == nil {
 		out = os.Stdout
@@ -24,8 +24,26 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	if errOut == nil {
 		errOut = os.Stderr
 	}
-	if len(args) > 0 && (args[0] == "install" || args[0] == "config") {
-		return runInstallCLI(args[0], args[1:], out)
+	if len(args) > 0 {
+		switch args[0] {
+		case "install", "config":
+			return runInstallCLI(args[0], args[1:], out)
+		case "export-schemas":
+			dir := ""
+			if len(args) > 1 {
+				dir = args[1]
+			} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+				dir = filepath.Join(home, ".gemini", "antigravity", "mcp", "srv")
+			}
+			if dir == "" {
+				return errors.New("usage: srv mcp export-schemas <dir>")
+			}
+			if err := ExportToolSchemas(dir); err != nil {
+				return err
+			}
+			_, err := fmt.Fprintf(out, "Exported SRV MCP schemas to %s\n", dir)
+			return err
+		}
 	}
 
 	fs := flag.NewFlagSet("srv mcp", flag.ContinueOnError)
@@ -42,7 +60,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: srv mcp [--host alias] [--max-hops 3] | srv mcp install [--print] [--target path]")
+		return errors.New("usage: srv mcp [--host alias] [--max-hops 3] | srv mcp install [--print] [--target path] | srv mcp export-schemas [dir]")
 	}
 
 	baseHop := 0
@@ -145,6 +163,12 @@ func runInstallCLI(verb string, args []string, out io.Writer) error {
 	if err := MergeMCPConfigFile(targetPath, serverKey, entry); err != nil {
 		return err
 	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		schemaDir := filepath.Join(home, ".gemini", "antigravity", "mcp", serverKey)
+		if st, sErr := os.Stat(schemaDir); sErr == nil && st.IsDir() {
+			_ = ExportToolSchemas(schemaDir)
+		}
+	}
 	_, err := fmt.Fprintf(out, "Registered MCP server %q in %s\nCommand: %s %s\nRestart or refresh Antigravity to load the new srv_* tools.\n",
 		serverKey, targetPath, binPath, strings.Join(entry["args"].([]string), " "))
 	return err
@@ -195,7 +219,6 @@ func MergeMCPConfigFile(path, name string, entry map[string]any) error {
 	}
 	_ = os.Chmod(tmpPath, 0o600)
 	if err := os.Rename(tmpPath, path); err != nil {
-		// On Windows os.Rename fails when target exists; fall back to direct write.
 		if writeErr := os.WriteFile(path, data, 0o600); writeErr != nil {
 			_ = os.Remove(tmpPath)
 			return writeErr

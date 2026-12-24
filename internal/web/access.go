@@ -370,7 +370,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			primary = s.browserProxy
 		}
 		workerQuery := r.URL.Query().Get("worker")
-		canTarget := route == "catalog" || route == "dirs" || parts[0] == "files" || (route == "sessions" && r.Method == http.MethodPost)
+		canTarget := route == "catalog" || route == "dirs" || route == "exec" || parts[0] == "files" || (route == "sessions" && r.Method == http.MethodPost)
 		if workerQuery != "" && canTarget {
 			if s.grants == nil {
 				missing(w)
@@ -632,7 +632,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 	if (v.policy != nil || shareForWorker != "") && s.adminClient != nil && (route == "sessions" && r.Method == http.MethodPost || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "restart" || parts[2] == "shell"))) {
 		_ = s.adminClient.prepareTools(r.Context())
 	}
-	if len(parts) == 3 && parts[0] == "sessions" && parts[2] == "ask" && r.Method == http.MethodPost {
+	if (route == "exec" || (len(parts) == 3 && parts[0] == "sessions" && parts[2] == "ask")) && r.Method == http.MethodPost {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	}
 	primary.ServeHTTP(w, r)

@@ -43,6 +43,7 @@ type AskRequest struct {
 	Wait           *bool  `json:"wait,omitempty"`
 	TimeoutSec     int    `json:"timeout_sec,omitempty"`
 	IdleMs         int    `json:"idle_ms,omitempty"`
+	DoneMarker     string `json:"done_marker,omitempty"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 	MaxHops        int    `json:"max_hops,omitempty"`
 	Hop            int    `json:"hop,omitempty"`
@@ -80,12 +81,16 @@ type FileListing struct {
 }
 
 type FilePreview struct {
-	Path      string `json:"path"`
-	Size      int64  `json:"size"`
-	ModTime   int64  `json:"mod_time"`
-	Truncated bool   `json:"truncated"`
-	Binary    bool   `json:"binary"`
-	Content   string `json:"content"`
+	Path       string `json:"path"`
+	Size       int64  `json:"size"`
+	ModTime    int64  `json:"mod_time"`
+	Offset     int64  `json:"offset,omitempty"`
+	StartLine  int    `json:"start_line,omitempty"`
+	EndLine    int    `json:"end_line,omitempty"`
+	TotalLines int    `json:"total_lines,omitempty"`
+	Truncated  bool   `json:"truncated"`
+	Binary     bool   `json:"binary"`
+	Content    string `json:"content"`
 }
 
 type FileWriteResult struct {
@@ -116,7 +121,6 @@ func (c *Client) doRequestEx(ctx context.Context, method, path string, body io.R
 	}
 	hc := c.httpClient
 	if longPoll && hc != nil {
-		// Long-running /ask calls are bounded by ctx rather than the 20s pooled client Timeout.
 		hc = &http.Client{Transport: hc.Transport}
 	}
 	resp, err := hc.Do(req)
@@ -183,7 +187,6 @@ func (c *Client) SessionOutput(ctx context.Context, id string, lines, messages i
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-			// Graceful fallback for older srv web servers without /output.
 			rows, listErr := c.ListSessions(ctx, true)
 			if listErr == nil {
 				for _, row := range rows {
@@ -231,7 +234,6 @@ func (c *Client) AskSession(ctx context.Context, id string, req AskRequest, hop 
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-			// Graceful fallback for older srv web servers without /ask: deliver prompt via /input.
 			if sendErr := c.SendInput(ctx, id, "prompt", req.Prompt, req.IdempotencyKey); sendErr != nil {
 				return AskResponse{}, sendErr
 			}
@@ -267,13 +269,7 @@ func (c *Client) ListFiles(ctx context.Context, dirPath string, showHidden bool)
 }
 
 func (c *Client) ReadFile(ctx context.Context, filePath string) (FilePreview, error) {
-	if strings.TrimSpace(filePath) == "" {
-		return FilePreview{}, errors.New("file path is required")
-	}
-	path := "/api/files/preview?path=" + url.QueryEscape(filePath)
-	var out FilePreview
-	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
-	return out, err
+	return c.ReadFileRange(ctx, filePath, ReadFileOptions{})
 }
 
 func (c *Client) WriteFile(ctx context.Context, filePath, content string, expectedModTime int64) (FileWriteResult, error) {
