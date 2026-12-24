@@ -2032,8 +2032,8 @@ mod tests {
 
     #[test]
     fn sidebar_scroll_and_session_containers_enforce_full_width_and_min_w_0() {
-        let src = include_str!("sidebar.rs");
-        let prod = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+        let src = include_str!("sidebar.rs").replace("\r\n", "\n");
+        let prod = src.split("\n#[cfg(test)]").next().unwrap_or(&src);
 
         // #sidebar-scroll must carry .w_full() and .min_w_0() so flex_col never collapses children.
         let scroll_idx = prod
