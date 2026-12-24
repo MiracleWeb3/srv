@@ -82,6 +82,7 @@ type server struct {
 	pairs         map[[32]byte]time.Time
 	proxy         *httputil.ReverseProxy
 	workerProxies map[string]cachedWorkerProxy
+	sessionRoutes sync.Map // sessionID -> cachedSessionRoute
 	nextSweep     time.Time
 	catalogSnap   atomic.Pointer[catalogSnapshot]
 }
@@ -474,7 +475,8 @@ func (s *server) handler(private bool) http.Handler {
 		isBrowserRoute := parts[0] == "browser" && role == "owner" && (len(parts) == 1 && r.Method == http.MethodGet ||
 			len(parts) == 2 && (((parts[1] == "status" || parts[1] == "stream") && r.Method == http.MethodGet) ||
 				((parts[1] == "start" || parts[1] == "navigate") && r.Method == http.MethodPost)))
-		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isFilesRoute || isExecRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts) || isSoundPacksRoute(r, parts)
+		isSessionBatchRoute := (route == "sessions/fleet" || route == "sessions/ask-batch" || route == "sessions/wait") && r.Method == http.MethodPost
+		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isSessionBatchRoute || isFilesRoute || isExecRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts) || isSoundPacksRoute(r, parts)
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream", "output":
@@ -485,6 +487,10 @@ func (s *server) handler(private bool) http.Handler {
 		}
 		if private && r.Method == http.MethodGet {
 			if route == "visible-sessions" && s.worker {
+				if r.URL.Query().Get("compact") == "1" {
+					jsonOut(w, s.visibleCompactSessions(v))
+					return
+				}
 				jsonOut(w, s.visibleSessions(v, r.URL.Query().Get("preview") == "1"))
 				return
 			}
@@ -533,7 +539,7 @@ func (s *server) handler(private bool) http.Handler {
 			jsonOut(w, s.cfg.address()+"?key="+url.QueryEscape(s.cfg.TeamKey))
 			return
 		}
-		if v.policy != nil && v.policy.ReadOnly && (route == "sessions" || route == "dirs" || route == "exec") && r.Method == http.MethodPost {
+		if v.policy != nil && v.policy.ReadOnly && (route == "sessions" || route == "sessions/fleet" || route == "sessions/ask-batch" || route == "dirs" || route == "exec") && r.Method == http.MethodPost {
 			http.Error(w, "Read-only access", http.StatusForbidden)
 			return
 		}
@@ -629,9 +635,25 @@ func (s *server) handler(private bool) http.Handler {
 			s.handleBrowser(w, r, parts)
 			return
 		}
+		if route == "sessions/fleet" && r.Method == http.MethodPost {
+			s.handleSessionsFleet(w, r, v)
+			return
+		}
+		if route == "sessions/ask-batch" && r.Method == http.MethodPost {
+			s.handleSessionsAskBatch(w, r, v)
+			return
+		}
+		if route == "sessions/wait" && r.Method == http.MethodPost {
+			s.handleSessionsWait(w, r, v)
+			return
+		}
 		if route == "sessions" {
 			switch r.Method {
 			case "GET":
+				if r.URL.Query().Get("compact") == "1" {
+					jsonOut(w, s.visibleCompactSessions(v))
+					return
+				}
 				jsonOut(w, s.visibleSessions(v, r.URL.Query().Get("preview") == "1"))
 				return
 			case "POST":

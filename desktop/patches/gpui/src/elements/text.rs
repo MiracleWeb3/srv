@@ -46,10 +46,10 @@ impl Element for &'static str {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self)
+        text_layout.prepaint(bounds, self, window, cx)
     }
 
     fn paint(
@@ -112,10 +112,10 @@ impl Element for SharedString {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref())
+        text_layout.prepaint(bounds, self.as_ref(), window, cx)
     }
 
     fn paint(
@@ -279,10 +279,10 @@ impl Element for StyledText {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        self.layout.prepaint(bounds, &self.text)
+        self.layout.prepaint(bounds, &self.text, window, cx)
     }
 
     fn paint(
@@ -319,9 +319,47 @@ struct TextLayoutInner {
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+    source_text: SharedString,
+    source_runs: Vec<TextRun>,
+    text_style: TextStyle,
+    font_size: Pixels,
 }
 
 impl TextLayout {
+    /// Returns true when a Taffy `<= 0px` speculative probe should not overwrite an
+    /// already-shaped positive-width (or unconstrained) `TextLayoutInner`.
+    #[doc(hidden)]
+    pub fn should_preserve_existing_on_zero_probe(
+        truncate_width: Option<Pixels>,
+        existing_truncate: Option<Pixels>,
+        existing_has_size: bool,
+    ) -> bool {
+        truncate_width.is_some_and(|w| w <= Pixels(0.0))
+            && existing_has_size
+            && existing_truncate.is_none_or(|prev| prev > Pixels(0.0))
+    }
+
+    /// Returns true when `prepaint(bounds)` must re-truncate and re-shape from pristine
+    /// source text because the cached measurement does not match the final assigned width.
+    #[doc(hidden)]
+    pub fn needs_prepaint_retruncate(
+        prev_truncate: Option<Pixels>,
+        measured_width: Option<Pixels>,
+        target_truncate: Pixels,
+    ) -> bool {
+        if target_truncate <= Pixels(0.0) {
+            return false;
+        }
+        match prev_truncate {
+            Some(prev) if prev + Pixels(0.5) < target_truncate => true,
+            Some(prev) if prev > target_truncate + Pixels(0.5) => {
+                measured_width.is_some_and(|w| w > target_truncate + Pixels(0.5))
+            }
+            None => measured_width.is_some_and(|w| w > target_truncate + Pixels(0.5)),
+            _ => false,
+        }
+    }
+
     fn layout(
         &self,
         text: SharedString,
@@ -379,9 +417,20 @@ impl TextLayout {
                     return text_layout.size.unwrap();
                 }
 
+                // Taffy frequently probes flex_1() (flex_basis: 0%) children at Definite(0px)
+                // even after shaping them at their real width. Never allow a <= 0px probe pass
+                // to clobber an already-shaped positive-width layout.
+                let preserve_existing = element_state.0.borrow().as_ref().is_some_and(|existing| {
+                    Self::should_preserve_existing_on_zero_probe(
+                        truncate_width,
+                        existing.truncate_width,
+                        existing.size.is_some(),
+                    )
+                });
+
                 let mut pass_runs = runs.clone();
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
-                let text = if let Some(truncate_width) = truncate_width {
+                let shaped_text = if let Some(truncate_width) = truncate_width {
                     line_wrapper.truncate_line(
                         text.clone(),
                         truncate_width,
@@ -391,12 +440,12 @@ impl TextLayout {
                 } else {
                     text.clone()
                 };
-                let len = text.len();
+                let len = shaped_text.len();
 
                 let Some(lines) = window
                     .text_system()
                     .shape_text(
-                        text,
+                        shaped_text,
                         font_size,
                         &pass_runs,
                         wrap_width,            // Wrap if we know the width.
@@ -404,15 +453,21 @@ impl TextLayout {
                     )
                     .log_err()
                 else {
-                    element_state.0.borrow_mut().replace(TextLayoutInner {
-                        lines: Default::default(),
-                        len: 0,
-                        line_height,
-                        wrap_width,
-                        truncate_width,
-                        size: Some(Size::default()),
-                        bounds: None,
-                    });
+                    if !preserve_existing {
+                        element_state.0.borrow_mut().replace(TextLayoutInner {
+                            lines: Default::default(),
+                            len: 0,
+                            line_height,
+                            wrap_width,
+                            truncate_width,
+                            size: Some(Size::default()),
+                            bounds: None,
+                            source_text: text.clone(),
+                            source_runs: runs.clone(),
+                            text_style: text_style.clone(),
+                            font_size,
+                        });
+                    }
                     return Size::default();
                 };
 
@@ -423,28 +478,93 @@ impl TextLayout {
                     size.width = size.width.max(line_size.width).ceil();
                 }
 
-                element_state.0.borrow_mut().replace(TextLayoutInner {
-                    lines,
-                    len,
-                    line_height,
-                    wrap_width,
-                    truncate_width,
-                    size: Some(size),
-                    bounds: None,
-                });
+                if !preserve_existing {
+                    element_state.0.borrow_mut().replace(TextLayoutInner {
+                        lines,
+                        len,
+                        line_height,
+                        wrap_width,
+                        truncate_width,
+                        size: Some(size),
+                        bounds: None,
+                        source_text: text.clone(),
+                        source_runs: runs.clone(),
+                        text_style: text_style.clone(),
+                        font_size,
+                    });
+                }
 
                 size
             }
         })
     }
 
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &mut Window, cx: &mut App) {
         let mut element_state = self.0.borrow_mut();
-        let element_state = element_state
+        let state = element_state
             .as_mut()
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
-        element_state.bounds = Some(bounds);
+        state.bounds = Some(bounds);
+
+        // Authoritative final-bounds sync: if Taffy's last measure() call was a stale 0px probe
+        // or cached at a different width than the final assigned bounds, re-shape cleanly from
+        // the pristine source text so .truncate() labels can NEVER freeze at "…" inside a wide box.
+        if bounds.size.width > Pixels(0.0)
+            && let Some(TextOverflow::Truncate(truncation_suffix)) =
+                state.text_style.text_overflow.clone()
+        {
+            let target_truncate = match state.text_style.line_clamp {
+                Some(max_lines) => bounds.size.width * max_lines,
+                None => bounds.size.width,
+            };
+            let needs_reshape = Self::needs_prepaint_retruncate(
+                state.truncate_width,
+                state.size.map(|s| s.width),
+                target_truncate,
+            );
+            if needs_reshape {
+                let wrap_width = if state.text_style.white_space == WhiteSpace::Normal {
+                    Some(bounds.size.width)
+                } else {
+                    None
+                };
+                let mut pass_runs = state.source_runs.clone();
+                let mut line_wrapper = cx
+                    .text_system()
+                    .line_wrapper(state.text_style.font(), state.font_size);
+                let shaped_text = line_wrapper.truncate_line(
+                    state.source_text.clone(),
+                    target_truncate,
+                    &truncation_suffix,
+                    &mut pass_runs,
+                );
+                let len = shaped_text.len();
+                if let Some(lines) = window
+                    .text_system()
+                    .shape_text(
+                        shaped_text,
+                        state.font_size,
+                        &pass_runs,
+                        wrap_width,
+                        state.text_style.line_clamp,
+                    )
+                    .log_err()
+                {
+                    let mut size: Size<Pixels> = Size::default();
+                    for line in &lines {
+                        let line_size = line.size(state.line_height);
+                        size.height += line_size.height;
+                        size.width = size.width.max(line_size.width).ceil();
+                    }
+                    state.lines = lines;
+                    state.len = len;
+                    state.wrap_width = wrap_width;
+                    state.truncate_width = Some(target_truncate);
+                    state.size = Some(size);
+                }
+            }
+        }
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {

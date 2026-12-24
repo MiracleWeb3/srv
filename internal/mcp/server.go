@@ -15,12 +15,12 @@ import (
 const (
 	defaultProtocolVersion = "2024-11-05"
 	serverName             = "srv-mcp"
-	serverVersion          = "2.0.0"
+	serverVersion          = "3.0.0"
 )
 
 // MCPInstructions returns the built-in system instructions advertised during MCP initialize.
 func MCPInstructions() string {
-	return "SRV Swiss-Army-Knife MCP: use srv_exec for fast zero-idle (<1ms server) command or parallel batch execution (use argv for direct execve without shell overhead). Use srv_edit for atomic multi-hunk search-and-replace edits on remote files. Use srv_transfer (binary upload/download with SHA-256 zero-copy skip) and srv_sync (12-way parallel HTTP/2 directory push/pull delta sync) instead of external ssh/scp/rsync. Use srv_files for list/read (supports start_line/end_line and offset/limit)/write/stat/mkdir/delete/rename. Use srv_hosts, srv_sessions, srv_new_session, srv_session_ctl (close/restart/rename/resize/share), srv_ask (supports done_marker for 0ms wait), srv_read, and srv_send for live interactive SRV Desktop sessions."
+	return "SRV Swiss-Army-Knife MCP v3 (14 tools): use srv_fleet (or batch srv_new_session) to spawn N configured agent sessions in ONE parallel call with native model, effort, auto_trust, git worktrees, and initial prompts. Use srv_ask with wait: false for sub-10ms fire-and-forget or prompts: [...] for single-call batch dispatch (pass exact 32-hex ID to skip lookup). Use srv_sessions with compact: true / filter / state for <1KB structured status and srv_wait for zero-polling event-driven barriers. Use srv_exec (<1ms zero-idle commands & parallel batches), srv_edit (atomic server-side edits), srv_transfer (SHA-256 skip binary transfer), srv_sync (parallel HTTP/2 directory delta sync), srv_files, srv_session_ctl, srv_read, srv_send, and srv_hosts."
 }
 
 type rpcRequest struct {

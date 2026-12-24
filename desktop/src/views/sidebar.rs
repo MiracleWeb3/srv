@@ -247,6 +247,8 @@ pub fn render_sidebar(
                 let act_add_s = on_action.clone();
                 let act_reord = on_action.clone();
                 let block = div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .child(section_header(
@@ -283,6 +285,8 @@ pub fn render_sidebar(
                     .when(props.servers_expanded, |col| {
                         col.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .py(theme::s(3.0))
                                 .flex()
                                 .flex_col()
@@ -466,6 +470,8 @@ pub fn render_sidebar(
                 let act_team_tog = on_action.clone();
                 let act_team_reord = on_action.clone();
                 let block = div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .child(section_header(
@@ -506,6 +512,8 @@ pub fn render_sidebar(
                     .when(props.personal_expanded, |col| {
                         col.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .py(theme::s(3.0))
                                 .flex()
                                 .flex_col()
@@ -600,12 +608,16 @@ pub fn render_sidebar(
                         .when(props.team_expanded, |c| {
                             c.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .py(theme::s(3.0))
                                     .flex()
                                     .flex_col()
                                     .gap(theme::s(1.0))
                                     .children(team_groups.iter().map(|(worker, list)| {
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .child(
@@ -757,6 +769,8 @@ pub fn render_sidebar(
                 };
 
                 let block = div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .child(
@@ -1112,6 +1126,8 @@ pub fn render_sidebar(
                     div()
                         .id("sidebar-scroll")
                         .flex_1()
+                        .w_full()
+                        .min_w_0()
                         .min_h_0()
                         .overflow_y_scroll()
                         .px(theme::s(6.0))
@@ -1936,4 +1952,107 @@ fn render_session_row(
                 |el, d| el.opacity(d),
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{px, TextLayout};
+
+    #[test]
+    fn text_layout_guards_prevent_sidebar_zero_width_ellipsis_collapse() {
+        // 1. Late Taffy Definite(0px) probe after a real 144px measure pass MUST NOT
+        //    clobber the already-shaped positive-width layout.
+        assert!(TextLayout::should_preserve_existing_on_zero_probe(
+            Some(px(0.0)),
+            Some(px(144.0)),
+            true,
+        ));
+        assert!(TextLayout::should_preserve_existing_on_zero_probe(
+            Some(px(-1.0)),
+            None,
+            true,
+        ));
+        // Initial 0px probe (no existing layout yet) or genuine positive widths are not skipped.
+        assert!(!TextLayout::should_preserve_existing_on_zero_probe(
+            Some(px(0.0)),
+            None,
+            false,
+        ));
+        assert!(!TextLayout::should_preserve_existing_on_zero_probe(
+            Some(px(144.0)),
+            Some(px(0.0)),
+            true,
+        ));
+
+        // 2. If only a 0px probe ran before prepaint(144px) (or a narrower cached width ran),
+        //    prepaint MUST trigger re-truncation from pristine source text to 144px.
+        assert!(TextLayout::needs_prepaint_retruncate(
+            Some(px(0.0)),
+            Some(px(9.0)),
+            px(144.0),
+        ));
+        assert!(TextLayout::needs_prepaint_retruncate(
+            Some(px(96.0)),
+            Some(px(96.0)),
+            px(144.0),
+        ));
+
+        // 3. Hovering a row shrinks its text box from 144px to 96px: overflowing 112px title
+        //    MUST re-truncate cleanly to 96px, while a 52px title that already fits is a no-op.
+        assert!(TextLayout::needs_prepaint_retruncate(
+            Some(px(144.0)),
+            Some(px(112.0)),
+            px(96.0),
+        ));
+        assert!(!TextLayout::needs_prepaint_retruncate(
+            Some(px(144.0)),
+            Some(px(52.0)),
+            px(96.0),
+        ));
+
+        // 4. Exact-width fast path (including fractional HiDPI rounding within 0.5px) does zero work.
+        assert!(!TextLayout::needs_prepaint_retruncate(
+            Some(px(144.0)),
+            Some(px(120.0)),
+            px(144.25),
+        ));
+
+        // 5. Unconstrained MinContent/MaxContent shape that overflows final bounds MUST truncate.
+        assert!(TextLayout::needs_prepaint_retruncate(
+            None,
+            Some(px(160.0)),
+            px(144.0),
+        ));
+        assert!(!TextLayout::needs_prepaint_retruncate(
+            None,
+            Some(px(80.0)),
+            px(144.0),
+        ));
+    }
+
+    #[test]
+    fn sidebar_scroll_and_session_containers_enforce_full_width_and_min_w_0() {
+        let src = include_str!("sidebar.rs");
+        let prod = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+
+        // #sidebar-scroll must carry .w_full() and .min_w_0() so flex_col never collapses children.
+        let scroll_idx = prod
+            .find(".id(\"sidebar-scroll\")")
+            .expect("sidebar-scroll id present");
+        let scroll_chunk = &prod[scroll_idx..scroll_idx + 240];
+        assert!(
+            scroll_chunk.contains(".w_full()") && scroll_chunk.contains(".min_w_0()"),
+            "sidebar-scroll missing .w_full().min_w_0(): {scroll_chunk}"
+        );
+
+        // render_session_row title & subtitle labels must keep .w_full().min_w_0().truncate().
+        let row_idx = prod
+            .find("fn render_session_row(")
+            .expect("render_session_row present");
+        let row_src = &prod[row_idx..];
+        assert!(
+            row_src.matches(".w_full()\n                        .min_w_0()\n                        .truncate()").count() >= 2,
+            "render_session_row title and subtitle must both declare .w_full().min_w_0().truncate()"
+        );
+    }
 }

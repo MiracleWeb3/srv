@@ -29,19 +29,38 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 		case "install", "config":
 			return runInstallCLI(args[0], args[1:], out)
 		case "export-schemas":
-			dir := ""
 			if len(args) > 1 {
-				dir = args[1]
-			} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-				dir = filepath.Join(home, ".gemini", "antigravity", "mcp", "srv")
-			}
-			if dir == "" {
-				return errors.New("usage: srv mcp export-schemas <dir>")
-			}
-			if err := ExportToolSchemas(dir); err != nil {
+				dir := args[1]
+				if err := ExportToolSchemas(dir); err != nil {
+					return err
+				}
+				_, err := fmt.Fprintf(out, "Exported SRV MCP schemas to %s\n", dir)
 				return err
 			}
-			_, err := fmt.Fprintf(out, "Exported SRV MCP schemas to %s\n", dir)
+			home, err := os.UserHomeDir()
+			if err != nil || home == "" {
+				return errors.New("usage: srv mcp export-schemas <dir>")
+			}
+			exported := []string{}
+			candidates := []string{
+				filepath.Join(home, ".gemini", "antigravity", "mcp", "srv"),
+				filepath.Join(home, ".gemini", "antigravity-cli", "mcp", "srv"),
+			}
+			for _, dir := range candidates {
+				if st, sErr := os.Stat(filepath.Dir(dir)); sErr == nil && st.IsDir() {
+					if err := ExportToolSchemas(dir); err != nil {
+						return err
+					}
+					exported = append(exported, dir)
+				}
+			}
+			if len(exported) == 0 {
+				if err := ExportToolSchemas(candidates[0]); err != nil {
+					return err
+				}
+				exported = append(exported, candidates[0])
+			}
+			_, err = fmt.Fprintf(out, "Exported SRV MCP schemas to %s\n", strings.Join(exported, ", "))
 			return err
 		}
 	}
@@ -164,9 +183,13 @@ func runInstallCLI(verb string, args []string, out io.Writer) error {
 		return err
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		schemaDir := filepath.Join(home, ".gemini", "antigravity", "mcp", serverKey)
-		if st, sErr := os.Stat(schemaDir); sErr == nil && st.IsDir() {
-			_ = ExportToolSchemas(schemaDir)
+		for _, base := range []string{
+			filepath.Join(home, ".gemini", "antigravity", "mcp"),
+			filepath.Join(home, ".gemini", "antigravity-cli", "mcp"),
+		} {
+			if st, sErr := os.Stat(base); sErr == nil && st.IsDir() {
+				_ = ExportToolSchemas(filepath.Join(base, serverKey))
+			}
 		}
 	}
 	_, err := fmt.Fprintf(out, "Registered MCP server %q in %s\nCommand: %s %s\nRestart or refresh Antigravity to load the new srv_* tools.\n",

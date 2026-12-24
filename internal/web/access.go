@@ -11,9 +11,11 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"srv.local/launcher/internal/command"
+	"srv.local/launcher/internal/sessionwire"
 )
 
 type viewer struct {
@@ -33,6 +35,11 @@ type namedWorker struct {
 type cachedWorkerProxy struct {
 	socket string
 	proxy  *httputil.ReverseProxy
+}
+
+type cachedSessionRoute struct {
+	proxy     *httputil.ReverseProxy
+	expiresAt int64
 }
 
 func withViewer(r *http.Request, v viewer) *http.Request {
@@ -182,11 +189,11 @@ func workerRequest(r *http.Request, method, path string, v viewer) *http.Request
 func workerJSON(r *http.Request, proxy *httputil.ReverseProxy, path string, v viewer, out any) bool {
 	return workerJSONCtx(r.Context(), proxy, path, v, out)
 }
-func workerJSONCtx(ctx context.Context, proxy *httputil.ReverseProxy, path string, v viewer, out any) bool {
+func workerJSONTimeout(ctx context.Context, proxy *httputil.ReverseProxy, path string, v viewer, timeout time.Duration, out any) bool {
 	if proxy == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req := workerRequestCtx(ctx, http.MethodGet, path, v)
 	if proxy.Director != nil {
@@ -202,6 +209,61 @@ func workerJSONCtx(ctx context.Context, proxy *httputil.ReverseProxy, path strin
 	}
 	defer res.Body.Close()
 	return res.StatusCode == 200 && json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(out) == nil
+}
+
+func workerJSONCtx(ctx context.Context, proxy *httputil.ReverseProxy, path string, v viewer, out any) bool {
+	return workerJSONTimeout(ctx, proxy, path, v, 2*time.Second, out)
+}
+
+func (s *server) resolveSessionProxy(ctx context.Context, sessionID string, candidates []*httputil.ReverseProxy, v viewer) *httputil.ReverseProxy {
+	if len(candidates) == 0 {
+		return nil
+	}
+	nowNano := time.Now().UnixNano()
+	if raw, ok := s.sessionRoutes.Load(sessionID); ok {
+		entry := raw.(cachedSessionRoute)
+		if nowNano < entry.expiresAt && entry.proxy != nil {
+			for _, c := range candidates {
+				if c == entry.proxy {
+					return entry.proxy
+				}
+			}
+		}
+	}
+	if len(candidates) == 1 {
+		s.sessionRoutes.Store(sessionID, cachedSessionRoute{proxy: candidates[0], expiresAt: nowNano + int64(30*time.Second)})
+		return candidates[0]
+	}
+
+	check := "/api/session-access/" + sessionID
+	probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	hits := make([]bool, len(candidates))
+	var wg sync.WaitGroup
+	for i, p := range candidates {
+		if p == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, pr *httputil.ReverseProxy) {
+			defer wg.Done()
+			var meta Info
+			if workerJSONTimeout(probeCtx, pr, check, v, 450*time.Millisecond, &meta) {
+				hits[idx] = true
+				if idx == 0 {
+					cancel()
+				}
+			}
+		}(i, p)
+	}
+	wg.Wait()
+	for i, ok := range hits {
+		if ok {
+			s.sessionRoutes.Store(sessionID, cachedSessionRoute{proxy: candidates[i], expiresAt: nowNano + int64(30*time.Second)})
+			return candidates[i]
+		}
+	}
+	return nil
 }
 func workerPostCtx(ctx context.Context, proxy *httputil.ReverseProxy, path string, v viewer) bool {
 	if proxy == nil {
@@ -230,6 +292,10 @@ func (s *server) dropWorkerProxy(id string) {
 	s.mu.Unlock()
 }
 func (s *server) collectSessions(ctx context.Context, v viewer, preview bool) []Info {
+	return s.collectSessionsParallel(ctx, v, preview)
+}
+
+func (s *server) collectSessionsParallel(ctx context.Context, v viewer, preview bool) []Info {
 	if s.proxy == nil && s.ownerProxy == nil {
 		return s.visibleSessions(v, preview)
 	}
@@ -237,57 +303,31 @@ func (s *server) collectSessions(ctx context.Context, v viewer, preview bool) []
 	if preview {
 		path += "?preview=1"
 	}
-	if v.role == "owner" {
-		all := []Info{}
-		seen := map[string]bool{}
-		addRows := func(rows []Info, workerTag string, forceTag bool) {
-			for i := range rows {
-				if seen[rows[i].ID] {
-					continue
-				}
-				seen[rows[i].ID] = true
-				if forceTag || (workerTag != "" && rows[i].Worker == "") {
-					rows[i].Worker = workerTag
-				}
-				rows[i].ReadOnly = false
-				all = append(all, rows[i])
-			}
-		}
+
+	type fetchSlot struct {
+		proxy      *httputil.ReverseProxy
+		fallback   string
+		workerTag  string
+		forceTag   bool
+		sharedOnly bool
+	}
+
+	var slots []fetchSlot
+	switch {
+	case v.role == "owner":
 		if s.ownerProxy != nil {
-			var rows []Info
-			ok := workerJSONCtx(ctx, s.ownerProxy, path, v, &rows)
-			if !ok {
-				ok = workerJSONCtx(ctx, s.ownerProxy, "/api/sessions", v, &rows)
-			}
-			if ok {
-				addRows(rows, "", true)
-			}
+			slots = append(slots, fetchSlot{proxy: s.ownerProxy, fallback: "/api/sessions", workerTag: "", forceTag: true})
 			if s.proxy != nil {
-				var teamRows []Info
-				if workerJSONCtx(ctx, s.proxy, path, v, &teamRows) {
-					addRows(teamRows, "team", false)
-				}
+				slots = append(slots, fetchSlot{proxy: s.proxy, workerTag: "team"})
 			}
 		} else if s.proxy != nil {
-			var rows []Info
-			ok := workerJSONCtx(ctx, s.proxy, path, v, &rows)
-			if !ok {
-				ok = workerJSONCtx(ctx, s.proxy, "/api/sessions", v, &rows)
-			}
-			if ok {
-				addRows(rows, "", false)
-			}
+			slots = append(slots, fetchSlot{proxy: s.proxy, fallback: "/api/sessions"})
 		}
 		for _, nw := range s.allWorkerProxies() {
-			var rows []Info
-			if workerJSONCtx(ctx, nw.proxy, path, v, &rows) {
-				addRows(rows, nw.id, false)
-			}
+			slots = append(slots, fetchSlot{proxy: nw.proxy, workerTag: nw.id})
 		}
-		sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
-		return all
-	}
-	if v.policy != nil {
+
+	case v.policy != nil:
 		var workerSocket string
 		if s.grants != nil {
 			if gr, ok := s.grants.Get(v.id); ok {
@@ -297,36 +337,215 @@ func (s *server) collectSessions(ctx context.Context, v viewer, preview bool) []
 				workerSocket = gr.Socket
 			}
 		}
-		primary := s.workerProxyFor(v.id, workerSocket)
-		all := []Info{}
-		if primary != nil {
-			var ownRows []Info
-			if workerJSONCtx(ctx, primary, path, v, &ownRows) {
-				all = append(all, ownRows...)
-			}
+		if primary := s.workerProxyFor(v.id, workerSocket); primary != nil {
+			slots = append(slots, fetchSlot{proxy: primary})
 		}
 		if s.ownerProxy != nil {
-			var sharedRows []Info
-			if workerJSONCtx(ctx, s.ownerProxy, path, v, &sharedRows) {
-				for _, row := range sharedRows {
-					if row.Shared {
-						row.ReadOnly = true
-						all = append(all, row)
-					}
-				}
+			slots = append(slots, fetchSlot{proxy: s.ownerProxy, sharedOnly: true})
+		}
+
+	default:
+		for _, worker := range []*httputil.ReverseProxy{s.proxy, s.ownerProxy} {
+			if worker != nil {
+				slots = append(slots, fetchSlot{proxy: worker})
 			}
 		}
-		sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
-		return all
 	}
-	all := []Info{}
-	for _, worker := range []*httputil.ReverseProxy{s.proxy, s.ownerProxy} {
-		var rows []Info
-		if workerJSONCtx(ctx, worker, path, v, &rows) {
-			all = append(all, rows...)
+
+	if len(slots) == 0 {
+		return []Info{}
+	}
+
+	results := make([][]Info, len(slots))
+	var wg sync.WaitGroup
+	for i, sl := range slots {
+		wg.Add(1)
+		go func(idx int, slot fetchSlot) {
+			defer wg.Done()
+			var rows []Info
+			ok := workerJSONTimeout(ctx, slot.proxy, path, v, 1500*time.Millisecond, &rows)
+			if !ok && slot.fallback != "" {
+				ok = workerJSONTimeout(ctx, slot.proxy, slot.fallback, v, 1500*time.Millisecond, &rows)
+			}
+			if ok {
+				results[idx] = rows
+			}
+		}(i, sl)
+	}
+	wg.Wait()
+
+	all := make([]Info, 0, 16)
+	seen := map[string]bool{}
+	for i, rows := range results {
+		slot := slots[i]
+		for j := range rows {
+			row := rows[j]
+			if slot.sharedOnly {
+				if !row.Shared {
+					continue
+				}
+				row.ReadOnly = true
+			}
+			if v.role == "owner" {
+				if seen[row.ID] {
+					continue
+				}
+				seen[row.ID] = true
+				if slot.forceTag || (slot.workerTag != "" && row.Worker == "") {
+					row.Worker = slot.workerTag
+				}
+				row.ReadOnly = false
+			}
+			all = append(all, row)
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
+	return all
+}
+
+type compactOrLegacyRow struct {
+	ID       string   `json:"id"`
+	Name     string   `json:"name,omitempty"`
+	Agent    string   `json:"agent"`
+	Dir      string   `json:"dir"`
+	Worker   string   `json:"worker,omitempty"`
+	State    string   `json:"state,omitempty"`
+	Model    string   `json:"model,omitempty"`
+	Effort   string   `json:"effort,omitempty"`
+	CtxPct   *int     `json:"ctx_pct,omitempty"`
+	LastLine string   `json:"last_line,omitempty"`
+	// Legacy Info fallback fields when talking to a pre-upgrade worker:
+	Preview []string `json:"preview,omitempty"`
+	Waiting bool     `json:"waiting,omitempty"`
+	Exited  bool     `json:"exited,omitempty"`
+	Shell   bool     `json:"shell,omitempty"`
+	Shared  bool     `json:"shared,omitempty"`
+	Started int64    `json:"started,omitempty"`
+}
+
+func (row compactOrLegacyRow) toCompact() sessionwire.CompactSession {
+	if row.State != "" {
+		return sessionwire.CompactSession{
+			ID:       row.ID,
+			Name:     row.Name,
+			Agent:    row.Agent,
+			Dir:      row.Dir,
+			Worker:   row.Worker,
+			State:    row.State,
+			Model:    row.Model,
+			Effort:   row.Effort,
+			CtxPct:   row.CtxPct,
+			LastLine: row.LastLine,
+		}
+	}
+	return ExtractCompactSession(Info{
+		ID:      row.ID,
+		Launch:  Launch{Agent: row.Agent, Dir: row.Dir, Name: row.Name, Model: row.Model, Effort: row.Effort},
+		Worker:  row.Worker,
+		Preview: row.Preview,
+		Waiting: row.Waiting,
+		Exited:  row.Exited,
+		Shell:   row.Shell,
+	}, nil)
+}
+
+func (s *server) collectCompactSessions(ctx context.Context, v viewer) []sessionwire.CompactSession {
+	if s.proxy == nil && s.ownerProxy == nil {
+		return s.visibleCompactSessions(v)
+	}
+	const compactPath = "/api/visible-sessions?compact=1&preview=1"
+
+	type fetchSlot struct {
+		proxy      *httputil.ReverseProxy
+		fallback   string
+		workerTag  string
+		forceTag   bool
+		sharedOnly bool
+	}
+
+	var slots []fetchSlot
+	switch {
+	case v.role == "owner":
+		if s.ownerProxy != nil {
+			slots = append(slots, fetchSlot{proxy: s.ownerProxy, fallback: "/api/sessions?compact=1&preview=1", workerTag: "", forceTag: true})
+			if s.proxy != nil {
+				slots = append(slots, fetchSlot{proxy: s.proxy, workerTag: "team"})
+			}
+		} else if s.proxy != nil {
+			slots = append(slots, fetchSlot{proxy: s.proxy, fallback: "/api/sessions?compact=1&preview=1"})
+		}
+		for _, nw := range s.allWorkerProxies() {
+			slots = append(slots, fetchSlot{proxy: nw.proxy, workerTag: nw.id})
+		}
+
+	case v.policy != nil:
+		var workerSocket string
+		if s.grants != nil {
+			if gr, ok := s.grants.Get(v.id); ok {
+				if !gr.Active(time.Now()) {
+					return []sessionwire.CompactSession{}
+				}
+				workerSocket = gr.Socket
+			}
+		}
+		if primary := s.workerProxyFor(v.id, workerSocket); primary != nil {
+			slots = append(slots, fetchSlot{proxy: primary})
+		}
+		if s.ownerProxy != nil {
+			slots = append(slots, fetchSlot{proxy: s.ownerProxy, sharedOnly: true})
+		}
+
+	default:
+		for _, worker := range []*httputil.ReverseProxy{s.proxy, s.ownerProxy} {
+			if worker != nil {
+				slots = append(slots, fetchSlot{proxy: worker})
+			}
+		}
+	}
+
+	if len(slots) == 0 {
+		return []sessionwire.CompactSession{}
+	}
+
+	results := make([][]compactOrLegacyRow, len(slots))
+	var wg sync.WaitGroup
+	for i, sl := range slots {
+		wg.Add(1)
+		go func(idx int, slot fetchSlot) {
+			defer wg.Done()
+			var rows []compactOrLegacyRow
+			ok := workerJSONTimeout(ctx, slot.proxy, compactPath, v, 1500*time.Millisecond, &rows)
+			if !ok && slot.fallback != "" {
+				ok = workerJSONTimeout(ctx, slot.proxy, slot.fallback, v, 1500*time.Millisecond, &rows)
+			}
+			if ok {
+				results[idx] = rows
+			}
+		}(i, sl)
+	}
+	wg.Wait()
+
+	all := make([]sessionwire.CompactSession, 0, 16)
+	seen := map[string]bool{}
+	for i, rows := range results {
+		slot := slots[i]
+		for _, raw := range rows {
+			if slot.sharedOnly && !raw.Shared {
+				continue
+			}
+			cs := raw.toCompact()
+			if v.role == "owner" {
+				if seen[cs.ID] {
+					continue
+				}
+				seen[cs.ID] = true
+				if slot.forceTag || (slot.workerTag != "" && cs.Worker == "") {
+					cs.Worker = slot.workerTag
+				}
+			}
+			all = append(all, cs)
+		}
+	}
 	return all
 }
 func (s *server) workerProxyFor(id, socket string) *httputil.ReverseProxy {
@@ -390,7 +609,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			primary = s.browserProxy
 		}
 		workerQuery := r.URL.Query().Get("worker")
-		canTarget := route == "catalog" || route == "dirs" || route == "exec" || parts[0] == "files" || (route == "sessions" && r.Method == http.MethodPost)
+		canTarget := route == "catalog" || route == "dirs" || route == "exec" || parts[0] == "files" || ((route == "sessions" || route == "sessions/fleet" || route == "sessions/ask-batch" || route == "sessions/wait") && r.Method == http.MethodPost)
 		if workerQuery != "" && canTarget {
 			if s.grants == nil {
 				missing(w)
@@ -418,64 +637,17 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 
 		workerProxies := s.allWorkerProxies()
 		if route == "sessions" && r.Method == http.MethodGet && (s.ownerProxy != nil || len(workerProxies) > 0) {
-			all := []Info{}
-			seen := map[string]bool{}
-			addRows := func(rows []Info, workerTag string, forceTag bool) {
-				for i := range rows {
-					if seen[rows[i].ID] {
-						continue
-					}
-					seen[rows[i].ID] = true
-					if forceTag || (workerTag != "" && rows[i].Worker == "") {
-						rows[i].Worker = workerTag
-					}
-					rows[i].ReadOnly = false
-					all = append(all, rows[i])
-				}
+			if r.URL.Query().Get("compact") == "1" {
+				all := s.collectCompactSessions(r.Context(), v)
+				jsonOut(w, all)
+				return
 			}
-			path := "/api/visible-sessions"
-			if r.URL.Query().Get("preview") == "1" {
-				path += "?preview=1"
-			}
-			if s.ownerProxy != nil {
-				var rows []Info
-				ok := workerJSON(r, s.ownerProxy, path, v, &rows)
-				if !ok {
-					ok = workerJSON(r, s.ownerProxy, "/api/sessions", v, &rows)
-				}
-				if ok {
-					addRows(rows, "", true)
-				}
-				if s.proxy != nil {
-					var teamRows []Info
-					if workerJSON(r, s.proxy, path, v, &teamRows) {
-						addRows(teamRows, "team", false)
-					}
-				}
-			} else if s.proxy != nil {
-				var rows []Info
-				ok := workerJSON(r, s.proxy, path, v, &rows)
-				if !ok {
-					ok = workerJSON(r, s.proxy, "/api/sessions", v, &rows)
-				}
-				if ok {
-					addRows(rows, "", false)
-				}
-			}
-			for _, nw := range workerProxies {
-				var rows []Info
-				if workerJSON(r, nw.proxy, path, v, &rows) {
-					addRows(rows, nw.id, false)
-				}
-			}
-			sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
+			all := s.collectSessionsParallel(r.Context(), v, r.URL.Query().Get("preview") == "1")
 			jsonOut(w, all)
 			return
 		}
 
 		if len(parts) == 3 && parts[0] == "sessions" && (s.ownerProxy != nil || len(workerProxies) > 0) {
-			check := "/api/session-access/" + parts[1]
-			var meta Info
 			candidates := make([]*httputil.ReverseProxy, 0, 2+len(workerProxies))
 			for _, p := range []*httputil.ReverseProxy{s.ownerProxy, s.proxy} {
 				if p != nil {
@@ -485,11 +657,8 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			for _, nw := range workerProxies {
 				candidates = append(candidates, nw.proxy)
 			}
-			for _, p := range candidates {
-				if workerJSON(r, p, check, v, &meta) {
-					primary = p
-					break
-				}
+			if found := s.resolveSessionProxy(r.Context(), parts[1], candidates, v); found != nil {
+				primary = found
 			}
 		}
 	} else if v.policy != nil {
@@ -499,26 +668,11 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			return
 		}
 		if route == "sessions" && r.Method == http.MethodGet && s.ownerProxy != nil {
-			all := []Info{}
-			path := "/api/visible-sessions"
-			if r.URL.Query().Get("preview") == "1" {
-				path += "?preview=1"
+			if r.URL.Query().Get("compact") == "1" {
+				jsonOut(w, s.collectCompactSessions(r.Context(), v))
+				return
 			}
-			var ownRows []Info
-			if workerJSON(r, primary, path, v, &ownRows) {
-				all = append(all, ownRows...)
-			}
-			var sharedRows []Info
-			if workerJSON(r, s.ownerProxy, path, v, &sharedRows) {
-				for _, row := range sharedRows {
-					if row.Shared {
-						row.ReadOnly = true
-						all = append(all, row)
-					}
-				}
-			}
-			sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
-			jsonOut(w, all)
+			jsonOut(w, s.collectSessionsParallel(r.Context(), v, r.URL.Query().Get("preview") == "1"))
 			return
 		}
 		if len(parts) == 3 && parts[0] == "sessions" {
@@ -537,19 +691,11 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 		primary = s.proxy
 		secondary := s.ownerProxy
 		if route == "sessions" && r.Method == http.MethodGet && secondary != nil {
-			all := []Info{}
-			path := "/api/visible-sessions"
-			if r.URL.Query().Get("preview") == "1" {
-				path += "?preview=1"
+			if r.URL.Query().Get("compact") == "1" {
+				jsonOut(w, s.collectCompactSessions(r.Context(), v))
+				return
 			}
-			for _, worker := range []*httputil.ReverseProxy{primary, secondary} {
-				var rows []Info
-				if workerJSON(r, worker, path, v, &rows) {
-					all = append(all, rows...)
-				}
-			}
-			sort.Slice(all, func(i, j int) bool { return all[i].Started < all[j].Started })
-			jsonOut(w, all)
+			jsonOut(w, s.collectSessionsParallel(r.Context(), v, r.URL.Query().Get("preview") == "1"))
 			return
 		}
 		if len(parts) == 3 && parts[0] == "sessions" && secondary != nil {
@@ -652,11 +798,14 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 	if (v.policy != nil || shareForWorker != "") && s.adminClient != nil && (route == "sessions" && r.Method == http.MethodPost || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "restart" || parts[2] == "shell"))) {
 		_ = s.adminClient.prepareTools(r.Context())
 	}
-	if (route == "exec" || (len(parts) == 3 && parts[0] == "sessions" && parts[2] == "ask")) && r.Method == http.MethodPost {
+	if (route == "exec" || route == "sessions/ask-batch" || route == "sessions/wait" || (len(parts) == 3 && parts[0] == "sessions" && parts[2] == "ask")) && r.Method == http.MethodPost {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	}
 	primary.ServeHTTP(w, r)
-	if r.Method == http.MethodPost && (route == "sessions" || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "close" || parts[2] == "restart" || parts[2] == "shell" || parts[2] == "visibility" || parts[2] == "name"))) {
+	if len(parts) == 3 && parts[0] == "sessions" && parts[2] == "close" && r.Method == http.MethodPost {
+		s.sessionRoutes.Delete(parts[1])
+	}
+	if r.Method == http.MethodPost && (route == "sessions" || route == "sessions/fleet" || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "close" || parts[2] == "restart" || parts[2] == "shell" || parts[2] == "visibility" || parts[2] == "name"))) {
 		s.notifyEvents()
 	}
 }

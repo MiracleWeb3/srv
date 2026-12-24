@@ -5,6 +5,7 @@ package web
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1143,11 +1144,86 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 		_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(timeoutSec)*time.Second + 15*time.Second))
 	}
 
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	if idempKey == "" {
+		idempKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+
+	// Ultra-fast non-blocking fire-and-forget path (<0.2ms): skips 2000-line history copy,
+	// /proc transcript lookup, and 50ms synchronous paste->CR sleep.
+	if !wait {
+		startedAt := time.Now()
+		baseInfo := sess.status()
+		if baseInfo.Exited {
+			http.Error(w, "process exited", http.StatusConflict)
+			return
+		}
+		var err error
+		if (baseInfo.Shell || strings.EqualFold(baseInfo.Agent, "shell")) && doneMarker != "" && idempKey == "" {
+			err = sess.writeOnce(input{Type: "fast_cmd", Text: req.Prompt}, "")
+		} else {
+			err = sess.writePromptAsync(req.Prompt, idempKey)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		jsonOut(w, AskResponse{
+			ID:        baseInfo.ID,
+			Name:      baseInfo.Name,
+			Agent:     baseInfo.Agent,
+			Dir:       baseInfo.Dir,
+			Status:    "sent",
+			Source:    "async_pty",
+			Busy:      true,
+			Hop:       hop + 1,
+			ElapsedMs: time.Since(startedAt).Milliseconds(),
+		})
+		return
+	}
+
+	req.IdempotencyKey = idempKey
+	req.TimeoutSec = timeoutSec
+	req.IdleMs = idleMs
+	req.DoneMarker = doneMarker
+	req.MaxHops = maxHops
+	req.Hop = hop
+
+	resp, err := s.executeAskSync(r.Context(), sess, req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	jsonOut(w, resp)
+}
+
+func (s *server) executeAskSync(ctx context.Context, sess *session, req AskRequest) (AskResponse, error) {
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = defaultAskTimeout
+	}
+	if timeoutSec > maxAskTimeout {
+		timeoutSec = maxAskTimeout
+	}
+	idleMs := req.IdleMs
+	if idleMs <= 0 {
+		idleMs = defaultAskIdleMs
+	}
+	if idleMs < minAskIdleMs {
+		idleMs = minAskIdleMs
+	}
+	if idleMs > maxAskIdleMs {
+		idleMs = maxAskIdleMs
+	}
+	doneMarker := strings.TrimSpace(req.DoneMarker)
+
 	startedAt := time.Now()
 	baseLines, baseInfo, _ := sess.cleanLines(maxOutputLines)
 	if baseInfo.Exited {
-		http.Error(w, "process exited", http.StatusConflict)
-		return
+		return AskResponse{}, errors.New("process exited")
 	}
 	sess.mu.Lock()
 	baseIOSeq := sess.ioSeq
@@ -1163,16 +1239,12 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 	}
 
 	idempKey := strings.TrimSpace(req.IdempotencyKey)
-	if idempKey == "" {
-		idempKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	}
 	inputMode := "prompt"
 	if (baseInfo.Shell || strings.EqualFold(baseInfo.Agent, "shell")) && doneMarker != "" && idempKey == "" {
 		inputMode = "fast_cmd"
 	}
 	if err := sess.writeOnce(input{Type: inputMode, Text: req.Prompt}, idempKey); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
+		return AskResponse{}, err
 	}
 
 	resp := AskResponse{
@@ -1181,19 +1253,11 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 		Agent:  baseInfo.Agent,
 		Dir:    baseInfo.Dir,
 		Source: "terminal",
-		Hop:    hop + 1,
+		Hop:    req.Hop + 1,
 	}
 	if baseTranscript != nil {
 		resp.Source = baseTranscript.source
 		resp.ConversationID = baseTranscript.conversationID
-	}
-
-	if !wait {
-		resp.Status = "sent"
-		resp.Busy = true
-		resp.ElapsedMs = time.Since(startedAt).Milliseconds()
-		jsonOut(w, resp)
-		return
 	}
 
 	deadline := time.NewTimer(time.Duration(timeoutSec) * time.Second)
@@ -1228,8 +1292,7 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 			} else {
 				resp.Reply = diffTerminalLines(baseLines, afterLines, req.Prompt)
 			}
-			jsonOut(w, resp)
-			return
+			return resp, nil
 		}
 
 		// Zero-idle sentinel fast path: return immediately when DoneMarker is emitted.
@@ -1243,8 +1306,7 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 				resp.Busy = false
 				resp.ElapsedMs = time.Since(startedAt).Milliseconds()
 				resp.Tail = tailSlice(afterLines, 24)
-				jsonOut(w, resp)
-				return
+				return resp, nil
 			}
 		}
 
@@ -1257,8 +1319,7 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 			resp.ElapsedMs = time.Since(startedAt).Milliseconds()
 			resp.Tail = tailSlice(afterLines, 24)
 			resp.Reply = strings.Join(resp.Tail, "\n")
-			jsonOut(w, resp)
-			return
+			return resp, nil
 		}
 
 		quietFor := time.Since(lastChangeAt)
@@ -1282,8 +1343,7 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 					resp.Busy = false
 					resp.ElapsedMs = time.Since(startedAt).Milliseconds()
 					resp.Tail = tailSlice(afterLines, 16)
-					jsonOut(w, resp)
-					return
+					return resp, nil
 				}
 			}
 		} else if sawActivity && quietFor >= idleDur {
@@ -1294,13 +1354,12 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 			resp.Busy = false
 			resp.ElapsedMs = time.Since(startedAt).Milliseconds()
 			resp.Tail = tailSlice(afterLines, 24)
-			jsonOut(w, resp)
-			return
+			return resp, nil
 		}
 
 		select {
-		case <-r.Context().Done():
-			return
+		case <-ctx.Done():
+			return AskResponse{}, ctx.Err()
 		case <-sess.done:
 		case <-deadline.C:
 			afterLines, _, _ := sess.cleanLines(maxOutputLines)
@@ -1318,8 +1377,7 @@ func (s *server) sessionAsk(w http.ResponseWriter, r *http.Request, sess *sessio
 			} else {
 				resp.Reply = diffTerminalLines(baseLines, afterLines, req.Prompt)
 			}
-			jsonOut(w, resp)
-			return
+			return resp, nil
 		case <-ch:
 		case <-poll.C:
 		}

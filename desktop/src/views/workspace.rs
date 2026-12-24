@@ -2838,6 +2838,7 @@ impl Workspace {
                                 || a.agent != b.agent
                                 || a.worker != b.worker
                                 || a.exited != b.exited
+                                || a.shell != b.shell
                                 || a.waiting != b.waiting
                                 || a.read_only != b.read_only
                         })

@@ -11,7 +11,27 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+var (
+	legacyAskMu sync.RWMutex
+	legacyAskAt = map[string]int64{} // baseURL -> unix nano expiry when /ask returned 404
+)
+
+func (c *Client) isLegacyAsk() bool {
+	legacyAskMu.RLock()
+	exp := legacyAskAt[c.baseURL]
+	legacyAskMu.RUnlock()
+	return exp > time.Now().UnixNano()
+}
+
+func (c *Client) markLegacyAsk() {
+	legacyAskMu.Lock()
+	legacyAskAt[c.baseURL] = time.Now().Add(60 * time.Second).UnixNano()
+	legacyAskMu.Unlock()
+}
 
 type TranscriptMessage struct {
 	Role      string `json:"role"`
@@ -219,6 +239,25 @@ func (c *Client) AskSession(ctx context.Context, id string, req AskRequest, hop 
 	if hop > req.Hop {
 		req.Hop = hop
 	}
+	wait := req.Wait == nil || *req.Wait
+
+	// Fast-path: if we already learned this server lacks /ask (pre-restart legacy node)
+	// and caller wants fire-and-forget, deliver directly via /input without wasting a 404 round-trip.
+	if !wait && c.isLegacyAsk() {
+		t0 := time.Now()
+		if sendErr := c.SendInput(ctx, id, "prompt", req.Prompt, req.IdempotencyKey); sendErr != nil {
+			return AskResponse{}, sendErr
+		}
+		return AskResponse{
+			ID:        id,
+			Status:    "sent",
+			Source:    "legacy_input",
+			Busy:      true,
+			Hop:       req.Hop + 1,
+			ElapsedMs: time.Since(t0).Milliseconds(),
+		}, nil
+	}
+
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return AskResponse{}, err
@@ -230,20 +269,23 @@ func (c *Client) AskSession(ctx context.Context, id string, req AskRequest, hop 
 		hdr["Idempotency-Key"] = req.IdempotencyKey
 	}
 	var out AskResponse
-	err = c.doRequestEx(ctx, http.MethodPost, "/api/sessions/"+id+"/ask", bytes.NewReader(payload), "application/json", hdr, true, &out)
+	err = c.doRequestEx(ctx, http.MethodPost, "/api/sessions/"+id+"/ask", bytes.NewReader(payload), "application/json", hdr, wait, &out)
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			c.markLegacyAsk()
+			t0 := time.Now()
 			if sendErr := c.SendInput(ctx, id, "prompt", req.Prompt, req.IdempotencyKey); sendErr != nil {
 				return AskResponse{}, sendErr
 			}
 			return AskResponse{
-				ID:     id,
-				Status: "sent",
-				Source: "legacy_input",
-				Busy:   true,
-				Hop:    req.Hop + 1,
-				Reply:  "Prompt delivered via legacy /input endpoint (upgrade remote srv web for full dual-plane wait & transcript reading).",
+				ID:        id,
+				Status:    "sent",
+				Source:    "legacy_input",
+				Busy:      true,
+				Hop:       req.Hop + 1,
+				ElapsedMs: time.Since(t0).Milliseconds(),
+				Reply:     "Prompt delivered via legacy /input endpoint (upgrade remote srv web for full dual-plane wait & transcript reading).",
 			}, nil
 		}
 		return AskResponse{}, err

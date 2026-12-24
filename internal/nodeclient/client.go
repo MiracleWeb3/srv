@@ -43,15 +43,27 @@ type FolderListing struct {
 	CanCreate  bool     `json:"can_create,omitempty"`
 }
 
+type WorktreeSpec struct {
+	Repo   string `json:"repo"`
+	Branch string `json:"branch"`
+	Base   string `json:"base,omitempty"`
+	Path   string `json:"path,omitempty"`
+}
+
 type CreateRequest struct {
-	Host      string   `json:"host"`
-	Dir       string   `json:"dir"`
-	Agent     string   `json:"agent"`
-	Name      string   `json:"name,omitempty"`
-	Cols      int      `json:"cols,omitempty"`
-	Rows      int      `json:"rows,omitempty"`
-	Args      []string `json:"args,omitempty"`
-	CreateDir bool     `json:"create_dir,omitempty"`
+	Host      string        `json:"host"`
+	Dir       string        `json:"dir"`
+	Agent     string        `json:"agent"`
+	Name      string        `json:"name,omitempty"`
+	Cols      int           `json:"cols,omitempty"`
+	Rows      int           `json:"rows,omitempty"`
+	Args      []string      `json:"args,omitempty"`
+	CreateDir bool          `json:"create_dir,omitempty"`
+	Model     string        `json:"model,omitempty"`
+	Effort    string        `json:"effort,omitempty"`
+	AutoTrust bool          `json:"auto_trust,omitempty"`
+	Prompt    string        `json:"prompt,omitempty"`
+	Worktree  *WorktreeSpec `json:"worktree,omitempty"`
 }
 
 type WorkerStats struct {

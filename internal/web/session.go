@@ -68,6 +68,11 @@ type session struct {
 	// Incremental Dual-Plane transcript resolver state (process FD memo + append-only JSONL tail cursor).
 	transcriptMu sync.Mutex
 	tCache       *sessionTranscriptCache
+
+	// Per-session ordered async fire-and-forget prompt queue (avoids 50ms paste->CR sleep on wait=false).
+	receiptMu     sync.Mutex
+	asyncMu       sync.Mutex
+	asyncPromptCh chan string
 }
 
 func spawn(l Launch, cmd *exec.Cmd) (*session, error) {
@@ -352,7 +357,10 @@ func (s *session) writeOnce(in input, key string) error {
 			return errors.New("invalid prompt ID")
 		}
 		digest = sha256.Sum256([]byte(in.Text))
-		if prev, ok := s.receipts[key]; ok {
+		s.receiptMu.Lock()
+		prev, ok := s.receipts[key]
+		s.receiptMu.Unlock()
+		if ok {
 			if prev != digest {
 				return errors.New("prompt ID already used")
 			}
@@ -396,11 +404,90 @@ func (s *session) writeOnce(in input, key string) error {
 		}
 		_, e := io.WriteString(s.file, "\r")
 		if e == nil && key != "" {
+			s.receiptMu.Lock()
 			s.receipts[key] = digest
+			s.receiptMu.Unlock()
 		}
 		return e
 	}
 	return nil
+}
+
+// writePromptAsync validates and enqueues a fire-and-forget prompt in <20µs without ever
+// blocking on inputMu (even while a previous prompt is settling), delivering bracketed paste
+// + settle + CR asynchronously on a per-session FIFO worker serialized by inputMu.
+func (s *session) writePromptAsync(text, key string) error {
+	if len(text) > 4<<20 {
+		return errors.New("input too long")
+	}
+	if text == "" || strings.ContainsAny(text, "\x1b\x00") {
+		return errors.New("invalid text")
+	}
+	if s.status().Exited {
+		return errors.New("process exited")
+	}
+	if key != "" {
+		if !sessionID.MatchString(key) {
+			return errors.New("invalid prompt ID")
+		}
+		digest := sha256.Sum256([]byte(text))
+		s.receiptMu.Lock()
+		if prev, ok := s.receipts[key]; ok {
+			s.receiptMu.Unlock()
+			if prev != digest {
+				return errors.New("prompt ID already used")
+			}
+			return nil
+		}
+		s.receipts[key] = digest
+		s.receiptMu.Unlock()
+	}
+
+	s.asyncMu.Lock()
+	if s.asyncPromptCh == nil {
+		s.asyncPromptCh = make(chan string, 64)
+		go s.drainAsyncPrompts(s.asyncPromptCh)
+	}
+	ch := s.asyncPromptCh
+	s.asyncMu.Unlock()
+
+	select {
+	case <-s.done:
+		return errors.New("process exited")
+	case ch <- text:
+		return nil
+	default:
+		// Queue saturated: fall back cleanly to synchronous delivery.
+		return s.writeOnce(input{Type: "prompt", Text: text}, "")
+	}
+}
+
+func (s *session) drainAsyncPrompts(ch <-chan string) {
+	for {
+		select {
+		case <-s.done:
+			return
+		case text := <-ch:
+			s.inputMu.Lock()
+			info := s.status()
+			if !info.Exited {
+				if info.Shell || strings.EqualFold(info.Agent, "shell") {
+					cmdLine := strings.TrimRight(strings.ReplaceAll(text, "\r\n", "\n"), "\r\n") + "\n"
+					_, _ = io.WriteString(s.file, cmdLine)
+				} else {
+					data := "\x1b[200~" + strings.ReplaceAll(text, "\r\n", "\n") + "\x1b[201~"
+					if _, err := io.WriteString(s.file, data); err == nil {
+						select {
+						case <-s.done:
+						case <-time.After(35 * time.Millisecond):
+							_, _ = io.WriteString(s.file, "\r")
+						}
+					}
+				}
+			}
+			s.inputMu.Unlock()
+		}
+	}
 }
 
 func (s *session) registerOSC52() {

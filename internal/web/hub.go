@@ -20,15 +20,28 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// WorktreeSpec requests an atomic `git worktree add` before launching the session.
+type WorktreeSpec struct {
+	Repo   string `json:"repo"`
+	Branch string `json:"branch"`
+	Base   string `json:"base,omitempty"`
+	Path   string `json:"path,omitempty"`
+}
+
 type Launch struct {
-	Host      string   `json:"host"`
-	Dir       string   `json:"dir"`
-	Agent     string   `json:"agent"`
-	Name      string   `json:"name,omitempty"`
-	Cols      int      `json:"cols,omitempty"`
-	Rows      int      `json:"rows,omitempty"`
-	Args      []string `json:"args,omitempty"`
-	CreateDir bool     `json:"create_dir,omitempty"`
+	Host      string        `json:"host"`
+	Dir       string        `json:"dir"`
+	Agent     string        `json:"agent"`
+	Name      string        `json:"name,omitempty"`
+	Cols      int           `json:"cols,omitempty"`
+	Rows      int           `json:"rows,omitempty"`
+	Args      []string      `json:"args,omitempty"`
+	CreateDir bool          `json:"create_dir,omitempty"`
+	Model     string        `json:"model,omitempty"`
+	Effort    string        `json:"effort,omitempty"`
+	AutoTrust bool          `json:"auto_trust,omitempty"`
+	Prompt    string        `json:"prompt,omitempty"`
+	Worktree  *WorktreeSpec `json:"worktree,omitempty"`
 }
 
 func validateSessionName(raw string) (string, error) {
@@ -140,13 +153,14 @@ func (h *hub) commandWithPolicy(l Launch, desktop *desktopLaunch, noShell, exitO
 	} else {
 		for _, a := range h.agents {
 			if strings.EqualFold(a.ID, l.Agent) || strings.EqualFold(a.Name, l.Agent) {
-				argv = a.Command
+				argv = slices.Clone(a.Command)
 				break
 			}
 		}
 		if len(argv) == 0 && !strings.EqualFold(l.Agent, "shell") {
 			return nil, errors.New("unknown agent")
 		}
+		argv, _ = applyAgentLaunchOptions(l.Agent, argv, l.Model, l.Effort, l.Prompt)
 	}
 	for _, arg := range argv {
 		if strings.ContainsRune(arg, 0) {
@@ -323,13 +337,24 @@ func (h *hub) startPolicyOpts(l Launch, desktop *desktopLaunch, owner string, no
 	if l.Cols < 20 || l.Cols > 240 || l.Rows < 6 || l.Rows > 240 {
 		return nil, errors.New("invalid PTY size")
 	}
+	if l.Worktree != nil && l.Host == "local" {
+		wtDir, wtErr := prepareWorktree(l.Worktree, l.Dir)
+		if wtErr != nil {
+			return nil, wtErr
+		}
+		l.Dir = wtDir
+	}
+	if l.AutoTrust && l.Host == "local" {
+		_ = ensureWorkspaceTrusted(l.Agent, l.Dir)
+	}
+	_, nativePrompt := applyAgentLaunchOptions(l.Agent, []string{l.Agent}, l.Model, l.Effort, l.Prompt)
 	cmd, e := h.commandWithPolicy(l, desktop, noShell, exitOnAgent, strictDir, isolatedAgents)
 	if e != nil {
 		return nil, e
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(h.sessions) >= 24 {
+	if len(h.sessions) >= 64 {
 		return nil, errors.New("session limit reached, close an exited session")
 	}
 	if maxSessions > 0 {
@@ -346,6 +371,8 @@ func (h *hub) startPolicyOpts(l Launch, desktop *desktopLaunch, owner string, no
 	infoLaunch := l
 	infoLaunch.Args = nil
 	infoLaunch.CreateDir = false
+	infoLaunch.Prompt = ""
+	infoLaunch.Worktree = nil
 	s, e := spawn(infoLaunch, cmd)
 	if e == nil {
 		s.desktop = desktop
@@ -356,6 +383,13 @@ func (h *hub) startPolicyOpts(l Launch, desktop *desktopLaunch, owner string, no
 		s.isolatedAgents = slices.Clone(isolatedAgents)
 		h.sessions[s.info.ID] = s
 		go h.forgetFinished(s.info.ID, s)
+		if (l.AutoTrust || (l.Prompt != "" && !nativePrompt)) && l.Host == "local" {
+			pendingPrompt := ""
+			if !nativePrompt {
+				pendingPrompt = l.Prompt
+			}
+			go s.attachAutoBootWatcher(l.AutoTrust, pendingPrompt)
+		}
 	}
 	return s, e
 }

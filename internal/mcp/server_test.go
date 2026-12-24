@@ -15,23 +15,78 @@ import (
 )
 
 type fakeClient struct {
-	sessions   []sessionwire.Info
-	lastPrompt string
-	lastHop    int
-	lastKey    string
-	lastInput  string
-	lastOp     string
-	lastCmd    string
+	sessions       []sessionwire.Info
+	compact        []sessionwire.CompactSession
+	listCalls      int
+	lastPrompt     string
+	lastHop        int
+	lastKey        string
+	lastInput      string
+	lastOp         string
+	lastCmd        string
+	lastFleet      nodeclient.FleetRequest
+	lastAskBatch   nodeclient.AskBatchRequest
+	lastWait       nodeclient.WaitRequest
+	lastCreateReq  nodeclient.CreateRequest
 }
 
 func (f *fakeClient) Catalog(context.Context) (nodeclient.Catalog, error) {
 	return nodeclient.Catalog{}, nil
 }
 func (f *fakeClient) ListSessions(context.Context, bool) ([]sessionwire.Info, error) {
+	f.listCalls++
 	return f.sessions, nil
 }
+func (f *fakeClient) ListCompactSessions(context.Context) ([]sessionwire.CompactSession, error) {
+	return f.compact, nil
+}
 func (f *fakeClient) CreateSession(_ context.Context, req nodeclient.CreateRequest) (sessionwire.Info, error) {
-	return sessionwire.Info{ID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Agent: req.Agent, Dir: req.Dir, Name: req.Name}, nil
+	f.lastCreateReq = req
+	return sessionwire.Info{ID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Agent: req.Agent, Dir: req.Dir, Name: req.Name, Model: req.Model, Effort: req.Effort}, nil
+}
+func (f *fakeClient) CreateFleet(_ context.Context, req nodeclient.FleetRequest) (nodeclient.FleetResponse, error) {
+	f.lastFleet = req
+	results := make([]nodeclient.FleetItemResult, len(req.Sessions))
+	for i, sp := range req.Sessions {
+		results[i] = nodeclient.FleetItemResult{
+			Index:            i,
+			SessionID:        "0000000000000000000000000000000" + string(rune('a'+i)),
+			Name:             sp.Name,
+			Agent:            sp.Agent,
+			Dir:              sp.Dir,
+			Model:            sp.Model,
+			Effort:           sp.Effort,
+			AutoTrusted:      sp.AutoTrust,
+			PromptDispatched: sp.Prompt != "",
+			WorktreeCreated:  sp.Worktree != nil,
+		}
+	}
+	return nodeclient.FleetResponse{Spawned: len(req.Sessions), TotalDurationMs: 12, Results: results}, nil
+}
+func (f *fakeClient) AskBatch(_ context.Context, req nodeclient.AskBatchRequest, hop int) (nodeclient.AskBatchResponse, error) {
+	f.lastAskBatch = req
+	f.lastHop = hop
+	results := make([]nodeclient.AskBatchItemResult, len(req.Prompts))
+	for i, p := range req.Prompts {
+		results[i] = nodeclient.AskBatchItemResult{
+			Index:     i,
+			SessionID: p.Session,
+			Status:    "sent",
+			Source:    "async_pty",
+			ElapsedUs: 45,
+		}
+	}
+	return nodeclient.AskBatchResponse{Delivered: len(req.Prompts), TotalDurationUs: 120, TotalDurationMs: 0.12, Results: results}, nil
+}
+func (f *fakeClient) WaitSessions(_ context.Context, req nodeclient.WaitRequest) (nodeclient.WaitResponse, error) {
+	f.lastWait = req
+	return nodeclient.WaitResponse{
+		Status:    "matched",
+		Mode:      req.Mode,
+		ElapsedMs: 5,
+		Matched:   f.compact,
+		Pending:   []sessionwire.CompactSession{},
+	}, nil
 }
 func (f *fakeClient) ChangeSession(_ context.Context, _ string, op string) error {
 	f.lastOp = op
@@ -172,8 +227,21 @@ func TestMCPStdioLifecycleAndTools(t *testing.T) {
 			Tools []toolDefinition `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil || len(listResp.Result.Tools) != 12 {
-		t.Fatalf("expected 12 Swiss-Army-Knife tools, got %d (%s)", len(listResp.Result.Tools), lines[1])
+	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil || len(listResp.Result.Tools) != 14 {
+		t.Fatalf("expected 14 Swiss-Army-Knife tools, got %d (%s)", len(listResp.Result.Tools), lines[1])
+	}
+	toolNames := map[string]bool{}
+	for _, td := range listResp.Result.Tools {
+		toolNames[td.Name] = true
+	}
+	for _, required := range []string{
+		"srv_hosts", "srv_sessions", "srv_exec", "srv_edit", "srv_transfer", "srv_sync",
+		"srv_session_ctl", "srv_ask", "srv_read", "srv_send", "srv_new_session",
+		"srv_fleet", "srv_wait", "srv_files",
+	} {
+		if !toolNames[required] {
+			t.Fatalf("missing expected MCP tool %q in tools/list", required)
+		}
 	}
 
 	if fake.lastPrompt != "build status?" || fake.lastHop != 1 {
@@ -200,6 +268,111 @@ func TestMCPStdioLifecycleAndTools(t *testing.T) {
 	res := loopSrv.callTool(context.Background(), "srv_ask", json.RawMessage(`{"prompt":"loop?"}`))
 	if !res.IsError || !strings.Contains(res.Content[0].Text, "hop limit") {
 		t.Fatalf("expected local hop limit error, got %+v", res)
+	}
+}
+
+func TestMCPFleetBatchCompactAndWaitTools(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgYAML := `servers:
+  - host: srv1
+    color: "#89b4fa"
+    url: https://srv1.example.com
+    token: tok
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pct := 18
+	fake := &fakeClient{
+		sessions: []sessionwire.Info{
+			{ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Name: "bse-p1", Agent: "agy", Dir: "/root/p1"},
+			{ID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Name: "bse-p2", Agent: "agy", Dir: "/root/p2"},
+		},
+		compact: []sessionwire.CompactSession{
+			{ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Name: "bse-p1", Agent: "agy", Dir: "/root/p1", State: "ready", Model: "Gemini Neon", Effort: "xhigh", CtxPct: &pct, LastLine: "READY | Gemini Neon (XHigh)"},
+			{ID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Name: "bse-p2", Agent: "agy", Dir: "/root/p2", State: "working", Model: "Gemini Neon", Effort: "xhigh", LastLine: "Running cargo test"},
+		},
+	}
+	srv := NewServer(Options{ConfigPath: cfgPath, MaxHops: 3})
+	srv.clientFor = func(string, string) clientAPI { return fake }
+
+	// 1. srv_fleet inherits model/effort/auto_trust/repo and builds worktree + wait_ready.
+	fleetRes := srv.callTool(context.Background(), "srv_fleet", json.RawMessage(`{
+		"model": "Gemini Neon (XHigh)",
+		"effort": "xhigh",
+		"repo": "/root/bse",
+		"wait_ready": true,
+		"sessions": [
+			{"name": "p1", "branch": "feat/p1", "prompt": "Task 1"},
+			{"name": "p2", "branch": "feat/p2", "prompt": "Task 2"}
+		]
+	}`))
+	if fleetRes.IsError {
+		t.Fatalf("srv_fleet error: %s", fleetRes.Content[0].Text)
+	}
+	if len(fake.lastFleet.Sessions) != 2 {
+		t.Fatalf("expected 2 fleet sessions, got %d", len(fake.lastFleet.Sessions))
+	}
+	if !fake.lastFleet.Sessions[0].AutoTrust || fake.lastFleet.Sessions[0].Model != "Gemini Neon (XHigh)" || fake.lastFleet.Sessions[0].Worktree == nil || fake.lastFleet.Sessions[0].Worktree.Repo != "/root/bse" {
+		t.Fatalf("unexpected fleet spec[0]: %+v", fake.lastFleet.Sessions[0])
+	}
+	if len(fake.lastWait.Sessions) != 2 || fake.lastWait.Mode != "all" {
+		t.Fatalf("expected wait_ready to call WaitSessions(mode=all), got %+v", fake.lastWait)
+	}
+
+	// 2. srv_ask with exact 32-hex ID skips ListSessions completely!
+	fake.listCalls = 0
+	directRes := srv.callTool(context.Background(), "srv_ask", json.RawMessage(`{
+		"session": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"prompt": "ping",
+		"wait": false
+	}`))
+	if directRes.IsError {
+		t.Fatalf("direct srv_ask error: %s", directRes.Content[0].Text)
+	}
+	if fake.listCalls != 0 {
+		t.Fatalf("exact 32-hex session ID must skip ListSessions, got %d calls", fake.listCalls)
+	}
+
+	// 3. srv_ask batch prompts resolves names in at most 1 ListSessions call and calls AskBatch.
+	fake.listCalls = 0
+	batchRes := srv.callTool(context.Background(), "srv_ask", json.RawMessage(`{
+		"prompts": [
+			{"session": "bse-p1", "prompt": "Do 1"},
+			{"session": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "prompt": "Do 2"}
+		]
+	}`))
+	if batchRes.IsError {
+		t.Fatalf("batch srv_ask error: %s", batchRes.Content[0].Text)
+	}
+	if fake.listCalls != 1 {
+		t.Fatalf("expected 1 ListSessions call to resolve name selector, got %d", fake.listCalls)
+	}
+	if len(fake.lastAskBatch.Prompts) != 2 || fake.lastAskBatch.Prompts[0].Session != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("unexpected AskBatch request: %+v", fake.lastAskBatch)
+	}
+
+	// 4. srv_sessions compact + state filter returns <1KB JSON.
+	compactRes := srv.callTool(context.Background(), "srv_sessions", json.RawMessage(`{"compact": true, "state": "ready"}`))
+	if compactRes.IsError {
+		t.Fatalf("compact srv_sessions error: %s", compactRes.Content[0].Text)
+	}
+	payload := compactRes.Content[0].Text
+	if len(payload) >= 1024 {
+		t.Fatalf("compact payload too large: %d bytes", len(payload))
+	}
+	if !strings.Contains(payload, `"state":"ready"`) || strings.Contains(payload, `"bse-p2"`) {
+		t.Fatalf("unexpected compact filtered payload: %s", payload)
+	}
+
+	// 5. srv_wait invokes WaitSessions cleanly.
+	waitRes := srv.callTool(context.Background(), "srv_wait", json.RawMessage(`{"sessions":["bse-p1"],"mode":"any","marker":"ALL_DONE","timeout_sec":15}`))
+	if waitRes.IsError {
+		t.Fatalf("srv_wait error: %s", waitRes.Content[0].Text)
+	}
+	if fake.lastWait.Marker != "ALL_DONE" || fake.lastWait.TimeoutSec != 15 {
+		t.Fatalf("unexpected srv_wait call: %+v", fake.lastWait)
 	}
 }
 

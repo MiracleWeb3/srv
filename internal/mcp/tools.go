@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"srv.local/launcher/internal/config"
@@ -19,13 +20,17 @@ import (
 type clientAPI interface {
 	Catalog(ctx context.Context) (nodeclient.Catalog, error)
 	ListSessions(ctx context.Context, preview bool) ([]sessionwire.Info, error)
+	ListCompactSessions(ctx context.Context) ([]sessionwire.CompactSession, error)
 	CreateSession(ctx context.Context, req nodeclient.CreateRequest) (sessionwire.Info, error)
+	CreateFleet(ctx context.Context, req nodeclient.FleetRequest) (nodeclient.FleetResponse, error)
 	ChangeSession(ctx context.Context, id, op string) error
 	RenameSession(ctx context.Context, id, name string) error
 	ResizeSession(ctx context.Context, id string, size ptyio.Size) error
 	SendInput(ctx context.Context, id, inputType, text, idempotencyKey string) error
 	SessionOutput(ctx context.Context, id string, lines, messages int, source string) (nodeclient.SessionOutput, error)
 	AskSession(ctx context.Context, id string, req nodeclient.AskRequest, hop int) (nodeclient.AskResponse, error)
+	AskBatch(ctx context.Context, req nodeclient.AskBatchRequest, hop int) (nodeclient.AskBatchResponse, error)
+	WaitSessions(ctx context.Context, req nodeclient.WaitRequest) (nodeclient.WaitResponse, error)
 	Exec(ctx context.Context, req nodeclient.ExecRequest) (nodeclient.ExecResponse, error)
 	ListFiles(ctx context.Context, dirPath string, showHidden bool) (nodeclient.FileListing, error)
 	ReadFileRange(ctx context.Context, filePath string, opts nodeclient.ReadFileOptions) (nodeclient.FilePreview, error)
@@ -78,7 +83,7 @@ func (s *Server) toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "srv_sessions",
-			Description: "List active remote sessions (Antigravity/agy, Claude Code, Codex, shell, etc.) across one or all configured SRV servers.",
+			Description: "List active remote sessions (Antigravity/agy, Claude Code, Codex, shell, etc.) across one or all configured SRV servers. Pass compact: true for tiny (<1KB) structured state (id, name, state: ready|working|waiting|exited, model, effort, ctx_pct, last_line) with optional filter/state/agent filtering.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -86,9 +91,26 @@ func (s *Server) toolDefinitions() []toolDefinition {
 						"type":        "string",
 						"description": "Optional SRV server alias from srv_hosts. Omit to list sessions from all configured node servers.",
 					},
+					"compact": map[string]any{
+						"type":        "boolean",
+						"description": "Return compact structured state (<1KB JSON: id, name, state, model, effort, ctx_pct, last_line) without bloated terminal previews (default false).",
+					},
+					"filter": map[string]any{
+						"type":        "string",
+						"description": "Case-insensitive substring filter matching session name, dir, agent, model, or ID.",
+					},
+					"state": map[string]any{
+						"type":        "string",
+						"enum":        []string{"ready", "working", "waiting", "exited"},
+						"description": "Optional state filter (implies compact state extraction).",
+					},
+					"agent": map[string]any{
+						"type":        "string",
+						"description": "Optional agent filter (e.g. \"agy\", \"claude\", \"codex\", \"shell\").",
+					},
 					"preview": map[string]any{
 						"type":        "boolean",
-						"description": "Include last 16 terminal preview lines and waiting-for-approval flag (default true).",
+						"description": "Include last 16 terminal preview lines and waiting-for-approval flag in non-compact mode (default true).",
 					},
 				},
 			},
@@ -304,7 +326,7 @@ func (s *Server) toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "srv_ask",
-			Description: "Send a prompt to a live remote agent or shell session inside SRV and wait for its reply. Supports done_marker for 0ms instant completion on shell commands, and structured transcript reading for Antigravity (agy) and Claude Code sessions.",
+			Description: "Send a prompt to one live remote session or dispatch a parallel batch (`prompts: [...]`) in a single call. `wait: false` is non-blocking sub-10ms fire-and-forget via async PTY queue; `wait: true` supports `done_marker` for 0ms instant completion and structured agy/claude transcript reading.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -314,15 +336,32 @@ func (s *Server) toolDefinitions() []toolDefinition {
 					},
 					"session": map[string]any{
 						"type":        "string",
-						"description": "Target session ID, ID prefix, session name substring, or \"active\" (default: \"active\").",
+						"description": "Target session ID (exact 32-hex ID skips lookup!), ID prefix, session name substring, or \"active\" (default: \"active\").",
 					},
 					"prompt": map[string]any{
 						"type":        "string",
-						"description": "Prompt text to send to the remote agent or shell.",
+						"description": "Prompt text to send to a single session (use `prompts` for multi-session parallel batch delivery).",
+					},
+					"prompts": map[string]any{
+						"type":        "array",
+						"description": "Optional batch of {session, prompt, wait?, done_marker?, timeout_sec?, idle_ms?} dispatched concurrently in ONE server call (<10ms total for wait: false).",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"session":         map[string]any{"type": "string"},
+								"prompt":          map[string]any{"type": "string"},
+								"wait":            map[string]any{"type": "boolean"},
+								"timeout_sec":     map[string]any{"type": "integer"},
+								"idle_ms":         map[string]any{"type": "integer"},
+								"done_marker":     map[string]any{"type": "string"},
+								"idempotency_key": map[string]any{"type": "string"},
+							},
+							"required": []string{"session", "prompt"},
+						},
 					},
 					"wait": map[string]any{
 						"type":        "boolean",
-						"description": "Wait for the reply before returning (default true). Set false for fire-and-forget.",
+						"description": "Wait for the reply before returning (default true for single prompt, false for batch prompts). Set false for sub-10ms non-blocking fire-and-forget.",
 					},
 					"timeout_sec": map[string]any{
 						"type":        "integer",
@@ -341,7 +380,6 @@ func (s *Server) toolDefinitions() []toolDefinition {
 						"description": "Anti-loop hop budget (default 3, max 10).",
 					},
 				},
-				"required": []string{"prompt"},
 			},
 		},
 		{
@@ -405,7 +443,7 @@ func (s *Server) toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "srv_new_session",
-			Description: "Launch a new remote agent (agy, claude, codex, opencode, gemini, shell, etc.) in a directory on an SRV server.",
+			Description: "Launch one or a parallel batch (`sessions: [...]`) of remote agent sessions (agy, claude, codex, opencode, gemini, shell) with native `model`, `effort`, `auto_trust`, initial `prompt`, and optional atomic git `worktree` creation in ONE single call.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -424,6 +462,179 @@ func (s *Server) toolDefinitions() []toolDefinition {
 					"name": map[string]any{
 						"type":        "string",
 						"description": "Optional human-readable session name.",
+					},
+					"model": map[string]any{
+						"type":        "string",
+						"description": "Model name or ID (e.g. \"Gemini Neon (XHigh)\", \"neon\", \"gemini-4-neon-xhigh\", \"opus\"). Passed via native CLI flags.",
+					},
+					"effort": map[string]any{
+						"type":        "string",
+						"description": "Reasoning effort level (e.g. \"low\", \"medium\", \"high\", \"xhigh\", \"max\").",
+					},
+					"auto_trust": map[string]any{
+						"type":        "boolean",
+						"description": "Server-side pre-trust workspace in agent settings & auto-accept any trust prompt on boot.",
+					},
+					"prompt": map[string]any{
+						"type":        "string",
+						"description": "Initial prompt passed via native interactive flag or dispatched automatically once READY appears.",
+					},
+					"worktree": map[string]any{
+						"type":        "object",
+						"description": "Optional atomic `git worktree add` spec created server-side before launching the session.",
+						"properties": map[string]any{
+							"repo":   map[string]any{"type": "string", "description": "Path to main git repository."},
+							"branch": map[string]any{"type": "string", "description": "Branch name to checkout or create."},
+							"base":   map[string]any{"type": "string", "description": "Optional base ref/commit for a new branch."},
+							"path":   map[string]any{"type": "string", "description": "Optional worktree destination directory."},
+						},
+						"required": []string{"repo", "branch"},
+					},
+					"sessions": map[string]any{
+						"type":        "array",
+						"description": "Optional batch of sessions to spawn concurrently in ONE call (inherits top-level agent/model/effort/auto_trust/dir defaults).",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"name":       map[string]any{"type": "string"},
+								"agent":      map[string]any{"type": "string"},
+								"dir":        map[string]any{"type": "string"},
+								"model":      map[string]any{"type": "string"},
+								"effort":     map[string]any{"type": "string"},
+								"auto_trust": map[string]any{"type": "boolean"},
+								"prompt":     map[string]any{"type": "string"},
+								"worktree": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"repo":   map[string]any{"type": "string"},
+										"branch": map[string]any{"type": "string"},
+										"base":   map[string]any{"type": "string"},
+										"path":   map[string]any{"type": "string"},
+									},
+								},
+							},
+						},
+					},
+					"parallel": map[string]any{
+						"type":        "boolean",
+						"description": "Spawn batch sessions concurrently (default true).",
+					},
+					"wait_ready": map[string]any{
+						"type":        "boolean",
+						"description": "Block server-side until spawned session(s) reach ready state (default false).",
+					},
+					"wait_timeout_sec": map[string]any{
+						"type":        "integer",
+						"description": "Timeout in seconds when wait_ready is true (default 60).",
+					},
+				},
+			},
+		},
+		{
+			Name:        "srv_fleet",
+			Description: "Spawn an entire parallel fleet of configured agent sessions (model, effort, auto_trust, git worktrees, and initial prompts) in ONE single MCP call, optionally waiting until all sessions reach ready state. Turns 50+ sequential setup calls into 1 call.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host": map[string]any{
+						"type":        "string",
+						"description": "SRV server alias (optional if only one node is configured).",
+					},
+					"agent": map[string]any{
+						"type":        "string",
+						"description": "Fleet default agent ID (default \"agy\").",
+					},
+					"model": map[string]any{
+						"type":        "string",
+						"description": "Fleet default model (e.g. \"Gemini Neon (XHigh)\", \"neon\", \"opus\").",
+					},
+					"effort": map[string]any{
+						"type":        "string",
+						"description": "Fleet default reasoning effort (\"low\", \"medium\", \"high\", \"xhigh\", \"max\").",
+					},
+					"auto_trust": map[string]any{
+						"type":        "boolean",
+						"description": "Auto-trust every session workspace server-side (default true for srv_fleet).",
+					},
+					"repo": map[string]any{
+						"type":        "string",
+						"description": "Optional shared git repository path for items using `branch` or `worktree` shorthand.",
+					},
+					"parallel": map[string]any{
+						"type":        "boolean",
+						"description": "Spawn all sessions concurrently (default true).",
+					},
+					"wait_ready": map[string]any{
+						"type":        "boolean",
+						"description": "Wait server-side via event-driven barrier until all spawned sessions become ready (default false).",
+					},
+					"wait_timeout_sec": map[string]any{
+						"type":        "integer",
+						"description": "Timeout in seconds when wait_ready is true (default 60).",
+					},
+					"sessions": map[string]any{
+						"type":        "array",
+						"description": "Array of sessions to launch concurrently (max 32).",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"name":       map[string]any{"type": "string"},
+								"agent":      map[string]any{"type": "string"},
+								"dir":        map[string]any{"type": "string"},
+								"model":      map[string]any{"type": "string"},
+								"effort":     map[string]any{"type": "string"},
+								"auto_trust": map[string]any{"type": "boolean"},
+								"prompt":     map[string]any{"type": "string"},
+								"branch":     map[string]any{"type": "string", "description": "Shorthand branch name using fleet-level `repo` for atomic git worktree creation."},
+								"base":       map[string]any{"type": "string", "description": "Optional base ref for `branch` shorthand."},
+								"worktree": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"repo":   map[string]any{"type": "string"},
+										"branch": map[string]any{"type": "string"},
+										"base":   map[string]any{"type": "string"},
+										"path":   map[string]any{"type": "string"},
+									},
+								},
+							},
+						},
+					},
+				},
+				"required": []string{"sessions"},
+			},
+		},
+		{
+			Name:        "srv_wait",
+			Description: "Event-driven server-side barrier: blocks cleanly with zero blind polling until `any` or `all` watched sessions become ready/waiting/exited or emit a specific `marker` string.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host": map[string]any{
+						"type":        "string",
+						"description": "SRV server alias (optional if only one node is configured).",
+					},
+					"sessions": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Session IDs, prefixes, or names to watch (omit or pass [\"*\"] to watch all active sessions).",
+					},
+					"mode": map[string]any{
+						"type":        "string",
+						"enum":        []string{"any", "all"},
+						"description": "Return when \"any\" session matches (default) or when \"all\" watched sessions match.",
+					},
+					"states": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string", "enum": []string{"ready", "working", "waiting", "exited"}},
+						"description": "Target states to trigger wake-up (default [\"ready\", \"waiting\", \"exited\"]).",
+					},
+					"marker": map[string]any{
+						"type":        "string",
+						"description": "Optional output substring sentinel to wake immediately upon appearance.",
+					},
+					"timeout_sec": map[string]any{
+						"type":        "integer",
+						"description": "Maximum wait duration in seconds (default 120, max 600).",
 					},
 				},
 			},
@@ -517,6 +728,79 @@ func toolJSON(v any) toolCallResult {
 	return toolCallResult{
 		Content: []toolContent{{Type: "text", Text: string(b)}},
 	}
+}
+
+func toolCompactJSON(v any) toolCallResult {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return toolError(err.Error())
+	}
+	return toolCallResult{
+		Content: []toolContent{{Type: "text", Text: string(b)}},
+	}
+}
+
+func isExactSessionID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < 32; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchSessionInList(rows []sessionwire.Info, selector string) (sessionwire.Info, error) {
+	sel := strings.TrimSpace(selector)
+	for _, r := range rows {
+		if r.ID == sel {
+			return r, nil
+		}
+	}
+	low := strings.ToLower(sel)
+	var prefixMatches []sessionwire.Info
+	for _, r := range rows {
+		if strings.HasPrefix(strings.ToLower(r.ID), low) {
+			prefixMatches = append(prefixMatches, r)
+		}
+	}
+	if len(prefixMatches) == 1 {
+		return prefixMatches[0], nil
+	}
+	var exactName, fuzzy []sessionwire.Info
+	for _, r := range rows {
+		if strings.EqualFold(strings.TrimSpace(r.Name), sel) {
+			exactName = append(exactName, r)
+			continue
+		}
+		if strings.Contains(strings.ToLower(r.Name+" "+r.Agent+" "+r.Dir), low) {
+			fuzzy = append(fuzzy, r)
+		}
+	}
+	if len(exactName) == 1 {
+		return exactName[0], nil
+	}
+	if len(fuzzy) == 1 {
+		return fuzzy[0], nil
+	}
+	matches := prefixMatches
+	if len(matches) == 0 {
+		matches = exactName
+	}
+	if len(matches) == 0 {
+		matches = fuzzy
+	}
+	if len(matches) > 1 {
+		var desc []string
+		for _, m := range matches {
+			desc = append(desc, fmt.Sprintf("%s (%s · %s · %s)", m.ID[:min(8, len(m.ID))], m.Name, m.Agent, m.Dir))
+		}
+		return sessionwire.Info{}, fmt.Errorf("ambiguous session selector %q matched %d sessions: %s", sel, len(matches), strings.Join(desc, "; "))
+	}
+	return sessionwire.Info{}, fmt.Errorf("session %q not found (call srv_sessions to see live IDs)", sel)
 }
 
 func (s *Server) loadNodes() ([]config.Server, error) {
@@ -731,14 +1015,14 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "srv_sessions":
 		var args struct {
 			Host    string `json:"host"`
+			Compact bool   `json:"compact"`
+			Filter  string `json:"filter"`
+			State   string `json:"state"`
+			Agent   string `json:"agent"`
 			Preview *bool  `json:"preview"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return toolError("invalid arguments: " + err.Error())
-		}
-		preview := true
-		if args.Preview != nil {
-			preview = *args.Preview
 		}
 		var targets []config.Server
 		if strings.TrimSpace(args.Host) != "" {
@@ -755,6 +1039,94 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			targets = nodes
 		}
 
+		filterLow := strings.ToLower(strings.TrimSpace(args.Filter))
+		stateLow := strings.ToLower(strings.TrimSpace(args.State))
+		agentLow := strings.ToLower(strings.TrimSpace(args.Agent))
+
+		if args.Compact || stateLow != "" {
+			type compactRow struct {
+				Host     string `json:"host,omitempty"`
+				ID       string `json:"id"`
+				Name     string `json:"name,omitempty"`
+				State    string `json:"state"`
+				Model    string `json:"model,omitempty"`
+				Effort   string `json:"effort,omitempty"`
+				CtxPct   *int   `json:"ctx_pct,omitempty"`
+				LastLine string `json:"last_line,omitempty"`
+			}
+			multiHost := len(targets) > 1
+			perHost := make([][]compactRow, len(targets))
+			perErr := make([]string, len(targets))
+			var wg sync.WaitGroup
+			for i, n := range targets {
+				wg.Add(1)
+				go func(idx int, srv config.Server) {
+					defer wg.Done()
+					callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+					list, err := s.clientFor(srv.URL, srv.Token).ListCompactSessions(callCtx)
+					cancel()
+					if err != nil {
+						perErr[idx] = fmt.Sprintf("%s: %v", srv.Host, err)
+						return
+					}
+					out := make([]compactRow, 0, len(list))
+					for _, r := range list {
+						if r.Name == "__srv_exec_runner__" {
+							continue
+						}
+						if stateLow != "" && !strings.EqualFold(r.State, stateLow) {
+							continue
+						}
+						if agentLow != "" && !strings.EqualFold(r.Agent, agentLow) {
+							continue
+						}
+						if filterLow != "" {
+							hay := strings.ToLower(r.ID + " " + r.Name + " " + r.Agent + " " + r.Dir + " " + r.Model + " " + r.LastLine)
+							if !strings.Contains(hay, filterLow) {
+								continue
+							}
+						}
+						row := compactRow{
+							ID:       r.ID,
+							Name:     r.Name,
+							State:    r.State,
+							Model:    r.Model,
+							Effort:   r.Effort,
+							CtxPct:   r.CtxPct,
+							LastLine: r.LastLine,
+						}
+						if multiHost {
+							row.Host = srv.Host
+						}
+						out = append(out, row)
+					}
+					perHost[idx] = out
+				}(i, n)
+			}
+			wg.Wait()
+
+			rows := make([]compactRow, 0, 16)
+			var errs []string
+			for i := range targets {
+				if perErr[i] != "" {
+					errs = append(errs, perErr[i])
+				}
+				rows = append(rows, perHost[i]...)
+			}
+			if len(rows) == 0 && len(errs) > 0 {
+				return toolError(strings.Join(errs, "; "))
+			}
+			resp := map[string]any{"sessions": rows}
+			if len(errs) > 0 {
+				resp["errors"] = errs
+			}
+			return toolCompactJSON(resp)
+		}
+
+		preview := true
+		if args.Preview != nil {
+			preview = *args.Preview
+		}
 		type sessionRow struct {
 			Host     string   `json:"host"`
 			ID       string   `json:"id"`
@@ -762,6 +1134,8 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Agent    string   `json:"agent"`
 			Dir      string   `json:"dir"`
 			Worker   string   `json:"worker,omitempty"`
+			Model    string   `json:"model,omitempty"`
+			Effort   string   `json:"effort,omitempty"`
 			Exited   bool     `json:"exited"`
 			Waiting  bool     `json:"waiting"`
 			Updated  int64    `json:"updated"`
@@ -769,34 +1143,61 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			IsActive bool     `json:"active_desktop_tab,omitempty"`
 		}
 		hint := s.activeHint()
+		perHost := make([][]sessionRow, len(targets))
+		perErr := make([]string, len(targets))
+		var wg sync.WaitGroup
+		for i, n := range targets {
+			wg.Add(1)
+			go func(idx int, srv config.Server) {
+				defer wg.Done()
+				callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				list, err := s.clientFor(srv.URL, srv.Token).ListSessions(callCtx, preview)
+				cancel()
+				if err != nil {
+					perErr[idx] = fmt.Sprintf("%s: %v", srv.Host, err)
+					return
+				}
+				out := make([]sessionRow, 0, len(list))
+				for _, r := range list {
+					if r.Name == "__srv_exec_runner__" {
+						continue
+					}
+					if agentLow != "" && !strings.EqualFold(r.Agent, agentLow) {
+						continue
+					}
+					if filterLow != "" {
+						hay := strings.ToLower(r.ID + " " + r.Name + " " + r.Agent + " " + r.Dir + " " + r.Model)
+						if !strings.Contains(hay, filterLow) {
+							continue
+						}
+					}
+					out = append(out, sessionRow{
+						Host:     srv.Host,
+						ID:       r.ID,
+						Name:     r.Name,
+						Agent:    r.Agent,
+						Dir:      r.Dir,
+						Worker:   r.Worker,
+						Model:    r.Model,
+						Effort:   r.Effort,
+						Exited:   r.Exited,
+						Waiting:  r.Waiting,
+						Updated:  r.Updated,
+						Preview:  r.Preview,
+						IsActive: hint != nil && hint.SessionID == r.ID && (hint.Host == "" || strings.EqualFold(hint.Host, srv.Host)),
+					})
+				}
+				perHost[idx] = out
+			}(i, n)
+		}
+		wg.Wait()
 		var rows []sessionRow
 		var errs []string
-		for _, n := range targets {
-			callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-			list, err := s.clientFor(n.URL, n.Token).ListSessions(callCtx, preview)
-			cancel()
-			if err != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v", n.Host, err))
-				continue
+		for i := range targets {
+			if perErr[i] != "" {
+				errs = append(errs, perErr[i])
 			}
-			for _, r := range list {
-				if r.Name == "__srv_exec_runner__" {
-					continue
-				}
-				rows = append(rows, sessionRow{
-					Host:     n.Host,
-					ID:       r.ID,
-					Name:     r.Name,
-					Agent:    r.Agent,
-					Dir:      r.Dir,
-					Worker:   r.Worker,
-					Exited:   r.Exited,
-					Waiting:  r.Waiting,
-					Updated:  r.Updated,
-					Preview:  r.Preview,
-					IsActive: hint != nil && hint.SessionID == r.ID && (hint.Host == "" || strings.EqualFold(hint.Host, n.Host)),
-				})
-			}
+			rows = append(rows, perHost[i]...)
 		}
 		if len(rows) == 0 && len(errs) > 0 {
 			return toolError(strings.Join(errs, "; "))
@@ -932,46 +1333,48 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		cli := s.clientFor(srv.URL, srv.Token)
 		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		sess, err := s.resolveSession(callCtx, srv, cli, sel)
-		if err != nil {
-			return toolError(err.Error())
+		targetID := sel
+		if !isExactSessionID(targetID) {
+			sess, err := s.resolveSession(callCtx, srv, cli, sel)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			targetID = sess.ID
 		}
 		switch act {
 		case "close", "kill", "restart", "shell", "redraw", "share", "unshare":
-			if err := cli.ChangeSession(callCtx, sess.ID, act); err != nil {
+			if err := cli.ChangeSession(callCtx, targetID, act); err != nil {
 				return toolError(err.Error())
 			}
-			return toolJSON(map[string]any{"host": srv.Host, "session_id": sess.ID, "action": act, "ok": true})
+			return toolJSON(map[string]any{"host": srv.Host, "session_id": targetID, "action": act, "ok": true})
 		case "rename":
-			if err := cli.RenameSession(callCtx, sess.ID, args.Name); err != nil {
+			if err := cli.RenameSession(callCtx, targetID, args.Name); err != nil {
 				return toolError(err.Error())
 			}
-			return toolJSON(map[string]any{"host": srv.Host, "session_id": sess.ID, "name": args.Name, "ok": true})
+			return toolJSON(map[string]any{"host": srv.Host, "session_id": targetID, "name": args.Name, "ok": true})
 		case "resize":
-			if err := cli.ResizeSession(callCtx, sess.ID, ptyio.Size{Cols: args.Cols, Rows: args.Rows}); err != nil {
+			if err := cli.ResizeSession(callCtx, targetID, ptyio.Size{Cols: args.Cols, Rows: args.Rows}); err != nil {
 				return toolError(err.Error())
 			}
-			return toolJSON(map[string]any{"host": srv.Host, "session_id": sess.ID, "cols": args.Cols, "rows": args.Rows, "ok": true})
+			return toolJSON(map[string]any{"host": srv.Host, "session_id": targetID, "cols": args.Cols, "rows": args.Rows, "ok": true})
 		default:
 			return toolError("unsupported session action: " + act)
 		}
 
 	case "srv_ask":
 		var args struct {
-			Host       string `json:"host"`
-			Session    string `json:"session"`
-			Prompt     string `json:"prompt"`
-			Wait       *bool  `json:"wait"`
-			TimeoutSec int    `json:"timeout_sec"`
-			IdleMs     int    `json:"idle_ms"`
-			DoneMarker string `json:"done_marker"`
-			MaxHops    int    `json:"max_hops"`
+			Host       string                    `json:"host"`
+			Session    string                    `json:"session"`
+			Prompt     string                    `json:"prompt"`
+			Prompts    []nodeclient.AskBatchItem `json:"prompts"`
+			Wait       *bool                     `json:"wait"`
+			TimeoutSec int                       `json:"timeout_sec"`
+			IdleMs     int                       `json:"idle_ms"`
+			DoneMarker string                    `json:"done_marker"`
+			MaxHops    int                       `json:"max_hops"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return toolError("invalid arguments: " + err.Error())
-		}
-		if strings.TrimSpace(args.Prompt) == "" {
-			return toolError("prompt is required")
 		}
 		maxHops := args.MaxHops
 		if maxHops <= 0 {
@@ -984,6 +1387,101 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			return toolError(fmt.Sprintf("agent hop limit reached locally (hop %d >= max_hops %d)", s.baseHop, maxHops))
 		}
 
+		// Batch prompts dispatch: ONE round-trip across N sessions!
+		if len(args.Prompts) > 0 {
+			srv, err := s.resolveHost(args.Host, false)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			cli := s.clientFor(srv.URL, srv.Token)
+
+			needResolve := false
+			for _, it := range args.Prompts {
+				if !isExactSessionID(strings.TrimSpace(it.Session)) {
+					needResolve = true
+					break
+				}
+			}
+			items := make([]nodeclient.AskBatchItem, len(args.Prompts))
+			copy(items, args.Prompts)
+			if needResolve {
+				lookupCtx, lookupCancel := context.WithTimeout(ctx, 12*time.Second)
+				rows, listErr := cli.ListSessions(lookupCtx, false)
+				lookupCancel()
+				if listErr == nil {
+					for i := range items {
+						sel := strings.TrimSpace(items[i].Session)
+						if isExactSessionID(sel) {
+							items[i].Session = sel
+							continue
+						}
+						if matched, mErr := matchSessionInList(rows, sel); mErr == nil {
+							items[i].Session = matched.ID
+						}
+					}
+				}
+			}
+
+			defaultWait := false
+			if args.Wait != nil {
+				defaultWait = *args.Wait
+			}
+			anyWait := defaultWait
+			maxTimeout := args.TimeoutSec
+			for i := range items {
+				if items[i].Wait == nil && args.Wait != nil {
+					w := *args.Wait
+					items[i].Wait = &w
+				}
+				if items[i].Wait != nil && *items[i].Wait {
+					anyWait = true
+				}
+				if items[i].TimeoutSec > maxTimeout {
+					maxTimeout = items[i].TimeoutSec
+				}
+				if items[i].IdleMs == 0 && args.IdleMs > 0 {
+					items[i].IdleMs = args.IdleMs
+				}
+				if items[i].DoneMarker == "" && args.DoneMarker != "" {
+					items[i].DoneMarker = args.DoneMarker
+				}
+			}
+			ctxTimeout := 20 * time.Second
+			if anyWait {
+				if maxTimeout <= 0 {
+					maxTimeout = 120
+				}
+				if maxTimeout > 600 {
+					maxTimeout = 600
+				}
+				ctxTimeout = time.Duration(maxTimeout+20) * time.Second
+			}
+			askCtx, askCancel := context.WithTimeout(ctx, ctxTimeout)
+			defer askCancel()
+
+			resp, err := cli.AskBatch(askCtx, nodeclient.AskBatchRequest{
+				Prompts: items,
+				Wait:    &defaultWait,
+				MaxHops: maxHops,
+				Hop:     s.baseHop,
+			}, s.baseHop)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			return toolJSON(map[string]any{
+				"host":              srv.Host,
+				"delivered":         resp.Delivered,
+				"failed":            resp.Failed,
+				"total_duration_us": resp.TotalDurationUs,
+				"total_duration_ms": resp.TotalDurationMs,
+				"results":           resp.Results,
+			})
+		}
+
+		if strings.TrimSpace(args.Prompt) == "" {
+			return toolError("prompt (or prompts array) is required")
+		}
+
 		useHint := args.Session == "" || strings.EqualFold(args.Session, "active")
 		srv, err := s.resolveHost(args.Host, useHint)
 		if err != nil {
@@ -991,13 +1489,18 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		cli := s.clientFor(srv.URL, srv.Token)
 
-		lookupCtx, lookupCancel := context.WithTimeout(ctx, 12*time.Second)
-		sess, err := s.resolveSession(lookupCtx, srv, cli, args.Session)
-		lookupCancel()
-		if err != nil {
-			return toolError(err.Error())
+		targetID := strings.TrimSpace(args.Session)
+		if !isExactSessionID(targetID) {
+			lookupCtx, lookupCancel := context.WithTimeout(ctx, 12*time.Second)
+			sess, rErr := s.resolveSession(lookupCtx, srv, cli, args.Session)
+			lookupCancel()
+			if rErr != nil {
+				return toolError(rErr.Error())
+			}
+			targetID = sess.ID
 		}
 
+		wait := args.Wait == nil || *args.Wait
 		timeoutSec := args.TimeoutSec
 		if timeoutSec <= 0 {
 			timeoutSec = 120
@@ -1005,10 +1508,14 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if timeoutSec > 600 {
 			timeoutSec = 600
 		}
-		askCtx, askCancel := context.WithTimeout(ctx, time.Duration(timeoutSec+20)*time.Second)
+		ctxDur := time.Duration(timeoutSec+20) * time.Second
+		if !wait {
+			ctxDur = 15 * time.Second
+		}
+		askCtx, askCancel := context.WithTimeout(ctx, ctxDur)
 		defer askCancel()
 
-		resp, err := cli.AskSession(askCtx, sess.ID, nodeclient.AskRequest{
+		resp, err := cli.AskSession(askCtx, targetID, nodeclient.AskRequest{
 			Prompt:     args.Prompt,
 			Wait:       args.Wait,
 			TimeoutSec: timeoutSec,
@@ -1057,11 +1564,15 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		cli := s.clientFor(srv.URL, srv.Token)
 		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		sess, err := s.resolveSession(callCtx, srv, cli, args.Session)
-		if err != nil {
-			return toolError(err.Error())
+		targetID := strings.TrimSpace(args.Session)
+		if !isExactSessionID(targetID) {
+			sess, err := s.resolveSession(callCtx, srv, cli, args.Session)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			targetID = sess.ID
 		}
-		out, err := cli.SessionOutput(callCtx, sess.ID, args.Lines, args.Messages, args.Source)
+		out, err := cli.SessionOutput(callCtx, targetID, args.Lines, args.Messages, args.Source)
 		if err != nil {
 			return toolError(err.Error())
 		}
@@ -1092,35 +1603,61 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		cli := s.clientFor(srv.URL, srv.Token)
 		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		sess, err := s.resolveSession(callCtx, srv, cli, args.Session)
-		if err != nil {
-			return toolError(err.Error())
+		targetID := strings.TrimSpace(args.Session)
+		if !isExactSessionID(targetID) {
+			sess, err := s.resolveSession(callCtx, srv, cli, args.Session)
+			if err != nil {
+				return toolError(err.Error())
+			}
+			targetID = sess.ID
 		}
 		if args.Key != "" {
 			norm, ok := normalizeQuickKey(args.Key)
 			if !ok {
 				return toolError(fmt.Sprintf("unsupported key %q (supported: Enter, Esc, Ctrl+C, Tab, Shift+Tab, Backspace, Up, Down, Left, Right, y, n)", args.Key))
 			}
-			if err := cli.SendInput(callCtx, sess.ID, "key", norm, ""); err != nil {
+			if err := cli.SendInput(callCtx, targetID, "key", norm, ""); err != nil {
 				return toolError(err.Error())
 			}
-			return toolJSON(map[string]any{"host": srv.Host, "session_id": sess.ID, "sent_key": norm})
+			return toolJSON(map[string]any{"host": srv.Host, "session_id": targetID, "sent_key": norm})
 		}
 		inType := "paste"
 		if args.Raw {
 			inType = "raw"
 		}
-		if err := cli.SendInput(callCtx, sess.ID, inType, args.Text, ""); err != nil {
+		if err := cli.SendInput(callCtx, targetID, inType, args.Text, ""); err != nil {
 			return toolError(err.Error())
 		}
-		return toolJSON(map[string]any{"host": srv.Host, "session_id": sess.ID, "sent_type": inType, "bytes": len(args.Text)})
+		return toolJSON(map[string]any{"host": srv.Host, "session_id": targetID, "sent_type": inType, "bytes": len(args.Text)})
 
-	case "srv_new_session":
+	case "srv_new_session", "srv_fleet":
+		type sessionSpec struct {
+			Agent     string                   `json:"agent"`
+			Dir       string                   `json:"dir"`
+			Name      string                   `json:"name"`
+			Model     string                   `json:"model"`
+			Effort    string                   `json:"effort"`
+			AutoTrust *bool                    `json:"auto_trust"`
+			Prompt    string                   `json:"prompt"`
+			Branch    string                   `json:"branch"`
+			Base      string                   `json:"base"`
+			Worktree  *nodeclient.WorktreeSpec `json:"worktree"`
+		}
 		var args struct {
-			Host  string `json:"host"`
-			Agent string `json:"agent"`
-			Dir   string `json:"dir"`
-			Name  string `json:"name"`
+			Host           string                   `json:"host"`
+			Agent          string                   `json:"agent"`
+			Dir            string                   `json:"dir"`
+			Name           string                   `json:"name"`
+			Model          string                   `json:"model"`
+			Effort         string                   `json:"effort"`
+			AutoTrust      *bool                    `json:"auto_trust"`
+			Prompt         string                   `json:"prompt"`
+			Repo           string                   `json:"repo"`
+			Worktree       *nodeclient.WorktreeSpec `json:"worktree"`
+			Sessions       []sessionSpec            `json:"sessions"`
+			Parallel       *bool                    `json:"parallel"`
+			WaitReady      bool                     `json:"wait_ready"`
+			WaitTimeoutSec int                      `json:"wait_timeout_sec"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return toolError("invalid arguments: " + err.Error())
@@ -1129,34 +1666,218 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err != nil {
 			return toolError(err.Error())
 		}
-		agent := strings.TrimSpace(args.Agent)
-		if agent == "" {
-			agent = "agy"
+		cli := s.clientFor(srv.URL, srv.Token)
+
+		defaultAgent := strings.TrimSpace(args.Agent)
+		if defaultAgent == "" {
+			defaultAgent = "agy"
 		}
-		dir := strings.TrimSpace(args.Dir)
+		defaultDir := strings.TrimSpace(args.Dir)
+		defaultAutoTrust := name == "srv_fleet"
+		if args.AutoTrust != nil {
+			defaultAutoTrust = *args.AutoTrust
+		}
+
+		// Batch / Fleet path
+		if name == "srv_fleet" || len(args.Sessions) > 0 {
+			if len(args.Sessions) == 0 {
+				return toolError("sessions array must not be empty for srv_fleet")
+			}
+			reqs := make([]nodeclient.CreateRequest, 0, len(args.Sessions))
+			for _, sp := range args.Sessions {
+				ag := strings.TrimSpace(sp.Agent)
+				if ag == "" {
+					ag = defaultAgent
+				}
+				dir := strings.TrimSpace(sp.Dir)
+				if dir == "" {
+					dir = defaultDir
+				}
+				if dir == "" {
+					dir = "~"
+				}
+				mod := strings.TrimSpace(sp.Model)
+				if mod == "" {
+					mod = strings.TrimSpace(args.Model)
+				}
+				eff := strings.TrimSpace(sp.Effort)
+				if eff == "" {
+					eff = strings.TrimSpace(args.Effort)
+				}
+				at := defaultAutoTrust
+				if sp.AutoTrust != nil {
+					at = *sp.AutoTrust
+				}
+				wt := sp.Worktree
+				if wt == nil && strings.TrimSpace(sp.Branch) != "" && strings.TrimSpace(args.Repo) != "" {
+					wt = &nodeclient.WorktreeSpec{
+						Repo:   strings.TrimSpace(args.Repo),
+						Branch: strings.TrimSpace(sp.Branch),
+						Base:   strings.TrimSpace(sp.Base),
+						Path:   strings.TrimSpace(sp.Dir),
+					}
+				} else if wt != nil && wt.Repo == "" && strings.TrimSpace(args.Repo) != "" {
+					cp := *wt
+					cp.Repo = strings.TrimSpace(args.Repo)
+					wt = &cp
+				}
+				reqs = append(reqs, nodeclient.CreateRequest{
+					Host:      "local",
+					Dir:       dir,
+					Agent:     ag,
+					Name:      strings.TrimSpace(sp.Name),
+					Cols:      120,
+					Rows:      40,
+					Model:     mod,
+					Effort:    eff,
+					AutoTrust: at,
+					Prompt:    sp.Prompt,
+					Worktree:  wt,
+				})
+			}
+
+			callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			fleetResp, err := cli.CreateFleet(callCtx, nodeclient.FleetRequest{
+				Sessions: reqs,
+				Parallel: args.Parallel,
+			})
+			cancel()
+			if err != nil {
+				return toolError(err.Error())
+			}
+
+			out := map[string]any{
+				"host":              srv.Host,
+				"spawned":           fleetResp.Spawned,
+				"failed":            fleetResp.Failed,
+				"total_duration_ms": fleetResp.TotalDurationMs,
+				"results":           fleetResp.Results,
+			}
+			if args.WaitReady && fleetResp.Spawned > 0 {
+				var ids []string
+				for _, r := range fleetResp.Results {
+					if r.SessionID != "" {
+						ids = append(ids, r.SessionID)
+					}
+				}
+				wtSec := args.WaitTimeoutSec
+				if wtSec <= 0 {
+					wtSec = 60
+				}
+				waitCtx, wCancel := context.WithTimeout(ctx, time.Duration(wtSec+15)*time.Second)
+				wResp, wErr := cli.WaitSessions(waitCtx, nodeclient.WaitRequest{
+					Sessions:   ids,
+					Mode:       "all",
+					States:     []string{"ready", "waiting", "exited"},
+					TimeoutSec: wtSec,
+				})
+				wCancel()
+				if wErr != nil {
+					out["wait_error"] = wErr.Error()
+				} else {
+					out["wait_result"] = wResp
+				}
+			}
+			return toolJSON(out)
+		}
+
+		// Single session path
+		dir := defaultDir
 		if dir == "" {
 			dir = "~"
 		}
-		cli := s.clientFor(srv.URL, srv.Token)
-		callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
+		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		info, err := cli.CreateSession(callCtx, nodeclient.CreateRequest{
-			Host:  "local",
-			Dir:   dir,
-			Agent: agent,
-			Name:  strings.TrimSpace(args.Name),
-			Cols:  120,
-			Rows:  40,
+			Host:      "local",
+			Dir:       dir,
+			Agent:     defaultAgent,
+			Name:      strings.TrimSpace(args.Name),
+			Cols:      120,
+			Rows:      40,
+			Model:     strings.TrimSpace(args.Model),
+			Effort:    strings.TrimSpace(args.Effort),
+			AutoTrust: defaultAutoTrust,
+			Prompt:    args.Prompt,
+			Worktree:  args.Worktree,
+		})
+		cancel()
+		if err != nil {
+			return toolError(err.Error())
+		}
+		out := map[string]any{
+			"host":              srv.Host,
+			"session_id":        info.ID,
+			"name":              info.Name,
+			"agent":             info.Agent,
+			"dir":               info.Dir,
+			"model":             info.Model,
+			"effort":            info.Effort,
+			"auto_trusted":      defaultAutoTrust,
+			"prompt_dispatched": args.Prompt != "",
+		}
+		if args.WaitReady {
+			wtSec := args.WaitTimeoutSec
+			if wtSec <= 0 {
+				wtSec = 60
+			}
+			waitCtx, wCancel := context.WithTimeout(ctx, time.Duration(wtSec+15)*time.Second)
+			wResp, wErr := cli.WaitSessions(waitCtx, nodeclient.WaitRequest{
+				Sessions:   []string{info.ID},
+				Mode:       "all",
+				States:     []string{"ready", "waiting", "exited"},
+				TimeoutSec: wtSec,
+			})
+			wCancel()
+			if wErr != nil {
+				out["wait_error"] = wErr.Error()
+			} else {
+				out["wait_result"] = wResp
+			}
+		}
+		return toolJSON(out)
+
+	case "srv_wait":
+		var args struct {
+			Host       string   `json:"host"`
+			Sessions   []string `json:"sessions"`
+			Mode       string   `json:"mode"`
+			States     []string `json:"states"`
+			Marker     string   `json:"marker"`
+			TimeoutSec int      `json:"timeout_sec"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return toolError("invalid arguments: " + err.Error())
+		}
+		srv, err := s.resolveHost(args.Host, false)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		timeoutSec := args.TimeoutSec
+		if timeoutSec <= 0 {
+			timeoutSec = 120
+		}
+		if timeoutSec > 600 {
+			timeoutSec = 600
+		}
+		callCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec+20)*time.Second)
+		defer cancel()
+		resp, err := s.clientFor(srv.URL, srv.Token).WaitSessions(callCtx, nodeclient.WaitRequest{
+			Sessions:   args.Sessions,
+			Mode:       args.Mode,
+			States:     args.States,
+			Marker:     args.Marker,
+			TimeoutSec: timeoutSec,
 		})
 		if err != nil {
 			return toolError(err.Error())
 		}
-		return toolJSON(map[string]any{
+		return toolCompactJSON(map[string]any{
 			"host":       srv.Host,
-			"session_id": info.ID,
-			"name":       info.Name,
-			"agent":      info.Agent,
-			"dir":        info.Dir,
+			"status":     resp.Status,
+			"mode":       resp.Mode,
+			"elapsed_ms": resp.ElapsedMs,
+			"matched":    resp.Matched,
+			"pending":    resp.Pending,
 		})
 
 	case "srv_files":
