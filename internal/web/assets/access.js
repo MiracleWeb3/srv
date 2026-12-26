@@ -6,6 +6,10 @@ let grants = [];
 let grantsLoaded = false;
 let grantsLoading = false;
 let grantsSignature = '';
+let accessRequests = [];
+let protectedPaths = [];
+let dismissedAccessReqIds = new Set();
+let activeWaitingReq = null;
 
 const WORKER_ID_RE = /^[a-z][a-z0-9_-]{1,20}$/;
 
@@ -90,9 +94,207 @@ function workerLiveSessions(workerId) {
 function updateAccessCountBadge() {
   const badge = $('nav-access-count');
   if (!badge) return;
+  const pendingCount = accessRequests.filter(r => r.status === 'pending').length;
   const activeCount = grants.filter(g => g.status === 'active').length;
-  badge.textContent = String(activeCount);
-  badge.hidden = !grantsLoaded && grants.length === 0;
+  if (pendingCount > 0) {
+    badge.textContent = `!${pendingCount}`;
+    badge.hidden = false;
+    badge.classList.add('has-pending');
+  } else {
+    badge.classList.remove('has-pending');
+    badge.textContent = String(activeCount);
+    badge.hidden = !grantsLoaded && grants.length === 0;
+  }
+}
+
+async function fetchAccessRequests() {
+  if (!isOwner()) return;
+  try {
+    const res = await apiReq('GET', 'admin/access-requests');
+    if (res && typeof res === 'object') {
+      onAccessRequestsUpdate(res.requests || [], res.protected_paths || []);
+    }
+  } catch {}
+}
+
+function onAccessRequestsUpdate(list, paths) {
+  if (Array.isArray(list)) accessRequests = list;
+  if (Array.isArray(paths)) protectedPaths = paths;
+  grantsSignature = '';
+  updateAccessCountBadge();
+  if (appMode === 'access') renderAccess(true);
+  maybeOpenSuperrootApprovalPopup();
+}
+
+function maybeOpenSuperrootApprovalPopup() {
+  if (!isOwner()) return;
+  const pending = accessRequests.filter(r => r.status === 'pending' && !dismissedAccessReqIds.has(r.id));
+  if (!pending.length) {
+    if (dialog.open && dialog.dataset.view === 'superroot-approval') dialog.close();
+    return;
+  }
+  if (dialog.open && dialog.dataset.view !== 'superroot-approval') return;
+  openSuperrootApprovalModal(pending[0], pending.length);
+}
+
+async function decideAccessRequest(req, decision) {
+  await apiReq('POST', 'admin/access-requests/' + encodeURIComponent(req.id) + '/decide', { decision });
+  accessRequests = accessRequests.map(r => r.id === req.id ? {
+    ...r,
+    status: decision === 'full' ? 'approved_full' : decision === 'read_only' ? 'approved_read' : 'denied'
+  } : r);
+  dismissedAccessReqIds.delete(req.id);
+  grantsSignature = '';
+  updateAccessCountBadge();
+  const label = decision === 'full' ? 'Full access granted' : decision === 'read_only' ? 'View-only access granted' : 'Access request denied';
+  notice(`${label}: ${req.grant_label || req.grant_id} → ${req.protected_root || req.path}`);
+  fetchGrants(true).catch(() => {});
+  if (appMode === 'access') renderAccess(true);
+  const nextPending = accessRequests.filter(r => r.status === 'pending' && !dismissedAccessReqIds.has(r.id));
+  if (nextPending.length) {
+    openSuperrootApprovalModal(nextPending[0], nextPending.length);
+  } else if (dialog.open && dialog.dataset.view === 'superroot-approval') {
+    dialog.close();
+  }
+}
+
+async function revokeGrantPath(g, pathStr) {
+  const updated = await apiReq(
+    'DELETE',
+    'admin/grants/' + encodeURIComponent(g.id) + '/paths?' + new URLSearchParams({ path: pathStr }).toString()
+  );
+  upsertLocalGrant(updated);
+  notice(`Revoked ${pathStr} for "${g.label || g.id}"`);
+}
+
+async function saveProtectedPaths(nextPaths) {
+  const res = await apiReq('PUT', 'admin/protected-paths', { paths: nextPaths });
+  if (res && Array.isArray(res.protected_paths)) {
+    protectedPaths = res.protected_paths;
+    grantsSignature = '';
+    if (appMode === 'access') renderAccess(true);
+    notice('Super Root protected folders updated');
+  }
+}
+
+function describeAccessAction(action) {
+  switch (action) {
+    case 'session_create': return 'Create a new session in this folder';
+    case 'session_command': return 'Modify or access this folder from another session';
+    case 'file_read': return 'Browse or view files';
+    case 'file_write': return 'Edit, upload, rename, or delete files';
+    case 'exec': return 'Run a command targeting this folder';
+    default: return action || 'Access protected folder';
+  }
+}
+
+function openSuperrootApprovalModal(req, pendingTotal = 1) {
+  if (!req) return;
+  const box = el('div', { className: 'sr-modal' });
+  const who = req.grant_label ? `${req.grant_label} (@${req.grant_id})` : `@${req.grant_id}`;
+  const hero = el('div', { className: 'sr-hero' },
+    el('div', { className: 'sr-hero-top' },
+      el('span', { className: 'sr-shield' }, svgIcon(['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'])),
+      el('div', { className: 'sr-hero-title' },
+        el('strong', { text: `${who} requests access` }),
+        el('small', { text: describeAccessAction(req.action) + (pendingTotal > 1 ? ` · 1 of ${pendingTotal} pending` : '') })
+      )
+    ),
+    el('div', { className: 'sr-path-box' },
+      el('span', { className: 'sr-path-label', text: 'Protected Super Root Folder' }),
+      el('code', { className: 'sr-path', text: req.path || req.protected_root }),
+      req.protected_root && req.path && req.protected_root !== req.path
+        ? el('span', { className: 'sr-meta', text: `Root rule: ${req.protected_root}` })
+        : null,
+      req.detail ? el('span', { className: 'sr-meta', text: req.detail }) : null
+    )
+  );
+  box.append(hero);
+
+  const denyBtn = button('Deny', () => decideAccessRequest(req, 'deny'));
+  denyBtn.className = 'danger';
+  const viewBtn = button('View Only', () => decideAccessRequest(req, 'read_only'));
+  viewBtn.className = 'secondary';
+  const fullBtn = button('Allow Full', () => decideAccessRequest(req, 'full'));
+  fullBtn.className = 'primary';
+  const laterBtn = button('Later', () => {
+    dismissedAccessReqIds.add(req.id);
+    dialog.close();
+  });
+  laterBtn.className = 'secondary';
+
+  box.append(el('div', { className: 'sr-actions-3' }, denyBtn, viewBtn, fullBtn));
+  box.append(el('div', { className: 'modal-actions' }, laterBtn));
+
+  pane('Super Root Folder Guard', [box], 'superroot-approval', 'modal');
+}
+
+function openSuperrootWaitingModal(payload) {
+  if (!payload) return;
+  activeWaitingReq = {
+    id: payload.request_id || payload.id || '',
+    path: payload.path || payload.protected_root || '',
+    protected_root: payload.protected_root || payload.path || '',
+    action: payload.action || '',
+    detail: payload.detail || '',
+    status: payload.status || 'pending',
+    message: payload.message || ''
+  };
+  renderSuperrootWaitingModal();
+}
+
+function onMyAccessRequestsUpdate(list) {
+  if (!Array.isArray(list) || !activeWaitingReq) return;
+  const matched = list.find(r =>
+    (activeWaitingReq.id && r.id === activeWaitingReq.id) ||
+    (activeWaitingReq.protected_root && r.protected_root === activeWaitingReq.protected_root)
+  );
+  if (!matched) return;
+  const changed = matched.status !== activeWaitingReq.status;
+  activeWaitingReq = { ...activeWaitingReq, ...matched };
+  if (dialog.open && dialog.dataset.view === 'superroot-waiting') {
+    renderSuperrootWaitingModal();
+  }
+  if (changed) {
+    if (matched.status === 'approved_full') notice(`Super Root granted Full Access to ${matched.protected_root}`);
+    else if (matched.status === 'approved_read') notice(`Super Root granted View-Only Access to ${matched.protected_root}`);
+    else if (matched.status === 'denied') notice(`Super Root denied access to ${matched.protected_root}`);
+  }
+}
+
+function renderSuperrootWaitingModal() {
+  const req = activeWaitingReq;
+  if (!req) return;
+  const st = req.status || 'pending';
+  const stInfo = st === 'approved_full'
+    ? { cls: 'ok', label: 'Full Access Granted — you can retry now' }
+    : st === 'approved_read'
+      ? { cls: 'ok', label: 'View-Only Access Granted — you can browse now' }
+      : st === 'denied'
+        ? { cls: 'danger', label: 'Access Denied by Super Root' }
+        : { cls: 'pending', label: 'Waiting for Super Root approval…' };
+
+  const box = el('div', { className: 'sr-modal' },
+    el('div', { className: 'sr-hero' },
+      el('div', { className: 'sr-hero-top' },
+        el('span', { className: 'sr-shield' }, svgIcon(['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'])),
+        el('div', { className: 'sr-hero-title' },
+          el('strong', { text: 'Protected Super Root Folder' }),
+          el('small', { text: 'An access request has been sent to Super Root. This window updates live once decided.' })
+        )
+      ),
+      el('div', { className: 'sr-path-box' },
+        el('span', { className: 'sr-path-label', text: describeAccessAction(req.action) }),
+        el('code', { className: 'sr-path', text: req.path || req.protected_root }),
+        req.detail ? el('span', { className: 'sr-meta', text: req.detail }) : null
+      ),
+      el('div', { className: 'sr-status-pill ' + stInfo.cls, text: stInfo.label })
+    ),
+    el('div', { className: 'modal-actions' },
+      Object.assign(button(st === 'pending' ? 'Close' : 'Done', () => dialog.close()), { className: 'primary' })
+    )
+  );
+  pane('Super Root Folder', [box], 'superroot-waiting', 'modal');
 }
 
 function onGrantsUpdate(list) {
@@ -1114,6 +1316,33 @@ function buildWorkerCard(g) {
   }
   card.append(chips);
 
+  // Approved Super Root folder overrides (1-click revoke)
+  if (Array.isArray(g.path_grants) && g.path_grants.length > 0) {
+    const pgBox = el('div', { className: 'wc-devices' },
+      el('div', { className: 'wc-devices-head', text: `Super Root Folder Overrides (${g.path_grants.length})` })
+    );
+    for (const pg of g.path_grants) {
+      const revBtn = button('Revoke', async () => {
+        revBtn.disabled = true;
+        try {
+          await revokeGrantPath(g, pg.path);
+        } catch (err) {
+          revBtn.disabled = false;
+          notice(err.message || 'Failed to revoke folder access');
+        }
+      });
+      revBtn.className = 'wc-btn danger';
+      pgBox.append(el('div', { className: 'wc-device-row' },
+        el('div', { className: 'wc-device-meta' },
+          el('span', { className: 'wc-device-name mono', text: pg.path }),
+          el('span', { className: 'chip ' + (pg.mode === 'full' ? 'warn' : 'accent'), text: pg.mode === 'full' ? 'Full' : 'View Only' })
+        ),
+        revBtn
+      ));
+    }
+    card.append(pgBox);
+  }
+
   // Connected devices (with 1-click per-device revoke)
   if (Array.isArray(g.devices) && g.devices.length > 0) {
     const devBox = el('div', { className: 'wc-devices' },
@@ -1202,7 +1431,7 @@ function renderAccess(force = false) {
   if (!root || (!isOwner() && !inPanel)) return;
 
   const liveKey = grants.map(g => [g.id, workerLiveSessions(g.id).map(s => [s.id, s.name || '', status(s)])]);
-  const sig = JSON.stringify([inPanel ? activeServer : '', grantsLoaded, grants, liveKey, inPanel ? panelServers.map(s => [s.host, s.is_node, s.reachable]) : []]);
+  const sig = JSON.stringify([inPanel ? activeServer : '', grantsLoaded, grants, accessRequests, protectedPaths, liveKey, inPanel ? panelServers.map(s => [s.host, s.is_node, s.reachable]) : []]);
   if (!force && sig === grantsSignature) return;
   grantsSignature = sig;
 
@@ -1247,7 +1476,7 @@ function renderAccess(force = false) {
 
   const newBtn = button('+ New Access', () => openGrantFormModal(null));
   newBtn.className = 'primary';
-  const refreshBtn = button('↻ Refresh', () => fetchGrants(true));
+  const refreshBtn = button('↻ Refresh', () => { fetchGrants(true); fetchAccessRequests(); });
   refreshBtn.className = 'secondary';
 
   const header = el('div', { className: 'access-header' },
@@ -1261,6 +1490,75 @@ function renderAccess(force = false) {
     el('div', { className: 'access-header-actions' }, refreshBtn, newBtn)
   );
   wrap.append(header);
+
+  // Pending Super Root folder requests banner
+  const pendingReqs = accessRequests.filter(r => r.status === 'pending');
+  if (pendingReqs.length > 0) {
+    const reqBox = el('div', { className: 'sr-pending-box' },
+      el('div', { className: 'sr-pending-head' },
+        el('strong', { text: `Pending Super Root Requests (${pendingReqs.length})` }),
+        el('small', { text: 'Approve View Only, Full Access, or Deny' })
+      )
+    );
+    for (const req of pendingReqs) {
+      const who = req.grant_label ? `${req.grant_label} (@${req.grant_id})` : `@${req.grant_id}`;
+      const dBtn = button('Deny', () => decideAccessRequest(req, 'deny'));
+      dBtn.className = 'wc-btn danger';
+      const vBtn = button('View Only', () => decideAccessRequest(req, 'read_only'));
+      vBtn.className = 'wc-btn';
+      const fBtn = button('Allow Full', () => decideAccessRequest(req, 'full'));
+      fBtn.className = 'wc-btn ok';
+      reqBox.append(el('div', { className: 'sr-pending-row' },
+        el('div', { className: 'sr-pending-info' },
+          el('strong', { text: who }),
+          el('code', { text: req.path || req.protected_root }),
+          el('small', { text: describeAccessAction(req.action) + (req.detail ? ' · ' + req.detail : '') })
+        ),
+        el('div', { className: 'sr-pending-btns' }, dBtn, vBtn, fBtn)
+      ));
+    }
+    wrap.append(reqBox);
+  }
+
+  // Protected Super Root folders bar
+  if (protectedPaths.length > 0 || grantsLoaded) {
+    const addPathInput = el('input', {
+      type: 'text',
+      placeholder: '/root/secret-project',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'aria-label': 'Add protected Super Root folder'
+    });
+    const addPathAction = async () => {
+      const p = addPathInput.value.trim();
+      if (!p) return;
+      const next = Array.from(new Set([...protectedPaths, p]));
+      addPathInput.value = '';
+      await saveProtectedPaths(next);
+    };
+    addPathInput.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); addPathAction(); } };
+    const addPathBtn = button('+ Protect', addPathAction);
+    addPathBtn.className = 'secondary';
+    const chipsWrap = el('div', { className: 'sr-path-chips' },
+      ...protectedPaths.map(p => el('span', { className: 'sr-path-chip' },
+        el('code', { text: p }),
+        el('button', {
+          type: 'button',
+          title: 'Remove protection from ' + p,
+          text: '×',
+          onclick: () => saveProtectedPaths(protectedPaths.filter(x => x !== p))
+        })
+      ))
+    );
+    wrap.append(el('div', { className: 'sr-protected-box' },
+      el('div', { className: 'sr-protected-head' },
+        el('strong', { text: 'Super Root Protected Folders' }),
+        el('small', { text: 'Even Full Server teammates must ask your approval to open or modify these folders.' })
+      ),
+      chipsWrap,
+      el('div', { className: 'dir-add-row' }, addPathInput, addPathBtn)
+    ));
+  }
 
   if (!grantsLoaded && grantsLoading) {
     wrap.append(el('div', { className: 'access-empty' },

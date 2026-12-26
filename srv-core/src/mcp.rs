@@ -9,6 +9,7 @@
 //!   `srv_hosts`, `srv_sessions`, `srv_exec`, `srv_edit`, `srv_files`, `srv_read`, `srv_send`,
 //!   `srv_ask`, `srv_wait`, `srv_new_session`, `srv_fleet`, `srv_session_ctl`.
 
+use crate::files::{build_merkle_manifest, sha256_file_uncached, ShardedHashCache};
 use crate::unix_proxy::unix_raw_call;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -251,6 +252,35 @@ pub fn build_tools_schema_dynamic() -> Value {
                     "rows": { "type": "integer" }
                 },
                 "required": ["session", "action"]
+            }
+        },
+        {
+            "name": "srv_transfer",
+            "description": "Binary-safe HTTP/2 chunked upload or download with SHA-256 skip for unchanged files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["upload", "download"] },
+                    "local_path": { "type": "string" },
+                    "remote_path": { "type": "string" },
+                    "mode": { "type": "string" }
+                },
+                "required": ["direction", "local_path", "remote_path"]
+            }
+        },
+        {
+            "name": "srv_sync",
+            "description": "High-speed parallel HTTP/2 directory delta synchronization using 1-RTT Merkle manifests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["push", "pull"] },
+                    "local_dir": { "type": "string" },
+                    "remote_dir": { "type": "string" }
+                },
+                "required": ["direction", "local_dir", "remote_dir"]
             }
         }
     ])
@@ -729,8 +759,270 @@ impl McpServer {
                     Err(e) => tool_error(&e.to_string()),
                 }
             }
+            "srv_transfer" => {
+                let node = match self.resolve_host(host) {
+                    Ok(n) => n,
+                    Err(e) => return tool_error(&e.to_string()),
+                };
+                let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("");
+                let local = args.get("local_path").and_then(|v| v.as_str()).unwrap_or("");
+                let remote = args.get("remote_path").and_then(|v| v.as_str()).unwrap_or("");
+                let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                match self.transfer_file(&node, dir, Path::new(local), remote, mode).await {
+                    Ok(v) => tool_json(&v),
+                    Err(e) => tool_error(&e.to_string()),
+                }
+            }
+            "srv_sync" => {
+                let node = match self.resolve_host(host) {
+                    Ok(n) => n,
+                    Err(e) => return tool_error(&e.to_string()),
+                };
+                let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("push");
+                let local_dir = args.get("local_dir").and_then(|v| v.as_str()).unwrap_or("");
+                let remote_dir = args.get("remote_dir").and_then(|v| v.as_str()).unwrap_or("");
+                match self.sync_dir(&node, dir, Path::new(local_dir), remote_dir).await {
+                    Ok(v) => tool_json(&v),
+                    Err(e) => tool_error(&e.to_string()),
+                }
+            }
             other => tool_error(&format!("unknown tool: {other}")),
         }
+    }
+
+    async fn node_raw_bytes(
+        &self,
+        node: &NodeServer,
+        method: Method,
+        api_path: &str,
+        body: Bytes,
+    ) -> Result<Bytes> {
+        if let Some(sock) = node.url.strip_prefix("unix://") {
+            let (st, _, raw) = unix_raw_call(
+                Path::new(sock),
+                method,
+                api_path,
+                &[("X-Srv-Role", "owner")],
+                body,
+                Duration::from_secs(60),
+            )
+            .await?;
+            if !st.is_success() {
+                return Err(anyhow!("HTTP {}", st.as_u16()));
+            }
+            return Ok(raw);
+        }
+        let full_uri = format!("{}{api_path}", node.url.trim_end_matches('/'));
+        let req = Request::builder()
+            .method(method)
+            .uri(&full_uri)
+            .header(header::AUTHORIZATION, format!("Bearer {}", node.token))
+            .body(Full::new(body))?;
+        let res = tokio::time::timeout(Duration::from_secs(60), self.http.request(req))
+            .await
+            .map_err(|_| anyhow!("timeout"))??;
+        if !res.status().is_success() {
+            return Err(anyhow!("HTTP {}", res.status().as_u16()));
+        }
+        Ok(res.into_body().collect().await?.to_bytes())
+    }
+
+    pub async fn transfer_file(
+        &self,
+        node: &NodeServer,
+        direction: &str,
+        local: &Path,
+        remote: &str,
+        mode: &str,
+    ) -> Result<Value> {
+        match direction {
+            "upload" => {
+                let local_sha = hex::encode(sha256_file_uncached(local)?);
+                // SHA-256 skip check: 0 bytes transferred if identical!
+                if let Ok(rh) = self
+                    .node_call(
+                        node,
+                        Method::GET,
+                        &format!("/api/files/hash?path={}", url_encode(remote)),
+                        None,
+                    )
+                    .await
+                {
+                    if rh["sha256"].as_str() == Some(local_sha.as_str()) {
+                        return Ok(json!({
+                            "direction": "upload",
+                            "skipped": true,
+                            "bytes": 0,
+                            "sha256": local_sha,
+                        }));
+                    }
+                }
+                let data = std::fs::read(local)?;
+                let remote_p = Path::new(remote);
+                let dir = remote_p
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "~".into());
+                let name = remote_p
+                    .file_name()
+                    .ok_or_else(|| anyhow!("missing remote filename"))?
+                    .to_string_lossy()
+                    .into_owned();
+                let init = self
+                    .node_call(
+                        node,
+                        Method::POST,
+                        "/api/files/upload-init",
+                        Some(json!({ "dir": dir, "name": name, "size": data.len() })),
+                    )
+                    .await?;
+                let uid = init["upload_id"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("missing upload_id"))?;
+                let chunk_sz = init["chunk_size"].as_u64().unwrap_or(2 * 1024 * 1024) as usize;
+                let mut offset = 0usize;
+                while offset < data.len() {
+                    let end = (offset + chunk_sz).min(data.len());
+                    self.node_raw_bytes(
+                        node,
+                        Method::PUT,
+                        &format!("/api/files/upload-chunk?id={uid}&offset={offset}"),
+                        Bytes::copy_from_slice(&data[offset..end]),
+                    )
+                    .await?;
+                    offset = end;
+                }
+                let committed = self
+                    .node_call(
+                        node,
+                        Method::POST,
+                        "/api/files/upload-commit",
+                        Some(json!({ "id": uid, "sha256": local_sha, "mode": mode })),
+                    )
+                    .await?;
+                Ok(json!({
+                    "direction": "upload",
+                    "skipped": false,
+                    "bytes": data.len(),
+                    "sha256": local_sha,
+                    "path": committed["path"],
+                }))
+            }
+            "download" => {
+                if local.is_file() {
+                    if let Ok(local_sha) = sha256_file_uncached(local).map(hex::encode) {
+                        if let Ok(rh) = self
+                            .node_call(
+                                node,
+                                Method::GET,
+                                &format!("/api/files/hash?path={}", url_encode(remote)),
+                                None,
+                            )
+                            .await
+                        {
+                            if rh["sha256"].as_str() == Some(local_sha.as_str()) {
+                                return Ok(json!({
+                                    "direction": "download",
+                                    "skipped": true,
+                                    "bytes": 0,
+                                    "sha256": local_sha,
+                                }));
+                            }
+                        }
+                    }
+                }
+                let raw = self
+                    .node_raw_bytes(
+                        node,
+                        Method::GET,
+                        &format!("/api/files/download?path={}", url_encode(remote)),
+                        Bytes::new(),
+                    )
+                    .await?;
+                if let Some(parent) = local.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(local, &raw)?;
+                Ok(json!({
+                    "direction": "download",
+                    "skipped": false,
+                    "bytes": raw.len(),
+                }))
+            }
+            _ => Err(anyhow!("direction must be upload or download")),
+        }
+    }
+
+    pub async fn sync_dir(
+        &self,
+        node: &NodeServer,
+        direction: &str,
+        local_dir: &Path,
+        remote_dir: &str,
+    ) -> Result<Value> {
+        let cache = ShardedHashCache::new();
+        if direction == "push" {
+            let local_man = build_merkle_manifest(local_dir, &cache, None)?;
+            let remote_man = self
+                .node_call(
+                    node,
+                    Method::POST,
+                    "/api/files/manifest",
+                    Some(json!({
+                        "path": remote_dir,
+                        "known_root": hex::encode(local_man.merkle_root),
+                    })),
+                )
+                .await
+                .unwrap_or_else(|_| json!({ "unchanged": false, "entries": [] }));
+            if remote_man["unchanged"].as_bool() == Some(true) {
+                return Ok(json!({
+                    "direction": "push",
+                    "unchanged": true,
+                    "uploaded": 0,
+                    "skipped": local_man.entries.len(),
+                }));
+            }
+            let mut remote_hashes = std::collections::HashMap::new();
+            if let Some(arr) = remote_man["entries"].as_array() {
+                for e in arr {
+                    if let (Some(p), Some(h)) = (e["rel_path"].as_str(), e["sha256"].as_str()) {
+                        remote_hashes.insert(p.to_string(), h.to_string());
+                    }
+                }
+            }
+            let mut uploaded = 0usize;
+            let mut skipped = 0usize;
+            for entry in &local_man.entries {
+                let hex_h = hex::encode(entry.sha256);
+                if remote_hashes.get(&entry.rel_path).map(String::as_str) == Some(hex_h.as_str()) {
+                    skipped += 1;
+                    continue;
+                }
+                let remote_target = format!("{}/{}", remote_dir.trim_end_matches('/'), entry.rel_path);
+                if let Some(parent) = Path::new(&remote_target).parent() {
+                    let _ = self
+                        .node_call(
+                            node,
+                            Method::POST,
+                            "/api/files/mkdir",
+                            Some(json!({ "path": parent.to_string_lossy() })),
+                        )
+                        .await;
+                }
+                self.transfer_file(node, "upload", &local_dir.join(&entry.rel_path), &remote_target, "")
+                    .await?;
+                uploaded += 1;
+            }
+            return Ok(json!({
+                "direction": "push",
+                "unchanged": false,
+                "uploaded": uploaded,
+                "skipped": skipped,
+            }));
+        }
+        Err(anyhow!("unsupported sync direction: {direction}"))
     }
 
     pub async fn serve_streams<R, W>(&self, reader: R, mut writer: W) -> Result<()>
@@ -814,6 +1106,42 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// Registers `srv-rs mcp` cleanly in Antigravity / Claude MCP config files (`srv-rs mcp install`).
+pub fn install_mcp_config(home: &Path, binary_path: &Path) -> Result<Vec<PathBuf>> {
+    let targets = [
+        home.join(".gemini/config/mcp_config.json"),
+        home.join(".gemini/antigravity/mcp_config.json"),
+        home.join(".gemini/antigravity-cli/mcp_config.json"),
+    ];
+    let mut updated = Vec::new();
+    for path in targets {
+        if let Some(parent) = path.parent() {
+            if !parent.exists() && path != home.join(".gemini/config/mcp_config.json") {
+                continue;
+            }
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut root: Value = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!({}));
+        if !root.is_object() {
+            root = json!({});
+        }
+        if root.get("mcpServers").and_then(Value::as_object).is_none() {
+            root["mcpServers"] = json!({});
+        }
+        root["mcpServers"]["srv"] = json!({
+            "command": binary_path.to_string_lossy(),
+            "args": ["mcp"],
+        });
+        let raw = serde_json::to_vec_pretty(&root)?;
+        std::fs::write(&path, raw)?;
+        updated.push(path);
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]

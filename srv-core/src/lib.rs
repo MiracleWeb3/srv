@@ -15,6 +15,8 @@
 //! - `mcp`: Ultra-low-RAM stdio JSON-RPC 2.0 MCP bridge with HTTP/2+TLS & Unix socket transport
 //! - `browser`: Headless Chrome CDP daemon & Unix socket controller
 
+pub mod agent_bridge;
+pub mod agents;
 pub mod ansi;
 pub mod browser;
 pub mod cli_client;
@@ -24,9 +26,14 @@ pub mod files;
 pub mod gateway;
 pub mod grants;
 pub mod mcp;
+pub mod path_guard;
 pub mod proc_stats;
+pub mod provision;
 pub mod pty_worker;
+pub mod screen;
+pub mod sound_packs;
 pub mod transcript;
+pub mod transfer;
 pub mod unix_proxy;
 pub mod vt_ring;
 pub mod web_assets;

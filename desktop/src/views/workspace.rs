@@ -16,8 +16,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::client::{
-    self, CatalogResponse, CreateGrantReq, CreateSessionReq, GrantView, NodeClient, NodeEvent,
-    OnboardOutput, PatchGrantReq, SessionInfo, SystemStats,
+    self, extract_superroot_approval_notice, AccessRequest, CatalogResponse, CreateGrantReq,
+    CreateSessionReq, GrantView, NodeClient, NodeEvent, OnboardOutput, PatchGrantReq, SessionInfo,
+    SystemStats,
 };
 use crate::config::{self, Config, Server};
 use crate::icons;
@@ -1528,6 +1529,10 @@ pub struct Workspace {
     catalog_by_server: HashMap<String, CatalogResponse>,
     sessions_by_server: HashMap<String, Vec<SessionInfo>>,
     grants_by_server: HashMap<String, Vec<GrantView>>,
+    access_requests_by_server: HashMap<String, Vec<AccessRequest>>,
+    protected_paths_by_server: HashMap<String, Vec<String>>,
+    dismissed_access_req_ids: HashSet<String>,
+    user_approval_waiting: Option<(String, AccessRequest)>,
     stats_by_server: HashMap<String, SystemStats>,
     session_notifier: SessionNotifier,
 
@@ -2008,6 +2013,10 @@ impl Workspace {
             catalog_by_server: HashMap::new(),
             sessions_by_server: HashMap::new(),
             grants_by_server: HashMap::new(),
+            access_requests_by_server: HashMap::new(),
+            protected_paths_by_server: HashMap::new(),
+            dismissed_access_req_ids: HashSet::new(),
+            user_approval_waiting: None,
             stats_by_server: HashMap::new(),
             session_notifier: SessionNotifier::new(),
             view_mode: ViewMode::Terminal,
@@ -2957,6 +2966,7 @@ impl Workspace {
                             ws.last_events_rx_by_server
                                 .insert(ev_host.clone(), std::time::Instant::now());
                             ws.online_map.insert(ev_host.clone(), true);
+                            ws.refresh_access_requests(ev_host.clone(), cx);
                         }
                         NodeEvent::Heartbeat => {
                             ws.last_events_rx_by_server
@@ -2977,6 +2987,61 @@ impl Workspace {
                             ws.last_events_rx_by_server
                                 .insert(ev_host.clone(), std::time::Instant::now());
                             ws.grants_by_server.insert(ev_host.clone(), grants);
+                        }
+                        NodeEvent::AccessRequests {
+                            requests,
+                            protected_paths,
+                        } => {
+                            ws.last_events_rx_by_server
+                                .insert(ev_host.clone(), std::time::Instant::now());
+                            ws.access_requests_by_server
+                                .insert(ev_host.clone(), requests);
+                            if !protected_paths.is_empty() {
+                                ws.protected_paths_by_server
+                                    .insert(ev_host.clone(), protected_paths);
+                            }
+                        }
+                        NodeEvent::MyAccessRequests(requests) => {
+                            ws.last_events_rx_by_server
+                                .insert(ev_host.clone(), std::time::Instant::now());
+                            let mut transition: Option<(String, String)> = None;
+                            if let Some((ref w_host, ref mut active_req)) = ws.user_approval_waiting {
+                                if *w_host == ev_host {
+                                    if let Some(found) = requests.iter().find(|r| {
+                                        (!active_req.id.is_empty() && r.id == active_req.id)
+                                            || (!active_req.protected_root.is_empty()
+                                                && r.protected_root == active_req.protected_root)
+                                    }) {
+                                        if found.status != active_req.status {
+                                            transition = Some((
+                                                found.status.clone(),
+                                                found.protected_root.clone(),
+                                            ));
+                                        }
+                                        *active_req = found.clone();
+                                    }
+                                }
+                            }
+                            if let Some((st, root_p)) = transition {
+                                match st.as_str() {
+                                    "approved_full" => ws.show_toast(
+                                        format!("Super Root granted Full Access to {root_p}"),
+                                        false,
+                                        cx,
+                                    ),
+                                    "approved_read" => ws.show_toast(
+                                        format!("Super Root granted View-Only Access to {root_p}"),
+                                        false,
+                                        cx,
+                                    ),
+                                    "denied" => ws.show_toast(
+                                        format!("Super Root denied access to {root_p}"),
+                                        true,
+                                        cx,
+                                    ),
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     cx.notify();
@@ -8516,7 +8581,49 @@ impl Workspace {
         }
     }
 
+    fn maybe_open_superroot_waiting(
+        &mut self,
+        host: &str,
+        err_msg: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(notice) = extract_superroot_approval_notice(err_msg) else {
+            return false;
+        };
+        self.user_approval_waiting = Some((
+            host.to_string(),
+            AccessRequest {
+                id: notice.request_id,
+                grant_id: String::new(),
+                grant_label: String::new(),
+                path: notice.path,
+                protected_root: notice.protected_root,
+                action: notice.action,
+                detail: notice.detail,
+                requested_mode: notice.requested_mode,
+                status: if notice.status.is_empty() {
+                    "pending".into()
+                } else {
+                    notice.status
+                },
+                created_at: 0,
+                resolved_at: 0,
+            },
+        ));
+        self.new_session_modal.open = false;
+        self.file_prompt_modal.open = false;
+        cx.notify();
+        true
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>, is_err: bool, cx: &mut Context<Self>) {
+        let msg = msg.into();
+        if is_err {
+            let active_host = self.active_server.clone();
+            if self.maybe_open_superroot_waiting(&active_host, &msg, cx) {
+                return;
+            }
+        }
         let tone = if is_err {
             ToastTone::Error
         } else {
@@ -8524,7 +8631,7 @@ impl Workspace {
         };
         let eyebrow = if is_err { "Error" } else { "now" };
         let ttl = if is_err { 4400 } else { 2900 };
-        self.push_toast(tone, eyebrow.into(), msg.into(), None, None, ttl, cx);
+        self.push_toast(tone, eyebrow.into(), msg, None, None, ttl, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8859,7 +8966,11 @@ impl Workspace {
                                     ws.show_toast(format!("Created {raw_name}"), false, cx);
                                     should_open = true;
                                 }
-                                Err(e) => ws.file_prompt_modal.error = Some(e),
+                                Err(e) => {
+                                    if !ws.maybe_open_superroot_waiting(&host, &e, cx) {
+                                        ws.file_prompt_modal.error = Some(e);
+                                    }
+                                }
                             }
                             cx.notify();
                         });
@@ -8898,7 +9009,11 @@ impl Workspace {
                                     ws.refresh_tree_parent(&host, &dir, cx);
                                     ws.show_toast(format!("Created folder {raw_name}"), false, cx);
                                 }
-                                Err(e) => ws.file_prompt_modal.error = Some(e),
+                                Err(e) => {
+                                    if !ws.maybe_open_superroot_waiting(&host, &e, cx) {
+                                        ws.file_prompt_modal.error = Some(e);
+                                    }
+                                }
                             }
                             cx.notify();
                         });
@@ -8959,7 +9074,11 @@ impl Workspace {
                                     ws.refresh_tree_parent(&host, &parent, cx);
                                     ws.show_toast(format!("Renamed to {raw_name}"), false, cx);
                                 }
-                                Err(e) => ws.file_prompt_modal.error = Some(e),
+                                Err(e) => {
+                                    if !ws.maybe_open_superroot_waiting(&host, &e, cx) {
+                                        ws.file_prompt_modal.error = Some(e);
+                                    }
+                                }
                             }
                             cx.notify();
                         });
@@ -9452,9 +9571,11 @@ impl Workspace {
                         Err(e) => {
                             ws.file_tree.loading.clear();
                             ws.file_tree.invalidate_cache();
-                            ws.file_tree.error = Some(e.clone());
-                            if notify_toast {
-                                ws.show_toast(format!("Cannot open {req_path_toast}: {e}"), true, cx);
+                            if !ws.maybe_open_superroot_waiting(&host, &e, cx) {
+                                ws.file_tree.error = Some(e.clone());
+                                if notify_toast {
+                                    ws.show_toast(format!("Cannot open {req_path_toast}: {e}"), true, cx);
+                                }
                             }
                         }
                     }
@@ -9492,7 +9613,12 @@ impl Workspace {
                     ws.file_tree.invalidate_cache();
                     match res {
                         Ok(listing) => ws.file_tree.apply_child_listing(listing),
-                        Err(e) => ws.file_tree.error = Some(e),
+                        Err(e) => {
+                            let ft_host = ws.file_tree.server_host.clone();
+                            if !ws.maybe_open_superroot_waiting(&ft_host, &e, cx) {
+                                ws.file_tree.error = Some(e);
+                            }
+                        }
                     }
                     cx.notify();
                 });
@@ -11549,7 +11675,9 @@ impl Workspace {
                             }
                         }
                         Err(e) => {
-                            ws.new_session_modal.error = Some(e);
+                            if !ws.maybe_open_superroot_waiting(&host, &e, cx) {
+                                ws.new_session_modal.error = Some(e);
+                            }
                         }
                     }
                     cx.notify();
@@ -11854,7 +11982,83 @@ impl Workspace {
         .detach();
     }
 
+    fn refresh_access_requests(&mut self, host: String, cx: &mut Context<Self>) {
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.list_access_requests().await.ok());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(resp)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.access_requests_by_server
+                        .insert(host.clone(), resp.requests);
+                    ws.protected_paths_by_server
+                        .insert(host, resp.protected_paths);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn decide_access_request(
+        &mut self,
+        host: String,
+        req_id: String,
+        decision: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let rid = req_id.clone();
+        let dec = decision.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(
+                client
+                    .decide_access_request(&rid, &dec)
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| match res {
+                    Ok(()) => {
+                        if let Some(list) = ws.access_requests_by_server.get_mut(&host) {
+                            for r in list.iter_mut() {
+                                if r.id == req_id {
+                                    r.status = match decision.as_str() {
+                                        "full" => "approved_full".into(),
+                                        "read_only" => "approved_read".into(),
+                                        _ => "denied".into(),
+                                    };
+                                }
+                            }
+                        }
+                        ws.dismissed_access_req_ids.remove(&req_id);
+                        let label = match decision.as_str() {
+                            "full" => "Full access granted",
+                            "read_only" => "View-only access granted",
+                            _ => "Access request denied",
+                        };
+                        ws.show_toast(label, false, cx);
+                        ws.refresh_grants(host.clone(), cx);
+                        ws.refresh_access_requests(host, cx);
+                    }
+                    Err(e) => ws.show_toast(format!("Decision failed: {e}"), true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
     fn refresh_grants(&mut self, host: String, cx: &mut Context<Self>) {
+        self.refresh_access_requests(host.clone(), cx);
         let Some(client) = self.clients.get(&host).cloned() else {
             return;
         };
@@ -11977,6 +12181,73 @@ impl Workspace {
                                 ws.refresh_grants(h, cx);
                             }
                             Err(e) => ws.set_access_toast(format!("Revoke failed: {e}"), cx),
+                        });
+                    }
+                })
+                .detach();
+            }
+            AccessAction::DecideAccessRequest(req_id, decision) => {
+                self.decide_access_request(host, req_id, decision, cx);
+            }
+            AccessAction::RevokeGrantPath(grant_id, path) => {
+                let Some(client) = self.clients.get(&host).cloned() else {
+                    return;
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let gid = grant_id.clone();
+                let p = path.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        client
+                            .revoke_grant_path(&gid, &p)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    );
+                });
+                let h = host;
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok(_) => {
+                                ws.set_access_toast(format!("Revoked {path}"), cx);
+                                ws.refresh_grants(h, cx);
+                            }
+                            Err(e) => ws.set_access_toast(format!("Revoke failed: {e}"), cx),
+                        });
+                    }
+                })
+                .detach();
+            }
+            AccessAction::RemoveProtectedPath(path) => {
+                let Some(client) = self.clients.get(&host).cloned() else {
+                    return;
+                };
+                let next_paths: Vec<String> = self
+                    .protected_paths_by_server
+                    .get(&host)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| p != &path)
+                    .collect();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        client
+                            .set_protected_paths(&next_paths)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    );
+                });
+                let h = host;
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok(updated) => {
+                                ws.protected_paths_by_server.insert(h, updated);
+                                ws.set_access_toast(format!("Removed protection: {path}"), cx);
+                            }
+                            Err(e) => ws.set_access_toast(format!("Update failed: {e}"), cx),
                         });
                     }
                 })
@@ -13198,6 +13469,9 @@ impl Workspace {
         } else if self.context_menu.open {
             self.context_menu.close();
             self.context_menu_window = None;
+            true
+        } else if self.user_approval_waiting.is_some() {
+            self.user_approval_waiting = None;
             true
         } else if self.confirm_modal_in_window(window) {
             self.confirm_modal = None;
@@ -19568,6 +19842,420 @@ impl Workspace {
         ))
     }
 
+    fn render_superroot_approval_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mut pending: Vec<(String, AccessRequest)> = Vec::new();
+        for (host, reqs) in &self.access_requests_by_server {
+            for r in reqs {
+                if r.status == "pending" && !self.dismissed_access_req_ids.contains(&r.id) {
+                    pending.push((host.clone(), r.clone()));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return None;
+        }
+        let total = pending.len();
+        let (host, req) = pending.remove(0);
+        let who = if req.grant_label.is_empty() {
+            format!("@{}", req.grant_id)
+        } else {
+            format!("{} (@{})", req.grant_label, req.grant_id)
+        };
+        let action_desc = match req.action.as_str() {
+            "session_create" => "wants to create a session in your Super Root folder",
+            "session_command" => "wants to access or change your Super Root folder from another session",
+            "file_read" => "wants to view files in your Super Root folder",
+            "file_write" => "wants to modify files in your Super Root folder",
+            "exec" => "wants to run a command targeting your Super Root folder",
+            _ => "requests access to your Super Root folder",
+        };
+        let target_path = if req.path.is_empty() {
+            req.protected_root.clone()
+        } else {
+            req.path.clone()
+        };
+        let subtitle = if total > 1 {
+            format!("{host} · 1 of {total} pending")
+        } else {
+            host.clone()
+        };
+
+        let ws_later = cx.entity().clone();
+        let ws_deny = cx.entity().clone();
+        let ws_ro = cx.entity().clone();
+        let ws_full = cx.entity().clone();
+        let rid_later = req.id.clone();
+        let rid_deny = req.id.clone();
+        let rid_ro = req.id.clone();
+        let rid_full = req.id.clone();
+        let host_deny = host.clone();
+        let host_ro = host.clone();
+        let host_full = host;
+
+        let card = div()
+            .w(theme::s(490.0))
+            .bg(theme::bg_canvas())
+            .border_1()
+            .border_color(theme::waiting())
+            .rounded(theme::s(12.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(theme::s(42.0))
+                    .px(theme::s(16.0))
+                    .bg(theme::bg_rail())
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(8.0))
+                            .child(icons::icon(icons::SHIELD, 16.0, theme::waiting()))
+                            .child(
+                                div()
+                                    .text_size(theme::st(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink_bright())
+                                    .child("Super Root Folder Guard"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::st(11.0))
+                            .text_color(theme::ink_muted())
+                            .child(SharedString::from(subtitle)),
+                    ),
+            )
+            .child(
+                div()
+                    .p(theme::s(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(10.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(12.5))
+                            .text_color(theme::ink_primary())
+                            .child(SharedString::from(format!("{who} {action_desc}:"))),
+                    )
+                    .child(
+                        div()
+                            .px(theme::s(12.0))
+                            .py(theme::s(10.0))
+                            .rounded(theme::s(8.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .flex()
+                            .flex_col()
+                            .gap(theme::s(4.0))
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::waiting())
+                                    .child(SharedString::from(target_path)),
+                            )
+                            .when(!req.detail.is_empty(), |box_el| {
+                                box_el.child(
+                                    div()
+                                        .text_size(theme::st(11.0))
+                                        .text_color(theme::ink_secondary())
+                                        .child(SharedString::from(req.detail.clone())),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .px(theme::s(16.0))
+                    .py(theme::s(12.0))
+                    .bg(theme::bg_rail())
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(8.0))
+                    .child(
+                        div()
+                            .id("sr-approval-later")
+                            .px(theme::s(10.0))
+                            .py(theme::s(6.0))
+                            .rounded(theme::s(6.0))
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
+                            .text_size(theme::st(11.5))
+                            .text_color(theme::ink_secondary())
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                ws_later.update(cx, |ws, cx| {
+                                    ws.dismissed_access_req_ids.insert(rid_later.clone());
+                                    cx.notify();
+                                });
+                            })
+                            .child("Later"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .id("sr-approval-deny")
+                                    .px(theme::s(12.0))
+                                    .py(theme::s(6.0))
+                                    .rounded(theme::s(6.0))
+                                    .bg(theme::bg_input())
+                                    .border_1()
+                                    .border_color(theme::danger())
+                                    .hover(|s| s.bg(theme::danger()).text_color(theme::ink_bright()))
+                                    .text_size(theme::st(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::danger())
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        ws_deny.update(cx, |ws, cx| {
+                                            ws.decide_access_request(
+                                                host_deny.clone(),
+                                                rid_deny.clone(),
+                                                "deny".into(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child("Deny"),
+                            )
+                            .child(
+                                div()
+                                    .id("sr-approval-readonly")
+                                    .px(theme::s(12.0))
+                                    .py(theme::s(6.0))
+                                    .rounded(theme::s(6.0))
+                                    .bg(theme::bg_input())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .hover(|s| s.bg(theme::bg_input_hover()).text_color(theme::ink_bright()))
+                                    .text_size(theme::st(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::ink_primary())
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        ws_ro.update(cx, |ws, cx| {
+                                            ws.decide_access_request(
+                                                host_ro.clone(),
+                                                rid_ro.clone(),
+                                                "read_only".into(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child("View Only"),
+                            )
+                            .child(
+                                div()
+                                    .id("sr-approval-full")
+                                    .px(theme::s(13.0))
+                                    .py(theme::s(6.0))
+                                    .rounded(theme::s(6.0))
+                                    .bg(theme::btn_primary_bg())
+                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .text_size(theme::st(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::btn_primary_fg())
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        ws_full.update(cx, |ws, cx| {
+                                            ws.decide_access_request(
+                                                host_full.clone(),
+                                                rid_full.clone(),
+                                                "full".into(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child("Allow Full"),
+                            ),
+                    ),
+            );
+
+        Some(
+            div()
+                .id("sr-approval-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(theme::bg_overlay())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    fn render_user_approval_waiting_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_host, req) = self.user_approval_waiting.as_ref()?;
+        let req = req.clone();
+        let target_path = if req.path.is_empty() {
+            req.protected_root.clone()
+        } else {
+            req.path.clone()
+        };
+        let (status_text, status_color) = match req.status.as_str() {
+            "approved_full" => (
+                "Full Access Granted — you can retry now",
+                theme::ready(),
+            ),
+            "approved_read" => (
+                "View-Only Access Granted — you can browse now",
+                theme::ready(),
+            ),
+            "denied" => ("Access Denied by Super Root", theme::danger()),
+            _ => (
+                "Waiting for Super Root approval… (updates live)",
+                theme::waiting(),
+            ),
+        };
+        let ws_close = cx.entity().clone();
+        let ws_bg = cx.entity().clone();
+        let btn_label = if req.status == "pending" || req.status.is_empty() {
+            "Close"
+        } else {
+            "Done"
+        };
+
+        let card = div()
+            .w(theme::s(460.0))
+            .bg(theme::bg_canvas())
+            .border_1()
+            .border_color(status_color)
+            .rounded(theme::s(12.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(theme::s(42.0))
+                    .px(theme::s(16.0))
+                    .bg(theme::bg_rail())
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .gap(theme::s(8.0))
+                    .child(icons::icon(icons::SHIELD, 16.0, status_color))
+                    .child(
+                        div()
+                            .text_size(theme::st(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_bright())
+                            .child("Protected Super Root Folder"),
+                    ),
+            )
+            .child(
+                div()
+                    .p(theme::s(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(10.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(12.0))
+                            .text_color(theme::ink_primary())
+                            .child("This folder belongs to Super Root. An approval request has been sent — this window updates automatically when Super Root responds."),
+                    )
+                    .child(
+                        div()
+                            .px(theme::s(12.0))
+                            .py(theme::s(9.0))
+                            .rounded(theme::s(8.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(12.0))
+                            .text_color(theme::ink_bright())
+                            .child(SharedString::from(target_path)),
+                    )
+                    .child(
+                        div()
+                            .px(theme::s(12.0))
+                            .py(theme::s(8.0))
+                            .rounded(theme::s(8.0))
+                            .bg(theme::bg_rail())
+                            .border_1()
+                            .border_color(status_color)
+                            .text_size(theme::st(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(status_color)
+                            .child(SharedString::from(status_text)),
+                    ),
+            )
+            .child(
+                div()
+                    .px(theme::s(16.0))
+                    .py(theme::s(10.0))
+                    .bg(theme::bg_rail())
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("sr-waiting-close")
+                            .px(theme::s(14.0))
+                            .py(theme::s(6.0))
+                            .rounded(theme::s(6.0))
+                            .bg(theme::btn_primary_bg())
+                            .hover(|s| s.bg(theme::btn_primary_hover()))
+                            .text_size(theme::st(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::btn_primary_fg())
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                ws_close.update(cx, |ws, cx| {
+                                    ws.user_approval_waiting = None;
+                                    cx.notify();
+                                });
+                            })
+                            .child(SharedString::from(btn_label)),
+                    ),
+            );
+
+        Some(
+            div()
+                .id("sr-waiting-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(theme::bg_overlay())
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    ws_bg.update(cx, |ws, cx| {
+                        ws.user_approval_waiting = None;
+                        cx.notify();
+                    });
+                })
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn render_shortcuts_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let card = div()
             .w(theme::s(620.0))
@@ -21738,12 +22426,24 @@ impl Render for Workspace {
             };
             let grants = self.grants_by_server.get(&sel).cloned().unwrap_or_default();
             let sessions = self.sessions_by_server.get(&sel).cloned().unwrap_or_default();
+            let access_reqs = self
+                .access_requests_by_server
+                .get(&sel)
+                .cloned()
+                .unwrap_or_default();
+            let prot_paths = self
+                .protected_paths_by_server
+                .get(&sel)
+                .cloned()
+                .unwrap_or_default();
             let ea = ws_entity.clone();
             access::render_access_view(
                 &node_servers,
                 &sel,
                 &grants,
                 &sessions,
+                &access_reqs,
+                &prot_paths,
                 self.access_toast.as_deref(),
                 move |act, w, cx| {
                     ea.update(cx, |ws, cx| ws.handle_access_action(act, w, cx));
@@ -22599,6 +23299,9 @@ impl Render for Workspace {
 
         let confirm_modal = self.render_confirm_modal(window, cx);
 
+        let superroot_approval_modal = self.render_superroot_approval_modal(cx);
+        let user_approval_waiting_modal = self.render_user_approval_waiting_modal(cx);
+
         let global_toast_el = self.render_global_toast(cx);
 
         let settings_popup_el = if self.settings_ui_state.popup_menu.open {
@@ -23076,6 +23779,8 @@ impl Render for Workspace {
             .when_some(palette_modal, |root, m| root.child(m))
             .when_some(shortcuts_modal, |root, m| root.child(m))
             .when_some(confirm_modal, |root, m| root.child(m))
+            .when_some(superroot_approval_modal, |root, m| root.child(m))
+            .when_some(user_approval_waiting_modal, |root, m| root.child(m))
             .when_some(global_toast_el, |root, t| root.child(t))
             .when_some(settings_popup_el, |root, p| root.child(p))
             .when_some(pane_settings_el, |root, p| root.child(p))

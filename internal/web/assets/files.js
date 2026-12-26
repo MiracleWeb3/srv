@@ -328,7 +328,7 @@ async function uploadFilesToDir(dirPath, fileList) {
     const url = new URL(apiPrefix() + 'files/upload?' + new URLSearchParams({ dir: dirPath, name: file.name }), base);
     const res = await fetch(url, { method: 'POST', body: file });
     if (!res.ok) {
-      throw Error((await res.text()).trim() || 'Upload failed: ' + file.name);
+      throw parseApiError(res.status, await res.text(), 'Upload failed: ' + file.name);
     }
   }
   notice('Uploaded files: ' + fileList.length);

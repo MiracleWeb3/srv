@@ -74,6 +74,12 @@ type grantsEvent struct {
 	Grants []GrantView `json:"grants"`
 }
 
+type accessRequestsEvent struct {
+	Type           string          `json:"type"`
+	Requests       []AccessRequest `json:"requests"`
+	ProtectedPaths []string        `json:"protected_paths,omitempty"`
+}
+
 func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, v viewer) {
 	retire := s.retire
 	if private {
@@ -129,7 +135,7 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 	defer unsub()
 
 	preview := r.URL.Query().Get("preview") != "0"
-	var lastSessions, lastGrants []byte
+	var lastSessions, lastGrants, lastReqs []byte
 
 	send := func(force bool) error {
 		sessions := s.collectSessions(ctx, v, preview)
@@ -160,6 +166,41 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 					return err
 				}
 				lastGrants = rawGrants
+			}
+
+			pg := s.pathGuard()
+			reqs := pg.ListAll()
+			rawReqs, err := json.Marshal(accessRequestsEvent{
+				Type:           "access_requests",
+				Requests:       reqs,
+				ProtectedPaths: pg.ProtectedPaths(),
+			})
+			if err != nil {
+				return err
+			}
+			if (force && len(reqs) > 0) || (!force && len(lastReqs) > 0 && !bytes.Equal(rawReqs, lastReqs)) || (!force && len(lastReqs) == 0 && len(reqs) > 0) {
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err := conn.WriteMessage(websocket.TextMessage, rawReqs); err != nil {
+					return err
+				}
+				lastReqs = rawReqs
+			}
+		} else if v.isGrant() {
+			pg := s.pathGuard()
+			reqs := pg.ListForGrant(v.grantID)
+			rawReqs, err := json.Marshal(accessRequestsEvent{
+				Type:     "my_access_requests",
+				Requests: reqs,
+			})
+			if err != nil {
+				return err
+			}
+			if (force && len(reqs) > 0) || (!force && len(lastReqs) > 0 && !bytes.Equal(rawReqs, lastReqs)) || (!force && len(lastReqs) == 0 && len(reqs) > 0) {
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err := conn.WriteMessage(websocket.TextMessage, rawReqs); err != nil {
+					return err
+				}
+				lastReqs = rawReqs
 			}
 		}
 		return nil

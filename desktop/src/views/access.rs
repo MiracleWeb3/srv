@@ -6,7 +6,7 @@ use qrcode::{Color as QrColor, QrCode};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
-use crate::client::{FolderListing, GrantView, SessionInfo};
+use crate::client::{AccessRequest, FolderListing, GrantView, SessionInfo};
 use crate::config::Server;
 use crate::icons;
 use crate::theme;
@@ -205,6 +205,9 @@ pub enum AccessAction {
     OpenInvite(GrantView),
     IssueInvite(String),
     RevokeDevice(String, String),
+    DecideAccessRequest(String, String),
+    RevokeGrantPath(String, String),
+    RemoveProtectedPath(String),
     TogglePause(GrantView),
     Kick(String),
     Rotate(String),
@@ -219,9 +222,16 @@ pub fn render_access_view(
     selected_server: &str,
     grants: &[GrantView],
     sessions: &[SessionInfo],
+    access_requests: &[AccessRequest],
+    protected_paths: &[String],
     toast: Option<&str>,
     on_action: impl Fn(AccessAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
+    let pending_reqs: Vec<AccessRequest> = access_requests
+        .iter()
+        .filter(|r| r.status == "pending")
+        .cloned()
+        .collect();
     let mut sessions_by_worker: HashMap<String, Vec<SessionInfo>> = HashMap::new();
     for s in sessions {
         if !s.worker.is_empty() {
@@ -400,6 +410,242 @@ pub fn render_access_view(
                 .flex()
                 .flex_col()
                 .gap(theme::s(12.0))
+                .when(!pending_reqs.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .p(theme::s(14.0))
+                            .rounded(theme::s(10.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::waiting())
+                            .flex()
+                            .flex_col()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme::s(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(7.0))
+                                            .child(icons::icon(icons::SHIELD, 14.0, theme::waiting()))
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(12.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::ink_bright())
+                                                    .child(SharedString::from(format!(
+                                                        "Pending Super Root Requests ({})",
+                                                        pending_reqs.len()
+                                                    ))),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::st(11.0))
+                                            .text_color(theme::ink_muted())
+                                            .child("Approve View Only, Full Access, or Deny"),
+                                    ),
+                            )
+                            .children(pending_reqs.iter().map(|req| {
+                                let rid_deny = req.id.clone();
+                                let rid_ro = req.id.clone();
+                                let rid_full = req.id.clone();
+                                let cb_deny = on_action.clone();
+                                let cb_ro = on_action.clone();
+                                let cb_full = on_action.clone();
+                                let who = if req.grant_label.is_empty() {
+                                    format!("@{}", req.grant_id)
+                                } else {
+                                    format!("{} (@{})", req.grant_label, req.grant_id)
+                                };
+                                let target_path = if req.path.is_empty() {
+                                    req.protected_root.clone()
+                                } else {
+                                    req.path.clone()
+                                };
+                                div()
+                                    .px(theme::s(10.0))
+                                    .py(theme::s(8.0))
+                                    .rounded(theme::s(8.0))
+                                    .bg(theme::bg_canvas())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme::s(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(2.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(12.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::ink_bright())
+                                                    .child(SharedString::from(who)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::mono_font_family())
+                                                    .text_size(theme::st(11.5))
+                                                    .text_color(theme::waiting())
+                                                    .child(SharedString::from(target_path)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(11.0))
+                                                    .text_color(theme::ink_muted())
+                                                    .child(SharedString::from(
+                                                        describe_access_action(&req.action, &req.detail),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(6.0))
+                                            .flex_shrink_0()
+                                            .child(danger_btn_id(
+                                                format!("sr-req-{}-deny", req.id),
+                                                "Deny",
+                                                Some("Block access to this protected folder"),
+                                                move |w, cx| {
+                                                    cb_deny(
+                                                        AccessAction::DecideAccessRequest(
+                                                            rid_deny.clone(),
+                                                            "deny".into(),
+                                                        ),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(card_btn_id(
+                                                format!("sr-req-{}-ro", req.id),
+                                                "View Only",
+                                                false,
+                                                Some("Allow reading and browsing only"),
+                                                move |w, cx| {
+                                                    cb_ro(
+                                                        AccessAction::DecideAccessRequest(
+                                                            rid_ro.clone(),
+                                                            "read_only".into(),
+                                                        ),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(card_btn_id(
+                                                format!("sr-req-{}-full", req.id),
+                                                "Allow Full",
+                                                true,
+                                                Some("Allow full read/write/session access to this folder"),
+                                                move |w, cx| {
+                                                    cb_full(
+                                                        AccessAction::DecideAccessRequest(
+                                                            rid_full.clone(),
+                                                            "full".into(),
+                                                        ),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    )
+                            })),
+                    )
+                })
+                .when(!protected_paths.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .p(theme::s(12.0))
+                            .rounded(theme::s(10.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .flex_col()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme::s(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(theme::st(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink_bright())
+                                            .child("Super Root Protected Folders"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::st(11.0))
+                                            .text_color(theme::ink_muted())
+                                            .child("Even Full Server teammates must request your approval here."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(theme::s(6.0))
+                                    .children(protected_paths.iter().enumerate().map(|(pi, p)| {
+                                        let p_rem = p.clone();
+                                        let cb_rem = on_action.clone();
+                                        div()
+                                            .px(theme::s(8.0))
+                                            .py(theme::s(4.0))
+                                            .rounded(theme::s(6.0))
+                                            .bg(theme::bg_canvas())
+                                            .border_1()
+                                            .border_color(theme::border_strong())
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(6.0))
+                                            .child(
+                                                div()
+                                                    .font_family(theme::mono_font_family())
+                                                    .text_size(theme::st(11.0))
+                                                    .text_color(theme::ink_primary())
+                                                    .child(SharedString::from(p.clone())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("sr-prot-rem-{pi}")))
+                                                    .px(theme::s(4.0))
+                                                    .rounded(theme::s(4.0))
+                                                    .text_size(theme::st(11.0))
+                                                    .text_color(theme::ink_muted())
+                                                    .hover(|s| s.text_color(theme::danger()))
+                                                    .cursor_pointer()
+                                                    .on_click(move |_, w, cx| {
+                                                        cx.stop_propagation();
+                                                        cb_rem(
+                                                            AccessAction::RemoveProtectedPath(
+                                                                p_rem.clone(),
+                                                            ),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child("×"),
+                                            )
+                                    })),
+                            ),
+                    )
+                })
                 .when(grants.is_empty(), |el| {
                     el.child(
                         div()
@@ -829,6 +1075,82 @@ fn render_worker_card(
                     },
                 )),
         )
+        // Approved Super Root folder overrides (1-click revoke)
+        .when(!gr.path_grants.is_empty(), |card| {
+            let grant_id_pg = gr.id.clone();
+            card.child(
+                div()
+                    .pt(theme::s(8.0))
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(4.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_muted())
+                            .child(SharedString::from(format!(
+                                "Super Root Folder Overrides ({})",
+                                gr.path_grants.len()
+                            ))),
+                    )
+                    .children(gr.path_grants.iter().enumerate().map(|(pi, pg)| {
+                        let gid = grant_id_pg.clone();
+                        let p = pg.path.clone();
+                        let cb_rev = on_action.clone();
+                        let mode_label = if pg.mode == "full" {
+                            "Full"
+                        } else {
+                            "View Only"
+                        };
+                        let mode_color = if pg.mode == "full" {
+                            theme::waiting()
+                        } else {
+                            theme::accent_link()
+                        };
+                        div()
+                            .px(theme::s(10.0))
+                            .py(theme::s(5.0))
+                            .rounded(theme::s(7.0))
+                            .bg(theme::bg_canvas())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(8.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(11.5))
+                                            .text_color(theme::ink_primary())
+                                            .child(SharedString::from(pg.path.clone())),
+                                    )
+                                    .child(chip(mode_label.into(), mode_color)),
+                            )
+                            .child(danger_btn_id(
+                                format!("grant-{gid}-pg-{pi}-revoke"),
+                                "Revoke",
+                                Some("Revoke this Super Root folder override"),
+                                move |w, cx| {
+                                    cb_rev(
+                                        AccessAction::RevokeGrantPath(gid.clone(), p.clone()),
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ))
+                    })),
+            )
+        })
         // Connected devices (with 1-click per-device revoke)
         .when(!gr.devices.is_empty(), |card| {
             let grant_id_dev = gr.id.clone();
@@ -1031,6 +1353,22 @@ fn render_worker_card(
                     })),
             )
         })
+}
+
+fn describe_access_action(action: &str, detail: &str) -> String {
+    let base = match action {
+        "session_create" => "Create a new session in this folder",
+        "session_command" => "Access or modify this folder from another session",
+        "file_read" => "Browse or view files",
+        "file_write" => "Edit, upload, rename, or delete files",
+        "exec" => "Run a command targeting this folder",
+        _ => "Access protected Super Root folder",
+    };
+    if detail.trim().is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} · {}", detail.trim())
+    }
 }
 
 fn format_relative_age(now_ts: i64, ts: i64) -> String {

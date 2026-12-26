@@ -233,7 +233,22 @@ type patchGrantReq struct {
 }
 
 func isAdminRoute(r *http.Request, parts []string) bool {
-	if len(parts) < 2 || parts[0] != "admin" || parts[1] != "grants" {
+	if len(parts) < 2 || parts[0] != "admin" {
+		return false
+	}
+	if parts[1] == "access-requests" {
+		if len(parts) == 2 {
+			return r.Method == http.MethodGet
+		}
+		if len(parts) == 4 && parts[3] == "decide" && r.Method == http.MethodPost {
+			return true
+		}
+		return false
+	}
+	if parts[1] == "protected-paths" {
+		return len(parts) == 2 && r.Method == http.MethodPut
+	}
+	if parts[1] != "grants" {
 		return false
 	}
 	switch len(parts) {
@@ -250,6 +265,8 @@ func isAdminRoute(r *http.Request, parts []string) bool {
 			return r.Method == http.MethodPost
 		case "qr.svg":
 			return r.Method == http.MethodGet
+		case "paths":
+			return r.Method == http.MethodDelete || r.Method == http.MethodPost
 		}
 	case 5:
 		return ValidWorkerID(parts[2]) && parts[3] == "devices" && ValidDeviceID(parts[4]) && r.Method == http.MethodDelete
@@ -458,6 +475,10 @@ func (s *server) closeWorkerSessions(ctx context.Context, gr Grant) {
 }
 
 func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request, parts []string) {
+	if len(parts) >= 2 && (parts[1] == "access-requests" || parts[1] == "protected-paths") {
+		s.handleAdminAccessRequests(w, r, parts)
+		return
+	}
 	switch len(parts) {
 	case 2:
 		if r.Method == http.MethodGet {
@@ -491,6 +512,15 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request, parts []str
 		case "qr.svg":
 			s.handleGrantQRSVG(w, r, parts[2])
 			return
+		case "paths":
+			if r.Method == http.MethodDelete {
+				s.handleRevokeGrantPath(w, r, parts[2])
+				return
+			}
+			if r.Method == http.MethodPost {
+				s.handleSetGrantPath(w, r, parts[2])
+				return
+			}
 		}
 	case 5:
 		if parts[3] == "devices" && r.Method == http.MethodDelete {
@@ -945,6 +975,74 @@ func (s *server) handleRevokeGrantDevice(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	saved, ok, err := s.grants.RevokeDevice(id, deviceID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		missing(w)
+		return
+	}
+	s.notifyEvents()
+	var stats map[string]adminWorkerStats
+	if s.adminClient != nil {
+		stats, _ = s.adminClient.stats(r.Context())
+	}
+	counts := s.workerSessionCounts(r.Context())
+	jsonOut(w, s.makeGrantView(saved, counts[id], stats))
+}
+
+func (s *server) handleSetGrantPath(w http.ResponseWriter, r *http.Request, id string) {
+	if s.grants == nil {
+		missing(w)
+		return
+	}
+	var req struct {
+		Path   string `json:"path"`
+		Mode   string `json:"mode"` // "read_only" | "full"
+		TTLSec int64  `json:"ttl_sec,omitempty"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.Path == "" || (req.Mode != "read_only" && req.Mode != "full") {
+		http.Error(w, "invalid path or mode", http.StatusBadRequest)
+		return
+	}
+	var exp int64
+	if req.TTLSec > 0 {
+		exp = time.Now().Unix() + req.TTLSec
+	}
+	saved, err := s.grants.SetPathGrant(id, PathGrant{
+		Path:      normalizeProtectedPath(req.Path),
+		Mode:      req.Mode,
+		GrantedAt: time.Now().Unix(),
+		ExpiresAt: exp,
+	})
+	if err != nil {
+		missing(w)
+		return
+	}
+	s.notifyEvents()
+	var stats map[string]adminWorkerStats
+	if s.adminClient != nil {
+		stats, _ = s.adminClient.stats(r.Context())
+	}
+	counts := s.workerSessionCounts(r.Context())
+	jsonOut(w, s.makeGrantView(saved, counts[id], stats))
+}
+
+func (s *server) handleRevokeGrantPath(w http.ResponseWriter, r *http.Request, id string) {
+	if s.grants == nil {
+		missing(w)
+		return
+	}
+	target := strings.TrimSpace(r.URL.Query().Get("path"))
+	if target == "" {
+		http.Error(w, "missing path query param", http.StatusBadRequest)
+		return
+	}
+	saved, ok, err := s.grants.RevokePathGrant(id, target)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

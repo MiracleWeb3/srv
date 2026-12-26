@@ -1,11 +1,16 @@
-//! `srv-rs` — Ultra-low-RAM Pure-Rust SRV unified daemon (gateway, PTY worker, MCP, browser, RSS probe).
+//! `srv-rs` — Unified Ultra-Low-RAM Pure-Rust SRV Daemon & CLI
+//! (gateway, PTY worker, admin provisioner, browser CDP, MCP v3 stdio, join, exec, sessions, access, stats, rss-probe).
 
+use http::Method;
 use srv_core::browser::{spawn_browser_unix, BrowserManager};
-use srv_core::cli_client::{claim_invite_http, parse_join_target};
+use srv_core::cli_client::{
+    claim_invite_http, load_configured_node, node_api_call, parse_join_target,
+};
 use srv_core::gateway::{spawn_gateway, GatewayConfig, GatewayState, WebSettings};
 use srv_core::grants::{Grant, GrantStore};
-use srv_core::mcp::McpServer;
+use srv_core::mcp::{install_mcp_config, McpServer};
 use srv_core::proc_stats::{read_system_stats_uncached, self_vm_rss_kib};
+use srv_core::provision::{spawn_admin_unix, LinuxProvisioner};
 use srv_core::pty_worker::{spawn_worker_unix, LaunchSpec, PtyHub};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -34,17 +39,17 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         Some("rss-probe") => {
-            // Spins up a live gateway + 64 grants + Unix PTY worker + 4 real Linux 120x40 PTYs +
-            // browser daemon, exercises 200 live HTTP requests, and prints real kernel VmRSS.
             let rss_idle = self_vm_rss_kib();
             let tmp = std::env::temp_dir().join(format!("srv-rs-probe-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&tmp);
             let worker_sock = tmp.join("worker.sock");
             let browser_sock = tmp.join("browser.sock");
+            let admin_sock = tmp.join("admin.sock");
 
             let hub = PtyHub::new(tmp.clone());
             let wh = spawn_worker_unix(worker_sock.clone(), hub.clone()).await?;
             let bh = spawn_browser_unix(browser_sock.clone(), BrowserManager::new(tmp.clone())).await?;
+            let ah = spawn_admin_unix(admin_sock.clone(), Arc::new(LinuxProvisioner::default())).await?;
 
             let mut grants = Vec::with_capacity(64);
             for i in 0..64 {
@@ -68,13 +73,13 @@ async fn main() -> anyhow::Result<()> {
                     signing_secret: "signing-probe-secret".into(),
                     owner_upstream: Some(worker_sock.clone()),
                     browser_upstream: Some(browser_sock.clone()),
+                    admin_upstream: Some(admin_sock.clone()),
                     ..Default::default()
                 },
                 store,
             );
             let (addr, handle) = spawn_gateway("127.0.0.1:0".parse()?, state).await?;
 
-            // Issue 200 live HTTP requests over TCP
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             for _ in 0..200 {
                 let mut s = tokio::net::TcpStream::connect(addr).await?;
@@ -84,7 +89,6 @@ async fn main() -> anyhow::Result<()> {
             }
             let rss_gw = self_vm_rss_kib();
 
-            // Spawn 4 live real Linux 120x40 PTYs (6000-line scrollback each!)
             let mut ids = Vec::new();
             for i in 0..4 {
                 let sess = hub.spawn_session(
@@ -104,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
             let rss_4pty = self_vm_rss_kib();
 
             println!(
-                "srv-rs VmRSS breakdown (vs Go total 144.3 MiB on srv1):\n  idle binary:                           {:>6} KiB ({:.2} MiB)\n  gateway (64 grants + 200 HTTP reqs):   {:>6} KiB ({:.2} MiB)  [Go srv-public:   17.7 MiB]\n  gateway + browser + 4 live 120x40 PTY: {:>6} KiB ({:.2} MiB)  [Go srv-personal: 99.6 MiB]",
+                "srv-rs VmRSS breakdown (vs Go total 148.2 MiB on srv1):\n  idle binary:                                   {:>6} KiB ({:.2} MiB)\n  gateway (64 grants + 200 HTTP reqs):           {:>6} KiB ({:.2} MiB)  [Go srv-public:   17.9 MiB]\n  gateway + admin + browser + 4 live 120x40 PTY: {:>6} KiB ({:.2} MiB)  [Go srv-personal: 103.9 MiB]",
                 rss_idle,
                 rss_idle as f64 / 1024.0,
                 rss_gw,
@@ -119,6 +123,7 @@ async fn main() -> anyhow::Result<()> {
             handle.abort();
             wh.abort();
             bh.abort();
+            ah.abort();
             let _ = std::fs::remove_dir_all(&tmp);
         }
         Some("gateway") => {
@@ -131,49 +136,23 @@ async fn main() -> anyhow::Result<()> {
             let mut upstream: Option<PathBuf> = None;
             let mut owner_upstream: Option<PathBuf> = None;
             let mut browser_upstream: Option<PathBuf> = None;
+            let mut admin_upstream: Option<PathBuf> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--settings" if i + 1 < args.len() => {
-                        settings_path = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--listen" if i + 1 < args.len() => {
-                        listen = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--grants" if i + 1 < args.len() => {
-                        grants_path = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--domain" if i + 1 < args.len() => {
-                        domain = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--owner-key" if i + 1 < args.len() => {
-                        owner_key = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--signing" if i + 1 < args.len() => {
-                        signing = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--upstream" if i + 1 < args.len() => {
-                        upstream = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--owner-upstream" if i + 1 < args.len() => {
-                        owner_upstream = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--browser-upstream" if i + 1 < args.len() => {
-                        browser_upstream = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
+                    "--settings" if i + 1 < args.len() => { settings_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    "--listen" if i + 1 < args.len() => { listen = args[i + 1].clone(); i += 2; }
+                    "--grants" if i + 1 < args.len() => { grants_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    "--domain" if i + 1 < args.len() => { domain = args[i + 1].clone(); i += 2; }
+                    "--owner-key" if i + 1 < args.len() => { owner_key = args[i + 1].clone(); i += 2; }
+                    "--signing" if i + 1 < args.len() => { signing = args[i + 1].clone(); i += 2; }
+                    "--upstream" if i + 1 < args.len() => { upstream = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    "--owner-upstream" if i + 1 < args.len() => { owner_upstream = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    "--browser-upstream" if i + 1 < args.len() => { browser_upstream = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    "--admin-upstream" if i + 1 < args.len() => { admin_upstream = Some(PathBuf::from(&args[i + 1])); i += 2; }
                     _ => i += 1,
                 }
             }
-
             let cfg_dir = default_home().join(".config/srv");
             let sp = settings_path.unwrap_or_else(|| cfg_dir.join("web.yaml"));
             let gp = grants_path.unwrap_or_else(|| cfg_dir.join("grants.json"));
@@ -189,6 +168,7 @@ async fn main() -> anyhow::Result<()> {
                     owner_upstream,
                     upstream,
                     browser_upstream,
+                    admin_upstream,
                     gsp,
                 )
             } else {
@@ -199,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
                     owner_upstream,
                     team_upstream: upstream,
                     browser_upstream,
+                    admin_upstream,
                     grant_sessions_path: gsp,
                     ..Default::default()
                 }
@@ -206,11 +187,7 @@ async fn main() -> anyhow::Result<()> {
             if listen.is_empty() {
                 listen = "127.0.0.1:18788".into();
             }
-            if !cfg.domain.is_empty() && !args.iter().any(|a| a == "--domain") {
-                // keep settings domain
-            } else if !cfg.domain.is_empty() {
-                // already set
-            } else {
+            if cfg.domain.is_empty() {
                 cfg.domain = "srv.local".into();
             }
 
@@ -218,25 +195,33 @@ async fn main() -> anyhow::Result<()> {
             let state = GatewayState::new(cfg, store);
             let addr: SocketAddr = listen.parse()?;
             let (bound, _handle) = spawn_gateway(addr, state).await?;
-            eprintln!(
-                "srv-rs gateway listening on http://{bound} (VmRSS={} KiB)",
-                self_vm_rss_kib()
-            );
+            eprintln!("srv-rs gateway listening on http://{bound} (VmRSS={} KiB)", self_vm_rss_kib());
             tokio::signal::ctrl_c().await?;
         }
         Some("worker") => {
             let mut sock = default_home().join(".srv-web/pty.sock");
+            let mut admin_sock: Option<PathBuf> = None;
             let mut i = 1;
             while i < args.len() {
-                if args[i] == "--socket" && i + 1 < args.len() {
-                    sock = PathBuf::from(&args[i + 1]);
-                    i += 2;
-                } else {
-                    i += 1;
+                match args[i].as_str() {
+                    "--socket" | "--worker-socket" if i + 1 < args.len() => {
+                        sock = PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--admin-socket" if i + 1 < args.len() => {
+                        admin_sock = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    _ => i += 1,
                 }
             }
             let hub = PtyHub::new(default_home());
-            let _handle = spawn_worker_unix(sock.clone(), hub).await?;
+            let _wh = spawn_worker_unix(sock.clone(), hub).await?;
+            let _ah = if let Some(asock) = &admin_sock {
+                Some(spawn_admin_unix(asock.clone(), Arc::new(LinuxProvisioner::default())).await?)
+            } else {
+                None
+            };
             eprintln!(
                 "srv-rs PTY worker listening on unix://{} (VmRSS={} KiB)",
                 sock.display(),
@@ -257,12 +242,30 @@ async fn main() -> anyhow::Result<()> {
             }
             let mgr = BrowserManager::new(default_home());
             let _handle = spawn_browser_unix(sock.clone(), mgr).await?;
-            eprintln!(
-                "srv-rs browser CDP daemon listening on unix://{} (VmRSS={} KiB)",
-                sock.display(),
-                self_vm_rss_kib()
-            );
+            eprintln!("srv-rs browser CDP daemon listening on unix://{} (VmRSS={} KiB)", sock.display(), self_vm_rss_kib());
             tokio::signal::ctrl_c().await?;
+        }
+        Some("mcp") => {
+            if args.get(1).map(String::as_str) == Some("install") {
+                let exe = std::env::current_exe()?;
+                let paths = install_mcp_config(&default_home(), &exe)?;
+                for p in paths {
+                    println!("installed srv-rs mcp -> {}", p.display());
+                }
+                return Ok(());
+            }
+            let mut cfg_path = default_home().join(".config/srv/config.yaml");
+            let mut default_host = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--config" if i + 1 < args.len() => { cfg_path = PathBuf::from(&args[i + 1]); i += 2; }
+                    "--host" if i + 1 < args.len() => { default_host = args[i + 1].clone(); i += 2; }
+                    _ => i += 1,
+                }
+            }
+            let server = McpServer::new(cfg_path, default_host);
+            server.serve_stdio().await?;
         }
         Some("join") => {
             let Some(link) = args.get(1) else {
@@ -288,28 +291,73 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
-        Some("mcp") => {
-            let mut cfg_path = default_home().join(".config/srv/config.yaml");
-            let mut default_host = String::new();
+        Some("exec") => {
+            let mut host: Option<String> = None;
+            let mut cmd_parts = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--host" && i + 1 < args.len() {
+                    host = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    cmd_parts.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let cfg_path = default_home().join(".config/srv/config.yaml");
+            let node = load_configured_node(&cfg_path, host.as_deref())?;
+            let resp = node_api_call(
+                &node.url,
+                &node.token,
+                Method::POST,
+                "/api/exec",
+                Some(&serde_json::json!({ "cmd": cmd_parts.join(" ") })),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Some("sessions") => {
+            let mut host: Option<String> = None;
+            let mut compact = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--config" if i + 1 < args.len() => {
-                        cfg_path = PathBuf::from(&args[i + 1]);
-                        i += 2;
-                    }
-                    "--host" if i + 1 < args.len() => {
-                        default_host = args[i + 1].clone();
-                        i += 2;
-                    }
+                    "--host" if i + 1 < args.len() => { host = Some(args[i + 1].clone()); i += 2; }
+                    "--compact" => { compact = true; i += 1; }
                     _ => i += 1,
                 }
             }
-            let server = McpServer::new(cfg_path, default_host);
-            server.serve_stdio().await?;
+            let cfg_path = default_home().join(".config/srv/config.yaml");
+            let node = load_configured_node(&cfg_path, host.as_deref())?;
+            let path = if compact { "/api/sessions?compact=1" } else { "/api/sessions" };
+            let resp = node_api_call(&node.url, &node.token, Method::GET, path, None).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Some("access") => {
+            let verb = args.get(1).map(String::as_str).unwrap_or("list");
+            let cfg_path = default_home().join(".config/srv/config.yaml");
+            let node = load_configured_node(&cfg_path, None)?;
+            let resp = match verb {
+                "list" => node_api_call(&node.url, &node.token, Method::GET, "/api/admin/grants", None).await?,
+                "invite" => {
+                    let id = args.get(2).ok_or_else(|| anyhow::anyhow!("missing grant id"))?;
+                    node_api_call(&node.url, &node.token, Method::POST, &format!("/api/admin/grants/{id}/invite"), None).await?
+                }
+                "revoke-device" => {
+                    let id = args.get(2).ok_or_else(|| anyhow::anyhow!("missing grant id"))?;
+                    let dev = args.get(3).ok_or_else(|| anyhow::anyhow!("missing device id"))?;
+                    node_api_call(&node.url, &node.token, Method::DELETE, &format!("/api/admin/grants/{id}/devices/{dev}"), None).await?
+                }
+                "rm" => {
+                    let id = args.get(2).ok_or_else(|| anyhow::anyhow!("missing grant id"))?;
+                    node_api_call(&node.url, &node.token, Method::DELETE, &format!("/api/admin/grants/{id}"), None).await?
+                }
+                _ => anyhow::bail!("usage: srv-rs access <list|invite <id>|revoke-device <id> <dev>|rm <id>>"),
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         _ => {
-            eprintln!("usage: srv-rs <gateway|worker|browser|mcp|join|stats|rss-probe>");
+            eprintln!("usage: srv-rs <gateway|worker|browser|mcp [install]|join|exec|sessions|access|stats|rss-probe>");
         }
     }
     Ok(())

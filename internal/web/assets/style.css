@@ -3259,6 +3259,41 @@ body.login {
 .wc-device-meta { display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
 .wc-device-name { font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wc-device-sub { font-family: var(--mono); font-size: 0.72rem; color: var(--muted); white-space: nowrap; }
+.wc-device-name.mono { font-family: var(--mono); }
+.sb-badge.has-pending { background: var(--amber); color: #0b0d12; font-weight: 700; }
+.sr-modal { display: grid; gap: 14px; }
+.sr-hero { display: grid; gap: 12px; padding: 14px; border-radius: var(--r-md); background: var(--elevated); border: 1px solid rgba(251, 191, 36, 0.35); }
+.sr-hero-top { display: flex; align-items: flex-start; gap: 12px; }
+.sr-shield { flex: none; width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.35); }
+.sr-shield svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.9; }
+.sr-hero-title { display: grid; gap: 3px; }
+.sr-hero-title strong { font-size: 0.9375rem; color: var(--text); }
+.sr-hero-title small { font-size: 0.7812rem; color: var(--muted); line-height: 1.35; }
+.sr-path-box { display: grid; gap: 4px; padding: 10px 12px; border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border); }
+.sr-path-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
+.sr-path { font-family: var(--mono); font-size: 0.8438rem; color: var(--text); word-break: break-all; }
+.sr-meta { font-size: 0.75rem; color: var(--text-2); word-break: break-word; }
+.sr-status-pill { padding: 8px 12px; border-radius: var(--r-sm); font-size: 0.8125rem; font-weight: 600; text-align: center; border: 1px solid var(--border-strong); }
+.sr-status-pill.pending { background: var(--amber-soft); color: var(--amber); border-color: rgba(251, 191, 36, 0.35); }
+.sr-status-pill.ok { background: rgba(52, 211, 153, 0.14); color: var(--green); border-color: rgba(52, 211, 153, 0.35); }
+.sr-status-pill.danger { background: rgba(248, 113, 113, 0.14); color: var(--red-sheet); border-color: var(--red-ring); }
+.sr-actions-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.sr-actions-3 button { min-height: 40px; }
+.sr-pending-box, .sr-protected-box { display: grid; gap: 10px; padding: 14px; border-radius: var(--r-md); background: var(--elevated); border: 1px solid var(--border-strong); margin-bottom: 14px; }
+.sr-pending-box { border-color: rgba(251, 191, 36, 0.45); background: linear-gradient(180deg, rgba(251, 191, 36, 0.08), var(--elevated)); }
+.sr-pending-head, .sr-protected-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.sr-pending-head strong, .sr-protected-head strong { font-size: 0.875rem; color: var(--text); }
+.sr-pending-head small, .sr-protected-head small { font-size: 0.75rem; color: var(--muted); }
+.sr-pending-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border); }
+.sr-pending-info { display: grid; gap: 2px; min-width: 0; }
+.sr-pending-info code { font-family: var(--mono); font-size: 0.8125rem; color: var(--amber); word-break: break-all; }
+.sr-pending-info small { font-size: 0.75rem; color: var(--muted); }
+.sr-pending-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.sr-path-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.sr-path-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: var(--r-xs); background: var(--bg); border: 1px solid var(--border-strong); font-size: 0.7812rem; }
+.sr-path-chip code { font-family: var(--mono); color: var(--text); }
+.sr-path-chip button { padding: 0 4px; min-height: 0; background: transparent; border: none; color: var(--muted); font-size: 0.9rem; cursor: pointer; }
+.sr-path-chip button:hover { color: var(--red-sheet); }
 .join-card { max-width: 440px; display: grid; gap: 16px; }
 .join-section { display: grid; gap: 6px; }
 .join-summary { display: grid; gap: 8px; padding: 12px 14px; border-radius: var(--r-md); background: var(--elevated); border: 1px solid var(--border); }

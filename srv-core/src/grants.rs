@@ -6,6 +6,7 @@
 //!   constant-time verification with **zero heap allocations per auth check**.
 //! - Symlink-safe canonical `resolve_allowed_path` matching Go `internal/web/dirs.go`.
 
+use crate::path_guard::{normalize_protected_path, path_within_root, PathGrant};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -191,6 +192,8 @@ pub struct Grant {
     pub pending_invite: Option<GrantInvite>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<GrantDevice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_grants: Vec<PathGrant>,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -200,6 +203,26 @@ pub struct Grant {
 }
 
 impl Grant {
+    pub fn path_access_mode(&self, target_path: &str, now: i64) -> Option<&str> {
+        let canon = normalize_protected_path(target_path);
+        if canon.is_empty() {
+            return None;
+        }
+        let mut best_len = 0usize;
+        let mut best_mode: Option<&str> = None;
+        for pg in &self.path_grants {
+            if !pg.is_active(now) {
+                continue;
+            }
+            let p = normalize_protected_path(&pg.path);
+            if path_within_root(&canon, &p) && p.len() >= best_len {
+                best_len = p.len();
+                best_mode = Some(pg.mode.as_str());
+            }
+        }
+        best_mode
+    }
+
     #[inline]
     pub fn is_active(&self, now: i64) -> bool {
         self.status == "active" && (self.expires_at == 0 || now < self.expires_at)
@@ -567,6 +590,46 @@ impl GrantStore {
         let before = g.devices.len();
         g.devices.retain(|d| d.id != device_id);
         if g.devices.len() == before {
+            return Ok(None);
+        }
+        g.updated_at = now_unix();
+        let out = g.clone();
+        self.persist_and_swap(&map)?;
+        Ok(Some(out))
+    }
+
+    pub fn set_path_grant(&self, grant_id: &str, path: &str, mode: &str, expires_at: i64) -> Result<Option<Grant>> {
+        let canon = normalize_protected_path(path);
+        if canon.is_empty() || (mode != "read_only" && mode != "full") {
+            return Ok(None);
+        }
+        let now = now_unix();
+        let mut map = self.write_mu.lock().unwrap();
+        let Some(g) = map.get_mut(grant_id) else {
+            return Ok(None);
+        };
+        g.path_grants.retain(|pg| normalize_protected_path(&pg.path) != canon);
+        g.path_grants.push(PathGrant {
+            path: canon,
+            mode: mode.to_string(),
+            granted_at: now,
+            expires_at,
+        });
+        g.updated_at = now;
+        let out = g.clone();
+        self.persist_and_swap(&map)?;
+        Ok(Some(out))
+    }
+
+    pub fn revoke_path_grant(&self, grant_id: &str, path: &str) -> Result<Option<Grant>> {
+        let canon = normalize_protected_path(path);
+        let mut map = self.write_mu.lock().unwrap();
+        let Some(g) = map.get_mut(grant_id) else {
+            return Ok(None);
+        };
+        let before = g.path_grants.len();
+        g.path_grants.retain(|pg| normalize_protected_path(&pg.path) != canon);
+        if g.path_grants.len() == before {
             return Ok(None);
         }
         g.updated_at = now_unix();

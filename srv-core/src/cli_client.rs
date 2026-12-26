@@ -257,6 +257,103 @@ pub async fn claim_invite_http(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Authenticated JSON API call to any configured SRV server (`https://`, `http://`, or `unix://`).
+pub async fn node_api_call(
+    base_url: &str,
+    token: &str,
+    method: Method,
+    api_path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let payload = match body {
+        Some(v) => Bytes::from(serde_json::to_vec(v)?),
+        None => Bytes::new(),
+    };
+    if let Some(sock) = base_url.strip_prefix("unix://") {
+        let mut hdrs = vec![("X-Srv-Role", "owner")];
+        if !payload.is_empty() {
+            hdrs.push(("Content-Type", "application/json"));
+        }
+        let (st, _, raw) = crate::unix_proxy::unix_raw_call(
+            std::path::Path::new(sock),
+            method,
+            api_path,
+            &hdrs,
+            payload,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if !st.is_success() {
+            return Err(anyhow!(
+                "HTTP {}: {}",
+                st.as_u16(),
+                String::from_utf8_lossy(&raw).trim()
+            ));
+        }
+        if raw.is_empty() {
+            return Ok(serde_json::json!({"ok": true}));
+        }
+        return Ok(serde_json::from_slice(&raw)?);
+    }
+
+    #[allow(deprecated)]
+    let https = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .build();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+    let uri = format!("{}{api_path}", base_url.trim_end_matches('/'));
+    let mut rb = Request::builder()
+        .method(method)
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if !payload.is_empty() {
+        rb = rb.header(header::CONTENT_TYPE, "application/json");
+    }
+    let req = rb.body(Full::new(payload))?;
+    let res = tokio::time::timeout(Duration::from_secs(60), client.request(req))
+        .await
+        .map_err(|_| anyhow!("request timeout: {uri}"))??;
+    let status = res.status();
+    let bytes = res.into_body().collect().await?.to_bytes();
+    if !status.is_success() {
+        return Err(anyhow!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&bytes).trim()
+        ));
+    }
+    if bytes.is_empty() {
+        return Ok(serde_json::json!({"ok": true}));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Resolves a configured SRV node from `~/.config/srv/config.yaml` by alias (or first node).
+pub fn load_configured_node(
+    cfg_path: &std::path::Path,
+    host_alias: Option<&str>,
+) -> Result<crate::mcp::NodeServer> {
+    let raw = std::fs::read_to_string(cfg_path)?;
+    let cfg: crate::mcp::ClientConfig = serde_yaml::from_str(&raw)?;
+    let nodes: Vec<crate::mcp::NodeServer> =
+        cfg.servers.into_iter().filter(|s| s.is_node()).collect();
+    if nodes.is_empty() {
+        return Err(anyhow!("no SRV node servers configured in {}", cfg_path.display()));
+    }
+    if let Some(alias) = host_alias.filter(|a| !a.trim().is_empty()) {
+        for n in nodes {
+            if n.host.eq_ignore_ascii_case(alias.trim()) {
+                return Ok(n);
+            }
+        }
+        return Err(anyhow!("server {alias:?} not found in config"));
+    }
+    Ok(nodes.into_iter().next().unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

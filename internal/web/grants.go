@@ -191,6 +191,7 @@ type Grant struct {
 	Socket         string        `json:"socket,omitempty"`
 	PendingInvite  *GrantInvite  `json:"pending_invite,omitempty"`
 	Devices        []GrantDevice `json:"devices,omitempty"`
+	PathGrants     []PathGrant   `json:"path_grants,omitempty"`
 	CreatedAt      int64         `json:"created_at,omitempty"`
 	UpdatedAt      int64         `json:"updated_at,omitempty"`
 	ExpiresAt      int64         `json:"expires_at,omitempty"`
@@ -243,6 +244,7 @@ func cloneGrant(g Grant) Grant {
 	g.IsolatedAgents = slices.Clone(g.IsolatedAgents)
 	g.AllowedDirs = slices.Clone(g.AllowedDirs)
 	g.Devices = slices.Clone(g.Devices)
+	g.PathGrants = slices.Clone(g.PathGrants)
 	if g.PendingInvite != nil {
 		cp := *g.PendingInvite
 		g.PendingInvite = &cp
@@ -764,4 +766,78 @@ func (g *GrantStore) retireLocked(id string) {
 		close(ch)
 		g.retires[id] = make(chan struct{})
 	}
+}
+
+func (g *GrantStore) SetPathGrant(id string, pg PathGrant) (Grant, error) {
+	if !ValidWorkerID(id) || pg.Path == "" || (pg.Mode != "read_only" && pg.Mode != "full") {
+		return Grant{}, errors.New("invalid path grant")
+	}
+	pg.Path = normalizeProtectedPath(pg.Path)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	gr, ok := g.grants[id]
+	if !ok {
+		return Grant{}, os.ErrNotExist
+	}
+	gr = cloneGrant(gr)
+	replaced := false
+	for i := range gr.PathGrants {
+		if normalizeProtectedPath(gr.PathGrants[i].Path) == pg.Path {
+			gr.PathGrants[i] = pg
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		gr.PathGrants = append(gr.PathGrants, pg)
+	}
+	gr.UpdatedAt = time.Now().Unix()
+	next := make(map[string]Grant, len(g.grants))
+	for k, v := range g.grants {
+		next[k] = v
+	}
+	next[id] = gr
+	if err := g.saveLocked(next); err != nil {
+		return Grant{}, err
+	}
+	g.grants[id] = gr
+	return cloneGrant(gr), nil
+}
+
+func (g *GrantStore) RevokePathGrant(id, rawPath string) (Grant, bool, error) {
+	if !ValidWorkerID(id) {
+		return Grant{}, false, nil
+	}
+	target := normalizeProtectedPath(rawPath)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	gr, ok := g.grants[id]
+	if !ok {
+		return Grant{}, false, nil
+	}
+	gr = cloneGrant(gr)
+	kept := make([]PathGrant, 0, len(gr.PathGrants))
+	removed := false
+	for _, existing := range gr.PathGrants {
+		if normalizeProtectedPath(existing.Path) == target {
+			removed = true
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if !removed {
+		return Grant{}, false, nil
+	}
+	gr.PathGrants = kept
+	gr.UpdatedAt = time.Now().Unix()
+	next := make(map[string]Grant, len(g.grants))
+	for k, v := range g.grants {
+		next[k] = v
+	}
+	next[id] = gr
+	if err := g.saveLocked(next); err != nil {
+		return Grant{}, false, err
+	}
+	g.grants[id] = gr
+	return cloneGrant(gr), true, nil
 }

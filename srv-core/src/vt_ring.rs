@@ -146,6 +146,12 @@ enum ParseState {
     OscEsc,
 }
 
+/// Mouse mode bitmask flags (replaces Go's `map[int]bool` with 1 single byte!).
+pub const MOUSE_1000: u8 = 1 << 0;
+pub const MOUSE_1002: u8 = 1 << 1;
+pub const MOUSE_1003: u8 = 1 << 2;
+pub const MOUSE_1006: u8 = 1 << 3;
+
 /// Zero-GC Virtual Terminal Screen + O(1) Slab Scrollback + Hardware-`memcmp` Row Differ.
 pub struct VtScreen {
     cols: usize,
@@ -154,6 +160,9 @@ pub struct VtScreen {
     cells: Vec<CompactCell>,
     /// Previous committed snapshot for exact column-span dirty diffing.
     prev_cells: Vec<CompactCell>,
+    /// Saved main-screen cells while alternate screen (`?1049h`) is active.
+    saved_main_cells: Option<Vec<CompactCell>>,
+    saved_cursor: (usize, usize),
     /// Dirty row bitset (supports up to 256 rows in 32 bytes!).
     dirty_rows: [u64; 4],
     /// Exact dirty column bounds per row `[dirty_min[r], dirty_max[r])` (1 KiB L1-resident).
@@ -165,8 +174,16 @@ pub struct VtScreen {
     /// Current SGR attributes.
     cur_fg: u16,
     cur_bg: u16,
+    /// Terminal modes (DEC private + Kitty keyboard).
+    pub alt_screen: bool,
+    pub cursor_hidden: bool,
+    pub bracketed_paste: bool,
+    pub mouse_modes: u8,
+    pub keyboard_mode: u8,
+    keyboard_stack: Vec<u8>,
     /// Lightweight VT parser state.
     state: ParseState,
+    csi_private: u8,
     csi_params: [u16; 8],
     csi_count: usize,
     csi_cur: u16,
@@ -178,7 +195,8 @@ pub struct VtScreen {
     line_scratch: Vec<u8>,
     /// Detected OSC 777 `srv-shell` marker.
     pub shell_active: bool,
-    /// Latest OSC 52 clipboard text.
+    /// Latest decoded OSC 52 clipboard text & monotonic sequence.
+    pub clip_seq: u64,
     pub clipboard_text: Vec<u8>,
     /// Monotonic I/O sequence.
     pub io_seq: u64,
@@ -194,6 +212,8 @@ impl VtScreen {
             rows,
             cells: vec![CompactCell::BLANK; total],
             prev_cells: vec![CompactCell::BLANK; total],
+            saved_main_cells: None,
+            saved_cursor: (0, 0),
             dirty_rows: [0; 4],
             dirty_min: [u16::MAX; 256],
             dirty_max: [0; 256],
@@ -201,7 +221,14 @@ impl VtScreen {
             cur_y: 0,
             cur_fg: 0,
             cur_bg: 0,
+            alt_screen: false,
+            cursor_hidden: false,
+            bracketed_paste: false,
+            mouse_modes: 0,
+            keyboard_mode: 0,
+            keyboard_stack: Vec::new(),
             state: ParseState::Ground,
+            csi_private: 0,
             csi_params: [0; 8],
             csi_count: 0,
             csi_cur: 0,
@@ -210,6 +237,7 @@ impl VtScreen {
             scrollback: ScrollbackSlab::new(scrollback_lines, scrollback_lines * 96),
             line_scratch: Vec::with_capacity(cols * 4),
             shell_active: false,
+            clip_seq: 0,
             clipboard_text: Vec::new(),
             io_seq: 0,
         }
@@ -366,8 +394,90 @@ impl VtScreen {
             self.csi_params[self.csi_count] = self.csi_cur;
             self.csi_count += 1;
         }
+        let priv_ch = self.csi_private;
+        self.csi_private = 0;
         let p0 = if self.csi_count > 0 { self.csi_params[0] } else { 0 };
         let p1 = if self.csi_count > 1 { self.csi_params[1] } else { 0 };
+
+        // DEC private modes: CSI ? Pn h / l
+        if priv_ch == b'?' && (final_byte == b'h' || final_byte == b'l') {
+            let on = final_byte == b'h';
+            for idx in 0..self.csi_count {
+                match self.csi_params[idx] {
+                    25 => self.cursor_hidden = !on,
+                    2004 => self.bracketed_paste = on,
+                    1000 => {
+                        if on { self.mouse_modes |= MOUSE_1000 } else { self.mouse_modes &= !MOUSE_1000 }
+                    }
+                    1002 => {
+                        if on { self.mouse_modes |= MOUSE_1002 } else { self.mouse_modes &= !MOUSE_1002 }
+                    }
+                    1003 => {
+                        if on { self.mouse_modes |= MOUSE_1003 } else { self.mouse_modes &= !MOUSE_1003 }
+                    }
+                    1006 => {
+                        if on { self.mouse_modes |= MOUSE_1006 } else { self.mouse_modes &= !MOUSE_1006 }
+                    }
+                    47 | 1047 | 1049 => {
+                        if on && !self.alt_screen {
+                            self.saved_main_cells = Some(self.cells.clone());
+                            self.saved_cursor = (self.cur_x, self.cur_y);
+                            self.cells.fill(CompactCell::BLANK);
+                            self.cur_x = 0;
+                            self.cur_y = 0;
+                            self.alt_screen = true;
+                            self.mark_all_dirty();
+                        } else if !on && self.alt_screen {
+                            if let Some(main) = self.saved_main_cells.take() {
+                                if main.len() == self.cells.len() {
+                                    self.cells = main;
+                                }
+                            }
+                            self.cur_x = self.saved_cursor.0.min(self.cols - 1);
+                            self.cur_y = self.saved_cursor.1.min(self.rows - 1);
+                            self.alt_screen = false;
+                            self.mark_all_dirty();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+
+        // Kitty keyboard protocol: CSI > / < / = u
+        if final_byte == b'u' && matches!(priv_ch, b'>' | b'<' | b'=') {
+            let n = (p0 & 31) as u8;
+            match priv_ch {
+                b'>' => {
+                    if self.keyboard_stack.len() >= 64 {
+                        self.keyboard_stack.remove(0);
+                    }
+                    self.keyboard_stack.push(self.keyboard_mode);
+                    self.keyboard_mode = n;
+                }
+                b'<' => {
+                    let pop = (p0.max(1) as usize).min(self.keyboard_stack.len());
+                    if pop == 0 || pop == self.keyboard_stack.len() {
+                        self.keyboard_mode = 0;
+                        self.keyboard_stack.clear();
+                    } else {
+                        let idx = self.keyboard_stack.len() - pop;
+                        self.keyboard_mode = self.keyboard_stack[idx];
+                        self.keyboard_stack.truncate(idx);
+                    }
+                }
+                b'=' => match p1.max(1) {
+                    1 => self.keyboard_mode = n,
+                    2 => self.keyboard_mode |= n,
+                    3 => self.keyboard_mode &= !n,
+                    _ => {}
+                },
+                _ => {}
+            }
+            return;
+        }
+
         match final_byte {
             b'H' | b'f' => {
                 let r = (p0.max(1) as usize - 1).min(self.rows - 1);
@@ -458,8 +568,17 @@ impl VtScreen {
             self.shell_active = true;
         } else if let Some(rest) = self.osc_buf.strip_prefix(b"52;") {
             if let Some(semi) = memchr::memchr(b';', rest) {
-                self.clipboard_text.clear();
-                self.clipboard_text.extend_from_slice(&rest[semi + 1..]);
+                let b64 = &rest[semi + 1..];
+                if b64 != b"?" {
+                    use base64::Engine as _;
+                    self.clipboard_text.clear();
+                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                        self.clipboard_text.extend_from_slice(&decoded);
+                    } else {
+                        self.clipboard_text.extend_from_slice(b64);
+                    }
+                    self.clip_seq = self.clip_seq.wrapping_add(1);
+                }
             }
         }
         self.osc_buf.clear();
@@ -532,6 +651,7 @@ impl VtScreen {
                 ParseState::Esc => match b {
                     b'[' => {
                         self.state = ParseState::Csi;
+                        self.csi_private = 0;
                         self.csi_count = 0;
                         self.csi_cur = 0;
                         self.csi_has_digit = false;
@@ -543,7 +663,13 @@ impl VtScreen {
                     _ => self.state = ParseState::Ground,
                 },
                 ParseState::Csi => {
-                    if b.is_ascii_digit() {
+                    if matches!(b, b'?' | b'>' | b'<' | b'=')
+                        && self.csi_count == 0
+                        && !self.csi_has_digit
+                        && self.csi_private == 0
+                    {
+                        self.csi_private = b;
+                    } else if b.is_ascii_digit() {
                         self.csi_cur = self
                             .csi_cur
                             .saturating_mul(10)
@@ -632,6 +758,76 @@ impl VtScreen {
         }
     }
 
+    /// Appends a column sub-span `[lo..hi)` of row `r` with ANSI SGR codes directly into `out`.
+    pub fn render_sgr_span_into(&self, r: usize, lo: usize, hi: usize, out: &mut String) {
+        if r >= self.rows {
+            return;
+        }
+        let row = self.row_cells(r);
+        let lo = lo.min(row.len());
+        let hi = hi.min(row.len());
+        let mut cur_fg = 0u16;
+        let mut cur_bg = 0u16;
+        for c in &row[lo..hi] {
+            if c.fg != cur_fg || c.bg != cur_bg {
+                if c.fg == 0 && c.bg == 0 {
+                    out.push_str("\x1b[0m");
+                } else {
+                    out.push_str("\x1b[");
+                    let mut need_semi = false;
+                    if (c.fg & 0x8000) != 0 {
+                        out.push('1');
+                        need_semi = true;
+                    }
+                    let fg_idx = c.fg & 0x7fff;
+                    if fg_idx == 0 {
+                        if need_semi { out.push(';'); }
+                        out.push_str("39");
+                        need_semi = true;
+                    } else {
+                        if need_semi { out.push(';'); }
+                        out.push_str("38;5;");
+                        push_dec_u16(out, fg_idx - 1);
+                        need_semi = true;
+                    }
+                    let bg_idx = c.bg & 0x7fff;
+                    if bg_idx == 0 {
+                        if need_semi { out.push(';'); }
+                        out.push_str("49");
+                    } else {
+                        if need_semi { out.push(';'); }
+                        out.push_str("48;5;");
+                        push_dec_u16(out, bg_idx - 1);
+                    }
+                    out.push('m');
+                }
+                cur_fg = c.fg;
+                cur_bg = c.bg;
+            }
+            if c.ch < 0x80 {
+                out.push(c.ch as u8 as char);
+            } else if let Some(ch) = char::from_u32(c.ch) {
+                out.push(ch);
+            }
+        }
+        if cur_fg != 0 || cur_bg != 0 {
+            out.push_str("\x1b[0m");
+        }
+    }
+
+    /// Appends a single row's ANSI SGR-encoded text directly into `out` with zero heap allocations.
+    pub fn render_sgr_row_into(&self, r: usize, out: &mut String) {
+        if r >= self.rows {
+            return;
+        }
+        let row = self.row_cells(r);
+        let mut last = row.len();
+        while last > 0 && row[last - 1] == CompactCell::BLANK {
+            last -= 1;
+        }
+        self.render_sgr_span_into(r, 0, last, out);
+    }
+
     /// Renders all rows into ANSI SGR-encoded `Vec<String>` (matching Go's `vt.Render()` full-frame allocation).
     pub fn render_sgr_lines_alloc(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(self.rows);
@@ -677,6 +873,21 @@ impl VtScreen {
             }
         }
     }
+}
+
+fn push_dec_u16(out: &mut String, mut n: u16) {
+    if n < 10 {
+        out.push((b'0' + n as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 5];
+    let mut i = 5usize;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..5]) });
 }
 
 #[cfg(test)]

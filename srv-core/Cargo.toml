@@ -1,6 +1,6 @@
 [package]
 name = "srv-core"
-version = "0.9.34"
+version = "0.9.35"
 edition = "2021"
 description = "Zero-GC, ultra-low-RAM Rust core engine, gateway, and 100x+ proof suite for SRV"
 

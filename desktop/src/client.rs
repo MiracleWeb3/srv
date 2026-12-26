@@ -268,6 +268,88 @@ pub struct WorkerStats {
     pub uid: i32,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct PathGrant {
+    pub path: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub granted_at: i64,
+    #[serde(default)]
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct AccessRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub grant_id: String,
+    #[serde(default)]
+    pub grant_label: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub protected_root: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub requested_mode: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub resolved_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AccessRequestsResp {
+    #[serde(default)]
+    pub requests: Vec<AccessRequest>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SuperrootApprovalNotice {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub protected_root: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub requested_mode: String,
+    #[serde(default)]
+    pub status: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub message: String,
+}
+
+pub fn extract_superroot_approval_notice(err_msg: &str) -> Option<SuperrootApprovalNotice> {
+    let start = err_msg.find('{')?;
+    let end = err_msg.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let parsed = serde_json::from_str::<SuperrootApprovalNotice>(&err_msg[start..=end]).ok()?;
+    if parsed.code == "superroot_approval_required" {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct GrantDeviceView {
     pub id: String,
@@ -328,6 +410,8 @@ pub struct GrantView {
     pub download_url: String,
     #[serde(default)]
     pub devices: Vec<GrantDeviceView>,
+    #[serde(default)]
+    pub path_grants: Vec<PathGrant>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -455,6 +539,11 @@ pub enum NodeEvent {
     Heartbeat,
     Sessions(Vec<SessionInfo>),
     Grants(Vec<GrantView>),
+    AccessRequests {
+        requests: Vec<AccessRequest>,
+        protected_paths: Vec<String>,
+    },
+    MyAccessRequests(Vec<AccessRequest>),
     Disconnected(String),
 }
 
@@ -1306,6 +1395,68 @@ impl NodeClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn list_access_requests(&self) -> Result<AccessRequestsResp> {
+        let resp = self
+            .http
+            .get(self.url("/api/admin/access-requests"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn decide_access_request(&self, id: &str, decision: &str) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            decision: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/admin/access-requests/{id}/decide")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body { decision })
+            .send()
+            .await?;
+        Self::check_error(resp).await?;
+        Ok(())
+    }
+
+    pub async fn revoke_grant_path(&self, id: &str, path: &str) -> Result<GrantView> {
+        let mut url = Url::parse(&self.url(&format!("/api/admin/grants/{id}/paths")))?;
+        url.query_pairs_mut().append_pair("path", path);
+        let resp = self
+            .http
+            .delete(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn set_protected_paths(&self, paths: &[String]) -> Result<Vec<String>> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            paths: &'a [String],
+        }
+        #[derive(Deserialize)]
+        struct Resp {
+            #[serde(default)]
+            protected_paths: Vec<String>,
+        }
+        let resp = self
+            .http
+            .put(self.url("/api/admin/protected-paths"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&Body { paths })
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        let parsed: Resp = resp.json().await?;
+        Ok(parsed.protected_paths)
+    }
+
     pub async fn kick_grant(&self, id: &str) -> Result<()> {
         let resp = self
             .http
@@ -1649,6 +1800,34 @@ impl NodeClient {
                                                                     return;
                                                                 }
                                                             }
+                                                        }
+                                                    }
+                                                    Some("access_requests") => {
+                                                        let requests = val
+                                                            .get("requests")
+                                                            .and_then(|v| serde_json::from_value::<Vec<AccessRequest>>(v.clone()).ok())
+                                                            .unwrap_or_default();
+                                                        let protected_paths = val
+                                                            .get("protected_paths")
+                                                            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                                                            .unwrap_or_default();
+                                                        if ev_tx
+                                                            .send(NodeEvent::AccessRequests {
+                                                                requests,
+                                                                protected_paths,
+                                                            })
+                                                            .is_err()
+                                                        {
+                                                            return;
+                                                        }
+                                                    }
+                                                    Some("my_access_requests") => {
+                                                        let requests = val
+                                                            .get("requests")
+                                                            .and_then(|v| serde_json::from_value::<Vec<AccessRequest>>(v.clone()).ok())
+                                                            .unwrap_or_default();
+                                                        if ev_tx.send(NodeEvent::MyAccessRequests(requests)).is_err() {
+                                                            return;
                                                         }
                                                     }
                                                     _ => {}

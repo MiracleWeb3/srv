@@ -5,11 +5,17 @@
 //!   `~/.config/google-chrome/DevToolsActivePort` and probes live CDP `GET /json/version`.
 //! - Syncs `DevToolsActivePort` safely (checking `/proc/<pid>` against `SingletonLock`)
 //!   so `agy /browser` (`chrome-devtools-mcp --autoConnect`) attaches automatically.
-//! - Launches headless Chrome on demand (`--headless=new --remote-debugging-port=0`)
-//!   and serves `/api/browser/status`, `/api/browser/start`, `/api/browser/navigate`,
-//!   and transparent WebSocket `101 Upgrade` CDP tunneling over Unix domain socket.
+//! - Launches headless Chrome on demand (`--headless=new --remote-debugging-port=0`),
+//!   serves `/api/browser/status`, `/api/browser/start`, `/api/browser/navigate`,
+//!   AND live `/api/browser/stream` interactive CDP JPEG screencast + mouse/keyboard/tab control
+//!   using our zero-dependency RFC 6455 WebSocket engine (`ws_frame.rs`).
 
+use crate::ws_frame::{
+    build_ws_upgrade_response, read_ws_frame, unmask_in_place, write_ws_frame, write_ws_text,
+    WsMessage,
+};
 use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -17,10 +23,13 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener};
 use tokio::sync::Mutex;
 
@@ -54,10 +63,7 @@ fn is_zero_u16(v: &u16) -> bool {
 /// Parses Chrome's `DevToolsActivePort` file (`<port>\n</devtools/browser/...>\n`).
 pub fn parse_devtools_active_port(raw: &[u8]) -> Option<(u16, String)> {
     let text = String::from_utf8_lossy(raw);
-    let mut lines = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let port: u16 = lines.next()?.parse().ok()?;
     let ws_path = lines.next()?;
     if port == 0 || !ws_path.starts_with('/') {
@@ -82,6 +88,12 @@ pub fn normalize_browser_url(raw: &str) -> String {
     } else {
         format!("https://{s}")
     }
+}
+
+pub fn clamp_viewport(w: u32, h: u32) -> (u32, u32) {
+    let nw = if w == 0 { 1280 } else { w.clamp(320, 2560) };
+    let nh = if h == 0 { 800 } else { h.clamp(240, 1600) };
+    (nw, nh)
 }
 
 pub fn find_chrome_binary() -> Option<PathBuf> {
@@ -140,7 +152,7 @@ pub fn sync_chrome_auto_connect(home: &Path, port: u16, ws_path: &str) {
     }
 }
 
-async fn cdp_http_get(port: u16, path: &str) -> Result<(StatusCode, Bytes)> {
+async fn cdp_http_req(port: u16, method: Method, path: &str) -> Result<(StatusCode, Bytes)> {
     tokio::time::timeout(Duration::from_secs(2), async move {
         let stream = TcpStream::connect(("127.0.0.1", port)).await?;
         let io = TokioIo::new(stream);
@@ -149,7 +161,7 @@ async fn cdp_http_get(port: u16, path: &str) -> Result<(StatusCode, Bytes)> {
             let _ = conn.await;
         });
         let req = Request::builder()
-            .method(Method::GET)
+            .method(method)
             .uri(path)
             .header(header::HOST, format!("127.0.0.1:{port}"))
             .body(Full::new(Bytes::new()))?;
@@ -160,6 +172,72 @@ async fn cdp_http_get(port: u16, path: &str) -> Result<(StatusCode, Bytes)> {
     })
     .await
     .map_err(|_| anyhow!("cdp timeout"))?
+}
+
+/// Zero-dependency RFC 6455 WebSocket client handshake to localhost Chrome DevTools (`ws://127.0.0.1:port/devtools/page/...`).
+async fn connect_cdp_ws(ws_url: &str) -> Result<TcpStream> {
+    let rest = ws_url
+        .strip_prefix("ws://")
+        .ok_or_else(|| anyhow!("expected ws:// CDP URL"))?;
+    let (host_port, path) = rest
+        .split_once('/')
+        .map(|(h, p)| (h, format!("/{p}")))
+        .unwrap_or((rest, "/".into()));
+    let mut stream = TcpStream::connect(host_port).await?;
+    let _ = stream.set_nodelay(true);
+    let mut key_raw = [0u8; 16];
+    let _ = getrandom::getrandom(&mut key_raw);
+    let key = STANDARD.encode(key_raw);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await?;
+
+    // Read until `\r\n\r\n`
+    let mut hdr = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while hdr.len() < 4096 {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            return Err(anyhow!("CDP WS closed during handshake"));
+        }
+        hdr.push(byte[0]);
+        if hdr.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    if !hdr.starts_with(b"HTTP/1.1 101") {
+        return Err(anyhow!("CDP WS handshake rejected"));
+    }
+    Ok(stream)
+}
+
+/// Writes a client-masked RFC 6455 text frame to Chrome DevTools.
+async fn write_cdp_ws_text<W: AsyncWrite + Unpin>(writer: &mut W, text: &[u8]) -> std::io::Result<()> {
+    let mut mask = [0u8; 4];
+    let _ = getrandom::getrandom(&mut mask);
+    let mut hdr = [0u8; 14];
+    hdr[0] = 0x81; // FIN + text
+    let hdr_len = if text.len() <= 125 {
+        hdr[1] = 0x80 | (text.len() as u8);
+        hdr[2..6].copy_from_slice(&mask);
+        6
+    } else if text.len() <= 65535 {
+        hdr[1] = 0x80 | 126;
+        hdr[2..4].copy_from_slice(&(text.len() as u16).to_be_bytes());
+        hdr[4..8].copy_from_slice(&mask);
+        8
+    } else {
+        hdr[1] = 0x80 | 127;
+        hdr[2..10].copy_from_slice(&(text.len() as u64).to_be_bytes());
+        hdr[10..14].copy_from_slice(&mask);
+        14
+    };
+    let mut masked = text.to_vec();
+    unmask_in_place(&mut masked, mask);
+    writer.write_all(&hdr[..hdr_len]).await?;
+    writer.write_all(&masked).await?;
+    writer.flush().await
 }
 
 struct BrowserInner {
@@ -189,7 +267,7 @@ impl BrowserManager {
         if port == 0 {
             return false;
         }
-        matches!(cdp_http_get(port, "/json/version").await, Ok((st, _)) if st == StatusCode::OK)
+        matches!(cdp_http_req(port, Method::GET, "/json/version").await, Ok((st, _)) if st == StatusCode::OK)
     }
 
     async fn discover_locked(&self, st: &mut BrowserInner) -> Option<(u16, String)> {
@@ -272,7 +350,7 @@ impl BrowserManager {
     }
 
     pub async fn list_tabs(&self, port: u16) -> Result<Vec<BrowserTab>> {
-        let (st, body) = cdp_http_get(port, "/json/list").await?;
+        let (st, body) = cdp_http_req(port, Method::GET, "/json/list").await?;
         if !st.is_success() {
             return Err(anyhow!("CDP /json/list returned HTTP {}", st.as_u16()));
         }
@@ -303,6 +381,31 @@ impl BrowserManager {
             }
         }
         Ok(tabs)
+    }
+
+    pub async fn new_tab(&self, port: u16, target_url: &str) -> Result<BrowserTab> {
+        let u = normalize_browser_url(target_url);
+        let path = format!("/json/new?{}", u.replace(' ', "%20"));
+        let (st, body) = cdp_http_req(port, Method::PUT, &path).await?;
+        if !st.is_success() {
+            return Err(anyhow!("CDP /json/new failed HTTP {}", st.as_u16()));
+        }
+        let v: Value = serde_json::from_slice(&body)?;
+        Ok(BrowserTab {
+            id: v["id"].as_str().unwrap_or("").to_string(),
+            title: v["title"].as_str().unwrap_or("").to_string(),
+            url: v["url"].as_str().unwrap_or(&u).to_string(),
+            active: true,
+            ws_url: v["webSocketDebuggerUrl"].as_str().unwrap_or("").to_string(),
+        })
+    }
+
+    pub async fn close_tab(&self, port: u16, tab_id: &str) {
+        let _ = cdp_http_req(port, Method::GET, &format!("/json/close/{tab_id}")).await;
+    }
+
+    pub async fn activate_tab(&self, port: u16, tab_id: &str) {
+        let _ = cdp_http_req(port, Method::GET, &format!("/json/activate/{tab_id}")).await;
     }
 
     pub async fn status(&self) -> BrowserStatus {
@@ -338,6 +441,214 @@ impl BrowserManager {
             },
         }
     }
+
+    /// Runs an interactive CDP live screencast + mouse/keyboard/tab control session over a client WS.
+    pub async fn run_stream_session<IO>(self: Arc<Self>, client_io: IO, initial_url: String)
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut c_read, c_write) = tokio::io::split(client_io);
+        let c_write = Arc::new(Mutex::new(c_write));
+
+        let port = match self.ensure_running().await {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = serde_json::to_vec(&json!({"type": "state", "tabs": [], "error": e.to_string()})).unwrap();
+                let mut w = c_write.lock().await;
+                let _ = write_ws_text(&mut *w, &msg).await;
+                return;
+            }
+        };
+
+        let mut tabs = self.list_tabs(port).await.unwrap_or_default();
+        if tabs.is_empty() {
+            if let Ok(t) = self.new_tab(port, &initial_url).await {
+                tabs.push(t);
+            }
+        }
+        let Some(active) = tabs.first().cloned() else {
+            return;
+        };
+        self.activate_tab(port, &active.id).await;
+        let Ok(cdp_tcp) = connect_cdp_ws(&active.ws_url).await else {
+            return;
+        };
+        let (mut cdp_read, cdp_write) = tokio::io::split(cdp_tcp);
+        let cdp_write = Arc::new(Mutex::new(cdp_write));
+        let next_id = Arc::new(AtomicU64::new(1));
+
+        let send_cdp = {
+            let cw = cdp_write.clone();
+            let nid = next_id.clone();
+            move |method: &'static str, params: Value| {
+                let cw = cw.clone();
+                let id = nid.fetch_add(1, Ordering::Relaxed);
+                let payload = serde_json::to_vec(&json!({
+                    "id": id,
+                    "method": method,
+                    "params": params,
+                }))
+                .unwrap();
+                async move {
+                    let mut w = cw.lock().await;
+                    let _ = write_cdp_ws_text(&mut *w, &payload).await;
+                }
+            }
+        };
+
+        let (mut vw, mut vh) = clamp_viewport(1280, 800);
+        send_cdp("Page.enable", json!({})).await;
+        send_cdp(
+            "Page.startScreencast",
+            json!({ "format": "jpeg", "quality": 75, "maxWidth": vw, "maxHeight": vh, "everyNthFrame": 1 }),
+        )
+        .await;
+        if !initial_url.is_empty() {
+            send_cdp("Page.navigate", json!({ "url": normalize_browser_url(&initial_url) })).await;
+        }
+
+        // Send initial state message
+        {
+            let st_msg = serde_json::to_vec(&json!({
+                "type": "state",
+                "tabs": tabs,
+                "active_tab_id": active.id,
+                "url": active.url,
+                "title": active.title,
+                "width": vw,
+                "height": vh,
+            }))
+            .unwrap();
+            let mut w = c_write.lock().await;
+            let _ = write_ws_text(&mut *w, &st_msg).await;
+        }
+
+        // CDP -> Client frame pump (decodes base64 JPEG screencast frames -> binary WS frames + sends Ack!)
+        let cw_pump = c_write.clone();
+        let cdp_w_pump = cdp_write.clone();
+        let nid_pump = next_id.clone();
+        let pump_task = tokio::spawn(async move {
+            while let Ok(msg) = read_ws_frame(&mut cdp_read, 16 * 1024 * 1024).await {
+                if let WsMessage::Text(txt) = msg {
+                    if let Ok(env) = serde_json::from_str::<Value>(&txt) {
+                        if env["method"].as_str() == Some("Page.screencastFrame") {
+                            let sid = env["params"]["sessionId"].as_i64().unwrap_or(0);
+                            let ack = serde_json::to_vec(&json!({
+                                "id": nid_pump.fetch_add(1, Ordering::Relaxed),
+                                "method": "Page.screencastFrameAck",
+                                "params": { "sessionId": sid },
+                            }))
+                            .unwrap();
+                            {
+                                let mut w = cdp_w_pump.lock().await;
+                                let _ = write_cdp_ws_text(&mut *w, &ack).await;
+                            }
+                            if let Some(b64) = env["params"]["data"].as_str() {
+                                if let Ok(jpeg) = STANDARD.decode(b64) {
+                                    let mut w = cw_pump.lock().await;
+                                    if write_ws_frame(&mut *w, 0x02, &jpeg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Client -> CDP interactive control loop (navigate, reload, resize, mouse, key, paste, tab_new/close)
+        while let Ok(msg) = read_ws_frame(&mut c_read, 1024 * 1024).await {
+            let WsMessage::Text(txt) = msg else {
+                if matches!(msg, WsMessage::Close) {
+                    break;
+                }
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                continue;
+            };
+            match v["type"].as_str().unwrap_or("") {
+                "ping" => {
+                    let mut w = c_write.lock().await;
+                    let _ = write_ws_text(&mut *w, br#"{"type":"pong"}"#).await;
+                }
+                "navigate" => {
+                    if let Some(u) = v["url"].as_str().filter(|s| !s.trim().is_empty()) {
+                        send_cdp("Page.navigate", json!({ "url": normalize_browser_url(u) })).await;
+                    }
+                }
+                "reload" => send_cdp("Page.reload", json!({})).await,
+                "resize" => {
+                    let (nw, nh) = clamp_viewport(
+                        v["width"].as_u64().unwrap_or(1280) as u32,
+                        v["height"].as_u64().unwrap_or(800) as u32,
+                    );
+                    if nw != vw || nh != vh {
+                        vw = nw;
+                        vh = nh;
+                        send_cdp(
+                            "Page.startScreencast",
+                            json!({ "format": "jpeg", "quality": 75, "maxWidth": vw, "maxHeight": vh, "everyNthFrame": 1 }),
+                        )
+                        .await;
+                    }
+                }
+                "mouse" => {
+                    let mut p = json!({
+                        "type": v["event"].as_str().unwrap_or("mouseMoved"),
+                        "x": v["x"].as_f64().unwrap_or(0.0),
+                        "y": v["y"].as_f64().unwrap_or(0.0),
+                        "modifiers": v["modifiers"].as_i64().unwrap_or(0),
+                    });
+                    if let Some(b) = v["button"].as_str().filter(|s| !s.is_empty()) {
+                        p["button"] = json!(b);
+                    }
+                    if let Some(cc) = v["clickCount"].as_i64().filter(|&n| n > 0) {
+                        p["clickCount"] = json!(cc);
+                    }
+                    if v["event"].as_str() == Some("mouseWheel") {
+                        p["deltaX"] = json!(v["deltaX"].as_f64().unwrap_or(0.0));
+                        p["deltaY"] = json!(v["deltaY"].as_f64().unwrap_or(0.0));
+                    }
+                    send_cdp("Input.dispatchMouseEvent", p).await;
+                }
+                "key" => {
+                    let mut p = json!({
+                        "type": v["event"].as_str().filter(|s| !s.is_empty()).unwrap_or("keyDown"),
+                        "modifiers": v["modifiers"].as_i64().unwrap_or(0),
+                    });
+                    if let Some(k) = v["key"].as_str().filter(|s| !s.is_empty()) { p["key"] = json!(k); }
+                    if let Some(c) = v["code"].as_str().filter(|s| !s.is_empty()) { p["code"] = json!(c); }
+                    if let Some(t) = v["text"].as_str().filter(|s| !s.is_empty()) {
+                        p["text"] = json!(t);
+                        p["unmodifiedText"] = json!(t);
+                    }
+                    if let Some(vk) = v["vk"].as_i64().filter(|&n| n != 0) {
+                        p["windowsVirtualKeyCode"] = json!(vk);
+                        p["nativeVirtualKeyCode"] = json!(vk);
+                    }
+                    send_cdp("Input.dispatchKeyEvent", p).await;
+                }
+                "paste" => {
+                    if let Some(t) = v["text"].as_str().filter(|s| !s.is_empty()) {
+                        send_cdp("Input.insertText", json!({ "text": t })).await;
+                    }
+                }
+                "tab_new" => {
+                    let u = v["url"].as_str().unwrap_or("about:blank");
+                    let _ = self.new_tab(port, u).await;
+                }
+                "tab_close" => {
+                    if let Some(tid) = v["tab_id"].as_str().filter(|s| !s.is_empty()) {
+                        self.close_tab(port, tid).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+        pump_task.abort();
+    }
 }
 
 fn json_resp<T: Serialize>(status: StatusCode, val: &T) -> Response<Full<Bytes>> {
@@ -372,7 +683,7 @@ pub async fn spawn_browser_unix(
             let io = TokioIo::new(stream);
             let m = mgr.clone();
             tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
+                let svc = service_fn(move |mut req: Request<Incoming>| {
                     let mgr = m.clone();
                     async move {
                         let method = req.method().clone();
@@ -394,6 +705,51 @@ pub async fn spawn_browser_unix(
                                     ),
                                 }
                             }
+                            (Method::POST, "/api/browser/navigate") => {
+                                let body = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|b| b.to_bytes())
+                                    .unwrap_or_default();
+                                let url = serde_json::from_slice::<Value>(&body)
+                                    .ok()
+                                    .and_then(|v| v["url"].as_str().map(str::to_string))
+                                    .unwrap_or_default();
+                                match mgr.ensure_running().await {
+                                    Ok(port) => {
+                                        let _ = mgr.new_tab(port, &url).await;
+                                        json_resp(StatusCode::OK, &mgr.status().await)
+                                    }
+                                    Err(e) => json_resp(
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        &BrowserStatus {
+                                            running: false,
+                                            error: e.to_string(),
+                                            ..Default::default()
+                                        },
+                                    ),
+                                }
+                            }
+                            (Method::GET, "/api/browser/stream") => {
+                                if let Some(up_resp) = build_ws_upgrade_response(&req) {
+                                    let up_fut = hyper::upgrade::on(&mut req);
+                                    let mgr_c = mgr.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(upgraded) = up_fut.await {
+                                            mgr_c
+                                                .run_stream_session(TokioIo::new(upgraded), String::new())
+                                                .await;
+                                        }
+                                    });
+                                    up_resp
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .body(Full::new(Bytes::from_static(b"websocket upgrade required")))
+                                        .unwrap()
+                                }
+                            }
                             _ => Response::builder()
                                 .status(StatusCode::NOT_FOUND)
                                 .body(Full::new(Bytes::from_static(b"not found")))
@@ -404,6 +760,7 @@ pub async fn spawn_browser_unix(
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(io, svc)
+                    .with_upgrades()
                     .await;
             });
         }

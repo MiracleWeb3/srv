@@ -13,9 +13,15 @@ use crate::grants::{
     ct_eq_bytes, now_unix, random_hex, sha256_bytes, valid_device_id, valid_worker_id, Grant,
     GrantDeviceView, GrantStore, DEFAULT_INVITE_TTL_SECS,
 };
+use crate::path_guard::{PathGrant, PathGuardStore};
 use crate::proc_stats::read_system_stats_cached;
+use crate::provision::AdminClient;
 use crate::unix_proxy::{proxy_unix_request, unix_json_call, unix_raw_call, SessionRouteCache};
 use crate::web_assets::serve_asset;
+use crate::ws_frame::{
+    build_ws_upgrade_response, read_ws_frame, write_ws_close, write_ws_pong, write_ws_text,
+    WsMessage,
+};
 use anyhow::Result;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
@@ -76,6 +82,7 @@ pub struct GatewayConfig {
     pub owner_upstream: Option<PathBuf>,
     pub team_upstream: Option<PathBuf>,
     pub browser_upstream: Option<PathBuf>,
+    pub admin_upstream: Option<PathBuf>,
     pub grant_sessions_path: Option<PathBuf>,
 }
 
@@ -85,6 +92,7 @@ impl GatewayConfig {
         owner_upstream: Option<PathBuf>,
         team_upstream: Option<PathBuf>,
         browser_upstream: Option<PathBuf>,
+        admin_upstream: Option<PathBuf>,
         grant_sessions_path: Option<PathBuf>,
     ) -> Self {
         Self {
@@ -97,6 +105,7 @@ impl GatewayConfig {
             owner_upstream,
             team_upstream,
             browser_upstream,
+            admin_upstream,
             grant_sessions_path,
         }
     }
@@ -107,8 +116,11 @@ pub struct GatewayState {
     pub owner_key_hash: [u8; 32],
     pub team_key_hash: Option<[u8; 32]>,
     pub grants: Arc<GrantStore>,
+    pub path_guard: Arc<PathGuardStore>,
+    pub admin: Option<AdminClient>,
     pub grant_sessions: RwLock<HashMap<String, String>>,
     pub route_cache: SessionRouteCache,
+    pub events_notify: tokio::sync::Notify,
 }
 
 #[derive(Debug, Clone)]
@@ -172,14 +184,113 @@ impl GatewayState {
                 }
             }
         }
+        let access_req_path = cfg
+            .grant_sessions_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("access_requests.json")));
+        let path_guard = Arc::new(PathGuardStore::open(access_req_path));
+        let admin = cfg.admin_upstream.clone().map(AdminClient::new);
         Arc::new(Self {
             cfg,
             owner_key_hash,
             team_key_hash,
             grants,
+            path_guard,
+            admin,
             grant_sessions: RwLock::new(loaded_sessions),
             route_cache: SessionRouteCache::new(Duration::from_secs(30)),
+            events_notify: tokio::sync::Notify::new(),
         })
+    }
+
+    pub fn notify_events(&self) {
+        self.events_notify.notify_waiters();
+    }
+
+    pub fn is_viewer_still_valid(&self, viewer: &Viewer) -> bool {
+        match viewer {
+            Viewer::RootOwner { .. } => true,
+            Viewer::FullAccessGrant {
+                grant_id,
+                device_id,
+                channel,
+            }
+            | Viewer::IsolatedGrant {
+                grant_id,
+                device_id,
+                channel,
+            } => {
+                let snap = self.grants.snapshot();
+                let Some(gr) = snap.get(grant_id) else {
+                    return false;
+                };
+                let now = now_unix();
+                if !gr.is_active(now) {
+                    return false;
+                }
+                if *channel == "desktop" && !gr.allow_desktop {
+                    return false;
+                }
+                if *channel == "web" && !gr.allow_web {
+                    return false;
+                }
+                if let Some(dev_id) = device_id {
+                    if !gr.devices.iter().any(|d| d.id == *dev_id) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    async fn collect_sessions_json(&self, viewer: &Viewer, preview: bool) -> Vec<serde_json::Value> {
+        let Some(upstream) = self.primary_upstream_for(viewer, "sessions") else {
+            return Vec::new();
+        };
+        let uri = if preview {
+            "/api/sessions?preview=1"
+        } else {
+            "/api/sessions"
+        };
+        let hdrs = [
+            ("X-Srv-Role", viewer.role_str()),
+            (
+                "X-Srv-Viewer",
+                if viewer.is_owner_level() {
+                    ""
+                } else {
+                    viewer.grant_id().unwrap_or("")
+                },
+            ),
+        ];
+        let Ok((st, Some(rows))) = unix_json_call::<Vec<serde_json::Value>>(
+            &upstream,
+            Method::GET,
+            uri,
+            &hdrs,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        if !st.is_success() {
+            return Vec::new();
+        }
+        if let Viewer::FullAccessGrant { grant_id, .. } = viewer {
+            return rows
+                .into_iter()
+                .filter(|r| {
+                    r.get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|sid| self.grant_owns_session(grant_id, sid))
+                        .unwrap_or(false)
+                })
+                .collect();
+        }
+        rows
     }
 
     pub fn grant_owns_session(&self, grant_id: &str, sid: &str) -> bool {
@@ -415,6 +526,7 @@ impl GatewayState {
             invite_expires_at,
             deep_link,
             devices: gr.device_views(),
+            path_grants: gr.path_grants.clone(),
             created_at: gr.created_at,
             updated_at: gr.updated_at,
         }
@@ -478,8 +590,50 @@ struct GrantViewOut {
     #[serde(skip_serializing_if = "String::is_empty")]
     deep_link: String,
     devices: Vec<GrantDeviceView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    path_grants: Vec<PathGrant>,
     created_at: i64,
     updated_at: i64,
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if b[i] == b'%' && i + 2 < b.len() {
+            let h = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (h(b[i + 1]), h(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(b[i]);
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_pairs(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => (pct_decode(k), pct_decode(v)),
+            None => (pct_decode(part), String::new()),
+        })
+        .collect()
 }
 
 fn is_zero_i64_ref(v: &i64) -> bool {
@@ -521,7 +675,7 @@ fn text_resp(status: StatusCode, msg: &'static str) -> Response<RespBody> {
 
 pub async fn handle_request(
     state: Arc<GatewayState>,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
 ) -> Result<Response<RespBody>, std::convert::Infallible> {
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
@@ -661,6 +815,63 @@ pub async fn handle_request(
         raw_path.trim_start_matches('/')
     };
 
+    // 4b. Browser key login endpoint (`POST /login` or `/<prefix>/login`)
+    if method == Method::POST && stripped_path == "login" {
+        let Ok(body) = req.into_body().collect().await else {
+            return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
+        };
+        #[derive(Deserialize)]
+        struct LoginReq {
+            #[serde(default)]
+            key: String,
+        }
+        let Ok(lreq) = serde_json::from_slice::<LoginReq>(&body.to_bytes()) else {
+            return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+        };
+        let key = lreq.key.trim();
+        let now = now_unix();
+        let exp = now + 365 * 86400;
+        if !state.cfg.owner_key.is_empty()
+            && crate::grants::ct_eq_32(&sha256_bytes(key.as_bytes()), &state.owner_key_hash)
+        {
+            let signed = state.sign_cookie(&format!("owner:{exp}"));
+            let mut resp = Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(
+                    header::SET_COOKIE,
+                    format!("__Host-srv-access={signed}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax"),
+                )
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            if !state.cfg.path_prefix.is_empty() {
+                resp.headers_mut().insert(
+                    header::LOCATION,
+                    format!("/{}/", state.cfg.path_prefix).parse().unwrap(),
+                );
+            }
+            return Ok(add_security_headers(resp));
+        }
+        if let Some((gr, _)) = state.grants.snapshot().match_token(key) {
+            if gr.is_active(now) && gr.allow_web {
+                let signed = state.sign_cookie(&format!(
+                    "worker:{exp}:{}:{}",
+                    gr.id, gr.token_version
+                ));
+                let resp = Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header(header::LOCATION, "/team/")
+                    .header(
+                        header::SET_COOKIE,
+                        format!("__Host-srv-access={signed}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax"),
+                    )
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                return Ok(add_security_headers(resp));
+            }
+        }
+        return Ok(text_resp(StatusCode::UNAUTHORIZED, "Invalid key"));
+    }
+
     // 5. Embedded static Web UI assets
     if method == Method::GET && !stripped_path.starts_with("api/") {
         let asset_name = match stripped_path {
@@ -719,12 +930,227 @@ pub async fn handle_request(
         return Ok(json_resp(StatusCode::OK, &read_system_stats_cached()));
     }
 
-    // 7. Admin grant management routes (strictly RootOwner only!)
+    // 6b. Live RFC 6455 `/api/events` WebSocket push with instant grant/device live retirement!
+    if method == Method::GET && route == "events" {
+        let Some(up_resp) = build_ws_upgrade_response(&req) else {
+            return Ok(text_resp(StatusCode::BAD_REQUEST, "websocket upgrade required"));
+        };
+        let preview = raw_query
+            .as_deref()
+            .map(|q| !q.contains("preview=0"))
+            .unwrap_or(true);
+        let upgrade_fut = hyper::upgrade::on(&mut req);
+        let st = state.clone();
+        let vw = viewer.clone();
+        tokio::spawn(async move {
+            let Ok(upgraded) = upgrade_fut.await else {
+                return;
+            };
+            let io = TokioIo::new(upgraded);
+            let (mut r_half, mut w_half) = tokio::io::split(io);
+            let reader = tokio::spawn(async move {
+                while let Ok(msg) = read_ws_frame(&mut r_half, 16 * 1024).await {
+                    if matches!(msg, WsMessage::Close) {
+                        break;
+                    }
+                }
+            });
+
+            let mut last_sessions: Vec<u8> = Vec::new();
+            let mut last_grants: Vec<u8> = Vec::new();
+            let mut last_reqs: Vec<u8> = Vec::new();
+            let mut first = true;
+
+            loop {
+                if !st.is_viewer_still_valid(&vw) {
+                    let _ = write_ws_close(&mut w_half, 1008, "access retired").await;
+                    break;
+                }
+                let sessions = st.collect_sessions_json(&vw, preview).await;
+                let sess_bytes = serde_json::to_vec(&serde_json::json!({
+                    "type": "sessions",
+                    "sessions": sessions,
+                }))
+                .unwrap_or_default();
+                if first || sess_bytes != last_sessions {
+                    if write_ws_text(&mut w_half, &sess_bytes).await.is_err() {
+                        break;
+                    }
+                    last_sessions = sess_bytes;
+                }
+                if vw.is_root_admin() {
+                    let views: Vec<GrantViewOut> = st
+                        .grants
+                        .snapshot()
+                        .list()
+                        .iter()
+                        .map(|g| st.make_grant_view(g))
+                        .collect();
+                    let gr_bytes = serde_json::to_vec(&serde_json::json!({
+                        "type": "grants",
+                        "grants": views,
+                    }))
+                    .unwrap_or_default();
+                    if first || gr_bytes != last_grants {
+                        if write_ws_text(&mut w_half, &gr_bytes).await.is_err() {
+                            break;
+                        }
+                        last_grants = gr_bytes;
+                    }
+                    let reqs = st.path_guard.list_all();
+                    let req_bytes = serde_json::to_vec(&serde_json::json!({
+                        "type": "access_requests",
+                        "requests": reqs,
+                        "protected_paths": st.path_guard.protected_paths(),
+                    }))
+                    .unwrap_or_default();
+                    if (first && !reqs.is_empty()) || (!first && req_bytes != last_reqs) {
+                        if write_ws_text(&mut w_half, &req_bytes).await.is_err() {
+                            break;
+                        }
+                        last_reqs = req_bytes;
+                    } else if first {
+                        last_reqs = req_bytes;
+                    }
+                } else if let Some(gid) = vw.grant_id() {
+                    let reqs = st.path_guard.list_for_grant(gid);
+                    let req_bytes = serde_json::to_vec(&serde_json::json!({
+                        "type": "my_access_requests",
+                        "requests": reqs,
+                    }))
+                    .unwrap_or_default();
+                    if (first && !reqs.is_empty()) || (!first && req_bytes != last_reqs) {
+                        if write_ws_text(&mut w_half, &req_bytes).await.is_err() {
+                            break;
+                        }
+                        last_reqs = req_bytes;
+                    } else if first {
+                        last_reqs = req_bytes;
+                    }
+                }
+                first = false;
+                tokio::select! {
+                    _ = st.events_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                        if write_ws_pong(&mut w_half, b"").await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            reader.abort();
+        });
+        return Ok(up_resp);
+    }
+
+    // 7. Admin grant & Super Root path-guard routes (strictly RootOwner only!)
     if let Some(sub) = route.strip_prefix("admin/grants") {
         if !viewer.is_root_admin() {
             return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
         }
-        return Ok(handle_admin_grants(&state, method, sub, req).await);
+        return Ok(handle_admin_grants(&state, method, sub, raw_query.as_deref(), req).await);
+    }
+    if route == "admin/access-requests" || route.starts_with("admin/access-requests/") {
+        if !viewer.is_root_admin() {
+            return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+        }
+        let sub = route.strip_prefix("admin/access-requests").unwrap_or("");
+        return Ok(handle_admin_access_requests(&state, method, sub, req).await);
+    }
+    if route == "admin/protected-paths" {
+        if !viewer.is_root_admin() {
+            return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+        }
+        if method == Method::GET {
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({"protected_paths": state.path_guard.protected_paths()}),
+            ));
+        }
+        if method == Method::PUT {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct PathsReq {
+                paths: Vec<String>,
+            }
+            let Ok(pr) = serde_json::from_slice::<PathsReq>(&body.to_bytes()) else {
+                return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let updated = state.path_guard.set_protected_paths(pr.paths);
+            state.notify_events();
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({"protected_paths": updated}),
+            ));
+        }
+        return Ok(text_resp(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"));
+    }
+    if route == "access-requests" && method == Method::GET {
+        if viewer.is_root_admin() {
+            return Ok(json_resp(StatusCode::OK, &state.path_guard.list_all()));
+        }
+        if let Some(gid) = viewer.grant_id() {
+            return Ok(json_resp(StatusCode::OK, &state.path_guard.list_for_grant(gid)));
+        }
+        return Ok(json_resp(StatusCode::OK, &Vec::<serde_json::Value>::new()));
+    }
+
+    // 7b. Super Root path guard enforcement for non-superroot grants (query-level & session-create)
+    if let Some(gid) = viewer.grant_id() {
+        if let Some(q) = raw_query.as_deref() {
+            for (k, v) in parse_query_pairs(q) {
+                if matches!(k.as_str(), "path" | "dir" | "from" | "to") {
+                    if let Some((canon, root)) = state.path_guard.match_protected(&v) {
+                        let write_op = method != Method::GET && method != Method::HEAD;
+                        let allowed = state
+                            .grants
+                            .snapshot()
+                            .get(gid)
+                            .and_then(|g| g.path_access_mode(&canon, now_unix()).map(str::to_string));
+                        let ok = match allowed.as_deref() {
+                            Some("full") => true,
+                            Some("read_only") => !write_op,
+                            _ => false,
+                        };
+                        if !ok {
+                            let label = state
+                                .grants
+                                .snapshot()
+                                .get(gid)
+                                .map(|g| g.label.clone())
+                                .unwrap_or_default();
+                            let ar = state.path_guard.create_or_reuse_pending(
+                                gid,
+                                &label,
+                                &canon,
+                                &root,
+                                if write_op { "file_write" } else { "file_read" },
+                                &format!("{method} /api/{route}"),
+                                if write_op { "full" } else { "read_only" },
+                            );
+                            state.notify_events();
+                            return Ok(json_resp(
+                                StatusCode::FORBIDDEN,
+                                &serde_json::json!({
+                                    "code": "superroot_approval_required",
+                                    "request_id": ar.id,
+                                    "path": ar.path,
+                                    "protected_root": ar.protected_root,
+                                    "action": ar.action,
+                                    "detail": ar.detail,
+                                    "requested_mode": ar.requested_mode,
+                                    "status": ar.status,
+                                    "message": "Protected Super Root folder — approval request sent to Super Root",
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 8. Upstream Unix-domain-socket reverse proxy + strict owner-session privacy
@@ -735,6 +1161,30 @@ pub async fn handle_request(
 
     // Enforce strict session privacy for FullAccessGrant (never see or touch owner sessions!)
     if let Viewer::FullAccessGrant { grant_id, .. } = &viewer {
+        if route == "catalog" && method == Method::GET {
+            let Ok((st, Some(mut cat))) = unix_json_call::<serde_json::Value>(
+                &upstream,
+                Method::GET,
+                "/api/catalog",
+                &[("X-Srv-Role", "owner")],
+                None,
+                Duration::from_secs(3),
+            )
+            .await
+            else {
+                return Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+            };
+            if !st.is_success() {
+                return Ok(text_resp(st, "upstream error"));
+            }
+            if let Some(obj) = cat.as_object_mut() {
+                obj.insert("isAdmin".into(), serde_json::json!(false));
+                obj.insert("canInvite".into(), serde_json::json!(false));
+                obj.insert("fullAccess".into(), serde_json::json!(true));
+            }
+            return Ok(json_resp(StatusCode::OK, &cat));
+        }
+
         if route == "sessions" && method == Method::GET {
             let up_uri = match &raw_query {
                 Some(q) => format!("/api/sessions?{q}"),
@@ -771,6 +1221,50 @@ pub async fn handle_request(
             let Ok(body) = req.into_body().collect().await else {
                 return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
             };
+            let body_bytes = body.to_bytes();
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                if let Some(dir) = v.get("dir").and_then(|x| x.as_str()) {
+                    if let Some((canon, root)) = state.path_guard.match_protected(dir) {
+                        let allowed = state
+                            .grants
+                            .snapshot()
+                            .get(grant_id)
+                            .and_then(|g| g.path_access_mode(&canon, now_unix()).map(str::to_string));
+                        if allowed.as_deref() != Some("full") {
+                            let label = state
+                                .grants
+                                .snapshot()
+                                .get(grant_id)
+                                .map(|g| g.label.clone())
+                                .unwrap_or_default();
+                            let ar = state.path_guard.create_or_reuse_pending(
+                                grant_id,
+                                &label,
+                                &canon,
+                                &root,
+                                "session_create",
+                                "Create a session in Super Root folder",
+                                "full",
+                            );
+                            state.notify_events();
+                            return Ok(json_resp(
+                                StatusCode::FORBIDDEN,
+                                &serde_json::json!({
+                                    "code": "superroot_approval_required",
+                                    "request_id": ar.id,
+                                    "path": ar.path,
+                                    "protected_root": ar.protected_root,
+                                    "action": ar.action,
+                                    "detail": ar.detail,
+                                    "requested_mode": ar.requested_mode,
+                                    "status": ar.status,
+                                    "message": "Protected Super Root folder — approval request sent to Super Root",
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
             let Ok((st, ct, resp_bytes)) = unix_raw_call(
                 &upstream,
                 Method::POST,
@@ -779,7 +1273,7 @@ pub async fn handle_request(
                     ("X-Srv-Role", "owner"),
                     ("Content-Type", "application/json"),
                 ],
-                body.to_bytes(),
+                body_bytes,
                 Duration::from_secs(10),
             )
             .await
@@ -865,10 +1359,73 @@ pub async fn handle_request(
     }
 }
 
+async fn handle_admin_access_requests(
+    state: &GatewayState,
+    method: Method,
+    sub: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    let segs: Vec<&str> = sub
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match (method, segs.as_slice()) {
+        (Method::GET, []) => json_resp(
+            StatusCode::OK,
+            &serde_json::json!({
+                "requests": state.path_guard.list_all(),
+                "protected_paths": state.path_guard.protected_paths(),
+            }),
+        ),
+        (Method::POST, [id, "decide"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid body");
+            };
+            #[derive(Deserialize)]
+            struct DecideReq {
+                decision: String,
+                #[serde(default)]
+                ttl_sec: i64,
+            }
+            let Ok(dr) = serde_json::from_slice::<DecideReq>(&body.to_bytes()) else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid JSON");
+            };
+            let Some(updated) = state.path_guard.decide(id, &dr.decision) else {
+                return text_resp(StatusCode::NOT_FOUND, "access request not found");
+            };
+            let exp = if dr.ttl_sec > 0 {
+                now_unix() + dr.ttl_sec
+            } else {
+                0
+            };
+            if updated.status == "approved_read" {
+                let _ = state.grants.set_path_grant(
+                    &updated.grant_id,
+                    &updated.protected_root,
+                    "read_only",
+                    exp,
+                );
+            } else if updated.status == "approved_full" {
+                let _ = state.grants.set_path_grant(
+                    &updated.grant_id,
+                    &updated.protected_root,
+                    "full",
+                    exp,
+                );
+            }
+            state.notify_events();
+            json_resp(StatusCode::OK, &updated)
+        }
+        _ => text_resp(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
 async fn handle_admin_grants(
     state: &GatewayState,
     method: Method,
     sub: &str,
+    raw_query: Option<&str>,
     req: Request<Incoming>,
 ) -> Response<RespBody> {
     let segs: Vec<&str> = sub
@@ -955,6 +1512,7 @@ async fn handle_admin_grants(
                 .grants
                 .issue_invite(&saved.id, DEFAULT_INVITE_TTL_SECS)
                 .unwrap_or(saved);
+            state.notify_events();
             json_resp(StatusCode::CREATED, &state.make_grant_view(&saved))
         }
         (Method::PATCH, [id]) => {
@@ -1005,9 +1563,22 @@ async fn handle_admin_grants(
                 gr.allow_shell = true;
             }
             match state.grants.upsert(gr) {
-                Ok(saved) => json_resp(StatusCode::OK, &state.make_grant_view(&saved)),
+                Ok(saved) => {
+                    state.notify_events();
+                    json_resp(StatusCode::OK, &state.make_grant_view(&saved))
+                }
                 Err(_) => text_resp(StatusCode::BAD_REQUEST, "invalid patch"),
             }
+        }
+        (Method::POST, [id, "kick"]) => {
+            if state.grants.snapshot().get(id).is_none() {
+                return text_resp(StatusCode::NOT_FOUND, "grant not found");
+            }
+            if let Some(admin) = &state.admin {
+                let _ = admin.kick(id).await;
+            }
+            state.notify_events();
+            text_resp(StatusCode::NO_CONTENT, "")
         }
         (Method::POST, [id, "rotate"]) => {
             let Some(mut gr) = state.grants.snapshot().get(id).map(|g| (**g).clone()) else {
@@ -1064,12 +1635,60 @@ async fn handle_admin_grants(
         }
         (Method::DELETE, [id, "devices", dev_id]) => {
             match state.grants.revoke_device(id, dev_id) {
-                Ok(Some(saved)) => json_resp(StatusCode::OK, &state.make_grant_view(&saved)),
+                Ok(Some(saved)) => {
+                    state.notify_events();
+                    json_resp(StatusCode::OK, &state.make_grant_view(&saved))
+                }
                 _ => text_resp(StatusCode::NOT_FOUND, "device not found"),
+            }
+        }
+        (Method::DELETE, [id, "paths"]) => {
+            let path = raw_query
+                .and_then(|q| {
+                    parse_query_pairs(q)
+                        .into_iter()
+                        .find(|(k, _)| k == "path")
+                        .map(|(_, v)| v)
+                })
+                .unwrap_or_default();
+            match state.grants.revoke_path_grant(id, &path) {
+                Ok(Some(saved)) => {
+                    state.notify_events();
+                    json_resp(StatusCode::OK, &state.make_grant_view(&saved))
+                }
+                _ => text_resp(StatusCode::NOT_FOUND, "path grant not found"),
+            }
+        }
+        (Method::POST, [id, "paths"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid body");
+            };
+            #[derive(Deserialize)]
+            struct PathGrantReq {
+                path: String,
+                mode: String,
+                #[serde(default)]
+                ttl_sec: i64,
+            }
+            let Ok(pgr) = serde_json::from_slice::<PathGrantReq>(&body.to_bytes()) else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid JSON");
+            };
+            let exp = if pgr.ttl_sec > 0 {
+                now_unix() + pgr.ttl_sec
+            } else {
+                0
+            };
+            match state.grants.set_path_grant(id, &pgr.path, &pgr.mode, exp) {
+                Ok(Some(saved)) => {
+                    state.notify_events();
+                    json_resp(StatusCode::OK, &state.make_grant_view(&saved))
+                }
+                _ => text_resp(StatusCode::BAD_REQUEST, "invalid path grant"),
             }
         }
         (Method::DELETE, [id]) => {
             if state.grants.delete(id).unwrap_or(false) {
+                state.notify_events();
                 return text_resp(StatusCode::NO_CONTENT, "");
             }
             text_resp(StatusCode::NOT_FOUND, "grant not found")

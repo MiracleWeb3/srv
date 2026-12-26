@@ -10,16 +10,25 @@
 //!   `/api/visible-sessions`, `/api/sessions/{id}/{output,input,resize,close}`,
 //!   `/api/exec`, `/api/files*`, and `/api/system/stats`.
 
+use crate::agent_bridge::{
+    ask_batch, ask_session, detect_waiting_approval, spawn_fleet, wait_sessions, AskBatchRequest,
+    AskRequest, FleetRequest, WaitRequest,
+};
+use crate::agents::{apply_agent_launch_options, cached_owner_catalog_json, lookup_agent};
 use crate::ansi::clean;
 use crate::dirs::{list_dirs, list_files, preview_file, resolve_target_path, write_file_atomic};
 use crate::exec_engine::{run_exec_request, ExecAPIRequest};
 use crate::files::{build_merkle_manifest, surgical_replace, ShardedHashCache};
 use crate::grants::{now_unix, random_hex, resolve_allowed_path};
 use crate::proc_stats::read_system_stats_cached;
-use crate::vt_ring::{DirtyRowSpan, VtScreen};
+use crate::screen::{build_wire_frame, StreamClientState};
+use crate::sound_packs::{list_sound_packs, serve_pack_clip};
+use crate::transfer::{
+    serve_file_download, UploadCommitReq, UploadInitReq, UploadManager,
+};
+use crate::vt_ring::VtScreen;
 use crate::ws_frame::{
-    build_ws_upgrade_response, encode_dirty_screen_frame, read_ws_frame, write_ws_pong,
-    write_ws_text, WsMessage,
+    build_ws_upgrade_response, read_ws_frame, write_ws_pong, write_ws_text, WsMessage,
 };
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -55,6 +64,12 @@ pub struct LaunchSpec {
     pub rows: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,11 +119,63 @@ pub struct PtySession {
     master_fd: OwnedFd,
     inner: Mutex<PtyInner>,
     changed: Notify,
+    async_tx: tokio::sync::mpsc::Sender<String>,
 }
 
 impl PtySession {
     pub fn memory_bytes(&self) -> usize {
         self.inner.lock().unwrap().vt.total_memory_bytes()
+    }
+
+    pub async fn changed_notified(&self) {
+        self.changed.notified().await;
+    }
+
+    /// Non-blocking fire-and-forget prompt enqueue (`<20µs`, never blocks on settle sleep!).
+    pub fn write_prompt_async(&self, text: &str, idempotency_key: &str) -> Result<()> {
+        if text.is_empty() || text.len() > 4 * 1024 * 1024 {
+            return Err(anyhow!("invalid prompt length"));
+        }
+        if !idempotency_key.is_empty() {
+            let mut g = self.inner.lock().unwrap();
+            if g.exited {
+                return Err(anyhow!("process exited"));
+            }
+            if g.seen_idempotency.contains(idempotency_key) {
+                return Ok(());
+            }
+            if g.seen_idempotency.len() > 512 {
+                g.seen_idempotency.clear();
+            }
+            g.seen_idempotency.insert(idempotency_key.to_string());
+        }
+        match self.async_tx.try_send(text.to_string()) {
+            Ok(()) => Ok(()),
+            Err(_) => self.write_input("prompt", text, ""),
+        }
+    }
+
+    pub fn set_name(&self, name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.chars().count() > 80 || trimmed.chars().any(|c| c.is_control()) {
+            return Err(anyhow!("invalid session name"));
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.info.launch.name = trimmed.to_string();
+        g.info.updated = now_millis();
+        drop(g);
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    pub fn redraw(&self) -> Result<()> {
+        self.write_bytes(b"\x0c")?;
+        if self.child_pid > 0 {
+            unsafe {
+                libc::kill(-self.child_pid, libc::SIGWINCH);
+            }
+        }
+        Ok(())
     }
 
     pub fn write_bytes(&self, data: &[u8]) -> Result<()> {
@@ -153,6 +220,36 @@ impl PtySession {
                 self.write_bytes(text.as_bytes())?;
                 self.write_bytes(b"\r")
             }
+            "paste" => {
+                let mut payload = Vec::with_capacity(text.len() + 16);
+                payload.extend_from_slice(b"\x1b[200~");
+                payload.extend_from_slice(text.as_bytes());
+                payload.extend_from_slice(b"\x1b[201~");
+                self.write_bytes(&payload)
+            }
+            "fast_cmd" => {
+                let mut payload = text.trim_end_matches(&['\r', '\n'][..]).as_bytes().to_vec();
+                payload.push(b'\n');
+                self.write_bytes(&payload)
+            }
+            "key" => {
+                let seq: &[u8] = match text {
+                    "Enter" => b"\r",
+                    "Esc" => b"\x1b",
+                    "Ctrl+C" => b"\x03",
+                    "Tab" => b"\t",
+                    "⇧Tab" => b"\x1b[Z",
+                    "Backspace" => b"\x7f",
+                    "↑" => b"\x1b[A",
+                    "↓" => b"\x1b[B",
+                    "→" => b"\x1b[C",
+                    "←" => b"\x1b[D",
+                    "y" => b"y",
+                    "n" => b"n",
+                    _ => return Err(anyhow!("unknown key: {text}")),
+                };
+                self.write_bytes(seq)
+            }
             _ => self.write_bytes(text.as_bytes()),
         }
     }
@@ -194,6 +291,7 @@ impl PtySession {
                 .collect();
             let start = lines.len().saturating_sub(16);
             info.preview = lines[start..].to_vec();
+            info.waiting = detect_waiting_approval(&info.preview, info.shell, info.exited);
         }
         info
     }
@@ -286,6 +384,7 @@ pub struct PtyHub {
     pub home: PathBuf,
     pub sessions: RwLock<HashMap<String, Arc<PtySession>>>,
     pub hash_cache: ShardedHashCache,
+    pub uploads: UploadManager,
     pub events_notify: Notify,
 }
 
@@ -295,6 +394,7 @@ impl PtyHub {
             home,
             sessions: RwLock::new(HashMap::with_capacity(16)),
             hash_cache: ShardedHashCache::new(),
+            uploads: UploadManager::new(),
             events_notify: Notify::new(),
         })
     }
@@ -340,7 +440,21 @@ impl PtyHub {
             };
             (sh, vec!["-i".into()])
         } else {
-            (spec.agent.clone(), Vec::new())
+            let base = lookup_agent(&spec.agent)
+                .map(|a| a.command)
+                .unwrap_or_else(|| vec![spec.agent.clone()]);
+            let (full_argv, _) = apply_agent_launch_options(
+                &spec.agent,
+                &base,
+                &spec.model,
+                &spec.effort,
+                &spec.prompt,
+            );
+            if full_argv.is_empty() {
+                (spec.agent.clone(), Vec::new())
+            } else {
+                (full_argv[0].clone(), full_argv[1..].to_vec())
+            }
         };
 
         let mut master: RawFd = -1;
@@ -440,6 +554,7 @@ impl PtyHub {
             revision: random_hex(8),
         };
 
+        let (async_tx, mut async_rx) = tokio::sync::mpsc::channel::<String>(64);
         let sess = Arc::new(PtySession {
             id: id.clone(),
             owner,
@@ -452,6 +567,29 @@ impl PtyHub {
                 seen_idempotency: HashSet::new(),
             }),
             changed: Notify::new(),
+            async_tx,
+        });
+
+        // Per-session FIFO async prompt drain task (non-blocking wait: false ask delivery)
+        let sess_async = sess.clone();
+        tokio::spawn(async move {
+            while let Some(text) = async_rx.recv().await {
+                let (exited, is_shell) = {
+                    let g = sess_async.inner.lock().unwrap();
+                    (g.exited, g.info.shell || g.info.launch.agent.eq_ignore_ascii_case("shell"))
+                };
+                if exited {
+                    break;
+                }
+                if is_shell {
+                    let _ = sess_async.write_input("fast_cmd", &text, "");
+                } else {
+                    if sess_async.write_input("paste", &text, "").is_ok() {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        let _ = sess_async.write_bytes(b"\r");
+                    }
+                }
+            }
         });
 
         self.sessions.write().unwrap().insert(id, sess.clone());
@@ -643,7 +781,66 @@ pub async fn handle_worker_request(
     let route = path.strip_prefix("/api/").unwrap_or("");
     let parts: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
 
-    match (method, parts.as_slice()) {
+    match (method.clone(), parts.as_slice()) {
+        (Method::GET, ["catalog"]) => {
+            let role = req
+                .headers()
+                .get("x-srv-role")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("owner");
+            let is_owner = role == "owner";
+            let payload = cached_owner_catalog_json(&hub.home, is_owner, is_owner, false);
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(payload)))
+                .unwrap());
+        }
+        (Method::GET, ["sound-packs"]) => {
+            return Ok(json_resp(StatusCode::OK, &list_sound_packs(&hub.home)));
+        }
+        (Method::GET, ["sound-packs", pack_id, "clip", rest @ ..]) if !rest.is_empty() => {
+            let rel = rest.join("/");
+            match serve_pack_clip(&hub.home, pack_id, &rel) {
+                Ok(resp) => return Ok(resp),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::NOT_FOUND),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::POST, ["sessions", "fleet"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(freq) = serde_json::from_slice::<FleetRequest>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let resp = spawn_fleet(&hub, &freq, viewer_id).await;
+            return Ok(json_resp(StatusCode::OK, &resp));
+        }
+        (Method::POST, ["sessions", "ask-batch"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(breq) = serde_json::from_slice::<AskBatchRequest>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let resp = ask_batch(&hub, &breq).await;
+            return Ok(json_resp(StatusCode::OK, &resp));
+        }
+        (Method::POST, ["sessions", "wait"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(wreq) = serde_json::from_slice::<WaitRequest>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let resp = wait_sessions(&hub, &wreq).await;
+            return Ok(json_resp(StatusCode::OK, &resp));
+        }
         (Method::GET, ["system", "stats"]) => {
             return Ok(json_resp(StatusCode::OK, &read_system_stats_cached()));
         }
@@ -679,6 +876,7 @@ pub async fn handle_worker_request(
             let Some(resp) = build_ws_upgrade_response(&req) else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "websocket upgrade required"));
             };
+            let is_desktop = query_param(&query, "client").as_deref() == Some("desktop");
             let upgrade_fut = hyper::upgrade::on(&mut req);
             tokio::spawn(async move {
                 let Ok(upgraded) = upgrade_fut.await else {
@@ -686,6 +884,7 @@ pub async fn handle_worker_request(
                 };
                 let io = TokioIo::new(upgraded);
                 let (mut r_half, mut w_half) = tokio::io::split(io);
+                let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<String>(8);
                 let sess_in = sess.clone();
                 let reader_task = tokio::spawn(async move {
                     while let Ok(msg) = read_ws_frame(&mut r_half, 4 * 1024 * 1024).await {
@@ -694,7 +893,9 @@ pub async fn handle_worker_request(
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                                     let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("raw");
                                     let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                                    if kind != "ping" && kind != "pong" && kind != "ack" {
+                                    if kind == "ping" {
+                                        let _ = pong_tx.try_send(text.to_string());
+                                    } else if kind != "pong" && kind != "ack" {
                                         let _ = sess_in.write_input(kind, text, "");
                                     }
                                 }
@@ -709,40 +910,39 @@ pub async fn handle_worker_request(
                 });
 
                 let mut seq = 0u64;
-                let mut diffs: Vec<DirtyRowSpan> = Vec::with_capacity(64);
-                let mut frame_buf = String::with_capacity(4096);
-                // Initial full snapshot
-                {
-                    let g = sess.inner.lock().unwrap();
-                    diffs.clear();
-                    for r in 0..g.vt.rows() {
-                        diffs.push(DirtyRowSpan {
-                            row: r as u16,
-                            left: 0,
-                            right: g.vt.cols() as u16,
-                        });
-                    }
+                let mut client_st = StreamClientState {
+                    desktop: is_desktop,
+                    ..Default::default()
+                };
+                // Initial 100% srv-desktop/xterm.js wire-compatible snapshot frame
+                let first_json = {
+                    let mut g = sess.inner.lock().unwrap();
+                    let exited = g.exited;
                     seq += 1;
-                    encode_dirty_screen_frame(&g.vt, &diffs, seq, g.exited, &mut frame_buf);
-                }
-                if write_ws_text(&mut w_half, frame_buf.as_bytes()).await.is_err() {
+                    let f = build_wire_frame(&mut g.vt, exited, seq, &mut client_st);
+                    serde_json::to_vec(&f).unwrap_or_default()
+                };
+                if write_ws_text(&mut w_half, &first_json).await.is_err() {
                     reader_task.abort();
                     return;
                 }
                 loop {
                     tokio::select! {
+                        Some(nonce) = pong_rx.recv() => {
+                            let pong = serde_json::to_vec(&serde_json::json!({"type":"pong","text":nonce})).unwrap();
+                            if write_ws_text(&mut w_half, &pong).await.is_err() {
+                                break;
+                            }
+                        }
                         _ = sess.changed.notified() => {
-                            let exited = {
+                            let (frame_json, exited) = {
                                 let mut g = sess.inner.lock().unwrap();
-                                g.vt.take_dirty_diff(&mut diffs);
-                                if diffs.is_empty() && !g.exited {
-                                    continue;
-                                }
+                                let exited = g.exited;
                                 seq += 1;
-                                encode_dirty_screen_frame(&g.vt, &diffs, seq, g.exited, &mut frame_buf);
-                                g.exited
+                                let f = build_wire_frame(&mut g.vt, exited, seq, &mut client_st);
+                                (serde_json::to_vec(&f).unwrap_or_default(), exited)
                             };
-                            if write_ws_text(&mut w_half, frame_buf.as_bytes()).await.is_err() || exited {
+                            if write_ws_text(&mut w_half, &frame_json).await.is_err() || exited {
                                 break;
                             }
                         }
@@ -756,6 +956,48 @@ pub async fn handle_worker_request(
                 reader_task.abort();
             });
             return Ok(resp);
+        }
+        (Method::POST, ["sessions", sid, "ask"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(areq) = serde_json::from_slice::<AskRequest>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            match ask_session(&sess, &areq).await {
+                Ok(resp) => return Ok(json_resp(StatusCode::OK, &resp)),
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+            }
+        }
+        (Method::POST, ["sessions", sid, "name"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct NameReq { name: String }
+            let Ok(nreq) = serde_json::from_slice::<NameReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            match sess.set_name(&nreq.name) {
+                Ok(()) => {
+                    hub.events_notify.notify_waiters();
+                    return Ok(json_resp(StatusCode::OK, &sess.snapshot_info(false)));
+                }
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+            }
+        }
+        (Method::POST, ["sessions", sid, "redraw"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let _ = sess.redraw();
+            return Ok(err_resp(StatusCode::NO_CONTENT, ""));
         }
         (Method::GET, ["sessions", sid, "output"]) => {
             let Some(sess) = hub.get(sid) else {
@@ -1050,6 +1292,94 @@ pub async fn handle_worker_request(
                 StatusCode::OK,
                 &serde_json::json!({ "from": src.to_string_lossy(), "to": dst.to_string_lossy() }),
             ));
+        }
+        (Method::GET, ["files", "download"]) | (Method::HEAD, ["files", "download"]) => {
+            let head_only = method == Method::HEAD;
+            let raw_path = query_param(&query, "path").unwrap_or_default();
+            let range_hdr = req
+                .headers()
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok());
+            match serve_file_download(
+                &hub.home,
+                &raw_path,
+                range_hdr,
+                head_only,
+                policy_allowed_dirs.as_deref(),
+            ) {
+                Ok(resp) => return Ok(resp),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::POST, ["files", "upload-init"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(ireq) = serde_json::from_slice::<UploadInitReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            match hub.uploads.init_upload(
+                &hub.home,
+                &ireq,
+                &viewer_id,
+                policy_allowed_dirs.as_deref(),
+            ) {
+                Ok(resp) => return Ok(json_resp(StatusCode::OK, &resp)),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::PUT, ["files", "upload-chunk"]) => {
+            let id = query_param(&query, "id").unwrap_or_default();
+            let offset: u64 = query_param(&query, "offset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(u64::MAX);
+            if id.is_empty() || offset == u64::MAX {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid chunk parameters"));
+            }
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            match hub.uploads.write_chunk(&id, &viewer_id, offset, &body.to_bytes()) {
+                Ok(()) => return Ok(err_resp(StatusCode::NO_CONTENT, "")),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::POST, ["files", "upload-commit"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(creq) = serde_json::from_slice::<UploadCommitReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            match hub.uploads.commit_upload(&creq, &viewer_id) {
+                Ok(resp) => return Ok(json_resp(StatusCode::OK, &resp)),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::DELETE, ["files", "upload-abort"]) => {
+            let id = query_param(&query, "id").unwrap_or_default();
+            hub.uploads.abort_upload(&id, &viewer_id);
+            return Ok(err_resp(StatusCode::NO_CONTENT, ""));
         }
         (Method::GET, ["files", "hash"]) => {
             let raw_path = query_param(&query, "path").unwrap_or_else(|| "~".into());

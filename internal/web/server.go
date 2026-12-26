@@ -74,6 +74,7 @@ type server struct {
 	cfg           settings
 	h             *hub
 	grants        *GrantStore
+	pathGuardStore *PathGuardStore
 	events        *eventHub
 	adminClient   *adminClient
 	mu            sync.Mutex
@@ -537,7 +538,8 @@ func (s *server) handler(private bool) http.Handler {
 			len(parts) == 2 && (((parts[1] == "status" || parts[1] == "stream") && r.Method == http.MethodGet) ||
 				((parts[1] == "start" || parts[1] == "navigate") && r.Method == http.MethodPost)))
 		isSessionBatchRoute := (route == "sessions/fleet" || route == "sessions/ask-batch" || route == "sessions/wait") && r.Method == http.MethodPost
-		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isSessionBatchRoute || isFilesRoute || isExecRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts) || isSoundPacksRoute(r, parts)
+		isUserAccessReqRoute := parts[0] == "access-requests" && ((len(parts) == 1 && (r.Method == http.MethodGet || r.Method == http.MethodPost)) || (len(parts) == 2 && r.Method == http.MethodGet))
+		known := ((route == "catalog" || route == "events") && r.Method == "GET") || ((route == "sessions" || route == "dirs") && (r.Method == "POST" || r.Method == "GET")) || isSessionBatchRoute || isFilesRoute || isExecRoute || isStatsRoute || isBrowserRoute || isAdminRoute(r, parts) || isSoundPacksRoute(r, parts) || isUserAccessReqRoute
 		if len(parts) == 3 && parts[0] == "sessions" && sessionID.MatchString(parts[1]) {
 			switch parts[2] {
 			case "stream", "output":
@@ -590,6 +592,13 @@ func (s *server) handler(private bool) http.Handler {
 		}
 		if parts[0] == "admin" {
 			s.handleAdmin(w, r, parts)
+			return
+		}
+		if parts[0] == "access-requests" {
+			s.handleUserAccessRequests(w, r, parts, v)
+			return
+		}
+		if !private && s.enforceSuperrootPathGuard(w, r, route, parts, v) {
 			return
 		}
 		if parts[0] == "sound-packs" {

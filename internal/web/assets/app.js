@@ -678,6 +678,25 @@ function button(text, action) {
   return el;
 }
 
+function parseApiError(status, rawText, fallback) {
+  const txt = (rawText || '').trim();
+  if (status === 403 && txt.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(txt);
+      if (parsed && parsed.code === 'superroot_approval_required') {
+        if (typeof openSuperrootWaitingModal === 'function') {
+          openSuperrootWaitingModal(parsed);
+        }
+        return Object.assign(
+          Error(parsed.message || 'Protected by Super Root — approval request sent'),
+          { status, superrootApproval: parsed }
+        );
+      }
+    } catch {}
+  }
+  return Object.assign(Error(txt || fallback), { status });
+}
+
 async function apiReq(method, route, body, headers = {}, signal) {
   const options = { method, headers: { ...headers }, signal };
   if (body !== undefined) {
@@ -690,7 +709,7 @@ async function apiReq(method, route, body, headers = {}, signal) {
     throw Error('Sign in again');
   }
   if (!response.ok) {
-    throw Object.assign(Error((await response.text()).trim() || 'Request unavailable'), { status: response.status });
+    throw parseApiError(response.status, await response.text(), 'Request unavailable');
   }
   if (response.status !== 204) {
     const txt = await response.text();
@@ -713,7 +732,7 @@ async function api(route, body, png = false, headers = {}, signal) {
     throw Error('Sign in again');
   }
   if (!response.ok) {
-    throw Object.assign(Error((await response.text()).trim() || 'Session unavailable'), { status: response.status });
+    throw parseApiError(response.status, await response.text(), 'Session unavailable');
   }
   if (response.status !== 204) return response.json();
 }
@@ -957,6 +976,11 @@ function connectEvents() {
     try { msg = JSON.parse(e.data); } catch { return; }
     if (msg.type === 'sessions' && Array.isArray(msg.sessions)) applySessions(msg.sessions);
     else if (msg.type === 'grants' && Array.isArray(msg.grants) && isOwner()) onGrantsUpdate(msg.grants);
+    else if (msg.type === 'access_requests' && isOwner() && typeof onAccessRequestsUpdate === 'function') {
+      onAccessRequestsUpdate(msg.requests, msg.protected_paths);
+    } else if (msg.type === 'my_access_requests' && typeof onMyAccessRequestsUpdate === 'function') {
+      onMyAccessRequestsUpdate(msg.requests);
+    }
   };
   ws.onclose = () => {
     if (ws !== eventsSocket) return;
@@ -3459,7 +3483,10 @@ async function init() {
   } catch (e) {
     if (!panelMode) throw e;
   }
-  if (owner) fetchGrants().catch(() => {});
+  if (owner) {
+    fetchGrants().catch(() => {});
+    if (typeof fetchAccessRequests === 'function') fetchAccessRequests().catch(() => {});
+  }
 
   awaitingSession = false;
   if (sessions.length) {
@@ -3491,6 +3518,7 @@ async function init() {
     if (!document.hidden && !eventsConnected && activeServer !== 'local-pc') {
       refresh().catch(() => {});
       if (appMode === 'access' && isOwner()) fetchGrants().catch(() => {});
+      if (isOwner() && typeof fetchAccessRequests === 'function') fetchAccessRequests().catch(() => {});
     }
   }, 4000);
 
