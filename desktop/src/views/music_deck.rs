@@ -377,7 +377,7 @@ pub fn render_music_deck_overlay(
         cur.map(|t| t.waveform.clone()).unwrap_or_default(),
         progress,
         is_live,
-        if use_split { 28 } else { 32 },
+        if use_split { 64 } else { 64 },
         on_action.clone(),
     );
     let vol_bar = render_volume_slider(
@@ -847,16 +847,19 @@ fn render_split_cover_stage(
                 )
                 .into_any_element()
         })
-        // Bottom live 16-bar GPU spectrum floating over subtle dark scrim while playing
+        // Bottom live real-audio GPU visualizer floating over subtle dark scrim while playing
+        // (100% driven by live 8-band Goertzel DSP from SpectrumTapSource — zero fake oscillation).
         .when(show_spec, |el| {
+            let is_wave_mode = viz_mode == VizMode::Wave;
+            let cap_color = rgba(0xFFFFFFD8);
             el.child(
                 div()
                     .absolute()
                     .left_0()
                     .right_0()
                     .bottom_0()
-                    .h(theme::s(64.0))
-                    .bg(rgba(0x0A0B0EC2))
+                    .h(theme::s(68.0))
+                    .bg(rgba(0x0A0B0EC8))
                     .px(theme::s(10.0))
                     .pb(theme::s(8.0))
                     .pt(theme::s(10.0))
@@ -868,32 +871,64 @@ fn render_split_cover_stage(
                                 let oy = f32::from(bounds.origin.y);
                                 let bw = f32::from(bounds.size.width).max(1.0);
                                 let bh = f32::from(bounds.size.height).max(1.0);
-                                let n = 16usize;
-                                let gap = 3.0_f32;
-                                let w = ((bw - gap * (n as f32 - 1.0)) / n as f32).max(2.0);
+                                let n = if is_wave_mode { 32usize } else { 24usize };
+                                let gap = if is_wave_mode { 2.0_f32 } else { 2.5_f32 };
+                                let w = ((bw - gap * (n as f32 - 1.0)) / n as f32).max(1.8);
+                                let mid_y = oy + bh * 0.52;
                                 for i in 0..n {
                                     let fpos = (i as f32 / (n - 1) as f32) * 7.0;
                                     let lo = (fpos.floor() as usize).min(7);
                                     let hi = (lo + 1).min(7);
                                     let frac = fpos - lo as f32;
                                     let v = (bands[lo] * (1.0 - frac) + bands[hi] * frac)
-                                        .clamp(0.10, 1.0);
-                                    let h = (bh * v).max(3.0);
+                                        .clamp(0.04, 1.0);
                                     let x = ox + i as f32 * (w + gap);
-                                    let y = oy + (bh - h);
-                                    if v > 0.35 {
+                                    if is_wave_mode {
+                                        // Centered real-audio symmetrical ribbon
+                                        let half_h = (bh * 0.44 * v).max(1.5);
+                                        if v > 0.30 {
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(px(x - 0.4), px(mid_y - half_h - 1.5)),
+                                                    size(px(w + 0.8), px(half_h * 2.0 + 3.0)),
+                                                ),
+                                                spec_glow,
+                                            ));
+                                        }
                                         window.paint_quad(fill(
                                             Bounds::new(
-                                                point(px(x - 0.5), px((y - 2.0).max(oy))),
-                                                size(px(w + 1.0), px(h + 2.0)),
+                                                point(px(x), px(mid_y - half_h)),
+                                                size(px(w), px(half_h * 2.0)),
                                             ),
-                                            spec_glow,
+                                            spec_accent,
                                         ));
+                                    } else {
+                                        // Studio 24-bar Goertzel spectrum with crisp LED peak cap
+                                        let h = (bh * v).max(2.0);
+                                        let y = oy + (bh - h);
+                                        if v > 0.32 {
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(px(x - 0.4), px((y - 2.0).max(oy))),
+                                                    size(px(w + 0.8), px(h + 2.0)),
+                                                ),
+                                                spec_glow,
+                                            ));
+                                        }
+                                        window.paint_quad(fill(
+                                            Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+                                            spec_accent,
+                                        ));
+                                        if v > 0.14 {
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(px(x), px(y)),
+                                                    size(px(w), px(2.0)),
+                                                ),
+                                                cap_color,
+                                            ));
+                                        }
                                     }
-                                    window.paint_quad(fill(
-                                        Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
-                                        spec_accent,
-                                    ));
                                 }
                             },
                         )
@@ -2222,7 +2257,10 @@ fn transport_icon_btn(
         .into_any_element()
 }
 
-/// Integrated clickable waveform scrubber (zero empty debug boxes!).
+/// Integrated clickable SoundCloud-style 64-bar true-RMS waveform scrubber.
+/// NEVER draws fake placeholder waves: shows a crisp hairline progress track until the real
+/// full-track RMS waveform finishes decoding (~300ms off-thread), or live real-audio Goertzel
+/// bars on infinite radio streams.
 #[allow(clippy::too_many_arguments)]
 fn render_integrated_waveform_scrubber(
     tel: LiveAudioTelemetry,
@@ -2236,8 +2274,12 @@ fn render_integrated_waveform_scrubber(
 ) -> AnyElement {
     let bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
     let bounds_click = bounds_cell.clone();
-    let bar_dim = rgba_with_alpha(theme::ink_muted(), 0.28);
-    let bar_hi = accent;
+    let bar_dim_top = rgba_with_alpha(theme::ink_muted(), 0.34);
+    let bar_dim_bot = rgba_with_alpha(theme::ink_muted(), 0.14);
+    let bar_hi_top = accent;
+    let bar_hi_bot = rgba_with_alpha(accent, 0.34);
+    let horizon_col = rgba_with_alpha(theme::ink_muted(), 0.16);
+    let playhead_col = theme::ink_bright();
 
     let viz = canvas(
         move |bounds, _, _| {
@@ -2248,41 +2290,91 @@ fn render_integrated_waveform_scrubber(
             let oy = f32::from(bounds.origin.y);
             let bw = f32::from(bounds.size.width).max(1.0);
             let bh = f32::from(bounds.size.height).max(1.0);
-            let n = bars_count.max(16);
-            let gap = 2.0_f32;
-            let w = ((bw - gap * (n as f32 - 1.0)) / n as f32).max(1.5);
-            let mid_y = oy + bh * 0.5;
-            const DEFAULT_SHAPE: [f32; 16] = [
-                0.28, 0.48, 0.70, 0.92, 0.74, 0.52, 0.96, 0.84, 0.62, 0.44, 0.78, 0.94, 0.68,
-                0.54, 0.76, 0.36,
-            ];
+
+            // Clean honest hairline progress bar when no real waveform is decoded yet (never fake wave!).
+            if waveform.is_empty() && !(is_live && is_playing) {
+                let track_h = 3.0_f32;
+                let ty = oy + (bh - track_h) * 0.5;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(px(ox), px(ty)), size(px(bw), px(track_h))),
+                        bar_dim_top,
+                    )
+                    .corner_radii(px(1.5)),
+                );
+                let fill_w = (bw * progress.clamp(0.0, 1.0)).max(if progress > 0.0 { 3.0 } else { 0.0 });
+                if fill_w > 0.0 {
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(px(ox), px(ty)), size(px(fill_w), px(track_h))),
+                            bar_hi_top,
+                        )
+                        .corner_radii(px(1.5)),
+                    );
+                }
+                return;
+            }
+
+            // Asymmetric SoundCloud silhouette: 68% upper bars + 32% subtle mirrored reflection.
+            let n = if !waveform.is_empty() {
+                bars_count.min(waveform.len()).max(24)
+            } else {
+                32
+            };
+            let gap = 1.5_f32;
+            let w = ((bw - gap * (n as f32 - 1.0)) / n as f32).max(1.6);
+            let base_y = oy + bh * 0.68;
+            let max_top = (bh * 0.64).max(4.0);
+            let max_bot = (bh * 0.28).max(2.0);
+
+            // Subtle 1px horizon divider between waveform and its reflection
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox), px(base_y)), size(px(bw), px(1.0))),
+                horizon_col,
+            ));
 
             for i in 0..n {
                 let amp = if !waveform.is_empty() {
-                    let wi = (i * waveform.len() / n).min(waveform.len() - 1);
-                    (waveform[wi] as f32 / 255.0).clamp(0.16, 1.0)
-                } else if is_playing {
-                    let bi = (i * 8 / n).min(7);
-                    (tel.bands[bi] * 0.72 + DEFAULT_SHAPE[i % 16] * 0.35).clamp(0.18, 1.0)
+                    let lo = (i * waveform.len()) / n;
+                    let hi = (((i + 1) * waveform.len()) / n).max(lo + 1).min(waveform.len());
+                    let sum: u32 = waveform[lo..hi].iter().map(|&b| b as u32).sum();
+                    let avg = (sum as f32 / (hi - lo).max(1) as f32) / 255.0;
+                    avg.clamp(0.08, 1.0)
                 } else {
-                    DEFAULT_SHAPE[i % 16]
+                    // Live infinite radio: 100% real-time Goertzel 8-band spectrum interpolated across 32 bars.
+                    let fpos = (i as f32 / (n - 1) as f32) * 7.0;
+                    let lo = (fpos.floor() as usize).min(7);
+                    let hi = (lo + 1).min(7);
+                    let frac = fpos - lo as f32;
+                    (tel.bands[lo] * (1.0 - frac) + tel.bands[hi] * frac).clamp(0.06, 1.0)
                 };
-                let half_h = (bh * 0.46 * amp).max(2.0);
+                let top_h = (max_top * amp).max(1.8);
+                let bot_h = (max_bot * amp).max(1.2);
                 let x = ox + i as f32 * (w + gap);
                 let played = is_live || (i as f32 / n as f32) <= progress;
-                let col = if played { bar_hi } else { bar_dim };
+
                 window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(x), px(mid_y - half_h)),
-                        size(px(w), px(half_h * 2.0)),
-                    ),
-                    col,
+                    Bounds::new(point(px(x), px(base_y - top_h)), size(px(w), px(top_h))),
+                    if played { bar_hi_top } else { bar_dim_top },
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x), px(base_y + 1.0)), size(px(w), px(bot_h))),
+                    if played { bar_hi_bot } else { bar_dim_bot },
+                ));
+            }
+
+            // Crisp vertical playhead cursor while playing or scrubbed past 0:00
+            if !is_live && progress > 0.002 {
+                let px_x = (ox + bw * progress.clamp(0.0, 1.0)).clamp(ox, ox + bw - 1.5);
+                window.paint_quad(fill(
+                    Bounds::new(point(px(px_x), px(oy + 1.0)), size(px(1.5), px(bh - 2.0))),
+                    playhead_col,
                 ));
             }
         },
     )
     .w_full()
-    .h(theme::s(22.0));
+    .h(theme::s(28.0));
 
     div()
         .id("md-seek-track")

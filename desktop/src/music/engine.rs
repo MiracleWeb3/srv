@@ -667,7 +667,7 @@ impl MusicPlayer {
                 let wf_tid = tid.clone();
                 let wf_dur = resolved.duration_secs;
                 std::thread::spawn(move || {
-                    if let Some((wf, dur)) = extract_waveform_and_duration_with_hint(&wf_path, 48, wf_dur) {
+                    if let Some((wf, dur)) = extract_waveform_and_duration_with_hint(&wf_path, 64, wf_dur) {
                         let _ = wf_tx.send(MusicUpdate::TrackMetadataUpdated {
                             track_id: wf_tid,
                             duration_secs: dur,
@@ -733,7 +733,7 @@ impl MusicPlayer {
                     let wf_dur = resolved.duration_secs;
                     std::thread::spawn(move || {
                         if let Some((wf, dur)) =
-                            extract_waveform_and_duration_with_hint(&wf_path, 48, wf_dur)
+                            extract_waveform_and_duration_with_hint(&wf_path, 64, wf_dur)
                         {
                             let _ = wf_tx.send(MusicUpdate::TrackMetadataUpdated {
                                 track_id: wf_tid,
