@@ -248,8 +248,9 @@ mod tests {
 
     #[test]
     fn self_rss_and_root_pid_retained() {
-        let rss = self_vm_rss_kib();
-        assert!(rss > 0, "expected positive VmRSS on Linux");
+        let _rss = self_vm_rss_kib();
+        #[cfg(target_os = "linux")]
+        assert!(_rss > 0, "expected positive VmRSS on Linux");
         let pid = std::process::id();
         let tree = collect_fast_descendant_pids(pid);
         assert!(tree.contains(&pid), "root_pid must always be retained");

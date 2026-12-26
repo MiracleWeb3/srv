@@ -17,7 +17,10 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as WinFileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -71,6 +74,7 @@ pub struct UploadCommitResp {
     pub size: u64,
 }
 
+#[cfg(unix)]
 fn parse_octal_mode(raw: &str, existing: &Path, fallback: u32) -> u32 {
     let s = raw.trim().trim_start_matches("0o").trim_start_matches("0O");
     if !s.is_empty() {
@@ -87,6 +91,27 @@ fn parse_octal_mode(raw: &str, existing: &Path, fallback: u32) -> u32 {
         }
     }
     fallback
+}
+
+#[cfg(unix)]
+fn write_all_positional(f: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    f.write_all_at(data, offset)
+}
+
+#[cfg(windows)]
+fn write_all_positional(f: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let n = f.seek_write(&data[written..], offset + written as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short seek_write",
+            ));
+        }
+        written += n;
+    }
+    Ok(())
 }
 
 impl UploadManager {
@@ -200,8 +225,8 @@ impl UploadManager {
             .write(true)
             .open(&tmp_path)
             .map_err(|e| (500, e.to_string()))?;
-        // Single atomic positional write (`pwrite(2)`), safe for parallel concurrent chunks!
-        f.write_all_at(data, offset)
+        // Single atomic positional write (`pwrite(2)` / Windows `seek_write`), safe for parallel concurrent chunks!
+        write_all_positional(&f, data, offset)
             .map_err(|e| (500, e.to_string()))?;
         Ok(())
     }
@@ -243,8 +268,11 @@ impl UploadManager {
             }
         }
 
-        let perm = parse_octal_mode(&req.mode, &u.dst, 0o644);
-        let _ = fs::set_permissions(&u.tmp_path, fs::Permissions::from_mode(perm));
+        #[cfg(unix)]
+        {
+            let perm = parse_octal_mode(&req.mode, &u.dst, 0o644);
+            let _ = fs::set_permissions(&u.tmp_path, fs::Permissions::from_mode(perm));
+        }
         fs::rename(&u.tmp_path, &u.dst).map_err(|e| {
             let _ = fs::remove_file(&u.tmp_path);
             (500, e.to_string())

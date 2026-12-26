@@ -4,6 +4,7 @@
 //! `applyAgentLaunchOptions`) + `internal/web/server.go` (`/api/catalog` 5s snapshot cache).
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{OnceLock, RwLock};
@@ -61,10 +62,27 @@ pub fn lookup_agent(id_or_name: &str) -> Option<AgentSpec> {
         })
 }
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p)
         .map(|m| !m.is_dir() && (m.permissions().mode() & 0o111) != 0)
         .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    if std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false) {
+        return true;
+    }
+    for ext in ["exe", "cmd", "bat"] {
+        if std::fs::metadata(p.with_extension(ext))
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Uncached filesystem probe scanning `$PATH` and standard agent binary directories.
@@ -77,7 +95,8 @@ pub fn probe_binary_installed_uncached(cmd: &str, home: &Path) -> bool {
         return is_executable(Path::new(cmd));
     }
     if let Ok(path_env) = std::env::var("PATH") {
-        for dir in path_env.split(':') {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for dir in path_env.split(sep) {
             if !dir.is_empty() && is_executable(&Path::new(dir).join(cmd)) {
                 return true;
             }

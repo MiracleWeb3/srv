@@ -8,33 +8,27 @@ if [ "$#" -gt 0 ]; then
 fi
 mkdir -p "$output"
 output=$(CDPATH='' cd "$output" && pwd)
-staging=$(mktemp -d "$output/.build.XXXXXXXX")
-trap 'rm -rf "$staging"' EXIT
-trap 'exit 1' HUP INT TERM
 
 cd "$src"
-for os in linux darwin; do
-    for arch in amd64 arm64; do
-        asset=srv-$os-$arch
-        printf 'Building %s\n' "$asset"
-        CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -mod=readonly -trimpath -ldflags='-s -w' -o "$staging/$asset" ./cmd/srv
-    done
-done
+cargo test --release --manifest-path srv-core/Cargo.toml
+cargo build --release --manifest-path srv-core/Cargo.toml --bin srv
 
-asset=srv-windows-amd64.exe
-printf 'Building %s\n' "$asset"
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -ldflags='-s -w' -o "$staging/$asset" ./cmd/srv
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+arch=$(uname -m)
+case "$arch" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+esac
 
+asset="srv-${os}-${arch}"
+cp srv-core/target/release/srv "$output/$asset"
+chmod +x "$output/$asset"
 (
-    cd "$staging"
+    cd "$output"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum srv-* > SHA256SUMS
+        sha256sum "$asset" > "$asset.sha256"
     else
-        shasum -a 256 srv-* > SHA256SUMS
+        shasum -a 256 "$asset" > "$asset.sha256"
     fi
 )
-for file in "$staging"/srv-* "$staging/SHA256SUMS"; do
-    mv -f "$file" "$output/"
-done
-printf 'Done: %s\n' "$output"
-
+printf 'Done (Pure Rust): %s/%s\n' "$output" "$asset"

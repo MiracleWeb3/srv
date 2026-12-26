@@ -69,7 +69,7 @@ pub fn default_protected_paths() -> Vec<String> {
 }
 
 pub fn normalize_protected_path(raw: &str) -> String {
-    let t = raw.trim();
+    let t = raw.trim().replace('\\', "/");
     if t.is_empty() {
         return String::new();
     }
@@ -77,31 +77,34 @@ pub fn normalize_protected_path(raw: &str) -> String {
         PathBuf::from("/root")
     } else if let Some(rest) = t.strip_prefix("~/") {
         PathBuf::from("/root").join(rest)
-    } else if Path::new(t).is_absolute() {
-        PathBuf::from(t)
+    } else if t.starts_with('/') {
+        PathBuf::from(&t)
     } else {
-        PathBuf::from("/root").join(t)
+        PathBuf::from("/root").join(&t)
     };
     let clean = clean_path(&expanded);
-    if let Ok(canon) = fs::canonicalize(&clean) {
-        return canon.to_string_lossy().into_owned();
-    }
-    // Walk up until an existing parent can be canonicalized (blocks symlink bypasses on new files)
-    let mut tail = Vec::new();
-    let mut cur = clean.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
+    #[cfg(unix)]
+    {
+        if let Ok(canon) = fs::canonicalize(&clean) {
+            return canon.to_string_lossy().into_owned();
         }
-        if let Ok(mut resolved) = fs::canonicalize(parent) {
-            for seg in tail.into_iter().rev() {
-                resolved.push(seg);
+        // Walk up until an existing parent can be canonicalized (blocks symlink bypasses on new files)
+        let mut tail = Vec::new();
+        let mut cur = clean.as_path();
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
             }
-            return resolved.to_string_lossy().into_owned();
+            if let Ok(mut resolved) = fs::canonicalize(parent) {
+                for seg in tail.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                return resolved.to_string_lossy().into_owned();
+            }
+            cur = parent;
         }
-        cur = parent;
     }
-    clean.to_string_lossy().into_owned()
+    clean.to_string_lossy().replace('\\', "/")
 }
 
 fn clean_path(p: &Path) -> PathBuf {

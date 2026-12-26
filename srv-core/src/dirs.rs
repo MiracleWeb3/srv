@@ -10,6 +10,7 @@ use crate::grants::resolve_allowed_path;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -98,6 +99,22 @@ pub fn resolve_target_path(
     }
 }
 
+#[cfg(unix)]
+fn file_mode_bits(meta: &fs::Metadata) -> u32 {
+    meta.mode()
+}
+
+#[cfg(not(unix))]
+fn file_mode_bits(meta: &fs::Metadata) -> u32 {
+    if meta.is_dir() {
+        0o040755
+    } else if meta.permissions().readonly() {
+        0o100444
+    } else {
+        0o100644
+    }
+}
+
 fn format_mode(mode: u32) -> String {
     format!("{:04o}", mode & 0o777)
 }
@@ -144,7 +161,7 @@ pub fn list_files(
             name,
             is_dir: meta.is_dir(),
             size: meta.len(),
-            mode: format_mode(meta.mode()),
+            mode: format_mode(file_mode_bits(&meta)),
             mod_time: meta_mtime(&meta),
         });
     }

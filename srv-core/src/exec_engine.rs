@@ -240,7 +240,7 @@ pub async fn run_single_exec(
         }
     };
 
-    let child_pid = child.id();
+    let _child_pid = child.id();
     if !item.stdin.is_empty() {
         if let Some(mut stdin) = child.stdin.take() {
             let payload = item.stdin.clone();
@@ -285,7 +285,7 @@ pub async fn run_single_exec(
             timed_out = true;
             exit_code = 124;
             #[cfg(unix)]
-            if let Some(pid) = child_pid {
+            if let Some(pid) = _child_pid {
                 unsafe {
                     libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
                 }
@@ -416,7 +416,7 @@ pub async fn run_exec_request(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

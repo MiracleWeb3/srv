@@ -1,15 +1,15 @@
 [package]
 name = "srv-core"
-version = "0.9.35"
+version = "0.9.36"
 edition = "2021"
-description = "Zero-GC, ultra-low-RAM Rust core engine, gateway, and 100x+ proof suite for SRV"
+description = "100% Pure-Rust zero-GC engine, gateway, PTY worker, panel, MCP & CLI for SRV"
 
 [lib]
 name = "srv_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "srv-rs"
+name = "srv"
 path = "src/main.rs"
 
 [dependencies]

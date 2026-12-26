@@ -270,30 +270,38 @@ pub async fn node_api_call(
         None => Bytes::new(),
     };
     if let Some(sock) = base_url.strip_prefix("unix://") {
-        let mut hdrs = vec![("X-Srv-Role", "owner")];
-        if !payload.is_empty() {
-            hdrs.push(("Content-Type", "application/json"));
+        #[cfg(unix)]
+        {
+            let mut hdrs = vec![("X-Srv-Role", "owner")];
+            if !payload.is_empty() {
+                hdrs.push(("Content-Type", "application/json"));
+            }
+            let (st, _, raw) = crate::unix_proxy::unix_raw_call(
+                std::path::Path::new(sock),
+                method,
+                api_path,
+                &hdrs,
+                payload,
+                Duration::from_secs(60),
+            )
+            .await?;
+            if !st.is_success() {
+                return Err(anyhow!(
+                    "HTTP {}: {}",
+                    st.as_u16(),
+                    String::from_utf8_lossy(&raw).trim()
+                ));
+            }
+            if raw.is_empty() {
+                return Ok(serde_json::json!({"ok": true}));
+            }
+            return Ok(serde_json::from_slice(&raw)?);
         }
-        let (st, _, raw) = crate::unix_proxy::unix_raw_call(
-            std::path::Path::new(sock),
-            method,
-            api_path,
-            &hdrs,
-            payload,
-            Duration::from_secs(60),
-        )
-        .await?;
-        if !st.is_success() {
-            return Err(anyhow!(
-                "HTTP {}: {}",
-                st.as_u16(),
-                String::from_utf8_lossy(&raw).trim()
-            ));
+        #[cfg(not(unix))]
+        {
+            let _ = sock;
+            return Err(anyhow!("unix:// node URLs are only supported on Unix"));
         }
-        if raw.is_empty() {
-            return Ok(serde_json::json!({"ok": true}));
-        }
-        return Ok(serde_json::from_slice(&raw)?);
     }
 
     #[allow(deprecated)]
@@ -357,9 +365,6 @@ pub fn load_configured_node(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway::{spawn_gateway, GatewayConfig, GatewayState};
-    use crate::grants::{Grant, GrantStore, DEFAULT_INVITE_TTL_SECS};
-    use std::sync::Arc;
 
     #[test]
     fn parses_all_join_link_formats() {
@@ -377,8 +382,12 @@ mod tests {
         assert!(t3.invite_code.is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn claims_invite_end_to_end_against_rust_gateway() {
+        use crate::gateway::{spawn_gateway, GatewayConfig, GatewayState};
+        use crate::grants::{Grant, GrantStore, DEFAULT_INVITE_TTL_SECS};
+        use std::sync::Arc;
         let store = Arc::new(GrantStore::from_grants_in_memory(vec![Grant {
             id: "dev1".into(),
             label: "Dev One".into(),

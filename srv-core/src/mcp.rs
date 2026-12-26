@@ -10,6 +10,7 @@
 //!   `srv_ask`, `srv_wait`, `srv_new_session`, `srv_fleet`, `srv_session_ctl`.
 
 use crate::files::{build_merkle_manifest, sha256_file_uncached, ShardedHashCache};
+#[cfg(unix)]
 use crate::unix_proxy::unix_raw_call;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -413,32 +414,40 @@ impl McpServer {
             None => Bytes::new(),
         };
         if let Some(sock) = node.url.strip_prefix("unix://") {
-            let mut hdrs = vec![("X-Srv-Role", "owner")];
-            if !payload.is_empty() {
-                hdrs.push(("Content-Type", "application/json"));
+            #[cfg(unix)]
+            {
+                let mut hdrs = vec![("X-Srv-Role", "owner")];
+                if !payload.is_empty() {
+                    hdrs.push(("Content-Type", "application/json"));
+                }
+                let (st, _, raw) = unix_raw_call(
+                    Path::new(sock),
+                    method,
+                    api_path,
+                    &hdrs,
+                    payload,
+                    Duration::from_secs(30),
+                )
+                .await?;
+                if !st.is_success() {
+                    return Err(anyhow!(
+                        "HTTP {}: {}",
+                        st.as_u16(),
+                        String::from_utf8_lossy(&raw).trim()
+                    ));
+                }
+                if raw.is_empty() {
+                    return Ok(json!({"ok": true}));
+                }
+                return Ok(serde_json::from_slice(&raw).unwrap_or_else(|_| {
+                    json!({ "text": String::from_utf8_lossy(&raw).into_owned() })
+                }));
             }
-            let (st, _, raw) = unix_raw_call(
-                Path::new(sock),
-                method,
-                api_path,
-                &hdrs,
-                payload,
-                Duration::from_secs(30),
-            )
-            .await?;
-            if !st.is_success() {
-                return Err(anyhow!(
-                    "HTTP {}: {}",
-                    st.as_u16(),
-                    String::from_utf8_lossy(&raw).trim()
-                ));
+            #[cfg(not(unix))]
+            {
+                let _ = sock;
+                return Err(anyhow!("unix:// node URLs are only supported on Unix"));
             }
-            if raw.is_empty() {
-                return Ok(json!({"ok": true}));
-            }
-            return Ok(serde_json::from_slice(&raw).unwrap_or_else(|_| {
-                json!({ "text": String::from_utf8_lossy(&raw).into_owned() })
-            }));
         }
 
         let base = node.url.trim_end_matches('/');
@@ -798,19 +807,27 @@ impl McpServer {
         body: Bytes,
     ) -> Result<Bytes> {
         if let Some(sock) = node.url.strip_prefix("unix://") {
-            let (st, _, raw) = unix_raw_call(
-                Path::new(sock),
-                method,
-                api_path,
-                &[("X-Srv-Role", "owner")],
-                body,
-                Duration::from_secs(60),
-            )
-            .await?;
-            if !st.is_success() {
-                return Err(anyhow!("HTTP {}", st.as_u16()));
+            #[cfg(unix)]
+            {
+                let (st, _, raw) = unix_raw_call(
+                    Path::new(sock),
+                    method,
+                    api_path,
+                    &[("X-Srv-Role", "owner")],
+                    body,
+                    Duration::from_secs(60),
+                )
+                .await?;
+                if !st.is_success() {
+                    return Err(anyhow!("HTTP {}", st.as_u16()));
+                }
+                return Ok(raw);
             }
-            return Ok(raw);
+            #[cfg(not(unix))]
+            {
+                let _ = sock;
+                return Err(anyhow!("unix:// node URLs are only supported on Unix"));
+            }
         }
         let full_uri = format!("{}{api_path}", node.url.trim_end_matches('/'));
         let req = Request::builder()
@@ -1144,7 +1161,35 @@ pub fn install_mcp_config(home: &Path, binary_path: &Path) -> Result<Vec<PathBuf
     Ok(updated)
 }
 
-#[cfg(test)]
+/// Exports Antigravity lazy-MCP schema files (`<tool>.json` + `instructions.md`) into `dir`.
+pub fn export_tool_schemas(dir: &Path) -> Result<usize> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        dir.join("instructions.md"),
+        format!("{MCP_INSTRUCTIONS}\n"),
+    )?;
+    let tools = build_tools_schema_dynamic();
+    let mut count = 0usize;
+    if let Some(arr) = tools.as_array() {
+        for td in arr {
+            if let Some(name) = td.get("name").and_then(Value::as_str) {
+                let doc = json!({
+                    "name": name,
+                    "description": td.get("description").cloned().unwrap_or_else(|| json!("")),
+                    "parameters": td.get("inputSchema").cloned().unwrap_or_else(|| json!({"type":"object"})),
+                });
+                std::fs::write(
+                    dir.join(format!("{name}.json")),
+                    serde_json::to_vec(&doc)?,
+                )?;
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::pty_worker::{spawn_worker_unix, PtyHub};

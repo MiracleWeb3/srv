@@ -1,43 +1,53 @@
-//! `srv-core` — Zero-GC, ultra-low-RAM Rust core engine for SRV.
+//! `srv-core` — Zero-GC, ultra-low-RAM 100% Pure-Rust Engine, Gateway, Worker, Panel & CLI for SRV.
 //!
-//! Replaces Go server/worker/gateway/MCP/browser daemons with compact, hardware-optimized Rust:
+//! Cross-platform core (Linux, macOS, Windows):
 //! - `ansi`: Runtime-dispatched AVX2/SSE2 SIMD clean-ASCII fast path + zero-regex VT stripper
-//! - `vt_ring`: 8-byte `CompactCell` screen + O(1) fixed-slab scrollback + dirty-span `memcmp` differ
-//! - `grants`: Wire-compatible Access Management v2 store with lock-free RCU O(1) token table
-//! - `files`: 32-shard stat-keyed SHA-256 cache + 1-RTT Merkle manifest + zero-copy surgical edit
-//! - `transcript`: Incremental byte-offset JSONL tail reader
-//! - `proc_stats`: Zero-alloc Linux `/proc` & cgroup v2 parser + 500ms cached telemetry
-//! - `web_assets`: Compile-time embedded Web UI assets with lazy gzip + ETag 304 cache
-//! - `unix_proxy`: Zero-overhead Unix-domain-socket HTTP/1.1 proxy & WebSocket 101 tunnel
-//! - `exec_engine`: Zero-idle non-PTY command & parallel multi-core batch executor
-//! - `pty_worker`: Native Linux `openpty` + `AsyncFd` + `VtScreen` worker daemon
-//! - `gateway`: Async `hyper 1.x` HTTP/1+HTTP/2 gateway with strict owner session privacy
-//! - `mcp`: Ultra-low-RAM stdio JSON-RPC 2.0 MCP bridge with HTTP/2+TLS & Unix socket transport
-//! - `browser`: Headless Chrome CDP daemon & Unix socket controller
+//! - `vt_ring` + `screen`: 8-byte `CompactCell` screen + O(1) scrollback + dirty-span `WireFrame`
+//! - `grants` + `path_guard`: Access Management v2 + Super Root Path Guard + Live Approvals
+//! - `files` + `dirs` + `transfer`: 32-shard stat-keyed SHA-256 + 1-RTT Merkle + 16 GiB chunked upload
+//! - `transcript` + `proc_stats` + `agents` + `sound_packs` + `exec_engine`
+//! - `web_assets` + `ws_frame`: Embedded Web UI with lazy gzip/ETag 304 + RFC 6455 WS framing
+//! - `config` + `setup` + `updater` + `onboard` + `panel` + `swiss` + `cli_client` + `mcp`
+//!
+//! Unix daemon stack (`#[cfg(unix)]`):
+//! - `unix_proxy` + `pty_worker` + `agent_bridge` + `gateway` + `browser` + `provision`
 
-pub mod agent_bridge;
 pub mod agents;
 pub mod ansi;
-pub mod browser;
 pub mod cli_client;
+pub mod config;
 pub mod dirs;
 pub mod exec_engine;
 pub mod files;
-pub mod gateway;
 pub mod grants;
 pub mod mcp;
+pub mod onboard;
+pub mod panel;
 pub mod path_guard;
 pub mod proc_stats;
-pub mod provision;
-pub mod pty_worker;
 pub mod screen;
+pub mod setup;
 pub mod sound_packs;
+pub mod swiss;
 pub mod transcript;
 pub mod transfer;
-pub mod unix_proxy;
+pub mod updater;
 pub mod vt_ring;
 pub mod web_assets;
 pub mod ws_frame;
 
-#[cfg(test)]
+#[cfg(unix)]
+pub mod agent_bridge;
+#[cfg(unix)]
+pub mod browser;
+#[cfg(unix)]
+pub mod gateway;
+#[cfg(unix)]
+pub mod provision;
+#[cfg(unix)]
+pub mod pty_worker;
+#[cfg(unix)]
+pub mod unix_proxy;
+
+#[cfg(all(test, target_os = "linux"))]
 mod perf_proof;

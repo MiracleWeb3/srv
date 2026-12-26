@@ -55,6 +55,7 @@ jobs:
             \`\`\`
 
           ### What's Included
+          - **100% Pure-Rust SRV — Zero Go Left Across Server, Gateway, PTY Worker, Browser, Panel, MCP & CLI (\`v0.9.36\`)**: completed the full migration of the entire SRV stack to pure Rust and removed the legacy Go codebase (\`cmd/\`, \`internal/\`, \`go.mod\`, \`go.sum\`, \`patches/{vt,ultraviolet}\`, and \`actions/setup-go\` from CI); unified \`srv\` is now a single zero-GC Rust binary (\`7.9 MiB\` vs \`14.8 MiB\` Go) built natively across Linux (\`amd64\`/\`arm64\`), Windows (\`amd64\`), and macOS (\`arm64\`/\`amd64\`) covering \`web\` (systemd-compatible gateway, Linux PTY worker, cgroup v2 admin provisioner, CDP browser), \`mcp\` (14-tool MCP v3 + \`install\` + \`export-schemas\`), \`panel\` (local loopback multi-server UI), \`add-server\` / \`deploy-node\` / \`deploy-web\` (embedded SSH onboarding), \`exec\`, \`edit\`, \`push\`/\`pull\`, \`sync\` (1-RTT Merkle), \`join\`, \`access\` (incl. Super Root requests/approve/deny), \`update\`, \`init\`, \`setup\`, \`hosts\`, \`run\`, and \`doctor\`; live production RAM on \`srv1\` dropped from \`19.8 MiB\` -> \`6.14 MiB\` (\`srv-public\`), \`14.9 MiB\` -> \`5.49 MiB\` (\`srv-web\`), and \`11.7 MiB\` -> \`5.43 MiB\` (\`srv-browser\`), with \`34/34\` \`--release\` tests, **14/14 \`>=100×\` proofs** (\`142.9×\`–\`145,742×\`), and **14/14 physical/OS floor falsifications** passing
           - **Super Root Path Guard + Live Approval Popups & Pure-Rust \`srv-core\` / \`srv-rs\` Engine (\`v0.9.35\`)**: added a two-tier **Super Root vs Default Root** architecture so teammates with **Full Server (Root)** access can work freely everywhere on the server while sensitive Super Root folders (default \`/root/srv\`, \`/root/.ssh\`, \`/root/.config\`, \`/root/.gemini\`, \`/etc/srv\`, customizable via \`PUT /api/admin/protected-paths\`) remain strictly guarded with symlink-safe canonicalization across directory browsing, file read/write/upload/rename/delete, session creation, \`/api/exec\`, and cross-session prompts/inputs (\`~/srv\`, \`/root/srv\`); when a teammate touches a protected Super Root folder, they see a live **"Protected Super Root Folder"** modal showing live approval status while Super Root immediately receives a **"Super Root Folder Guard"** popup (in both Web/Mobile and native Rust \`srv-desktop\`, pushed over \`/api/events\` WebSocket and queued until Super Root opens SRV) with 1-click **\`Deny\`**, **\`View Only\`**, and **\`Allow Full\`** decisions plus per-folder 1-click \`Revoke\` overrides on grant cards; also landed the zero-GC pure-Rust \`srv-core\` / \`srv-rs\` server engine (23 modules covering AVX2/SSE2 SIMD VT100 ring, HTTP/WS gateway, native Linux PTY worker, cgroup v2 provisioner, CDP browser, 14-tool MCP v3, CLI, and Super Root Path Guard — **\`7.40 MiB\` total \`VmRSS\`** running gateway + admin + browser + 4 live 120×40 PTYs vs \`148.2 MiB\` across Go daemons, verified by **14/14 \`>=100×\` \`--release\` proofs** and **14/14 physical/OS floor falsifications**)
           - **Access Management v2 — One-Time Invites, Per-Device Revocation, 3-Role UX, Full Server (Root) Mode, Owner Session Privacy & \`srv://join\` Deep-Links (\`v0.9.34\`)**: redesigned team access from raw \`?key=\` / \`curl | sh\` / \`irm | iex\` onboarding into a clean SaaS-style access flow: added single-use 8-character invite codes (\`/join/<CODE>\`, \`GET /api/invite/<CODE>\`, \`POST /api/invite/claim\`, \`POST /api/admin/grants/{id}/invite\`) with a human landing page (\`Open Web Workspace\` 1-click sign-in + \`Open in SRV Desktop\` via \`srv://join?host=...&code=...\` + direct GitHub Releases download) that burns immediately after first use; added per-device SHA-256 hashed tokens and \`HttpOnly\` device cookies (\`GrantDevice\`, \`LastSeen\` activity tracking, and 1-click \`DELETE /api/admin/grants/{id}/devices/{device_id}\` selective revocation with instant live WS/stream retirement without kicking other devices); added revocable **Full Server (Root)** access mode (\`full_access: true\`) with strict gateway-level owner session privacy (\`grant_sessions.json\` ensures full-access grants never see or access the owner's personal sessions across \`/api/sessions\`, \`/api/events\`, \`ask-batch\`, \`wait\`, and per-session routes, while \`/api/admin/*\` stays strictly owner-only); upgraded both Web and Desktop Access Control with **3 visual Role Cards** (\`Viewer\`, \`Developer\`, \`Full Server\`), collapsible \`Advanced\` quotas/agents, inline Connected Devices management, native HTTP invite claiming in \`srv-desktop\` (no external CLI required), and OS URL scheme registration (\`srv://\`) across macOS \`.dmg\`, Linux \`.desktop\`, and Windows installer; cleaned up static-scanner triggers by removing direct browser profile directory scanning in \`desktop/src/music/resolver.rs\` and hardcoded \`sslip.io\` \`curl | sh\` / \`irm | iex\` strings
           - **100% Full-Track True-RMS 64-Bar SoundCloud Waveform & Studio Real-Audio Visualizers (\`v0.9.33\`)**: replaced sparse 4.3ms pinhole waveform sampling and hardcoded placeholder shapes with a zero-allocation 1-pass full-track true-RMS analyzer (\`extract_full_track_rms_waveform\` in \`desktop/src/music/dsp.rs\`) scanning **100% of every audio packet** off-thread (~350ms for a 6:43 AAC track, 0 UI/playback lag) into a crisp **64-bar SoundCloud dual-reflection waveform** with a horizon line and live playhead beam (showing a clean honest hairline bar until real audio analysis finishes, never fake waves); upgraded cover-stage live visualizers to 24-bar Goertzel LED-cap \`Spectrum\` and centered 32-bar real-audio \`Wave\` modes
@@ -188,25 +189,112 @@ jobs:
 
   release-cli:
     needs: prepare-release
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.os == 'ubuntu-24.04'
         with:
-          go-version-file: go.mod
-          cache: true
-      - name: Run Go tests
-        run: go test -race ./internal/web ./internal/config ./internal/updater
-      - name: Build cross-platform Go CLI/server binaries
-        run: ./scripts/build-release.sh dist
-      - name: Upload Go CLI binaries & SHA256SUMS
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.os == 'windows-latest'
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.os == 'macos-latest'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: srv-core
+          shared-key: release-srv-core-v1-${{ matrix.os }}
+          cache-on-failure: true
+      - name: Install ARM64 cross-linker on Linux
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Test & build Pure-Rust srv Linux binaries (amd64 + arm64)
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          mkdir -p dist
+          cargo test --release --manifest-path srv-core/Cargo.toml
+          cargo build --release --manifest-path srv-core/Cargo.toml --bin srv --target x86_64-unknown-linux-gnu
+          cp srv-core/target/x86_64-unknown-linux-gnu/release/srv dist/srv-linux-amd64
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo build --release --manifest-path srv-core/Cargo.toml --bin srv --target aarch64-unknown-linux-gnu
+          cp srv-core/target/aarch64-unknown-linux-gnu/release/srv dist/srv-linux-arm64
+          chmod +x dist/srv-linux-amd64 dist/srv-linux-arm64
+          (cd dist && sha256sum srv-linux-amd64 > srv-linux-amd64.sha256 && sha256sum srv-linux-arm64 > srv-linux-arm64.sha256)
+      - name: Upload Linux CLI/server binaries & checksums
+        if: matrix.os == 'ubuntu-24.04'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.release_tag }}
         run: |
           ok=0
           for attempt in 1 2 3; do
-            if gh release upload "$TAG" dist/srv-* dist/SHA256SUMS --clobber; then ok=1; break; fi
+            if gh release upload "$TAG" \
+              dist/srv-linux-amd64 dist/srv-linux-amd64.sha256 \
+              dist/srv-linux-arm64 dist/srv-linux-arm64.sha256 \
+              --clobber; then ok=1; break; fi
+            sleep 3
+          done
+          [ "$ok" = "1" ]
+      - name: Test & build Pure-Rust srv Windows binary
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cargo test --release --manifest-path srv-core/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "srv-core windows tests failed" }
+          cargo build --release --manifest-path srv-core/Cargo.toml --bin srv --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "srv-core windows build failed" }
+          Copy-Item srv-core/target/x86_64-pc-windows-msvc/release/srv.exe dist/srv-windows-amd64.exe -Force
+          $h = (Get-FileHash -Algorithm SHA256 dist/srv-windows-amd64.exe).Hash.ToLowerInvariant()
+          "$h  srv-windows-amd64.exe" | Set-Content -Encoding ascii -NoNewline dist/srv-windows-amd64.exe.sha256
+          Add-Content -Encoding ascii dist/srv-windows-amd64.exe.sha256 ""
+      - name: Upload Windows CLI binary & checksum
+        if: matrix.os == 'windows-latest'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        shell: pwsh
+        run: |
+          $ok = $false
+          for ($i = 1; $i -le 3; $i++) {
+            gh release upload $env:TAG dist/srv-windows-amd64.exe dist/srv-windows-amd64.exe.sha256 --clobber
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $ok) { throw "gh release upload failed after retries" }
+      - name: Test & build Pure-Rust srv macOS binaries (arm64 + amd64)
+        if: matrix.os == 'macos-latest'
+        run: |
+          mkdir -p dist
+          cargo test --release --manifest-path srv-core/Cargo.toml
+          cargo build --release --manifest-path srv-core/Cargo.toml --bin srv --target aarch64-apple-darwin
+          cp srv-core/target/aarch64-apple-darwin/release/srv dist/srv-darwin-arm64
+          cargo build --release --manifest-path srv-core/Cargo.toml --bin srv --target x86_64-apple-darwin
+          cp srv-core/target/x86_64-apple-darwin/release/srv dist/srv-darwin-amd64
+          chmod +x dist/srv-darwin-arm64 dist/srv-darwin-amd64
+          (cd dist && shasum -a 256 srv-darwin-arm64 > srv-darwin-arm64.sha256 && shasum -a 256 srv-darwin-amd64 > srv-darwin-amd64.sha256)
+      - name: Upload macOS CLI/server binaries & checksums
+        if: matrix.os == 'macos-latest'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" \
+              dist/srv-darwin-arm64 dist/srv-darwin-arm64.sha256 \
+              dist/srv-darwin-amd64 dist/srv-darwin-amd64.sha256 \
+              --clobber; then ok=1; break; fi
             sleep 3
           done
           [ "$ok" = "1" ]
@@ -222,35 +310,31 @@ jobs:
             triple: x86_64-unknown-linux-gnu
             asset: srv-desktop-linux-amd64
             cli_asset: srv-linux-amd64
-            goos: linux
-            goarch: amd64
+            cli_bin: srv
           - os: windows-latest
             triple: x86_64-pc-windows-msvc
             asset: srv-desktop-windows-amd64.exe
             cli_asset: srv-windows-amd64.exe
-            goos: windows
-            goarch: amd64
+            cli_bin: srv.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Build platform Go CLI binary for installer
-        shell: bash
-        run: |
-          mkdir -p dist
-          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
-            go build -mod=readonly -trimpath -ldflags='-s -w' -o "dist/${{ matrix.cli_asset }}" ./cmd/srv
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.triple }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop
-          shared-key: release-v2-${{ matrix.triple }}
+          workspaces: |
+            desktop
+            srv-core
+          shared-key: release-v3-${{ matrix.triple }}
           cache-on-failure: true
+      - name: Build Pure-Rust srv CLI binary for installer
+        shell: bash
+        run: |
+          mkdir -p dist
+          cargo build --release --manifest-path srv-core/Cargo.toml --bin srv --target ${{ matrix.triple }}
+          cp "srv-core/target/${{ matrix.triple }}/release/${{ matrix.cli_bin }}" "dist/${{ matrix.cli_asset }}"
       - name: Install Linux GPUI & packaging dependencies
         if: matrix.os == 'ubuntu-24.04'
         run: |
@@ -367,11 +451,15 @@ jobs:
           with open("manifest/latest.json", "w", encoding="utf-8") as out:
               json.dump(payload, out, indent=2, sort_keys=True)
               out.write("\n")
+          with open("manifest/SHA256SUMS", "w", encoding="utf-8") as sums_out:
+              for name, meta in sorted(assets.items()):
+                  if name.startswith("srv-linux-") or name.startswith("srv-darwin-") or name.startswith("srv-windows-"):
+                      sums_out.write(f"{meta['sha256']}  {name}\n")
           print(json.dumps(payload, indent=2))
           PY
           ok=0
           for attempt in 1 2 3; do
-            if gh release upload "$TAG" -R "$GH_REPO" manifest/latest.json --clobber; then ok=1; break; fi
+            if gh release upload "$TAG" -R "$GH_REPO" manifest/latest.json manifest/SHA256SUMS --clobber; then ok=1; break; fi
             sleep 3
           done
           [ "$ok" = "1" ]
