@@ -266,6 +266,8 @@ if ! "$used_native"; then
         printf 'Downloading %s...\n' "$desktop_asset"
         if d_manifest="$(fetch "$release/$desktop_asset.sha256" 2>/dev/null)"; then
             verify_and_install "$desktop_asset" "$bin/srv-desktop" "$d_manifest"
+            # Clear any stale overlay marker; srv-desktop re-syncs its real version on launch.
+            rm -f "$bin/.srv-desktop-version"
             desktop_installed=true
         else
             printf 'srv: %s is not available in this release; installed CLI only.\n' "$desktop_asset" >&2

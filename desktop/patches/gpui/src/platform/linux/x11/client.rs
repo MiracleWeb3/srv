@@ -685,6 +685,12 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         let mut to_wake = Vec::new();
         for (&x_window, window_ref) in state.windows.iter_mut() {
+            // Only wake windows that actually have pending dirty state, next-frame callbacks,
+            // or an Expose event. Keeps untouched secondary windows (CodeWindow, SettingsWindow)
+            // completely asleep in RefreshState::Idle with 0 timer ticks.
+            if !window_ref.expose_event_received && !window_ref.window.needs_refresh() {
+                continue;
+            }
             window_ref.idle_ticks = 0;
             if let Some(RefreshState::Idle { refresh_rate }) = window_ref.refresh_state {
                 to_wake.push((x_window, refresh_rate));
@@ -993,10 +999,16 @@ impl X11Client {
             }
             Event::PropertyNotify(event) => {
                 let window = self.get_window(event.window)?;
-                window
+                if let Ok(wm_state_changed) = window
                     .property_notify(event)
                     .context("X11: Failed to handle property notify")
-                    .log_err();
+                    .log_err()
+                    .ok_or(())
+                {
+                    if wm_state_changed {
+                        self.0.borrow_mut().update_refresh_loop(event.window);
+                    }
+                }
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
@@ -1797,6 +1809,7 @@ impl X11ClientState {
             return;
         };
         let is_visible = window_ref.is_mapped
+            && !window_ref.window.is_hidden()
             && !matches!(window_ref.last_visibility, Visibility::FULLY_OBSCURED);
         match (is_visible, window_ref.refresh_state.take()) {
             (false, refresh_state @ Some(RefreshState::Hidden { .. }))
@@ -1913,7 +1926,7 @@ impl X11ClientState {
                             } else {
                                 window_ref.idle_ticks = window_ref.idle_ticks.saturating_add(1);
                                 // Drop the 60-144Hz periodic timer once idle; X11/task wakeups restart it immediately.
-                                if window_ref.idle_ticks >= 4
+                                if window_ref.idle_ticks >= 2
                                     && matches!(
                                         window_ref.refresh_state,
                                         Some(RefreshState::PeriodicRefresh { .. })

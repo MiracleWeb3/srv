@@ -226,7 +226,8 @@ impl BrowserWindow {
                     let svg_r = svg_renderer.clone();
                     let decoded = rt_dec
                         .spawn_blocking(move || {
-                            Image::from_bytes(ImageFormat::Jpeg, jpeg).to_image_data(svg_r)
+                            Image::from_bytes(ImageFormat::Jpeg, jpeg)
+                                .to_image_data_capped(svg_r, 2048)
                         })
                         .await;
                     if let Ok(Ok(render_img)) = decoded {

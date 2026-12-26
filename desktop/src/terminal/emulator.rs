@@ -1705,14 +1705,22 @@ pub fn normalize_ru_char(ch: char) -> Option<char> {
     }
 }
 
-/// Normalizes a GPUI key/key_char pair into a canonical ASCII shortcut char (supporting EN + RU layouts).
+fn normalize_alt_symbol(ch: char) -> Option<char> {
+    match ch {
+        'µ' | 'μ' => Some('m'),
+        '®' => Some('r'),
+        _ => None,
+    }
+}
+
+/// Normalizes a GPUI key/key_char pair into a canonical ASCII shortcut char (supporting EN, RU, and macOS Option symbols).
 pub fn normalize_hotkey(key: &str, key_char: Option<&str>) -> Option<char> {
     let mut k_chars = key.chars();
     if let (Some(c), None) = (k_chars.next(), k_chars.next()) {
         if c.is_ascii_graphic() {
             return Some(c.to_ascii_lowercase());
         }
-        if let Some(mapped) = normalize_ru_char(c) {
+        if let Some(mapped) = normalize_ru_char(c).or_else(|| normalize_alt_symbol(c)) {
             return Some(mapped);
         }
     }
@@ -1722,7 +1730,7 @@ pub fn normalize_hotkey(key: &str, key_char: Option<&str>) -> Option<char> {
             if c.is_ascii_graphic() {
                 return Some(c.to_ascii_lowercase());
             }
-            if let Some(mapped) = normalize_ru_char(c) {
+            if let Some(mapped) = normalize_ru_char(c).or_else(|| normalize_alt_symbol(c)) {
                 return Some(mapped);
             }
         }

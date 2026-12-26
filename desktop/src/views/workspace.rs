@@ -1609,6 +1609,8 @@ pub struct Workspace {
     code_window: Option<WindowHandle<CodeWindow>>,
     code_window_focus: Option<FocusHandle>,
     code_window_opening: bool,
+    code_window_rev: u64,
+    settings_rev: u64,
     browser_window: Option<WindowHandle<BrowserWindow>>,
     browser_window_opening: bool,
     overlay_window: Option<WindowHandle<NotificationOverlay>>,
@@ -1667,6 +1669,8 @@ pub struct Workspace {
     completion_streak: u8,
     last_completion_at: Option<std::time::Instant>,
     motion_ticking: bool,
+    motion_ticker_gen: u64,
+    motion_ticker_interval_ms: u64,
     last_motion_tick: std::time::Instant,
     music_player: crate::music::engine::MusicPlayer,
     music_deck_open: bool,
@@ -1674,7 +1678,9 @@ pub struct Workspace {
     music_search_input: Entity<TextInput>,
     music_cover_url: Option<String>,
     music_cover_image: Option<Arc<gpui::RenderImage>>,
-    last_music_viz_frame: std::time::Instant,
+    music_thumb_cache: HashMap<String, Arc<gpui::RenderImage>>,
+    music_thumb_order: std::collections::VecDeque<String>,
+    music_thumb_inflight: HashSet<String>,
     _appearance_sub: Subscription,
     _activation_sub: Subscription,
     _focus_lost_sub: Subscription,
@@ -1968,9 +1974,13 @@ impl Workspace {
         let (music_ui_tx, mut music_ui_rx) = mpsc::unbounded_channel::<crate::music::engine::MusicUpdate>();
         let music_player = crate::music::engine::MusicPlayer::new(rt.clone(), music_ui_tx);
         let ws_music_submit = cx.entity().downgrade();
+        let ws_music_change = cx.entity().downgrade();
         let ws_music_esc = cx.entity().downgrade();
         let music_search_input = cx.new(|cx| {
-            TextInput::new("Paste YouTube / Spotify / SoundCloud URL or search…", cx)
+            TextInput::new("Search YT Music or paste URL…", cx)
+                .on_change(move |_, _, cx| {
+                    let _ = ws_music_change.update(cx, |_, cx| cx.notify());
+                })
                 .on_submit(move |val, w, cx| {
                     let _ = ws_music_submit.update(cx, |ws, cx| {
                         ws.handle_music_action(MusicAction::SubmitQuery(val), w, cx);
@@ -2074,6 +2084,8 @@ impl Workspace {
             code_window: None,
             code_window_focus: None,
             code_window_opening: false,
+            code_window_rev: 0,
+            settings_rev: 0,
             browser_window: None,
             browser_window_opening: false,
             overlay_window: None,
@@ -2131,6 +2143,8 @@ impl Workspace {
             completion_streak: 0,
             last_completion_at: None,
             motion_ticking: false,
+            motion_ticker_gen: 0,
+            motion_ticker_interval_ms: 0,
             last_motion_tick: std::time::Instant::now(),
             music_player,
             music_deck_open: false,
@@ -2138,7 +2152,9 @@ impl Workspace {
             music_search_input,
             music_cover_url: None,
             music_cover_image: None,
-            last_music_viz_frame: std::time::Instant::now(),
+            music_thumb_cache: HashMap::new(),
+            music_thumb_order: std::collections::VecDeque::new(),
+            music_thumb_inflight: HashSet::new(),
             _appearance_sub,
             _activation_sub,
             _focus_lost_sub,
@@ -2149,8 +2165,9 @@ impl Workspace {
                 let alive = this.update(cx, |ws, cx| {
                     ws.music_player.apply_update(upd);
                     ws.sync_active_music_cover(cx);
+                    ws.sync_music_thumbnails(cx);
                     if ws.music_player.is_actively_playing() {
-                        ws.ensure_workspace_motion_ticker(cx);
+                        ws.ensure_workspace_motion_ticker_paced(ws.music_deck_open, cx);
                     }
                     cx.notify();
                 });
@@ -3609,6 +3626,7 @@ impl Workspace {
 
     fn persist_layout(&mut self) {
         self.settings.clamp();
+        self.settings_rev = self.settings_rev.wrapping_add(1);
         let _ = settings::save_atomic(&self.settings_path, &self.settings);
     }
 
@@ -5928,22 +5946,85 @@ impl Workspace {
         ram_h.push(ram_pct);
     }
 
-    /// Unified self-terminating vsync-paced workspace motion driver (Chameleon Oklab cross-fade,
-    /// springs, Dynamic Island, titlebar wash, split equalize morph, closing context menu).
-    /// Runs at 8ms cadence so 60Hz/120Hz compositors never miss a vsync, and exits to 0% CPU once settled.
-    fn ensure_workspace_motion_ticker(&mut self, cx: &mut Context<Self>) {
-        if self.motion_ticking {
-            return;
+    /// Returns `true` only when at least one on-screen activity indicator (sidebar session rows,
+    /// Mission Control cards, or active split pane header/border-beam) actually displays live
+    /// terminal `activity_energy > 0.04`. Hidden tabs never wake the ticker when the sidebar and
+    /// Mission Control are closed.
+    fn has_visible_activity_energy(&self, cx: &App) -> bool {
+        if self.settings.reduced_motion || theme::reduced_motion() {
+            return false;
         }
+        let sidebar_visible = self.sidebar_open
+            && !matches!(self.view_mode, ViewMode::Arcade | ViewMode::Settings);
+        if sidebar_visible || self.mission_control_open {
+            return self.groups.iter().any(|g| {
+                g.tabs.iter().any(|t| {
+                    t.terminal_pane()
+                        .is_some_and(|p| p.read(cx).activity_energy() > 0.04)
+                })
+            });
+        }
+        if self.view_mode != ViewMode::Terminal {
+            return false;
+        }
+        // Without sidebar or Mission Control, only visible panes inside an active split render
+        // activity bars / border beams.
+        let code_slot = self.group_slot(GroupRole::Code);
+        for (slot, g) in self.groups.iter().enumerate() {
+            if self.code_window.is_some() && slot == code_slot {
+                continue;
+            }
+            if let Some((_, indices, _)) = g.active_split() {
+                for idx in indices {
+                    if g.tabs.get(idx).and_then(|t| t.terminal_pane()).is_some_and(|p| {
+                        let r = p.read(cx);
+                        !r.exited && r.activity_energy() > 0.04
+                    }) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Unified self-terminating adaptively-paced workspace motion driver (Chameleon Oklab
+    /// cross-fade, springs, Dynamic Island, split equalize morph, closing context menu, music
+    /// visualizer, and throttled activity indicators).
+    /// Runs at 16ms (60Hz) for short springs (~250ms), 55ms (~18Hz) for titlebar music capsule,
+    /// 125ms (8Hz) for activity-only bars, 500ms (2Hz) for Eco music timecode, and exits to
+    /// 0 timers / 0% CPU once settled.
+    fn ensure_workspace_motion_ticker(&mut self, cx: &mut Context<Self>) {
+        self.ensure_workspace_motion_ticker_paced(true, cx);
+    }
+
+    fn ensure_workspace_motion_ticker_paced(&mut self, fast: bool, cx: &mut Context<Self>) {
+        let initial_ms: u64 = if fast { 16 } else { 125 };
+        if self.motion_ticking {
+            if fast && self.motion_ticker_interval_ms > 16 {
+                // Preempt a slow 55/125/500ms sleep immediately when a fast spring starts.
+                self.motion_ticker_gen = self.motion_ticker_gen.wrapping_add(1);
+            } else {
+                return;
+            }
+        } else {
+            self.motion_ticker_gen = self.motion_ticker_gen.wrapping_add(1);
+        }
+        let my_gen = self.motion_ticker_gen;
         self.motion_ticking = true;
+        self.motion_ticker_interval_ms = initial_ms;
         self.last_motion_tick = std::time::Instant::now();
         cx.spawn(async move |this, cx| {
+            let mut next_sleep_ms = initial_ms;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(8))
+                    .timer(Duration::from_millis(next_sleep_ms))
                     .await;
-                let keep_going = this
+                let next_ms: Option<u64> = this
                     .update(cx, |ws, cx| {
+                        if ws.motion_ticker_gen != my_gen {
+                            return None;
+                        }
                         let dt = ws.last_motion_tick.elapsed().as_secs_f32().clamp(0.001, 0.05);
                         ws.last_motion_tick = std::time::Instant::now();
                         let instant = ws.settings.reduced_motion || theme::reduced_motion();
@@ -5967,21 +6048,22 @@ impl Workspace {
                             }
                             ws.context_menu.prune_closing();
                             ws.motion_ticking = false;
+                            ws.motion_ticker_interval_ms = 0;
                             cx.notify();
-                            return false;
+                            return None;
                         }
 
-                        let mut active = false;
+                        let mut fast_active = false;
                         let ambient_still = theme::tick_ambient_chrome();
-                        active |= ambient_still;
-                        active |= ws.sidebar_spring.step(dt);
-                        active |= ws.composer_spring.step(dt);
-                        active |= ws.chameleon_wash.step(dt);
-                        active |= ws.island_spring.step(dt);
-                        active |= ws.modal_depth_spring.step(dt);
-                        active |= ws.mission_control_spring.step(dt);
-                        active |= ws.quick_look_spring.step(dt);
-                        active |= ws.tab_pill_spring.step(dt);
+                        fast_active |= ambient_still;
+                        fast_active |= ws.sidebar_spring.step(dt);
+                        fast_active |= ws.composer_spring.step(dt);
+                        fast_active |= ws.chameleon_wash.step(dt);
+                        fast_active |= ws.island_spring.step(dt);
+                        fast_active |= ws.modal_depth_spring.step(dt);
+                        fast_active |= ws.mission_control_spring.step(dt);
+                        fast_active |= ws.quick_look_spring.step(dt);
+                        fast_active |= ws.tab_pill_spring.step(dt);
 
                         if let Some((slot, sid, ref starts, ref mut sp)) = ws.split_ratio_anim {
                             let still = sp.step(dt);
@@ -5993,7 +6075,7 @@ impl Workspace {
                                 }
                             }
                             if still {
-                                active = true;
+                                fast_active = true;
                             } else {
                                 ws.split_ratio_anim = None;
                             }
@@ -6001,69 +6083,51 @@ impl Workspace {
 
                         ws.context_menu.prune_closing();
                         if ws.context_menu.is_closing() {
-                            active = true;
-                        }
-
-                        if ws.groups.iter().any(|g| {
-                            g.tabs.iter().any(|t| {
-                                t.terminal_pane()
-                                    .is_some_and(|p| p.read(cx).activity_energy() > 0.04)
-                            })
-                        }) {
-                            active = true;
+                            fast_active = true;
                         }
 
                         ws.pane_sheen_pulses
                             .retain(|_, (at, _)| at.elapsed().as_secs_f32() < 0.56);
                         if !ws.pane_sheen_pulses.is_empty() {
-                            active = true;
+                            fast_active = true;
                         }
 
-                        // Adaptive GPU audio visualizer cadence:
-                        // - 0 FPS (0% CPU) when stopped/paused or in Eco mode
-                        // - ~60Hz when Floating Deck is open, ~18Hz for compact titlebar capsule
+                        let activity_visible = ws.has_visible_activity_energy(cx);
                         let music_playing =
                             ws.music_player.playback == crate::music::PlaybackState::Playing;
-                        let music_viz_active = music_playing
-                            && ws.music_player.viz_mode != crate::music::VizMode::Eco;
-                        let mut skip_notify = false;
-                        if music_viz_active {
-                            let min_interval_ms = if ws.music_deck_open { 16 } else { 55 };
-                            if ws.last_music_viz_frame.elapsed().as_millis() >= min_interval_ms {
-                                ws.last_music_viz_frame = std::time::Instant::now();
-                            } else if !active {
-                                skip_notify = true;
-                            }
-                            active = true;
-                        } else if music_playing && ws.music_deck_open {
-                            // Even in Eco mode, refresh timecode progress once per 500ms while open.
-                            if ws.last_music_viz_frame.elapsed().as_millis() >= 500 {
-                                ws.last_music_viz_frame = std::time::Instant::now();
-                            } else if !active {
-                                skip_notify = true;
-                            }
-                            active = true;
+                        let music_viz_eco = ws.music_player.viz_mode == crate::music::VizMode::Eco;
+
+                        let next = compute_workspace_motion_interval_ms(
+                            fast_active,
+                            activity_visible,
+                            music_playing,
+                            music_viz_eco,
+                            ws.music_deck_open,
+                        );
+
+                        if ambient_still
+                            && (ws.settings_window.is_some()
+                                || ws.code_window.is_some()
+                                || ws.browser_window.is_some())
+                        {
+                            cx.refresh_windows();
+                        } else {
+                            cx.notify();
                         }
 
-                        if !skip_notify {
-                            if ambient_still
-                                && (ws.settings_window.is_some()
-                                    || ws.code_window.is_some()
-                                    || ws.browser_window.is_some())
-                            {
-                                cx.refresh_windows();
-                            } else {
-                                cx.notify();
-                            }
-                        }
-                        if !active {
+                        if let Some(ms) = next {
+                            ws.motion_ticker_interval_ms = ms;
+                            Some(ms)
+                        } else {
                             ws.motion_ticking = false;
+                            ws.motion_ticker_interval_ms = 0;
+                            None
                         }
-                        active
                     })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
+                    .unwrap_or(None);
+                match next_ms {
+                    Some(ms) => next_sleep_ms = ms,
+                    None => break,
                 }
             }
         })
@@ -6159,6 +6223,8 @@ impl Workspace {
     }
 
     fn save_and_apply_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_rev = self.settings_rev.wrapping_add(1);
+        self.code_window_rev = self.code_window_rev.wrapping_add(1);
         let prev_theme = theme::current_theme();
         let prev_scale = theme::ui_scale();
         let prev_reduced = theme::reduced_motion();
@@ -7401,8 +7467,9 @@ impl Workspace {
             if !ws.settings.reduced_motion
                 && !theme::reduced_motion()
                 && p.read(cx).activity_energy() > 0.04
+                && ws.has_visible_activity_energy(cx)
             {
-                ws.ensure_workspace_motion_ticker(cx);
+                ws.ensure_workspace_motion_ticker_paced(false, cx);
             }
         })
         .detach();
@@ -7416,11 +7483,21 @@ impl Workspace {
         let ws_alert = cx.entity().clone();
         let ws_input = cx.entity().clone();
         let ws_close_tab = cx.entity().clone();
+        let ws_bg_act = cx.entity().downgrade();
         let pane_for_ctx = pane.clone();
         let pane_for_zoom = pane.clone();
         let pane_for_link = pane.clone();
         let pane_for_alert = pane.clone();
         pane.update(cx, |p, _| {
+            p.set_on_bg_activity(move |cx| {
+                if let Some(ws_ent) = ws_bg_act.upgrade() {
+                    ws_ent.update(cx, |ws, cx| {
+                        if ws.has_visible_activity_energy(cx) {
+                            ws.ensure_workspace_motion_ticker_paced(false, cx);
+                        }
+                    });
+                }
+            });
             p.set_on_context_menu(move |pos, link_hit, w, cx| {
                 let p_c = pane_for_ctx.clone();
                 let ws_c = ws_ctx.clone();
@@ -12723,6 +12800,7 @@ impl Workspace {
                     self.transfers_open = false;
                     self.music_search_input.read(cx).focus_handle.focus(window);
                     self.sync_active_music_cover(cx);
+                    self.sync_music_thumbnails(cx);
                     if self.music_player.is_actively_playing() {
                         self.ensure_workspace_motion_ticker(cx);
                     }
@@ -12775,6 +12853,25 @@ impl Workspace {
             MusicAction::ToggleShuffle => {
                 self.music_player.toggle_shuffle();
             }
+            MusicAction::ToggleAutoplay => {
+                self.music_player.toggle_autoplay();
+            }
+            MusicAction::RefreshAutoplay => {
+                self.music_player.refresh_autoplay(true);
+            }
+            MusicAction::ToggleLikeCurrent => {
+                self.music_player.toggle_like_current();
+            }
+            MusicAction::ToggleLikeTrack(track) => {
+                self.music_player.toggle_like_track(track);
+            }
+            MusicAction::SetDeckTab(tab) => {
+                self.music_player.set_deck_tab(tab);
+                self.sync_music_thumbnails(cx);
+            }
+            MusicAction::ToggleDeckLayout => {
+                self.music_player.toggle_deck_layout();
+            }
             MusicAction::CycleCookiesBrowser => {
                 self.music_player.cycle_cookies_browser();
             }
@@ -12783,9 +12880,9 @@ impl Workspace {
                 self.music_search_input.update(cx, |inp, cx| inp.clear(cx));
             }
             MusicAction::PlaySearchResult(track) => {
-                self.music_player.search_results.clear();
                 self.music_player.enqueue_track(track, true);
                 self.sync_active_music_cover(cx);
+                self.sync_music_thumbnails(cx);
                 self.ensure_workspace_motion_ticker(cx);
             }
             MusicAction::QueueSearchResult(track) => {
@@ -12842,7 +12939,7 @@ impl Workspace {
             let decoded = match crate::music::stream::fetch_cover_art_bytes(&url_bg).await {
                 Ok((fmt, bytes)) => tokio::task::spawn_blocking(move || {
                     let render_img = gpui::Image::from_bytes(fmt, bytes)
-                        .to_image_data(svg_renderer)
+                        .to_image_data_capped(svg_renderer, 512)
                         .ok()?;
                     let sz = render_img.size(0);
                     let accent = render_img.as_bytes(0).and_then(|bgra| {
@@ -12880,6 +12977,82 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Lazily fetches & caches 38×38 square album covers for visible rows across Search / Queue / Liked / Autoplay
+    /// (capped at 48 GPU textures with FIFO eviction via `cx.drop_image`, zero main-thread decoding).
+    fn sync_music_thumbnails(&mut self, cx: &mut Context<Self>) {
+        if !self.music_deck_open {
+            return;
+        }
+        const MAX_THUMBS: usize = 48;
+        let mut wanted: Vec<String> = Vec::new();
+        for tr in self
+            .music_player
+            .search_results
+            .iter()
+            .chain(self.music_player.queue.iter())
+            .chain(self.music_player.liked.iter())
+            .chain(self.music_player.autoplay_tracks.iter())
+        {
+            if let Some(url) = tr.cover_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                if !self.music_thumb_cache.contains_key(url)
+                    && !self.music_thumb_inflight.contains(url)
+                    && !wanted.iter().any(|w| w == url)
+                {
+                    wanted.push(url.to_string());
+                    if wanted.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let svg_renderer = cx.svg_renderer();
+        for url in wanted {
+            self.music_thumb_inflight.insert(url.clone());
+            let url_bg = url.clone();
+            let svg = svg_renderer.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel::<Option<Arc<gpui::RenderImage>>>();
+            self.rt.spawn(async move {
+                let decoded = match crate::music::stream::fetch_cover_art_bytes(&url_bg).await {
+                    Ok((fmt, bytes)) => tokio::task::spawn_blocking(move || {
+                        gpui::Image::from_bytes(fmt, bytes)
+                            .to_image_data_capped(svg, 192)
+                            .ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten(),
+                    Err(_) => None,
+                };
+                let _ = tx.send(decoded);
+            });
+            cx.spawn(async move |this, cx| {
+                let res = rx.await.ok().flatten();
+                let _ = this.update(cx, |ws, cx| {
+                    ws.music_thumb_inflight.remove(&url);
+                    if let Some(img_arc) = res {
+                        while ws.music_thumb_order.len() >= MAX_THUMBS {
+                            if let Some(oldest) = ws.music_thumb_order.pop_front() {
+                                if let Some(evicted) = ws.music_thumb_cache.remove(&oldest) {
+                                    cx.defer(move |cx| cx.drop_image(evicted, None));
+                                }
+                            }
+                        }
+                        if let Some(prev) = ws.music_thumb_cache.insert(url.clone(), img_arc) {
+                            cx.defer(move |cx| cx.drop_image(prev, None));
+                        } else {
+                            ws.music_thumb_order.push_back(url);
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn has_blocking_overlay(&self, window: &Window) -> bool {
@@ -13173,6 +13346,20 @@ impl Workspace {
             }
         }
         let modal_open = self.has_blocking_overlay(window);
+        // Capture Alt+M (EN, RU ь/Ь, macOS Option+M µ) before focused panes/inputs so the Music Deck
+        // toggles reliably from Terminal, Editor, Sidebar, Arcade, or its own search field.
+        if mods.alt
+            && !mods.control
+            && !mods.platform
+            && !mods.shift
+            && crate::terminal::emulator::normalize_hotkey(&ks.key, ks.key_char.as_deref())
+                == Some('m')
+            && (!modal_open || (self.music_deck_open && !self.confirm_modal_in_window(window)))
+        {
+            cx.stop_propagation();
+            self.handle_music_action(MusicAction::ToggleDeck, window, cx);
+            return;
+        }
         if !modal_open {
             if let Some(tab_cmd) = crate::terminal::emulator::match_tab_hotkey(
                 &ks.key,
@@ -13568,9 +13755,8 @@ impl Workspace {
         Some(ui::maybe_animate(
             pill,
             "tb-xfer-live-pulse",
-            Animation::new(Duration::from_millis(950))
-                .repeat()
-                .with_easing(gpui::pulsating_between(0.7, 1.0)),
+            Animation::new(Duration::from_millis(1800))
+                .with_easing(motion::finite_pulse(2.0, 0.70, 1.0, 1.0)),
             |p, d| p.opacity(d),
         ))
     }
@@ -18374,9 +18560,8 @@ impl Workspace {
                         if any_running_xfer && !self.settings.reduced_motion && !theme::reduced_motion() {
                             el.child(pill.with_animation(
                                 "xfer-live-pulse",
-                                Animation::new(Duration::from_millis(950))
-                                    .repeat()
-                                    .with_easing(gpui::pulsating_between(0.65, 1.0)),
+                                Animation::new(Duration::from_millis(1800))
+                                    .with_easing(motion::finite_pulse(2.0, 0.65, 1.0, 1.0)),
                                 |p, d| p.opacity(d),
                             ))
                         } else {
@@ -19842,9 +20027,8 @@ impl Workspace {
                         .text_color(theme::waiting())
                         .child("WAIT"),
                     SharedString::from(format!("island-wait-pulse-{sid}")),
-                    Animation::new(Duration::from_millis(1400))
-                        .repeat()
-                        .with_easing(gpui::pulsating_between(0.72, 1.0)),
+                    Animation::new(Duration::from_millis(1600))
+                        .with_easing(motion::finite_pulse(2.0, 0.72, 1.0, 1.0)),
                     |el, d| el.opacity(d),
                 );
                 div()
@@ -22622,10 +22806,15 @@ impl Render for Workspace {
         let pane_settings_el = render_pane_settings_popover(self, ws_entity.clone(), window, cx);
         let music_deck_el = if self.music_deck_open {
             let ws_m = ws_entity.downgrade();
+            let query_text = self.music_search_input.read(cx).value.clone();
+            let vp = window.viewport_size();
             Some(music_deck::render_music_deck_overlay(
                 &self.music_player,
                 &self.music_search_input,
+                &query_text,
                 self.music_cover_image.as_ref(),
+                &self.music_thumb_cache,
+                (f32::from(vp.width), f32::from(vp.height)),
                 self.music_deck_anim_seq,
                 self.settings.reduced_motion || theme::reduced_motion(),
                 move |act, w, cx| {
@@ -23563,6 +23752,203 @@ fn render_pane_settings_popover(
     )
 }
 
+impl Workspace {
+    /// Zero-allocation structural fingerprint of all Workspace state visible inside `CodeWindow`.
+    /// Prevents `CodeWindow` from repainting at 60 FPS on main-window terminal/motion/music ticks.
+    pub(crate) fn code_window_digest(&self, win_handle: AnyWindowHandle, cx: &App) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.code_window_rev.hash(&mut h);
+        let code_slot = self.group_slot(GroupRole::Code);
+        code_slot.hash(&mut h);
+        self.tab_anim_seqs[code_slot].hash(&mut h);
+        let group = &self.groups[code_slot];
+        group.active_idx.hash(&mut h);
+        group.tabs.len().hash(&mut h);
+        for (idx, tab) in group.tabs.iter().enumerate() {
+            tab.id.hash(&mut h);
+            tab.server_host.hash(&mut h);
+            let is_active = group.active_idx == Some(idx);
+            match &tab.kind {
+                TabKind::Editor {
+                    path,
+                    pane,
+                    tab_flags,
+                } => {
+                    0u8.hash(&mut h);
+                    path.hash(&mut h);
+                    tab_flags.load(Ordering::Relaxed).hash(&mut h);
+                    if is_active {
+                        let ed = pane.read(cx);
+                        ed.dirty.hash(&mut h);
+                        ed.saving.hash(&mut h);
+                        ed.live_ws.hash(&mut h);
+                        ed.follow_edits.hash(&mut h);
+                        ed.external_conflict.hash(&mut h);
+                        ed.binary.hash(&mut h);
+                        ed.truncated.hash(&mut h);
+                        ed.added_count.hash(&mut h);
+                        ed.modified_count.hash(&mut h);
+                        ed.deleted_count.hash(&mut h);
+                        ed.cursor_line.hash(&mut h);
+                        ed.cursor_col.hash(&mut h);
+                        ed.last_agent_note.hash(&mut h);
+                    }
+                }
+                TabKind::Terminal {
+                    session_id,
+                    fallback_title,
+                    ..
+                } => {
+                    1u8.hash(&mut h);
+                    session_id.hash(&mut h);
+                    if let Some(s) = self
+                        .sessions_by_server
+                        .get(&tab.server_host)
+                        .and_then(|list| list.iter().find(|s| s.id == *session_id))
+                    {
+                        s.name.hash(&mut h);
+                        s.dir.hash(&mut h);
+                        s.agent.hash(&mut h);
+                    } else {
+                        fallback_title.hash(&mut h);
+                    }
+                }
+            }
+        }
+        // Theme & editor settings reflected in CodeWindow chrome
+        std::mem::discriminant(&theme::current_theme()).hash(&mut h);
+        theme::ui_scale().to_bits().hash(&mut h);
+        std::mem::discriminant(&theme::adaptive_chrome_mode()).hash(&mut h);
+        theme::reduced_motion().hash(&mut h);
+        self.settings.follow_agent_code.hash(&mut h);
+        self.settings.ui_font_family.hash(&mut h);
+        self.settings.editor_font_family.hash(&mut h);
+        self.settings.editor_font_size.to_bits().hash(&mut h);
+        self.settings.editor_tab_size.hash(&mut h);
+        self.settings.reduced_motion.hash(&mut h);
+        std::mem::discriminant(&self.settings.notification_style()).hash(&mut h);
+
+        // Window-scoped overlays & menus targeting this CodeWindow
+        let show_cm = self.context_menu.open && self.context_menu_window == Some(win_handle);
+        show_cm.hash(&mut h);
+        if show_cm {
+            self.context_menu.anim_seq.hash(&mut h);
+            self.context_menu.items.len().hash(&mut h);
+        }
+        let show_ps = self
+            .pane_settings_popover
+            .as_ref()
+            .filter(|p| p.window == win_handle);
+        show_ps.is_some().hash(&mut h);
+        if let Some(ps) = show_ps {
+            ps.slot.hash(&mut h);
+            ps.tab_id.hash(&mut h);
+            ps.anim_seq.hash(&mut h);
+        }
+        let show_confirm =
+            self.confirm_modal.is_some() && self.confirm_modal_window == Some(win_handle);
+        show_confirm.hash(&mut h);
+        if show_confirm {
+            if let Some(ref m) = self.confirm_modal {
+                m.title.hash(&mut h);
+            }
+        }
+        let show_toasts = cx.active_window() == Some(win_handle);
+        show_toasts.hash(&mut h);
+        if show_toasts {
+            self.toasts.len().hash(&mut h);
+            for t in &self.toasts {
+                t.id.hash(&mut h);
+                t.exiting.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    /// Zero-allocation structural fingerprint of all Workspace state visible inside `SettingsWindow`.
+    /// Eliminates deep `DesktopSettings` compares & `available_agents` `Vec` clones on every
+    /// main-window terminal/motion/music `cx.notify()`.
+    pub(crate) fn settings_window_digest(&self, win_handle: AnyWindowHandle, cx: &App) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.settings_rev.hash(&mut h);
+        std::mem::discriminant(&self.settings_tab.normalized()).hash(&mut h);
+        std::mem::discriminant(&theme::current_theme()).hash(&mut h);
+        theme::ui_scale().to_bits().hash(&mut h);
+        std::mem::discriminant(&theme::adaptive_chrome_mode()).hash(&mut h);
+        theme::reduced_motion().hash(&mut h);
+
+        std::mem::discriminant(&self.update_status).hash(&mut h);
+        match &self.update_status {
+            UpdateStatus::Downloading {
+                bytes_done,
+                bytes_total,
+                ..
+            } => {
+                bytes_done.hash(&mut h);
+                bytes_total.hash(&mut h);
+            }
+            UpdateStatus::Verifying { version, .. } => version.hash(&mut h),
+            UpdateStatus::UpToDate { latest } => latest.hash(&mut h),
+            UpdateStatus::Applied { version, .. } => version.hash(&mut h),
+            UpdateStatus::ManualAction { version, .. } => version.hash(&mut h),
+            UpdateStatus::Error(e) => e.hash(&mut h),
+            _ => {}
+        }
+
+        let confirm_open =
+            self.confirm_modal.is_some() && self.confirm_modal_window == Some(win_handle);
+        confirm_open.hash(&mut h);
+        if confirm_open {
+            if let Some(ref m) = self.confirm_modal {
+                m.title.hash(&mut h);
+            }
+        }
+
+        self.active_server.hash(&mut h);
+        if let Some(cat) = self.catalog_by_server.get(&self.active_server) {
+            cat.agents.len().hash(&mut h);
+        }
+        if let Some(probed) = self.probed_agents.get(&self.active_server) {
+            probed.len().hash(&mut h);
+        }
+        self.voice_pack_catalog.len().hash(&mut h);
+        self.voice_packs_installed.len().hash(&mut h);
+        self.voice_pack_installing.hash(&mut h);
+        self.voice_registry_loading.hash(&mut h);
+        self.voice_pack_status.hash(&mut h);
+        self.settings_voice_search_input.read(cx).value.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// Pure cadence selector for the unified workspace motion ticker.
+/// Never returns `< 16ms` (no 125Hz storm), throttles activity-only indicators to 125ms (8Hz),
+/// titlebar music capsule to 55ms (~18Hz), Eco music timecode to 500ms (2Hz), and returns `None`
+/// (0 timers, 0% CPU) when settled.
+pub(crate) fn compute_workspace_motion_interval_ms(
+    has_fast_motion: bool,
+    has_visible_activity: bool,
+    music_playing: bool,
+    music_viz_eco: bool,
+    music_deck_open: bool,
+) -> Option<u64> {
+    if has_fast_motion {
+        return Some(16);
+    }
+    if music_playing && !music_viz_eco {
+        return Some(if music_deck_open { 16 } else { 55 });
+    }
+    if has_visible_activity {
+        return Some(125);
+    }
+    if music_playing && music_deck_open {
+        return Some(500);
+    }
+    None
+}
+
 fn format_code_window_title(active_file: Option<&str>) -> String {
     match active_file.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => format!("SRV — {name}"),
@@ -23576,6 +23962,7 @@ pub struct CodeWindow {
     ws: Entity<Workspace>,
     focus_handle: FocusHandle,
     last_title: String,
+    last_ws_digest: u64,
     confirm_focus_touched: bool,
     _ws_sub: Subscription,
     _activation_sub: Subscription,
@@ -23589,7 +23976,17 @@ impl CodeWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _ws_sub = cx.observe(&ws, |_, _, cx| cx.notify());
+        let win_handle = window.window_handle();
+        let initial_digest = ws.read(cx).code_window_digest(win_handle, cx);
+        // Only repaint CodeWindow when Code-group / theme / window-scoped overlay state actually
+        // changes — completely isolated from main-window terminal/motion/music ticks.
+        let _ws_sub = cx.observe(&ws, move |cw, ws_ent, cx| {
+            let digest = ws_ent.read(cx).code_window_digest(win_handle, cx);
+            if digest != cw.last_ws_digest {
+                cw.last_ws_digest = digest;
+                cx.notify();
+            }
+        });
         let _activation_sub = cx.observe_window_activation(window, |_, window, cx| {
             window.set_background_appearance(theme::preferred_window_background());
             cx.notify();
@@ -23617,6 +24014,7 @@ impl CodeWindow {
             ws,
             focus_handle,
             last_title: initial_title,
+            last_ws_digest: initial_digest,
             confirm_focus_touched: false,
             _ws_sub,
             _activation_sub,
@@ -25989,6 +26387,22 @@ mod tests {
             Some(WorkbenchHotkey::ToggleComposer)
         );
         assert_eq!(
+            match_workbench_hotkey("m", Some("m"), false, true, false, false),
+            Some(WorkbenchHotkey::ToggleMusic)
+        );
+        assert_eq!(
+            match_workbench_hotkey("ь", Some("ь"), false, true, false, false),
+            Some(WorkbenchHotkey::ToggleMusic)
+        );
+        assert_eq!(
+            match_workbench_hotkey("Ь", Some("Ь"), false, true, false, false),
+            Some(WorkbenchHotkey::ToggleMusic)
+        );
+        assert_eq!(
+            match_workbench_hotkey("µ", Some("µ"), false, true, false, false),
+            Some(WorkbenchHotkey::ToggleMusic)
+        );
+        assert_eq!(
             match_workbench_hotkey("b", None, true, false, true, false),
             Some(WorkbenchHotkey::ToggleSidebar)
         );
@@ -26703,5 +27117,206 @@ mod tests {
         assert!(!cd.island_hosts_update);
         assert!(cd.show_titlebar_update);
         assert!(!cd.show_statusbar_update);
+    }
+
+    #[test]
+    fn workspace_motion_interval_throttles_activity_and_never_uses_125hz() {
+        // Completely settled => 0 timers, 0% CPU.
+        assert_eq!(
+            compute_workspace_motion_interval_ms(false, false, false, false, false),
+            None
+        );
+        // Music playing in Eco mode with deck closed => 0 timers, 0% CPU.
+        assert_eq!(
+            compute_workspace_motion_interval_ms(false, false, true, true, false),
+            None
+        );
+        // Activity-only (no springs, no music) => 125ms (8 Hz), never 60/125 Hz.
+        assert_eq!(
+            compute_workspace_motion_interval_ms(false, true, false, false, false),
+            Some(125)
+        );
+        // Music playing in titlebar capsule (deck closed) => 55ms (~18 Hz).
+        assert_eq!(
+            compute_workspace_motion_interval_ms(false, false, true, false, false),
+            Some(55)
+        );
+        // Music playing in Floating Deck (non-Eco) => 16ms (60 Hz).
+        assert_eq!(
+            compute_workspace_motion_interval_ms(false, false, true, false, true),
+            Some(16)
+        );
+        // Music playing in Eco mode with deck open => 500ms (2 Hz timecode).
+        assert_eq!(
+            compute_workspace_motion_interval_ms(false, false, true, true, true),
+            Some(500)
+        );
+        // Fast spring always runs at 16ms (60 Hz) and never below 16ms (no 8ms/125Hz storm).
+        for has_act in [false, true] {
+            for music in [false, true] {
+                for eco in [false, true] {
+                    for deck in [false, true] {
+                        let iv = compute_workspace_motion_interval_ms(
+                            true, has_act, music, eco, deck,
+                        );
+                        assert_eq!(iv, Some(16));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_gpu_idle_and_i915_safety_source_guards() {
+        fn prod_code_only(raw: &str) -> String {
+            let norm = raw.replace("\r\n", "\n");
+            let head = norm
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(&norm);
+            head.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        // 1. No infinite 60 FPS `.repeat()` GPUI animations anywhere in non-test view code.
+        let view_sources: &[(&str, &str)] = &[
+            ("workspace.rs", include_str!("workspace.rs")),
+            ("sidebar.rs", include_str!("sidebar.rs")),
+            ("editor_pane.rs", include_str!("editor_pane.rs")),
+            ("terminal_pane.rs", include_str!("terminal_pane.rs")),
+            ("notification_overlay.rs", include_str!("notification_overlay.rs")),
+        ];
+        for &(name, raw) in view_sources {
+            let prod = prod_code_only(raw);
+            assert!(
+                !prod.contains(".repeat()"),
+                "{name} must not contain infinite GPUI Animation::repeat() calls that prevent RefreshState::Idle"
+            );
+        }
+
+        // 2. No 8ms (125Hz) motion timer anywhere in workspace.rs or terminal_pane.rs.
+        let ws_prod = prod_code_only(include_str!("workspace.rs"));
+        let tp_prod = prod_code_only(include_str!("terminal_pane.rs"));
+        assert!(
+            !ws_prod.contains("from_millis(8)"),
+            "workspace.rs must not run an 8ms (125Hz) timer loop"
+        );
+        assert!(
+            !tp_prod.contains("from_millis(8)"),
+            "terminal_pane.rs must not run an 8ms (125Hz) timer loop"
+        );
+
+        // 3. Hidden TerminalPane never calls ensure_motion_ticker or cx.notify on PTY bursts.
+        assert!(
+            tp_prod.contains("!self.visible.load(Ordering::Relaxed)"),
+            "TerminalPane::ensure_motion_ticker must guard against hidden panes"
+        );
+        assert!(
+            !tp_prod.contains("pane.activity.step("),
+            "ActivityMeter must decay functionally by Instant with zero 60Hz ticker steps"
+        );
+
+        // 4. Secondary windows isolate from main-window ticks via structural digests.
+        assert!(
+            !ws_prod.contains("cx.observe(&ws, |_, _, cx| cx.notify())"),
+            "CodeWindow must not unconditionally repaint on every Workspace notify"
+        );
+        assert!(
+            ws_prod.contains("code_window_digest("),
+            "CodeWindow must gate repaints with code_window_digest"
+        );
+        let sv_prod = prod_code_only(include_str!("settings_view.rs"));
+        assert!(
+            sv_prod.contains("settings_window_digest("),
+            "SettingsWindow must gate repaints with zero-alloc settings_window_digest"
+        );
+
+        // 5. Hot-path terminal & statusbar renderers never break the main render pass with paint_path.
+        let motion_prod = prod_code_only(include_str!("../motion.rs"));
+        let elem_prod = prod_code_only(include_str!("../terminal/element.rs"));
+        assert!(
+            !motion_prod.contains("window.paint_path("),
+            "motion.rs sparklines/sheens must stay in single-pass paint_quad without paint_path"
+        );
+        assert!(
+            !elem_prod.contains("window.paint_path("),
+            "TerminalElement smear cursor must stay in single-pass paint_quad without paint_path"
+        );
+
+        // 6. All three GPUI squircle SDF shaders prevent pow(<=0, y) UB and use <=2 pow() calls.
+        let shaders: &[(&str, &str, &str)] = &[
+            (
+                "shaders.wgsl",
+                "fn quad_sdf_impl(",
+                include_str!("../../patches/gpui/src/platform/blade/shaders.wgsl"),
+            ),
+            (
+                "shaders.metal",
+                "float quad_sdf_impl(",
+                include_str!("../../patches/gpui/src/platform/mac/shaders.metal"),
+            ),
+            (
+                "shaders.hlsl",
+                "float quad_sdf_impl(",
+                include_str!("../../patches/gpui/src/platform/windows/shaders.hlsl"),
+            ),
+        ];
+        for &(name, needle, src) in shaders {
+            let norm = src.replace("\r\n", "\n");
+            let body_start = norm
+                .rfind(needle)
+                .unwrap_or_else(|| panic!("{name} missing {needle}"));
+            let rest = &norm[body_start..];
+            let body_end = rest
+                .find("\n}")
+                .map(|i| i + 2)
+                .unwrap_or(rest.len());
+            let body: String = rest[..body_end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                body.contains("corner_radius <= 0.0") && body.contains("1e-4"),
+                "{name} quad_sdf_impl must guard corner_radius <= 0.0 and clamp ratio >= 1e-4"
+            );
+            let pow_count = body.matches("pow(").count();
+            assert!(
+                pow_count <= 2,
+                "{name} quad_sdf_impl should use at most 2 safe pow() calls (found {pow_count})"
+            );
+        }
+
+        // 7. Blade Linux FIFO default + deferred atlas reaping + sub-tile deallocation.
+        let blade_renderer = include_str!("../../patches/gpui/src/platform/blade/blade_renderer.rs");
+        assert!(
+            blade_renderer.contains("gpu::DisplaySync::Block")
+                && blade_renderer.contains("SRV_DISPLAY_SYNC")
+                && blade_renderer.contains("self.atlas.reap_destroyed()"),
+            "BladeRenderer must default to DisplaySync::Block on Linux and reap retired atlas textures after wait_for_gpu"
+        );
+        let blade_atlas = include_str!("../../patches/gpui/src/platform/blade/blade_atlas.rs");
+        assert!(
+            blade_atlas.contains("allocator.deallocate(")
+                && blade_atlas.contains("retired_textures"),
+            "BladeAtlas::remove must deallocate sub-tiles and defer GPU texture destruction"
+        );
+
+        // 8. X11 selective per-window wakeup & _NET_WM_STATE_HIDDEN handling.
+        let x11_client = include_str!("../../patches/gpui/src/platform/linux/x11/client.rs");
+        assert!(
+            x11_client.contains("window_ref.window.needs_refresh()")
+                && x11_client.contains("!window_ref.window.is_hidden()"),
+            "X11Client must wake only dirty windows and stop refresh loops on _NET_WM_STATE_HIDDEN"
+        );
+
+        // 9. Image previews and music covers cap decoded dimensions.
+        let ed_prod = prod_code_only(include_str!("editor_pane.rs"));
+        assert!(
+            ed_prod.contains("to_image_data_capped(") && ws_prod.contains("to_image_data_capped("),
+            "EditorPane and Music covers must cap decoded image dimensions via to_image_data_capped"
+        );
     }
 }

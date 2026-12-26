@@ -349,8 +349,13 @@ pub fn spawn_download(
 
         let cli_ok = items.iter().any(|i| i.key == "cli" && i.verified.load(Ordering::Relaxed));
         let desk_ok = items.iter().any(|i| i.key == "desktop" && i.verified.load(Ordering::Relaxed));
-        if desk_ok && !primary.version.is_empty() {
-            let _ = fs::write(cfg.bin_dir.join(".srv-desktop-version"), format!("{}\n", primary.version));
+        if desk_ok {
+            let ver_file = cfg.bin_dir.join(".srv-desktop-version");
+            if !primary.version.is_empty() {
+                let _ = fs::write(&ver_file, format!("{}\n", primary.version));
+            } else {
+                let _ = fs::remove_file(&ver_file);
+            }
         }
 
         let mut s = dl.lock().unwrap();
@@ -567,7 +572,10 @@ fn race_manifests(cfg: &DownloadConfig) -> (Option<HostManifest>, Option<HostMan
             g = ng;
         }
         if g.len() == 1 {
-            let grace = Instant::now() + Duration::from_millis(850);
+            // If Fast Mirror beat GitHub, give GitHub up to 3.5s so a stale mirror can never
+            // cause `install.sh` / `srv-installer` to install an older release.
+            let wait_ms = if g[0].label == "GitHub" { 850 } else { 3500 };
+            let grace = Instant::now() + Duration::from_millis(wait_ms);
             while g.len() < 2 {
                 let now = Instant::now();
                 if now >= grace {

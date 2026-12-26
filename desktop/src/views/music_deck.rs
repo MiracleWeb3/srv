@@ -1,23 +1,27 @@
-//! Hardware-accelerated GPUI Audio Capsule & Floating Music Deck for SRV Desktop.
-//! - Zero-reflow single-batch `canvas` GPU spectrum (16 bars), oscilloscope wave, and eco mode
-//! - Interactive clickable 48-bar waveform seek scrubber + clickable volume slider
-//! - Universal YouTube / Spotify / SoundCloud / Radio / Local File input + instant search results
-//! - Works first-class in Dark themes AND Light themes, using a crisp 2px track-accent rim (never muddy wash)
+//! Hardware-accelerated GPUI Audio Capsule & Split/Compact Hi-Fi Music Deck for SRV Desktop.
+//! - Two-column Split Hi-Fi Studio Deck (724×476) + 1-click Compact Popover (424px, auto on narrow windows)
+//! - Clean 4-tab browser (`YT Music` · `Queue` · `♥ Liked` · `Radio`) with dedicated scroll — zero bottom clipping
+//! - Live YouTube Music Songs-only search + real 38×38 square album covers + ∞ Autoplay Radio + Preload Next
+//! - Single-batch GPUI `canvas` 16-bar spectrum overlay + integrated 28-bar clickable waveform scrubber
+//! - Works first-class in both Dark (`Anodized Obsidian`) and Daylight (`Swiss Ceramic`) themes
 
 use gpui::{
-    canvas, div, fill, img, point, prelude::*, px, rgb, size, Animation, AnimationExt, AnyElement,
-    App, Bounds, Entity, FontWeight, MouseButton, ObjectFit, Pixels, RenderImage, Rgba,
+    canvas, div, fill, img, point, prelude::*, px, rgb, rgba, size, Animation, AnimationExt,
+    AnyElement, App, Bounds, Entity, FontWeight, MouseButton, ObjectFit, Pixels, RenderImage, Rgba,
     SharedString, Window,
 };
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::icons;
 use crate::music::engine::MusicPlayer;
+use crate::music::resolver::classify_input_badge;
 use crate::music::{
-    format_timecode, LiveAudioTelemetry, PlaybackState, RepeatMode, Track, VizMode,
+    builtin_radio_presets, format_timecode, DeckLayout, DeckTab, LiveAudioTelemetry, PlaybackState,
+    Track, VizMode,
 };
 use crate::theme;
 use crate::views::text_input::TextInput;
@@ -38,6 +42,12 @@ pub enum MusicAction {
     CycleVizMode,
     CycleRepeat,
     ToggleShuffle,
+    ToggleAutoplay,
+    RefreshAutoplay,
+    ToggleLikeCurrent,
+    ToggleLikeTrack(Track),
+    SetDeckTab(DeckTab),
+    ToggleDeckLayout,
     CycleCookiesBrowser,
     SubmitQuery(String),
     PlaySearchResult(Track),
@@ -77,9 +87,16 @@ fn track_accent_ink(hex: u32) -> Rgba {
     }
 }
 
+fn play_button_icon_fg(btn_bg: Rgba) -> Rgba {
+    let lum = 0.2126 * btn_bg.r + 0.7152 * btn_bg.g + 0.0722 * btn_bg.b;
+    if lum > 0.38 {
+        rgb(0x0B0C10)
+    } else {
+        rgb(0xFFFFFF)
+    }
+}
+
 /// Compact Titlebar Audio Capsule (sits gracefully alongside Notify/Search pills without stealing layout).
-/// - Stopped & empty: quiet 28px circular music-note button (`Alt+M`)
-/// - Loaded/Playing: compact live capsule with 5 real-audio GPU spectrum bars, title, and inline Play/Pause
 pub fn render_titlebar_music_capsule(
     player: &MusicPlayer,
     deck_open: bool,
@@ -95,7 +112,6 @@ pub fn render_titlebar_music_capsule(
         .map(|t| track_accent_ink(t.effective_accent()))
         .unwrap_or_else(theme::accent_link);
 
-    // Compact quiet button when nothing is playing/loaded and deck is closed.
     if cur.is_none() && !is_loading {
         let act = on_action.clone();
         return div()
@@ -116,7 +132,10 @@ pub fn render_titlebar_music_capsule(
             })
             .hover(|s| s.bg(theme::bg_elevated()))
             .active(|s| s.opacity(0.76))
-            .tooltip(tooltip::tip("Music Player (YouTube · Spotify · SoundCloud · Radio)", Some("Alt+M")))
+            .tooltip(tooltip::tip(
+                "Music Player (YouTube Music · Spotify · SoundCloud · Radio)",
+                Some("Alt+M"),
+            ))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -176,7 +195,7 @@ pub fn render_titlebar_music_capsule(
             }
         },
     )
-    .w(theme::s(16.0))
+    .w(theme::s(15.0))
     .h(theme::s(12.0))
     .flex_shrink_0();
 
@@ -188,7 +207,7 @@ pub fn render_titlebar_music_capsule(
         .id("tb-music-capsule")
         .h(theme::s(28.0))
         .max_w(theme::s(226.0))
-        .pl(theme::s(9.0))
+        .pl(theme::s(6.0))
         .pr(theme::s(4.0))
         .rounded_full()
         .bg(if deck_open {
@@ -198,7 +217,7 @@ pub fn render_titlebar_music_capsule(
         })
         .border_1()
         .border_color(if is_playing || deck_open {
-            rgba_with_alpha(accent, 0.44)
+            rgba_with_alpha(accent, 0.48)
         } else {
             theme::border_subtle()
         })
@@ -208,7 +227,7 @@ pub fn render_titlebar_music_capsule(
         .items_center()
         .gap(theme::s(6.0))
         .tooltip(tooltip::tip(
-            format!("{title} [{badge}] · Click to open Music Deck"),
+            format!("{title} [{badge}] · Click to toggle Music Deck"),
             Some("Alt+M"),
         ))
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
@@ -220,7 +239,7 @@ pub fn render_titlebar_music_capsule(
                 div()
                     .w(theme::s(18.0))
                     .h(theme::s(18.0))
-                    .rounded(theme::s(4.0))
+                    .rounded(theme::s(4.5))
                     .overflow_hidden()
                     .flex_shrink_0()
                     .border_1()
@@ -287,15 +306,22 @@ pub fn render_titlebar_music_capsule(
 }
 
 /// Full Floating Music Deck overlay anchored cleanly top-right beneath the titlebar.
-/// Zero disruption to File Tree, Sidebar, Terminal Splits, Access, or Arcade.
+/// Renders as a 2-column Split Hi-Fi Studio Deck (`724×476`) or 1-click Compact Popover (`424px`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_music_deck_overlay(
     player: &MusicPlayer,
     search_input: &Entity<TextInput>,
+    query_text: &str,
     active_cover: Option<&Arc<RenderImage>>,
+    thumb_cache: &HashMap<String, Arc<RenderImage>>,
+    viewport_size: (f32, f32),
     anim_seq: u64,
     reduced_motion: bool,
     on_action: impl Fn(MusicAction, &mut Window, &mut App) + 'static + Clone,
 ) -> AnyElement {
+    let (vw, vh) = viewport_size;
+    let use_split = player.deck_layout == DeckLayout::Split && vw >= 820.0;
+
     let tel = player.telemetry();
     let cur = player.current_track();
     let is_playing = player.playback == PlaybackState::Playing;
@@ -303,6 +329,7 @@ pub fn render_music_deck_overlay(
     let accent = cur
         .map(|t| track_accent_ink(t.effective_accent()))
         .unwrap_or_else(theme::accent_link);
+    let is_cur_liked = cur.is_some_and(|t| player.is_liked(&t.id));
 
     let dur_secs = cur.and_then(|t| t.duration_secs).unwrap_or(0);
     let is_live = cur.is_some_and(|t| t.is_live);
@@ -313,49 +340,17 @@ pub fn render_music_deck_overlay(
         0.0
     };
 
-    let viz_canvas = render_visualizer_canvas(
-        tel,
-        player.viz_mode,
-        is_playing,
-        accent,
-        cur.map(|t| t.waveform.clone()).unwrap_or_default(),
-        progress,
-        is_live,
-        on_action.clone(),
-    );
-
-    let vol_bar = render_volume_slider(
-        player.meter.raw_volume(),
-        player.meter.is_muted(),
-        accent,
-        on_action.clone(),
-    );
-
-    let act_close = on_action.clone();
-    let act_viz = on_action.clone();
-    let act_duck = on_action.clone();
-    let act_shuffle = on_action.clone();
-    let act_prev = on_action.clone();
-    let act_play = on_action.clone();
-    let act_next = on_action.clone();
-    let act_repeat = on_action.clone();
-    let act_submit_btn = on_action.clone();
-    let act_clear = on_action.clone();
-    let act_presets = on_action.clone();
-    let act_cookies = on_action.clone();
-    let input_for_go = search_input.clone();
-
     let title_str = cur
         .map(|t| t.title.clone())
-        .unwrap_or_else(|| "SRV Audio Deck".into());
+        .unwrap_or_else(|| "SRV Studio Deck".into());
     let sub_str = if let Some(msg) = &player.status_msg {
         msg.clone()
     } else if let Some(t) = cur {
-        t.display_subtitle()
+        t.artist.clone()
     } else {
-        "Paste YouTube · Spotify · SoundCloud · Radio · Local path".into()
+        "Search YouTube Music or paste a URL".into()
     };
-    let source_badge = cur.map(|t| t.source.short_badge()).unwrap_or("RUST");
+    let source_badge = cur.map(|t| t.source.short_badge()).unwrap_or("YTM");
 
     let time_left = if is_live {
         "LIVE".to_string()
@@ -370,692 +365,380 @@ pub fn render_music_deck_overlay(
         "--:--".to_string()
     };
 
-    let card = div()
-        .id("music-deck-card")
-        .absolute()
-        .top(theme::s(46.0))
-        .right(theme::s(14.0))
-        .w(theme::s(392.0))
-        .max_h(theme::s(590.0))
-        .rounded(theme::s(14.0))
-        .bg(theme::bg_surface())
-        .border_1()
-        .border_color(theme::border_strong())
-        .shadow(ui::elevation_island())
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        // Signature 2px track-accent optical catchlight at very top (never washes dark chrome)
-        .child(
-            div()
-                .w_full()
-                .h(px(2.5))
-                .bg(rgba_with_alpha(accent, if is_playing { 0.92 } else { 0.45 })),
-        )
-        // Header: Track identity + Viz/Duck chips + Close
-        .child(
-            div()
-                .w_full()
-                .px(theme::s(14.0))
-                .pt(theme::s(11.0))
-                .pb(theme::s(9.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(theme::s(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(9.0))
-                        .child(
-                            div()
-                                .w(theme::s(36.0))
-                                .h(theme::s(36.0))
-                                .rounded(theme::s(8.0))
-                                .overflow_hidden()
-                                .flex_shrink_0()
-                                .bg(rgba_with_alpha(accent, 0.16))
-                                .border_1()
-                                .border_color(rgba_with_alpha(accent, 0.46))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(if let Some(cover) = active_cover {
-                                    img(cover.clone())
-                                        .size_full()
-                                        .object_fit(ObjectFit::Cover)
-                                        .into_any_element()
-                                } else {
-                                    icons::icon(
-                                        if is_live { icons::RADIO } else { icons::MUSIC_NOTE },
-                                        15.0,
-                                        accent,
-                                    )
-                                    .into_any_element()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(theme::s(6.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(theme::st(13.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::ink_bright())
-                                                .child(SharedString::from(title_str)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(theme::s(5.0))
-                                                .py(theme::s(1.0))
-                                                .rounded(theme::s(4.0))
-                                                .bg(rgba_with_alpha(accent, 0.16))
-                                                .font_family(theme::mono_font_family())
-                                                .text_size(theme::st(9.5))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(accent)
-                                                .child(source_badge),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(theme::st(11.0))
-                                        .text_color(if player.playback == PlaybackState::Error {
-                                            theme::danger()
-                                        } else {
-                                            theme::ink_muted()
-                                        })
-                                        .child(SharedString::from(sub_str)),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(4.0))
-                        .child(
-                            div()
-                                .id("md-viz-mode")
-                                .h(theme::s(22.0))
-                                .px(theme::s(7.0))
-                                .rounded(theme::s(6.0))
-                                .bg(theme::bg_elevated())
-                                .border_1()
-                                .border_color(theme::border_subtle())
-                                .hover(|s| s.border_color(theme::border_strong()))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .tooltip(tooltip::tip("Cycle visualizer: Spectrum / Wave / Eco (0% GPU)", None))
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.0))
-                                .text_color(theme::ink_secondary())
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    act_viz(MusicAction::CycleVizMode, w, cx);
-                                })
-                                .child(player.viz_mode.label()),
-                        )
-                        .child(
-                            div()
-                                .id("md-duck-toggle")
-                                .h(theme::s(22.0))
-                                .px(theme::s(7.0))
-                                .rounded(theme::s(6.0))
-                                .bg(if tel.ducking {
-                                    rgba_with_alpha(theme::waiting(), 0.22)
-                                } else if player.auto_duck {
-                                    rgba_with_alpha(theme::ready(), 0.14)
-                                } else {
-                                    theme::bg_elevated()
-                                })
-                                .border_1()
-                                .border_color(if tel.ducking {
-                                    theme::waiting()
-                                } else if player.auto_duck {
-                                    rgba_with_alpha(theme::ready(), 0.38)
-                                } else {
-                                    theme::border_subtle()
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .tooltip(tooltip::tip(
-                                    "Auto-Duck: smoothly lower music -12 dB when OpenPeon agent voice speaks",
-                                    None,
-                                ))
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.0))
-                                .text_color(if tel.ducking {
-                                    theme::waiting()
-                                } else if player.auto_duck {
-                                    theme::ready()
-                                } else {
-                                    theme::ink_muted()
-                                })
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    act_duck(MusicAction::ToggleAutoDuck, w, cx);
-                                })
-                                .child(if tel.ducking { "DUCKING" } else { "Duck" }),
-                        )
-                        .child(
-                            div()
-                                .id("md-close-btn")
-                                .w(theme::s(22.0))
-                                .h(theme::s(22.0))
-                                .rounded(theme::s(6.0))
-                                .hover(|s| s.bg(theme::bg_elevated()))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    act_close(MusicAction::CloseDeck, w, cx);
-                                })
-                                .child(icons::icon(icons::CLOSE, 12.0, theme::ink_muted())),
-                        ),
-                ),
-        )
-        // GPU Visualizer & Interactive Waveform Scrubber stage
-        .child(
-            div()
-                .mx(theme::s(12.0))
-                .p(theme::s(10.0))
-                .rounded(theme::s(10.0))
-                .bg(theme::bg_canvas())
-                .border_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .flex_col()
-                .gap(theme::s(6.0))
-                .child(viz_canvas)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(10.0))
-                        .text_color(theme::ink_muted())
-                        .child(SharedString::from(time_left))
-                        .child(SharedString::from(if is_loading {
-                            "Buffering stream…"
-                        } else if is_playing {
-                            "Pure Rust · Symphonia PCM"
-                        } else {
-                            "0.0% idle CPU"
-                        }))
-                        .child(SharedString::from(time_right)),
-                ),
-        )
-        // Transport + Volume row
-        .child(
-            div()
-                .w_full()
-                .px(theme::s(14.0))
-                .py(theme::s(10.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(theme::s(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(4.0))
-                        .child(transport_icon_btn(
-                            "md-shuffle",
-                            icons::SHUFFLE,
-                            13.0,
-                            player.shuffle,
-                            accent,
-                            "Shuffle queue",
-                            move |w, cx| act_shuffle(MusicAction::ToggleShuffle, w, cx),
-                        ))
-                        .child(transport_icon_btn(
-                            "md-prev",
-                            icons::SKIP_PREV,
-                            13.5,
-                            false,
-                            accent,
-                            "Previous track",
-                            move |w, cx| act_prev(MusicAction::Prev, w, cx),
-                        ))
-                        .child(
-                            div()
-                                .id("md-play-main")
-                                .w(theme::s(34.0))
-                                .h(theme::s(34.0))
-                                .rounded_full()
-                                .bg(accent)
-                                .hover(|s| s.opacity(0.9))
-                                .active(|s| s.opacity(0.78))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .tooltip(tooltip::tip(
-                                    if is_playing { "Pause" } else { "Play" },
-                                    None,
-                                ))
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    act_play(MusicAction::TogglePlayPause, w, cx);
-                                })
-                                .child(icons::icon(
-                                    if is_playing { icons::PAUSE } else { icons::PLAY },
-                                    14.0,
-                                    rgb(0x0B0C10),
-                                )),
-                        )
-                        .child(transport_icon_btn(
-                            "md-next",
-                            icons::SKIP_NEXT,
-                            13.5,
-                            false,
-                            accent,
-                            "Next track",
-                            move |w, cx| act_next(MusicAction::Next, w, cx),
-                        ))
-                        .child(transport_icon_btn(
-                            "md-repeat",
-                            icons::REPEAT,
-                            13.0,
-                            player.repeat != RepeatMode::Off,
-                            accent,
-                            match player.repeat {
-                                RepeatMode::Off => "Repeat: Off",
-                                RepeatMode::Queue => "Repeat: Queue",
-                                RepeatMode::One => "Repeat: Current track",
-                            },
-                            move |w, cx| act_repeat(MusicAction::CycleRepeat, w, cx),
-                        )),
-                )
-                .child(vol_bar),
-        )
-        // Universal Paste / Search bar (TextInput renders its own single focus ring — zero double border)
-        .child(
-            div()
-                .w_full()
-                .px(theme::s(12.0))
-                .pb(theme::s(8.0))
-                .flex()
-                .items_center()
-                .gap(theme::s(6.0))
-                .child(div().flex_1().min_w_0().child(search_input.clone()))
-                .child(
-                    div()
-                        .id("md-search-go")
-                        .h(theme::s(30.0))
-                        .px(theme::s(10.0))
-                        .rounded(theme::s(8.0))
-                        .bg(theme::bg_elevated())
-                        .border_1()
-                        .border_color(theme::border_strong())
-                        .hover(|s| s.border_color(accent))
-                        .active(|s| s.opacity(0.78))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .text_size(theme::st(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::ink_bright())
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            let val = input_for_go.read(cx).value.clone();
-                            act_submit_btn(MusicAction::SubmitQuery(val), w, cx);
-                        })
-                        .child(if player.search_loading { "…" } else { "Go" }),
-                ),
-        )
-        // Search error banner (if any)
-        .when_some(player.search_error.clone(), |el, err| {
-            el.child(
-                div()
-                    .mx(theme::s(12.0))
-                    .mb(theme::s(6.0))
-                    .px(theme::s(9.0))
-                    .py(theme::s(5.0))
-                    .rounded(theme::s(6.0))
-                    .bg(theme::danger_tint())
-                    .text_size(theme::st(11.0))
-                    .text_color(theme::danger())
-                    .child(SharedString::from(err)),
-            )
-        })
-        // Search results (when user typed a text query)
-        .when(!player.search_results.is_empty(), |el| {
-            let results = player.search_results.clone();
-            let act_r = on_action.clone();
-            el.child(
+    let scrubber = render_integrated_waveform_scrubber(
+        tel,
+        is_playing,
+        accent,
+        cur.map(|t| t.waveform.clone()).unwrap_or_default(),
+        progress,
+        is_live,
+        if use_split { 28 } else { 32 },
+        on_action.clone(),
+    );
+    let vol_bar = render_volume_slider(
+        player.meter.raw_volume(),
+        player.meter.is_muted(),
+        accent,
+        if use_split { 126.0 } else { 72.0 },
+        on_action.clone(),
+    );
+
+    let transport = render_transport_row(player, is_playing, accent, use_split, on_action.clone());
+    let right_browser = render_browser_panel(
+        player,
+        search_input,
+        query_text,
+        accent,
+        tel.ducking,
+        use_split,
+        thumb_cache,
+        on_action.clone(),
+    );
+
+    let card = if use_split {
+        let deck_h = (vh - 86.0).clamp(420.0, 478.0);
+        let deck_w = (vw - 36.0).clamp(640.0, 724.0);
+        let act_like = on_action.clone();
+        let left_bg = if theme::is_light_theme() {
+            theme::bg_elevated()
+        } else {
+            theme::bg_canvas()
+        };
+
+        // Left column: Clean square cover + live spectrum overlay + waveform scrubber + transport + volume
+        let big_cover_stage = render_split_cover_stage(
+            active_cover,
+            tel,
+            player.viz_mode,
+            is_playing,
+            is_live,
+            is_cur_liked,
+            accent,
+            move |w, cx| act_like(MusicAction::ToggleLikeCurrent, w, cx),
+        );
+
+        let left_col = div()
+            .w(theme::s(276.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(left_bg)
+            .border_r_1()
+            .border_color(theme::border_subtle())
+            .p(theme::s(15.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
                 div()
                     .w_full()
-                    .px(theme::s(12.0))
-                    .pb(theme::s(8.0))
                     .flex()
                     .flex_col()
-                    .gap(theme::s(3.0))
+                    .gap(theme::s(10.0))
+                    .child(big_cover_stage)
                     .child(
                         div()
-                            .px(theme::s(4.0))
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(9.5))
-                            .text_color(theme::ink_muted())
-                            .child("SEARCH RESULTS · CLICK TO PLAY"),
-                    )
-                    .children(results.into_iter().enumerate().map(move |(ri, tr)| {
-                        let t_play = tr.clone();
-                        let t_q = tr.clone();
-                        let a1 = act_r.clone();
-                        let a2 = act_r.clone();
-                        let dur = tr
-                            .duration_secs
-                            .map(format_timecode)
-                            .unwrap_or_else(|| "LIVE".into());
-                        div()
-                            .id(SharedString::from(format!("md-sr-{ri}")))
                             .w_full()
-                            .px(theme::s(8.0))
-                            .py(theme::s(5.0))
-                            .rounded(theme::s(7.0))
-                            .bg(theme::bg_canvas())
-                            .hover(|s| s.bg(theme::bg_elevated()))
-                            .cursor_pointer()
                             .flex()
-                            .items_center()
-                            .gap(theme::s(7.0))
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cx.stop_propagation();
-                                a1(MusicAction::PlaySearchResult(t_play.clone()), w, cx);
-                            })
-                            .child(icons::icon(icons::PLAY, 10.5, accent))
+                            .flex_col()
+                            .gap(theme::s(2.0))
                             .child(
                                 div()
-                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(theme::st(14.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::ink_bright())
+                                    .child(SharedString::from(title_str)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
                                     .min_w_0()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap(theme::s(6.0))
                                     .child(
                                         div()
-                                            .w_full()
+                                            .flex_1()
                                             .min_w_0()
                                             .truncate()
                                             .text_size(theme::st(11.5))
-                                            .text_color(theme::ink_primary())
-                                            .child(SharedString::from(tr.title)),
+                                            .text_color(if player.playback == PlaybackState::Error {
+                                                theme::danger()
+                                            } else {
+                                                theme::ink_secondary()
+                                            })
+                                            .child(SharedString::from(sub_str)),
                                     )
                                     .child(
                                         div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(theme::st(10.0))
-                                            .text_color(theme::ink_muted())
-                                            .child(SharedString::from(format!(
-                                                "{} · {dur}",
-                                                tr.artist
-                                            ))),
+                                            .flex_shrink_0()
+                                            .px(theme::s(5.0))
+                                            .py(theme::s(1.0))
+                                            .rounded(theme::s(4.0))
+                                            .bg(rgba_with_alpha(accent, 0.16))
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(9.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(accent)
+                                            .child(source_badge),
                                     ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(theme::s(3.0))
+                            .child(scrubber)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(10.0))
+                                    .text_color(theme::ink_muted())
+                                    .child(SharedString::from(time_left))
+                                    .when(is_loading, |el| el.child("Buffering…"))
+                                    .child(SharedString::from(time_right)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(8.0))
+                    .child(transport)
+                    .child(vol_bar),
+            );
+
+        div()
+            .id("music-deck-card")
+            .absolute()
+            .top(theme::s(46.0))
+            .right(theme::s(16.0))
+            .w(theme::s(deck_w))
+            .h(theme::s(deck_h))
+            .rounded(theme::s(16.0))
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow(ui::elevation_island())
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(left_col)
+            .child(right_browser)
+    } else {
+        // Compact Mode (424px popover — clean Hero + integrated scrubber + 4 tabs with independent scroll)
+        let compact_h = (vh - 86.0).clamp(420.0, 620.0);
+        let act_like = on_action.clone();
+        let act_expand = on_action.clone();
+        let act_close = on_action.clone();
+        let act_duck = on_action.clone();
+
+        let compact_hero = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(theme::s(14.0))
+            .pt(theme::s(12.0))
+            .pb(theme::s(11.0))
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .gap(theme::s(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(theme::s(11.0))
+                    .child(
+                        div()
+                            .w(theme::s(60.0))
+                            .h(theme::s(60.0))
+                            .rounded(theme::s(10.0))
+                            .overflow_hidden()
+                            .flex_shrink_0()
+                            .bg(rgba_with_alpha(accent, 0.16))
+                            .border_1()
+                            .border_color(rgba_with_alpha(accent, 0.42))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if let Some(cover) = active_cover {
+                                img(cover.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element()
+                            } else {
+                                icons::icon(
+                                    if is_live { icons::RADIO } else { icons::MUSIC_NOTE },
+                                    22.0,
+                                    accent,
+                                )
+                                .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(theme::s(2.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(theme::st(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::ink_bright())
+                                    .child(SharedString::from(title_str)),
                             )
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("md-sr-add-{ri}")))
-                                    .px(theme::s(6.0))
-                                    .py(theme::s(2.0))
-                                    .rounded(theme::s(5.0))
-                                    .bg(theme::bg_elevated())
-                                    .hover(|s| s.bg(theme::bg_list_active()))
-                                    .text_size(theme::st(10.5))
-                                    .text_color(theme::ink_secondary())
-                                    .tooltip(tooltip::tip("Add to queue", None))
-                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                        cx.stop_propagation();
-                                        a2(MusicAction::QueueSearchResult(t_q.clone()), w, cx);
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(theme::st(11.5))
+                                    .text_color(if player.playback == PlaybackState::Error {
+                                        theme::danger()
+                                    } else {
+                                        theme::ink_secondary()
                                     })
-                                    .child("+"),
+                                    .child(SharedString::from(sub_str)),
                             )
-                    })),
-            )
-        })
-        // Queue header + scrollable Up Next list
-        .child(
-            div()
-                .w_full()
-                .px(theme::s(14.0))
-                .py(theme::s(6.0))
-                .border_t_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::ink_muted())
-                        .child(SharedString::from(format!(
-                            "QUEUE ({})",
-                            player.queue.len()
-                        ))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(8.0))
-                        .child(
-                            div()
-                                .id("md-cookies-cycle")
-                                .px(theme::s(6.0))
-                                .py(theme::s(1.5))
-                                .rounded(theme::s(5.0))
-                                .bg(theme::bg_elevated())
-                                .border_1()
-                                .border_color(theme::border_subtle())
-                                .hover(|s| s.border_color(theme::border_strong()))
-                                .cursor_pointer()
-                                .tooltip(tooltip::tip(
-                                    "YouTube browser-cookies mode (--cookies-from-browser fallback on bot/sign-in checks)",
-                                    None,
-                                ))
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(9.5))
-                                .text_color(theme::ink_secondary())
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    act_cookies(MusicAction::CycleCookiesBrowser, w, cx);
-                                })
-                                .child(SharedString::from(format!(
-                                    "YT: {}",
-                                    player.cookies_browser.label()
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .id("md-restore-radio")
-                                .cursor_pointer()
-                                .text_size(theme::st(10.5))
-                                .text_color(theme::ink_secondary())
-                                .hover(|s| s.text_color(theme::ink_bright()))
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    act_presets(MusicAction::RestoreRadioPresets, w, cx);
-                                })
-                                .child("+ Radio"),
-                        )
-                        .when(!player.queue.is_empty(), |el| {
-                            el.child(
+                            .child(
                                 div()
-                                    .id("md-clear-q")
+                                    .mt(theme::s(2.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(5.0))
+                                    .child(
+                                        div()
+                                            .px(theme::s(5.0))
+                                            .py(theme::s(1.0))
+                                            .rounded(theme::s(4.0))
+                                            .bg(rgba_with_alpha(accent, 0.16))
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(9.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(accent)
+                                            .child(source_badge),
+                                    )
+                                    .child(duck_chip(tel.ducking, player.auto_duck, move |w, cx| {
+                                        act_duck(MusicAction::ToggleAutoDuck, w, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(4.0))
+                            .child(heart_chip("md-c-like", is_cur_liked, move |w, cx| {
+                                act_like(MusicAction::ToggleLikeCurrent, w, cx);
+                            }))
+                            .when(vw >= 820.0, |el| {
+                                el.child(small_action_chip(
+                                    "md-c-expand",
+                                    "◧",
+                                    "Expand to Split Hi-Fi Deck",
+                                    move |w, cx| act_expand(MusicAction::ToggleDeckLayout, w, cx),
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .id("md-c-close")
+                                    .w(theme::s(22.0))
+                                    .h(theme::s(22.0))
+                                    .rounded(theme::s(6.0))
+                                    .hover(|s| s.bg(theme::bg_elevated()))
                                     .cursor_pointer()
-                                    .text_size(theme::st(10.5))
-                                    .text_color(theme::ink_muted())
-                                    .hover(|s| s.text_color(theme::danger()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                         cx.stop_propagation();
-                                        act_clear(MusicAction::ClearQueue, w, cx);
+                                        act_close(MusicAction::CloseDeck, w, cx);
                                     })
-                                    .child("Clear"),
-                            )
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .id("md-queue-scroll")
-                .flex_1()
-                .min_h(theme::s(90.0))
-                .max_h(theme::s(210.0))
-                .overflow_y_scroll()
-                .px(theme::s(8.0))
-                .pb(theme::s(10.0))
-                .flex()
-                .flex_col()
-                .gap(theme::s(2.0))
-                .children(player.queue.iter().enumerate().map(|(qi, tr)| {
-                    let active = player.current_index == Some(qi);
-                    let tr_accent = track_accent_ink(tr.effective_accent());
-                    let a_play = on_action.clone();
-                    let a_rem = on_action.clone();
-                    let right_meta = if tr.is_live {
-                        "LIVE".to_string()
-                    } else {
-                        tr.duration_secs
-                            .map(format_timecode)
-                            .unwrap_or_else(|| tr.source.short_badge().to_string())
-                    };
-                    div()
-                        .id(SharedString::from(format!("md-q-{qi}")))
-                        .w_full()
-                        .px(theme::s(8.0))
-                        .py(theme::s(6.0))
-                        .rounded(theme::s(7.0))
-                        .bg(if active {
-                            rgba_with_alpha(tr_accent, 0.14)
-                        } else {
-                            gpui::rgba(0x00000000)
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            rgba_with_alpha(tr_accent, 0.36)
-                        } else {
-                            gpui::rgba(0x00000000)
-                        })
-                        .hover(|s| s.bg(theme::bg_elevated()))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(8.0))
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            a_play(MusicAction::PlayQueueIndex(qi), w, cx);
-                        })
-                        .child(
-                            div()
-                                .w(theme::s(20.0))
-                                .h(theme::s(20.0))
-                                .rounded(theme::s(5.0))
-                                .flex_shrink_0()
-                                .bg(rgba_with_alpha(tr_accent, 0.16))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(8.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(tr_accent)
-                                .child(tr.source.short_badge()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(theme::st(11.5))
-                                        .font_weight(if active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if active {
-                                            theme::ink_bright()
-                                        } else {
-                                            theme::ink_primary()
-                                        })
-                                        .child(SharedString::from(tr.title.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(theme::st(10.0))
-                                        .text_color(theme::ink_muted())
-                                        .child(SharedString::from(tr.artist.clone())),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.0))
-                                .text_color(if active { tr_accent } else { theme::ink_muted() })
-                                .child(SharedString::from(right_meta)),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("md-q-rm-{qi}")))
-                                .w(theme::s(18.0))
-                                .h(theme::s(18.0))
-                                .rounded(theme::s(4.0))
-                                .flex_shrink_0()
-                                .hover(|s| s.bg(theme::danger_tint()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    a_rem(MusicAction::RemoveQueueIndex(qi), w, cx);
-                                })
-                                .child(icons::icon(icons::CLOSE, 10.0, theme::ink_muted())),
-                        )
-                })),
-        );
+                                    .child(icons::icon(icons::CLOSE, 11.5, theme::ink_muted())),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(3.0))
+                    .child(scrubber)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(10.0))
+                            .text_color(theme::ink_muted())
+                            .child(SharedString::from(time_left))
+                            .when(is_loading, |el| el.child("Buffering…"))
+                            .child(SharedString::from(time_right)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(8.0))
+                    .child(transport)
+                    .child(vol_bar),
+            );
+
+        div()
+            .id("music-deck-card")
+            .absolute()
+            .top(theme::s(46.0))
+            .right(theme::s(16.0))
+            .w(theme::s(424.0))
+            .h(theme::s(compact_h))
+            .rounded(theme::s(16.0))
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow(ui::elevation_island())
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.5))
+                    .flex_shrink_0()
+                    .bg(rgba_with_alpha(accent, if is_playing { 0.92 } else { 0.45 })),
+            )
+            .child(compact_hero)
+            .child(right_browser)
+    };
 
     let card_el = if reduced_motion {
         card.into_any_element()
@@ -1084,6 +767,1328 @@ pub fn render_music_deck_overlay(
         .into_any_element()
 }
 
+/// Large 1:1 album cover stage for the Split Hi-Fi left column.
+/// Never overlaps top cover titles; paints a crisp live 16-bar GPU spectrum along the bottom edge while playing.
+#[allow(clippy::too_many_arguments)]
+fn render_split_cover_stage(
+    active_cover: Option<&Arc<RenderImage>>,
+    tel: LiveAudioTelemetry,
+    viz_mode: VizMode,
+    is_playing: bool,
+    is_live: bool,
+    is_liked: bool,
+    accent: Rgba,
+    on_like: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let show_spec = is_playing && viz_mode != VizMode::Eco;
+    let bands = tel.bands;
+    let spec_accent = accent;
+    let spec_glow = rgba_with_alpha(accent, 0.34);
+
+    div()
+        .relative()
+        .w_full()
+        .h(theme::s(216.0))
+        .rounded(theme::s(12.0))
+        .overflow_hidden()
+        .bg(rgba_with_alpha(accent, 0.14))
+        .border_1()
+        .border_color(rgba_with_alpha(accent, 0.34))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(if let Some(cover) = active_cover {
+            img(cover.clone())
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(theme::s(8.0))
+                .child(icons::icon(
+                    if is_live { icons::RADIO } else { icons::MUSIC_NOTE },
+                    42.0,
+                    accent,
+                ))
+                .child(
+                    div()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.0))
+                        .text_color(theme::ink_muted())
+                        .child("PURE RUST AUDIO"),
+                )
+                .into_any_element()
+        })
+        // Bottom live 16-bar GPU spectrum floating over subtle dark scrim while playing
+        .when(show_spec, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(theme::s(64.0))
+                    .bg(rgba(0x0A0B0EC2))
+                    .px(theme::s(10.0))
+                    .pb(theme::s(8.0))
+                    .pt(theme::s(10.0))
+                    .child(
+                        canvas(
+                            move |_, _, _| {},
+                            move |bounds: Bounds<Pixels>, _, window, _| {
+                                let ox = f32::from(bounds.origin.x);
+                                let oy = f32::from(bounds.origin.y);
+                                let bw = f32::from(bounds.size.width).max(1.0);
+                                let bh = f32::from(bounds.size.height).max(1.0);
+                                let n = 16usize;
+                                let gap = 3.0_f32;
+                                let w = ((bw - gap * (n as f32 - 1.0)) / n as f32).max(2.0);
+                                for i in 0..n {
+                                    let fpos = (i as f32 / (n - 1) as f32) * 7.0;
+                                    let lo = (fpos.floor() as usize).min(7);
+                                    let hi = (lo + 1).min(7);
+                                    let frac = fpos - lo as f32;
+                                    let v = (bands[lo] * (1.0 - frac) + bands[hi] * frac)
+                                        .clamp(0.10, 1.0);
+                                    let h = (bh * v).max(3.0);
+                                    let x = ox + i as f32 * (w + gap);
+                                    let y = oy + (bh - h);
+                                    if v > 0.35 {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(px(x - 0.5), px((y - 2.0).max(oy))),
+                                                size(px(w + 1.0), px(h + 2.0)),
+                                            ),
+                                            spec_glow,
+                                        ));
+                                    }
+                                    window.paint_quad(fill(
+                                        Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+                                        spec_accent,
+                                    ));
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+        })
+        // Clean floating ♥ Like button top-right (never obstructs album cover titles)
+        .child(
+            div()
+                .id("md-art-like")
+                .absolute()
+                .top(theme::s(8.0))
+                .right(theme::s(8.0))
+                .w(theme::s(26.0))
+                .h(theme::s(26.0))
+                .rounded_full()
+                .bg(rgba(0x0A0B0EB8))
+                .border_1()
+                .border_color(rgba(0xFFFFFF28))
+                .hover(|s| s.bg(rgba(0x0A0B0EE0)))
+                .cursor_pointer()
+                .tooltip(tooltip::tip(
+                    if is_liked {
+                        "Remove from ♥ Liked"
+                    } else {
+                        "Save to ♥ Liked (offline library)"
+                    },
+                    None,
+                ))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(theme::st(12.5))
+                .text_color(if is_liked {
+                    rgb(0xFF5C8A)
+                } else {
+                    rgb(0xE6E9F0)
+                })
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    cx.stop_propagation();
+                    on_like(w, cx);
+                })
+                .child(if is_liked { "♥" } else { "♡" }),
+        )
+        .into_any_element()
+}
+
+/// Right column (in Split) or lower browser (in Compact):
+/// Tabs (`YT Music` · `Queue` · `♥ Liked` · `Radio`), smart URL/YTM search input, scrollable cover-art rows, 1-line footer.
+#[allow(clippy::too_many_arguments)]
+fn render_browser_panel(
+    player: &MusicPlayer,
+    search_input: &Entity<TextInput>,
+    query_text: &str,
+    accent: Rgba,
+    is_ducking: bool,
+    use_split: bool,
+    thumb_cache: &HashMap<String, Arc<RenderImage>>,
+    on_action: impl Fn(MusicAction, &mut Window, &mut App) + 'static + Clone,
+) -> AnyElement {
+    let (src_badge, btn_lbl, badge_hex) = classify_input_badge(query_text);
+    let badge_col = track_accent_ink(badge_hex);
+    let input_for_go = search_input.clone();
+
+    let act_submit = on_action.clone();
+    let act_duck = on_action.clone();
+    let act_layout = on_action.clone();
+    let act_close = on_action.clone();
+    let act_viz = on_action.clone();
+    let act_rep = on_action.clone();
+    let act_cookies = on_action.clone();
+
+    let tab_bar = render_tab_bar(player, on_action.clone());
+
+    let search_bar = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(theme::s(6.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(theme::s(6.0))
+                .py(theme::s(3.0))
+                .rounded(theme::s(5.0))
+                .bg(rgba_with_alpha(badge_col, 0.16))
+                .border_1()
+                .border_color(rgba_with_alpha(badge_col, 0.36))
+                .font_family(theme::mono_font_family())
+                .text_size(theme::st(9.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(badge_col)
+                .child(src_badge),
+        )
+        .child(div().flex_1().min_w_0().child(search_input.clone()))
+        .child(
+            div()
+                .id("md-search-go")
+                .h(theme::s(30.0))
+                .px(theme::s(10.0))
+                .rounded(theme::s(8.0))
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_strong())
+                .hover(|s| s.border_color(badge_col))
+                .active(|s| s.opacity(0.78))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .text_size(theme::st(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::ink_bright())
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    cx.stop_propagation();
+                    let val = input_for_go.read(cx).value.clone();
+                    act_submit(MusicAction::SubmitQuery(val), w, cx);
+                })
+                .child(if player.search_loading { "…" } else { btn_lbl }),
+        );
+
+    let header = {
+        let base = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(theme::s(12.0))
+            .py(theme::s(10.0))
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .gap(theme::s(8.0));
+        if use_split {
+            base.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s(6.0))
+                    .child(tab_bar)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(4.0))
+                            .child(duck_chip(is_ducking, player.auto_duck, move |w, cx| {
+                                act_duck(MusicAction::ToggleAutoDuck, w, cx);
+                            }))
+                            .child(small_action_chip(
+                                "md-split-compact",
+                                "◫",
+                                "Switch to Compact Popover (424px)",
+                                move |w, cx| act_layout(MusicAction::ToggleDeckLayout, w, cx),
+                            ))
+                            .child(
+                                div()
+                                    .id("md-close-btn")
+                                    .w(theme::s(22.0))
+                                    .h(theme::s(22.0))
+                                    .rounded(theme::s(6.0))
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        act_close(MusicAction::CloseDeck, w, cx);
+                                    })
+                                    .child(icons::icon(icons::CLOSE, 11.5, theme::ink_muted())),
+                            ),
+                    ),
+            )
+            .child(search_bar)
+        } else {
+            base.child(search_bar).child(tab_bar)
+        }
+    };
+
+    let list_body = render_active_tab_list(player, accent, thumb_cache, on_action.clone());
+    let next_cached = player
+        .next_up_track()
+        .is_some_and(|t| player.is_track_cached(t));
+
+    let footer = div()
+        .w_full()
+        .h(theme::s(28.0))
+        .flex_shrink_0()
+        .px(theme::s(12.0))
+        .border_t_1()
+        .border_color(theme::border_subtle())
+        .bg(theme::bg_rail())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(theme::s(8.0))
+        .font_family(theme::mono_font_family())
+        .text_size(theme::st(9.5))
+        .text_color(theme::ink_muted())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child("Search: YT Music · URL: YT / Spotify / SC"),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(theme::s(8.0))
+                .when(next_cached, |el| {
+                    el.child(
+                        div()
+                            .text_color(theme::ready())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Next ✓"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("md-repeat-cycle")
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::ink_bright()))
+                        .tooltip(tooltip::tip(
+                            match player.repeat {
+                                crate::music::RepeatMode::Off => "Repeat: Off (click to cycle)",
+                                crate::music::RepeatMode::Queue => "Repeat: Queue (click to cycle)",
+                                crate::music::RepeatMode::One => "Repeat: One track (click to cycle)",
+                            },
+                            None,
+                        ))
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            cx.stop_propagation();
+                            act_rep(MusicAction::CycleRepeat, w, cx);
+                        })
+                        .child(match player.repeat {
+                            crate::music::RepeatMode::Off => "Rpt:Off",
+                            crate::music::RepeatMode::Queue => "Rpt:All",
+                            crate::music::RepeatMode::One => "Rpt:1",
+                        }),
+                )
+                .child(
+                    div()
+                        .id("md-viz-mode")
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::ink_bright()))
+                        .tooltip(tooltip::tip(
+                            "Cycle visualizer: Spectrum / Wave / Eco (0% GPU)",
+                            None,
+                        ))
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            cx.stop_propagation();
+                            act_viz(MusicAction::CycleVizMode, w, cx);
+                        })
+                        .child(player.viz_mode.label()),
+                )
+                .child(
+                    div()
+                        .id("md-cookies-cycle")
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::ink_bright()))
+                        .tooltip(tooltip::tip(
+                            "YouTube browser-cookies mode (--cookies-from-browser fallback)",
+                            None,
+                        ))
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            cx.stop_propagation();
+                            act_cookies(MusicAction::CycleCookiesBrowser, w, cx);
+                        })
+                        .child(SharedString::from(format!(
+                            "YT: {}",
+                            player.cookies_browser.label()
+                        ))),
+                ),
+        );
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(header)
+        .when_some(player.search_error.clone(), |el, err| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .mx(theme::s(10.0))
+                    .mt(theme::s(6.0))
+                    .px(theme::s(9.0))
+                    .py(theme::s(5.0))
+                    .rounded(theme::s(6.0))
+                    .bg(theme::danger_tint())
+                    .text_size(theme::st(11.0))
+                    .text_color(theme::danger())
+                    .child(SharedString::from(err)),
+            )
+        })
+        .child(
+            div()
+                .id("md-tab-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(theme::s(8.0))
+                .py(theme::s(6.0))
+                .flex()
+                .flex_col()
+                .gap(theme::s(3.0))
+                .child(list_body),
+        )
+        .child(footer)
+        .into_any_element()
+}
+
+fn render_tab_bar(
+    player: &MusicPlayer,
+    on_action: impl Fn(MusicAction, &mut Window, &mut App) + 'static + Clone,
+) -> AnyElement {
+    let tabs: &[(DeckTab, String)] = &[
+        (
+            DeckTab::Search,
+            if player.search_results.is_empty() {
+                "YT Music".into()
+            } else {
+                format!("YT Music ({})", player.search_results.len())
+            },
+        ),
+        (DeckTab::Queue, format!("Queue ({})", player.queue.len())),
+        (
+            DeckTab::Liked,
+            if player.liked.is_empty() {
+                "♥ Liked".into()
+            } else {
+                format!("♥ {}", player.liked.len())
+            },
+        ),
+        (DeckTab::Radio, "Radio".into()),
+    ];
+
+    div()
+        .p(px(2.5))
+        .rounded(theme::s(8.0))
+        .bg(theme::bg_canvas())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .gap(theme::s(2.0))
+        .children(tabs.iter().map(|(tab, label)| {
+            let active = player.deck_tab == *tab;
+            let t = *tab;
+            let act = on_action.clone();
+            div()
+                .id(SharedString::from(format!("md-tab-{t:?}")))
+                .px(theme::s(8.0))
+                .py(theme::s(3.5))
+                .rounded(theme::s(6.0))
+                .bg(if active {
+                    theme::bg_elevated()
+                } else {
+                    rgba(0x00000000)
+                })
+                .when(!active, |el| {
+                    el.hover(|s| s.text_color(theme::ink_primary()))
+                })
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_size(theme::st(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if active {
+                    theme::ink_bright()
+                } else {
+                    theme::ink_muted()
+                })
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    cx.stop_propagation();
+                    act(MusicAction::SetDeckTab(t), w, cx);
+                })
+                .child(SharedString::from(label.clone()))
+        }))
+        .into_any_element()
+}
+
+fn render_active_tab_list(
+    player: &MusicPlayer,
+    accent: Rgba,
+    thumb_cache: &HashMap<String, Arc<RenderImage>>,
+    on_action: impl Fn(MusicAction, &mut Window, &mut App) + 'static + Clone,
+) -> AnyElement {
+    let active_id = player.current_track().map(|t| t.id.as_str());
+
+    match player.deck_tab {
+        DeckTab::Search => {
+            if player.search_results.is_empty() {
+                let quick_queries = [
+                    "The Weeknd",
+                    "Synthwave coding",
+                    "Daft Punk",
+                    "Lo-Fi Beats",
+                    "Cyberpunk Ambient",
+                ];
+                return div()
+                    .w_full()
+                    .px(theme::s(10.0))
+                    .py(theme::s(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(10.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_primary())
+                            .child("Search YouTube Music Songs (or paste any URL)"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::st(11.0))
+                            .text_color(theme::ink_muted())
+                            .child("Free-text search returns official YT Music songs only (~300ms, 1:1 album covers). Regular YouTube videos play by pasted URL."),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(theme::s(6.0))
+                            .children(quick_queries.iter().enumerate().map(|(i, &q)| {
+                                let act = on_action.clone();
+                                div()
+                                    .id(SharedString::from(format!("md-quick-q-{i}")))
+                                    .px(theme::s(9.0))
+                                    .py(theme::s(4.0))
+                                    .rounded_full()
+                                    .bg(theme::bg_elevated())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .hover(|s| s.border_color(accent))
+                                    .cursor_pointer()
+                                    .text_size(theme::st(11.0))
+                                    .text_color(theme::ink_secondary())
+                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        act(MusicAction::SubmitQuery(q.to_string()), w, cx);
+                                    })
+                                    .child(q)
+                            })),
+                    )
+                    .into_any_element();
+            }
+
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(theme::s(3.0))
+                .children(player.search_results.iter().enumerate().map(|(ri, tr)| {
+                    let is_cur = active_id == Some(tr.id.as_str());
+                    let is_liked = player.is_liked(&tr.id);
+                    let cover = tr
+                        .cover_url
+                        .as_deref()
+                        .and_then(|u| thumb_cache.get(u));
+                    let t_play = tr.clone();
+                    let t_q = tr.clone();
+                    let t_like = tr.clone();
+                    let a_play = on_action.clone();
+                    let a_q = on_action.clone();
+                    let a_like = on_action.clone();
+                    render_track_row(
+                        format!("md-sr-{ri}"),
+                        tr,
+                        cover,
+                        is_cur,
+                        None,
+                        accent,
+                        move |w, cx| a_play(MusicAction::PlaySearchResult(t_play.clone()), w, cx),
+                        vec![
+                            row_heart_btn(format!("md-sr-lk-{ri}"), is_liked, move |w, cx| {
+                                a_like(MusicAction::ToggleLikeTrack(t_like.clone()), w, cx);
+                            }),
+                            row_mini_btn(
+                                format!("md-sr-add-{ri}"),
+                                if is_cur { "♪" } else { "+" },
+                                is_cur,
+                                accent,
+                                "Add to queue",
+                                move |w, cx| a_q(MusicAction::QueueSearchResult(t_q.clone()), w, cx),
+                            ),
+                        ],
+                    )
+                }))
+                .into_any_element()
+        }
+        DeckTab::Queue => {
+            let next_id = player.next_up_track().map(|t| t.id.as_str());
+            let act_clear = on_action.clone();
+            let act_refresh = on_action.clone();
+
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(theme::s(3.0))
+                .child(
+                    div()
+                        .w_full()
+                        .px(theme::s(8.0))
+                        .py(theme::s(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::ink_muted())
+                        .child("NOW PLAYING & UP NEXT")
+                        .when(!player.queue.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .id("md-clear-q")
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme::danger()))
+                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        act_clear(MusicAction::ClearQueue, w, cx);
+                                    })
+                                    .child("CLEAR"),
+                            )
+                        }),
+                )
+                .children(player.queue.iter().enumerate().map(|(qi, tr)| {
+                    let is_cur = player.current_index == Some(qi);
+                    let is_next_cached = !is_cur
+                        && next_id == Some(tr.id.as_str())
+                        && player.is_track_cached(tr);
+                    let cover = tr
+                        .cover_url
+                        .as_deref()
+                        .and_then(|u| thumb_cache.get(u));
+                    let a_play = on_action.clone();
+                    let a_rem = on_action.clone();
+                    render_track_row(
+                        format!("md-q-{qi}"),
+                        tr,
+                        cover,
+                        is_cur,
+                        is_next_cached.then_some("NEXT · CACHED"),
+                        accent,
+                        move |w, cx| a_play(MusicAction::PlayQueueIndex(qi), w, cx),
+                        vec![row_remove_btn(format!("md-q-rm-{qi}"), move |w, cx| {
+                            a_rem(MusicAction::RemoveQueueIndex(qi), w, cx);
+                        })],
+                    )
+                }))
+                .when(player.autoplay && !player.autoplay_tracks.is_empty(), |el| {
+                    let act_ref = act_refresh.clone();
+                    el.child(
+                        div()
+                            .w_full()
+                            .mt(theme::s(6.0))
+                            .px(theme::s(8.0))
+                            .py(theme::s(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .child(
+                                div()
+                                    .text_color(accent)
+                                    .child("∞ AUTOPLAY · YT MUSIC RADIO"),
+                            )
+                            .child(
+                                div()
+                                    .id("md-auto-refresh")
+                                    .cursor_pointer()
+                                    .text_color(theme::ink_muted())
+                                    .hover(|s| s.text_color(theme::ink_bright()))
+                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        act_ref(MusicAction::RefreshAutoplay, w, cx);
+                                    })
+                                    .child("REFRESH"),
+                            ),
+                    )
+                    .children(player.autoplay_tracks.iter().take(6).enumerate().map(
+                        |(ai, tr)| {
+                            let is_liked = player.is_liked(&tr.id);
+                            let cover = tr
+                                .cover_url
+                                .as_deref()
+                                .and_then(|u| thumb_cache.get(u));
+                            let t_play = tr.clone();
+                            let t_like = tr.clone();
+                            let a_play = on_action.clone();
+                            let a_like = on_action.clone();
+                            render_track_row(
+                                format!("md-auto-{ai}"),
+                                tr,
+                                cover,
+                                false,
+                                None,
+                                accent,
+                                move |w, cx| {
+                                    a_play(MusicAction::PlaySearchResult(t_play.clone()), w, cx)
+                                },
+                                vec![row_heart_btn(format!("md-auto-lk-{ai}"), is_liked, move |w, cx| {
+                                    a_like(MusicAction::ToggleLikeTrack(t_like.clone()), w, cx);
+                                })],
+                            )
+                        },
+                    ))
+                })
+                .into_any_element()
+        }
+        DeckTab::Liked => {
+            if player.liked.is_empty() {
+                return div()
+                    .w_full()
+                    .px(theme::s(10.0))
+                    .py(theme::s(22.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(6.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_primary())
+                            .child("No ♥ Liked tracks yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::st(11.0))
+                            .text_color(theme::ink_muted())
+                            .child("Click ♥ on any song to build your offline local library in ~/.config/srv/music.json (no account needed)."),
+                    )
+                    .into_any_element();
+            }
+
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(theme::s(3.0))
+                .children(player.liked.iter().enumerate().map(|(li, tr)| {
+                    let is_cur = active_id == Some(tr.id.as_str());
+                    let offline = player.is_track_cached(tr);
+                    let cover = tr
+                        .cover_url
+                        .as_deref()
+                        .and_then(|u| thumb_cache.get(u));
+                    let t_play = tr.clone();
+                    let t_unlike = tr.clone();
+                    let a_play = on_action.clone();
+                    let a_unlike = on_action.clone();
+                    render_track_row(
+                        format!("md-lk-{li}"),
+                        tr,
+                        cover,
+                        is_cur,
+                        offline.then_some("OFFLINE"),
+                        accent,
+                        move |w, cx| a_play(MusicAction::PlaySearchResult(t_play.clone()), w, cx),
+                        vec![row_heart_btn(format!("md-lk-rm-{li}"), true, move |w, cx| {
+                            a_unlike(MusicAction::ToggleLikeTrack(t_unlike.clone()), w, cx);
+                        })],
+                    )
+                }))
+                .into_any_element()
+        }
+        DeckTab::Radio => {
+            let presets = builtin_radio_presets();
+            let act_restore = on_action.clone();
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(theme::s(3.0))
+                .child(
+                    div()
+                        .w_full()
+                        .px(theme::s(8.0))
+                        .py(theme::s(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::ink_muted())
+                        .child("BUILT-IN CODING RADIO (PURE RUST HTTPS)")
+                        .child(
+                            div()
+                                .id("md-restore-radio")
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(theme::ink_bright()))
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    act_restore(MusicAction::RestoreRadioPresets, w, cx);
+                                })
+                                .child("+ QUEUE ALL"),
+                        ),
+                )
+                .children(presets.into_iter().enumerate().map(|(ri, tr)| {
+                    let is_cur = active_id == Some(tr.id.as_str());
+                    let is_liked = player.is_liked(&tr.id);
+                    let t_play = tr.clone();
+                    let t_like = tr.clone();
+                    let a_play = on_action.clone();
+                    let a_like = on_action.clone();
+                    render_track_row(
+                        format!("md-rad-{ri}"),
+                        &tr,
+                        None,
+                        is_cur,
+                        Some("LIVE"),
+                        accent,
+                        move |w, cx| a_play(MusicAction::PlaySearchResult(t_play.clone()), w, cx),
+                        vec![row_heart_btn(format!("md-rad-lk-{ri}"), is_liked, move |w, cx| {
+                            a_like(MusicAction::ToggleLikeTrack(t_like.clone()), w, cx);
+                        })],
+                    )
+                }))
+                .into_any_element()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_track_row(
+    id: String,
+    tr: &Track,
+    cover: Option<&Arc<RenderImage>>,
+    active: bool,
+    pill_tag: Option<&'static str>,
+    deck_accent: Rgba,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    trailing: Vec<AnyElement>,
+) -> AnyElement {
+    let tr_accent = track_accent_ink(tr.effective_accent());
+    let hi = if active { deck_accent } else { tr_accent };
+    let dur_str = if tr.is_live {
+        "LIVE".to_string()
+    } else {
+        tr.duration_secs
+            .map(format_timecode)
+            .unwrap_or_else(|| tr.source.short_badge().to_string())
+    };
+
+    div()
+        .id(SharedString::from(id))
+        .w_full()
+        .px(theme::s(7.0))
+        .py(theme::s(5.5))
+        .rounded(theme::s(8.5))
+        .bg(if active {
+            rgba_with_alpha(hi, 0.13)
+        } else {
+            rgba(0x00000000)
+        })
+        .border_1()
+        .border_color(if active {
+            rgba_with_alpha(hi, 0.34)
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| s.bg(theme::bg_elevated()))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(theme::s(9.0))
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        // Crisp 38×38 square album cover (or graceful source badge while loading)
+        .child(
+            div()
+                .w(theme::s(38.0))
+                .h(theme::s(38.0))
+                .rounded(theme::s(7.0))
+                .overflow_hidden()
+                .flex_shrink_0()
+                .bg(rgba_with_alpha(tr_accent, 0.16))
+                .border_1()
+                .border_color(rgba_with_alpha(tr_accent, 0.28))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if let Some(img_arc) = cover {
+                    img(img_arc.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    div()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(tr_accent)
+                        .child(tr.source.short_badge())
+                        .into_any_element()
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme::s(1.5))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::st(12.0))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    theme::ink_bright()
+                                } else {
+                                    theme::ink_primary()
+                                })
+                                .child(SharedString::from(tr.title.clone())),
+                        )
+                        .when_some(pill_tag, |el, tag| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(theme::s(5.0))
+                                    .py(theme::s(1.0))
+                                    .rounded(theme::s(4.0))
+                                    .bg(rgba_with_alpha(theme::ready(), 0.14))
+                                    .border_1()
+                                    .border_color(rgba_with_alpha(theme::ready(), 0.30))
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(8.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::ready())
+                                    .child(tag),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme::st(10.5))
+                        .text_color(theme::ink_muted())
+                        .child(SharedString::from(tr.artist.clone())),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_family(theme::mono_font_family())
+                .text_size(theme::st(10.0))
+                .text_color(if active { hi } else { theme::ink_muted() })
+                .child(SharedString::from(dur_str)),
+        )
+        .children(trailing)
+        .into_any_element()
+}
+
+fn render_transport_row(
+    player: &MusicPlayer,
+    is_playing: bool,
+    accent: Rgba,
+    spread: bool,
+    on_action: impl Fn(MusicAction, &mut Window, &mut App) + 'static + Clone,
+) -> AnyElement {
+    let act_shuffle = on_action.clone();
+    let act_prev = on_action.clone();
+    let act_play = on_action.clone();
+    let act_next = on_action.clone();
+    let act_auto = on_action;
+
+    let play_sz = if spread { 38.0 } else { 34.0 };
+    let row = div()
+        .flex()
+        .items_center()
+        .when(spread, |el| el.w_full().justify_between())
+        .when(!spread, |el| el.gap(theme::s(4.0)))
+        .child(transport_icon_btn(
+            "md-shuffle",
+            icons::SHUFFLE,
+            12.5,
+            player.shuffle,
+            accent,
+            "Shuffle queue",
+            move |w, cx| act_shuffle(MusicAction::ToggleShuffle, w, cx),
+        ))
+        .child(transport_icon_btn(
+            "md-prev",
+            icons::SKIP_PREV,
+            13.5,
+            false,
+            accent,
+            "Previous track",
+            move |w, cx| act_prev(MusicAction::Prev, w, cx),
+        ))
+        .child(
+            div()
+                .id("md-play-main")
+                .w(theme::s(play_sz))
+                .h(theme::s(play_sz))
+                .rounded_full()
+                .bg(accent)
+                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.78))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(tooltip::tip(
+                    if is_playing { "Pause" } else { "Play" },
+                    None,
+                ))
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    cx.stop_propagation();
+                    act_play(MusicAction::TogglePlayPause, w, cx);
+                })
+                .child(icons::icon(
+                    if is_playing { icons::PAUSE } else { icons::PLAY },
+                    14.0,
+                    play_button_icon_fg(accent),
+                )),
+        )
+        .child(transport_icon_btn(
+            "md-next",
+            icons::SKIP_NEXT,
+            13.5,
+            false,
+            accent,
+            "Next track",
+            move |w, cx| act_next(MusicAction::Next, w, cx),
+        ))
+        .child(
+            div()
+                .id("md-autoplay-toggle")
+                .w(theme::s(28.0))
+                .h(theme::s(28.0))
+                .rounded_full()
+                .bg(if player.autoplay {
+                    rgba_with_alpha(accent, 0.16)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .active(|s| s.opacity(0.75))
+                .cursor_pointer()
+                .tooltip(tooltip::tip(
+                    if player.autoplay {
+                        "∞ Autoplay ON: queue similar YouTube Music songs automatically"
+                    } else {
+                        "∞ Autoplay OFF: click to enable endless YouTube Music radio"
+                    },
+                    None,
+                ))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(theme::st(14.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if player.autoplay {
+                    accent
+                } else {
+                    theme::ink_muted()
+                })
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    cx.stop_propagation();
+                    act_auto(MusicAction::ToggleAutoplay, w, cx);
+                })
+                .child("∞"),
+        );
+
+    row.into_any_element()
+}
+
+fn duck_chip(
+    ducking: bool,
+    auto_duck: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id("md-duck-toggle")
+        .h(theme::s(22.0))
+        .px(theme::s(7.0))
+        .rounded(theme::s(6.0))
+        .bg(if ducking {
+            rgba_with_alpha(theme::waiting(), 0.22)
+        } else if auto_duck {
+            rgba_with_alpha(theme::ready(), 0.14)
+        } else {
+            theme::bg_elevated()
+        })
+        .border_1()
+        .border_color(if ducking {
+            theme::waiting()
+        } else if auto_duck {
+            rgba_with_alpha(theme::ready(), 0.36)
+        } else {
+            theme::border_subtle()
+        })
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .tooltip(tooltip::tip(
+            "Auto-Duck: smoothly lower music -12 dB when OpenPeon agent voice speaks",
+            None,
+        ))
+        .font_family(theme::mono_font_family())
+        .text_size(theme::st(9.5))
+        .text_color(if ducking {
+            theme::waiting()
+        } else if auto_duck {
+            theme::ready()
+        } else {
+            theme::ink_muted()
+        })
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(if ducking { "DUCK" } else { "Duck" })
+        .into_any_element()
+}
+
+fn small_action_chip(
+    id: &'static str,
+    label: &'static str,
+    tip: &'static str,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .w(theme::s(22.0))
+        .h(theme::s(22.0))
+        .rounded(theme::s(6.0))
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .hover(|s| s.border_color(theme::border_strong()).text_color(theme::ink_bright()))
+        .cursor_pointer()
+        .tooltip(tooltip::tip(tip, None))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(theme::st(11.0))
+        .text_color(theme::ink_secondary())
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(label)
+        .into_any_element()
+}
+
+fn heart_chip(
+    id: &'static str,
+    liked: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .w(theme::s(22.0))
+        .h(theme::s(22.0))
+        .rounded(theme::s(6.0))
+        .bg(if liked {
+            rgba(0xFF5C8A22)
+        } else {
+            theme::bg_elevated()
+        })
+        .border_1()
+        .border_color(if liked {
+            rgba(0xFF5C8A55)
+        } else {
+            theme::border_subtle()
+        })
+        .cursor_pointer()
+        .tooltip(tooltip::tip(
+            if liked { "Remove from ♥ Liked" } else { "Save to ♥ Liked" },
+            None,
+        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(theme::st(11.0))
+        .text_color(if liked {
+            rgb(0xFF5C8A)
+        } else {
+            theme::ink_muted()
+        })
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(if liked { "♥" } else { "♡" })
+        .into_any_element()
+}
+
+fn row_heart_btn(
+    id: String,
+    liked: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .w(theme::s(22.0))
+        .h(theme::s(22.0))
+        .rounded(theme::s(6.0))
+        .flex_shrink_0()
+        .bg(if liked {
+            rgba(0xFF5C8A20)
+        } else {
+            theme::bg_elevated()
+        })
+        .hover(|s| s.bg(rgba(0xFF5C8A30)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(theme::st(11.0))
+        .text_color(if liked {
+            rgb(0xFF5C8A)
+        } else {
+            theme::ink_muted()
+        })
+        .tooltip(tooltip::tip(
+            if liked { "Remove from ♥ Liked" } else { "Save to ♥ Liked" },
+            None,
+        ))
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(if liked { "♥" } else { "♡" })
+        .into_any_element()
+}
+
+fn row_mini_btn(
+    id: String,
+    label: &'static str,
+    active: bool,
+    accent: Rgba,
+    tip: &'static str,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .w(theme::s(22.0))
+        .h(theme::s(22.0))
+        .rounded(theme::s(6.0))
+        .flex_shrink_0()
+        .bg(if active {
+            rgba_with_alpha(accent, 0.2)
+        } else {
+            theme::bg_elevated()
+        })
+        .hover(|s| s.bg(theme::bg_list_active()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(theme::st(11.5))
+        .text_color(if active {
+            accent
+        } else {
+            theme::ink_secondary()
+        })
+        .tooltip(tooltip::tip(tip, None))
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(label)
+        .into_any_element()
+}
+
+fn row_remove_btn(
+    id: String,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .w(theme::s(20.0))
+        .h(theme::s(20.0))
+        .rounded(theme::s(5.0))
+        .flex_shrink_0()
+        .hover(|s| s.bg(theme::danger_tint()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(icons::icon(icons::CLOSE, 10.0, theme::ink_muted()))
+        .into_any_element()
+}
+
 fn transport_icon_btn(
     id: &'static str,
     icon_path: &'static str,
@@ -1101,7 +2106,7 @@ fn transport_icon_btn(
         .bg(if active {
             rgba_with_alpha(accent, 0.16)
         } else {
-            gpui::rgba(0x00000000)
+            rgba(0x00000000)
         })
         .hover(|s| s.bg(theme::bg_elevated()))
         .active(|s| s.opacity(0.75))
@@ -1122,23 +2127,22 @@ fn transport_icon_btn(
         .into_any_element()
 }
 
+/// Integrated clickable waveform scrubber (zero empty debug boxes!).
 #[allow(clippy::too_many_arguments)]
-fn render_visualizer_canvas(
+fn render_integrated_waveform_scrubber(
     tel: LiveAudioTelemetry,
-    viz_mode: VizMode,
     is_playing: bool,
     accent: Rgba,
     waveform: Vec<u8>,
     progress: f32,
     is_live: bool,
+    bars_count: usize,
     on_action: impl Fn(MusicAction, &mut Window, &mut App) + 'static + Clone,
 ) -> AnyElement {
     let bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
     let bounds_click = bounds_cell.clone();
-
     let bar_dim = rgba_with_alpha(theme::ink_muted(), 0.28);
     let bar_hi = accent;
-    let bar_glow = rgba_with_alpha(accent, 0.32);
 
     let viz = canvas(
         move |bounds, _, _| {
@@ -1149,130 +2153,41 @@ fn render_visualizer_canvas(
             let oy = f32::from(bounds.origin.y);
             let bw = f32::from(bounds.size.width).max(1.0);
             let bh = f32::from(bounds.size.height).max(1.0);
+            let n = bars_count.max(16);
+            let gap = 2.0_f32;
+            let w = ((bw - gap * (n as f32 - 1.0)) / n as f32).max(1.5);
+            let mid_y = oy + bh * 0.5;
+            const DEFAULT_SHAPE: [f32; 16] = [
+                0.28, 0.48, 0.70, 0.92, 0.74, 0.52, 0.96, 0.84, 0.62, 0.44, 0.78, 0.94, 0.68,
+                0.54, 0.76, 0.36,
+            ];
 
-            match viz_mode {
-                VizMode::Spectrum => {
-                    // 16 interpolated logarithmic bars from real 8-band Goertzel audio telemetry
-                    // overlaid cleanly above a crisp 4px progress scrubber line.
-                    let scrub_h = 4.0_f32;
-                    let spec_h = (bh - scrub_h - 6.0).max(12.0);
-                    let n = 16usize;
-                    let gap = 3.0_f32;
-                    let w = ((bw - gap * (n as f32 - 1.0)) / n as f32).max(2.0);
-                    for i in 0..n {
-                        let fpos = (i as f32 / (n - 1) as f32) * 7.0;
-                        let lo = (fpos.floor() as usize).min(7);
-                        let hi = (lo + 1).min(7);
-                        let frac = fpos - lo as f32;
-                        let band_val = tel.bands[lo] * (1.0 - frac) + tel.bands[hi] * frac;
-                        let norm = if is_playing {
-                            band_val.clamp(0.08, 1.0)
-                        } else {
-                            0.10 + ((i % 4) as f32) * 0.03
-                        };
-                        let h = (spec_h * norm).max(3.0);
-                        let x = ox + i as f32 * (w + gap);
-                        let y = oy + (spec_h - h);
-                        let filled = is_live || (i as f32 / n as f32) <= progress;
-                        let col = if is_playing {
-                            if filled {
-                                bar_hi
-                            } else {
-                                rgba_with_alpha(bar_hi, 0.42)
-                            }
-                        } else {
-                            bar_dim
-                        };
-                        // Soft bass glow behind active bar
-                        if is_playing && norm > 0.35 {
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(px(x - 0.5), px((y - 2.0).max(oy))),
-                                    size(px(w + 1.0), px(h + 2.0)),
-                                ),
-                                bar_glow,
-                            ));
-                        }
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
-                            col,
-                        ));
-                    }
-
-                    // Bottom seek bar
-                    let sy = oy + bh - scrub_h;
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(ox), px(sy)), size(px(bw), px(scrub_h))),
-                        bar_dim,
-                    ));
-                    let fill_w = if is_live { bw } else { bw * progress };
-                    if fill_w > 0.5 {
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(ox), px(sy)), size(px(fill_w), px(scrub_h))),
-                            bar_hi,
-                        ));
-                    }
-                }
-                VizMode::Wave => {
-                    // 48-bar symmetric waveform (real extracted waveform if cached, or live RMS/bands).
-                    let n = 48usize;
-                    let gap = 2.0_f32;
-                    let w = ((bw - gap * (n as f32 - 1.0)) / n as f32).max(1.5);
-                    let mid_y = oy + bh * 0.5;
-                    for i in 0..n {
-                        let base_amp = if !waveform.is_empty() {
-                            let wi = (i * waveform.len() / n).min(waveform.len() - 1);
-                            (waveform[wi] as f32 / 255.0).clamp(0.12, 1.0)
-                        } else {
-                            let bi = (i * 8 / n).min(7);
-                            if is_playing {
-                                (tel.bands[bi] * 0.8 + tel.rms * 0.25).clamp(0.12, 1.0)
-                            } else {
-                                0.16 + (((i * 7) % 5) as f32) * 0.06
-                            }
-                        };
-                        let live_boost = if is_playing {
-                            0.82 + tel.bass * 0.28
-                        } else {
-                            0.72
-                        };
-                        let half_h = (bh * 0.46 * base_amp * live_boost).max(2.0);
-                        let x = ox + i as f32 * (w + gap);
-                        let played = is_live || (i as f32 / n as f32) <= progress;
-                        let col = if played { bar_hi } else { bar_dim };
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(x), px(mid_y - half_h)),
-                                size(px(w), px(half_h * 2.0)),
-                            ),
-                            col,
-                        ));
-                    }
-                }
-                VizMode::Eco => {
-                    // Ultra-low-power minimal progress bar (0 animations, potato-PC friendly).
-                    let bar_h = 6.0_f32;
-                    let y = oy + (bh - bar_h) * 0.5;
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(ox), px(y)), size(px(bw), px(bar_h))),
-                        bar_dim,
-                    ));
-                    let fill_w = if is_live { bw } else { bw * progress };
-                    if fill_w > 0.5 {
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(ox), px(y)), size(px(fill_w), px(bar_h))),
-                            bar_hi,
-                        ));
-                    }
-                }
+            for i in 0..n {
+                let amp = if !waveform.is_empty() {
+                    let wi = (i * waveform.len() / n).min(waveform.len() - 1);
+                    (waveform[wi] as f32 / 255.0).clamp(0.16, 1.0)
+                } else if is_playing {
+                    let bi = (i * 8 / n).min(7);
+                    (tel.bands[bi] * 0.72 + DEFAULT_SHAPE[i % 16] * 0.35).clamp(0.18, 1.0)
+                } else {
+                    DEFAULT_SHAPE[i % 16]
+                };
+                let half_h = (bh * 0.46 * amp).max(2.0);
+                let x = ox + i as f32 * (w + gap);
+                let played = is_live || (i as f32 / n as f32) <= progress;
+                let col = if played { bar_hi } else { bar_dim };
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(x), px(mid_y - half_h)),
+                        size(px(w), px(half_h * 2.0)),
+                    ),
+                    col,
+                ));
             }
         },
     )
     .w_full()
-    .h(theme::s(match viz_mode {
-        VizMode::Eco => 24.0,
-        _ => 54.0,
-    }));
+    .h(theme::s(22.0));
 
     div()
         .id("md-seek-track")
@@ -1286,7 +2201,8 @@ fn render_visualizer_canvas(
             let b = bounds_click.get();
             let bw = f32::from(b.size.width);
             if bw > 1.0 {
-                let frac = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / bw).clamp(0.0, 1.0);
+                let frac =
+                    ((f32::from(ev.position.x) - f32::from(b.origin.x)) / bw).clamp(0.0, 1.0);
                 on_action(MusicAction::SeekFraction(frac), w, cx);
             }
         })
@@ -1298,6 +2214,7 @@ fn render_volume_slider(
     raw_vol: f32,
     muted: bool,
     accent: Rgba,
+    slider_w: f32,
     on_action: impl Fn(MusicAction, &mut Window, &mut App) + 'static + Clone,
 ) -> AnyElement {
     let bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
@@ -1315,8 +2232,8 @@ fn render_volume_slider(
         .child(
             div()
                 .id("md-mute-btn")
-                .w(theme::s(24.0))
-                .h(theme::s(24.0))
+                .w(theme::s(22.0))
+                .h(theme::s(22.0))
                 .rounded(theme::s(6.0))
                 .hover(|s| s.bg(theme::bg_elevated()))
                 .cursor_pointer()
@@ -1334,15 +2251,15 @@ fn render_volume_slider(
                     } else {
                         icons::VOLUME
                     },
-                    13.0,
+                    12.5,
                     theme::ink_secondary(),
                 )),
         )
         .child(
             div()
                 .id("md-vol-slider")
-                .w(theme::s(74.0))
-                .h(theme::s(20.0))
+                .w(theme::s(slider_w))
+                .h(theme::s(18.0))
                 .cursor_pointer()
                 .flex()
                 .items_center()

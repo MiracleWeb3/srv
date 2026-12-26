@@ -349,10 +349,11 @@ impl BladeRenderer {
         window: &I,
         config: BladeSurfaceConfig,
     ) -> anyhow::Result<Self> {
+        let display_sync = resolve_display_sync();
         let surface_config = gpu::SurfaceConfig {
             size: config.size,
             usage: gpu::TextureUsage::TARGET,
-            display_sync: gpu::DisplaySync::Recent,
+            display_sync,
             color_space: gpu::ColorSpace::Srgb,
             allow_exclusive_full_screen: false,
             transparent: config.transparent,
@@ -906,7 +907,33 @@ impl BladeRenderer {
         self.atlas.after_frame(&sync_point);
 
         self.wait_for_gpu();
+        // Now that the previous frame's sync_point has completed on the GPU,
+        // safely destroy any retired atlas textures that were only sampled by earlier frames.
+        self.atlas.reap_destroyed();
         self.last_sync_point = Some(sync_point);
+    }
+}
+
+/// Picks swapchain presentation sync mode.
+/// On Linux (X11/Wayland + Intel ANV + picom), `DisplaySync::Block` (`VK_PRESENT_MODE_FIFO_KHR`)
+/// paces submissions to vblank so unthrottled `MAILBOX` bursts cannot starve `rcs0` into an
+/// `i915` preemption timeout. Override via `SRV_DISPLAY_SYNC=block|recent|tear`.
+fn resolve_display_sync() -> gpu::DisplaySync {
+    if let Ok(val) = std::env::var("SRV_DISPLAY_SYNC") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "block" | "fifo" => return gpu::DisplaySync::Block,
+            "recent" | "mailbox" => return gpu::DisplaySync::Recent,
+            "tear" | "immediate" => return gpu::DisplaySync::Tear,
+            _ => {}
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        gpu::DisplaySync::Block
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        gpu::DisplaySync::Recent
     }
 }
 

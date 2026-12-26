@@ -21,8 +21,11 @@ const MULTI_STREAM_MIN_BYTES: u64 = 1024 * 1024;
 const RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RANGE_WORKERS: usize = 6;
 const CHUNK_RETRIES: usize = 3;
-/// Max time to wait for slower manifest mirrors once the first valid manifest arrives.
+/// Max time to wait for slower manifest mirrors once a newer/authoritative manifest arrives.
 const PROBE_RACE_GRACE: Duration = Duration::from_millis(1500);
+/// Extended wait when the first responder looks stale (<= running version or untagged),
+/// so a fast stale mirror never cuts off GitHub before GitHub returns the newest release.
+const PROBE_STALE_GRACE: Duration = Duration::from_millis(5500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateSourcePref {
@@ -435,16 +438,26 @@ fn select_manifest_plan(
     }
 
     // When multiple sources report semver tags, never let a stale mirror hide a newer release.
+    // Untagged legacy hits (e.g. `{asset}.sha256` / `SHA256SUMS`) are only kept if their SHA-256
+    // matches a verified newest-semver hit — never allowing a stale untagged mirror to hijack a
+    // newer release tag or overwrite a newer binary.
     let newest_semver = hits
         .iter()
         .filter_map(|h| h.release_tag.as_deref().and_then(parse_semver))
         .max();
     let fresh_hits: Vec<ManifestHit> = if let Some(max_ver) = newest_semver {
+        let newest_sums: Vec<&str> = hits
+            .iter()
+            .filter(|h| h.release_tag.as_deref().and_then(parse_semver) == Some(max_ver))
+            .map(|h| h.expected_sum.as_str())
+            .collect();
         let filtered: Vec<ManifestHit> = hits
             .iter()
             .filter(|h| match h.release_tag.as_deref().and_then(parse_semver) {
                 Some(v) => v == max_ver,
-                None => true,
+                None => newest_sums
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&h.expected_sum)),
             })
             .cloned()
             .collect();
@@ -571,6 +584,20 @@ fn linux_user_version_file(user_bin: &Path) -> PathBuf {
         .join(".srv-desktop-version")
 }
 
+#[cfg(target_os = "linux")]
+fn is_same_executable(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let ac = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let bc = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    if ac == bc {
+        return true;
+    }
+    match (std::fs::metadata(&ac), std::fs::metadata(&bc)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
 /// On Linux `.deb` installs (`/usr/bin/srv-desktop`), seamlessly hands off execution to a newer
 /// user-local self-updated binary in `~/.local/bin/srv-desktop` before GUI initialization.
 pub fn maybe_handoff_to_user_update() {
@@ -592,7 +619,7 @@ pub fn maybe_handoff_to_user_update() {
         let Some(user_bin) = linux_user_bin_path() else {
             return;
         };
-        if user_bin == exe {
+        if is_same_executable(&user_bin, &exe) {
             return;
         }
         let Ok(meta) = std::fs::metadata(&user_bin) else {
@@ -624,6 +651,14 @@ pub fn detect_newer_installed_version() -> Option<(String, PathBuf)> {
         use std::os::unix::fs::PermissionsExt;
 
         let user_bin = linux_user_bin_path()?;
+        // Never prompt the user to restart into the exact executable already running
+        // (prevents an infinite restart loop if `.srv-desktop-version` is ever stale).
+        if let Ok(cur_exe) = std::env::current_exe() {
+            let cur_exe = normalize_restart_exe(&cur_exe);
+            if is_same_executable(&cur_exe, &user_bin) {
+                return None;
+            }
+        }
         let meta = std::fs::metadata(&user_bin).ok()?;
         if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
             return None;
@@ -663,13 +698,18 @@ fn finalize_linux_user_overlay(target_exe: &Path, version: Option<&str>) {
     let Some(user_bin) = linux_user_bin_path() else {
         return;
     };
-    if target_exe != user_bin {
+    if !is_same_executable(target_exe, &user_bin) {
         return;
     }
-    if let Some(ver) = version.map(|v| v.trim().trim_start_matches('v')) {
-        if parse_semver(ver).is_some() {
-            let _ = std::fs::write(linux_user_version_file(&user_bin), format!("{ver}\n"));
-        }
+    let ver_file = linux_user_version_file(&user_bin);
+    if let Some(ver) = version
+        .map(|v| v.trim().trim_start_matches('v'))
+        .filter(|v| parse_semver(v).is_some())
+    {
+        let _ = std::fs::write(&ver_file, format!("{ver}\n"));
+    } else {
+        // Never leave a stale version marker from an older release on disk.
+        let _ = std::fs::remove_file(&ver_file);
     }
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return;
@@ -694,6 +734,22 @@ pub fn cleanup_stale_update_artifacts() {
         return;
     };
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    // Keep `~/.local/bin/.srv-desktop-version` strictly synchronized with the actual
+    // running `~/.local/bin/srv-desktop` binary so a stale marker can never trigger a
+    // phantom restart loop or false handoff.
+    #[cfg(target_os = "linux")]
+    if let Some(user_bin) = linux_user_bin_path() {
+        if is_same_executable(&exe, &user_bin) {
+            let ver_file = linux_user_version_file(&user_bin);
+            let cur = app_version();
+            let matches = std::fs::read_to_string(&ver_file)
+                .ok()
+                .is_some_and(|s| s.trim().trim_start_matches('v') == cur);
+            if !matches {
+                let _ = std::fs::write(&ver_file, format!("{cur}\n"));
+            }
+        }
+    }
     let Some(dir) = exe.parent() else {
         return;
     };
@@ -1268,11 +1324,14 @@ pub async fn check_and_apply_self_update_stream(
     }
     drop(probe_tx);
 
-    // Collect hits with a bounded grace window after the first valid hit so a blocked
-    // or throttled source (e.g. GitHub without VPN) never stalls the check for 15+ seconds.
+    // Collect hits with an adaptive grace window after the first valid hit:
+    // - If a source reports a strictly newer version, wait up to 1.5s for a faster mirror.
+    // - If the first hit looks stale (<= running version or untagged), wait up to 5.5s so an
+    //   authoritative GitHub/Custom manifest can beat a fast stale mirror.
     let mut hits = Vec::new();
     let mut finished = 0usize;
     let mut grace_deadline: Option<tokio::time::Instant> = None;
+    let local_semver = parse_semver(app_version());
     while finished < total_probes {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -1290,9 +1349,25 @@ pub async fn check_and_apply_self_update_stream(
         };
         finished += 1;
         if let Some(hit) = opt_hit {
+            let hit_is_newer = hit
+                .release_tag
+                .as_deref()
+                .and_then(parse_semver)
+                .zip(local_semver)
+                .is_some_and(|(remote, local)| remote > local);
             hits.push(hit);
-            if grace_deadline.is_none() && finished < total_probes {
-                grace_deadline = Some(tokio::time::Instant::now() + PROBE_RACE_GRACE);
+            if finished < total_probes {
+                let target_grace = if hit_is_newer {
+                    PROBE_RACE_GRACE
+                } else {
+                    PROBE_STALE_GRACE
+                };
+                let candidate_deadline = tokio::time::Instant::now() + target_grace;
+                grace_deadline = Some(match grace_deadline {
+                    Some(existing) if hit_is_newer => existing.min(candidate_deadline),
+                    Some(existing) => existing,
+                    None => candidate_deadline,
+                });
             }
         }
     }
@@ -1310,6 +1385,12 @@ pub async fn check_and_apply_self_update_stream(
             "Unable to reach GitHub Releases or mirror (check internet/VPN)".into(),
         );
     };
+
+    if !is_safe_to_apply_manifest(version_tag.as_deref(), app_version(), &candidates) {
+        return UpdateStatus::UpToDate {
+            latest: version_tag,
+        };
+    }
 
     if is_downgrade(version_tag.as_deref(), app_version()) {
         return UpdateStatus::UpToDate {
@@ -1465,6 +1546,27 @@ pub async fn check_and_apply_self_update_stream(
     }
 }
 
+/// Refuses blind downgrades from untagged fallback manifests (`SHA256SUMS` / `.sha256` without
+/// `latest.json`) served solely by a mirror — an untagged mirror can never silently overwrite a
+/// newer installed release.
+fn is_safe_to_apply_manifest(
+    version_tag: Option<&str>,
+    local_version: &str,
+    candidates: &[ManifestHit],
+) -> bool {
+    if is_downgrade(version_tag, local_version) {
+        return false;
+    }
+    if version_tag.is_none()
+        && !candidates
+            .iter()
+            .any(|c| c.label == "GitHub" || c.label == "Custom")
+    {
+        return false;
+    }
+    true
+}
+
 /// Cleans up `/proc/self/exe`'s `" (deleted)"` suffix after Linux atomic binary replacement.
 fn normalize_restart_exe(raw: &Path) -> PathBuf {
     let s = raw.to_string_lossy();
@@ -1497,7 +1599,16 @@ fn macos_app_bundle_root(exe: &Path) -> Option<PathBuf> {
 pub fn restart_self(target_exe: Option<&Path>) -> Result<()> {
     let exe = match target_exe {
         Some(p) => normalize_restart_exe(p),
-        None => normalize_restart_exe(&std::env::current_exe()?),
+        None => {
+            #[cfg(target_os = "linux")]
+            let fallback = detect_newer_installed_version().map(|(_, p)| p);
+            #[cfg(not(target_os = "linux"))]
+            let fallback: Option<PathBuf> = None;
+            match fallback {
+                Some(p) => normalize_restart_exe(&p),
+                None => normalize_restart_exe(&std::env::current_exe()?),
+            }
+        }
     };
     let args: Vec<_> = std::env::args_os().skip(1).collect();
 
@@ -1513,7 +1624,11 @@ pub fn restart_self(target_exe: Option<&Path>) -> Result<()> {
         }
     }
 
-    std::process::Command::new(&exe).args(&args).spawn()?;
+    std::process::Command::new(&exe)
+        .args(&args)
+        // Never leak `SRV_NO_USER_HANDOFF=1` across restarts so system-bin -> user-bin handoff stays live.
+        .env_remove("SRV_NO_USER_HANDOFF")
+        .spawn()?;
     std::process::exit(0);
 }
 
@@ -1635,6 +1750,46 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
         assert_eq!(ver.as_deref(), Some("v0.8.4"));
         assert_eq!(order.len(), 1);
         assert_eq!(order[0].label, "GitHub");
+
+        // Untagged stale mirror (e.g. legacy `.sha256` fallback) MUST NOT hijack GitHub's newer tag,
+        // even under `MirrorFirst`.
+        let hits = vec![
+            ManifestHit {
+                label: "GitHub".into(),
+                base: DEFAULT_GITHUB_BASE.into(),
+                expected_sum: fresh_sum.clone(),
+                release_tag: Some("v0.9.31".into()),
+                all_sums_text: None,
+                cli_expected_sum: None,
+            },
+            ManifestHit {
+                label: "Mirror".into(),
+                base: DEFAULT_MIRROR_BASE.into(),
+                expected_sum: "c".repeat(64),
+                release_tag: None,
+                all_sums_text: None,
+                cli_expected_sum: None,
+            },
+        ];
+        let (sum, ver, _, _, order) =
+            select_manifest_plan(hits, UpdateSourcePref::MirrorFirst).unwrap();
+        assert_eq!(sum, fresh_sum);
+        assert_eq!(ver.as_deref(), Some("v0.9.31"));
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].label, "GitHub");
+
+        // Untagged mirror-only fallback must never silently downgrade a newer installed version.
+        let untagged_mirror = vec![ManifestHit {
+            label: "Mirror".into(),
+            base: DEFAULT_MIRROR_BASE.into(),
+            expected_sum: "d".repeat(64),
+            release_tag: None,
+            all_sums_text: None,
+            cli_expected_sum: None,
+        }];
+        assert!(!is_safe_to_apply_manifest(None, "0.9.30", &untagged_mirror));
+        assert!(!is_safe_to_apply_manifest(Some("v0.9.25"), "0.9.30", &order));
+        assert!(is_safe_to_apply_manifest(Some("v0.9.31"), "0.9.30", &order));
     }
 
     #[test]

@@ -342,7 +342,7 @@ fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners) -> f32 {
 }
 
 fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32, half_size: vec2<f32>) -> f32 {
-    if (corner_radius == 0.0) {
+    if (corner_radius <= 0.0) {
         // Fast path for unrounded corners.
         return max(corner_center_to_point.x, corner_center_to_point.y);
     } else {
@@ -355,14 +355,17 @@ fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32, half_siz
         let pill_fade = 1.0 - clamp((r_ratio - 0.72) / 0.22, 0.0, 1.0);
         let exp_n = 2.0 + 0.78 * size_blend * pill_fade;
 
-        if (exp_n > 2.01 && q.x > 0.0 && q.y > 0.0) {
-            let m = max(q.x, q.y);
-            let a = q.x / m;
-            let b = q.y / m;
-            let s_unit = pow(pow(a, exp_n) + pow(b, exp_n), 1.0 / exp_n);
-            let u = a / s_unit;
-            let v = b / s_unit;
-            let grad_len = sqrt(pow(u, 2.0 * exp_n - 2.0) + pow(v, 2.0 * exp_n - 2.0));
+        let m = max(q.x, q.y);
+        let k = min(q.x, q.y);
+        if (exp_n > 2.01 && m > 0.0 && k > m * 1e-4) {
+            // Normalized ratio t in [1e-4, 1.0] guarantees strictly positive pow() bases
+            // (eliminates SPIR-V pow(<=0, y) UB / NaN on Intel ANV) and cuts 5 pow() calls to 2.
+            let t = clamp(k / m, 1e-4, 1.0);
+            let t_pow = pow(t, exp_n);
+            let sum_pow = 1.0 + t_pow;
+            let s_unit = pow(sum_pow, 1.0 / exp_n);
+            let t_nm1 = t_pow / t;
+            let grad_len = s_unit * sqrt(1.0 + t_nm1 * t_nm1) / sum_pow;
             return (m * s_unit - corner_radius) / max(grad_len, 0.5);
         }
 

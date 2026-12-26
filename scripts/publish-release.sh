@@ -35,10 +35,10 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$remote_dir"
 urls="$(curl -fsSL "$api_url" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("\n".join(a["browser_download_url"] for a in d.get("assets", [])))')"
 [ -n "$urls" ] || exit 1
-printf '%s\n' "$urls" | xargs -r -n 1 -P 6 sh -c 'url="$1"; name="${url##*/}"; curl -fsSL --retry 2 "$url" -o "$2/$name"' _ {} "$tmp"
+printf '%s\n' "$urls" | xargs -r -I {} -P 6 sh -c 'url="$1"; name="${url##*/}"; curl -fsSL --retry 2 "$url" -o "$2/$name"' _ {} "$tmp"
 mv -f "$tmp"/* "$remote_dir/"
-chmod 644 "$remote_dir"/*
-chmod 755 "$remote_dir"/srv-linux-* "$remote_dir"/srv-darwin-* "$remote_dir"/srv-desktop-linux-* "$remote_dir"/srv-desktop-darwin-* 2>/dev/null || true
+chmod 644 "$remote_dir"/* 2>/dev/null || true
+chmod 755 "$remote_dir"/join "$remote_dir"/srv-linux-* "$remote_dir"/srv-darwin-* "$remote_dir"/srv-desktop-linux-* "$remote_dir"/srv-desktop-darwin-* "$remote_dir"/srv-installer-linux-* 2>/dev/null || true
 EOF
     then
         remote_ok=true

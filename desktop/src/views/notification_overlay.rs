@@ -250,16 +250,28 @@ fn render_codec_wave(color: Rgba, id: u64) -> AnyElement {
         .flex_shrink_0()
         .with_animation(
             SharedString::from(format!("codec-wave-{id}")),
-            Animation::new(Duration::from_millis(860))
-                .repeat()
-                .with_easing(gpui::pulsating_between(0.0, 1.0)),
+            Animation::new(Duration::from_millis(3400)),
             move |el, d| {
-                let p = d * std::f32::consts::TAU;
-                let h0 = 0.28 + 0.64 * (0.5 + 0.5 * (p + 0.2).sin());
-                let h1 = 0.34 + 0.66 * (0.5 + 0.5 * (p * 1.4 + 1.5).sin());
-                let h2 = 0.26 + 0.64 * (0.5 + 0.5 * (p * 1.1 + 3.0).sin());
+                let bars = if d >= 0.999 {
+                    [0.42, 0.92, 0.58]
+                } else {
+                    let p = d * 4.0 * std::f32::consts::TAU;
+                    let fade = if d > 0.80 {
+                        ((1.0 - d) / 0.20).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let w0 = 0.28 + 0.64 * (0.5 + 0.5 * (p + 0.2).sin());
+                    let w1 = 0.34 + 0.66 * (0.5 + 0.5 * (p * 1.4 + 1.5).sin());
+                    let w2 = 0.26 + 0.64 * (0.5 + 0.5 * (p * 1.1 + 3.0).sin());
+                    [
+                        0.42 + (w0 - 0.42) * fade,
+                        0.92 + (w1 - 0.92) * fade,
+                        0.58 + (w2 - 0.58) * fade,
+                    ]
+                };
                 el.child(motion::render_activity_bars(
-                    [h0, h1, h2],
+                    bars,
                     0.95,
                     theme::s(13.0),
                     theme::s(11.0),

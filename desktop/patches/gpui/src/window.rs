@@ -1035,6 +1035,18 @@ impl Window {
                 });
             }
         }));
+        platform_window.set_needs_refresh_probe(Box::new({
+            let invalidator = invalidator.clone();
+            let needs_present = needs_present.clone();
+            let next_frame_callbacks = next_frame_callbacks.clone();
+            move || {
+                invalidator.is_dirty()
+                    || needs_present.get()
+                    || next_frame_callbacks
+                        .try_borrow()
+                        .map_or(true, |callbacks| !callbacks.is_empty())
+            }
+        }));
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();

@@ -4,10 +4,11 @@
 
 use gpui::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size,
-    AnyElement, Bounds, PathBuilder, Pixels, Rgba,
+    AnyElement, Bounds, Pixels, Rgba,
 };
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
+use std::time::Instant;
 
 /// 1D physical harmonic spring supporting both critically-damped (`damping >= 1.0`, zero overshoot)
 /// and gently underdamped (`0.72..0.95`, tactile Apple bounce) dynamics.
@@ -123,11 +124,13 @@ impl Spring {
     }
 }
 
-/// 4-corner convex polygon for Neovide-style GPU smear cursor rendering.
+/// 4-corner convex polygon + head/tail rects for Neovide-style single-pass GPU smear cursor rendering.
 /// Coordinates are in local pixels relative to the terminal/editor content origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SmearTrail {
     pub corners: [(f32, f32); 4],
+    pub head_rect: (f32, f32, f32, f32),
+    pub tail_rect: (f32, f32, f32, f32),
     pub intensity: f32,
 }
 
@@ -255,16 +258,54 @@ impl SmearCursorState {
         };
 
         let intensity = (dist / 42.0).clamp(0.10, 0.34);
-        Some(SmearTrail { corners, intensity })
+        Some(SmearTrail {
+            corners,
+            head_rect: (lx, ly, w, h),
+            tail_rect: (tox, toy, tw, th),
+            intensity,
+        })
+    }
+}
+
+const ACTIVITY_DECAY_RATE: f32 = 2.6;
+const ACTIVITY_CUTOFF: f32 = 0.015;
+
+/// Finite attention-pulse easing that oscillates smoothly `cycles` times between `min_val` and
+/// `max_val`, then settles cleanly onto `rest_val` at `t = 1.0` so idle views drop to 0 FPS / 0% CPU.
+pub fn finite_pulse(
+    cycles: f32,
+    min_val: f32,
+    max_val: f32,
+    rest_val: f32,
+) -> impl Fn(f32) -> f32 + 'static {
+    let cycles = cycles.max(1.0);
+    move |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        if t >= 0.999 {
+            return rest_val;
+        }
+        // Smooth raised-cosine wave starting at max_val, dipping to min_val `cycles` times,
+        // and fading cleanly into `rest_val` during the final 18% of the window.
+        let wave = 0.5 + 0.5 * (t * cycles * TAU).cos();
+        let pulsed = min_val + (max_val - min_val) * wave;
+        if t > 0.82 {
+            let blend = ((t - 0.82) / 0.18).clamp(0.0, 1.0);
+            let smooth = blend * blend * (3.0 - 2.0 * blend);
+            pulsed + (rest_val - pulsed) * smooth
+        } else {
+            pulsed
+        }
     }
 }
 
 /// Real-time PTY output energy & organic 3-bar equalizer state per session.
-/// Decays smoothly to 0.0 after ~1.1s of silence so idle sessions consume 0% CPU.
+/// Purely timestamp-driven (zero background timers!): decays smoothly to 0.0 after ~1.6s of silence
+/// by computing exponential decay & closed-form integrated phase directly from `Instant`.
 #[derive(Debug, Clone)]
 pub struct ActivityMeter {
-    energy: f32,
-    phase: f32,
+    base_energy: f32,
+    base_phase: f32,
+    last_update: Option<Instant>,
 }
 
 impl Default for ActivityMeter {
@@ -276,56 +317,89 @@ impl Default for ActivityMeter {
 impl ActivityMeter {
     pub fn new() -> Self {
         Self {
-            energy: 0.0,
-            phase: 0.0,
+            base_energy: 0.0,
+            base_phase: 0.0,
+            last_update: None,
         }
     }
 
-    /// Boosts activity smoothly when PTY bytes arrive from an agent.
+    pub fn reset(&mut self) {
+        self.base_energy = 0.0;
+        self.base_phase = 0.0;
+        self.last_update = None;
+    }
+
+    /// Boosts activity smoothly when PTY bytes arrive from an agent (0 timers, O(1)).
     pub fn pulse(&mut self, bytes: usize) {
+        self.pulse_at(bytes, Instant::now());
+    }
+
+    pub fn pulse_at(&mut self, bytes: usize, now: Instant) {
         if bytes == 0 {
             return;
         }
+        let cur_e = self.energy_at(now);
+        let cur_p = self.phase_at(now);
         let boost = ((bytes as f32).ln_1p() * 0.14).clamp(0.18, 0.75);
-        self.energy = (self.energy + boost).min(1.0);
+        self.base_energy = (cur_e + boost).min(1.0);
+        self.base_phase = cur_p;
+        self.last_update = Some(now);
     }
 
-    /// Advances smooth exponential decay and phase. Returns `true` while visibly active.
-    pub fn step(&mut self, dt: f32) -> bool {
-        if self.energy <= 0.015 {
-            self.energy = 0.0;
-            return false;
+    /// Computes decayed activity energy purely from elapsed wall-clock time (0 timers).
+    pub fn energy_at(&self, now: Instant) -> f32 {
+        let Some(last) = self.last_update else {
+            return 0.0;
+        };
+        if self.base_energy <= ACTIVITY_CUTOFF {
+            return 0.0;
         }
-        let dt = dt.clamp(0.001, 0.05);
-        self.energy *= (-2.6 * dt).exp();
-        self.phase = (self.phase + dt * (5.2 + self.energy * 6.5)) % TAU;
-        if self.energy <= 0.015 {
-            self.energy = 0.0;
-            false
-        } else {
-            true
+        let dt = now.saturating_duration_since(last).as_secs_f32().max(0.0);
+        let e = self.base_energy * (-ACTIVITY_DECAY_RATE * dt).exp();
+        if e <= ACTIVITY_CUTOFF { 0.0 } else { e }
+    }
+
+    /// Exact closed-form integral of `d(phase)/dt = 5.2 + 6.5 * E(t)` over `[0, dt]`.
+    pub fn phase_at(&self, now: Instant) -> f32 {
+        let Some(last) = self.last_update else {
+            return 0.0;
+        };
+        if self.base_energy <= ACTIVITY_CUTOFF {
+            return 0.0;
         }
+        let dt = now.saturating_duration_since(last).as_secs_f32().max(0.0);
+        let e = self.base_energy * (-ACTIVITY_DECAY_RATE * dt).exp();
+        if e <= ACTIVITY_CUTOFF {
+            return 0.0;
+        }
+        // Integral of (5.2 + 6.5 * E0 * exp(-2.6 * t)) dt = 5.2*dt + (6.5/2.6)*(E0 - E(dt))
+        let delta = 5.2 * dt + (6.5 / ACTIVITY_DECAY_RATE) * (self.base_energy - e);
+        (self.base_phase + delta).rem_euclid(TAU)
     }
 
     pub fn energy(&self) -> f32 {
-        self.energy
+        self.energy_at(Instant::now())
     }
 
     pub fn phase(&self) -> f32 {
-        self.phase
+        self.phase_at(Instant::now())
     }
 
-    /// Three distinct phase-shifted bar heights in `[0.22..=1.0]` for the agent pulse visualizer.
-    pub fn bar_heights(&self) -> [f32; 3] {
-        let e = self.energy;
-        if e <= 0.015 {
+    /// Three distinct phase-shifted bar heights in `[0.20..=1.0]` for the agent pulse visualizer.
+    pub fn bar_heights_at(&self, now: Instant) -> [f32; 3] {
+        let e = self.energy_at(now);
+        if e <= ACTIVITY_CUTOFF {
             return [0.24, 0.24, 0.24];
         }
-        let p = self.phase;
+        let p = self.phase_at(now);
         let b0 = 0.22 + e * (0.42 + 0.36 * (p * 1.15).sin().abs());
         let b1 = 0.26 + e * (0.48 + 0.26 * (p * 1.45 + 1.1).sin().abs());
         let b2 = 0.20 + e * (0.40 + 0.40 * (p * 1.05 + 2.3).sin().abs());
         [b0.clamp(0.20, 1.0), b1.clamp(0.20, 1.0), b2.clamp(0.20, 1.0)]
+    }
+
+    pub fn bar_heights(&self) -> [f32; 3] {
+        self.bar_heights_at(Instant::now())
     }
 }
 
@@ -420,38 +494,43 @@ pub fn render_sparkline(
                     let bh = f32::from(bounds.size.height).max(1.0);
                     let pad_y = 1.5;
                     let inner_h = (bh - pad_y * 2.0).max(2.0);
+                    let to_y = |yn: f32| oy + pad_y + (1.0 - yn.clamp(0.0, 1.0)) * inner_h;
 
-                    let to_pt = |xn: f32, yn: f32| {
-                        point(px(ox + xn * bw), px(oy + pad_y + (1.0 - yn) * inner_h))
-                    };
-
-                    // Area fill path
-                    let mut area = PathBuilder::fill();
-                    let first = to_pt(points[0].0, points[0].1);
-                    area.move_to(point(first.x, px(oy + bh)));
-                    area.line_to(first);
-                    for &(xn, yn) in &points[1..] {
-                        area.line_to(to_pt(xn, yn));
-                    }
-                    let last_x = px(ox + points[points.len() - 1].0 * bw);
-                    area.line_to(point(last_x, px(oy + bh)));
-                    area.close();
-                    if let Ok(path) = area.build() {
-                        window.paint_path(path, fill_color);
-                    }
-
-                    // Crisp stroke line
-                    let mut line = PathBuilder::stroke(px(1.35));
-                    line.move_to(first);
-                    for &(xn, yn) in &points[1..] {
-                        line.line_to(to_pt(xn, yn));
-                    }
-                    if let Ok(path) = line.build() {
-                        window.paint_path(path, stroke);
+                    // Single-pass quad sparkline (zero paint_path => avoids allocating full-viewport
+                    // path_intermediate_texture and keeps every statusbar frame in 1 render pass).
+                    let n = points.len();
+                    let col_w = (bw / n as f32).max(1.2);
+                    for i in 0..n {
+                        let (xn, yn) = points[i];
+                        let next_x = if i + 1 < n {
+                            ox + points[i + 1].0 * bw
+                        } else {
+                            ox + bw
+                        };
+                        let x0 = ox + xn * bw;
+                        let seg_w = (next_x - x0).max(col_w).min(ox + bw - x0).max(1.0);
+                        let y_top = to_y(yn);
+                        let area_h = ((oy + bh) - y_top).max(1.0);
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x0), px(y_top)), size(px(seg_w), px(area_h))),
+                            fill_color,
+                        ));
+                        // Crisp 1.4px top telemetry crest
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(px(x0), px((y_top - 0.5).max(oy))),
+                                    size(px(seg_w.max(1.4)), px(1.4)),
+                                ),
+                                stroke,
+                            )
+                            .corner_radii(px(0.6)),
+                        );
                     }
 
                     // Live glowing endpoint dot
-                    let last_pt = to_pt(points[points.len() - 1].0, points[points.len() - 1].1);
+                    let last = points[n - 1];
+                    let last_pt = point(px(ox + last.0 * bw), px(to_y(last.1)));
                     let dot_r = px(1.6);
                     window.paint_quad(
                         fill(
@@ -958,18 +1037,26 @@ pub fn render_trophy_sheen(
                     if envelope < 0.01 {
                         return;
                     }
-                    // Diagonal specular band sweeping left -> right
+                    // Diagonal specular band sweeping left -> right (staggered quad strips,
+                    // avoiding paint_path intermediate full-screen texture & render-pass split)
                     let band_w = (bw * 0.34).clamp(52.0, 140.0);
                     let skew = (bh * 0.35).clamp(14.0, 34.0);
                     let x0 = ox - band_w - skew + (bw + band_w + skew * 2.0) * p;
-                    let mut pb = PathBuilder::fill();
-                    pb.move_to(point(px(x0 + skew), px(oy)));
-                    pb.line_to(point(px(x0 + skew + band_w), px(oy)));
-                    pb.line_to(point(px(x0 + band_w), px(oy + bh)));
-                    pb.line_to(point(px(x0), px(oy + bh)));
-                    pb.close();
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, band);
+                    const SHEEN_STRIPS: usize = 6;
+                    let strip_h = bh / SHEEN_STRIPS as f32;
+                    for i in 0..SHEEN_STRIPS {
+                        let frac = 1.0 - (i as f32 + 0.5) / SHEEN_STRIPS as f32;
+                        let sx = (x0 + skew * frac).max(ox);
+                        let sr = (x0 + skew * frac + band_w).min(ox + bw);
+                        if sr > sx {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(sx), px(oy + i as f32 * strip_h)),
+                                    size(px(sr - sx), px(strip_h + 0.5)),
+                                ),
+                                band,
+                            ));
+                        }
                     }
                     // Synchronized 1.5px top-rim specular glint following the sweep
                     let l = (x0 + skew).max(ox);
@@ -1147,18 +1234,32 @@ mod tests {
     #[test]
     fn activity_meter_pulses_and_decays_to_zero_cpu() {
         let mut m = ActivityMeter::new();
-        assert_eq!(m.energy(), 0.0);
-        m.pulse(512);
-        assert!(m.energy() > 0.015);
-        let bars = m.bar_heights();
+        let t0 = Instant::now();
+        assert_eq!(m.energy_at(t0), 0.0);
+        m.pulse_at(512, t0);
+        assert!(m.energy_at(t0) > 0.015);
+        let bars = m.bar_heights_at(t0);
         assert!(bars.iter().all(|&h| (0.20..=1.0).contains(&h)));
 
-        let mut steps = 0;
-        while m.step(1.0 / 30.0) {
-            steps += 1;
-            assert!(steps < 120, "activity meter should decay within 4s");
-        }
-        assert_eq!(m.energy(), 0.0);
+        // Phase advances analytically over time with zero background ticker steps.
+        let t_mid = t0 + std::time::Duration::from_millis(250);
+        assert!(m.energy_at(t_mid) > 0.015);
+        assert!(m.energy_at(t_mid) < m.energy_at(t0));
+        assert!(m.phase_at(t_mid) > 0.0);
+
+        // Decays cleanly to exact 0.0 after ~2s of silence without calling any tick/step.
+        let t_idle = t0 + std::time::Duration::from_secs(2);
+        assert_eq!(m.energy_at(t_idle), 0.0);
+        assert_eq!(m.phase_at(t_idle), 0.0);
+        assert_eq!(m.bar_heights_at(t_idle), [0.24, 0.24, 0.24]);
+    }
+
+    #[test]
+    fn finite_pulse_oscillates_and_settles_at_rest() {
+        let ease = finite_pulse(2.0, 0.4, 1.0, 1.0);
+        assert!((ease(0.0) - 1.0).abs() < 1e-4);
+        assert!(ease(0.25) < 0.45, "mid-cycle dip should reach low opacity");
+        assert!((ease(1.0) - 1.0).abs() < 1e-5, "must settle cleanly at rest");
     }
 
     #[test]
@@ -1230,5 +1331,61 @@ mod tests {
         assert_eq!(format_duration_compact(60), "1m");
         assert_eq!(format_duration_compact(134), "2m 14s");
         assert_eq!(format_duration_compact(3900), "1h 05m");
+    }
+
+    #[test]
+    fn g2_squircle_2pow_identity_matches_exact_gradient_and_never_nans() {
+        // Verifies our UB-free 2-pow() quad_sdf_impl formula matches the original 5-pow()
+        // implicit gradient norm to <1e-5 and produces strictly finite results across subnormals.
+        fn sdf_2pow(qx: f32, qy: f32, r: f32, exp_n: f32) -> f32 {
+            let m = qx.max(qy);
+            let k = qx.min(qy);
+            if exp_n > 2.01 && m > 0.0 && k > m * 1e-4 {
+                let t = (k / m).clamp(1e-4, 1.0);
+                let t_pow = t.powf(exp_n);
+                let sum_pow = 1.0 + t_pow;
+                let s_unit = sum_pow.powf(1.0 / exp_n);
+                let t_nm1 = t_pow / t;
+                let grad_len = s_unit * (1.0 + t_nm1 * t_nm1).sqrt() / sum_pow;
+                (m * s_unit - r) / grad_len.max(0.5)
+            } else {
+                (qx * qx + qy * qy).sqrt() - r
+            }
+        }
+        fn sdf_5pow_ref(qx: f32, qy: f32, r: f32, exp_n: f32) -> f32 {
+            let m = qx.max(qy);
+            let a = qx / m;
+            let b = qy / m;
+            let s_unit = (a.powf(exp_n) + b.powf(exp_n)).powf(1.0 / exp_n);
+            let u = a / s_unit;
+            let v = b / s_unit;
+            let grad_len = (u.powf(2.0 * exp_n - 2.0) + v.powf(2.0 * exp_n - 2.0)).sqrt();
+            (m * s_unit - r) / grad_len.max(0.5)
+        }
+
+        let r = 12.0_f32;
+        for &exp_n in &[2.05_f32, 2.40, 2.78] {
+            for &t in &[1e-3_f32, 0.02, 0.1, 0.25, 0.5, 0.75, 0.95, 1.0] {
+                let a = sdf_2pow(10.0, 10.0 * t, r, exp_n);
+                let b = sdf_5pow_ref(10.0, 10.0 * t, r, exp_n);
+                assert!(a.is_finite(), "2-pow SDF must stay finite for t={t}");
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "2-pow ({a}) diverged from 5-pow ({b}) at exp_n={exp_n}, t={t}"
+                );
+            }
+            // Extreme edge ratios & zeros (subnormals that trigger SPIR-V pow(0, y) UB):
+            for &(qx, qy) in &[
+                (0.0_f32, 0.0),
+                (0.0, 12.0),
+                (1e-30, 12.0),
+                (1e-12, 200.0),
+                (1e-4, 1.0),
+                (12.0, 1e-30),
+            ] {
+                let d = sdf_2pow(qx, qy, r, exp_n);
+                assert!(d.is_finite(), "must stay finite at ({qx}, {qy}), got {d}");
+            }
+        }
     }
 }

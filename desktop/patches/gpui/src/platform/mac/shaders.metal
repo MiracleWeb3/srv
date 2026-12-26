@@ -1060,7 +1060,7 @@ float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
 
 // Implementation of quad signed distance field with Apple G² continuous squircle curvature
 float quad_sdf_impl(float2 corner_center_to_point, float corner_radius, float2 half_size) {
-    if (corner_radius == 0.0) {
+    if (corner_radius <= 0.0) {
         // Fast path for unrounded corners
         return max(corner_center_to_point.x, corner_center_to_point.y);
     } else {
@@ -1071,14 +1071,15 @@ float quad_sdf_impl(float2 corner_center_to_point, float corner_radius, float2 h
         float pill_fade = 1.0 - clamp((r_ratio - 0.72) / 0.22, 0.0, 1.0);
         float exp_n = 2.0 + 0.78 * size_blend * pill_fade;
 
-        if (exp_n > 2.01 && q.x > 0.0 && q.y > 0.0) {
-            float m = max(q.x, q.y);
-            float a = q.x / m;
-            float b = q.y / m;
-            float s_unit = pow(pow(a, exp_n) + pow(b, exp_n), 1.0 / exp_n);
-            float u = a / s_unit;
-            float v = b / s_unit;
-            float grad_len = sqrt(pow(u, 2.0 * exp_n - 2.0) + pow(v, 2.0 * exp_n - 2.0));
+        float m = max(q.x, q.y);
+        float k = min(q.x, q.y);
+        if (exp_n > 2.01 && m > 0.0 && k > m * 1e-4) {
+            float t = clamp(k / m, 1e-4, 1.0);
+            float t_pow = pow(t, exp_n);
+            float sum_pow = 1.0 + t_pow;
+            float s_unit = pow(sum_pow, 1.0 / exp_n);
+            float t_nm1 = t_pow / t;
+            float grad_len = s_unit * sqrt(1.0 + t_nm1 * t_nm1) / sum_pow;
             return (m * s_unit - corner_radius) / max(grad_len, 0.5);
         }
 

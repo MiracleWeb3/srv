@@ -295,11 +295,7 @@ pub struct SettingsWindow {
     last_title: String,
     ui_state: SettingsUiState,
     tab_hover: theme::HoverCrossfade<SettingsTab>,
-    last_settings: DesktopSettings,
-    last_tab: SettingsTab,
-    last_update_status: UpdateStatus,
-    last_confirm_open: bool,
-    last_agent_count: usize,
+    last_ws_digest: u64,
     _ws_sub: Subscription,
     _appearance_sub: Subscription,
     _activation_sub: Subscription,
@@ -312,36 +308,21 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let win_handle = window.window_handle();
-        let (initial_settings, initial_tab, initial_update, initial_confirm, initial_agents) = {
+        let (initial_settings, initial_tab, initial_digest) = {
             let ws_r = ws.read(cx);
             (
                 ws_r.settings.clone(),
                 ws_r.settings_tab.normalized(),
-                ws_r.update_status.clone(),
-                ws_r.confirm_modal.is_some() && ws_r.confirm_modal_window == Some(win_handle),
-                ws_r.available_agents(&ws_r.active_server).len(),
+                ws_r.settings_window_digest(win_handle, cx),
             )
         };
         let ui_state = SettingsUiState::for_settings(&initial_settings);
         // Only repaint Settings when Settings-visible workspace state actually changes
-        // (ignores 60fps background terminal output & host stats ticks in the main window).
+        // (zero-allocation u64 digest check ignores main-window terminal/motion/music ticks).
         let _ws_sub = cx.observe(&ws, move |sw, ws_ent, cx| {
-            let ws_r = ws_ent.read(cx);
-            let tab = ws_r.settings_tab.normalized();
-            let confirm_open =
-                ws_r.confirm_modal.is_some() && ws_r.confirm_modal_window == Some(win_handle);
-            let agent_count = ws_r.available_agents(&ws_r.active_server).len();
-            let changed = ws_r.settings != sw.last_settings
-                || tab != sw.last_tab
-                || ws_r.update_status != sw.last_update_status
-                || confirm_open != sw.last_confirm_open
-                || agent_count != sw.last_agent_count;
-            if changed {
-                sw.last_settings = ws_r.settings.clone();
-                sw.last_tab = tab;
-                sw.last_update_status = ws_r.update_status.clone();
-                sw.last_confirm_open = confirm_open;
-                sw.last_agent_count = agent_count;
+            let digest = ws_ent.read(cx).settings_window_digest(win_handle, cx);
+            if digest != sw.last_ws_digest {
+                sw.last_ws_digest = digest;
                 cx.notify();
             }
         });
@@ -367,11 +348,7 @@ impl SettingsWindow {
             last_title: initial_tab.label().to_string(),
             ui_state,
             tab_hover: theme::HoverCrossfade::default(),
-            last_settings: initial_settings,
-            last_tab: initial_tab,
-            last_update_status: initial_update,
-            last_confirm_open: initial_confirm,
-            last_agent_count: initial_agents,
+            last_ws_digest: initial_digest,
             _ws_sub,
             _appearance_sub,
             _activation_sub,

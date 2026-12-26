@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackSourceKind {
+    YouTubeMusic,
     YouTube,
     Spotify,
     SoundCloud,
@@ -23,6 +24,7 @@ pub enum TrackSourceKind {
 impl TrackSourceKind {
     pub fn short_badge(self) -> &'static str {
         match self {
+            Self::YouTubeMusic => "YTM",
             Self::YouTube => "YT",
             Self::Spotify => "SP",
             Self::SoundCloud => "SC",
@@ -34,12 +36,42 @@ impl TrackSourceKind {
 
     pub fn accent_hex(self) -> u32 {
         match self {
+            Self::YouTubeMusic => 0xF08A4B,
             Self::YouTube => 0xFF4D4D,
             Self::Spotify => 0x1ED760,
             Self::SoundCloud => 0xFF6B2B,
             Self::Radio => 0x56A8FF,
             Self::DirectUrl => 0xA78BFA,
             Self::LocalFile => 0xF0B45A,
+        }
+    }
+}
+
+/// Active browsing tab in the Music Deck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeckTab {
+    Search,
+    #[default]
+    Queue,
+    Liked,
+    Radio,
+}
+
+/// Deck layout mode (`Split` 716×468 two-column Hi-Fi deck vs `Compact` 424px popover).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeckLayout {
+    #[default]
+    Split,
+    Compact,
+}
+
+impl DeckLayout {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Split => Self::Compact,
+            Self::Compact => Self::Split,
         }
     }
 }
@@ -205,6 +237,7 @@ impl Track {
         self.accent_rgb.unwrap_or_else(|| self.source.accent_hex())
     }
 
+    #[allow(dead_code)]
     pub fn display_subtitle(&self) -> String {
         if self.artist.trim().is_empty() {
             self.source.short_badge().to_string()
@@ -231,6 +264,7 @@ pub struct LiveAudioTelemetry {
     /// Overall RMS loudness in `0.0..=1.0`.
     pub rms: f32,
     /// Low-frequency bass beat pulse in `0.0..=1.0`.
+    #[allow(dead_code)]
     pub bass: f32,
     /// Current playback position in seconds.
     pub position_secs: f32,

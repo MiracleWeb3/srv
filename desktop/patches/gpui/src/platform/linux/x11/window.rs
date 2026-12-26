@@ -237,6 +237,7 @@ struct RawWindow {
 #[derive(Default)]
 pub struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+    needs_refresh_probe: Option<Box<dyn Fn() -> bool>>,
     input: Option<Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
     hovered_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -912,14 +913,27 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<()> {
-        let mut state = self.state.borrow_mut();
+    pub fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<bool> {
+        let state = self.state.borrow_mut();
         if event.atom == state.atoms._NET_WM_STATE {
             self.set_wm_properties(state)?;
+            return Ok(true);
         } else if event.atom == state.atoms._GTK_EDGE_CONSTRAINTS {
             self.set_edge_constraints(state)?;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.state.borrow().hidden
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        self.callbacks
+            .try_borrow()
+            .ok()
+            .and_then(|cb| cb.needs_refresh_probe.as_ref().map(|probe| probe()))
+            .unwrap_or(true)
     }
 
     fn set_edge_constraints(
@@ -1452,6 +1466,10 @@ impl PlatformWindow for X11Window {
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
+    }
+
+    fn set_needs_refresh_probe(&self, probe: Box<dyn Fn() -> bool>) {
+        self.0.callbacks.borrow_mut().needs_refresh_probe = Some(probe);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>) {

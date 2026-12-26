@@ -654,18 +654,30 @@ impl Element for TerminalElement {
 
         if self.focused {
             if let Some(trail) = self.smear_trail {
+                // Single-pass quad comet smear (no paint_path => zero full-viewport intermediate
+                // VRAM texture allocation and zero 3-pass render target split on every keystroke).
                 let ox = f32::from(origin_x);
                 let oy = f32::from(origin_y);
-                let mut pb = gpui::PathBuilder::fill();
-                pb.move_to(point(px(ox + trail.corners[0].0), px(oy + trail.corners[0].1)));
-                pb.line_to(point(px(ox + trail.corners[1].0), px(oy + trail.corners[1].1)));
-                pb.line_to(point(px(ox + trail.corners[2].0), px(oy + trail.corners[2].1)));
-                pb.line_to(point(px(ox + trail.corners[3].0), px(oy + trail.corners[3].1)));
-                pb.close();
-                if let Ok(path) = pb.build() {
-                    let mut smear_color: gpui::Hsla = theme::terminal_cursor().into();
-                    smear_color.a = trail.intensity;
-                    window.paint_path(path, smear_color);
+                let (hx, hy, hw, hh) = trail.head_rect;
+                let (tx, ty, tw, th) = trail.tail_rect;
+                let base_color: gpui::Hsla = theme::terminal_cursor().into();
+                const SEGMENTS: usize = 5;
+                for i in 0..SEGMENTS {
+                    // t runs from 0.0 (tail) up to ~0.92 (flush against live cursor head)
+                    let t = (i as f32 + 0.5) / SEGMENTS as f32;
+                    let sx = tx + (hx - tx) * t;
+                    let sy = ty + (hy - ty) * t;
+                    let sw = tw + (hw - tw) * t;
+                    let sh = th + (hh - th) * t;
+                    let mut seg_color = base_color;
+                    seg_color.a = (trail.intensity * (0.22 + 0.78 * t * t)).clamp(0.02, 0.36);
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(px(ox + sx), px(oy + sy)), size(px(sw), px(sh))),
+                            seg_color,
+                        )
+                        .corner_radii(px(1.2)),
+                    );
                 }
             }
         }

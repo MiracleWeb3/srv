@@ -171,7 +171,7 @@ pub(crate) fn should_bubble_terminal_shortcut(
     if emulator::match_tab_hotkey(&lower, key_char, ctrl, alt, shift, platform).is_some() {
         return true;
     }
-    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r')) {
+    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r' | 'm')) {
         return true;
     }
     if !ctrl && !alt && !shift && !platform && matches!(lower.as_str(), "f1" | "f3" | "f11") {
@@ -245,6 +245,7 @@ pub struct TerminalPane {
     on_alert: Option<Rc<dyn Fn(String, Option<String>, &mut App)>>,
     on_user_input: Option<Rc<dyn Fn(String, bool, &mut App)>>,
     on_close_tab: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
+    on_bg_activity: Option<Rc<dyn Fn(&mut App)>>,
     saw_initial_frame: bool,
     ever_had_frame: bool,
     stream_gen: u64,
@@ -257,6 +258,7 @@ pub struct TerminalPane {
     smear: SmearCursorState,
     smooth_cursor: bool,
     activity: ActivityMeter,
+    last_bg_activity_ping: Option<Instant>,
     motion_ticking: bool,
     last_motion_tick: Instant,
 }
@@ -363,6 +365,7 @@ impl TerminalPane {
             on_alert: None,
             on_user_input: None,
             on_close_tab: None,
+            on_bg_activity: None,
             saw_initial_frame: false,
             ever_had_frame: false,
             stream_gen: 0,
@@ -375,6 +378,7 @@ impl TerminalPane {
             smear: SmearCursorState::new(),
             smooth_cursor: settings.smooth_cursor,
             activity: ActivityMeter::new(),
+            last_bg_activity_ping: None,
             motion_ticking: false,
             last_motion_tick: Instant::now(),
         };
@@ -457,7 +461,12 @@ impl TerminalPane {
     }
 
     fn ensure_motion_ticker(&mut self, cx: &mut Context<Self>) {
-        if self.motion_ticking || theme::reduced_motion() {
+        // Only run the 60Hz smear cursor ticker while this pane is actually visible.
+        // ActivityMeter decays functionally via Instant and never requires a timer.
+        if self.motion_ticking
+            || theme::reduced_motion()
+            || !self.visible.load(Ordering::Relaxed)
+        {
             return;
         }
         self.motion_ticking = true;
@@ -469,8 +478,13 @@ impl TerminalPane {
                     .await;
                 let keep_going = this
                     .update(cx, |pane, cx| {
+                        if !pane.visible.load(Ordering::Relaxed) {
+                            pane.smear = SmearCursorState::new();
+                            pane.motion_ticking = false;
+                            return false;
+                        }
                         if theme::reduced_motion() {
-                            pane.activity = ActivityMeter::new();
+                            pane.activity.reset();
                             pane.smear = SmearCursorState::new();
                             pane.motion_ticking = false;
                             cx.notify();
@@ -478,10 +492,9 @@ impl TerminalPane {
                         }
                         let dt = pane.last_motion_tick.elapsed().as_secs_f32();
                         pane.last_motion_tick = Instant::now();
-                        let a = pane.smear.step(dt);
-                        let b = pane.activity.step(dt);
+                        let animating = pane.smear.step(dt);
                         cx.notify();
-                        if !a && !b {
+                        if !animating {
                             pane.motion_ticking = false;
                             false
                         } else {
@@ -533,6 +546,10 @@ impl TerminalPane {
 
     pub fn set_on_close_tab(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
         self.on_close_tab = Some(Box::new(cb));
+    }
+
+    pub fn set_on_bg_activity(&mut self, cb: impl Fn(&mut App) + 'static) {
+        self.on_bg_activity = Some(Rc::new(cb));
     }
 
     fn notify_user_input(&self, submitted: bool, cx: &mut App) {
@@ -800,6 +817,7 @@ impl TerminalPane {
                 let mut pending_exit: Option<(String, Rc<dyn Fn(String, &mut App)>)> = None;
                 let mut pending_hint: Option<(String, Option<usize>, Rc<dyn Fn(String, Option<usize>, &mut App)>)> = None;
                 let mut pending_alert: Option<(String, Option<String>, Rc<dyn Fn(String, Option<String>, &mut App)>)> = None;
+                let mut pending_bg_activity: Option<Rc<dyn Fn(&mut App)>> = None;
                 let mut stale_stream = false;
                 let alive = this.update(cx, |pane, cx| {
                     if pane.stream_gen != gen {
@@ -807,6 +825,7 @@ impl TerminalPane {
                         return;
                     }
                     let mut got_frame = false;
+                    let mut got_activity_bytes = false;
                     let mut dirty = false;
                     let mut osc_alert: Option<String> = None;
                     for ev in batch {
@@ -857,8 +876,9 @@ impl TerminalPane {
                                 }
                                 if !frame.data.is_empty() {
                                     if !theme::reduced_motion() {
+                                        // Pure timestamp-based pulse (zero timers, zero cx.notify on hidden tabs).
                                         pane.activity.pulse(frame.data.len());
-                                        pane.ensure_motion_ticker(cx);
+                                        got_activity_bytes = true;
                                     }
                                     if pane.saw_initial_frame {
                                         if let Some(msg) =
@@ -941,6 +961,15 @@ impl TerminalPane {
                             }
                             drop(rc);
                             pane.emulator.release_cached_rows();
+                            if got_activity_bytes
+                                && !theme::reduced_motion()
+                                && pane
+                                    .last_bg_activity_ping
+                                    .map_or(true, |t| t.elapsed() >= Duration::from_millis(125))
+                            {
+                                pane.last_bg_activity_ping = Some(Instant::now());
+                                pending_bg_activity = pane.on_bg_activity.clone();
+                            }
                         }
                     }
                     if dirty && is_visible {
@@ -949,6 +978,9 @@ impl TerminalPane {
                 });
                 if stale_stream {
                     break;
+                }
+                if let Some(cb) = pending_bg_activity {
+                    let _ = cx.update(|app| cb(app));
                 }
                 if let Some((sid, msg, cb)) = pending_alert {
                     let _ = cx.update(|app| cb(sid, msg, app));
@@ -1609,6 +1641,10 @@ mod tests {
         assert!(should_bubble_terminal_shortcut("1", Some("1"), false, true, false, false));
         assert!(should_bubble_terminal_shortcut("9", Some("9"), false, true, false, false));
         assert!(should_bubble_terminal_shortcut("r", Some("r"), false, true, false, false));
+        assert!(should_bubble_terminal_shortcut("m", Some("m"), false, true, false, false));
+        assert!(should_bubble_terminal_shortcut("ь", Some("ь"), false, true, false, false));
+        assert!(should_bubble_terminal_shortcut("Ь", Some("Ь"), false, true, false, false));
+        assert!(should_bubble_terminal_shortcut("µ", Some("µ"), false, true, false, false));
         assert!(should_bubble_terminal_shortcut("f1", None, false, false, false, false));
         assert!(should_bubble_terminal_shortcut("f3", None, false, false, false, false));
         assert!(should_bubble_terminal_shortcut("f11", None, false, false, false, false));
@@ -2213,11 +2249,12 @@ impl Render for TerminalPane {
                                                         SharedString::from(format!(
                                                             "term-conn-dot-{stream_gen}"
                                                         )),
-                                                        Animation::new(Duration::from_millis(950))
-                                                            .repeat()
-                                                            .with_easing(gpui::pulsating_between(
-                                                                0.42, 1.0,
-                                                            )),
+                                                        Animation::new(Duration::from_millis(3800))
+                                                            .with_easing(
+                                                                crate::motion::finite_pulse(
+                                                                    4.0, 0.42, 1.0, 0.85,
+                                                                ),
+                                                            ),
                                                         |d_el, v| d_el.opacity(v),
                                                     ),
                                                 ))

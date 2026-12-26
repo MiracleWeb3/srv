@@ -1310,9 +1310,8 @@ fn render_tree_row(
                             .rounded(theme::s(3.0))
                             .bg(theme::accent()),
                         SharedString::from(format!("ft-load-{idx}")),
-                        Animation::new(Duration::from_millis(850))
-                            .repeat()
-                            .with_easing(gpui::pulsating_between(0.3, 1.0)),
+                        Animation::new(Duration::from_millis(3400))
+                            .with_easing(crate::motion::finite_pulse(4.0, 0.30, 1.0, 0.78)),
                         |el, d| el.opacity(d),
                     )
                 } else {
@@ -1884,8 +1883,7 @@ fn render_session_row(
                     .child("WAIT"),
                 SharedString::from(format!("srow-wait-{}", s.id)),
                 Animation::new(Duration::from_millis(1600))
-                    .repeat()
-                    .with_easing(gpui::pulsating_between(0.72, 1.0)),
+                    .with_easing(crate::motion::finite_pulse(2.0, 0.72, 1.0, 1.0)),
                 |el, d| el.opacity(d),
             ))
         })

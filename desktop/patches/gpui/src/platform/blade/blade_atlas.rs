@@ -25,6 +25,12 @@ struct BladeAtlasState {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
     initializations: Vec<AtlasTextureId>,
     uploads: Vec<PendingUpload>,
+    // Two-stage deferred GPU texture destruction:
+    // `retired_textures` holds unreferenced pages dropped since the last submit;
+    // `after_frame` promotes them into `reapable_textures`, which `reap_destroyed`
+    // frees only after `BladeRenderer::wait_for_gpu` proves the GPU finished sampling them.
+    retired_textures: Vec<(gpu::Texture, gpu::TextureView)>,
+    reapable_textures: Vec<(gpu::Texture, gpu::TextureView)>,
 }
 
 #[cfg(gles)]
@@ -33,6 +39,14 @@ unsafe impl Send for BladeAtlasState {}
 impl BladeAtlasState {
     fn destroy(&mut self) {
         self.storage.destroy(&self.gpu);
+        for (raw, raw_view) in self
+            .retired_textures
+            .drain(..)
+            .chain(self.reapable_textures.drain(..))
+        {
+            self.gpu.destroy_texture(raw);
+            self.gpu.destroy_texture_view(raw_view);
+        }
         self.upload_belt.destroy(&self.gpu);
     }
 }
@@ -54,6 +68,8 @@ impl BladeAtlas {
             tiles_by_key: Default::default(),
             initializations: Vec::new(),
             uploads: Vec::new(),
+            retired_textures: Vec::new(),
+            reapable_textures: Vec::new(),
         }))
     }
 
@@ -69,6 +85,21 @@ impl BladeAtlas {
     pub fn after_frame(&self, sync_point: &gpu::SyncPoint) {
         let mut lock = self.0.lock();
         lock.upload_belt.flush(sync_point);
+        // Anything retired before this frame submitted cannot be sampled by the newly submitted
+        // frame; promote it so `reap_destroyed` can free it after the previous frame finishes.
+        let retired = std::mem::take(&mut lock.retired_textures);
+        lock.reapable_textures.extend(retired);
+    }
+
+    /// Destroys retired atlas pages once `BladeRenderer::wait_for_gpu` has synchronized the
+    /// previous frame's `SyncPoint`.
+    pub fn reap_destroyed(&self) {
+        let mut lock = self.0.lock();
+        let gpu = Arc::clone(&lock.gpu);
+        for (raw, raw_view) in lock.reapable_textures.drain(..) {
+            gpu.destroy_texture(raw);
+            gpu.destroy_texture_view(raw_view);
+        }
     }
 
     pub fn get_texture_info(&self, id: AtlasTextureId) -> BladeTextureInfo {
@@ -104,21 +135,28 @@ impl PlatformAtlas for BladeAtlas {
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
-        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        let id = tile.texture_id;
 
         let Some(texture_slot) = lock.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;
         };
 
         if let Some(mut texture) = texture_slot.take() {
+            // Reclaim sub-tile rectangle inside shared atlas pages so repeated image/thumbnail
+            // turnover never leaks VRAM while other keys share the same atlas page.
+            texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                lock.initializations.retain(|&pending_id| pending_id != id);
+                lock.uploads.retain(|u| u.id != id);
                 lock.storage[id.kind]
                     .free_list
                     .push(texture.id.index as usize);
-                texture.destroy(&lock.gpu);
+                // Defer vkDestroyImage/View until after the GPU finishes the in-flight frame.
+                lock.retired_textures.push((texture.raw, texture.raw_view));
             } else {
                 *texture_slot = Some(texture);
             }

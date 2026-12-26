@@ -488,6 +488,7 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
+    fn set_needs_refresh_probe(&self, _probe: Box<dyn Fn() -> bool>) {}
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
@@ -1741,11 +1742,38 @@ impl Image {
 
     /// Convert the clipboard image to an `ImageData` object.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
+        self.to_image_data_capped(svg_renderer, 0)
+    }
+
+    /// Decodes the image with decompression-bomb limits and optional aspect-preserving downscale
+    /// so oversized PNGs/thumbnails never exhaust shared GPU/system RAM or Vulkan sprite atlases.
+    pub fn to_image_data_capped(
+        &self,
+        svg_renderer: SvgRenderer,
+        max_dimension: u32,
+    ) -> Result<Arc<RenderImage>> {
         fn frames_for_image(
             bytes: &[u8],
             format: image::ImageFormat,
+            max_dimension: u32,
         ) -> Result<SmallVec<[Frame; 1]>> {
-            let mut data = image::load_from_memory_with_format(bytes, format)?.into_rgba8();
+            let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(16384);
+            limits.max_image_height = Some(16384);
+            limits.max_alloc = Some(256 * 1024 * 1024);
+            reader.limits(limits);
+            let mut dyn_img = reader.decode()?;
+            if max_dimension > 0
+                && (dyn_img.width() > max_dimension || dyn_img.height() > max_dimension)
+            {
+                dyn_img = dyn_img.resize(
+                    max_dimension,
+                    max_dimension,
+                    image::imageops::FilterType::Triangle,
+                );
+            }
+            let mut data = dyn_img.into_rgba8();
 
             // Convert from RGBA to BGRA.
             for pixel in data.chunks_exact_mut(4) {
@@ -1759,9 +1787,26 @@ impl Image {
             ImageFormat::Gif => {
                 let decoder = GifDecoder::new(Cursor::new(&self.bytes))?;
                 let mut frames = SmallVec::new();
+                const MAX_GIF_FRAMES: usize = 120;
 
-                for frame in decoder.into_frames() {
+                for frame in decoder.into_frames().take(MAX_GIF_FRAMES) {
                     let mut frame = frame?;
+                    if max_dimension > 0 {
+                        let (w, h) = frame.buffer().dimensions();
+                        if w > max_dimension || h > max_dimension {
+                            let delay = frame.delay();
+                            let left = frame.left();
+                            let top = frame.top();
+                            let resized = image::DynamicImage::ImageRgba8(frame.into_buffer())
+                                .resize(
+                                    max_dimension,
+                                    max_dimension,
+                                    image::imageops::FilterType::Triangle,
+                                )
+                                .into_rgba8();
+                            frame = Frame::from_parts(resized, left, top, delay);
+                        }
+                    }
                     // Convert from RGBA to BGRA.
                     for pixel in frame.buffer_mut().chunks_exact_mut(4) {
                         pixel.swap(0, 2);
@@ -1771,17 +1816,38 @@ impl Image {
 
                 frames
             }
-            ImageFormat::Png => frames_for_image(&self.bytes, image::ImageFormat::Png)?,
-            ImageFormat::Jpeg => frames_for_image(&self.bytes, image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => frames_for_image(&self.bytes, image::ImageFormat::WebP)?,
-            ImageFormat::Bmp => frames_for_image(&self.bytes, image::ImageFormat::Bmp)?,
-            ImageFormat::Tiff => frames_for_image(&self.bytes, image::ImageFormat::Tiff)?,
+            ImageFormat::Png => {
+                frames_for_image(&self.bytes, image::ImageFormat::Png, max_dimension)?
+            }
+            ImageFormat::Jpeg => {
+                frames_for_image(&self.bytes, image::ImageFormat::Jpeg, max_dimension)?
+            }
+            ImageFormat::Webp => {
+                frames_for_image(&self.bytes, image::ImageFormat::WebP, max_dimension)?
+            }
+            ImageFormat::Bmp => {
+                frames_for_image(&self.bytes, image::ImageFormat::Bmp, max_dimension)?
+            }
+            ImageFormat::Tiff => {
+                frames_for_image(&self.bytes, image::ImageFormat::Tiff, max_dimension)?
+            }
             ImageFormat::Svg => {
                 let pixmap = svg_renderer.render_pixmap(&self.bytes, SvgSize::ScaleFactor(1.0))?;
 
-                let buffer =
+                let mut buffer =
                     image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take())
                         .unwrap();
+                if max_dimension > 0
+                    && (buffer.width() > max_dimension || buffer.height() > max_dimension)
+                {
+                    buffer = image::DynamicImage::ImageRgba8(buffer)
+                        .resize(
+                            max_dimension,
+                            max_dimension,
+                            image::imageops::FilterType::Triangle,
+                        )
+                        .into_rgba8();
+                }
 
                 SmallVec::from_elem(Frame::new(buffer), 1)
             }

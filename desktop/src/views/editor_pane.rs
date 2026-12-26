@@ -94,7 +94,7 @@ fn should_bubble_editor_shortcut(
     if match_tab_hotkey(&lower, key_char, ctrl, alt, shift, platform).is_some() {
         return true;
     }
-    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r')) {
+    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r' | 'm')) {
         return true;
     }
     if !ctrl && !alt && !shift && !platform && matches!(lower.as_str(), "f1" | "f11") {
@@ -1431,6 +1431,7 @@ pub struct EditorPane {
     image_loading: bool,
     image_error: Option<String>,
     image_loaded_mod: i64,
+    image_load_gen: u64,
     image_zoom: f32,
     image_pan: (f32, f32),
     image_pan_drag: Option<(f32, f32, f32, f32)>,
@@ -1477,6 +1478,8 @@ pub struct EditorPane {
     pub search_matches: Vec<usize>,
     pub search_idx: usize,
     find_anim_seq: u64,
+    find_caret_visible: bool,
+    find_caret_blink_gen: u64,
 
     pub font_size: Pixels,
     pub font_family: String,
@@ -1542,6 +1545,7 @@ impl EditorPane {
             image_loading: false,
             image_error: None,
             image_loaded_mod: -1,
+            image_load_gen: 0,
             image_zoom: 1.0,
             image_pan: (0.0, 0.0),
             image_pan_drag: None,
@@ -1585,6 +1589,8 @@ impl EditorPane {
             search_matches: Vec::new(),
             search_idx: 0,
             find_anim_seq: 0,
+            find_caret_visible: true,
+            find_caret_blink_gen: 0,
             font_size: px(eff_font_size),
             font_family: eff_font_family,
             editor_scroll_speed: eff_scroll,
@@ -1626,11 +1632,14 @@ impl EditorPane {
     }
 
     fn load_image_preview(&mut self, cx: &mut Context<Self>) {
+        const MAX_IMAGE_PREVIEW_DIM: u32 = 2048;
         let Some(fmt) = image_format_for_path(&self.path) else {
             return;
         };
         self.image_loading = true;
         self.image_error = None;
+        self.image_load_gen = self.image_load_gen.wrapping_add(1);
+        let load_gen = self.image_load_gen;
         let client = self.client.clone();
         let path = self.path.clone();
         let mod_at_req = self.mod_time;
@@ -1642,7 +1651,7 @@ impl EditorPane {
                     let byte_len = bytes.len();
                     tokio::task::spawn_blocking(move || {
                         Image::from_bytes(fmt, bytes)
-                            .to_image_data(svg_renderer)
+                            .to_image_data_capped(svg_renderer, MAX_IMAGE_PREVIEW_DIM)
                             .map(|img| (byte_len, img))
                             .map_err(|e| e.to_string())
                     })
@@ -1656,6 +1665,12 @@ impl EditorPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.image_load_gen != load_gen {
+                        if let Ok((_, stale_img)) = res {
+                            cx.defer(move |cx| cx.drop_image(stale_img, None));
+                        }
+                        return;
+                    }
                     pane.image_loading = false;
                     match res {
                         Ok((byte_len, render_img)) => {
@@ -1865,12 +1880,56 @@ impl EditorPane {
         .detach();
     }
 
+    /// Discrete 550ms finite caret blink (~1.8 Hz, max ~12s) that settles solid at 0 FPS / 0% CPU
+    /// instead of driving 60 FPS `.repeat()` forever while Find is open.
+    fn arm_find_caret_blink(&mut self, cx: &mut Context<Self>) {
+        self.find_caret_visible = true;
+        self.find_caret_blink_gen = self.find_caret_blink_gen.wrapping_add(1);
+        let gen = self.find_caret_blink_gen;
+        if theme::reduced_motion() || !self.search_open || !self.search_focused {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for _ in 0..22 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(550))
+                    .await;
+                let keep = this
+                    .update(cx, |pane, cx| {
+                        if pane.find_caret_blink_gen != gen
+                            || !pane.search_open
+                            || !pane.search_focused
+                            || theme::reduced_motion()
+                        {
+                            pane.find_caret_visible = true;
+                            return false;
+                        }
+                        pane.find_caret_visible = !pane.find_caret_visible;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |pane, cx| {
+                if pane.find_caret_blink_gen == gen && !pane.find_caret_visible {
+                    pane.find_caret_visible = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
         if !self.search_open {
             self.find_anim_seq = self.find_anim_seq.wrapping_add(1);
         }
         self.search_open = true;
         self.search_focused = true;
+        self.arm_find_caret_blink(cx);
         cx.notify();
     }
 
@@ -1912,24 +1971,28 @@ impl EditorPane {
         cx.spawn(async move |this, cx| {
             while let Some(ev) = ev_rx.recv().await {
                 let alive = this.update(cx, |pane, cx| {
-                    match ev {
+                    let changed = match ev {
                         FileWatchEvent::Connected { live_ws } => {
+                            let c = pane.live_ws != live_ws;
                             pane.live_ws = live_ws;
+                            c
                         }
-                        FileWatchEvent::Change(prev) => {
-                            pane.apply_remote_snapshot(prev, cx);
-                        }
+                        FileWatchEvent::Change(prev) => pane.apply_remote_snapshot(prev, cx),
                         FileWatchEvent::Deleted(_) => {
                             pane.loading = false;
                             pane.deleted = true;
                             pane.set_toast("File deleted on server".into(), true, cx);
+                            true
                         }
                         FileWatchEvent::Error(err) => {
                             pane.loading = false;
                             pane.set_toast(format!("Watch error: {err}"), true, cx);
+                            true
                         }
+                    };
+                    if changed {
+                        cx.notify();
                     }
-                    cx.notify();
                 });
                 if alive.is_err() {
                     break;
@@ -1950,33 +2013,56 @@ impl EditorPane {
             .collect()
     }
 
-    fn apply_remote_snapshot(&mut self, prev: FilePreview, cx: &mut Context<Self>) {
+    fn apply_remote_snapshot(&mut self, prev: FilePreview, cx: &mut Context<Self>) -> bool {
         let was_loading = self.loading;
-        self.loading = false;
-        self.deleted = false;
-        self.binary = prev.binary;
-        self.truncated = prev.truncated;
-        self.size = prev.size;
-
         let incoming_lines = if prev.binary {
             Vec::new()
         } else {
             Self::split_lines(&prev.content)
         };
 
+        // Fast-path skip when watch delivers an unchanged snapshot (avoids redundant repaints
+        // and duplicate PNG decoding/atlas uploads).
+        if !was_loading
+            && !self.deleted
+            && self.mod_time == prev.mod_time
+            && self.size == prev.size
+            && self.binary == prev.binary
+            && self.truncated == prev.truncated
+            && (prev.binary || incoming_lines == self.lines)
+        {
+            return false;
+        }
+
+        self.loading = false;
+        self.deleted = false;
+        self.binary = prev.binary;
+        self.truncated = prev.truncated;
+        self.size = prev.size;
+
         if self.dirty && !was_loading {
             if incoming_lines != self.saved_lines {
                 self.pending_remote = Some(prev);
+                return true;
             }
-            return;
+            return false;
         }
 
         self.mod_time = prev.mod_time;
-        if image_format_for_path(&self.path).is_some()
-            && !self.image_loading
-            && (self.image_preview.is_none() || self.image_loaded_mod != prev.mod_time)
-        {
-            self.load_image_preview(cx);
+        if image_format_for_path(&self.path).is_some() {
+            // If `EditorPane::new()` already decoded this exact image before `start_watch`
+            // delivered the initial `mod_time`, adopt `mod_time` instead of decoding it twice.
+            if self.image_loaded_mod == 0
+                && prev.mod_time > 0
+                && self.image_preview.is_some()
+                && self.size == prev.size
+            {
+                self.image_loaded_mod = prev.mod_time;
+            } else if !self.image_loading
+                && (self.image_preview.is_none() || self.image_loaded_mod != prev.mod_time)
+            {
+                self.load_image_preview(cx);
+            }
         }
         if was_loading {
             self.lines = incoming_lines.clone();
@@ -2042,6 +2128,7 @@ impl EditorPane {
         self.recompute_max_line_cols();
         self.recompute_search_matches();
         self.sync_tab_flags();
+        true
     }
 
     pub fn reload_from_remote(&mut self, cx: &mut Context<Self>) {
@@ -2721,8 +2808,10 @@ impl EditorPane {
                 self.search_focused = true;
                 self.find_anim_seq = self.find_anim_seq.wrapping_add(1);
                 self.recompute_search_matches();
+                self.arm_find_caret_blink(cx);
             } else if !self.search_focused {
                 self.search_focused = true;
+                self.arm_find_caret_blink(cx);
             } else {
                 self.search_open = false;
                 self.search_focused = false;
@@ -2733,6 +2822,7 @@ impl EditorPane {
 
         // Handle typing inside inline search bar ONLY when search bar itself is focused.
         if self.search_open && self.search_focused {
+            self.arm_find_caret_blink(cx);
             if (mods.control || mods.platform) && !mods.alt && norm == Some('v') {
                 cx.stop_propagation();
                 let pasted = cx
@@ -3675,26 +3765,24 @@ impl Render for EditorPane {
                                             cx.listener(|this, _, window, cx| {
                                                 cx.stop_propagation();
                                                 this.search_focused = true;
+                                                this.arm_find_caret_blink(cx);
                                                 this.focus_handle.focus(window);
                                                 cx.notify();
                                             }),
                                         )
                                         .when(query_empty, |box_el| {
+                                            let caret_op = if self.find_caret_visible { 1.0 } else { 0.15 };
                                             box_el
                                                 .when(find_active, |b| {
-                                                    b.child(ui::maybe_animate(
+                                                    b.child(
                                                         div()
                                                             .w(px(1.5))
                                                             .h(theme::s(13.0))
                                                             .mr(px(1.0))
                                                             .flex_shrink_0()
-                                                            .bg(theme::accent()),
-                                                        SharedString::from("ed-find-caret-empty"),
-                                                        Animation::new(Duration::from_millis(900))
-                                                            .repeat()
-                                                            .with_easing(gpui::pulsating_between(0.15, 1.0)),
-                                                        |c, v| c.opacity(v),
-                                                    ))
+                                                            .bg(theme::accent())
+                                                            .opacity(caret_op),
+                                                    )
                                                 })
                                                 .child(
                                                     div()
@@ -3706,6 +3794,7 @@ impl Render for EditorPane {
                                                 )
                                         })
                                         .when(!query_empty, |box_el| {
+                                            let caret_op = if self.find_caret_visible { 1.0 } else { 0.15 };
                                             box_el
                                                 .child(
                                                     div()
@@ -3716,19 +3805,15 @@ impl Render for EditorPane {
                                                         .child(SharedString::from(query_text)),
                                                 )
                                                 .when(find_active, |b| {
-                                                    b.child(ui::maybe_animate(
+                                                    b.child(
                                                         div()
                                                             .w(px(1.5))
                                                             .h(theme::s(13.0))
                                                             .ml(px(1.0))
                                                             .flex_shrink_0()
-                                                            .bg(theme::accent()),
-                                                        SharedString::from("ed-find-caret"),
-                                                        Animation::new(Duration::from_millis(900))
-                                                            .repeat()
-                                                            .with_easing(gpui::pulsating_between(0.15, 1.0)),
-                                                        |c, v| c.opacity(v),
-                                                    ))
+                                                            .bg(theme::accent())
+                                                            .opacity(caret_op),
+                                                    )
                                                 })
                                         }),
                                 )
@@ -4480,9 +4565,8 @@ impl Render for EditorPane {
                 ui::maybe_animate(
                     skel,
                     SharedString::from(format!("ed-loading-skel-{}", self.path)),
-                    Animation::new(Duration::from_millis(1200))
-                        .repeat()
-                        .with_easing(gpui::pulsating_between(0.45, 0.95)),
+                    Animation::new(Duration::from_millis(3600))
+                        .with_easing(crate::motion::finite_pulse(3.0, 0.45, 0.95, 0.72)),
                     |el, v| el.opacity(v),
                 )
             } else if self.binary && self.image_preview.is_none() {

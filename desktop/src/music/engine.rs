@@ -19,10 +19,14 @@ use super::dsp::{extract_waveform_and_duration, SpectrumTapSource};
 use super::resolver::{self, ResolveOutcome};
 use super::stream::{self, LiveStreamReader};
 use super::{
-    builtin_radio_presets, set_auto_duck_enabled, set_cookies_browser, CookiesBrowser,
-    LiveAudioTelemetry, PlaybackState, RepeatMode, SharedAudioMeter, Track, TrackSourceKind,
-    VizMode,
+    builtin_radio_presets, set_auto_duck_enabled, set_cookies_browser, CookiesBrowser, DeckLayout,
+    DeckTab, LiveAudioTelemetry, PlaybackState, RepeatMode, SharedAudioMeter, Track,
+    TrackSourceKind, VizMode,
 };
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedMusicState {
@@ -33,6 +37,12 @@ struct PersistedMusicState {
     shuffle: bool,
     #[serde(default)]
     cookies_browser: CookiesBrowser,
+    #[serde(default = "default_true")]
+    autoplay: bool,
+    #[serde(default)]
+    deck_layout: DeckLayout,
+    #[serde(default)]
+    liked: Vec<Track>,
     queue: Vec<Track>,
     current_index: Option<usize>,
 }
@@ -46,6 +56,9 @@ impl Default for PersistedMusicState {
             repeat: RepeatMode::Queue,
             shuffle: false,
             cookies_browser: CookiesBrowser::Auto,
+            autoplay: true,
+            deck_layout: DeckLayout::Split,
+            liked: Vec::new(),
             queue: builtin_radio_presets(),
             current_index: None,
         }
@@ -68,6 +81,13 @@ pub enum MusicUpdate {
     },
     InputResolved {
         outcome: Result<ResolveOutcome, String>,
+    },
+    AutoplayLoaded {
+        seed_id: String,
+        tracks: Vec<Track>,
+    },
+    TrackPreloaded {
+        track_id: String,
     },
     TrackFinished {
         track_id: String,
@@ -98,6 +118,8 @@ pub struct MusicPlayer {
     ui_tx: tokio_mpsc::UnboundedSender<MusicUpdate>,
 
     pub queue: Vec<Track>,
+    pub liked: Vec<Track>,
+    pub autoplay_tracks: Vec<Track>,
     pub current_index: Option<usize>,
     pub playback: PlaybackState,
     pub status_msg: Option<String>,
@@ -105,13 +127,19 @@ pub struct MusicPlayer {
     pub repeat: RepeatMode,
     pub shuffle: bool,
     pub auto_duck: bool,
+    pub autoplay: bool,
+    pub deck_layout: DeckLayout,
+    pub deck_tab: DeckTab,
     pub cookies_browser: CookiesBrowser,
+    pub preloaded_track_id: Option<String>,
 
     pub search_loading: bool,
     pub search_results: Vec<Track>,
     pub search_error: Option<String>,
 
     active_cancel: Arc<AtomicBool>,
+    preload_cancel: Arc<AtomicBool>,
+    autoplay_seed_id: Option<String>,
     play_seq: u64,
     rng_state: u64,
 }
@@ -132,6 +160,8 @@ impl MusicPlayer {
             cmd_tx,
             ui_tx,
             queue: persisted.queue,
+            liked: persisted.liked,
+            autoplay_tracks: Vec::new(),
             current_index: persisted.current_index,
             playback: PlaybackState::Stopped,
             status_msg: None,
@@ -139,11 +169,17 @@ impl MusicPlayer {
             repeat: persisted.repeat,
             shuffle: persisted.shuffle,
             auto_duck: persisted.auto_duck,
+            autoplay: persisted.autoplay,
+            deck_layout: persisted.deck_layout,
+            deck_tab: DeckTab::Queue,
             cookies_browser: persisted.cookies_browser,
+            preloaded_track_id: None,
             search_loading: false,
             search_results: Vec::new(),
             search_error: None,
             active_cancel: Arc::new(AtomicBool::new(false)),
+            preload_cancel: Arc::new(AtomicBool::new(false)),
+            autoplay_seed_id: None,
             play_seq: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
         }
@@ -200,15 +236,146 @@ impl MusicPlayer {
         self.persist();
     }
 
+    pub fn set_deck_tab(&mut self, tab: DeckTab) {
+        self.deck_tab = tab;
+    }
+
+    pub fn toggle_deck_layout(&mut self) {
+        self.deck_layout = self.deck_layout.toggle();
+        self.persist();
+    }
+
+    pub fn toggle_autoplay(&mut self) {
+        self.autoplay = !self.autoplay;
+        self.persist();
+        if self.autoplay {
+            self.refresh_autoplay(false);
+        }
+    }
+
+    pub fn is_liked(&self, track_id: &str) -> bool {
+        self.liked.iter().any(|t| t.id == track_id)
+    }
+
+    pub fn toggle_like_track(&mut self, track: Track) {
+        if let Some(pos) = self.liked.iter().position(|t| t.id == track.id) {
+            self.liked.remove(pos);
+        } else {
+            self.liked.insert(0, track);
+        }
+        self.persist();
+    }
+
+    pub fn toggle_like_current(&mut self) {
+        if let Some(track) = self.current_track().cloned() {
+            self.toggle_like_track(track);
+        }
+    }
+
+    pub fn next_up_track(&self) -> Option<&Track> {
+        let cur = self.current_index?;
+        if cur + 1 < self.queue.len() {
+            self.queue.get(cur + 1)
+        } else if self.autoplay {
+            self.autoplay_tracks.first()
+        } else {
+            None
+        }
+    }
+
+    pub fn is_track_cached(&self, track: &Track) -> bool {
+        if track.source == TrackSourceKind::LocalFile {
+            return true;
+        }
+        if track.is_live {
+            return false;
+        }
+        self.preloaded_track_id.as_deref() == Some(track.id.as_str())
+            || stream::find_cached_track(&track.id).is_some()
+    }
+
+    pub fn refresh_autoplay(&mut self, force: bool) {
+        if !self.autoplay {
+            return;
+        }
+        let Some(cur) = self.current_track().cloned() else {
+            return;
+        };
+        let Some(vid) = resolver::extract_video_id_from_track(&cur) else {
+            return;
+        };
+        if !force
+            && self.autoplay_seed_id.as_deref() == Some(vid.as_str())
+            && self.autoplay_tracks.len() >= 3
+        {
+            return;
+        }
+        self.autoplay_seed_id = Some(vid.clone());
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(tracks) = resolver::fetch_ytm_autoplay(&vid, 8).await {
+                let _ = tx.send(MusicUpdate::AutoplayLoaded {
+                    seed_id: vid,
+                    tracks,
+                });
+            }
+        });
+    }
+
+    pub fn maybe_preload_next(&mut self) {
+        let Some(next_track) = self.next_up_track().cloned() else {
+            return;
+        };
+        if next_track.is_live || next_track.source == TrackSourceKind::LocalFile {
+            return;
+        }
+        if stream::find_cached_track(&next_track.id).is_some() {
+            self.preloaded_track_id = Some(next_track.id);
+            return;
+        }
+        if self.preloaded_track_id.as_deref() == Some(next_track.id.as_str()) {
+            return;
+        }
+        self.preload_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preload_cancel = cancel.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            // Brief yield so current track gets full network priority first.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(resolved) = resolver::ensure_playable_stream(&next_track).await {
+                if let Some(url) = resolved.stream_url.as_deref() {
+                    if stream::download_track_to_cache(&resolved.id, url, cancel.clone())
+                        .await
+                        .is_ok()
+                    {
+                        let _ = tx.send(MusicUpdate::TrackPreloaded {
+                            track_id: resolved.id,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
     pub fn set_track_accent(&mut self, track_id: &str, rgb: u32) -> bool {
+        let mut changed = false;
         if let Some(t) = self.queue.iter_mut().find(|t| t.id == track_id) {
             if t.accent_rgb != Some(rgb) {
                 t.accent_rgb = Some(rgb);
-                self.persist();
-                return true;
+                changed = true;
             }
         }
-        false
+        if let Some(t) = self.liked.iter_mut().find(|t| t.id == track_id) {
+            t.accent_rgb = Some(rgb);
+        }
+        if changed {
+            self.persist();
+        }
+        changed
     }
 
     pub fn submit_input(&mut self, raw: String) {
@@ -349,6 +516,27 @@ impl MusicPlayer {
         } else {
             match self.current_index {
                 Some(i) if i + 1 < self.queue.len() => i + 1,
+                Some(_) if self.autoplay && !self.autoplay_tracks.is_empty() => {
+                    // Pop next unseen track from YouTube Music ∞ Autoplay recommendations.
+                    let mut picked = None;
+                    while !self.autoplay_tracks.is_empty() {
+                        let cand = self.autoplay_tracks.remove(0);
+                        if !self.queue.iter().any(|q| q.id == cand.id) {
+                            self.queue.push(cand);
+                            picked = Some(self.queue.len() - 1);
+                            break;
+                        }
+                    }
+                    if let Some(idx) = picked {
+                        self.persist();
+                        idx
+                    } else if self.repeat == RepeatMode::Queue {
+                        0
+                    } else {
+                        self.stop();
+                        return;
+                    }
+                }
                 Some(_) if self.repeat == RepeatMode::Queue => 0,
                 None => 0,
                 _ => {
@@ -396,6 +584,8 @@ impl MusicPlayer {
         self.meter.set_position_secs(0.0);
         let _ = self.cmd_tx.send(EngineCmd::Stop);
         self.persist();
+        self.refresh_autoplay(false);
+        self.maybe_preload_next();
 
         let cmd_tx = self.cmd_tx.clone();
         let ui_tx = self.ui_tx.clone();
@@ -560,6 +750,7 @@ impl MusicPlayer {
                             }
                         }
                         self.persist();
+                        self.deck_tab = DeckTab::Queue;
                         if let Some(idx) = first_idx.or((first_new < self.queue.len()).then_some(first_new)) {
                             self.play_index(idx);
                         }
@@ -568,12 +759,27 @@ impl MusicPlayer {
                         self.search_error = None;
                         self.status_msg = None;
                         self.search_results = results;
+                        self.deck_tab = DeckTab::Search;
                     }
                     Err(err) => {
                         self.search_error = Some(err);
                         self.status_msg = None;
                     }
                 }
+            }
+            MusicUpdate::AutoplayLoaded { seed_id, tracks } => {
+                if self.autoplay_seed_id.as_deref() == Some(seed_id.as_str()) {
+                    let existing_ids: std::collections::HashSet<&str> =
+                        self.queue.iter().map(|t| t.id.as_str()).collect();
+                    self.autoplay_tracks = tracks
+                        .into_iter()
+                        .filter(|t| !existing_ids.contains(t.id.as_str()))
+                        .collect();
+                    self.maybe_preload_next();
+                }
+            }
+            MusicUpdate::TrackPreloaded { track_id } => {
+                self.preloaded_track_id = Some(track_id);
             }
             MusicUpdate::TrackFinished { track_id } => {
                 if self.current_track().map(|t| t.id.as_str()) == Some(track_id.as_str())
@@ -593,6 +799,9 @@ impl MusicPlayer {
             repeat: self.repeat,
             shuffle: self.shuffle,
             cookies_browser: self.cookies_browser,
+            autoplay: self.autoplay,
+            deck_layout: self.deck_layout,
+            liked: self.liked.clone(),
             queue: self.queue.clone(),
             current_index: self.current_index,
         };
