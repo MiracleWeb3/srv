@@ -5,6 +5,7 @@ pub mod context_menu;
 pub mod drag;
 pub mod editor_pane;
 pub mod file_tree;
+pub mod music_deck;
 pub mod notification_overlay;
 pub mod onboard;
 pub mod palette;

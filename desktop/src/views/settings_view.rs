@@ -1138,9 +1138,15 @@ fn render_appearance_pane(
                 .into_any_element(),
             ui::segmented_row(
                 "Dynamic Chrome",
-                Some("Tint sidebar, titlebar, and accents from active agent or server"),
+                Some("Keep base material pure (Keycaps / Cartridge OLED) or tint chrome from active agent"),
                 &settings.adaptive_chrome,
-                &[("Off", "off"), ("Subtle", "subtle"), ("Vivid", "vivid")],
+                &[
+                    ("Off", "off"),
+                    ("Keycaps", "keycaps"),
+                    ("Cartridge", "cartridge"),
+                    ("Subtle", "subtle"),
+                    ("Vivid", "vivid"),
+                ],
                 {
                     let cb = on_action.clone();
                     move |val, w, cx| cb(SettingsAction::SetAdaptiveChrome(val), w, cx)
@@ -3300,6 +3306,8 @@ fn short_theme_label(id: ThemeId) -> &'static str {
     match id {
         ThemeId::AppleGlass => "Apple Dark",
         ThemeId::AppleLight => "Apple Light",
+        ThemeId::AnodizedObsidian => "Anodized Obsidian",
+        ThemeId::SwissCeramic => "Swiss Ceramic",
         ThemeId::WarmObsidian => "Warm Obsidian",
         ThemeId::DarkModern => "Dark Modern",
         ThemeId::DeusEx => "Deus Ex",
@@ -3315,6 +3323,7 @@ fn render_custom_theme_grid(
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
     const CUSTOM_ROWS: &[&[ThemeId]] = &[
+        &[ThemeId::AnodizedObsidian, ThemeId::SwissCeramic],
         &[ThemeId::WarmObsidian, ThemeId::DarkModern, ThemeId::DeusEx],
         &[
             ThemeId::FalloutNewVegas,

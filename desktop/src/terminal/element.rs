@@ -595,7 +595,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.paint_quad(fill(bounds, theme::bg_canvas()));
+        window.paint_quad(fill(bounds, theme::bg_terminal()));
 
         let origin_x = bounds.origin.x + prepaint.pad_x;
         let origin_y = bounds.origin.y + prepaint.pad_y;
@@ -613,7 +613,7 @@ impl Element for TerminalElement {
         }
 
         if !prepaint.sel_spans.is_empty() {
-            let mut sel_color: gpui::Hsla = theme::selection_tint().into();
+            let mut sel_color: gpui::Hsla = theme::terminal_selection_tint().into();
             sel_color.a = 0.72;
             for span in &prepaint.sel_spans {
                 let x = origin_x + prepaint.cell_width * (span.col_start as f32);

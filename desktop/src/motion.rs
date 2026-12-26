@@ -668,7 +668,10 @@ pub fn render_border_beam(
     let alpha = intensity.clamp(0.0, 1.0);
     let apple_calm = matches!(
         crate::theme::current_theme(),
-        crate::theme::ThemeId::AppleGlass | crate::theme::ThemeId::AppleLight
+        crate::theme::ThemeId::AppleGlass
+            | crate::theme::ThemeId::AppleLight
+            | crate::theme::ThemeId::AnodizedObsidian
+            | crate::theme::ThemeId::SwissCeramic
     );
     let mut clear = color;
     clear.a = 0.0;

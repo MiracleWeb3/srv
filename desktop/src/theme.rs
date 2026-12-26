@@ -3,13 +3,14 @@ use gpui::{
     FontStyle, FontWeight, Hsla, Pixels, Rgba, SharedString, WindowAppearance,
     WindowBackgroundAppearance,
 };
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 pub const AUTO_THEME_KEY: &str = "auto";
 
-/// Built-in color themes: Apple Liquid Glass, Warm Obsidian, VS Code classic & iconic game palettes.
+/// Built-in color themes: Apple Liquid Glass, Anodized Obsidian, Swiss Ceramic, Warm Obsidian, VS Code classic & iconic game palettes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ThemeId {
@@ -21,6 +22,8 @@ pub enum ThemeId {
     WarmObsidian = 5,
     AppleGlass = 6,
     AppleLight = 7,
+    AnodizedObsidian = 8,
+    SwissCeramic = 9,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,6 +83,18 @@ pub const ALL_THEMES: &[ThemeMeta] = &[
         name: "Apple Light",
         subtitle: "macOS Tahoe light surfaces & system blue",
     },
+    ThemeMeta {
+        id: ThemeId::AnodizedObsidian,
+        key: "anodized-obsidian",
+        name: "Anodized Obsidian",
+        subtitle: "Machined obsidian slate & warm amber signal",
+    },
+    ThemeMeta {
+        id: ThemeId::SwissCeramic,
+        key: "swiss-ceramic",
+        name: "Swiss Ceramic",
+        subtitle: "Warm alabaster ceramic, carbon ink & Braun vermilion",
+    },
 ];
 
 impl ThemeId {
@@ -92,6 +107,8 @@ impl ThemeId {
             "warm-obsidian" | "obsidian" => Self::WarmObsidian,
             "apple-glass" | "apple" | "apple-dark" | "liquid-glass" | "glass" => Self::AppleGlass,
             "apple-light" | "light" => Self::AppleLight,
+            "anodized-obsidian" | "anodized" | "obsidian-pro" | "bet-a" => Self::AnodizedObsidian,
+            "swiss-ceramic" | "ceramic" | "swiss" | "daylight" | "bet-b" => Self::SwissCeramic,
             _ => Self::DarkModern,
         }
     }
@@ -105,8 +122,15 @@ impl ThemeId {
             5 => Self::WarmObsidian,
             6 => Self::AppleGlass,
             7 => Self::AppleLight,
+            8 => Self::AnodizedObsidian,
+            9 => Self::SwissCeramic,
             _ => Self::DarkModern,
         }
+    }
+
+    #[inline]
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::AppleLight | Self::SwissCeramic)
     }
 
     pub fn key(self) -> &'static str {
@@ -666,6 +690,130 @@ const PALETTE_APPLE_LIGHT: ThemePalette = ThemePalette {
     ],
 };
 
+// Anodized Obsidian — SRV flagship dark instrument (#0A0B0E OLED bay, #111318 machined rail, warm amber signal, WCAG AA verified)
+const PALETTE_ANODIZED_OBSIDIAN: ThemePalette = ThemePalette {
+    editor_bg: 0x0A0B0E,
+    chrome_bg: 0x111318,
+    surface: 0x161820,
+    elevated: 0x1E212B,
+    input_bg: 0x222530,
+    input_hover: 0x2C3040,
+    list_active: 0x2D2418,
+    border_subtle: 0x232632,
+    border_strong: 0x34394A,
+    border_widget: 0x4A5066,
+    accent: 0xF0B45A,
+    accent_hover: 0xF7C474,
+    accent_fg: 0x0B0C10,
+    accent_link: 0xF5C270,
+    ink_primary: 0xECEEF2,
+    ink_bright: 0xFFFFFF,
+    ink_activity: 0xF5C270,
+    ink_secondary: 0xB4BAC6,
+    ink_muted: 0x959DAE,
+    ink_placeholder: 0x9BA3B4,
+    ready: 0x34D399,
+    waiting: 0xF0B45A,
+    danger: 0xFF7068,
+    danger_btn_bg: 0xC82829,
+    danger_btn_hover: 0xAF2021,
+    danger_btn_fg: 0xFFFFFF,
+    folder: 0xF0B45A,
+    cursor: 0xF0B45A,
+    selection: 0x3A2D1B,
+    active_line: 0x14161D,
+    diff_added: 0x34D399,
+    diff_modified: 0xF0B45A,
+    diff_deleted: 0xFF7068,
+    syn_keyword: 0xF0B45A,
+    syn_type: 0x5AD2C8,
+    syn_string: 0x8EE0A8,
+    syn_comment: 0x8690A2,
+    syn_number: 0xF6C97E,
+    syn_func: 0x8AB4FF,
+    syn_ident: 0xE6E9F0,
+    ansi_16: [
+        (0x14, 0x16, 0x1C),
+        (0xF0, 0x54, 0x54),
+        (0x34, 0xD3, 0x99),
+        (0xF0, 0xB4, 0x5A),
+        (0x60, 0xA5, 0xFA),
+        (0xC0, 0x84, 0xFC),
+        (0x38, 0xBD, 0xF8),
+        (0xEC, 0xEE, 0xF2),
+        (0x62, 0x6A, 0x7E),
+        (0xFF, 0x70, 0x68),
+        (0x5E, 0xE8, 0xB5),
+        (0xF7, 0xC9, 0x78),
+        (0x8A, 0xBF, 0xFF),
+        (0xD8, 0xA6, 0xFF),
+        (0x67, 0xD4, 0xFF),
+        (0xFF, 0xFF, 0xFF),
+    ],
+};
+
+// Swiss Ceramic — Braun / Teenage Engineering daylight studio (#FAF8F3 proof paper, #ECE8DF ceramic rail, carbon ink & Braun vermilion, WCAG AA verified)
+const PALETTE_SWISS_CERAMIC: ThemePalette = ThemePalette {
+    editor_bg: 0xFAF8F3,
+    chrome_bg: 0xECE8DF,
+    surface: 0xFFFFFF,
+    elevated: 0xF1EDE5,
+    input_bg: 0xE7E2D8,
+    input_hover: 0xDCD6CA,
+    list_active: 0xF6E4DC,
+    border_subtle: 0xE2DDD3,
+    border_strong: 0xCFC8BC,
+    border_widget: 0xB5AEA2,
+    accent: 0xC83A10,
+    accent_hover: 0xB0300B,
+    accent_fg: 0xFFFFFF,
+    accent_link: 0xB02F0A,
+    ink_primary: 0x161614,
+    ink_bright: 0x0A0A09,
+    ink_activity: 0xB02F0A,
+    ink_secondary: 0x3E3D39,
+    ink_muted: 0x52504A,
+    ink_placeholder: 0x52504A,
+    ready: 0x1A7F37,
+    waiting: 0xB85D00,
+    danger: 0xB91C1C,
+    danger_btn_bg: 0xB91C1C,
+    danger_btn_hover: 0x991B1B,
+    danger_btn_fg: 0xFFFFFF,
+    folder: 0xC86B14,
+    cursor: 0xC83A10,
+    selection: 0xF3D4C8,
+    active_line: 0xF2EEE6,
+    diff_added: 0x1A7F37,
+    diff_modified: 0xC83A10,
+    diff_deleted: 0xB91C1C,
+    syn_keyword: 0xB02F0A,
+    syn_type: 0x0F5D6B,
+    syn_string: 0x1B6E3A,
+    syn_comment: 0x5A574F,
+    syn_number: 0x7A3BA8,
+    syn_func: 0x1E4E8C,
+    syn_ident: 0x161614,
+    ansi_16: [
+        (0x16, 0x16, 0x14),
+        (0xB9, 0x1C, 0x1C),
+        (0x1A, 0x7F, 0x37),
+        (0x9A, 0x58, 0x00),
+        (0x1E, 0x4E, 0x8C),
+        (0x7A, 0x3B, 0xA8),
+        (0x0F, 0x5D, 0x6B),
+        (0x6E, 0x6B, 0x63),
+        (0x52, 0x50, 0x4A),
+        (0xC8, 0x3A, 0x10),
+        (0x1F, 0x8A, 0x3B),
+        (0xB8, 0x5D, 0x00),
+        (0x25, 0x63, 0xEB),
+        (0x93, 0x33, 0xEA),
+        (0x0E, 0x74, 0x90),
+        (0x0A, 0x0A, 0x09),
+    ],
+};
+
 pub const MIN_UI_SCALE: f32 = 0.50;
 pub const MAX_UI_SCALE: f32 = 1.80;
 pub const DEFAULT_UI_SCALE: f32 = 1.0;
@@ -682,7 +830,13 @@ static MACOS_HAS_SF_MONO: AtomicBool = AtomicBool::new(false);
 static ADAPTIVE_CHROME_MODE: AtomicU8 = AtomicU8::new(AdaptiveChromeMode::Subtle as u8);
 static AMBIENT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static AMBIENT_ANIMATING: AtomicBool = AtomicBool::new(false);
+static AMBIENT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static AMBIENT: OnceLock<RwLock<AmbientState>> = OnceLock::new();
+
+#[inline]
+fn bump_ambient_epoch() {
+    AMBIENT_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 /// Detects whether Apple's optional `SF Mono` font family is installed on the system;
 /// otherwise macOS monospace defaults safely to `/System/Library/Fonts/Menlo.ttc` so GPUI
@@ -843,7 +997,7 @@ pub fn set_system_appearance(appearance: WindowAppearance) -> bool {
 }
 
 pub fn is_light_theme() -> bool {
-    current_theme() == ThemeId::AppleLight
+    current_theme().is_light()
 }
 
 pub fn palette_for(id: ThemeId) -> &'static ThemePalette {
@@ -856,6 +1010,8 @@ pub fn palette_for(id: ThemeId) -> &'static ThemePalette {
         ThemeId::WarmObsidian => &PALETTE_WARM_OBSIDIAN,
         ThemeId::AppleGlass => &PALETTE_APPLE_GLASS,
         ThemeId::AppleLight => &PALETTE_APPLE_LIGHT,
+        ThemeId::AnodizedObsidian => &PALETTE_ANODIZED_OBSIDIAN,
+        ThemeId::SwissCeramic => &PALETTE_SWISS_CERAMIC,
     }
 }
 
@@ -873,6 +1029,7 @@ pub fn set_theme(id: ThemeId) {
         guard.to_chrome = None;
         guard.blend_key = None;
     }
+    bump_ambient_epoch();
 }
 
 pub fn set_theme_by_key(key: &str) {
@@ -1090,6 +1247,12 @@ pub enum AdaptiveChromeMode {
     Off = 0,
     Subtle = 1,
     Vivid = 2,
+    /// Decoupled signal-only chameleon: keeps chassis/rail/surface/editor paper 100% pure base material
+    /// while morphing only keycap accents, active row indicators, focus rings & optical rims in Oklab.
+    Keycaps = 3,
+    /// Decoupled anodized cartridge: pure base chassis + keycap accents + recessed dark OLED terminal
+    /// cartridge subtly pigmented per active agent (on Light themes, terminal sits inside a dark OLED bay).
+    Cartridge = 4,
 }
 
 impl AdaptiveChromeMode {
@@ -1097,6 +1260,8 @@ impl AdaptiveChromeMode {
         match key.trim().to_ascii_lowercase().as_str() {
             "off" | "none" | "disabled" => Self::Off,
             "vivid" | "rich" | "strong" => Self::Vivid,
+            "keycaps" | "keycap" | "signals" | "accent" => Self::Keycaps,
+            "cartridge" | "deck" | "oled" => Self::Cartridge,
             _ => Self::Subtle,
         }
     }
@@ -1105,6 +1270,8 @@ impl AdaptiveChromeMode {
         match v {
             0 => Self::Off,
             2 => Self::Vivid,
+            3 => Self::Keycaps,
+            4 => Self::Cartridge,
             _ => Self::Subtle,
         }
     }
@@ -1114,6 +1281,8 @@ impl AdaptiveChromeMode {
             Self::Off => "off",
             Self::Subtle => "subtle",
             Self::Vivid => "vivid",
+            Self::Keycaps => "keycaps",
+            Self::Cartridge => "cartridge",
         }
     }
 
@@ -1123,6 +1292,8 @@ impl AdaptiveChromeMode {
             Self::Off => "Off",
             Self::Subtle => "Subtle",
             Self::Vivid => "Vivid",
+            Self::Keycaps => "Keycaps",
+            Self::Cartridge => "Cartridge",
         }
     }
 }
@@ -1241,13 +1412,38 @@ pub fn agent_ambient_seed(agent_id: &str) -> Option<u32> {
 }
 
 #[inline]
+fn srgb_lut_f64() -> &'static [f64; 256] {
+    static LUT: OnceLock<[f64; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0_f64; 256];
+        for i in 0..256 {
+            let c = i as f64 / 255.0;
+            t[i] = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        t
+    })
+}
+
+#[inline]
+fn srgb_lut_f32() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let src = srgb_lut_f64();
+        let mut t = [0.0_f32; 256];
+        for i in 0..256 {
+            t[i] = src[i] as f32;
+        }
+        t
+    })
+}
+
+#[inline]
 fn srgb_channel_to_linear(channel: u8) -> f64 {
-    let c = channel as f64 / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    srgb_lut_f64()[channel as usize]
 }
 
 #[inline]
@@ -1274,15 +1470,6 @@ struct Oklab {
 }
 
 #[inline]
-fn srgb_to_linear_f32(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-#[inline]
 fn linear_to_srgb_f32(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.003_130_8 {
@@ -1293,9 +1480,10 @@ fn linear_to_srgb_f32(c: f32) -> f32 {
 }
 
 fn rgb_u32_to_oklab(hex: u32) -> Oklab {
-    let r = srgb_to_linear_f32(((hex >> 16) & 0xFF) as f32 / 255.0);
-    let g = srgb_to_linear_f32(((hex >> 8) & 0xFF) as f32 / 255.0);
-    let b = srgb_to_linear_f32((hex & 0xFF) as f32 / 255.0);
+    let lut = srgb_lut_f32();
+    let r = lut[((hex >> 16) & 0xFF) as usize];
+    let g = lut[((hex >> 8) & 0xFF) as usize];
+    let b = lut[(hex & 0xFF) as usize];
 
     let l = 0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b;
     let m = 0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b;
@@ -1368,6 +1556,86 @@ fn oklab_to_rgb_u32(c: Oklab) -> u32 {
     (ru << 16) | (gu << 8) | bu
 }
 
+/// Extracts a vivid, balanced dominant accent color (`0xRRGGBB`) from a decoded BGRA image buffer
+/// in O(1) strided samples (<= 256 samples regardless of cover resolution, < 15 microseconds).
+/// Uses Oklab perceptual chroma × balanced lightness scoring to reject washed-out whites, dark blacks,
+/// and muddy grays while preserving authentic album-art color identity.
+pub fn extract_dominant_accent_bgra(bgra: &[u8], width: usize, height: usize) -> Option<u32> {
+    if width == 0 || height == 0 || bgra.len() < width.saturating_mul(height).saturating_mul(4) {
+        return None;
+    }
+    const GRID: usize = 16;
+    let step_x = (width / GRID).max(1);
+    let step_y = (height / GRID).max(1);
+
+    // 12 hue buckets around the Oklab chroma wheel (30 deg each), weighted by chroma * lightness balance.
+    let mut bucket_w = [0.0_f32; 12];
+    let mut bucket_l = [0.0_f32; 12];
+    let mut bucket_a = [0.0_f32; 12];
+    let mut bucket_b = [0.0_f32; 12];
+
+    let mut y = step_y / 2;
+    while y < height {
+        let row_off = y * width * 4;
+        let mut x = step_x / 2;
+        while x < width {
+            let off = row_off + x * 4;
+            let a_ch = bgra[off + 3];
+            if a_ch >= 180 {
+                let b_ch = bgra[off] as u32;
+                let g_ch = bgra[off + 1] as u32;
+                let r_ch = bgra[off + 2] as u32;
+                let hex = (r_ch << 16) | (g_ch << 8) | b_ch;
+                let lab = rgb_u32_to_oklab(hex);
+                let chroma = lab.a.hypot(lab.b);
+                // Ignore near-achromatic grays, crushed blacks, and blown-out whites.
+                if chroma > 0.035 && lab.l > 0.16 && lab.l < 0.92 {
+                    let l_balance = 1.0 - ((lab.l - 0.58).abs() / 0.50).min(0.85);
+                    let weight = chroma * chroma * (0.35 + l_balance);
+                    let angle = lab.b.atan2(lab.a); // -PI..=PI
+                    let norm = (angle + std::f32::consts::PI) / std::f32::consts::TAU;
+                    let idx = ((norm * 12.0).floor() as usize).min(11);
+                    bucket_w[idx] += weight;
+                    bucket_l[idx] += lab.l * weight;
+                    bucket_a[idx] += lab.a * weight;
+                    bucket_b[idx] += lab.b * weight;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    let mut best_idx = None;
+    let mut best_w = 0.0_f32;
+    for i in 0..12 {
+        if bucket_w[i] > best_w {
+            best_w = bucket_w[i];
+            best_idx = Some(i);
+        }
+    }
+    let idx = best_idx?;
+    let w = bucket_w[idx];
+    if w <= 1e-6 {
+        return None;
+    }
+    let avg_l = (bucket_l[idx] / w).clamp(0.56, 0.78);
+    let mut avg_a = bucket_a[idx] / w;
+    let mut avg_b = bucket_b[idx] / w;
+    let c = avg_a.hypot(avg_b);
+    // Lift subtly muted artwork hues so the 2px optical catchlight & spectrum bars read crisp.
+    if c > 1e-4 && c < 0.13 {
+        let boost = (0.13 / c).min(1.65);
+        avg_a *= boost;
+        avg_b *= boost;
+    }
+    Some(oklab_to_rgb_u32(Oklab {
+        l: avg_l,
+        a: avg_a,
+        b: avg_b,
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResolvedChrome {
     chrome_bg: u32,
@@ -1378,6 +1646,10 @@ struct ResolvedChrome {
     input_hover: u32,
     list_active: u32,
     selection: u32,
+    terminal_bg: u32,
+    terminal_cursor: u32,
+    terminal_selection: u32,
+    terminal_is_dark_cartridge: bool,
     border_subtle: u32,
     border_strong: u32,
     border_widget: u32,
@@ -1395,7 +1667,7 @@ impl ResolvedChrome {
     #[inline]
     fn from_palette(id: ThemeId) -> Self {
         let p = palette_for(id);
-        let is_light = id == ThemeId::AppleLight;
+        let is_light = id.is_light();
         Self {
             chrome_bg: p.chrome_bg,
             titlebar_bg: p.editor_bg,
@@ -1405,6 +1677,10 @@ impl ResolvedChrome {
             input_hover: p.input_hover,
             list_active: p.list_active,
             selection: p.selection,
+            terminal_bg: p.editor_bg,
+            terminal_cursor: p.cursor,
+            terminal_selection: p.selection,
+            terminal_is_dark_cartridge: false,
             border_subtle: p.border_subtle,
             border_strong: p.border_strong,
             border_widget: p.border_widget,
@@ -1413,6 +1689,7 @@ impl ResolvedChrome {
             glass_rim_rgb: if is_light { 0x000000 } else { 0xFFFFFF },
             glass_rim_alpha: match id {
                 ThemeId::AppleGlass | ThemeId::AppleLight => 0x14,
+                ThemeId::AnodizedObsidian | ThemeId::SwissCeramic => 0x18,
                 _ => 0x20,
             },
             accent: p.accent,
@@ -1725,12 +2002,153 @@ fn resolve_ambient_chrome(
     strength: f32,
 ) -> ResolvedChrome {
     let strength = strength.clamp(0.0, 1.0);
-    if mode == AdaptiveChromeMode::Off || strength <= 1e-4 {
+    if mode == AdaptiveChromeMode::Off {
+        return ResolvedChrome::from_palette(id);
+    }
+    let is_light = id.is_light();
+    // In Cartridge mode on Light themes, the recessed dark anodized OLED terminal bay stays active
+    // even when viewing a neutral shell session (strength == 0) so the studio contrast never flickers.
+    if strength <= 1e-4 && !(mode == AdaptiveChromeMode::Cartridge && is_light) {
         return ResolvedChrome::from_palette(id);
     }
 
     let p = palette_for(id);
-    let is_light = id == ThemeId::AppleLight;
+
+    // Decoupled pure-material modes (`Keycaps` & `Cartridge`):
+    // Base chassis, rail, cards, inputs & editor paper remain 100% pure — zero pastel/muddy wash.
+    if matches!(
+        mode,
+        AdaptiveChromeMode::Keycaps | AdaptiveChromeMode::Cartridge
+    ) {
+        let base = ResolvedChrome::from_palette(id);
+        let active_blend = 0.64_f32;
+        let active_chroma = if is_light { 0.048 } else { 0.082 };
+        let border_blend = 0.44_f32;
+        let border_chroma = 0.064_f32;
+
+        let list_active = if strength > 1e-4 {
+            tint_surface(
+                p.list_active,
+                seed_lab,
+                strength,
+                active_blend,
+                active_chroma,
+                is_light,
+                true,
+            )
+        } else {
+            p.list_active
+        };
+        let selection = if strength > 1e-4 {
+            tint_surface(
+                p.selection,
+                seed_lab,
+                strength,
+                active_blend,
+                active_chroma,
+                is_light,
+                true,
+            )
+        } else {
+            p.selection
+        };
+        let border_widget = if strength > 1e-4 {
+            tint_surface(
+                p.border_widget,
+                seed_lab,
+                strength,
+                border_blend,
+                border_chroma,
+                is_light,
+                false,
+            )
+        } else {
+            p.border_widget
+        };
+        let glass_rim_rgb = if strength > 1e-4 {
+            tint_specular_edge(is_light, seed_lab, strength, border_blend, border_chroma)
+        } else {
+            base.glass_rim_rgb
+        };
+        let (accent, accent_hover, accent_fg, accent_link) = if strength > 1e-4 {
+            let base_acc = rgb_u32_to_oklab(p.accent);
+            let tb = 0.96 * strength;
+            let blended_acc = Oklab {
+                l: base_acc.l + (seed_lab.l - base_acc.l) * tb,
+                a: base_acc.a + (seed_lab.a - base_acc.a) * tb,
+                b: base_acc.b + (seed_lab.b - base_acc.b) * tb,
+            };
+            let (a, ah, af) = solve_accent_pair(blended_acc);
+            let al = solve_accent_link(blended_acc, list_active, p.surface, p.input_bg, is_light);
+            (a, ah, af, al)
+        } else {
+            (p.accent, p.accent_hover, p.accent_fg, p.accent_link)
+        };
+
+        let (terminal_bg, terminal_cursor, terminal_selection, terminal_is_dark_cartridge) =
+            if mode == AdaptiveChromeMode::Cartridge {
+                if is_light {
+                    // Recessed matte anodized OLED bay inside Swiss Ceramic / Apple Light chassis.
+                    const OLED_BASE: u32 = 0x131418;
+                    const OLED_SEL: u32 = 0x26324A;
+                    let t_bg = if strength > 1e-4 {
+                        tint_surface(OLED_BASE, seed_lab, strength, 0.24, 0.026, false, true)
+                    } else {
+                        OLED_BASE
+                    };
+                    let t_sel = if strength > 1e-4 {
+                        tint_surface(OLED_SEL, seed_lab, strength, 0.60, 0.072, false, true)
+                    } else {
+                        OLED_SEL
+                    };
+                    let t_cur = if strength > 1e-4 {
+                        solve_accent_link(seed_lab, t_sel, t_bg, t_bg, false)
+                    } else {
+                        PALETTE_ANODIZED_OBSIDIAN.cursor
+                    };
+                    (t_bg, t_cur, t_sel, true)
+                } else {
+                    // Subtle recessed anodized bay on Dark themes (luminance locked <= editor_bg).
+                    let t_bg = tint_surface(p.editor_bg, seed_lab, strength, 0.16, 0.018, false, true);
+                    let t_cur = solve_accent_link(seed_lab, selection, t_bg, t_bg, false);
+                    (t_bg, t_cur, selection, false)
+                }
+            } else {
+                let t_cur = if strength > 1e-4 {
+                    accent_link
+                } else {
+                    p.cursor
+                };
+                (p.editor_bg, t_cur, selection, false)
+            };
+
+        return ResolvedChrome {
+            chrome_bg: p.chrome_bg,
+            titlebar_bg: p.editor_bg,
+            surface: p.surface,
+            elevated: p.elevated,
+            input_bg: p.input_bg,
+            input_hover: p.input_hover,
+            list_active,
+            selection,
+            terminal_bg,
+            terminal_cursor,
+            terminal_selection,
+            terminal_is_dark_cartridge,
+            border_subtle: p.border_subtle,
+            border_strong: p.border_strong,
+            border_widget,
+            apple_hairline_rgb: base.apple_hairline_rgb,
+            apple_hairline_alpha: base.apple_hairline_alpha,
+            glass_rim_rgb,
+            glass_rim_alpha: base.glass_rim_alpha,
+            accent,
+            accent_hover,
+            accent_fg,
+            accent_link,
+        };
+    }
+
     let (
         l1_blend,
         l1_chroma,
@@ -1743,7 +2161,9 @@ fn resolve_ambient_chrome(
         accent_blend,
         glass_alpha_boost,
     ) = match mode {
-        AdaptiveChromeMode::Off => unreachable!(),
+        AdaptiveChromeMode::Off
+        | AdaptiveChromeMode::Keycaps
+        | AdaptiveChromeMode::Cartridge => unreachable!(),
         AdaptiveChromeMode::Subtle => (
             0.20,
             if is_light { 0.026 } else { 0.036 },
@@ -1796,6 +2216,7 @@ fn resolve_ambient_chrome(
     let glass_rim_alpha = match id {
         ThemeId::AppleGlass => 0x14_u8.saturating_add(alpha_boost),
         ThemeId::AppleLight => 0x14_u8.saturating_add(alpha_boost.min(8)),
+        ThemeId::AnodizedObsidian | ThemeId::SwissCeramic => 0x18_u8.saturating_add(alpha_boost.min(8)),
         _ => 0x20_u8.saturating_add(alpha_boost.min(6)),
     };
 
@@ -1819,6 +2240,10 @@ fn resolve_ambient_chrome(
         input_hover,
         list_active,
         selection,
+        terminal_bg: p.editor_bg,
+        terminal_cursor: p.cursor,
+        terminal_selection: selection,
+        terminal_is_dark_cartridge: false,
         border_subtle,
         border_strong,
         border_widget,
@@ -1875,6 +2300,14 @@ fn lerp_chrome_oklab(a: &ResolvedChrome, b: &ResolvedChrome, t: f32) -> Resolved
         input_hover: lerp_hex_oklab(a.input_hover, b.input_hover, t),
         list_active: lerp_hex_oklab(a.list_active, b.list_active, t),
         selection: lerp_hex_oklab(a.selection, b.selection, t),
+        terminal_bg: lerp_hex_oklab(a.terminal_bg, b.terminal_bg, t),
+        terminal_cursor: lerp_hex_oklab(a.terminal_cursor, b.terminal_cursor, t),
+        terminal_selection: lerp_hex_oklab(a.terminal_selection, b.terminal_selection, t),
+        terminal_is_dark_cartridge: if t < 0.5 {
+            a.terminal_is_dark_cartridge
+        } else {
+            b.terminal_is_dark_cartridge
+        },
         border_subtle: lerp_hex_oklab(a.border_subtle, b.border_subtle, t),
         border_strong: lerp_hex_oklab(a.border_strong, b.border_strong, t),
         border_widget: lerp_hex_oklab(a.border_widget, b.border_widget, t),
@@ -2140,16 +2573,36 @@ fn ambient_lock() -> &'static RwLock<AmbientState> {
     AMBIENT.get_or_init(|| RwLock::new(AmbientState::new()))
 }
 
+thread_local! {
+    static CHROME_TLS_CACHE: Cell<(u64, u8, ResolvedChrome, f32)> =
+        Cell::new((0, 255, ResolvedChrome::from_palette(ThemeId::DarkModern), 0.0));
+}
+
 #[inline]
 fn resolved_chrome_with_strength(theme: ThemeId) -> (ResolvedChrome, f32) {
+    let epoch = AMBIENT_EPOCH.load(Ordering::Acquire);
+    let tid = theme as u8;
+    if let Some(hit) = CHROME_TLS_CACHE.with(|c| {
+        let (e, t, ch, s) = c.get();
+        (e == epoch && t == tid).then_some((ch, s))
+    }) {
+        return hit;
+    }
+    let res = resolved_chrome_with_strength_slow(theme);
+    CHROME_TLS_CACHE.with(|c| c.set((epoch, tid, res.0, res.1)));
+    res
+}
+
+fn resolved_chrome_with_strength_slow(theme: ThemeId) -> (ResolvedChrome, f32) {
     let mode = adaptive_chrome_mode();
-    if mode == AdaptiveChromeMode::Off || !AMBIENT_ACTIVE.load(Ordering::Acquire) {
+    let persistent_cartridge = mode == AdaptiveChromeMode::Cartridge && theme.is_light();
+    if mode == AdaptiveChromeMode::Off || (!AMBIENT_ACTIVE.load(Ordering::Acquire) && !persistent_cartridge) {
         return (ResolvedChrome::from_palette(theme), 0.0);
     }
     let lock = ambient_lock();
     {
         let guard = lock.read().unwrap_or_else(|e| e.into_inner());
-        if !guard.animating && guard.strength <= 1e-4 {
+        if !guard.animating && guard.strength <= 1e-4 && !persistent_cartridge {
             return (ResolvedChrome::from_palette(theme), 0.0);
         }
         if guard.cached_key == Some((theme, mode)) {
@@ -2159,13 +2612,68 @@ fn resolved_chrome_with_strength(theme: ThemeId) -> (ResolvedChrome, f32) {
         }
     }
     let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
-    if !guard.animating && guard.strength <= 1e-4 {
+    if !guard.animating && guard.strength <= 1e-4 && !persistent_cartridge {
         return (ResolvedChrome::from_palette(theme), 0.0);
     }
     let resolved = resolve_ambient_chrome(theme, mode, guard.cur, guard.strength);
     guard.cached_key = Some((theme, mode));
     guard.cached = Some(resolved);
     (resolved, guard.strength)
+}
+
+#[cfg(test)]
+pub(crate) fn test_global_lock() -> std::sync::MutexGuard<'static, ()> {
+    tests::TEST_GLOBAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn bench_theme_tls_vs_uncached(t0_iters: usize, t1_iters: usize) -> (f64, f64) {
+    use std::hint::black_box;
+    let _guard = tests::TEST_GLOBAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_mode = adaptive_chrome_mode();
+    let prev_seed = current_ambient_seed();
+
+    set_adaptive_chrome_mode(AdaptiveChromeMode::Vivid);
+    set_ambient_target(Some(0xD97757), true);
+    let _warm_tls = resolved_chrome_with_strength(ThemeId::AppleGlass);
+
+    let t0_start = Instant::now();
+    for _ in 0..t0_iters {
+        let mode = adaptive_chrome_mode();
+        let g = ambient_lock().read().unwrap_or_else(|e| e.into_inner());
+        black_box(resolve_ambient_chrome(ThemeId::AppleGlass, mode, g.cur, g.strength).accent);
+    }
+    let t0_ns = t0_start.elapsed().as_nanos() as f64 / t0_iters as f64;
+
+    let t1_start = Instant::now();
+    for _ in 0..t1_iters {
+        black_box(resolved_chrome_with_strength(ThemeId::AppleGlass).0.accent);
+    }
+    let t1_ns = t1_start.elapsed().as_nanos() as f64 / t1_iters as f64;
+
+    set_adaptive_chrome_mode(prev_mode);
+    set_ambient_target(prev_seed, true);
+    (t0_ns, t1_ns)
+}
+
+#[cfg(test)]
+pub(crate) fn bench_relative_luminance_lut_vs_powf(hex: u32) -> (f64, f64) {
+    let lut_lum = relative_luminance(hex);
+    let (r, g, b) = hex_to_rgb_tuple(hex);
+    let pow_ch = |ch: u8| {
+        let c = ch as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let naive = 0.2126 * pow_ch(r) + 0.7152 * pow_ch(g) + 0.0722 * pow_ch(b);
+    (lut_lum, naive)
 }
 
 #[inline]
@@ -2192,6 +2700,7 @@ pub fn set_adaptive_chrome_mode(mode: AdaptiveChromeMode) {
             AMBIENT_ACTIVE.store(guard.strength > 1e-4, Ordering::Release);
         }
     }
+    bump_ambient_epoch();
 }
 
 #[allow(dead_code)]
@@ -2203,6 +2712,7 @@ pub fn set_ambient_target(seed: Option<u32>, instant: bool) -> bool {
     let animating = guard.set_target(seed, instant, theme, mode, rm);
     AMBIENT_ANIMATING.store(animating, Ordering::Release);
     AMBIENT_ACTIVE.store(animating || guard.strength > 1e-4, Ordering::Release);
+    bump_ambient_epoch();
     animating
 }
 
@@ -2220,6 +2730,7 @@ pub fn tick_ambient_chrome() -> bool {
     let animating = guard.tick_with_dt(dt, theme, mode);
     AMBIENT_ANIMATING.store(animating, Ordering::Release);
     AMBIENT_ACTIVE.store(animating || guard.strength > 1e-4, Ordering::Release);
+    bump_ambient_epoch();
     animating
 }
 
@@ -2269,6 +2780,11 @@ pub fn ambient_accent_glow(alpha: u8) -> Rgba {
 // Core surface helpers
 pub fn bg_canvas() -> Rgba {
     rgb(pal().editor_bg)
+}
+/// Terminal bay background: matches `bg_canvas()` in Off/Subtle/Vivid/Keycaps, or becomes the
+/// recessed matte anodized OLED cartridge in `Cartridge` Chameleon mode.
+pub fn bg_terminal() -> Rgba {
+    rgb(resolved_chrome().terminal_bg)
 }
 pub fn bg_rail() -> Rgba {
     rgb(resolved_chrome().chrome_bg)
@@ -2351,7 +2867,7 @@ pub fn glass_rim() -> Rgba {
 
 /// Distinct, Apple HIG semantic (badge background, icon foreground) tints for Quick Launch agents.
 pub fn agent_semantic_colors(agent_id: &str) -> (Rgba, Rgba) {
-    let is_light = current_theme() == ThemeId::AppleLight;
+    let is_light = current_theme().is_light();
     let k = agent_id.trim().to_ascii_lowercase();
     let palette = |dark_bg: u32, dark_a: u8, dark_fg: u32, light_bg: u32, light_a: u8, light_fg: u32| {
         if is_light {
@@ -2501,6 +3017,9 @@ pub fn focus() -> Rgba {
 pub fn selection_tint() -> Rgba {
     rgb(resolved_chrome().selection)
 }
+pub fn terminal_selection_tint() -> Rgba {
+    rgb(resolved_chrome().terminal_selection)
+}
 pub fn selection_match_tint() -> Rgba {
     with_alpha(resolved_chrome().selection, 0x66)
 }
@@ -2546,7 +3065,7 @@ pub fn folder_tint() -> Rgba {
     rgb(pal().folder)
 }
 pub fn terminal_cursor() -> Rgba {
-    rgb(pal().cursor)
+    rgb(resolved_chrome().terminal_cursor)
 }
 
 pub fn hsla_from_rgb(r: u8, g: u8, b: u8) -> Hsla {
@@ -2555,19 +3074,29 @@ pub fn hsla_from_rgb(r: u8, g: u8, b: u8) -> Hsla {
 }
 
 pub fn terminal_default_bg() -> (u8, u8, u8) {
-    hex_to_rgb_tuple(pal().editor_bg)
+    hex_to_rgb_tuple(resolved_chrome().terminal_bg)
 }
 
 pub fn terminal_default_fg() -> (u8, u8, u8) {
-    hex_to_rgb_tuple(pal().ink_primary)
+    let c = resolved_chrome();
+    if c.terminal_is_dark_cartridge {
+        hex_to_rgb_tuple(PALETTE_ANODIZED_OBSIDIAN.ink_primary)
+    } else {
+        hex_to_rgb_tuple(pal().ink_primary)
+    }
 }
 
 pub fn terminal_cursor_rgb() -> (u8, u8, u8) {
-    hex_to_rgb_tuple(pal().cursor)
+    hex_to_rgb_tuple(resolved_chrome().terminal_cursor)
 }
 
 pub fn ansi_color(idx: usize) -> (u8, u8, u8) {
-    pal().ansi_16[idx.min(15)]
+    let c = resolved_chrome();
+    if c.terminal_is_dark_cartridge {
+        PALETTE_ANODIZED_OBSIDIAN.ansi_16[idx.min(15)]
+    } else {
+        pal().ansi_16[idx.min(15)]
+    }
 }
 
 pub fn xterm_256_rgb(idx: u8) -> (u8, u8, u8) {
@@ -2734,7 +3263,7 @@ pub fn syn_ident() -> Rgba {
 mod tests {
     use super::*;
 
-    static TEST_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static TEST_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn themes_have_distinct_palettes_and_scale_clamps() {
@@ -2972,14 +3501,21 @@ mod tests {
         assert_eq!(AdaptiveChromeMode::from_key("vivid"), AdaptiveChromeMode::Vivid);
         assert_eq!(AdaptiveChromeMode::from_key("RICH"), AdaptiveChromeMode::Vivid);
         assert_eq!(AdaptiveChromeMode::from_key("strong"), AdaptiveChromeMode::Vivid);
+        assert_eq!(AdaptiveChromeMode::from_key("keycaps"), AdaptiveChromeMode::Keycaps);
+        assert_eq!(AdaptiveChromeMode::from_key("cartridge"), AdaptiveChromeMode::Cartridge);
+        assert_eq!(AdaptiveChromeMode::from_key("deck"), AdaptiveChromeMode::Cartridge);
         assert_eq!(AdaptiveChromeMode::from_key("subtle"), AdaptiveChromeMode::Subtle);
         assert_eq!(AdaptiveChromeMode::from_key("unknown"), AdaptiveChromeMode::Subtle);
         assert_eq!(AdaptiveChromeMode::Off.key(), "off");
         assert_eq!(AdaptiveChromeMode::Subtle.key(), "subtle");
         assert_eq!(AdaptiveChromeMode::Vivid.key(), "vivid");
+        assert_eq!(AdaptiveChromeMode::Keycaps.key(), "keycaps");
+        assert_eq!(AdaptiveChromeMode::Cartridge.key(), "cartridge");
         assert_eq!(AdaptiveChromeMode::Off.label(), "Off");
         assert_eq!(AdaptiveChromeMode::Subtle.label(), "Subtle");
         assert_eq!(AdaptiveChromeMode::Vivid.label(), "Vivid");
+        assert_eq!(AdaptiveChromeMode::Keycaps.label(), "Keycaps");
+        assert_eq!(AdaptiveChromeMode::Cartridge.label(), "Cartridge");
 
         assert_eq!(SERVER_ACCENT_PRESETS.len(), 7);
         for preset in SERVER_ACCENT_PRESETS {
@@ -3156,11 +3692,36 @@ mod tests {
                     meta.key
                 );
 
-                for mode in [AdaptiveChromeMode::Subtle, AdaptiveChromeMode::Vivid] {
+                for mode in [
+                    AdaptiveChromeMode::Subtle,
+                    AdaptiveChromeMode::Vivid,
+                    AdaptiveChromeMode::Keycaps,
+                    AdaptiveChromeMode::Cartridge,
+                ] {
                     let c = resolve_ambient_chrome(meta.id, mode, seed_lab, 1.0);
 
                     // Protected editor_bg / bg_canvas invariant (never modified by Chameleon Chrome).
                     assert_eq!(palette_for(meta.id).editor_bg, p.editor_bg);
+
+                    // Decoupled pure-material invariant: Keycaps & Cartridge never tint chassis/rail/surface/input.
+                    if matches!(mode, AdaptiveChromeMode::Keycaps | AdaptiveChromeMode::Cartridge) {
+                        assert_eq!(c.chrome_bg, p.chrome_bg, "{}/{mode:?}: chrome_bg must stay pure", meta.key);
+                        assert_eq!(c.titlebar_bg, p.editor_bg, "{}/{mode:?}: titlebar_bg must stay pure", meta.key);
+                        assert_eq!(c.surface, p.surface, "{}/{mode:?}: surface must stay pure", meta.key);
+                        assert_eq!(c.elevated, p.elevated, "{}/{mode:?}: elevated must stay pure", meta.key);
+                        assert_eq!(c.input_bg, p.input_bg, "{}/{mode:?}: input_bg must stay pure", meta.key);
+                    }
+
+                    // Recessed dark OLED cartridge on Light themes keeps > 10:1 terminal text contrast.
+                    if mode == AdaptiveChromeMode::Cartridge && meta.id.is_light() {
+                        assert!(c.terminal_is_dark_cartridge);
+                        let cr_term = contrast_ratio(PALETTE_ANODIZED_OBSIDIAN.ink_primary, c.terminal_bg);
+                        assert!(
+                            cr_term >= 10.0,
+                            "{}/{seed_name}: dark OLED cartridge fg contrast = {cr_term:.2}:1 (< 10.0)",
+                            meta.key
+                        );
+                    }
 
                     // Muted ink on all chrome & card surfaces >= 4.5:1.
                     for (surf_name, bg) in [

@@ -2055,6 +2055,7 @@ pub fn play_notification_key(
             let quote = clip.label.clone();
             let vol = volume.clamp(0.0, 1.0);
             std::thread::spawn(move || {
+                let _duck = crate::music::VoiceDuckGuard::acquire();
                 play_audio_file_blocking(&path, vol, kind);
             });
             return quote;
@@ -2069,6 +2070,7 @@ pub fn play_notification_key(
         let Some(wav_path) = cached_chime_path(kind, preset, volume, streak_step) else {
             return;
         };
+        let _duck = crate::music::VoiceDuckGuard::acquire();
         play_audio_file_blocking(&wav_path, 1.0, kind);
     });
     None

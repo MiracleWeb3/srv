@@ -64,6 +64,16 @@ pub const ARROW_LEFT: &str = "icons/arrow-left.svg";
 pub const ARROW_RIGHT: &str = "icons/arrow-right.svg";
 pub const CHEVRONS_UP_DOWN: &str = "icons/chevrons-up-down.svg";
 pub const SERVER_OFFLINE: &str = "icons/server-offline.svg";
+pub const MUSIC_NOTE: &str = "icons/music-note.svg";
+pub const PLAY: &str = "icons/play.svg";
+pub const PAUSE: &str = "icons/pause.svg";
+pub const SKIP_PREV: &str = "icons/skip-prev.svg";
+pub const SKIP_NEXT: &str = "icons/skip-next.svg";
+pub const VOLUME: &str = "icons/volume.svg";
+pub const VOLUME_MUTE: &str = "icons/volume-mute.svg";
+pub const REPEAT: &str = "icons/repeat.svg";
+pub const SHUFFLE: &str = "icons/shuffle.svg";
+pub const RADIO: &str = "icons/radio.svg";
 
 pub const ALL_ICONS: &[&str] = &[
     SRV_MARK,
@@ -125,6 +135,16 @@ pub const ALL_ICONS: &[&str] = &[
     ARROW_RIGHT,
     CHEVRONS_UP_DOWN,
     SERVER_OFFLINE,
+    MUSIC_NOTE,
+    PLAY,
+    PAUSE,
+    SKIP_PREV,
+    SKIP_NEXT,
+    VOLUME,
+    VOLUME_MUTE,
+    REPEAT,
+    SHUFFLE,
+    RADIO,
 ];
 
 pub fn icon(path: &'static str, size_px: f32, color: Rgba) -> Svg {
@@ -541,6 +561,71 @@ pub fn lookup_svg(path: &str) -> Option<&'static [u8]> {
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
   <path fill-rule="evenodd" clip-rule="evenodd" d="M2 2.5l.5-.5h11l.5.5v4l-.5.5H8.56l-1-1H13V3H3v3h2.44l-1 1H2.5L2 6.5v-4zm0 7l.5-.5h4.94l1 1H3v3h10v-3h-2.44l-1-1h3.94l.5.5v4l-.5.5h-11l-.5-.5v-4z"/>
   <path d="M2.35 1.65l12 12-.7.7-12-12 .7-.7z"/>
+</svg>"##,
+        ),
+        // Music player icons (clean 16x16 Codicon proportions)
+        MUSIC_NOTE => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path d="M6 12.25a2.25 2.25 0 1 1-1-1.87V3.6l8-1.45v7.6a2.25 2.25 0 1 1-1-1.87V4.45L6 5.54v6.71z"/>
+</svg>"##,
+        ),
+        PLAY => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <path d="M4.2 2.65a.65.65 0 0 1 .98-.56l8.4 5.35a.65.65 0 0 1 0 1.12l-8.4 5.35a.65.65 0 0 1-.98-.56V2.65z"/>
+</svg>"##,
+        ),
+        PAUSE => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <rect x="3.5" y="2.5" width="3.2" height="11" rx="0.9"/>
+  <rect x="9.3" y="2.5" width="3.2" height="11" rx="0.9"/>
+</svg>"##,
+        ),
+        SKIP_PREV => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <rect x="2.75" y="3" width="1.5" height="10" rx="0.5"/>
+  <path d="M12.6 3.1a.6.6 0 0 1 .9.52v8.76a.6.6 0 0 1-.9.52L5.5 8.52a.6.6 0 0 1 0-1.04l7.1-4.38z"/>
+</svg>"##,
+        ),
+        SKIP_NEXT => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000">
+  <rect x="11.75" y="3" width="1.5" height="10" rx="0.5"/>
+  <path d="M3.4 3.1a.6.6 0 0 0-.9.52v8.76a.6.6 0 0 0 .9.52l7.1-4.38a.6.6 0 0 0 0-1.04L3.4 3.1z"/>
+</svg>"##,
+        ),
+        VOLUME => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+  <path fill="#000" stroke="none" d="M2.2 6h2.6l3.4-2.8v9.6L4.8 10H2.2a.7.7 0 0 1-.7-.7V6.7a.7.7 0 0 1 .7-.7z"/>
+  <path d="M10.4 5.6a3.2 3.2 0 0 1 0 4.8"/>
+  <path d="M12.2 3.8a5.6 5.6 0 0 1 0 8.4"/>
+</svg>"##,
+        ),
+        VOLUME_MUTE => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+  <path fill="#000" stroke="none" d="M2.2 6h2.6l3.4-2.8v9.6L4.8 10H2.2a.7.7 0 0 1-.7-.7V6.7a.7.7 0 0 1 .7-.7z"/>
+  <path d="M10.5 5.8l4 4.4M14.5 5.8l-4 4.4"/>
+</svg>"##,
+        ),
+        REPEAT => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M11.5 2.5l2 2-2 2"/>
+  <path d="M2.5 7.5V6a1.5 1.5 0 0 1 1.5-1.5h9.5"/>
+  <path d="M4.5 13.5l-2-2 2-2"/>
+  <path d="M13.5 8.5V10a1.5 1.5 0 0 1-1.5 1.5H2.5"/>
+</svg>"##,
+        ),
+        SHUFFLE => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M11.8 2.8l2 2-2 2"/>
+  <path d="M11.8 9.2l2 2-2 2"/>
+  <path d="M2.2 4.8h2.6l5.4 6.4h3.5"/>
+  <path d="M2.2 11.2h2.6l1.8-2.1M9.2 6.5l1-1.7h3.5"/>
+</svg>"##,
+        ),
+        RADIO => Some(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="8" cy="8.5" r="1.4" fill="#000" stroke="none"/>
+  <path d="M5.4 11.1a3.7 3.7 0 0 1 0-5.2M10.6 5.9a3.7 3.7 0 0 1 0 5.2"/>
+  <path d="M3.4 13.1a6.5 6.5 0 0 1 0-9.2M12.6 3.9a6.5 6.5 0 0 1 0 9.2"/>
 </svg>"##,
         ),
         _ => None,

@@ -46,6 +46,7 @@ use crate::views::drag::{
 };
 use crate::views::editor_pane::{self, EditorPane};
 use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
+use crate::views::music_deck::{self, MusicAction};
 use crate::views::notification_overlay::{
     self, NotificationOverlay, NotificationTier, ToastCardData, ToastTone,
 };
@@ -1667,6 +1668,13 @@ pub struct Workspace {
     last_completion_at: Option<std::time::Instant>,
     motion_ticking: bool,
     last_motion_tick: std::time::Instant,
+    music_player: crate::music::engine::MusicPlayer,
+    music_deck_open: bool,
+    music_deck_anim_seq: u64,
+    music_search_input: Entity<TextInput>,
+    music_cover_url: Option<String>,
+    music_cover_image: Option<Arc<gpui::RenderImage>>,
+    last_music_viz_frame: std::time::Instant,
     _appearance_sub: Subscription,
     _activation_sub: Subscription,
     _focus_lost_sub: Subscription,
@@ -1957,6 +1965,24 @@ impl Workspace {
         } else {
             [PaneGroup::new(GroupRole::Code), PaneGroup::new(GroupRole::Agent)]
         };
+        let (music_ui_tx, mut music_ui_rx) = mpsc::unbounded_channel::<crate::music::engine::MusicUpdate>();
+        let music_player = crate::music::engine::MusicPlayer::new(rt.clone(), music_ui_tx);
+        let ws_music_submit = cx.entity().downgrade();
+        let ws_music_esc = cx.entity().downgrade();
+        let music_search_input = cx.new(|cx| {
+            TextInput::new("Paste YouTube / Spotify / SoundCloud URL or search…", cx)
+                .on_submit(move |val, w, cx| {
+                    let _ = ws_music_submit.update(cx, |ws, cx| {
+                        ws.handle_music_action(MusicAction::SubmitQuery(val), w, cx);
+                    });
+                })
+                .on_escape(move |w, cx| {
+                    let _ = ws_music_esc.update(cx, |ws, cx| {
+                        ws.handle_music_action(MusicAction::CloseDeck, w, cx);
+                    });
+                })
+        });
+
         let initial_agent_slot = if desktop_settings.swap_blocks { 0 } else { 1 };
 
         let mut ws = Self {
@@ -2106,10 +2132,34 @@ impl Workspace {
             last_completion_at: None,
             motion_ticking: false,
             last_motion_tick: std::time::Instant::now(),
+            music_player,
+            music_deck_open: false,
+            music_deck_anim_seq: 0,
+            music_search_input,
+            music_cover_url: None,
+            music_cover_image: None,
+            last_music_viz_frame: std::time::Instant::now(),
             _appearance_sub,
             _activation_sub,
             _focus_lost_sub,
         };
+
+        cx.spawn(async move |this, cx| {
+            while let Some(upd) = music_ui_rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    ws.music_player.apply_update(upd);
+                    ws.sync_active_music_cover(cx);
+                    if ws.music_player.is_actively_playing() {
+                        ws.ensure_workspace_motion_ticker(cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
             while let Some(upd) = transfer_rx.recv().await {
@@ -5969,14 +6019,42 @@ impl Workspace {
                             active = true;
                         }
 
-                        if ambient_still
-                            && (ws.settings_window.is_some()
-                                || ws.code_window.is_some()
-                                || ws.browser_window.is_some())
-                        {
-                            cx.refresh_windows();
-                        } else {
-                            cx.notify();
+                        // Adaptive GPU audio visualizer cadence:
+                        // - 0 FPS (0% CPU) when stopped/paused or in Eco mode
+                        // - ~60Hz when Floating Deck is open, ~18Hz for compact titlebar capsule
+                        let music_playing =
+                            ws.music_player.playback == crate::music::PlaybackState::Playing;
+                        let music_viz_active = music_playing
+                            && ws.music_player.viz_mode != crate::music::VizMode::Eco;
+                        let mut skip_notify = false;
+                        if music_viz_active {
+                            let min_interval_ms = if ws.music_deck_open { 16 } else { 55 };
+                            if ws.last_music_viz_frame.elapsed().as_millis() >= min_interval_ms {
+                                ws.last_music_viz_frame = std::time::Instant::now();
+                            } else if !active {
+                                skip_notify = true;
+                            }
+                            active = true;
+                        } else if music_playing && ws.music_deck_open {
+                            // Even in Eco mode, refresh timecode progress once per 500ms while open.
+                            if ws.last_music_viz_frame.elapsed().as_millis() >= 500 {
+                                ws.last_music_viz_frame = std::time::Instant::now();
+                            } else if !active {
+                                skip_notify = true;
+                            }
+                            active = true;
+                        }
+
+                        if !skip_notify {
+                            if ambient_still
+                                && (ws.settings_window.is_some()
+                                    || ws.code_window.is_some()
+                                    || ws.browser_window.is_some())
+                            {
+                                cx.refresh_windows();
+                            } else {
+                                cx.notify();
+                            }
                         }
                         if !active {
                             ws.motion_ticking = false;
@@ -12367,6 +12445,32 @@ impl Workspace {
                 action: PaletteAction::ToggleArcade,
             },
             PaletteItem {
+                title: "Music Player Deck".into(),
+                subtitle: "Pure-Rust audio · YouTube, Spotify, SoundCloud, Radio & Local".into(),
+                badge: "Alt+M".into(),
+                action: PaletteAction::ToggleMusic,
+            },
+            PaletteItem {
+                title: if self.music_player.playback == crate::music::PlaybackState::Playing {
+                    "Music: Pause Playback".into()
+                } else {
+                    "Music: Play / Resume".into()
+                },
+                subtitle: self
+                    .music_player
+                    .current_track()
+                    .map(|t| format!("{} · {}", t.title, t.artist))
+                    .unwrap_or_else(|| "Start playing from queue".into()),
+                badge: "AUDIO".into(),
+                action: PaletteAction::MusicPlayPause,
+            },
+            PaletteItem {
+                title: "Music: Next Track".into(),
+                subtitle: "Skip to next item in music queue".into(),
+                badge: "AUDIO".into(),
+                action: PaletteAction::MusicNext,
+            },
+            PaletteItem {
                 title: "Toggle Prompt Composer".into(),
                 subtitle: "Bottom multi-line prompt panel".into(),
                 badge: "Ctrl+Shift+M".into(),
@@ -12515,6 +12619,17 @@ impl Workspace {
                 };
                 self.set_view_mode(next, Some(window), cx);
             }
+            PaletteAction::ToggleMusic => {
+                self.handle_music_action(MusicAction::ToggleDeck, window, cx);
+            }
+            PaletteAction::MusicPlayPause => {
+                self.handle_music_action(MusicAction::TogglePlayPause, window, cx);
+                self.restore_focus(window, cx);
+            }
+            PaletteAction::MusicNext => {
+                self.handle_music_action(MusicAction::Next, window, cx);
+                self.restore_focus(window, cx);
+            }
             PaletteAction::ToggleComposer => self.toggle_composer(window, cx),
             PaletteAction::PasteClipboard => {
                 if let Some(pane) = self.active_pane() {
@@ -12594,10 +12709,184 @@ impl Workspace {
             && confirm_modal_should_accept_enter(self.confirm_modal.as_ref())
     }
 
+    fn handle_music_action(
+        &mut self,
+        action: MusicAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            MusicAction::ToggleDeck => {
+                self.music_deck_open = !self.music_deck_open;
+                if self.music_deck_open {
+                    self.music_deck_anim_seq = self.music_deck_anim_seq.wrapping_add(1);
+                    self.transfers_open = false;
+                    self.music_search_input.read(cx).focus_handle.focus(window);
+                    self.sync_active_music_cover(cx);
+                    if self.music_player.is_actively_playing() {
+                        self.ensure_workspace_motion_ticker(cx);
+                    }
+                } else {
+                    self.restore_focus(window, cx);
+                }
+            }
+            MusicAction::CloseDeck => {
+                self.music_deck_open = false;
+                self.restore_focus(window, cx);
+            }
+            MusicAction::TogglePlayPause => {
+                self.music_player.toggle_play_pause();
+                self.sync_active_music_cover(cx);
+                if self.music_player.is_actively_playing() {
+                    self.ensure_workspace_motion_ticker(cx);
+                }
+            }
+            MusicAction::Next => {
+                self.music_player.play_next();
+                self.sync_active_music_cover(cx);
+                self.ensure_workspace_motion_ticker(cx);
+            }
+            MusicAction::Prev => {
+                self.music_player.play_prev();
+                self.sync_active_music_cover(cx);
+                self.ensure_workspace_motion_ticker(cx);
+            }
+            MusicAction::SeekFraction(f) => {
+                self.music_player.seek_fraction(f);
+            }
+            MusicAction::SetVolume(v) => {
+                self.music_player.set_volume(v);
+            }
+            MusicAction::ToggleMute => {
+                self.music_player.toggle_mute();
+            }
+            MusicAction::ToggleAutoDuck => {
+                self.music_player.toggle_auto_duck();
+            }
+            MusicAction::CycleVizMode => {
+                self.music_player.cycle_viz_mode();
+                if self.music_player.is_actively_playing() {
+                    self.ensure_workspace_motion_ticker(cx);
+                }
+            }
+            MusicAction::CycleRepeat => {
+                self.music_player.cycle_repeat();
+            }
+            MusicAction::ToggleShuffle => {
+                self.music_player.toggle_shuffle();
+            }
+            MusicAction::CycleCookiesBrowser => {
+                self.music_player.cycle_cookies_browser();
+            }
+            MusicAction::SubmitQuery(q) => {
+                self.music_player.submit_input(q);
+                self.music_search_input.update(cx, |inp, cx| inp.clear(cx));
+            }
+            MusicAction::PlaySearchResult(track) => {
+                self.music_player.search_results.clear();
+                self.music_player.enqueue_track(track, true);
+                self.sync_active_music_cover(cx);
+                self.ensure_workspace_motion_ticker(cx);
+            }
+            MusicAction::QueueSearchResult(track) => {
+                self.music_player.enqueue_track(track, false);
+            }
+            MusicAction::PlayQueueIndex(idx) => {
+                self.music_player.play_index(idx);
+                self.sync_active_music_cover(cx);
+                self.ensure_workspace_motion_ticker(cx);
+            }
+            MusicAction::RemoveQueueIndex(idx) => {
+                self.music_player.remove_queue_index(idx);
+                self.sync_active_music_cover(cx);
+            }
+            MusicAction::ClearQueue => {
+                self.music_player.clear_queue();
+                self.sync_active_music_cover(cx);
+            }
+            MusicAction::RestoreRadioPresets => {
+                self.music_player.restore_radio_presets();
+            }
+        }
+        cx.notify();
+    }
+
+    fn sync_active_music_cover(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.music_player.current_track() else {
+            self.music_cover_url = None;
+            if let Some(old) = self.music_cover_image.take() {
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
+            return;
+        };
+        let Some(url) = track.cover_url.clone().filter(|u| !u.trim().is_empty()) else {
+            self.music_cover_url = None;
+            if let Some(old) = self.music_cover_image.take() {
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
+            return;
+        };
+        if self.music_cover_url.as_deref() == Some(url.as_str()) {
+            return;
+        }
+        let track_id = track.id.clone();
+        self.music_cover_url = Some(url.clone());
+        if let Some(old) = self.music_cover_image.take() {
+            cx.defer(move |cx| cx.drop_image(old, None));
+        }
+
+        let svg_renderer = cx.svg_renderer();
+        let url_bg = url.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<(Arc<gpui::RenderImage>, Option<u32>)>>();
+        self.rt.spawn(async move {
+            let decoded = match crate::music::stream::fetch_cover_art_bytes(&url_bg).await {
+                Ok((fmt, bytes)) => tokio::task::spawn_blocking(move || {
+                    let render_img = gpui::Image::from_bytes(fmt, bytes)
+                        .to_image_data(svg_renderer)
+                        .ok()?;
+                    let sz = render_img.size(0);
+                    let accent = render_img.as_bytes(0).and_then(|bgra| {
+                        theme::extract_dominant_accent_bgra(
+                            bgra,
+                            sz.width.0.max(0) as usize,
+                            sz.height.0.max(0) as usize,
+                        )
+                    });
+                    Some((render_img, accent))
+                })
+                .await
+                .ok()
+                .flatten(),
+                Err(_) => None,
+            };
+            let _ = tx.send(decoded);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some((render_img, accent_opt))) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.music_cover_url.as_deref() == Some(url.as_str()) {
+                        if let Some(old) = ws.music_cover_image.replace(render_img) {
+                            cx.defer(move |cx| cx.drop_image(old, None));
+                        }
+                        if let Some(rgb_hex) = accent_opt {
+                            ws.music_player.set_track_accent(&track_id, rgb_hex);
+                        }
+                        cx.notify();
+                    } else {
+                        cx.defer(move |cx| cx.drop_image(render_img, None));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn has_blocking_overlay(&self, window: &Window) -> bool {
         self.mission_control_open
             || self.radial_ring_open
             || self.quick_look.is_some()
+            || self.music_deck_open
             || should_block_background_hotkeys(
                 self.confirm_modal_in_window(window),
                 self.shortcuts_modal,
@@ -12678,6 +12967,9 @@ impl Workspace {
             true
         } else if self.transfers_open {
             self.transfers_open = false;
+            true
+        } else if self.music_deck_open {
+            self.music_deck_open = false;
             true
         } else if self.pending_split.is_some() {
             self.pending_split = None;
@@ -12968,6 +13260,9 @@ impl Workspace {
                     && !self.confirm_modal_in_window(window))
                 || (cmd == WorkbenchHotkey::ToggleShortcuts
                     && self.shortcuts_modal
+                    && !self.confirm_modal_in_window(window))
+                || (cmd == WorkbenchHotkey::ToggleMusic
+                    && self.music_deck_open
                     && !self.confirm_modal_in_window(window));
             if !allow_self_toggle {
                 return;
@@ -12981,6 +13276,9 @@ impl Workspace {
             WorkbenchHotkey::ToggleMissionControl => self.toggle_mission_control(window, cx),
             WorkbenchHotkey::ToggleRadialRing => self.toggle_radial_ring(window, cx),
             WorkbenchHotkey::ToggleComposer => self.toggle_composer(window, cx),
+            WorkbenchHotkey::ToggleMusic => {
+                self.handle_music_action(MusicAction::ToggleDeck, window, cx);
+            }
             WorkbenchHotkey::ToggleSidebar => self.toggle_sidebar(cx),
             WorkbenchHotkey::ToggleSplit => self.toggle_split(cx),
             WorkbenchHotkey::ToggleCodeWindow => self.toggle_code_window(cx),
@@ -13737,6 +14035,19 @@ impl Workspace {
                         })
                         .when_some(self.render_titlebar_notify_pill(cx), |el, pill| {
                             el.child(pill)
+                        })
+                        .child({
+                            let ws_m = cx.entity().downgrade();
+                            music_deck::render_titlebar_music_capsule(
+                                &self.music_player,
+                                self.music_deck_open,
+                                self.music_cover_image.as_ref(),
+                                move |act, w, cx| {
+                                    let _ = ws_m.update(cx, |ws, cx| {
+                                        ws.handle_music_action(act, w, cx);
+                                    });
+                                },
+                            )
                         })
                         // Quiet compact Search trigger (shortcut lives in tooltip — zero wasted width)
                         .child(
@@ -22309,6 +22620,23 @@ impl Render for Workspace {
         let animated_main = main_stage_dock.into_any_element();
 
         let pane_settings_el = render_pane_settings_popover(self, ws_entity.clone(), window, cx);
+        let music_deck_el = if self.music_deck_open {
+            let ws_m = ws_entity.downgrade();
+            Some(music_deck::render_music_deck_overlay(
+                &self.music_player,
+                &self.music_search_input,
+                self.music_cover_image.as_ref(),
+                self.music_deck_anim_seq,
+                self.settings.reduced_motion || theme::reduced_motion(),
+                move |act, w, cx| {
+                    let _ = ws_m.update(cx, |ws, cx| {
+                        ws.handle_music_action(act, w, cx);
+                    });
+                },
+            ))
+        } else {
+            None
+        };
         let mission_control_el =
             self.render_mission_control_overlay(active_session_id.as_deref(), &session_activity, cx);
         let radial_ring_el = self.render_radial_ring_overlay_el(cx);
@@ -22421,6 +22749,7 @@ impl Render for Workspace {
                 |root| root.child(self.render_status_bar(cx)),
             )
             .when_some(transfers_popover, |root, p| root.child(p))
+            .when_some(music_deck_el, |root, md| root.child(md))
             .when_some(mission_control_el, |root, mc| root.child(mc))
             .when_some(radial_ring_el, |root, rr| root.child(rr))
             .when_some(quick_look_el, |root, ql| root.child(ql))
@@ -25183,6 +25512,7 @@ enum WorkbenchHotkey {
     ToggleMissionControl,
     ToggleRadialRing,
     ToggleComposer,
+    ToggleMusic,
     ToggleSidebar,
     ToggleSplit,
     ToggleCodeWindow,
@@ -25256,6 +25586,9 @@ fn match_workbench_hotkey(
     }
     if alt && !ctrl && !platform && !shift && norm == Some('r') {
         return Some(WorkbenchHotkey::RenameSession);
+    }
+    if alt && !ctrl && !platform && !shift && norm == Some('m') {
+        return Some(WorkbenchHotkey::ToggleMusic);
     }
     None
 }

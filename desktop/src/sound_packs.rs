@@ -705,12 +705,9 @@ pub async fn fetch_and_cache_registry(force: bool) -> Result<Vec<RegistryPack>> 
     if !force && registry_cache_fresh() {
         return Ok(load_cached_registry());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("srv-desktop/sound-packs")
-        .build()?;
-    let resp = client
+    let resp = crate::music::stream::shared_http_client()
         .get(OPENPEON_REGISTRY_URL)
+        .timeout(Duration::from_secs(15))
         .send()
         .await
         .context("fetch OpenPeon registry")?;
@@ -795,10 +792,7 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
         .raw_base_url()
         .ok_or_else(|| anyhow!("pack {} has no remote source repository", pack.name))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .user_agent("srv-desktop/sound-packs")
-        .build()?;
+    let client = crate::music::stream::shared_http_client();
 
     // Try exact ref + openpeon.json first, falling back to manifest.json and `main` branch
     // if an upstream community repo renamed its tag or manifest file.

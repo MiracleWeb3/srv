@@ -561,6 +561,11 @@ pub fn segmented_row(
 ) -> AnyElement {
     let cur = current.to_string();
     let reduced = theme::reduced_motion();
+    let seg_px = if options.len() >= 4 {
+        theme::s(7.5)
+    } else {
+        theme::s(10.0) + px(1.0)
+    };
     let control = div()
         .p(px(2.0))
         .rounded(theme::s(8.0))
@@ -620,7 +625,7 @@ pub fn segmented_row(
                 .id(SharedString::from(format!("seg-{label}-{val}")))
                 .relative()
                 .flex_shrink_0()
-                .px(theme::s(10.0) + px(1.0))
+                .px(seg_px)
                 .py(theme::s(4.0) + px(1.0))
                 .rounded(theme::s(6.0))
                 .when(!active, |el| {

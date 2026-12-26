@@ -2116,7 +2116,7 @@ impl Render for TerminalPane {
             .relative()
             .flex_1()
             .size_full()
-            .bg(theme::bg_canvas())
+            .bg(theme::bg_terminal())
             .overflow_hidden()
             .child(term_el)
             // Apple HIG connection card: shown ONLY during initial connect / snapshot load

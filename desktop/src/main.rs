@@ -7,6 +7,7 @@ mod client;
 mod config;
 mod icons;
 mod motion;
+mod music;
 mod notifications;
 mod settings;
 mod sound_packs;

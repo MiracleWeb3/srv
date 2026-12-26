@@ -2597,6 +2597,7 @@ mod tests {
 
     #[test]
     fn prove_and_falsify_100x_desktop_pipeline() {
+        let _theme_guard = theme::test_global_lock();
         use crate::client::{FileEntry, FileListing};
         use crate::views::editor_pane::{
             compute_line_diff, DiffResult, IncrementalDiffState, LineDiff,
