@@ -52,6 +52,11 @@ Source: "{#CliExe}"; DestDir: "{app}"; DestName: "srv.exe"; Flags: ignoreversion
 Name: "{autoprograms}\SRV"; Filename: "{app}\srv-desktop.exe"; Comment: "Native GPU Remote AI Agent Workspace"
 Name: "{autodesktop}\SRV"; Filename: "{app}\srv-desktop.exe"; Tasks: desktopicon; Comment: "Native GPU Remote AI Agent Workspace"
 
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\srv"; ValueType: string; ValueName: ""; ValueData: "URL:SRV Workspace Invite"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\srv"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\srv\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\srv-desktop.exe"" ""%1"""
+
 [Run]
 Filename: "{app}\srv-desktop.exe"; Description: "{cm:LaunchProgram,SRV}"; Flags: nowait postinstall skipifsilent
 

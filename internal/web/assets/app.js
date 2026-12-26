@@ -2947,7 +2947,7 @@ async function newSession(targetOpt = false, presetDir = '') {
 
       const roots = document.createElement('div');
       roots.className = 'nc-browser-roots';
-      const rootChoices = (isOwner() && state.target === 'personal')
+      const rootChoices = (catalog?.fullAccess || (isOwner() && state.target === 'personal'))
         ? ['~', '/', '/opt', '/srv', '/var/www']
         : (state.cat.hosts?.[state.host]?.length ? state.cat.hosts[state.host] : ['~']);
       for (const r of rootChoices) {

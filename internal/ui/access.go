@@ -2269,20 +2269,26 @@ func grantInstallCmd(g nodeclient.GrantView) string {
 	if g.InstallCmd != "" {
 		return g.InstallCmd
 	}
+	if g.InviteURL != "" {
+		return "srv join '" + g.InviteURL + "'"
+	}
 	if g.WebURL == "" {
 		return ""
 	}
-	return "curl -fsSL https://get.95.133.236.222.sslip.io/install.sh | SRV_JOIN_URL='" + g.WebURL + "' sh"
+	return "SRV_JOIN_URL='" + g.WebURL + "' # Download SRV from https://github.com/MiracleWeb3/srv/releases/latest"
 }
 
 func grantInstallWinCmd(g nodeclient.GrantView) string {
 	if g.InstallWinCmd != "" {
 		return g.InstallWinCmd
 	}
+	if g.InviteURL != "" {
+		return "srv join '" + g.InviteURL + "'"
+	}
 	if g.WebURL == "" {
 		return ""
 	}
-	return "$env:SRV_JOIN_URL='" + g.WebURL + "'; irm https://get.95.133.236.222.sslip.io/install.ps1 | iex"
+	return "$env:SRV_JOIN_URL='" + g.WebURL + "' # Download SRV from https://github.com/MiracleWeb3/srv/releases/latest"
 }
 
 func (a *AccessModel) copyTextCmd(text, label string) tea.Cmd {

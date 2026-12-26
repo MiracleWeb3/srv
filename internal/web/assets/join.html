@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" href="/join/icon.svg">
+<link rel="apple-touch-icon" href="/join/icon-192.png">
+<link rel="manifest" href="/join/manifest.json">
+<link rel="stylesheet" href="/join/style.css">
+<script defer src="/join/viewport.js"></script>
+<script defer src="/join/join.js"></script>
+<title>Join Workspace · SRV</title>
+</head>
+<body class="login">
+<main class="login-box join-card">
+  <div class="login-brand">
+    <div class="login-mark"><img src="/join/icon.svg" width="44" height="44" alt=""></div>
+    <div class="login-brand-copy">
+      <h1 id="join-title">Join SRV Workspace</h1>
+      <p id="join-subtitle">Validating invitation…</p>
+    </div>
+  </div>
+
+  <div id="join-code-entry" class="join-section" hidden>
+    <label for="code-input">Invite code</label>
+    <div class="login-field">
+      <input id="code-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX">
+      <button id="code-lookup-btn" type="button" class="login-inline-btn">Continue</button>
+    </div>
+  </div>
+
+  <div id="join-summary" class="join-summary" hidden>
+    <div class="join-row">
+      <span class="join-meta-label">Server</span>
+      <code id="join-host"></code>
+    </div>
+    <div class="join-row">
+      <span class="join-meta-label">Account</span>
+      <span id="join-account"></span>
+    </div>
+    <div class="join-row">
+      <span class="join-meta-label">Access level</span>
+      <span id="join-role" class="join-role-pill"></span>
+    </div>
+    <div class="join-row">
+      <span class="join-meta-label">One-time link</span>
+      <span id="join-expiry" class="join-meta-muted"></span>
+    </div>
+  </div>
+
+  <div id="join-device-wrap" class="join-section" hidden>
+    <label for="device-name">This device</label>
+    <input id="device-name" type="text" maxlength="80" autocomplete="off" placeholder="e.g. MacBook Pro · Chrome">
+  </div>
+
+  <p id="join-error" role="alert" aria-live="polite" class="join-error" hidden></p>
+
+  <div id="join-actions" class="join-actions" hidden>
+    <button id="btn-web" type="button" class="primary login-submit">Open Web Workspace</button>
+    <a id="btn-desktop" class="secondary join-btn-link" href="#">Open in SRV Desktop</a>
+    <a id="btn-download" class="join-download-link" href="https://github.com/MiracleWeb3/srv/releases/latest" target="_blank" rel="noopener">Don’t have SRV Desktop? Download app ↗</a>
+  </div>
+</main>
+</body>
+</html>

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -160,12 +161,19 @@ func (c *adminClient) stats(ctx context.Context) (map[string]adminWorkerStats, e
 
 type GrantView struct {
 	Grant
-	WebURL        string            `json:"web_url"`
-	JoinCmd       string            `json:"join_cmd"`
-	InstallCmd    string            `json:"install_cmd"`
-	InstallWinCmd string            `json:"install_win_cmd"`
-	Sessions      int               `json:"sessions"`
-	Stats         *adminWorkerStats `json:"stats,omitempty"`
+	Role            string            `json:"role"`
+	InviteCode      string            `json:"invite_code,omitempty"`
+	InviteURL       string            `json:"invite_url,omitempty"`
+	InviteExpiresAt int64             `json:"invite_expires_at,omitempty"`
+	DeepLink        string            `json:"deep_link,omitempty"`
+	DownloadURL     string            `json:"download_url"`
+	Devices         []GrantDeviceView `json:"devices"`
+	WebURL          string            `json:"web_url"`
+	JoinCmd         string            `json:"join_cmd"`
+	InstallCmd      string            `json:"install_cmd,omitempty"`
+	InstallWinCmd   string            `json:"install_win_cmd,omitempty"`
+	Sessions        int               `json:"sessions"`
+	Stats           *adminWorkerStats `json:"stats,omitempty"`
 }
 
 type optionalStringSlice struct {
@@ -190,6 +198,7 @@ func (o *optionalStringSlice) UnmarshalJSON(b []byte) error {
 type createGrantReq struct {
 	ID             string   `json:"id"`
 	Label          string   `json:"label,omitempty"`
+	FullAccess     bool     `json:"full_access,omitempty"`
 	ReadOnly       bool     `json:"read_only,omitempty"`
 	AllowDesktop   *bool    `json:"allow_desktop,omitempty"`
 	AllowWeb       *bool    `json:"allow_web,omitempty"`
@@ -208,6 +217,7 @@ type createGrantReq struct {
 type patchGrantReq struct {
 	Label          *string             `json:"label,omitempty"`
 	Status         *string             `json:"status,omitempty"`
+	FullAccess     *bool               `json:"full_access,omitempty"`
 	ReadOnly       *bool               `json:"read_only,omitempty"`
 	AllowDesktop   *bool               `json:"allow_desktop,omitempty"`
 	AllowWeb       *bool               `json:"allow_web,omitempty"`
@@ -236,39 +246,49 @@ func isAdminRoute(r *http.Request, parts []string) bool {
 			return false
 		}
 		switch parts[3] {
-		case "rotate", "kick":
+		case "rotate", "kick", "invite":
 			return r.Method == http.MethodPost
 		case "qr.svg":
 			return r.Method == http.MethodGet
 		}
+	case 5:
+		return ValidWorkerID(parts[2]) && parts[3] == "devices" && ValidDeviceID(parts[4]) && r.Method == http.MethodDelete
 	}
 	return false
 }
+
+const defaultDownloadReleasesURL = "https://github.com/MiracleWeb3/srv/releases/latest"
 
 func (s *server) grantWebURL(token string) string {
 	return "https://" + s.cfg.Domain + "/?key=" + url.QueryEscape(token)
 }
 
-func (s *server) releaseBaseURL() string {
-	if custom := strings.TrimSpace(os.Getenv("SRV_RELEASE_URL")); custom != "" {
-		return strings.TrimRight(custom, "/")
-	}
-	if rest, ok := strings.CutPrefix(s.cfg.Domain, "srv."); ok && rest != "" {
-		return "https://get." + rest
-	}
-	return "https://get.95.133.236.222.sslip.io"
+func (s *server) grantInviteURL(code string) string {
+	return "https://" + s.cfg.Domain + "/join/" + url.PathEscape(code)
+}
+
+func (s *server) grantDeepLink(code string) string {
+	return "srv://join?host=" + url.QueryEscape(s.cfg.Domain) + "&code=" + url.QueryEscape(code)
 }
 
 func (s *server) makeGrantView(gr Grant, sessions int, stats map[string]adminWorkerStats) GrantView {
 	webURL := s.grantWebURL(gr.Token)
-	rel := s.releaseBaseURL()
+	redacted := cloneGrant(gr)
+	redacted.Devices = nil // never serialize raw token hashes via embedded Grant
 	v := GrantView{
-		Grant:         gr,
-		WebURL:        webURL,
-		JoinCmd:       "srv join '" + webURL + "'",
-		InstallCmd:    fmt.Sprintf("curl -fsSL %s/install.sh | SRV_JOIN_URL='%s' sh", rel, webURL),
-		InstallWinCmd: fmt.Sprintf("$env:SRV_JOIN_URL='%s'; irm %s/install.ps1 | iex", webURL, rel),
-		Sessions:      sessions,
+		Grant:       redacted,
+		Role:        gr.RoleName(),
+		DownloadURL: defaultDownloadReleasesURL,
+		Devices:     gr.DeviceViews(),
+		WebURL:      webURL,
+		JoinCmd:     "srv join '" + webURL + "'",
+		Sessions:    sessions,
+	}
+	if gr.PendingInvite.Valid(time.Now()) {
+		v.InviteCode = gr.PendingInvite.Code
+		v.InviteURL = s.grantInviteURL(gr.PendingInvite.Code)
+		v.InviteExpiresAt = gr.PendingInvite.ExpiresAt
+		v.DeepLink = s.grantDeepLink(gr.PendingInvite.Code)
 	}
 	if stats != nil {
 		if st, ok := stats[gr.ID]; ok {
@@ -398,6 +418,21 @@ func (s *server) closeWorkerSessions(ctx context.Context, gr Grant) {
 		}
 	}
 	owner := viewer{role: "owner"}
+	if gr.FullAccess {
+		target := s.ownerProxy
+		if target == nil {
+			target = s.proxy
+		}
+		if target != nil {
+			for _, sid := range s.grantSessionIDs(gr.ID) {
+				if sessionID.MatchString(sid) {
+					workerPostCtx(ctx, target, "/api/sessions/"+sid+"/close", owner)
+				}
+				s.deleteGrantSession(sid)
+			}
+		}
+		return
+	}
 	if gr.Socket != "" {
 		if p := s.workerProxyFor(gr.ID, gr.Socket); p != nil {
 			var rows []Info
@@ -450,8 +485,16 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request, parts []str
 		case "kick":
 			s.handleKickGrant(w, r, parts[2])
 			return
+		case "invite":
+			s.handleIssueInvite(w, r, parts[2])
+			return
 		case "qr.svg":
 			s.handleGrantQRSVG(w, r, parts[2])
+			return
+		}
+	case 5:
+		if parts[3] == "devices" && r.Method == http.MethodDelete {
+			s.handleRevokeGrantDevice(w, r, parts[2], parts[4])
 			return
 		}
 	}
@@ -460,6 +503,21 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request, parts []str
 
 func (s *server) handleListGrants(w http.ResponseWriter, r *http.Request) {
 	jsonOut(w, s.listGrantViews(r.Context()))
+}
+
+func normalizeFullAccessGrant(gr *Grant) {
+	if !gr.FullAccess {
+		return
+	}
+	gr.ReadOnly = false
+	gr.AllowShell = true
+	gr.AllowedAgents = nil
+	gr.IsolatedAgents = nil
+	gr.AllowedDirs = nil
+	gr.MaxSessions = 0
+	gr.MemoryMB = 0
+	gr.CPUPercent = 0
+	gr.Socket = ""
 }
 
 func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
@@ -531,6 +589,7 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 		Token:          secret(24),
 		TokenVersion:   1,
 		Status:         status,
+		FullAccess:     req.FullAccess,
 		ReadOnly:       req.ReadOnly,
 		AllowDesktop:   allowDesktop,
 		AllowWeb:       allowWeb,
@@ -544,8 +603,9 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 		Socket:         req.Socket,
 		ExpiresAt:      req.ExpiresAt,
 	}
+	normalizeFullAccessGrant(&gr)
 
-	if s.adminClient != nil {
+	if s.adminClient != nil && !gr.FullAccess {
 		resp, err := s.adminClient.ensure(r.Context(), adminEnsureReq{
 			ID:             gr.ID,
 			MemoryMB:       gr.MemoryMB,
@@ -572,7 +632,10 @@ func (s *server) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	saved, _ := s.grants.Get(gr.ID)
+	saved, err := s.grants.IssueInvite(gr.ID, defaultInviteTTL)
+	if err != nil {
+		saved, _ = s.grants.Get(gr.ID)
+	}
 	s.notifyEvents()
 
 	var stats map[string]adminWorkerStats
@@ -615,6 +678,9 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 			return
 		}
 		next.Status = *req.Status
+	}
+	if req.FullAccess != nil {
+		next.FullAccess = *req.FullAccess
 	}
 	if req.ReadOnly != nil {
 		next.ReadOnly = *req.ReadOnly
@@ -684,6 +750,8 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 		next.Socket = *req.Socket
 	}
 
+	normalizeFullAccessGrant(&next)
+
 	limitsOrDirsChanged := next.MemoryMB != prev.MemoryMB || next.CPUPercent != prev.CPUPercent || !slices.Equal(next.AllowedDirs, prev.AllowedDirs) || !slices.Equal(next.IsolatedAgents, prev.IsolatedAgents)
 	statusChanged := next.Status != prev.Status
 
@@ -693,7 +761,47 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 
-	if s.adminClient != nil {
+	if !prev.FullAccess && next.FullAccess {
+		s.closeWorkerSessions(r.Context(), prev)
+		if s.adminClient != nil && prev.Socket != "" {
+			provPrevDirs, err := expandWorkerDirs(id, prev.AllowedDirs)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := s.adminClient.delete(r.Context(), adminDeleteReq{
+				ID:           id,
+				PurgeFiles:   false,
+				PreviousDirs: provPrevDirs,
+			}); err != nil {
+				writeAdminUpstreamError(w, err)
+				return
+			}
+		}
+	} else if prev.FullAccess && !next.FullAccess {
+		if s.adminClient != nil {
+			resp, err := s.adminClient.ensure(r.Context(), adminEnsureReq{
+				ID:             id,
+				MemoryMB:       next.MemoryMB,
+				CPUPercent:     next.CPUPercent,
+				AllowedDirs:    provNextDirs,
+				IsolatedAgents: next.IsolatedAgents,
+			})
+			if err != nil {
+				writeAdminUpstreamError(w, err)
+				return
+			}
+			if resp.Socket != "" {
+				next.Socket = resp.Socket
+			}
+			if next.Status == "paused" || next.Status == "revoked" {
+				if err := s.adminClient.freeze(r.Context(), id); err != nil {
+					writeAdminUpstreamError(w, err)
+					return
+				}
+			}
+		}
+	} else if s.adminClient != nil && !next.FullAccess {
 		if limitsOrDirsChanged {
 			provPrevDirs, err := expandWorkerDirs(id, prev.AllowedDirs)
 			if err != nil {
@@ -731,10 +839,11 @@ func (s *server) handlePatchGrant(w http.ResponseWriter, r *http.Request, id str
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if next.Socket != prev.Socket {
+	if next.Socket != prev.Socket || prev.FullAccess != next.FullAccess {
 		s.dropWorkerProxy(id)
 	}
 	narrowed := !next.Active(time.Now()) ||
+		prev.FullAccess != next.FullAccess ||
 		(prev.AllowDesktop && !next.AllowDesktop) ||
 		(prev.AllowWeb && !next.AllowWeb) ||
 		(!prev.ReadOnly && next.ReadOnly) ||
@@ -769,14 +878,82 @@ func (s *server) handleRotateGrant(w http.ResponseWriter, r *http.Request, id st
 	}
 	gr.Token = secret(24)
 	gr.TokenVersion++
+	gr.Devices = nil
 	if err := s.grants.Upsert(gr); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	saved, err := s.grants.IssueInvite(id, defaultInviteTTL)
+	if err != nil {
+		saved, _ = s.grants.Get(id)
+	}
 	s.grants.Retire(id)
 	s.notifyEvents()
 
-	saved, _ := s.grants.Get(id)
+	var stats map[string]adminWorkerStats
+	if s.adminClient != nil {
+		stats, _ = s.adminClient.stats(r.Context())
+	}
+	counts := s.workerSessionCounts(r.Context())
+	jsonOut(w, s.makeGrantView(saved, counts[id], stats))
+}
+
+func (s *server) handleIssueInvite(w http.ResponseWriter, r *http.Request, id string) {
+	if s.grants == nil {
+		missing(w)
+		return
+	}
+	ttl := defaultInviteTTL
+	if r.ContentLength > 0 {
+		var req struct {
+			TTLSec int64 `json:"ttl_sec,omitempty"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if req.TTLSec > 0 {
+			if req.TTLSec < 60 {
+				req.TTLSec = 60
+			}
+			if req.TTLSec > 30*86400 {
+				req.TTLSec = 30 * 86400
+			}
+			ttl = time.Duration(req.TTLSec) * time.Second
+		}
+	}
+	saved, err := s.grants.IssueInvite(id, ttl)
+	if errors.Is(err, os.ErrNotExist) {
+		missing(w)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.notifyEvents()
+	var stats map[string]adminWorkerStats
+	if s.adminClient != nil {
+		stats, _ = s.adminClient.stats(r.Context())
+	}
+	counts := s.workerSessionCounts(r.Context())
+	jsonOut(w, s.makeGrantView(saved, counts[id], stats))
+}
+
+func (s *server) handleRevokeGrantDevice(w http.ResponseWriter, r *http.Request, id, deviceID string) {
+	if s.grants == nil {
+		missing(w)
+		return
+	}
+	saved, ok, err := s.grants.RevokeDevice(id, deviceID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		missing(w)
+		return
+	}
+	s.notifyEvents()
 	var stats map[string]adminWorkerStats
 	if s.adminClient != nil {
 		stats, _ = s.adminClient.stats(r.Context())
@@ -797,7 +974,7 @@ func (s *server) handleKickGrant(w http.ResponseWriter, r *http.Request, id stri
 	}
 	s.closeWorkerSessions(r.Context(), gr)
 	s.grants.Retire(id)
-	if s.adminClient != nil {
+	if s.adminClient != nil && !gr.FullAccess {
 		if err := s.adminClient.kick(r.Context(), id); err != nil {
 			writeAdminUpstreamError(w, err)
 			return
@@ -817,7 +994,11 @@ func (s *server) handleGrantQRSVG(w http.ResponseWriter, r *http.Request, id str
 		missing(w)
 		return
 	}
-	qr, err := qrcode.New(s.grantWebURL(gr.Token), qrcode.Medium)
+	qrTarget := s.grantWebURL(gr.Token)
+	if gr.PendingInvite.Valid(time.Now()) {
+		qrTarget = s.grantInviteURL(gr.PendingInvite.Code)
+	}
+	qr, err := qrcode.New(qrTarget, qrcode.Medium)
 	if err != nil {
 		http.Error(w, "Failed to generate QR code", http.StatusInternalServerError)
 		return
@@ -840,7 +1021,7 @@ func (s *server) handleDeleteGrant(w http.ResponseWriter, r *http.Request, id st
 	purge := r.URL.Query().Get("purge") == "1" || strings.EqualFold(r.URL.Query().Get("purge"), "true")
 	s.closeWorkerSessions(r.Context(), gr)
 	s.grants.Retire(id)
-	if s.adminClient != nil {
+	if s.adminClient != nil && (!gr.FullAccess || gr.Socket != "") {
 		provPrevDirs, err := expandWorkerDirs(id, gr.AllowedDirs)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -884,4 +1065,162 @@ func renderQRSVG(bitmap [][]bool) string {
 	}
 	b.WriteString(`"/></svg>`)
 	return b.String()
+}
+
+func (s *server) checkAuthRateLimit(ip string, now time.Time) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !now.Before(s.nextSweep) {
+		for k, v := range s.failures {
+			if !now.Before(v.until) {
+				delete(s.failures, k)
+			}
+		}
+		s.nextSweep = now.Add(time.Minute)
+	}
+	a := s.failures[ip]
+	if !now.Before(a.until) {
+		return 0, true
+	}
+	if a.count >= 10 {
+		return max(1, int(time.Until(a.until).Seconds())+1), false
+	}
+	return 0, true
+}
+
+func (s *server) recordAuthFailure(ip string, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.failures[ip]
+	if !now.Before(a.until) {
+		a = attempt{}
+	}
+	a.count++
+	a.until = now.Add(15 * time.Minute)
+	s.failures[ip] = a
+}
+
+func (s *server) clearAuthFailure(ip string) {
+	s.mu.Lock()
+	delete(s.failures, ip)
+	s.mu.Unlock()
+}
+
+func (s *server) handleLookupInvite(w http.ResponseWriter, r *http.Request, rawCode string) {
+	if s.grants == nil {
+		missing(w)
+		return
+	}
+	now := time.Now()
+	ip := clientIP(r)
+	if retryAfter, ok := s.checkAuthRateLimit(ip, now); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		http.Error(w, "Too many attempts. Try again later.", http.StatusTooManyRequests)
+		return
+	}
+	gr, ok := s.grants.LookupInvite(rawCode, now)
+	if !ok {
+		s.recordAuthFailure(ip, now)
+		http.Error(w, errInviteNotFound.Error(), http.StatusNotFound)
+		return
+	}
+	s.clearAuthFailure(ip)
+	code := ""
+	var exp int64
+	if gr.PendingInvite != nil {
+		code = gr.PendingInvite.Code
+		exp = gr.PendingInvite.ExpiresAt
+	}
+	jsonOut(w, map[string]any{
+		"valid":         gr.Active(now),
+		"status":        gr.Status,
+		"host":          s.cfg.Domain,
+		"id":            gr.ID,
+		"label":         gr.Label,
+		"role":          gr.RoleName(),
+		"full_access":   gr.FullAccess,
+		"read_only":     gr.ReadOnly,
+		"allow_web":     gr.AllowWeb,
+		"allow_desktop": gr.AllowDesktop,
+		"code":          code,
+		"expires_at":    exp,
+		"deep_link":     s.grantDeepLink(code),
+		"download_url":  defaultDownloadReleasesURL,
+	})
+}
+
+func (s *server) handleClaimInvite(w http.ResponseWriter, r *http.Request) {
+	if s.grants == nil {
+		missing(w)
+		return
+	}
+	now := time.Now()
+	ip := clientIP(r)
+	if retryAfter, ok := s.checkAuthRateLimit(ip, now); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		http.Error(w, "Too many attempts. Try again later.", http.StatusTooManyRequests)
+		return
+	}
+	var req struct {
+		Code       string `json:"code"`
+		Channel    string `json:"channel"`
+		DeviceName string `json:"device_name,omitempty"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	channel := strings.ToLower(strings.TrimSpace(req.Channel))
+	if channel == "" {
+		channel = "web"
+	}
+	if channel == "web" && !sameOrigin(r) {
+		http.Error(w, "Invalid origin", http.StatusForbidden)
+		return
+	}
+	if channel == "desktop" && r.Header.Get("Origin") != "" && !sameOrigin(r) {
+		http.Error(w, "Invalid origin", http.StatusForbidden)
+		return
+	}
+	gr, dev, rawToken, err := s.grants.ClaimInvite(req.Code, channel, req.DeviceName, now)
+	if err != nil {
+		if errors.Is(err, errInviteNotFound) {
+			s.recordAuthFailure(ip, now)
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, errInviteInactive) || errors.Is(err, errChannelBlocked) {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.clearAuthFailure(ip)
+	s.notifyEvents()
+
+	if channel == "web" {
+		expiry := now.Add(365 * 24 * time.Hour)
+		payload := "device:" + strconv.FormatInt(expiry.Unix(), 10) + ":" + gr.ID + ":" + strconv.Itoa(gr.TokenVersion) + ":" + dev.ID
+		s.writeAuthCookie(w, payload, "team", expiry)
+		jsonOut(w, map[string]any{
+			"ok":        true,
+			"redirect":  s.prefix("team"),
+			"device_id": dev.ID,
+			"grant_id":  gr.ID,
+			"label":     gr.Label,
+			"role":      gr.RoleName(),
+		})
+		return
+	}
+
+	jsonOut(w, map[string]any{
+		"ok":        true,
+		"host":      s.cfg.Domain,
+		"url":       "https://" + s.cfg.Domain,
+		"token":     rawToken,
+		"device_id": dev.ID,
+		"grant_id":  gr.ID,
+		"label":     gr.Label,
+		"role":      gr.RoleName(),
+	})
 }

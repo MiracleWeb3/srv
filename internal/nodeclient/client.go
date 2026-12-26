@@ -73,37 +73,54 @@ type WorkerStats struct {
 	UID         int    `json:"uid"`
 }
 
+type GrantDeviceView struct {
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	Channel   string `json:"channel"`
+	CreatedAt int64  `json:"created_at"`
+	LastSeen  int64  `json:"last_seen,omitempty"`
+}
+
 type GrantView struct {
-	ID             string       `json:"id"`
-	Label          string       `json:"label,omitempty"`
-	Token          string       `json:"token"`
-	TokenVersion   int          `json:"token_version"`
-	Status         string       `json:"status"`
-	ReadOnly       bool         `json:"read_only"`
-	AllowDesktop   bool         `json:"allow_desktop"`
-	AllowWeb       bool         `json:"allow_web"`
-	AllowShell     bool         `json:"allow_shell"`
-	AllowedAgents  []string     `json:"allowed_agents"`
-	IsolatedAgents []string     `json:"isolated_agents,omitempty"`
-	AllowedDirs    []string     `json:"allowed_dirs,omitempty"`
-	MaxSessions    int          `json:"max_sessions,omitempty"`
-	MemoryMB       int          `json:"memory_mb,omitempty"`
-	CPUPercent     int          `json:"cpu_percent,omitempty"`
-	Socket         string       `json:"socket,omitempty"`
-	CreatedAt      int64        `json:"created_at,omitempty"`
-	UpdatedAt      int64        `json:"updated_at,omitempty"`
-	ExpiresAt      int64        `json:"expires_at,omitempty"`
-	WebURL         string       `json:"web_url,omitempty"`
-	JoinCmd        string       `json:"join_cmd,omitempty"`
-	InstallCmd     string       `json:"install_cmd,omitempty"`
-	InstallWinCmd  string       `json:"install_win_cmd,omitempty"`
-	Sessions       int          `json:"sessions"`
-	Stats          *WorkerStats `json:"stats,omitempty"`
+	ID              string            `json:"id"`
+	Label           string            `json:"label,omitempty"`
+	Token           string            `json:"token"`
+	TokenVersion    int               `json:"token_version"`
+	Status          string            `json:"status"`
+	Role            string            `json:"role,omitempty"`
+	FullAccess      bool              `json:"full_access,omitempty"`
+	ReadOnly        bool              `json:"read_only"`
+	AllowDesktop    bool              `json:"allow_desktop"`
+	AllowWeb        bool              `json:"allow_web"`
+	AllowShell      bool              `json:"allow_shell"`
+	AllowedAgents   []string          `json:"allowed_agents"`
+	IsolatedAgents  []string          `json:"isolated_agents,omitempty"`
+	AllowedDirs     []string          `json:"allowed_dirs,omitempty"`
+	MaxSessions     int               `json:"max_sessions,omitempty"`
+	MemoryMB        int               `json:"memory_mb,omitempty"`
+	CPUPercent      int               `json:"cpu_percent,omitempty"`
+	Socket          string            `json:"socket,omitempty"`
+	InviteCode      string            `json:"invite_code,omitempty"`
+	InviteURL       string            `json:"invite_url,omitempty"`
+	InviteExpiresAt int64             `json:"invite_expires_at,omitempty"`
+	DeepLink        string            `json:"deep_link,omitempty"`
+	DownloadURL     string            `json:"download_url,omitempty"`
+	Devices         []GrantDeviceView `json:"devices,omitempty"`
+	CreatedAt       int64             `json:"created_at,omitempty"`
+	UpdatedAt       int64             `json:"updated_at,omitempty"`
+	ExpiresAt       int64             `json:"expires_at,omitempty"`
+	WebURL          string            `json:"web_url,omitempty"`
+	JoinCmd         string            `json:"join_cmd,omitempty"`
+	InstallCmd      string            `json:"install_cmd,omitempty"`
+	InstallWinCmd   string            `json:"install_win_cmd,omitempty"`
+	Sessions        int               `json:"sessions"`
+	Stats           *WorkerStats      `json:"stats,omitempty"`
 }
 
 type CreateGrantRequest struct {
 	ID             string    `json:"id"`
 	Label          string    `json:"label,omitempty"`
+	FullAccess     *bool     `json:"full_access,omitempty"`
 	ReadOnly       *bool     `json:"read_only,omitempty"`
 	AllowDesktop   *bool     `json:"allow_desktop,omitempty"`
 	AllowWeb       *bool     `json:"allow_web,omitempty"`
@@ -120,6 +137,7 @@ type CreateGrantRequest struct {
 type UpdateGrantRequest struct {
 	Label          *string   `json:"label,omitempty"`
 	Status         *string   `json:"status,omitempty"`
+	FullAccess     *bool     `json:"full_access,omitempty"`
 	ReadOnly       *bool     `json:"read_only,omitempty"`
 	AllowDesktop   *bool     `json:"allow_desktop,omitempty"`
 	AllowWeb       *bool     `json:"allow_web,omitempty"`
@@ -394,6 +412,50 @@ func (c *Client) RotateGrant(ctx context.Context, id string) (GrantView, error) 
 	}
 	var out GrantView
 	err := c.doJSON(ctx, http.MethodPost, "/api/admin/grants/"+url.PathEscape(id)+"/rotate", nil, &out)
+	return out, err
+}
+
+func (c *Client) IssueInvite(ctx context.Context, id string) (GrantView, error) {
+	if !workerIDPattern.MatchString(id) {
+		return GrantView{}, fmt.Errorf("invalid worker ID %q", id)
+	}
+	var out GrantView
+	err := c.doJSON(ctx, http.MethodPost, "/api/admin/grants/"+url.PathEscape(id)+"/invite", nil, &out)
+	return out, err
+}
+
+func (c *Client) RevokeDevice(ctx context.Context, id, deviceID string) (GrantView, error) {
+	if !workerIDPattern.MatchString(id) {
+		return GrantView{}, fmt.Errorf("invalid worker ID %q", id)
+	}
+	var out GrantView
+	err := c.doJSON(ctx, http.MethodDelete, "/api/admin/grants/"+url.PathEscape(id)+"/devices/"+url.PathEscape(deviceID), nil, &out)
+	return out, err
+}
+
+type ClaimInviteResponse struct {
+	OK       bool   `json:"ok"`
+	Host     string `json:"host"`
+	URL      string `json:"url"`
+	Token    string `json:"token"`
+	DeviceID string `json:"device_id"`
+	GrantID  string `json:"grant_id"`
+	Label    string `json:"label"`
+	Role     string `json:"role"`
+}
+
+func ClaimInvite(ctx context.Context, baseURL, code, deviceName string) (ClaimInviteResponse, error) {
+	base := strings.TrimRight(baseURL, "/")
+	c := &Client{
+		baseURL:    base,
+		httpClient: pooledHTTPClient(base),
+	}
+	var out ClaimInviteResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/invite/claim", map[string]string{
+		"code":        code,
+		"channel":     "desktop",
+		"device_name": deviceName,
+	}, &out)
 	return out, err
 }
 

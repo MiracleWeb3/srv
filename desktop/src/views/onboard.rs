@@ -46,7 +46,7 @@ impl OnboardState {
             open: false,
             tab: OnboardTab::Join,
             invite_input: cx.new(|cx| {
-                TextInput::new("Paste https://.../?key=... or srv join '...'", cx)
+                TextInput::new("Paste https://.../join/CODE or srv://join?...", cx)
                     .with_monospace(true)
                     .on_submit(move |_, w, cx| {
                         let ws = ws_invite.clone();
@@ -123,8 +123,8 @@ impl OnboardState {
     }
 }
 
-/// Extracts an `https://` or `http://` invite URL from either a bare link or a pasted
-/// `srv join 'https://.../?key=...'` command, stripping quotes and surrounding whitespace.
+/// Extracts an `https://`, `http://`, or `srv://` invite URL from either a bare link or a pasted
+/// `srv join '...'` command, stripping quotes and surrounding whitespace.
 pub fn extract_invite_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -139,6 +139,8 @@ pub fn extract_invite_url(raw: &str) -> Option<String> {
             &cleaned[8..]
         } else if lower.starts_with("http://") {
             &cleaned[7..]
+        } else if lower.starts_with("srv://") {
+            &cleaned[6..]
         } else {
             continue;
         };

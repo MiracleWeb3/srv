@@ -56,6 +56,17 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>io.srv.desktop.invite</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>srv</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF

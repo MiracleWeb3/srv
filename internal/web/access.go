@@ -3,26 +3,236 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"srv.local/launcher/internal/command"
+	"srv.local/launcher/internal/config"
 	"srv.local/launcher/internal/sessionwire"
 )
 
 type viewer struct {
-	role    string
-	id      string
-	policy  *GrantPolicy
-	channel string
+	role     string
+	id       string
+	policy   *GrantPolicy
+	channel  string
+	grantID  string
+	deviceID string
+}
+
+func (v viewer) isGrant() bool     { return v.grantID != "" }
+func (v viewer) isRootAdmin() bool { return v.role == "owner" && v.grantID == "" }
+
+func (s *server) grantSessionsPath() string {
+	if s.grants == nil || s.grants.path == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.grants.path), "grant_sessions.json")
+}
+
+func (s *server) loadGrantSessionsLocked() {
+	if s.grantSessionsLoaded {
+		return
+	}
+	s.grantSessionsLoaded = true
+	if s.grantSessions == nil {
+		s.grantSessions = make(map[string]string)
+	}
+	p := s.grantSessionsPath()
+	if p == "" {
+		return
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var loaded map[string]string
+	if json.Unmarshal(b, &loaded) == nil {
+		for sid, gid := range loaded {
+			if sessionID.MatchString(sid) && ValidWorkerID(gid) {
+				s.grantSessions[sid] = gid
+			}
+		}
+	}
+}
+
+func (s *server) saveGrantSessionsLocked() {
+	p := s.grantSessionsPath()
+	if p == "" {
+		return
+	}
+	b, err := json.MarshalIndent(s.grantSessions, "", "  ")
+	if err != nil {
+		return
+	}
+	if config.Atomic(p, append(b, '\n')) == nil {
+		_ = os.Chmod(p, 0600)
+	}
+}
+
+func (s *server) grantSessionOwner(sid string) string {
+	if sid == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadGrantSessionsLocked()
+	return s.grantSessions[sid]
+}
+
+func (s *server) grantOwnsSession(grantID, sid string) bool {
+	if grantID == "" || sid == "" {
+		return false
+	}
+	return s.grantSessionOwner(sid) == grantID
+}
+
+func (s *server) setGrantSession(sid, grantID string) {
+	if !sessionID.MatchString(sid) || !ValidWorkerID(grantID) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadGrantSessionsLocked()
+	s.grantSessions[sid] = grantID
+	s.saveGrantSessionsLocked()
+}
+
+func (s *server) deleteGrantSession(sid string) {
+	if sid == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadGrantSessionsLocked()
+	if _, ok := s.grantSessions[sid]; ok {
+		delete(s.grantSessions, sid)
+		s.saveGrantSessionsLocked()
+	}
+}
+
+func (s *server) grantSessionIDs(grantID string) []string {
+	if grantID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadGrantSessionsLocked()
+	var out []string
+	for sid, gid := range s.grantSessions {
+		if gid == grantID {
+			out = append(out, sid)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func resolveOwnedSelector(owned []Info, selector string) (string, bool) {
+	sel := strings.TrimSpace(selector)
+	if sel == "" {
+		return "", false
+	}
+	for _, info := range owned {
+		if info.ID == sel {
+			return info.ID, true
+		}
+	}
+	low := strings.ToLower(sel)
+	var prefixMatch, exactName, fuzzy []string
+	for _, info := range owned {
+		if strings.HasPrefix(strings.ToLower(info.ID), low) {
+			prefixMatch = append(prefixMatch, info.ID)
+		}
+		if strings.EqualFold(strings.TrimSpace(info.Name), sel) {
+			exactName = append(exactName, info.ID)
+		} else if strings.Contains(strings.ToLower(info.Name+" "+info.Agent+" "+info.Dir), low) {
+			fuzzy = append(fuzzy, info.ID)
+		}
+	}
+	for _, list := range [][]string{prefixMatch, exactName, fuzzy} {
+		if len(list) == 1 {
+			return list[0], true
+		}
+	}
+	return "", false
+}
+
+func forwardGrantCreateSession(w http.ResponseWriter, r *http.Request, proxy *httputil.ReverseProxy, route, grantID string, record func(sessionID, grantID string)) bool {
+	if proxy == nil {
+		missing(w)
+		return false
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+		return false
+	}
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, "http://worker/api/"+route, bytes.NewReader(bodyBytes))
+	if err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return false
+	}
+	upReq.Header = r.Header.Clone()
+	upReq.Header.Del("X-Srv-Role")
+	upReq.Header.Del("X-Srv-Viewer")
+	upReq.Header.Del("X-Srv-Share")
+	upReq.Header.Del("X-Srv-Share-For")
+	upReq.Header.Del("X-Srv-Policy")
+	upReq.Header.Set("X-Srv-Role", "owner")
+	upReq.Header.Set("X-Srv-Viewer", "")
+	if proxy.Director != nil {
+		proxy.Director(upReq)
+	}
+	transport := proxy.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	res, err := transport.RoundTrip(upReq)
+	if err != nil {
+		http.Error(w, "Upstream unavailable", http.StatusBadGateway)
+		return false
+	}
+	defer res.Body.Close()
+	respBytes, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	if err != nil {
+		http.Error(w, "Upstream read failed", http.StatusBadGateway)
+		return false
+	}
+	if res.StatusCode >= 200 && res.StatusCode < 300 {
+		if route == "sessions" {
+			var info Info
+			if json.Unmarshal(respBytes, &info) == nil && info.ID != "" {
+				record(info.ID, grantID)
+			}
+		} else if route == "sessions/fleet" {
+			var fleet FleetResponse
+			if json.Unmarshal(respBytes, &fleet) == nil {
+				for _, item := range fleet.Results {
+					if item.SessionID != "" {
+						record(item.SessionID, grantID)
+					}
+				}
+			}
+		}
+	}
+	if ct := res.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.WriteHeader(res.StatusCode)
+	_, _ = w.Write(respBytes)
+	return res.StatusCode >= 200 && res.StatusCode < 300
 }
 type viewerKey struct{}
 type releaseToTeamKey struct{}
@@ -317,14 +527,16 @@ func (s *server) collectSessionsParallel(ctx context.Context, v viewer, preview 
 	case v.role == "owner":
 		if s.ownerProxy != nil {
 			slots = append(slots, fetchSlot{proxy: s.ownerProxy, fallback: "/api/sessions", workerTag: "", forceTag: true})
-			if s.proxy != nil {
+			if v.isRootAdmin() && s.proxy != nil {
 				slots = append(slots, fetchSlot{proxy: s.proxy, workerTag: "team"})
 			}
 		} else if s.proxy != nil {
 			slots = append(slots, fetchSlot{proxy: s.proxy, fallback: "/api/sessions"})
 		}
-		for _, nw := range s.allWorkerProxies() {
-			slots = append(slots, fetchSlot{proxy: nw.proxy, workerTag: nw.id})
+		if v.isRootAdmin() {
+			for _, nw := range s.allWorkerProxies() {
+				slots = append(slots, fetchSlot{proxy: nw.proxy, workerTag: nw.id})
+			}
 		}
 
 	case v.policy != nil:
@@ -391,8 +603,18 @@ func (s *server) collectSessionsParallel(ctx context.Context, v viewer, preview 
 					continue
 				}
 				seen[row.ID] = true
-				if slot.forceTag || (slot.workerTag != "" && row.Worker == "") {
-					row.Worker = slot.workerTag
+				if v.isGrant() {
+					if !s.grantOwnsSession(v.grantID, row.ID) {
+						continue
+					}
+					row.Worker = ""
+				} else {
+					if slot.forceTag || (slot.workerTag != "" && row.Worker == "") {
+						row.Worker = slot.workerTag
+					}
+					if ownerGrant := s.grantSessionOwner(row.ID); ownerGrant != "" {
+						row.Worker = ownerGrant
+					}
 				}
 				row.ReadOnly = false
 			}
@@ -468,14 +690,16 @@ func (s *server) collectCompactSessions(ctx context.Context, v viewer) []session
 	case v.role == "owner":
 		if s.ownerProxy != nil {
 			slots = append(slots, fetchSlot{proxy: s.ownerProxy, fallback: "/api/sessions?compact=1&preview=1", workerTag: "", forceTag: true})
-			if s.proxy != nil {
+			if v.isRootAdmin() && s.proxy != nil {
 				slots = append(slots, fetchSlot{proxy: s.proxy, workerTag: "team"})
 			}
 		} else if s.proxy != nil {
 			slots = append(slots, fetchSlot{proxy: s.proxy, fallback: "/api/sessions?compact=1&preview=1"})
 		}
-		for _, nw := range s.allWorkerProxies() {
-			slots = append(slots, fetchSlot{proxy: nw.proxy, workerTag: nw.id})
+		if v.isRootAdmin() {
+			for _, nw := range s.allWorkerProxies() {
+				slots = append(slots, fetchSlot{proxy: nw.proxy, workerTag: nw.id})
+			}
 		}
 
 	case v.policy != nil:
@@ -539,8 +763,18 @@ func (s *server) collectCompactSessions(ctx context.Context, v viewer) []session
 					continue
 				}
 				seen[cs.ID] = true
-				if slot.forceTag || (slot.workerTag != "" && cs.Worker == "") {
-					cs.Worker = slot.workerTag
+				if v.isGrant() {
+					if !s.grantOwnsSession(v.grantID, cs.ID) {
+						continue
+					}
+					cs.Worker = ""
+				} else {
+					if slot.forceTag || (slot.workerTag != "" && cs.Worker == "") {
+						cs.Worker = slot.workerTag
+					}
+					if ownerGrant := s.grantSessionOwner(cs.ID); ownerGrant != "" {
+						cs.Worker = ownerGrant
+					}
 				}
 			}
 			all = append(all, cs)
@@ -583,12 +817,16 @@ func (s *server) allWorkerProxies() []namedWorker {
 }
 func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, parts []string, v viewer) {
 	var retireCh <-chan struct{}
+	var devRetireCh <-chan struct{}
 	var workerSocket string
 	var workerExpiresAt int64
-	if s.grants != nil && v.role == "team" && v.policy != nil && v.id != "" {
-		retireCh = s.grants.RetireChan(v.id)
-		gr, ok := s.grants.Get(v.id)
-		if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) {
+	if s.grants != nil && v.isGrant() {
+		retireCh = s.grants.RetireChan(v.grantID)
+		if v.deviceID != "" {
+			devRetireCh = s.grants.RetireDeviceChan(v.grantID, v.deviceID)
+		}
+		gr, ok := s.grants.Get(v.grantID)
+		if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) || (v.deviceID != "" && !s.grants.HasDevice(v.grantID, v.deviceID)) {
 			http.Error(w, "Please sign in again", 401)
 			return
 		}
@@ -608,34 +846,130 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 		if parts[0] == "browser" && s.browserProxy != nil {
 			primary = s.browserProxy
 		}
-		workerQuery := r.URL.Query().Get("worker")
-		canTarget := route == "catalog" || route == "dirs" || route == "exec" || parts[0] == "files" || ((route == "sessions" || route == "sessions/fleet" || route == "sessions/ask-batch" || route == "sessions/wait") && r.Method == http.MethodPost)
-		if workerQuery != "" && canTarget {
-			if s.grants == nil {
-				missing(w)
+		if v.isGrant() && route == "catalog" && r.Method == http.MethodGet {
+			var cat map[string]any
+			if !workerJSON(r, primary, "/api/catalog", viewer{role: "owner"}, &cat) {
+				http.Error(w, "Upstream unavailable", http.StatusBadGateway)
 				return
 			}
-			gr, ok := s.grants.Get(workerQuery)
-			if !ok {
-				missing(w)
+			cat["isAdmin"] = false
+			cat["canInvite"] = false
+			cat["fullAccess"] = true
+			jsonOut(w, cat)
+			return
+		}
+		if v.isGrant() {
+			if len(parts) == 3 && parts[0] == "sessions" {
+				if !s.grantOwnsSession(v.grantID, parts[1]) {
+					missing(w)
+					return
+				}
+			}
+			if (route == "sessions" || route == "sessions/fleet") && r.Method == http.MethodPost {
+				if forwardGrantCreateSession(w, r, primary, route, v.grantID, s.setGrantSession) {
+					s.notifyEvents()
+				}
 				return
 			}
-			primary = s.workerProxyFor(gr.ID, gr.Socket)
-			if primary == nil {
-				missing(w)
-				return
+			if route == "sessions/ask-batch" && r.Method == http.MethodPost {
+				var req AskBatchRequest
+				if !decode(w, r, &req) {
+					return
+				}
+				owned := s.collectSessionsParallel(r.Context(), v, false)
+				for i := range req.Prompts {
+					id, ok := resolveOwnedSelector(owned, req.Prompts[i].Session)
+					if !ok {
+						missing(w)
+						return
+					}
+					req.Prompts[i].Session = id
+				}
+				b, err := json.Marshal(req)
+				if err != nil {
+					http.Error(w, "Invalid JSON", http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(b))
+				r.ContentLength = int64(len(b))
 			}
-			if route == "sessions" {
-				shareForWorker = gr.ID
-				p := gr.Policy()
-				sharePolicy = &p
+			if route == "sessions/wait" && r.Method == http.MethodPost {
+				var req WaitRequest
+				if !decode(w, r, &req) {
+					return
+				}
+				owned := s.collectSessionsParallel(r.Context(), v, false)
+				watchAll := len(req.Sessions) == 0
+				for _, sel := range req.Sessions {
+					if strings.TrimSpace(sel) == "*" {
+						watchAll = true
+						break
+					}
+				}
+				if watchAll {
+					if len(owned) == 0 {
+						missing(w)
+						return
+					}
+					ids := make([]string, 0, len(owned))
+					for _, info := range owned {
+						ids = append(ids, info.ID)
+					}
+					req.Sessions = ids
+				} else {
+					resolved := make([]string, 0, len(req.Sessions))
+					for _, sel := range req.Sessions {
+						id, ok := resolveOwnedSelector(owned, sel)
+						if !ok {
+							missing(w)
+							return
+						}
+						resolved = append(resolved, id)
+					}
+					req.Sessions = resolved
+				}
+				b, err := json.Marshal(req)
+				if err != nil {
+					http.Error(w, "Invalid JSON", http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(b))
+				r.ContentLength = int64(len(b))
 			}
-		} else if s.ownerProxy != nil && r.URL.Query().Get("execution") == "team" && canTarget {
-			primary = s.proxy
-			launchForTeam = true
+		}
+		if v.isRootAdmin() {
+			workerQuery := r.URL.Query().Get("worker")
+			canTarget := route == "catalog" || route == "dirs" || route == "exec" || parts[0] == "files" || ((route == "sessions" || route == "sessions/fleet" || route == "sessions/ask-batch" || route == "sessions/wait") && r.Method == http.MethodPost)
+			if workerQuery != "" && canTarget {
+				if s.grants == nil {
+					missing(w)
+					return
+				}
+				gr, ok := s.grants.Get(workerQuery)
+				if !ok {
+					missing(w)
+					return
+				}
+				primary = s.workerProxyFor(gr.ID, gr.Socket)
+				if primary == nil {
+					missing(w)
+					return
+				}
+				if route == "sessions" {
+					shareForWorker = gr.ID
+					p := gr.Policy()
+					sharePolicy = &p
+				}
+			} else if s.ownerProxy != nil && r.URL.Query().Get("execution") == "team" && canTarget {
+				primary = s.proxy
+				launchForTeam = true
+			}
 		}
 
-		workerProxies := s.allWorkerProxies()
+		var workerProxies []namedWorker
+		if v.isRootAdmin() {
+			workerProxies = s.allWorkerProxies()
+		}
 		if route == "sessions" && r.Method == http.MethodGet && (s.ownerProxy != nil || len(workerProxies) > 0) {
 			if r.URL.Query().Get("compact") == "1" {
 				all := s.collectCompactSessions(r.Context(), v)
@@ -647,7 +981,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 			return
 		}
 
-		if len(parts) == 3 && parts[0] == "sessions" && (s.ownerProxy != nil || len(workerProxies) > 0) {
+		if v.isRootAdmin() && len(parts) == 3 && parts[0] == "sessions" && (s.ownerProxy != nil || len(workerProxies) > 0) {
 			candidates := make([]*httputil.ReverseProxy, 0, 2+len(workerProxies))
 			for _, p := range []*httputil.ReverseProxy{s.ownerProxy, s.proxy} {
 				if p != nil {
@@ -752,8 +1086,11 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 				case <-retireCh:
 					cancel()
 					return
+				case <-devRetireCh:
+					cancel()
+					return
 				case <-expireCh:
-					if gr, ok := s.grants.Get(v.id); !ok || !gr.Active(time.Now()) {
+					if gr, ok := s.grants.Get(v.grantID); !ok || !gr.Active(time.Now()) {
 						cancel()
 						return
 					} else {
@@ -775,7 +1112,11 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 	r.Header.Del("X-Srv-Share-For")
 	r.Header.Del("X-Srv-Policy")
 	r.Header.Set("X-Srv-Role", v.role)
-	r.Header.Set("X-Srv-Viewer", v.id)
+	if v.role == "owner" {
+		r.Header.Set("X-Srv-Viewer", "")
+	} else {
+		r.Header.Set("X-Srv-Viewer", v.id)
+	}
 	if v.policy != nil {
 		if b, err := json.Marshal(v.policy); err == nil {
 			r.Header.Set("X-Srv-Policy", string(b))
@@ -804,6 +1145,7 @@ func (s *server) gateway(w http.ResponseWriter, r *http.Request, route string, p
 	primary.ServeHTTP(w, r)
 	if len(parts) == 3 && parts[0] == "sessions" && parts[2] == "close" && r.Method == http.MethodPost {
 		s.sessionRoutes.Delete(parts[1])
+		s.deleteGrantSession(parts[1])
 	}
 	if r.Method == http.MethodPost && (route == "sessions" || route == "sessions/fleet" || (len(parts) == 3 && parts[0] == "sessions" && (parts[2] == "close" || parts[2] == "restart" || parts[2] == "shell" || parts[2] == "visibility" || parts[2] == "name"))) {
 		s.notifyEvents()

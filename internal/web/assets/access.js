@@ -244,91 +244,130 @@ function confirmDeleteGrant(g) {
   pane('Delete Worker?', [desc, purgeRow, actions], 'access-delete', 'modal');
 }
 
+function formatRelativeAge(ts) {
+  if (!ts) return 'never';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (diff < 60) return 'just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+async function issueNewInvite(g) {
+  const updated = await apiReq('POST', 'admin/grants/' + encodeURIComponent(g.id) + '/invite', {});
+  upsertLocalGrant(updated);
+  notice(`New one-time invite created for "${updated.label || updated.id}"`);
+  return updated;
+}
+
+async function revokeDevice(g, dev) {
+  const updated = await apiReq(
+    'DELETE',
+    'admin/grants/' + encodeURIComponent(g.id) + '/devices/' + encodeURIComponent(dev.id)
+  );
+  upsertLocalGrant(updated);
+  notice(`Revoked device "${dev.name || dev.id}"`);
+}
+
 function openInviteModal(g) {
   const box = el('div', { className: 'invite-box' });
   if (g.status !== 'active') {
     box.append(el('div', {
       className: 'invite-warn',
       text: g.status === 'paused'
-        ? 'Access is currently paused — resume it so the invite link and command work.'
-        : 'Access is revoked — rotate the token or reactivate access.'
+        ? 'Access is currently paused — resume it so the invite link works.'
+        : 'Access is revoked — rotate keys or reactivate access.'
     }));
   }
 
-  const qrVer = encodeURIComponent(String(g.token_version || g.updated_at || Date.now()));
+  const inviteUrl = g.invite_url || '';
+  const inviteCode = g.invite_code || '';
+  const cliCmd = inviteUrl ? `srv join '${inviteUrl}'` : (g.join_cmd || '');
+  const roleLabel = g.full_access ? 'Full Server (Root)' : (g.read_only ? 'Viewer' : 'Developer');
+
+  const hero = el('div', { className: 'invite-hero' });
+  if (inviteUrl && inviteCode) {
+    const codeRow = el('div', { className: 'invite-code-row' },
+      el('span', { className: 'invite-code-pill', text: inviteCode }),
+      el('div', { style: 'display:flex;gap:6px;' },
+        Object.assign(button('Copy Code', () => copyText(inviteCode)), { className: 'secondary' }),
+        Object.assign(button('New Invite', async () => {
+          try {
+            const fresh = await issueNewInvite(g);
+            openInviteModal(fresh);
+          } catch (err) {
+            notice(err.message || 'Failed to issue invite');
+          }
+        }), { className: 'secondary' })
+      )
+    );
+    const linkInput = el('input', { type: 'text', readonly: true, 'aria-label': 'One-time invite link' });
+    linkInput.value = inviteUrl;
+    linkInput.onclick = () => linkInput.select();
+    const copyLinkBtn = button('Copy Invite Link', () => copyText(inviteUrl));
+    copyLinkBtn.className = 'primary';
+
+    hero.append(
+      el('div', { className: 'invite-meta', text: `${roleLabel} · One-time link · ${g.invite_expires_at ? 'Expires ' + formatExpiry(g.invite_expires_at) : '24h TTL'}` }),
+      codeRow,
+      el('div', { className: 'copy-row' }, linkInput, copyLinkBtn)
+    );
+  } else {
+    const newBtn = button('Generate One-Time Invite Link', async () => {
+      newBtn.disabled = true;
+      try {
+        const fresh = await issueNewInvite(g);
+        openInviteModal(fresh);
+      } catch (err) {
+        newBtn.disabled = false;
+        notice(err.message || 'Failed to issue invite');
+      }
+    });
+    newBtn.className = 'primary';
+    hero.append(
+      el('div', { className: 'invite-meta', text: 'Previous one-time invite has been used or expired. Connected devices stay signed in.' }),
+      newBtn
+    );
+  }
+  box.append(hero);
+
+  // Collapsible QR for phone sign-in
+  const qrWrap = el('details', { className: 'access-advanced' },
+    el('summary', { text: 'Show QR Code (Mobile)' })
+  );
+  const qrVer = encodeURIComponent(String(inviteCode || g.token_version || g.updated_at || Date.now()));
   const qrPrefix = typeof apiPrefix === 'function' ? apiPrefix() : 'api/';
   const qrImg = el('img', {
     src: `${qrPrefix}admin/grants/${encodeURIComponent(g.id)}/qr.svg?v=${qrVer}`,
     alt: 'Sign-in QR code for ' + g.id,
-    width: 196,
-    height: 196
+    width: 184,
+    height: 184
   });
-  const qrFrame = el('div', { className: 'qr-frame' }, qrImg);
-  box.append(el('div', { className: 'qr-stage' }, qrFrame));
+  qrWrap.append(el('div', { className: 'qr-stage' }, el('div', { className: 'qr-frame' }, qrImg)));
+  box.append(qrWrap);
 
-  const webUrl = g.web_url || '';
-  const joinCmd = g.join_cmd || (webUrl ? `srv join '${webUrl}'` : '');
-  const installCmd = g.install_cmd || (webUrl ? `curl -fsSL https://github.com/MiracleWeb3/srv/releases/latest/download/install.sh | SRV_JOIN_URL='${webUrl}' sh` : '');
-  const installWinCmd = g.install_win_cmd || (webUrl ? `$env:SRV_JOIN_URL='${webUrl}'; irm https://github.com/MiracleWeb3/srv/releases/latest/download/install.ps1 | iex` : '');
-
-  if (installCmd) {
-    const instInput = el('input', { type: 'text', readonly: true, 'aria-label': 'Install and join (Linux/macOS)' });
-    instInput.value = installCmd;
-    instInput.onclick = () => instInput.select();
-    const copyInstBtn = button('Copy', () => copyText(installCmd));
-    copyInstBtn.className = 'primary';
-    box.append(el('div', { className: 'copy-block' },
-      el('label', { text: 'Install + Join (Linux / macOS — 1 command)' }),
-      el('div', { className: 'copy-row' }, instInput, copyInstBtn)
-    ));
-  }
-  if (installWinCmd) {
-    const winInput = el('input', { type: 'text', readonly: true, 'aria-label': 'Install and join (Windows PowerShell)' });
-    winInput.value = installWinCmd;
-    winInput.onclick = () => winInput.select();
-    const copyWinBtn = button('Copy', () => copyText(installWinCmd));
-    copyWinBtn.className = 'secondary';
-    box.append(el('div', { className: 'copy-block' },
-      el('label', { text: 'Install + Join (Windows PowerShell)' }),
-      el('div', { className: 'copy-row' }, winInput, copyWinBtn)
-    ));
-  }
-  if (webUrl) {
-    const urlInput = el('input', { type: 'text', readonly: true, 'aria-label': 'Web / Mobile link' });
-    urlInput.value = webUrl;
-    urlInput.onclick = () => urlInput.select();
-    const copyUrlBtn = button('Copy', () => copyText(webUrl));
-    copyUrlBtn.className = 'primary';
-    box.append(el('div', { className: 'copy-block' },
-      el('label', { text: 'Web / Mobile Link' }),
-      el('div', { className: 'copy-row' }, urlInput, copyUrlBtn)
+  // Collapsible CLI / Desktop direct link
+  if (cliCmd) {
+    const cliInput = el('input', { type: 'text', readonly: true, 'aria-label': 'CLI join command' });
+    cliInput.value = cliCmd;
+    cliInput.onclick = () => cliInput.select();
+    const copyCliBtn = button('Copy', () => copyText(cliCmd));
+    copyCliBtn.className = 'secondary';
+    box.append(el('details', { className: 'access-advanced' },
+      el('summary', { text: 'CLI / Terminal Join' }),
+      el('div', { className: 'copy-block' },
+        el('div', { className: 'copy-row' }, cliInput, copyCliBtn)
+      )
     ));
   }
 
-  if (joinCmd) {
-    const cmdInput = el('input', { type: 'text', readonly: true, 'aria-label': 'Desktop CLI join command' });
-    cmdInput.value = joinCmd;
-    cmdInput.onclick = () => cmdInput.select();
-    const copyCmdBtn = button('Copy', () => copyText(joinCmd));
-    copyCmdBtn.className = 'secondary';
-    box.append(el('div', { className: 'copy-block' },
-      el('label', { text: 'Desktop CLI Command (srv join)' }),
-      el('div', { className: 'copy-row' }, cmdInput, copyCmdBtn)
-    ));
-  }
-
-  box.append(el('p', {
-    className: 'form-hint',
-    text: 'Scan the QR code on mobile or run the command on desktop. Rotating the token revokes the previous key immediately.'
-  }));
-
-  const rotateBtn = button('Rotate', () => confirmRotateGrant(g));
-  rotateBtn.className = 'secondary';
+  const revokeAllBtn = button('Revoke All Devices', () => confirmRotateGrant(g));
+  revokeAllBtn.className = 'danger';
   const doneBtn = button('Done', () => dialog.close());
   doneBtn.className = 'primary';
-  box.append(el('div', { className: 'modal-actions' }, rotateBtn, doneBtn));
+  box.append(el('div', { className: 'modal-actions' }, revokeAllBtn, doneBtn));
 
-  pane('Connect · ' + (g.label || g.id), [box], 'access-invite', 'modal');
+  pane('Invite · ' + (g.label || g.id), [box], 'access-invite', 'modal');
 }
 
 function availableAgents() {
@@ -354,6 +393,7 @@ function openGrantFormModal(existing = null) {
   const state = {
     id: existing?.id || '',
     label: existing?.label || '',
+    full_access: existing ? !!existing.full_access : false,
     read_only: existing ? !!existing.read_only : false,
     allow_desktop: existing ? existing.allow_desktop !== false : true,
     allow_web: existing ? existing.allow_web !== false : true,
@@ -411,54 +451,68 @@ function openGrantFormModal(existing = null) {
     )
   );
 
-  // Role presets
+  // Role cards (Viewer / Developer / Full Server)
   const presetBtns = [];
-  let activePreset = '';
+  let activePreset = existing ? (existing.full_access ? 'full' : (existing.read_only ? 'viewer' : 'developer')) : 'developer';
+  if (!existing) {
+    state.allow_shell = true;
+  }
   const presets = [
     {
-      key: 'agents',
-      label: 'Agents',
+      key: 'viewer',
+      label: 'Viewer',
+      desc: 'Read-only access to chosen folders & shared sessions',
       apply() {
-        state.read_only = false;
-        state.allow_shell = false;
-        state.allow_desktop = true;
-        state.allow_web = true;
-        state.all_agents = true;
-        state.max_sessions = 0;
-        state.memory_mb = 0;
-        state.cpu_percent = 0;
-      }
-    },
-    {
-      key: 'full',
-      label: 'Full Access',
-      apply() {
-        state.read_only = false;
-        state.allow_shell = true;
-        state.allow_desktop = true;
-        state.allow_web = true;
-        state.all_agents = true;
-        state.max_sessions = 0;
-        state.memory_mb = 0;
-        state.cpu_percent = 0;
-      }
-    },
-    {
-      key: 'readonly',
-      label: 'Read-only',
-      apply() {
+        state.full_access = false;
         state.read_only = true;
         state.allow_shell = false;
         state.allow_desktop = true;
         state.allow_web = true;
         state.all_agents = false;
         state.selected_agents = new Set();
+        state.max_sessions = 2;
+        state.memory_mb = 1024;
+        state.cpu_percent = 100;
+      }
+    },
+    {
+      key: 'developer',
+      label: 'Developer',
+      desc: 'Isolated workspace, project folders, AI agents & shell',
+      apply() {
+        state.full_access = false;
+        state.read_only = false;
+        state.allow_shell = true;
+        state.allow_desktop = true;
+        state.allow_web = true;
+        state.all_agents = true;
+        state.max_sessions = 6;
+        state.memory_mb = 4096;
+        state.cpu_percent = 200;
+      }
+    },
+    {
+      key: 'full',
+      label: 'Full Server',
+      desc: 'Unrestricted root access & own revocable devices (no Access Control)',
+      apply() {
+        state.full_access = true;
+        state.read_only = false;
+        state.allow_shell = true;
+        state.allow_desktop = true;
+        state.allow_web = true;
+        state.all_agents = true;
+        state.isolated_agents.clear();
+        state.allowed_dirs = [];
         state.max_sessions = 0;
+        state.memory_mb = 0;
+        state.cpu_percent = 0;
       }
     }
   ];
 
   // Controls refs to sync after presets
+  const chkFullAccess = el('input', { type: 'checkbox' });
   const chkWeb = el('input', { type: 'checkbox' });
   const chkDesktop = el('input', { type: 'checkbox' });
   const chkShell = el('input', { type: 'checkbox' });
@@ -468,6 +522,7 @@ function openGrantFormModal(existing = null) {
   const maxSessInput = el('input', { type: 'number', min: 0, max: 64, step: 1, placeholder: 'unlimited' });
   const agentPicker = el('div', { className: 'pill-picker' });
   const isolatedPicker = el('div', { className: 'pill-picker' });
+  const sandboxSections = [];
 
   function paintPresets() {
     for (const { key, btn } of presetBtns) btn.setAttribute('aria-pressed', String(key === activePreset));
@@ -549,35 +604,56 @@ function openGrantFormModal(existing = null) {
   }
 
   function syncControlsFromState() {
+    chkFullAccess.checked = state.full_access;
     chkWeb.checked = state.allow_web;
     chkDesktop.checked = state.allow_desktop;
-    chkShell.checked = state.allow_shell;
-    chkReadOnly.checked = state.read_only;
+    chkShell.checked = state.full_access ? true : state.allow_shell;
+    chkReadOnly.checked = state.full_access ? false : state.read_only;
+    chkShell.disabled = state.full_access;
+    chkReadOnly.disabled = state.full_access;
     memInput.value = state.memory_mb ? String(state.memory_mb) : '';
     cpuInput.value = state.cpu_percent ? String(state.cpu_percent) : '';
     maxSessInput.value = state.max_sessions ? String(state.max_sessions) : '';
+    for (const sec of sandboxSections) sec.hidden = state.full_access;
     paintAgentPills();
     paintIsolatedPills();
     paintPresets();
   }
 
-  const presetRow = el('div', { className: 'preset-row' });
+  const presetRow = el('div', { className: 'role-grid' });
   for (const p of presets) {
     const btn = el('button', {
       type: 'button',
-      className: 'preset-btn',
-      text: p.label,
-      'aria-pressed': 'false',
+      className: 'role-card',
+      'aria-pressed': String(p.key === activePreset),
       onclick() {
         p.apply();
         activePreset = p.key;
         syncControlsFromState();
       }
-    });
+    },
+      el('strong', { text: p.label }),
+      el('small', { text: p.desc })
+    );
     presetBtns.push({ key: p.key, btn });
     presetRow.append(btn);
   }
 
+  chkFullAccess.onchange = () => {
+    state.full_access = chkFullAccess.checked;
+    if (state.full_access) {
+      state.read_only = false;
+      state.allow_shell = true;
+      state.all_agents = true;
+      state.isolated_agents.clear();
+      state.allowed_dirs = [];
+      state.max_sessions = 0;
+      state.memory_mb = 0;
+      state.cpu_percent = 0;
+    }
+    activePreset = state.full_access ? 'full' : '';
+    syncControlsFromState();
+  };
   chkWeb.onchange = () => { state.allow_web = chkWeb.checked; activePreset = ''; paintPresets(); };
   chkDesktop.onchange = () => { state.allow_desktop = chkDesktop.checked; activePreset = ''; paintPresets(); };
   chkShell.onchange = () => { state.allow_shell = chkShell.checked; activePreset = ''; paintPresets(); };
@@ -587,6 +663,10 @@ function openGrantFormModal(existing = null) {
   maxSessInput.oninput = () => { state.max_sessions = Math.max(0, parseInt(maxSessInput.value, 10) || 0); };
 
   const switches = el('div', { className: 'switch-grid' },
+    el('label', { className: 'switch-row' },
+      el('span', {}, document.createTextNode('Full Access (Root Server)'), el('small', { text: 'Unrestricted root shell, /root, all files & agents, no quotas (Access Control stays owner-only)' })),
+      chkFullAccess
+    ),
     el('label', { className: 'switch-row' },
       el('span', {}, document.createTextNode('Web & Mobile Panel'), el('small', { text: 'Browser sign-in via invite link or QR' })),
       chkWeb
@@ -713,6 +793,7 @@ function openGrantFormModal(existing = null) {
     cloneSel.onchange = () => {
       const src = grants.find(x => x.id === cloneSel.value);
       if (!src) return;
+      state.full_access = !!src.full_access;
       state.read_only = !!src.read_only;
       state.allow_desktop = src.allow_desktop !== false;
       state.allow_web = src.allow_web !== false;
@@ -823,16 +904,17 @@ function openGrantFormModal(existing = null) {
 
     const payload = {
       label: state.label.trim(),
-      read_only: state.read_only,
+      full_access: state.full_access,
+      read_only: state.full_access ? false : state.read_only,
       allow_desktop: state.allow_desktop,
       allow_web: state.allow_web,
-      allow_shell: state.allow_shell,
-      allowed_agents: state.all_agents ? null : Array.from(state.selected_agents),
-      isolated_agents: Array.from(state.isolated_agents),
-      allowed_dirs: state.allowed_dirs,
-      max_sessions: state.max_sessions,
-      memory_mb: state.memory_mb,
-      cpu_percent: state.cpu_percent,
+      allow_shell: state.full_access ? true : state.allow_shell,
+      allowed_agents: state.full_access || state.all_agents ? null : Array.from(state.selected_agents),
+      isolated_agents: state.full_access ? [] : Array.from(state.isolated_agents),
+      allowed_dirs: state.full_access ? [] : state.allowed_dirs,
+      max_sessions: state.full_access ? 0 : state.max_sessions,
+      memory_mb: state.full_access ? 0 : state.memory_mb,
+      cpu_percent: state.full_access ? 0 : state.cpu_percent,
       expires_at: expiresAt
     };
 
@@ -871,41 +953,52 @@ function openGrantFormModal(existing = null) {
     }
   };
 
+  const agentsSec = el('div', { className: 'form-section' },
+    el('span', { className: 'form-label', text: 'Allowed Agents' }),
+    agentPicker
+  );
+  const isolatedSec = el('div', { className: 'form-section' },
+    el('span', { className: 'form-label', text: 'Isolated Tools (separate from owner)' }),
+    isolatedPicker,
+    el('span', { className: 'form-hint', text: 'By default all agents reuse owner configs and tokens. Select only tools that need an isolated environment.' })
+  );
+  const dirsSec = el('div', { className: 'form-section' },
+    el('span', { className: 'form-label', text: 'Extra Allowed Folders' }),
+    dirChips,
+    el('div', { className: 'dir-add-row' }, dirInput, dirBrowseBtn, dirAddBtn),
+    dirBrowser
+  );
+  const limitsSec = el('div', { className: 'form-section' },
+    el('span', { className: 'form-label', text: 'Quotas & Limits (0 = unlimited)' }),
+    limitsRow
+  );
+  sandboxSections.push(agentsSec, isolatedSec, dirsSec, limitsSec);
+  syncControlsFromState();
+
+  const advDetails = el('details', { className: 'access-advanced' },
+    el('summary', { text: 'Advanced (Channels, Agents, Isolation & Quotas)' }),
+    el('div', { style: 'display:grid;gap:12px;' },
+      switches,
+      agentsSec,
+      isolatedSec,
+      limitsSec,
+      el('div', { className: 'form-section' },
+        el('label', { className: 'form-label', text: 'Expiration' }),
+        expirySelect
+      )
+    )
+  );
+
   form.append(
     errorBox,
-    idRow,
-    cloneSection,
     el('div', { className: 'form-section' },
-      el('span', { className: 'form-label', text: 'Role Presets' }),
+      el('span', { className: 'form-label', text: 'Access Role' }),
       presetRow
     ),
-    el('div', { className: 'form-section' },
-      el('span', { className: 'form-label', text: 'Allowed Agents' }),
-      agentPicker
-    ),
-    el('div', { className: 'form-section' },
-      el('span', { className: 'form-label', text: 'Isolated Tools (separate from owner)' }),
-      isolatedPicker,
-      el('span', { className: 'form-hint', text: 'By default all agents reuse owner configs and tokens. Select only tools that need an isolated environment.' })
-    ),
-    el('div', { className: 'form-section' },
-      el('span', { className: 'form-label', text: 'Channels & Permissions' }),
-      switches
-    ),
-    el('div', { className: 'form-section' },
-      el('span', { className: 'form-label', text: 'Extra Allowed Folders' }),
-      dirChips,
-      el('div', { className: 'dir-add-row' }, dirInput, dirBrowseBtn, dirAddBtn),
-      dirBrowser
-    ),
-    el('div', { className: 'form-section' },
-      el('span', { className: 'form-label', text: 'Quotas & Limits (0 = unlimited)' }),
-      limitsRow
-    ),
-    el('div', { className: 'form-section' },
-      el('label', { className: 'form-label', text: 'Expiration' }),
-      expirySelect
-    ),
+    idRow,
+    cloneSection,
+    dirsSec,
+    advDetails,
     multiServerSection,
     el('div', { className: 'modal-actions' }, cancelBtn, submitBtn)
   );
@@ -985,34 +1078,68 @@ function buildWorkerCard(g) {
 
   // Permission, Agent & Folder chips
   const chips = el('div', { className: 'wc-chips' });
+  if (g.full_access) chips.append(el('span', { className: 'chip warn', text: 'Full Access (Root)' }));
   if (g.read_only) chips.append(el('span', { className: 'chip warn', text: 'Read-only' }));
   if (g.allow_web) chips.append(el('span', { className: 'chip', text: 'Web' }));
   if (g.allow_desktop) chips.append(el('span', { className: 'chip', text: 'Desktop' }));
   if (g.allow_shell) chips.append(el('span', { className: 'chip accent', text: 'Shell' }));
 
-  if (g.allowed_agents == null) {
+  if (g.full_access) {
     chips.append(el('span', { className: 'chip accent', text: 'All Agents' }));
-  } else if (g.allowed_agents.length === 0) {
-    chips.append(el('span', { className: 'chip', text: 'No Agents' }));
+    chips.append(el('span', { className: 'chip mono', text: '/ (root)' }));
+    chips.append(el('span', { className: 'chip', text: 'Unlimited' }));
   } else {
-    for (const a of g.allowed_agents) {
-      chips.append(el('span', { className: 'chip accent', text: a }));
+    if (g.allowed_agents == null) {
+      chips.append(el('span', { className: 'chip accent', text: 'All Agents' }));
+    } else if (g.allowed_agents.length === 0) {
+      chips.append(el('span', { className: 'chip', text: 'No Agents' }));
+    } else {
+      for (const a of g.allowed_agents) {
+        chips.append(el('span', { className: 'chip accent', text: a }));
+      }
     }
-  }
-  if (Array.isArray(g.isolated_agents) && g.isolated_agents.length > 0) {
-    chips.append(el('span', { className: 'chip warn', text: 'Isolated: ' + g.isolated_agents.join(', ') }));
-  }
+    if (Array.isArray(g.isolated_agents) && g.isolated_agents.length > 0) {
+      chips.append(el('span', { className: 'chip warn', text: 'Isolated: ' + g.isolated_agents.join(', ') }));
+    }
 
-  chips.append(el('span', { className: 'chip mono', text: '~' }));
-  if (Array.isArray(g.allowed_dirs)) {
-    for (const dir of g.allowed_dirs) {
-      chips.append(el('span', { className: 'chip mono', text: dir }));
+    chips.append(el('span', { className: 'chip mono', text: '~' }));
+    if (Array.isArray(g.allowed_dirs)) {
+      for (const dir of g.allowed_dirs) {
+        chips.append(el('span', { className: 'chip mono', text: dir }));
+      }
     }
   }
   if (g.expires_at > 0) {
     chips.append(el('span', { className: 'chip', text: 'Until ' + formatExpiry(g.expires_at) }));
   }
   card.append(chips);
+
+  // Connected devices (with 1-click per-device revoke)
+  if (Array.isArray(g.devices) && g.devices.length > 0) {
+    const devBox = el('div', { className: 'wc-devices' },
+      el('div', { className: 'wc-devices-head', text: `Devices (${g.devices.length})` })
+    );
+    for (const dev of g.devices) {
+      const revBtn = button('Revoke', async () => {
+        revBtn.disabled = true;
+        try {
+          await revokeDevice(g, dev);
+        } catch (err) {
+          revBtn.disabled = false;
+          notice(err.message || 'Failed to revoke device');
+        }
+      });
+      revBtn.className = 'wc-btn danger';
+      devBox.append(el('div', { className: 'wc-device-row' },
+        el('div', { className: 'wc-device-meta' },
+          el('span', { className: 'wc-device-name', text: dev.name || dev.id }),
+          el('span', { className: 'wc-device-sub', text: `${dev.channel} · ${formatRelativeAge(dev.last_seen || dev.created_at)}` })
+        ),
+        revBtn
+      ));
+    }
+    card.append(devBox);
+  }
 
   // Live named sessions of this worker (1-click open, rename, close)
   if (liveList.length > 0) {
@@ -1052,7 +1179,7 @@ function buildWorkerCard(g) {
   const editBtn = button('Edit', () => openGrantFormModal(g));
   editBtn.className = 'wc-btn';
 
-  const qrBtn = button('QR / Connect', () => openInviteModal(g));
+  const qrBtn = button(g.invite_code ? 'Invite' : 'New Invite', () => openInviteModal(g));
   qrBtn.className = 'wc-btn accent';
 
   const rotBtn = button('Rotate', () => confirmRotateGrant(g));

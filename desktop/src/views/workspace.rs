@@ -11707,6 +11707,30 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn handle_deep_link_url(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if onboard::extract_invite_url(trimmed).is_none() {
+            return;
+        }
+        self.onboard.reset(cx);
+        self.onboard.tab = OnboardTab::Join;
+        self.onboard.open = true;
+        self.onboard
+            .invite_input
+            .update(cx, |i, cx| i.set_value(trimmed.to_string(), cx));
+        window.activate_window();
+        self.start_onboard(cx);
+        cx.notify();
+    }
+
     pub(crate) fn start_onboard(&mut self, cx: &mut Context<Self>) {
         if self.onboard.running {
             return;
@@ -11898,7 +11922,8 @@ impl Workspace {
                 self.access_modal.error = None;
                 self.access_modal.saving = false;
                 self.access_modal.folder_picker_open = false;
-                self.access_modal.apply_preset("agent", cx);
+                self.access_modal.show_advanced = false;
+                self.access_modal.apply_preset("full", cx);
                 self.access_modal.id_input.read(cx).focus_handle.focus(window);
                 cx.notify();
             }
@@ -11924,6 +11949,38 @@ impl Workspace {
                 self.invite_modal = Some(gr);
                 self.modal_trap_focus.focus(window);
                 cx.notify();
+            }
+            AccessAction::IssueInvite(id) => {
+                self.execute_access_issue_invite(host, id, cx);
+            }
+            AccessAction::RevokeDevice(id, device_id) => {
+                let Some(client) = self.clients.get(&host).cloned() else {
+                    return;
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let id_c = id.clone();
+                let dev_c = device_id.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        client
+                            .revoke_device(&id_c, &dev_c)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    );
+                });
+                let h = host;
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok(_) => {
+                                ws.set_access_toast("Device revoked".into(), cx);
+                                ws.refresh_grants(h, cx);
+                            }
+                            Err(e) => ws.set_access_toast(format!("Revoke failed: {e}"), cx),
+                        });
+                    }
+                })
+                .detach();
             }
             AccessAction::TogglePause(gr) => {
                 let Some(client) = self.clients.get(&host).cloned() else {
@@ -12071,6 +12128,32 @@ impl Workspace {
         .detach();
     }
 
+    fn execute_access_issue_invite(&mut self, host: String, id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id_c = id.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.issue_invite(&id_c).await.map_err(|e| e.to_string()));
+        });
+        let h = host;
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| match res {
+                    Ok(gr) => {
+                        ws.invite_modal = Some(gr);
+                        ws.qr_copied_key = None;
+                        ws.set_access_toast(format!("New one-time invite created for {id}"), cx);
+                        ws.refresh_grants(h, cx);
+                    }
+                    Err(e) => ws.set_access_toast(format!("Invite failed: {e}"), cx),
+                });
+            }
+        })
+        .detach();
+    }
+
     fn execute_access_delete(&mut self, host: String, id: String, cx: &mut Context<Self>) {
         let Some(client) = self.clients.get(&host).cloned() else {
             return;
@@ -12111,6 +12194,17 @@ impl Workspace {
             AccessModalAction::Preset(p) => {
                 self.access_modal.apply_preset(p, cx);
             }
+            AccessModalAction::ToggleFullAccess => {
+                self.access_modal.full_access = !self.access_modal.full_access;
+                if self.access_modal.full_access {
+                    self.access_modal.read_only = false;
+                    self.access_modal.allow_shell = true;
+                    self.access_modal.all_agents = true;
+                    self.access_modal.selected_agents.clear();
+                    self.access_modal.allowed_dirs.clear();
+                    self.access_modal.folder_picker_open = false;
+                }
+            }
             AccessModalAction::ToggleReadOnly => {
                 self.access_modal.read_only = !self.access_modal.read_only;
             }
@@ -12131,6 +12225,9 @@ impl Workspace {
                 if !self.access_modal.selected_agents.remove(&ag) {
                     self.access_modal.selected_agents.insert(ag);
                 }
+            }
+            AccessModalAction::ToggleAdvanced => {
+                self.access_modal.show_advanced = !self.access_modal.show_advanced;
             }
             AccessModalAction::AddDirFromInput => {
                 let d = self.access_modal.dir_input.read(cx).value.trim().to_string();
@@ -12216,41 +12313,51 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let raw_max_sessions = self.access_modal.max_sessions_input.read(cx).value.clone();
-        let max_sessions = match parse_positive_quota(&raw_max_sessions, "Max sessions") {
-            Ok(v) => v,
-            Err(msg) => {
-                self.access_modal.error = Some(msg);
-                cx.notify();
-                return;
-            }
+        let full_access = self.access_modal.full_access;
+        let (max_sessions, memory_mb, cpu_percent) = if full_access {
+            (0, 0, 0)
+        } else {
+            let raw_max_sessions = self.access_modal.max_sessions_input.read(cx).value.clone();
+            let max_sessions = match parse_positive_quota(&raw_max_sessions, "Max sessions") {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.access_modal.error = Some(msg);
+                    cx.notify();
+                    return;
+                }
+            };
+            let raw_memory_mb = self.access_modal.memory_mb_input.read(cx).value.clone();
+            let memory_mb = match parse_positive_quota(&raw_memory_mb, "Memory (MB)") {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.access_modal.error = Some(msg);
+                    cx.notify();
+                    return;
+                }
+            };
+            let raw_cpu_percent = self.access_modal.cpu_percent_input.read(cx).value.clone();
+            let cpu_percent = match parse_positive_quota(&raw_cpu_percent, "CPU (%)") {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.access_modal.error = Some(msg);
+                    cx.notify();
+                    return;
+                }
+            };
+            (max_sessions, memory_mb, cpu_percent)
         };
-        let raw_memory_mb = self.access_modal.memory_mb_input.read(cx).value.clone();
-        let memory_mb = match parse_positive_quota(&raw_memory_mb, "Memory (MB)") {
-            Ok(v) => v,
-            Err(msg) => {
-                self.access_modal.error = Some(msg);
-                cx.notify();
-                return;
-            }
-        };
-        let raw_cpu_percent = self.access_modal.cpu_percent_input.read(cx).value.clone();
-        let cpu_percent = match parse_positive_quota(&raw_cpu_percent, "CPU (%)") {
-            Ok(v) => v,
-            Err(msg) => {
-                self.access_modal.error = Some(msg);
-                cx.notify();
-                return;
-            }
-        };
-        let allowed_agents = if self.access_modal.all_agents {
+        let allowed_agents = if full_access || self.access_modal.all_agents {
             None
         } else {
             Some(self.access_modal.selected_agents.iter().cloned().collect())
         };
-        let allowed_dirs = self.access_modal.allowed_dirs.clone();
-        let read_only = self.access_modal.read_only;
-        let allow_shell = self.access_modal.allow_shell;
+        let allowed_dirs = if full_access {
+            Vec::new()
+        } else {
+            self.access_modal.allowed_dirs.clone()
+        };
+        let read_only = if full_access { false } else { self.access_modal.read_only };
+        let allow_shell = if full_access { true } else { self.access_modal.allow_shell };
         let allow_desktop = self.access_modal.allow_desktop;
         let allow_web = self.access_modal.allow_web;
 
@@ -12265,6 +12372,7 @@ impl Workspace {
             };
             let patch = PatchGrantReq {
                 label: Some(label),
+                full_access: Some(full_access),
                 read_only: Some(read_only),
                 allow_shell: Some(allow_shell),
                 allow_desktop: Some(allow_desktop),
@@ -12315,6 +12423,7 @@ impl Workspace {
             let req = CreateGrantReq {
                 id,
                 label,
+                full_access,
                 read_only,
                 allow_desktop,
                 allow_web,
@@ -22340,7 +22449,13 @@ impl Render for Workspace {
 
         let invite_modal = self.invite_modal.as_ref().map(|gr| {
             let e_copy = ws_entity.clone();
+            let e_issue = ws_entity.clone();
             let e_cls = ws_entity.clone();
+            let invite_host = if self.access_server.is_empty() {
+                self.active_server.clone()
+            } else {
+                self.access_server.clone()
+            };
             let el = access::render_invite_qr_modal(
                 gr,
                 self.qr_copied_key.as_deref(),
@@ -22355,6 +22470,12 @@ impl Render for Workspace {
                         Err(e) => {
                             ws.show_toast(format!("Copy failed: {e}"), true, cx);
                         }
+                    });
+                },
+                move |grant_id, _, cx| {
+                    let host = invite_host.clone();
+                    e_issue.update(cx, |ws, cx| {
+                        ws.execute_access_issue_invite(host, grant_id, cx);
                     });
                 },
                 move |w, cx| {

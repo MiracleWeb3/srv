@@ -152,11 +152,7 @@ pub fn is_running_dev_build() -> bool {
 }
 
 pub fn manual_update_command() -> &'static str {
-    if cfg!(windows) {
-        "irm https://github.com/MiracleWeb3/srv/releases/latest/download/install.ps1 | iex"
-    } else {
-        "curl -fsSL https://github.com/MiracleWeb3/srv/releases/latest/download/install.sh | sh"
-    }
+    "https://github.com/MiracleWeb3/srv/releases/latest"
 }
 
 pub fn desktop_asset_name() -> Option<&'static str> {

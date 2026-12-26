@@ -23,6 +23,7 @@ pub struct AccessModalState {
     pub memory_mb_input: Entity<TextInput>,
     pub cpu_percent_input: Entity<TextInput>,
     pub dir_input: Entity<TextInput>,
+    pub full_access: bool,
     pub read_only: bool,
     pub allow_shell: bool,
     pub allow_desktop: bool,
@@ -33,6 +34,7 @@ pub struct AccessModalState {
     pub target_servers: BTreeSet<String>,
     pub folder_picker_open: bool,
     pub folder_listing: Option<FolderListing>,
+    pub show_advanced: bool,
     pub error: Option<String>,
     pub saving: bool,
 }
@@ -48,6 +50,7 @@ impl AccessModalState {
             memory_mb_input: cx.new(|cx| TextInput::new("4096", cx).with_value("4096").with_monospace(true)),
             cpu_percent_input: cx.new(|cx| TextInput::new("200", cx).with_value("200").with_monospace(true)),
             dir_input: cx.new(|cx| TextInput::new("/path/to/project", cx).with_monospace(true)),
+            full_access: false,
             read_only: false,
             allow_shell: false,
             allow_desktop: true,
@@ -58,6 +61,7 @@ impl AccessModalState {
             target_servers: BTreeSet::new(),
             folder_picker_open: false,
             folder_listing: None,
+            show_advanced: false,
             error: None,
             saving: false,
         }
@@ -110,6 +114,7 @@ impl AccessModalState {
                 cx,
             )
         });
+        self.full_access = grant.full_access;
         self.read_only = grant.read_only;
         self.allow_shell = grant.allow_shell;
         self.allow_desktop = grant.allow_desktop;
@@ -128,13 +133,26 @@ impl AccessModalState {
         self.target_servers.clear();
         self.target_servers.insert(server_host.to_string());
         self.folder_picker_open = false;
+        self.show_advanced = false;
         self.error = None;
         self.saving = false;
     }
 
     pub fn apply_preset(&mut self, preset: &str, cx: &mut gpui::App) {
         match preset {
+            "root" => {
+                self.full_access = true;
+                self.read_only = false;
+                self.allow_shell = true;
+                self.allow_desktop = true;
+                self.allow_web = true;
+                self.all_agents = true;
+                self.selected_agents.clear();
+                self.allowed_dirs.clear();
+                self.folder_picker_open = false;
+            }
             "full" => {
+                self.full_access = false;
                 self.read_only = false;
                 self.allow_shell = true;
                 self.allow_desktop = true;
@@ -146,6 +164,7 @@ impl AccessModalState {
                 self.max_sessions_input.update(cx, |i, cx| i.set_value("6", cx));
             }
             "agent" => {
+                self.full_access = false;
                 self.read_only = false;
                 self.allow_shell = false;
                 self.allow_desktop = true;
@@ -160,6 +179,7 @@ impl AccessModalState {
                 self.max_sessions_input.update(cx, |i, cx| i.set_value("3", cx));
             }
             "readonly" => {
+                self.full_access = false;
                 self.read_only = true;
                 self.allow_shell = false;
                 self.allow_desktop = true;
@@ -183,6 +203,8 @@ pub enum AccessAction {
     OpenEdit(GrantView),
     OpenClone(GrantView),
     OpenInvite(GrantView),
+    IssueInvite(String),
+    RevokeDevice(String, String),
     TogglePause(GrantView),
     Kick(String),
     Rotate(String),
@@ -551,6 +573,7 @@ fn render_worker_card(
                             )
                         })
                         .child(chip(gr.status.clone(), status_color))
+                        .when(gr.full_access, |el| el.child(chip("Full Access (Root)".into(), theme::waiting())))
                         .when(gr.read_only, |el| el.child(chip("RO".into(), theme::waiting())))
                         .when(gr.allow_shell, |el| el.child(chip("Shell".into(), theme::ink_secondary())))
                         .when(gr.allow_desktop, |el| el.child(chip("Desktop".into(), theme::ink_secondary())))
@@ -565,11 +588,15 @@ fn render_worker_card(
                         .gap(theme::s(6.0))
                         .child(card_btn_id(
                             format!("grant-{card_id}-invite"),
-                            "Invite / QR",
+                            if gr.invite_code.is_empty() { "New Invite" } else { "Invite" },
                             true,
-                            Some("Show invite link, CLI commands, and QR code"),
+                            Some("Share a one-time invite link, code, or QR"),
                             move |w, cx| {
-                                a1(AccessAction::OpenInvite(g_invite.clone()), w, cx);
+                                if g_invite.invite_code.is_empty() {
+                                    a1(AccessAction::IssueInvite(g_invite.id.clone()), w, cx);
+                                } else {
+                                    a1(AccessAction::OpenInvite(g_invite.clone()), w, cx);
+                                }
                             },
                         ))
                         .child(card_btn_id(
@@ -597,7 +624,22 @@ fn render_worker_card(
                 ),
         )
         // Resource summary (honest RAM bar + honest CPU time/cap readout + Sessions)
-        .child(
+        .when(gr.full_access, |el| {
+            el.child(
+                div()
+                    .px(theme::s(10.0))
+                    .py(theme::s(6.0))
+                    .rounded(theme::s(6.0))
+                    .bg(theme::bg_canvas())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .font_family(theme::mono_font_family())
+                    .text_size(theme::st(10.5))
+                    .text_color(theme::ink_secondary())
+                    .child("Root server access · Unlimited RAM / CPU / Sessions · Own revocable key"),
+            )
+        })
+        .when(!gr.full_access, |el| el.child(
             div()
                 .flex()
                 .flex_wrap()
@@ -698,7 +740,7 @@ fn render_worker_card(
                             }
                         ))),
                 ),
-        )
+        ))
         // Allowed dirs & agents summary
         .child(
             div()
@@ -711,7 +753,9 @@ fn render_worker_card(
                         .text_color(theme::ink_muted())
                         .child("Dirs:"),
                 )
-                .children(if gr.allowed_dirs.is_empty() {
+                .children(if gr.full_access {
+                    vec![chip("Full Server (/)".into(), theme::waiting())]
+                } else if gr.allowed_dirs.is_empty() {
                     vec![chip("Home (~)".into(), theme::ink_secondary())]
                 } else {
                     gr.allowed_dirs
@@ -769,8 +813,8 @@ fn render_worker_card(
                         ))
                         .child(subtle_btn(
                             format!("grant-{card_id}-rotate"),
-                            "Rotate Key",
-                            "Invalidate the current invite key and issue a new one",
+                            "Revoke All Keys",
+                            "Revoke all connected devices and issue a fresh one-time invite",
                             move |w, cx| {
                                 a6(AccessAction::Rotate(id_rot.clone()), w, cx);
                             },
@@ -779,12 +823,102 @@ fn render_worker_card(
                 .child(danger_btn_id(
                     format!("grant-{card_id}-delete"),
                     "Delete",
-                    Some("Revoke and permanently remove this worker"),
+                    Some("Revoke and permanently remove this member"),
                     move |w, cx| {
                         a7(AccessAction::Delete(id_del.clone()), w, cx);
                     },
                 )),
         )
+        // Connected devices (with 1-click per-device revoke)
+        .when(!gr.devices.is_empty(), |card| {
+            let grant_id_dev = gr.id.clone();
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            card.child(
+                div()
+                    .pt(theme::s(8.0))
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(4.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_muted())
+                            .child(SharedString::from(format!(
+                                "Connected Devices ({})",
+                                gr.devices.len()
+                            ))),
+                    )
+                    .children(gr.devices.iter().map(|dev| {
+                        let gid = grant_id_dev.clone();
+                        let did = dev.id.clone();
+                        let cb_rev = on_action.clone();
+                        let seen_ts = if dev.last_seen > 0 {
+                            dev.last_seen
+                        } else {
+                            dev.created_at
+                        };
+                        let age = format_relative_age(now_ts, seen_ts);
+                        let dev_title = if dev.name.is_empty() {
+                            dev.id.clone()
+                        } else {
+                            dev.name.clone()
+                        };
+                        div()
+                            .px(theme::s(10.0))
+                            .py(theme::s(5.0))
+                            .rounded(theme::s(7.0))
+                            .bg(theme::bg_canvas())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(8.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(theme::st(11.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::ink_primary())
+                                            .child(SharedString::from(dev_title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(10.5))
+                                            .text_color(theme::ink_muted())
+                                            .child(SharedString::from(format!(
+                                                "{} · {}",
+                                                dev.channel, age
+                                            ))),
+                                    ),
+                            )
+                            .child(danger_btn_id(
+                                format!("grant-{gid}-dev-{did}-revoke"),
+                                "Revoke",
+                                Some("Sign out this device without affecting others"),
+                                move |w, cx| {
+                                    cb_rev(
+                                        AccessAction::RevokeDevice(gid.clone(), did.clone()),
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ))
+                    })),
+            )
+        })
         // Live named sessions inside this worker card
         .when(!worker_sessions.is_empty(), |card| {
             card.child(
@@ -899,25 +1033,62 @@ fn render_worker_card(
         })
 }
 
-/// Renders native GPUI canvas QR code (ISO 4-module quiet zone, exact square pixels)
-/// + full-width non-clipping 1-click copy rows for invite links & commands.
+fn format_relative_age(now_ts: i64, ts: i64) -> String {
+    if ts <= 0 {
+        return "never".into();
+    }
+    let diff = (now_ts - ts).max(0);
+    if diff < 60 {
+        "just now".into()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86400)
+    }
+}
+
+/// Renders clean human Invite modal with 1-time invite link, 8-char code, QR code,
+/// and 1-click "New Invite" regeneration (no raw curl|sh or irm|iex clutter).
 pub fn render_invite_qr_modal(
     grant: &GrantView,
     copied_key: Option<&str>,
     on_copy: impl Fn(String, String, &mut Window, &mut gpui::App) + 'static + Clone,
+    on_issue_invite: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
     on_close: impl Fn(&mut Window, &mut gpui::App) + 'static + Clone,
 ) -> AnyElement {
     let close_bg = on_close.clone();
     let close_btn = on_close.clone();
+    let grant_id_issue = grant.id.clone();
 
-    let qr_el = build_native_qr_element(&grant.web_url);
+    let has_one_time = !grant.invite_url.is_empty() && !grant.invite_code.is_empty();
+    let primary_url = if has_one_time {
+        grant.invite_url.clone()
+    } else {
+        grant.web_url.clone()
+    };
+    let qr_el = build_native_qr_element(&primary_url);
 
-    let rows = vec![
-        ("srv join (CLI)", grant.join_cmd.clone()),
-        ("install.sh (Linux/macOS)", grant.install_cmd.clone()),
-        ("install.ps1 (Windows)", grant.install_win_cmd.clone()),
-        ("Web URL", grant.web_url.clone()),
-    ];
+    let role_badge = if grant.full_access {
+        "Full Server (Root)"
+    } else if grant.read_only {
+        "Viewer (Read-only)"
+    } else {
+        "Developer"
+    };
+
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    if has_one_time {
+        rows.push(("One-Time Invite Link", grant.invite_url.clone()));
+        rows.push(("Invite Code", grant.invite_code.clone()));
+        rows.push(("SRV CLI", format!("srv join '{}'", grant.invite_url)));
+    } else {
+        rows.push(("Direct Web URL", grant.web_url.clone()));
+        if !grant.join_cmd.is_empty() {
+            rows.push(("SRV CLI", grant.join_cmd.clone()));
+        }
+    }
 
     div()
         .id("qr-backdrop")
@@ -1041,6 +1212,46 @@ pub fn render_invite_qr_modal(
                                 .flex()
                                 .flex_col()
                                 .gap(theme::s(11.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(theme::s(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::s(6.0))
+                                                .child(chip(
+                                                    role_badge.into(),
+                                                    if grant.full_access {
+                                                        theme::waiting()
+                                                    } else {
+                                                        theme::accent_link()
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(theme::st(11.0))
+                                                        .text_color(theme::ink_muted())
+                                                        .child(if has_one_time {
+                                                            "One-time link · burns after first sign-in"
+                                                        } else {
+                                                            "Previous one-time invite already used"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(card_btn_id(
+                                            format!("qr-new-invite-{}", grant.id),
+                                            "New Invite",
+                                            !has_one_time,
+                                            Some("Generate a fresh one-time invite link without signing out existing devices"),
+                                            move |w, cx| {
+                                                on_issue_invite(grant_id_issue.clone(), w, cx);
+                                            },
+                                        )),
+                                )
                                 .children(rows.into_iter().enumerate().map(|(ridx, (label, val))| {
                                     let is_primary_cmd = ridx == 0;
                                     let is_copied = copied_key == Some(label);
@@ -1320,12 +1531,14 @@ fn build_native_qr_element(data: &str) -> AnyElement {
 #[derive(Clone)]
 pub enum AccessModalAction {
     Preset(&'static str),
+    ToggleFullAccess,
     ToggleReadOnly,
     ToggleShell,
     ToggleDesktop,
     ToggleWeb,
     ToggleAllAgents,
     ToggleAgent(String),
+    ToggleAdvanced,
     AddDirFromInput,
     RemoveDir(usize),
     ToggleFolderPicker,
@@ -1441,31 +1654,95 @@ pub fn render_access_modal(
                         .flex()
                         .flex_col()
                         .gap(theme::s(12.0))
-                        // Presets
+                        // Role Cards (Viewer / Developer / Full Server)
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap(theme::s(6.0))
+                                .flex_col()
+                                .gap(theme::s(5.0))
+                                .child(field_label("Access Role"))
                                 .child(
                                     div()
-                                        .text_size(theme::st(11.0))
-                                        .text_color(theme::ink_muted())
-                                        .child("Presets:"),
-                                )
-                                .children(
-                                    [
-                                        ("Full Dev", "full"),
-                                        ("Agent Only", "agent"),
-                                        ("Read-Only", "readonly"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(lbl, key)| {
-                                        let cb = on_action.clone();
-                                        card_btn(lbl, false, move |w, cx| {
-                                            cb(AccessModalAction::Preset(key), w, cx);
-                                        })
-                                    }),
+                                        .flex()
+                                        .gap(theme::s(8.0))
+                                        .children(
+                                            [
+                                                (
+                                                    "Viewer",
+                                                    "Read-only folders & shared sessions",
+                                                    "readonly",
+                                                    !state.full_access && state.read_only,
+                                                ),
+                                                (
+                                                    "Developer",
+                                                    "Isolated workspace, folders & agents",
+                                                    "full",
+                                                    !state.full_access && !state.read_only,
+                                                ),
+                                                (
+                                                    "Full Server",
+                                                    "Root access & own revocable devices",
+                                                    "root",
+                                                    state.full_access,
+                                                ),
+                                            ]
+                                            .into_iter()
+                                            .map(|(title, desc, key, active)| {
+                                                let cb = on_action.clone();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "access-role-card-{key}"
+                                                    )))
+                                                    .flex_1()
+                                                    .p(theme::s(9.0))
+                                                    .rounded(theme::s(8.0))
+                                                    .bg(if active {
+                                                        theme::bg_list_active()
+                                                    } else {
+                                                        theme::bg_input()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        theme::accent()
+                                                    } else {
+                                                        theme::border_strong()
+                                                    })
+                                                    .tab_index(0)
+                                                    .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                                    .hover(|s| {
+                                                        if active {
+                                                            s.bg(theme::bg_list_active())
+                                                        } else {
+                                                            s.bg(theme::bg_input_hover())
+                                                        }
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(theme::s(2.5))
+                                                    .on_click(move |_, w, cx| {
+                                                        cx.stop_propagation();
+                                                        cb(AccessModalAction::Preset(key), w, cx);
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::st(12.0))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(if active {
+                                                                theme::ink_bright()
+                                                            } else {
+                                                                theme::ink_primary()
+                                                            })
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::st(10.5))
+                                                            .text_color(theme::ink_muted())
+                                                            .child(desc),
+                                                    )
+                                            }),
+                                        ),
                                 ),
                         )
                         // ID + Label
@@ -1529,96 +1806,27 @@ pub fn render_access_modal(
                                         .child(state.label_input.clone()),
                                 ),
                         )
-                        // Limits row
-                        .child(
-                            div()
-                                .flex()
-                                .gap(theme::s(10.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(theme::s(4.0))
-                                        .child(field_label("Max Sessions"))
-                                        .child(state.max_sessions_input.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(theme::s(4.0))
-                                        .child(field_label("Memory Limit (MB)"))
-                                        .child(state.memory_mb_input.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(theme::s(4.0))
-                                        .child(field_label("CPU Cap (%)"))
-                                        .child(state.cpu_percent_input.clone()),
-                                ),
-                        )
-                        // Permission toggles
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(theme::s(6.0))
-                                .child(toggle_pill("Read-Only", state.read_only, {
-                                    let cb = on_action.clone();
-                                    move |w, cx| cb(AccessModalAction::ToggleReadOnly, w, cx)
-                                }))
-                                .child(toggle_pill("Allow Shell", state.allow_shell, {
-                                    let cb = on_action.clone();
-                                    move |w, cx| cb(AccessModalAction::ToggleShell, w, cx)
-                                }))
-                                .child(toggle_pill("Desktop App", state.allow_desktop, {
-                                    let cb = on_action.clone();
-                                    move |w, cx| cb(AccessModalAction::ToggleDesktop, w, cx)
-                                }))
-                                .child(toggle_pill("Web Access", state.allow_web, {
-                                    let cb = on_action.clone();
-                                    move |w, cx| cb(AccessModalAction::ToggleWeb, w, cx)
-                                })),
-                        )
-                        // Agents picker
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(theme::s(5.0))
-                                .child(field_label("Allowed Agents"))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(theme::s(6.0))
-                                        .child(toggle_pill("All Agents", state.all_agents, {
-                                            let cb = on_action.clone();
-                                            move |w, cx| cb(AccessModalAction::ToggleAllAgents, w, cx)
-                                        }))
-                                        .children(agents.into_iter().map(|ag| {
-                                            let active = !state.all_agents
-                                                && state.selected_agents.contains(ag);
-                                            let cb = on_action.clone();
-                                            let ag_s = ag.to_string();
-                                            toggle_pill(ag, active, move |w, cx| {
-                                                cb(AccessModalAction::ToggleAgent(ag_s.clone()), w, cx);
-                                            })
-                                        })),
-                                ),
-                        )
-                        // Allowed directories + visual folder picker
-                        .child(
+                        .when(state.full_access, |el| {
+                            el.child(
+                                div()
+                                    .px(theme::s(10.0))
+                                    .py(theme::s(8.0))
+                                    .rounded(theme::s(6.0))
+                                    .bg(theme::waiting_tint())
+                                    .border_1()
+                                    .border_color(theme::waiting())
+                                    .text_size(theme::st(11.5))
+                                    .text_color(theme::waiting())
+                                    .child("Full root access to the server (/root, /, all agents & shell, unlimited quotas) with its own one-time invite & per-device revocation. Your own sessions and Access Control remain private."),
+                            )
+                        })
+                        // Allowed directories + visual folder picker (sandboxed workers only)
+                        .when(!state.full_access, |el| el.child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap(theme::s(6.0))
-                                .child(field_label("Allowed Folders"))
+                                .child(field_label("Project Folders (personal home ~ is always included)"))
                                 .child(
                                     div()
                                         .flex()
@@ -1690,7 +1898,136 @@ pub fn render_access_modal(
                                         on_action.clone(),
                                     ))
                                 }),
+                        ))
+                        // Collapsible Advanced settings (Channels, Shell/RO, Quotas, Agents)
+                        .child(
+                            div()
+                                .id("access-modal-advanced-toggle")
+                                .px(theme::s(10.0))
+                                .py(theme::s(6.0))
+                                .rounded(theme::s(6.0))
+                                .bg(theme::bg_rail())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(theme::st(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::ink_secondary())
+                                .on_click({
+                                    let cb = on_action.clone();
+                                    move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        cb(AccessModalAction::ToggleAdvanced, w, cx);
+                                    }
+                                })
+                                .child("Advanced (Channels, Agents & Resource Limits)")
+                                .child(if state.show_advanced { "Hide" } else { "Show" }),
                         )
+                        .when(state.show_advanced, |el| {
+                            el.child(
+                                div()
+                                    .p(theme::s(10.0))
+                                    .rounded(theme::s(8.0))
+                                    .bg(theme::bg_rail())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme::s(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(theme::s(6.0))
+                                            .child(toggle_pill("Full Server (Root)", state.full_access, {
+                                                let cb = on_action.clone();
+                                                move |w, cx| cb(AccessModalAction::ToggleFullAccess, w, cx)
+                                            }))
+                                            .when(!state.full_access, |p| {
+                                                p.child(toggle_pill("Read-Only", state.read_only, {
+                                                    let cb = on_action.clone();
+                                                    move |w, cx| cb(AccessModalAction::ToggleReadOnly, w, cx)
+                                                }))
+                                                .child(toggle_pill("Allow Shell", state.allow_shell, {
+                                                    let cb = on_action.clone();
+                                                    move |w, cx| cb(AccessModalAction::ToggleShell, w, cx)
+                                                }))
+                                            })
+                                            .child(toggle_pill("Desktop App", state.allow_desktop, {
+                                                let cb = on_action.clone();
+                                                move |w, cx| cb(AccessModalAction::ToggleDesktop, w, cx)
+                                            }))
+                                            .child(toggle_pill("Web Access", state.allow_web, {
+                                                let cb = on_action.clone();
+                                                move |w, cx| cb(AccessModalAction::ToggleWeb, w, cx)
+                                            })),
+                                    )
+                                    .when(!state.full_access, |p| {
+                                        p.child(
+                                            div()
+                                                .flex()
+                                                .gap(theme::s(10.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(theme::s(4.0))
+                                                        .child(field_label("Max Sessions"))
+                                                        .child(state.max_sessions_input.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(theme::s(4.0))
+                                                        .child(field_label("Memory Limit (MB)"))
+                                                        .child(state.memory_mb_input.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(theme::s(4.0))
+                                                        .child(field_label("CPU Cap (%)"))
+                                                        .child(state.cpu_percent_input.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(theme::s(5.0))
+                                                .child(field_label("Allowed Agents"))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap(theme::s(6.0))
+                                                        .child(toggle_pill("All Agents", state.all_agents, {
+                                                            let cb = on_action.clone();
+                                                            move |w, cx| cb(AccessModalAction::ToggleAllAgents, w, cx)
+                                                        }))
+                                                        .children(agents.into_iter().map(|ag| {
+                                                            let active = !state.all_agents
+                                                                && state.selected_agents.contains(ag);
+                                                            let cb = on_action.clone();
+                                                            let ag_s = ag.to_string();
+                                                            toggle_pill(ag, active, move |w, cx| {
+                                                                cb(AccessModalAction::ToggleAgent(ag_s.clone()), w, cx);
+                                                            })
+                                                        })),
+                                                ),
+                                        )
+                                    }),
+                            )
+                        })
                         // Multi-server provisioning checkboxes (only on create)
                         .when(!is_edit && node_servers.len() > 1, |el| {
                             el.child(

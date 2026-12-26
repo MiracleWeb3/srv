@@ -38,6 +38,8 @@ pub struct CatalogResponse {
     pub role: String,
     #[serde(default, rename = "isAdmin")]
     pub is_admin: bool,
+    #[serde(default, rename = "fullAccess")]
+    pub full_access: bool,
 }
 
 fn de_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
@@ -267,6 +269,19 @@ pub struct WorkerStats {
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GrantDeviceView {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct GrantView {
     pub id: String,
     #[serde(default)]
@@ -277,6 +292,10 @@ pub struct GrantView {
     pub token_version: i32,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub full_access: bool,
     #[serde(default)]
     pub read_only: bool,
     #[serde(default)]
@@ -297,6 +316,18 @@ pub struct GrantView {
     pub memory_mb: i32,
     #[serde(default)]
     pub cpu_percent: i32,
+    #[serde(default)]
+    pub invite_code: String,
+    #[serde(default)]
+    pub invite_url: String,
+    #[serde(default)]
+    pub invite_expires_at: i64,
+    #[serde(default)]
+    pub deep_link: String,
+    #[serde(default)]
+    pub download_url: String,
+    #[serde(default)]
+    pub devices: Vec<GrantDeviceView>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -322,6 +353,8 @@ pub struct CreateGrantReq {
     pub id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full_access: bool,
     pub read_only: bool,
     pub allow_desktop: bool,
     pub allow_web: bool,
@@ -344,6 +377,8 @@ pub struct PatchGrantReq {
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_access: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1249,6 +1284,28 @@ impl NodeClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn issue_invite(&self, id: &str) -> Result<GrantView> {
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/admin/grants/{id}/invite")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn revoke_device(&self, id: &str, device_id: &str) -> Result<GrantView> {
+        let resp = self
+            .http
+            .delete(self.url(&format!("/api/admin/grants/{id}/devices/{device_id}")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn kick_grant(&self, id: &str) -> Result<()> {
         let resp = self
             .http
@@ -1924,6 +1981,7 @@ pub enum OnboardOutput {
     Finished(Result<(), String>),
 }
 
+#[allow(dead_code)]
 fn redact_invite_url(url: &str) -> String {
     if let Some(idx) = url.find(['?', '#']) {
         format!("{}?key=***", &url[..idx])
@@ -2036,23 +2094,315 @@ pub fn spawn_add_server(
     spawn_srv_cli(rt, args, display, "add-server")
 }
 
-/// Invokes the local `srv join <url> [--alias <name>]` CLI cleanly so invited workers can join from GUI.
+#[derive(Debug, Clone)]
+struct ParsedJoinTarget {
+    base_url: String,
+    invite_code: Option<String>,
+    token: Option<String>,
+    default_alias: String,
+}
+
+fn derive_join_alias(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return "node".into();
+    }
+    let candidate = if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        trimmed
+    } else {
+        trimmed.split('.').next().filter(|s| !s.is_empty()).unwrap_or(trimmed)
+    };
+    let clean: String = candidate
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let alias = clean.trim_start_matches(['_', '.', '-']);
+    if alias.is_empty() {
+        "node".into()
+    } else {
+        alias.chars().take(64).collect()
+    }
+}
+
+fn parse_join_target(raw: &str) -> Result<ParsedJoinTarget> {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '\'' | '"'));
+    let u = Url::parse(trimmed).map_err(|_| {
+        anyhow!("expected invite link like https://host/join/CODE, srv://join?host=...&code=CODE, or https://host/?key=TOKEN")
+    })?;
+    if u.scheme().eq_ignore_ascii_case("srv") {
+        let mut host = String::new();
+        let mut code = String::new();
+        let mut key = String::new();
+        for (k, v) in u.query_pairs() {
+            match k.as_ref() {
+                "host" => host = v.trim().to_string(),
+                "code" => code = v.trim().to_string(),
+                "key" | "token" => key = v.trim().to_string(),
+                _ => {}
+            }
+        }
+        if host.is_empty() {
+            return Err(anyhow!("srv://join link is missing host="));
+        }
+        let (scheme, bare_host) = if let Some(rest) = host.strip_prefix("http://") {
+            ("http", rest.trim_end_matches('/'))
+        } else if let Some(rest) = host.strip_prefix("https://") {
+            ("https", rest.trim_end_matches('/'))
+        } else {
+            ("https", host.trim_end_matches('/'))
+        };
+        if code.is_empty() && key.is_empty() {
+            return Err(anyhow!("srv://join link is missing code="));
+        }
+        let host_only = bare_host.split(':').next().unwrap_or(bare_host);
+        return Ok(ParsedJoinTarget {
+            base_url: format!("{scheme}://{bare_host}"),
+            invite_code: (!code.is_empty()).then_some(code),
+            token: (!key.is_empty()).then_some(key),
+            default_alias: derive_join_alias(host_only),
+        });
+    }
+
+    if u.scheme() != "https" && u.scheme() != "http" {
+        return Err(anyhow!("unsupported link scheme"));
+    }
+    let host_str = u.host_str().ok_or_else(|| anyhow!("missing host in invite URL"))?;
+    let base_url = match u.port() {
+        Some(port) => format!("{}://{}:{}", u.scheme(), host_str, port),
+        None => format!("{}://{}", u.scheme(), host_str),
+    };
+    let default_alias = derive_join_alias(host_str);
+
+    let trimmed_path = u.path().trim_matches('/');
+    if let Some(code) = trimmed_path.strip_prefix("join/") {
+        let code = code.trim();
+        if !code.is_empty() && !code.contains('/') {
+            return Ok(ParsedJoinTarget {
+                base_url,
+                invite_code: Some(code.to_string()),
+                token: None,
+                default_alias,
+            });
+        }
+    }
+    for (k, v) in u.query_pairs() {
+        if trimmed_path == "join" && k == "code" && !v.trim().is_empty() {
+            return Ok(ParsedJoinTarget {
+                base_url,
+                invite_code: Some(v.trim().to_string()),
+                token: None,
+                default_alias,
+            });
+        }
+        if (k == "key" || k == "token") && !v.trim().is_empty() {
+            return Ok(ParsedJoinTarget {
+                base_url,
+                invite_code: None,
+                token: Some(v.trim().to_string()),
+                default_alias,
+            });
+        }
+    }
+    if let Some(frag) = u.fragment() {
+        for pair in frag.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if (k == "join" || k == "key") && !v.trim().is_empty() {
+                    return Ok(ParsedJoinTarget {
+                        base_url,
+                        invite_code: None,
+                        token: Some(v.trim().to_string()),
+                        default_alias,
+                    });
+                }
+            }
+        }
+    }
+    Err(anyhow!("invite link is missing /join/<CODE> or ?key=<token>"))
+}
+
+fn default_desktop_device_name() -> String {
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    match host {
+        Some(h) => format!("{h} · {os}"),
+        None => format!("SRV Desktop · {os}"),
+    }
+}
+
+/// Joins an SRV server directly via HTTP (supporting one-time `/join/<CODE>`, `srv://join?...`,
+/// and legacy `?key=<token>` links) without requiring an external `srv` CLI installation.
 pub fn spawn_join_server(
     rt: &tokio::runtime::Handle,
     url: String,
     alias: String,
 ) -> mpsc::UnboundedReceiver<OnboardOutput> {
-    let trimmed_url = url.trim().to_string();
-    let mut args = vec!["join".to_string(), trimmed_url.clone()];
-    let mut display = vec!["join".to_string(), redact_invite_url(&trimmed_url)];
-    if !alias.trim().is_empty() {
-        let a = alias.trim().to_string();
-        args.push("--alias".into());
-        args.push(a.clone());
-        display.push("--alias".into());
-        display.push(a);
-    }
-    spawn_srv_cli(rt, args, display, "join")
+    let (tx, rx) = mpsc::unbounded_channel();
+    rt.spawn(async move {
+        let target = match parse_join_target(&url) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = tx.send(OnboardOutput::Finished(Err(e.to_string())));
+                return;
+            }
+        };
+        let eff_alias = if alias.trim().is_empty() {
+            target.default_alias.clone()
+        } else {
+            alias.trim().to_string()
+        };
+        let http = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(20))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(OnboardOutput::Finished(Err(e.to_string())));
+                return;
+            }
+        };
+
+        let token = if let Some(code) = target.invite_code {
+            let _ = tx.send(OnboardOutput::Line(format!(
+                "Claiming one-time invite on {}...",
+                target.base_url
+            )));
+            #[derive(Serialize)]
+            struct ClaimReq {
+                code: String,
+                channel: &'static str,
+                device_name: String,
+            }
+            #[derive(Deserialize)]
+            struct ClaimResp {
+                token: String,
+                #[serde(default)]
+                role: String,
+            }
+            let claim_url = format!("{}/api/invite/claim", target.base_url.trim_end_matches('/'));
+            let resp = match http
+                .post(&claim_url)
+                .json(&ClaimReq {
+                    code,
+                    channel: "desktop",
+                    device_name: default_desktop_device_name(),
+                })
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(OnboardOutput::Finished(Err(format!(
+                        "Could not reach {}: {e}",
+                        target.base_url
+                    ))));
+                    return;
+                }
+            };
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let msg = if body.trim().is_empty() {
+                    format!("Invite claim failed ({status})")
+                } else {
+                    body.trim().to_string()
+                };
+                let _ = tx.send(OnboardOutput::Finished(Err(msg)));
+                return;
+            }
+            match resp.json::<ClaimResp>().await {
+                Ok(claimed) if !claimed.token.is_empty() => {
+                    if !claimed.role.is_empty() {
+                        let _ = tx.send(OnboardOutput::Line(format!(
+                            "Device authorized (role: {})",
+                            claimed.role
+                        )));
+                    }
+                    claimed.token
+                }
+                Ok(_) => {
+                    let _ = tx.send(OnboardOutput::Finished(Err(
+                        "Server returned empty device token".into(),
+                    )));
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(OnboardOutput::Finished(Err(e.to_string())));
+                    return;
+                }
+            }
+        } else if let Some(tok) = target.token {
+            tok
+        } else {
+            let _ = tx.send(OnboardOutput::Finished(Err(
+                "Missing invite code or access token".into(),
+            )));
+            return;
+        };
+
+        let _ = tx.send(OnboardOutput::Line(format!(
+            "Verifying connection to {}...",
+            target.base_url
+        )));
+        let server = Server {
+            host: eff_alias.clone(),
+            url: target.base_url.clone(),
+            token: token.clone(),
+            ..Default::default()
+        };
+        let client = match NodeClient::new(&server) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(OnboardOutput::Finished(Err(e.to_string())));
+                return;
+            }
+        };
+        if let Err(e) = client.catalog().await {
+            let _ = tx.send(OnboardOutput::Finished(Err(format!(
+                "Connection check failed: {e}"
+            ))));
+            return;
+        }
+
+        let cfg_path = crate::config::default_path();
+        let mut cfg = match crate::config::load_or_empty(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(OnboardOutput::Finished(Err(e.to_string())));
+                return;
+            }
+        };
+        if let Some(existing) = cfg.servers.iter_mut().find(|s| s.host == eff_alias) {
+            existing.url = target.base_url.clone();
+            existing.token = token;
+        } else {
+            cfg.servers.push(server);
+        }
+        if let Err(e) = crate::config::save_atomic(&cfg_path, &cfg) {
+            let _ = tx.send(OnboardOutput::Finished(Err(e.to_string())));
+            return;
+        }
+        let _ = tx.send(OnboardOutput::Line(format!(
+            "Connected: {eff_alias} ({})",
+            target.base_url
+        )));
+        let _ = tx.send(OnboardOutput::Finished(Ok(())));
+    });
+    rx
 }
 
 /// Splits raw terminal byte payloads into safe WebSocket binary chunks (preserving UTF-8 boundaries)
@@ -2119,5 +2469,23 @@ mod ws_chunk_tests {
             rebuilt.extend_from_slice(c);
         }
         assert_eq!(rebuilt, s.as_bytes());
+    }
+
+    #[test]
+    fn parses_one_time_join_deep_link_and_legacy_urls() {
+        let t1 = super::parse_join_target("https://srv.example.com/join/7K9P-M4R2").unwrap();
+        assert_eq!(t1.base_url, "https://srv.example.com");
+        assert_eq!(t1.invite_code.as_deref(), Some("7K9P-M4R2"));
+        assert_eq!(t1.token, None);
+
+        let t2 = super::parse_join_target("srv://join?host=srv.example.com&code=7K9P-M4R2").unwrap();
+        assert_eq!(t2.base_url, "https://srv.example.com");
+        assert_eq!(t2.invite_code.as_deref(), Some("7K9P-M4R2"));
+        assert_eq!(t2.default_alias, "srv");
+
+        let t3 = super::parse_join_target("https://node.test/?key=legacytok123").unwrap();
+        assert_eq!(t3.base_url, "https://node.test");
+        assert_eq!(t3.invite_code, None);
+        assert_eq!(t3.token.as_deref(), Some("legacytok123"));
     }
 }

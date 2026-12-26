@@ -3,8 +3,10 @@
 package web
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -22,8 +24,50 @@ import (
 )
 
 var workerIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,20}$`)
+var deviceIDPattern = regexp.MustCompile(`^[a-f0-9]{8,32}$`)
+
+const (
+	defaultInviteTTL     = 24 * time.Hour
+	inviteCodeAlphabet   = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	deviceTouchMinPeriod = 60 // seconds between persisted LastSeen writes
+)
 
 func ValidWorkerID(id string) bool { return workerIDPattern.MatchString(id) }
+func ValidDeviceID(id string) bool { return deviceIDPattern.MatchString(id) }
+
+func NormalizeInviteCode(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(strings.TrimSpace(raw)) {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	if len(s) == 8 {
+		return s[:4] + "-" + s[4:]
+	}
+	return s
+}
+
+func generateInviteCode() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic(err)
+	}
+	var out [9]byte
+	for i := 0; i < 4; i++ {
+		out[i] = inviteCodeAlphabet[int(buf[i])%len(inviteCodeAlphabet)]
+	}
+	out[4] = '-'
+	for i := 0; i < 4; i++ {
+		out[5+i] = inviteCodeAlphabet[int(buf[4+i])%len(inviteCodeAlphabet)]
+	}
+	return string(out[:])
+}
+
+func deviceRetireKey(grantID, deviceID string) string {
+	return grantID + ":dev:" + deviceID
+}
 
 func grantsPath() string {
 	return filepath.Join(filepath.Dir(settingsPath()), "grants.json")
@@ -100,26 +144,83 @@ func (p GrantPolicy) allowsLaunch(agentsList []agents.Agent, agentName string, a
 	return false, ""
 }
 
+type GrantDevice struct {
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	Channel   string `json:"channel"`
+	TokenHash string `json:"token_hash"`
+	CreatedAt int64  `json:"created_at"`
+	LastSeen  int64  `json:"last_seen,omitempty"`
+}
+
+type GrantDeviceView struct {
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	Channel   string `json:"channel"`
+	CreatedAt int64  `json:"created_at"`
+	LastSeen  int64  `json:"last_seen,omitempty"`
+}
+
+type GrantInvite struct {
+	Code      string `json:"code"`
+	ExpiresAt int64  `json:"expires_at"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+func (inv *GrantInvite) Valid(now time.Time) bool {
+	return inv != nil && inv.Code != "" && (inv.ExpiresAt == 0 || now.Unix() < inv.ExpiresAt)
+}
+
 type Grant struct {
-	ID             string   `json:"id"`
-	Label          string   `json:"label,omitempty"`
-	Token          string   `json:"token"`
-	TokenVersion   int      `json:"token_version"`
-	Status         string   `json:"status"`
-	ReadOnly       bool     `json:"read_only"`
-	AllowDesktop   bool     `json:"allow_desktop"`
-	AllowWeb       bool     `json:"allow_web"`
-	AllowShell     bool     `json:"allow_shell"`
-	AllowedAgents  []string `json:"allowed_agents"`
-	IsolatedAgents []string `json:"isolated_agents,omitempty"`
-	AllowedDirs    []string `json:"allowed_dirs,omitempty"`
-	MaxSessions    int      `json:"max_sessions,omitempty"`
-	MemoryMB       int      `json:"memory_mb,omitempty"`
-	CPUPercent     int      `json:"cpu_percent,omitempty"`
-	Socket         string   `json:"socket,omitempty"`
-	CreatedAt      int64    `json:"created_at,omitempty"`
-	UpdatedAt      int64    `json:"updated_at,omitempty"`
-	ExpiresAt      int64    `json:"expires_at,omitempty"`
+	ID             string        `json:"id"`
+	Label          string        `json:"label,omitempty"`
+	Token          string        `json:"token"`
+	TokenVersion   int           `json:"token_version"`
+	Status         string        `json:"status"`
+	FullAccess     bool          `json:"full_access,omitempty"`
+	ReadOnly       bool          `json:"read_only"`
+	AllowDesktop   bool          `json:"allow_desktop"`
+	AllowWeb       bool          `json:"allow_web"`
+	AllowShell     bool          `json:"allow_shell"`
+	AllowedAgents  []string      `json:"allowed_agents"`
+	IsolatedAgents []string      `json:"isolated_agents,omitempty"`
+	AllowedDirs    []string      `json:"allowed_dirs,omitempty"`
+	MaxSessions    int           `json:"max_sessions,omitempty"`
+	MemoryMB       int           `json:"memory_mb,omitempty"`
+	CPUPercent     int           `json:"cpu_percent,omitempty"`
+	Socket         string        `json:"socket,omitempty"`
+	PendingInvite  *GrantInvite  `json:"pending_invite,omitempty"`
+	Devices        []GrantDevice `json:"devices,omitempty"`
+	CreatedAt      int64         `json:"created_at,omitempty"`
+	UpdatedAt      int64         `json:"updated_at,omitempty"`
+	ExpiresAt      int64         `json:"expires_at,omitempty"`
+}
+
+func (g Grant) RoleName() string {
+	if g.FullAccess {
+		return "full"
+	}
+	if g.ReadOnly {
+		return "viewer"
+	}
+	return "developer"
+}
+
+func (g Grant) DeviceViews() []GrantDeviceView {
+	if len(g.Devices) == 0 {
+		return []GrantDeviceView{}
+	}
+	out := make([]GrantDeviceView, len(g.Devices))
+	for i, d := range g.Devices {
+		out[i] = GrantDeviceView{
+			ID:        d.ID,
+			Name:      d.Name,
+			Channel:   d.Channel,
+			CreatedAt: d.CreatedAt,
+			LastSeen:  d.LastSeen,
+		}
+	}
+	return out
 }
 
 func (g Grant) Active(now time.Time) bool {
@@ -141,6 +242,11 @@ func cloneGrant(g Grant) Grant {
 	g.AllowedAgents = slices.Clone(g.AllowedAgents)
 	g.IsolatedAgents = slices.Clone(g.IsolatedAgents)
 	g.AllowedDirs = slices.Clone(g.AllowedDirs)
+	g.Devices = slices.Clone(g.Devices)
+	if g.PendingInvite != nil {
+		cp := *g.PendingInvite
+		g.PendingInvite = &cp
+	}
 	return g
 }
 
@@ -161,8 +267,9 @@ type grantsFile struct {
 }
 
 type grantWithHash struct {
-	grant Grant
-	hash  [32]byte
+	grant    Grant
+	deviceID string
+	hash     [32]byte
 }
 
 type grantSnapshot struct {
@@ -188,6 +295,13 @@ func buildGrantSnapshot(m map[string]Grant) *grantSnapshot {
 		if c.Token != "" {
 			h := sha256.Sum256([]byte(c.Token))
 			byHash[h] = grantWithHash{grant: c, hash: h}
+		}
+		for _, dev := range c.Devices {
+			if raw, err := hex.DecodeString(dev.TokenHash); err == nil && len(raw) == 32 {
+				var dh [32]byte
+				copy(dh[:], raw)
+				byHash[dh] = grantWithHash{grant: c, deviceID: dev.ID, hash: dh}
+			}
 		}
 	}
 	return &grantSnapshot{
@@ -297,19 +411,268 @@ func (g *GrantStore) Get(id string) (Grant, bool) {
 }
 
 func (g *GrantStore) MatchToken(token string) (Grant, bool) {
+	gr, _, ok := g.MatchTokenWithDevice(token)
+	return gr, ok
+}
+
+func (g *GrantStore) MatchTokenWithDevice(token string) (Grant, string, bool) {
 	if token == "" {
-		return Grant{}, false
+		return Grant{}, "", false
 	}
 	want := sha256.Sum256([]byte(token))
 	s := g.snapshot()
 	entry, ok := s.byTokenHash[want]
 	if !ok {
-		return Grant{}, false
+		return Grant{}, "", false
 	}
 	if subtle.ConstantTimeCompare(entry.hash[:], want[:]) != 1 {
+		return Grant{}, "", false
+	}
+	return entry.grant, entry.deviceID, true
+}
+
+func (g *GrantStore) HasDevice(grantID, deviceID string) bool {
+	if grantID == "" || deviceID == "" {
+		return false
+	}
+	s := g.snapshot()
+	gr, ok := s.byID[grantID]
+	if !ok {
+		return false
+	}
+	for _, dev := range gr.Devices {
+		if dev.ID == deviceID {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *GrantStore) IssueInvite(grantID string, ttl time.Duration) (Grant, error) {
+	if ttl <= 0 {
+		ttl = defaultInviteTTL
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	gr, ok := g.grants[grantID]
+	if !ok {
+		return Grant{}, os.ErrNotExist
+	}
+	now := time.Now()
+	used := map[string]bool{}
+	for _, existing := range g.grants {
+		if existing.PendingInvite != nil && existing.PendingInvite.Code != "" {
+			used[NormalizeInviteCode(existing.PendingInvite.Code)] = true
+		}
+	}
+	code := generateInviteCode()
+	for tries := 0; tries < 32 && used[code]; tries++ {
+		code = generateInviteCode()
+	}
+	gr = cloneGrant(gr)
+	gr.PendingInvite = &GrantInvite{
+		Code:      code,
+		CreatedAt: now.Unix(),
+		ExpiresAt: now.Add(ttl).Unix(),
+	}
+	gr.UpdatedAt = now.Unix()
+	next := make(map[string]Grant, len(g.grants))
+	for k, v := range g.grants {
+		next[k] = v
+	}
+	next[grantID] = gr
+	if err := g.saveLocked(next); err != nil {
+		return Grant{}, err
+	}
+	g.grants[grantID] = gr
+	return cloneGrant(gr), nil
+}
+
+func (g *GrantStore) LookupInvite(rawCode string, now time.Time) (Grant, bool) {
+	want := NormalizeInviteCode(rawCode)
+	if len(want) < 6 {
 		return Grant{}, false
 	}
-	return entry.grant, true
+	s := g.snapshot()
+	var matched Grant
+	found := false
+	for _, gr := range s.sorted {
+		if !gr.PendingInvite.Valid(now) {
+			continue
+		}
+		cand := NormalizeInviteCode(gr.PendingInvite.Code)
+		if len(cand) == len(want) && subtle.ConstantTimeCompare([]byte(cand), []byte(want)) == 1 {
+			matched = cloneGrant(gr)
+			found = true
+		}
+	}
+	return matched, found
+}
+
+var (
+	errInviteNotFound = errors.New("invite code is invalid, already used, or expired")
+	errInviteInactive = errors.New("access for this account is currently paused or revoked")
+	errChannelBlocked = errors.New("this sign-in method is disabled for this account")
+)
+
+func (g *GrantStore) ClaimInvite(rawCode, channel, deviceName string, now time.Time) (Grant, GrantDevice, string, error) {
+	want := NormalizeInviteCode(rawCode)
+	if len(want) < 6 {
+		return Grant{}, GrantDevice{}, "", errInviteNotFound
+	}
+	if channel != "web" && channel != "desktop" {
+		return Grant{}, GrantDevice{}, "", errors.New("invalid channel")
+	}
+	deviceName = strings.TrimSpace(deviceName)
+	if len(deviceName) > 80 {
+		deviceName = deviceName[:80]
+	}
+	if deviceName == "" || !config.Valid(deviceName) {
+		if channel == "desktop" {
+			deviceName = "SRV Desktop"
+		} else {
+			deviceName = "Web Browser"
+		}
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var targetID string
+	for id, gr := range g.grants {
+		if !gr.PendingInvite.Valid(now) {
+			continue
+		}
+		cand := NormalizeInviteCode(gr.PendingInvite.Code)
+		if len(cand) == len(want) && subtle.ConstantTimeCompare([]byte(cand), []byte(want)) == 1 {
+			targetID = id
+		}
+	}
+	if targetID == "" {
+		return Grant{}, GrantDevice{}, "", errInviteNotFound
+	}
+	gr := cloneGrant(g.grants[targetID])
+	if !gr.Active(now) {
+		return Grant{}, GrantDevice{}, "", errInviteInactive
+	}
+	if (channel == "web" && !gr.AllowWeb) || (channel == "desktop" && !gr.AllowDesktop) {
+		return Grant{}, GrantDevice{}, "", errChannelBlocked
+	}
+	rawToken := secret(24)
+	sum := sha256.Sum256([]byte(rawToken))
+	dev := GrantDevice{
+		ID:        secret(8),
+		Name:      deviceName,
+		Channel:   channel,
+		TokenHash: hex.EncodeToString(sum[:]),
+		CreatedAt: now.Unix(),
+		LastSeen:  now.Unix(),
+	}
+	gr.PendingInvite = nil
+	gr.Devices = append(gr.Devices, dev)
+	gr.UpdatedAt = now.Unix()
+
+	next := make(map[string]Grant, len(g.grants))
+	for k, v := range g.grants {
+		next[k] = v
+	}
+	next[targetID] = gr
+	if err := g.saveLocked(next); err != nil {
+		return Grant{}, GrantDevice{}, "", err
+	}
+	g.grants[targetID] = gr
+	return cloneGrant(gr), dev, rawToken, nil
+}
+
+func (g *GrantStore) RevokeDevice(grantID, deviceID string) (Grant, bool, error) {
+	if !ValidWorkerID(grantID) || !ValidDeviceID(deviceID) {
+		return Grant{}, false, nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	prev, ok := g.grants[grantID]
+	if !ok {
+		return Grant{}, false, nil
+	}
+	gr := cloneGrant(prev)
+	kept := make([]GrantDevice, 0, len(gr.Devices))
+	removed := false
+	for _, dev := range gr.Devices {
+		if dev.ID == deviceID {
+			removed = true
+			continue
+		}
+		kept = append(kept, dev)
+	}
+	if !removed {
+		return Grant{}, false, nil
+	}
+	gr.Devices = kept
+	gr.UpdatedAt = time.Now().Unix()
+	next := make(map[string]Grant, len(g.grants))
+	for k, v := range g.grants {
+		next[k] = v
+	}
+	next[grantID] = gr
+	if err := g.saveLocked(next); err != nil {
+		return Grant{}, false, err
+	}
+	g.grants[grantID] = gr
+	g.retireLocked(deviceRetireKey(grantID, deviceID))
+	return cloneGrant(gr), true, nil
+}
+
+func (g *GrantStore) TouchDevice(grantID, deviceID string, now time.Time) {
+	if grantID == "" || deviceID == "" {
+		return
+	}
+	s := g.snapshot()
+	gr, ok := s.byID[grantID]
+	if !ok {
+		return
+	}
+	nowSec := now.Unix()
+	needUpdate := false
+	for _, dev := range gr.Devices {
+		if dev.ID == deviceID {
+			if nowSec-dev.LastSeen >= deviceTouchMinPeriod {
+				needUpdate = true
+			}
+			break
+		}
+	}
+	if !needUpdate {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur, ok := g.grants[grantID]
+	if !ok {
+		return
+	}
+	upd := cloneGrant(cur)
+	changed := false
+	for i := range upd.Devices {
+		if upd.Devices[i].ID == deviceID && nowSec-upd.Devices[i].LastSeen >= deviceTouchMinPeriod {
+			upd.Devices[i].LastSeen = nowSec
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return
+	}
+	next := make(map[string]Grant, len(g.grants))
+	for k, v := range g.grants {
+		next[k] = v
+	}
+	next[grantID] = upd
+	if g.saveLocked(next) == nil {
+		g.grants[grantID] = upd
+	}
+}
+
+func (g *GrantStore) RetireDeviceChan(grantID, deviceID string) <-chan struct{} {
+	return g.RetireChan(deviceRetireKey(grantID, deviceID))
 }
 
 func (g *GrantStore) Upsert(gr Grant) error {
@@ -352,7 +715,7 @@ func (g *GrantStore) Upsert(gr Grant) error {
 		return err
 	}
 	g.grants[gr.ID] = gr
-	if existed && (!gr.Active(nowTime) || gr.Token != prev.Token || gr.TokenVersion != prev.TokenVersion || (prev.AllowDesktop && !gr.AllowDesktop) || (prev.AllowWeb && !gr.AllowWeb) || (!prev.ReadOnly && gr.ReadOnly) || (prev.AllowShell && !gr.AllowShell) || gr.Socket != prev.Socket) {
+	if existed && (!gr.Active(nowTime) || gr.Token != prev.Token || gr.TokenVersion != prev.TokenVersion || gr.FullAccess != prev.FullAccess || (prev.AllowDesktop && !gr.AllowDesktop) || (prev.AllowWeb && !gr.AllowWeb) || (!prev.ReadOnly && gr.ReadOnly) || (prev.AllowShell && !gr.AllowShell) || gr.Socket != prev.Socket) {
 		g.retireLocked(gr.ID)
 	}
 	return nil

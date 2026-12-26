@@ -81,8 +81,10 @@ type server struct {
 	retire        chan struct{}
 	pairs         map[[32]byte]time.Time
 	proxy         *httputil.ReverseProxy
-	workerProxies map[string]cachedWorkerProxy
-	sessionRoutes sync.Map // sessionID -> cachedSessionRoute
+	workerProxies       map[string]cachedWorkerProxy
+	grantSessionsLoaded bool
+	grantSessions       map[string]string
+	sessionRoutes       sync.Map // sessionID -> cachedSessionRoute
 	nextSweep     time.Time
 	catalogSnap   atomic.Pointer[catalogSnapshot]
 }
@@ -118,10 +120,17 @@ func (s *server) authViewer(r *http.Request) (viewer, bool) {
 			return viewer{role: "owner", channel: "desktop"}, true
 		}
 		if s.grants != nil {
-			if gr, ok := s.grants.MatchToken(tok); ok {
-				if gr.Active(time.Now()) && gr.AllowDesktop {
+			if gr, devID, ok := s.grants.MatchTokenWithDevice(tok); ok {
+				now := time.Now()
+				if gr.Active(now) && gr.AllowDesktop {
+					if devID != "" {
+						s.grants.TouchDevice(gr.ID, devID, now)
+					}
+					if gr.FullAccess {
+						return viewer{role: "owner", id: gr.ID, grantID: gr.ID, deviceID: devID, channel: "desktop"}, true
+					}
 					p := gr.Policy()
-					return viewer{role: "team", id: gr.ID, policy: &p, channel: "desktop"}, true
+					return viewer{role: "team", id: gr.ID, grantID: gr.ID, deviceID: devID, policy: &p, channel: "desktop"}, true
 				}
 				return viewer{}, false
 			}
@@ -175,8 +184,31 @@ func (s *server) authViewer(r *http.Request) (viewer, bool) {
 		if !ok || !gr.Active(now) || !gr.AllowWeb || ver != gr.TokenVersion {
 			return viewer{}, false
 		}
+		if gr.FullAccess {
+			return viewer{role: "owner", id: gr.ID, grantID: gr.ID, channel: "web"}, true
+		}
 		p := gr.Policy()
-		return viewer{role: "team", id: gr.ID, policy: &p, channel: "web"}, true
+		return viewer{role: "team", id: gr.ID, grantID: gr.ID, policy: &p, channel: "web"}, true
+	case "device":
+		if len(parts) != 5 || s.grants == nil {
+			return viewer{}, false
+		}
+		end, err := strconv.ParseInt(parts[1], 10, 64)
+		ver, verr := strconv.Atoi(parts[3])
+		devID := parts[4]
+		if err != nil || verr != nil || end <= now.Unix() || !ValidWorkerID(parts[2]) || !ValidDeviceID(devID) {
+			return viewer{}, false
+		}
+		gr, ok := s.grants.Get(parts[2])
+		if !ok || !gr.Active(now) || !gr.AllowWeb || ver != gr.TokenVersion || !s.grants.HasDevice(gr.ID, devID) {
+			return viewer{}, false
+		}
+		s.grants.TouchDevice(gr.ID, devID, now)
+		if gr.FullAccess {
+			return viewer{role: "owner", id: gr.ID, grantID: gr.ID, deviceID: devID, channel: "web"}, true
+		}
+		p := gr.Policy()
+		return viewer{role: "team", id: gr.ID, grantID: gr.ID, deviceID: devID, policy: &p, channel: "web"}, true
 	case "team":
 		if s.cfg.TeamKey == "" || (len(parts) != 2 && len(parts) != 3) {
 			return viewer{}, false
@@ -229,6 +261,12 @@ func (s *server) prefix(role string) string {
 		return "/team/"
 	}
 	return "/" + s.cfg.Path + "/"
+}
+func (s *server) viewerPrefix(v viewer) string {
+	if v.isGrant() && s.teamEnabled() {
+		return "/team/"
+	}
+	return s.prefix(v.role)
 }
 func clientIP(r *http.Request) string {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -396,15 +434,38 @@ func (s *server) handler(private bool) http.Handler {
 		}
 		hasBearer := !private && r.Header.Get("Authorization") != ""
 		if !private && strings.EqualFold(r.Host, s.cfg.Domain) {
+			// Public human invite landing page & 1-time invite lookup/claim APIs
+			if r.Method == http.MethodGet && (r.URL.Path == "/join" || strings.HasPrefix(r.URL.Path, "/join/")) {
+				rest := strings.TrimPrefix(r.URL.Path, "/join/")
+				switch rest {
+				case "style.css", "viewport.js", "join.js", "icon.svg", "icon-192.png", "manifest.json":
+					asset(w, r, rest)
+					return
+				default:
+					asset(w, r, "join.html")
+					return
+				}
+			}
+			if r.URL.Path == "/api/invite/claim" && r.Method == http.MethodPost {
+				s.handleClaimInvite(w, r)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/api/invite/") && r.Method == http.MethodGet {
+				code := strings.TrimPrefix(r.URL.Path, "/api/invite/")
+				if code != "" && !strings.Contains(code, "/") {
+					s.handleLookupInvite(w, r, code)
+					return
+				}
+			}
 			if r.Method == http.MethodGet && r.URL.Query().Has("key") && (r.URL.Path == "/" || r.URL.Path == prefix || (s.teamEnabled() && r.URL.Path == "/team/")) {
 				s.authenticate(w, r, r.URL.Query().Get("key"), "", true)
 				return
 			}
 			if r.URL.Path == "/" && s.cfg.DomainEntry && (r.Method == "GET" || r.Method == "HEAD") {
-				http.Redirect(w, r, s.prefix(role), http.StatusFound)
+				http.Redirect(w, r, s.viewerPrefix(v), http.StatusFound)
 				return
 			}
-			prefix = s.prefix(role)
+			prefix = s.viewerPrefix(v)
 			if role == "" && s.teamEnabled() && strings.HasPrefix(r.URL.Path, "/team/") {
 				prefix = "/team/"
 			}
@@ -459,7 +520,7 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		route = strings.TrimPrefix(route, "api/")
-		if (route == "admin" || strings.HasPrefix(route, "admin/")) && role != "owner" {
+		if (route == "admin" || strings.HasPrefix(route, "admin/")) && !v.isRootAdmin() {
 			missing(w)
 			return
 		}
@@ -504,7 +565,7 @@ func (s *server) handler(private bool) http.Handler {
 				return
 			}
 		}
-		if route == "team-invite" && role == "owner" && s.ownerProxy != nil && r.Method == "POST" {
+		if route == "team-invite" && v.isRootAdmin() && s.ownerProxy != nil && r.Method == "POST" {
 			known = true
 		}
 		if !known {
@@ -548,7 +609,7 @@ func (s *server) handler(private bool) http.Handler {
 			return
 		}
 		if route == "catalog" && r.Method == "GET" {
-			if v.policy == nil && s.h != nil {
+			if v.policy == nil && !v.isGrant() && s.h != nil {
 				envKey := os.Getenv("PATH") + "\x00" + os.Getenv("HOME")
 				nowNano := time.Now().UnixNano()
 				if snap := s.catalogSnap.Load(); snap != nil && snap.envKey == envKey && snap.role == v.role && snap.personal == s.personal && nowNano < snap.expiresAt {
@@ -559,7 +620,7 @@ func (s *server) handler(private bool) http.Handler {
 			}
 			catalogAgents := slices.Clone(s.h.agents)
 			catalogHosts := maps.Clone(s.h.hosts)
-			canInvite := s.personal && role == "owner"
+			canInvite := s.personal && v.isRootAdmin()
 			allowShell := true
 			if v.policy != nil {
 				allowShell = v.policy.AllowShell
@@ -592,8 +653,8 @@ func (s *server) handler(private bool) http.Handler {
 				inst := agents.BinaryInstalled(cmd)
 				catalogAgents[i].Installed = &inst
 			}
-			respMap := map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite, "role": v.role, "isAdmin": v.role == "owner"}
-			if v.policy == nil {
+			respMap := map[string]any{"hosts": catalogHosts, "agents": catalogAgents, "personal": s.personal, "canInvite": canInvite, "role": v.role, "isAdmin": v.isRootAdmin(), "fullAccess": v.role == "owner" && v.isGrant()}
+			if v.policy == nil && !v.isGrant() {
 				if raw, err := json.Marshal(respMap); err == nil {
 					raw = append(raw, '\n')
 					s.catalogSnap.Store(&catalogSnapshot{
@@ -728,7 +789,7 @@ func (s *server) handler(private bool) http.Handler {
 							}
 						}
 					}
-				} else if !private && role == "owner" && s.grants != nil {
+				} else if !private && v.isRootAdmin() && s.grants != nil {
 					if target := r.URL.Query().Get("worker"); target != "" {
 						gr, ok := s.grants.Get(target)
 						if !ok {

@@ -1025,3 +1025,416 @@ func TestPausedWorkerStalledSocketDoesNotBlockGateway(t *testing.T) {
 		t.Fatalf("stalled non-active worker sockets were dialed %d times, want 0", calls)
 	}
 }
+
+func TestFullAccessGrantLifecycleAndIsolation(t *testing.T) {
+	ownerSock, ownerHub := startFakeWorkerUnixServer(t, "")
+	otherSock, otherHub := startFakeWorkerUnixServer(t, "other")
+	ownerSessID := strings.Repeat("1", 32)
+	otherSessID := strings.Repeat("2", 32)
+	addFakeSession(ownerHub, ownerSessID, "")
+	addFakeSession(otherHub, otherSessID, "other")
+
+	hydroSock, _ := startFakeWorkerUnixServer(t, "hydro")
+	fb := &fakeProvisionBackend{
+		ensureResp: ProvisionResponse{
+			Socket: hydroSock,
+			UID:    2003,
+			Home:   "/home/srv-u-hydro",
+		},
+	}
+	adminSock := filepath.Join(t.TempDir(), "admin.sock")
+	adminLn, err := net.Listen("unix", adminSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSrv := &http.Server{Handler: adminHandler(fb)}
+	go adminSrv.Serve(adminLn)
+	t.Cleanup(func() {
+		adminSrv.Close()
+		adminLn.Close()
+		_ = os.Remove(adminSock)
+	})
+	s, ts, store := newTestGateway(t, adminSock)
+	s.ownerProxy = workerProxy(ownerSock)
+	if err := store.Upsert(Grant{
+		ID:           "other",
+		Token:        "tok-other-worker-123456",
+		Status:       "active",
+		AllowDesktop: true,
+		AllowWeb:     true,
+		Socket:       otherSock,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Create a FullAccess grant -> does NOT call provisioner EnsureWorker, normalizes fields.
+	createRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants", s.cfg.Key, nil, map[string]any{
+		"id":           "hydro",
+		"label":        "Hydro Root",
+		"full_access":  true,
+		"read_only":    true,
+		"allow_shell":  false,
+		"max_sessions": 4,
+		"memory_mb":    2048,
+		"cpu_percent":  150,
+	}, "")
+	var created GrantView
+	if err := json.NewDecoder(createRes.Body).Decode(&created); err != nil {
+		createRes.Body.Close()
+		t.Fatal(err)
+	}
+	createRes.Body.Close()
+	if createRes.StatusCode != http.StatusCreated {
+		t.Fatalf("create full_access status = %d, want 201", createRes.StatusCode)
+	}
+	if !created.FullAccess || created.ReadOnly || !created.AllowShell || created.MaxSessions != 0 || created.MemoryMB != 0 || created.CPUPercent != 0 || created.Socket != "" {
+		t.Fatalf("full_access grant not normalized: %+v", created)
+	}
+	if len(fb.ensureCalls) != 0 {
+		t.Fatalf("expected 0 ensureCalls for full_access grant, got %d", len(fb.ensureCalls))
+	}
+
+	// 2. Bearer desktop auth: catalog exposes fullAccess=true, isAdmin=false, canInvite=false;
+	// MUST NOT see owner's personal sessions or other workers' sessions!
+	catRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/catalog", created.Token, nil, nil, "")
+	var cat map[string]any
+	if err := json.NewDecoder(catRes.Body).Decode(&cat); err != nil {
+		catRes.Body.Close()
+		t.Fatal(err)
+	}
+	catRes.Body.Close()
+	if catRes.StatusCode != http.StatusOK || cat["fullAccess"] != true || cat["isAdmin"] != false || cat["canInvite"] != false || cat["role"] != "owner" {
+		t.Fatalf("full_access catalog mismatch: status=%d body=%+v", catRes.StatusCode, cat)
+	}
+
+	sessRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/sessions", created.Token, nil, nil, "")
+	var sessions []Info
+	if err := json.NewDecoder(sessRes.Body).Decode(&sessions); err != nil {
+		sessRes.Body.Close()
+		t.Fatal(err)
+	}
+	sessRes.Body.Close()
+	if sessRes.StatusCode != http.StatusOK || len(sessions) != 0 {
+		t.Fatalf("full_access MUST see 0 owner sessions before creating own: status=%d %+v", sessRes.StatusCode, sessions)
+	}
+
+	// Direct access to owner's session (output / ask-batch / wait) MUST return 404!
+	for _, check := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/sessions/" + ownerSessID + "/output", nil},
+		{http.MethodPost, "/api/sessions/" + ownerSessID + "/close", nil},
+		{http.MethodPost, "/api/sessions/ask-batch", map[string]any{"prompts": []map[string]any{{"session": ownerSessID, "prompt": "hi"}}}},
+		{http.MethodPost, "/api/sessions/wait", map[string]any{"sessions": []string{"*"}}},
+	} {
+		r := doJSON(t, client, check.method, ts.URL+check.path, created.Token, nil, check.body, "")
+		r.Body.Close()
+		if r.StatusCode != http.StatusNotFound {
+			t.Fatalf("full_access %s %s = %d, want 404 (owner session must stay private)", check.method, check.path, r.StatusCode)
+		}
+	}
+
+	// Record a session created by hydro -> hydro sees ONLY his own session, while real owner sees both (hydro's tagged worker="hydro")!
+	hydroSessID := strings.Repeat("3", 32)
+	addFakeSession(ownerHub, hydroSessID, "")
+	s.setGrantSession(hydroSessID, "hydro")
+
+	sessRes2 := doJSON(t, client, http.MethodGet, ts.URL+"/api/sessions", created.Token, nil, nil, "")
+	var hydroSessions []Info
+	if err := json.NewDecoder(sessRes2.Body).Decode(&hydroSessions); err != nil {
+		sessRes2.Body.Close()
+		t.Fatal(err)
+	}
+	sessRes2.Body.Close()
+	if sessRes2.StatusCode != http.StatusOK || len(hydroSessions) != 1 || hydroSessions[0].ID != hydroSessID || hydroSessions[0].ReadOnly {
+		t.Fatalf("full_access own sessions mismatch: status=%d %+v", sessRes2.StatusCode, hydroSessions)
+	}
+
+	ownerSessRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/sessions", s.cfg.Key, nil, nil, "")
+	var ownerVisible []Info
+	if err := json.NewDecoder(ownerSessRes.Body).Decode(&ownerVisible); err != nil {
+		ownerSessRes.Body.Close()
+		t.Fatal(err)
+	}
+	ownerSessRes.Body.Close()
+	foundHydroTag := false
+	for _, row := range ownerVisible {
+		if row.ID == hydroSessID && row.Worker == "hydro" {
+			foundHydroTag = true
+		}
+	}
+	if !foundHydroTag {
+		t.Fatalf("real owner should see hydro full_access session tagged worker=hydro, got %+v", ownerVisible)
+	}
+
+	// Admin endpoints remain forbidden (404) for full_access grant!
+	adminRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/admin/grants", created.Token, nil, nil, "")
+	adminRes.Body.Close()
+	if adminRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("full_access GET /api/admin/grants = %d, want 404", adminRes.StatusCode)
+	}
+
+	// 3. Web login via ?key= sets cookie, redirects to /team/, works on /team/api/catalog & blocks /team/api/admin/grants.
+	loginReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/?key="+url.QueryEscape(created.Token), nil)
+	loginReq.Host = s.cfg.Domain
+	loginRes, err := client.Do(loginReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginRes.Body.Close()
+	if loginRes.StatusCode != http.StatusSeeOther || loginRes.Header.Get("Location") != "/team/" {
+		t.Fatalf("web ?key= login = %d loc=%q, want 303 /team/", loginRes.StatusCode, loginRes.Header.Get("Location"))
+	}
+	var authCookie *http.Cookie
+	for _, c := range loginRes.Cookies() {
+		if c.Name == s.cookieName() {
+			authCookie = c
+		}
+	}
+	if authCookie == nil {
+		t.Fatal("missing auth cookie after ?key= login")
+	}
+	webCatRes := doJSON(t, client, http.MethodGet, ts.URL+"/team/api/catalog", "", authCookie, nil, "")
+	var webCat map[string]any
+	if err := json.NewDecoder(webCatRes.Body).Decode(&webCat); err != nil {
+		webCatRes.Body.Close()
+		t.Fatal(err)
+	}
+	webCatRes.Body.Close()
+	if webCatRes.StatusCode != http.StatusOK || webCat["fullAccess"] != true || webCat["isAdmin"] != false {
+		t.Fatalf("web /team/api/catalog mismatch: %d %+v", webCatRes.StatusCode, webCat)
+	}
+	webAdminRes := doJSON(t, client, http.MethodGet, ts.URL+"/team/api/admin/grants", "", authCookie, nil, "")
+	webAdminRes.Body.Close()
+	if webAdminRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("web /team/api/admin/grants = %d, want 404", webAdminRes.StatusCode)
+	}
+
+	// 4. /api/events WS: receives ONLY hydro's own session (no owner sessions, no grants frame), and live-retires when paused!
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/events"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer " + created.Token}})
+	if err != nil {
+		t.Fatalf("full_access events WS dial failed: %v", err)
+	}
+	defer ws.Close()
+	ws.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_, rawMsg, err := ws.ReadMessage()
+	if err != nil {
+		t.Fatalf("full_access events WS initial frame failed: %v", err)
+	}
+	var firstEv struct {
+		Type     string `json:"type"`
+		Sessions []Info `json:"sessions"`
+	}
+	if err := json.Unmarshal(rawMsg, &firstEv); err != nil || firstEv.Type != "sessions" || len(firstEv.Sessions) != 1 || firstEv.Sessions[0].ID != hydroSessID {
+		t.Fatalf("unexpected initial WS event (must only contain hydroSessID): %s", string(rawMsg))
+	}
+
+	// Pause full_access grant -> WS must close immediately and token must return 401!
+	pauseRes := doJSON(t, client, http.MethodPatch, ts.URL+"/api/admin/grants/hydro", s.cfg.Key, nil, map[string]any{"status": "paused"}, "")
+	pauseRes.Body.Close()
+	if pauseRes.StatusCode != http.StatusOK {
+		t.Fatalf("pause full_access status = %d", pauseRes.StatusCode)
+	}
+	ws.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, _, err := ws.ReadMessage(); err == nil {
+		t.Fatal("expected paused full_access WS to close")
+	}
+	deniedRes := doJSON(t, client, http.MethodGet, ts.URL+"/api/sessions", created.Token, nil, nil, "")
+	deniedRes.Body.Close()
+	if deniedRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("paused full_access GET /api/sessions = %d, want 401", deniedRes.StatusCode)
+	}
+
+	// Resume + kick + downgrade -> full_access=false calls ensure; upgrade -> full_access=true calls delete(purge=false).
+	resumeRes := doJSON(t, client, http.MethodPatch, ts.URL+"/api/admin/grants/hydro", s.cfg.Key, nil, map[string]any{"status": "active"}, "")
+	resumeRes.Body.Close()
+	kickRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants/hydro/kick", s.cfg.Key, nil, nil, "")
+	kickRes.Body.Close()
+	if kickRes.StatusCode != http.StatusNoContent || len(fb.kickCalls) != 0 {
+		t.Fatalf("kick full_access status=%d kickCalls=%d", kickRes.StatusCode, len(fb.kickCalls))
+	}
+
+	downRes := doJSON(t, client, http.MethodPatch, ts.URL+"/api/admin/grants/hydro", s.cfg.Key, nil, map[string]any{
+		"full_access": false,
+		"memory_mb":   2048,
+	}, "")
+	var downgraded GrantView
+	if err := json.NewDecoder(downRes.Body).Decode(&downgraded); err != nil {
+		downRes.Body.Close()
+		t.Fatal(err)
+	}
+	downRes.Body.Close()
+	if downRes.StatusCode != http.StatusOK || downgraded.FullAccess || downgraded.Socket == "" || len(fb.ensureCalls) != 1 {
+		t.Fatalf("downgrade mismatch: status=%d %+v ensureCalls=%d", downRes.StatusCode, downgraded, len(fb.ensureCalls))
+	}
+
+	upRes := doJSON(t, client, http.MethodPatch, ts.URL+"/api/admin/grants/hydro", s.cfg.Key, nil, map[string]any{
+		"full_access": true,
+	}, "")
+	var upgraded GrantView
+	if err := json.NewDecoder(upRes.Body).Decode(&upgraded); err != nil {
+		upRes.Body.Close()
+		t.Fatal(err)
+	}
+	upRes.Body.Close()
+	if upRes.StatusCode != http.StatusOK || !upgraded.FullAccess || upgraded.Socket != "" || len(fb.deleteCalls) != 1 || fb.deleteCalls[0].PurgeFiles {
+		t.Fatalf("upgrade mismatch: status=%d %+v deleteCalls=%+v", upRes.StatusCode, upgraded, fb.deleteCalls)
+	}
+
+	// Delete full_access grant -> succeeds without calling provisioner delete again.
+	delRes := doJSON(t, client, http.MethodDelete, ts.URL+"/api/admin/grants/hydro", s.cfg.Key, nil, nil, "")
+	delRes.Body.Close()
+	if delRes.StatusCode != http.StatusNoContent || len(fb.deleteCalls) != 1 {
+		t.Fatalf("delete full_access status=%d deleteCalls=%d", delRes.StatusCode, len(fb.deleteCalls))
+	}
+}
+
+func TestOneTimeInvitesAndPerDeviceRevocation(t *testing.T) {
+	ownerSock, _ := startFakeWorkerUnixServer(t, "")
+	s, ts, _ := newTestGateway(t, "")
+	s.ownerProxy = workerProxy(ownerSock)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Creating a grant auto-issues a 1-time invite code, clean /join/<CODE> URL, and srv:// deep-link.
+	createRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants", s.cfg.Key, nil, map[string]any{
+		"id":          "alex",
+		"label":       "Alex",
+		"full_access": true,
+	}, "")
+	var created GrantView
+	if err := json.NewDecoder(createRes.Body).Decode(&created); err != nil {
+		createRes.Body.Close()
+		t.Fatal(err)
+	}
+	createRes.Body.Close()
+	if createRes.StatusCode != http.StatusCreated || created.InviteCode == "" || !strings.HasSuffix(created.InviteURL, "/join/"+created.InviteCode) || !strings.HasPrefix(created.DeepLink, "srv://join?") || created.Role != "full" {
+		t.Fatalf("expected auto-issued one-time invite, got %+v", created)
+	}
+
+	// 2. Public GET /join/<CODE> returns HTML landing page & GET /api/invite/<CODE> returns safe metadata (never a token).
+	pageReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/join/"+created.InviteCode, nil)
+	pageReq.Host = s.cfg.Domain
+	pageRes, err := client.Do(pageReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageBody, _ := io.ReadAll(pageRes.Body)
+	pageRes.Body.Close()
+	if pageRes.StatusCode != http.StatusOK || !strings.Contains(string(pageBody), "join.js") {
+		t.Fatalf("GET /join/<code> status=%d body_len=%d", pageRes.StatusCode, len(pageBody))
+	}
+
+	lookReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/invite/"+created.InviteCode, nil)
+	lookReq.Host = s.cfg.Domain
+	lookRes, err := client.Do(lookReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]any
+	if err := json.NewDecoder(lookRes.Body).Decode(&meta); err != nil {
+		lookRes.Body.Close()
+		t.Fatal(err)
+	}
+	lookRes.Body.Close()
+	if lookRes.StatusCode != http.StatusOK || meta["id"] != "alex" || meta["role"] != "full" || meta["token"] != nil {
+		t.Fatalf("GET /api/invite/<code> mismatch: status=%d %+v", lookRes.StatusCode, meta)
+	}
+
+	// 3. Desktop claims 1-time invite -> receives per-device token; second claim with same code MUST fail 404!
+	claim1Res := doJSON(t, client, http.MethodPost, ts.URL+"/api/invite/claim", "", nil, map[string]any{
+		"code":        created.InviteCode,
+		"channel":     "desktop",
+		"device_name": "MacBook Pro",
+	}, "")
+	var claim1 struct {
+		OK       bool   `json:"ok"`
+		Token    string `json:"token"`
+		DeviceID string `json:"device_id"`
+	}
+	if err := json.NewDecoder(claim1Res.Body).Decode(&claim1); err != nil {
+		claim1Res.Body.Close()
+		t.Fatal(err)
+	}
+	claim1Res.Body.Close()
+	if claim1Res.StatusCode != http.StatusOK || !claim1.OK || claim1.Token == "" || claim1.DeviceID == "" {
+		t.Fatalf("desktop claim failed: status=%d %+v", claim1Res.StatusCode, claim1)
+	}
+
+	replayRes := doJSON(t, client, http.MethodPost, ts.URL+"/api/invite/claim", "", nil, map[string]any{
+		"code":        created.InviteCode,
+		"channel":     "desktop",
+		"device_name": "Attacker",
+	}, "")
+	replayRes.Body.Close()
+	if replayRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("replayed invite code = %d, want 404", replayRes.StatusCode)
+	}
+
+	// 4. Issue a second invite without kicking Device 1; Web claims Device 2 with HttpOnly device cookie.
+	inv2Res := doJSON(t, client, http.MethodPost, ts.URL+"/api/admin/grants/alex/invite", s.cfg.Key, nil, nil, "")
+	var inv2 GrantView
+	if err := json.NewDecoder(inv2Res.Body).Decode(&inv2); err != nil {
+		inv2Res.Body.Close()
+		t.Fatal(err)
+	}
+	inv2Res.Body.Close()
+	if inv2Res.StatusCode != http.StatusOK || inv2.InviteCode == "" || len(inv2.Devices) != 1 {
+		t.Fatalf("second invite mismatch: status=%d %+v", inv2Res.StatusCode, inv2)
+	}
+
+	claim2Res := doJSON(t, client, http.MethodPost, ts.URL+"/api/invite/claim", "", nil, map[string]any{
+		"code":        inv2.InviteCode,
+		"channel":     "web",
+		"device_name": "Chrome · macOS",
+	}, "https://"+s.cfg.Domain)
+	var webCookie *http.Cookie
+	for _, c := range claim2Res.Cookies() {
+		if c.Name == s.cookieName() {
+			webCookie = c
+		}
+	}
+	claim2Res.Body.Close()
+	if claim2Res.StatusCode != http.StatusOK || webCookie == nil {
+		t.Fatalf("web claim failed: status=%d cookie=%v", claim2Res.StatusCode, webCookie)
+	}
+
+	// Both devices authenticate cleanly.
+	d1Cat := doJSON(t, client, http.MethodGet, ts.URL+"/api/catalog", claim1.Token, nil, nil, "")
+	d1Cat.Body.Close()
+	d2Cat := doJSON(t, client, http.MethodGet, ts.URL+"/team/api/catalog", "", webCookie, nil, "")
+	d2Cat.Body.Close()
+	if d1Cat.StatusCode != http.StatusOK || d2Cat.StatusCode != http.StatusOK {
+		t.Fatalf("both claimed devices must authenticate: d1=%d d2=%d", d1Cat.StatusCode, d2Cat.StatusCode)
+	}
+
+	// 5. Revoke ONLY Device 1 -> Device 1 is immediately denied (401) while Device 2 stays signed in (200)!
+	revRes := doJSON(t, client, http.MethodDelete, ts.URL+"/api/admin/grants/alex/devices/"+claim1.DeviceID, s.cfg.Key, nil, nil, "")
+	var afterRev GrantView
+	if err := json.NewDecoder(revRes.Body).Decode(&afterRev); err != nil {
+		revRes.Body.Close()
+		t.Fatal(err)
+	}
+	revRes.Body.Close()
+	if revRes.StatusCode != http.StatusOK || len(afterRev.Devices) != 1 {
+		t.Fatalf("revoke device 1 mismatch: status=%d devices=%+v", revRes.StatusCode, afterRev.Devices)
+	}
+
+	d1After := doJSON(t, client, http.MethodGet, ts.URL+"/api/catalog", claim1.Token, nil, nil, "")
+	d1After.Body.Close()
+	d2After := doJSON(t, client, http.MethodGet, ts.URL+"/team/api/catalog", "", webCookie, nil, "")
+	d2After.Body.Close()
+	if d1After.StatusCode != http.StatusUnauthorized || d2After.StatusCode != http.StatusOK {
+		t.Fatalf("selective device revocation failed: d1=%d (want 401), d2=%d (want 200)", d1After.StatusCode, d2After.StatusCode)
+	}
+}

@@ -127,6 +127,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		agentsCSV         string
 		isolatedAgentsCSV string
 		dirsCSV           string
+		fullAccess        bool
 		shellFlag         bool
 		readOnly          bool
 		desktop           bool
@@ -152,6 +153,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		fs.StringVar(&agentsCSV, "agents", "", "comma-separated agents")
 		fs.StringVar(&isolatedAgentsCSV, "isolated-agents", "", "comma-separated isolated agents")
 		fs.StringVar(&dirsCSV, "dirs", "", "comma-separated dirs")
+		fs.BoolVar(&fullAccess, "full-access", false, "full root server access")
 		fs.BoolVar(&shellFlag, "shell", false, "allow shell")
 		fs.BoolVar(&readOnly, "read-only", false, "read-only")
 		fs.BoolVar(&desktop, "desktop", true, "allow desktop")
@@ -163,7 +165,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		fs.IntVar(&ramMB, "ram", 0, "memory MB")
 		fs.IntVar(&cpuPct, "cpu", 0, "CPU percent")
 		fs.DurationVar(&expiresIn, "expires-in", 0, "expiry duration")
-		for _, k := range []string{"shell", "read-only", "desktop", "web", "no-desktop", "no-web"} {
+		for _, k := range []string{"full-access", "shell", "read-only", "desktop", "web", "no-desktop", "no-web"} {
 			boolFlags[k] = true
 		}
 	case "set":
@@ -173,6 +175,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		fs.StringVar(&agentsCSV, "agents", "", "comma-separated agents")
 		fs.StringVar(&isolatedAgentsCSV, "isolated-agents", "", "comma-separated isolated agents")
 		fs.StringVar(&dirsCSV, "dirs", "", "comma-separated dirs")
+		fs.BoolVar(&fullAccess, "full-access", false, "full root server access")
 		fs.BoolVar(&shellFlag, "shell", false, "allow shell")
 		fs.BoolVar(&readOnly, "read-only", false, "read-only")
 		fs.BoolVar(&desktop, "desktop", true, "allow desktop")
@@ -184,12 +187,12 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		fs.IntVar(&ramMB, "ram", 0, "memory MB")
 		fs.IntVar(&cpuPct, "cpu", 0, "CPU percent")
 		fs.DurationVar(&expiresIn, "expires-in", 0, "expiry duration")
-		for _, k := range []string{"shell", "read-only", "desktop", "web", "no-desktop", "no-web"} {
+		for _, k := range []string{"full-access", "shell", "read-only", "desktop", "web", "no-desktop", "no-web"} {
 			boolFlags[k] = true
 		}
 	case "pause", "resume", "kick":
 		fs.BoolVar(&jsonOut, "json", false, "JSON")
-	case "rotate":
+	case "rotate", "invite", "revoke-device":
 		fs.BoolVar(&jsonOut, "json", false, "JSON")
 	case "rm":
 		fs.BoolVar(&purge, "purge", false, "purge worker files")
@@ -257,11 +260,15 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 				agentsStr += " [iso:" + strings.Join(g.IsolatedAgents, ",") + "]"
 			}
 			dirsStr := "~"
-			if len(g.AllowedDirs) > 0 {
+			if g.FullAccess {
+				dirsStr = "/ (FULL)"
+			} else if len(g.AllowedDirs) > 0 {
 				dirsStr = strings.Join(g.AllowedDirs, ",")
 			}
 			limits := "-"
-			if g.MemoryMB > 0 || g.CPUPercent > 0 {
+			if g.FullAccess {
+				limits = "root/unlimited"
+			} else if g.MemoryMB > 0 || g.CPUPercent > 0 {
 				limits = fmt.Sprintf("%dMB/%d%%", g.MemoryMB, g.CPUPercent)
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%s\n", g.ID, g.Status, g.Sessions, agentsStr, dirsStr, limits, g.Label)
@@ -286,6 +293,7 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		req := CreateGrantRequest{
 			ID:           id,
 			Label:        label,
+			FullAccess:   &fullAccess,
 			ReadOnly:     &readOnly,
 			AllowDesktop: &desktop,
 			AllowWeb:     &web,
@@ -328,6 +336,9 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		}
 		if visited["status"] {
 			req.Status = &status
+		}
+		if visited["full-access"] {
+			req.FullAccess = &fullAccess
 		}
 		if visited["read-only"] {
 			req.ReadOnly = &readOnly
@@ -429,7 +440,40 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 		if jsonOut {
 			return json.NewEncoder(out).Encode(g)
 		}
-		printGrantInvite(out, "Token rotated", g)
+		printGrantInvite(out, "Keys rotated & all devices revoked", g)
+		return nil
+
+	case "invite":
+		id, err := requireID()
+		if err != nil {
+			return err
+		}
+		g, err := client.IssueInvite(ctx, id)
+		if err != nil {
+			return err
+		}
+		if jsonOut {
+			return json.NewEncoder(out).Encode(g)
+		}
+		printGrantInvite(out, "One-time invite created", g)
+		return nil
+
+	case "revoke-device":
+		if fs.NArg() != 2 {
+			return errors.New("usage: srv access revoke-device <id> <device-id>")
+		}
+		id, devID := fs.Arg(0), fs.Arg(1)
+		if !workerIDPattern.MatchString(id) {
+			return fmt.Errorf("invalid worker ID %q", id)
+		}
+		g, err := client.RevokeDevice(ctx, id, devID)
+		if err != nil {
+			return err
+		}
+		if jsonOut {
+			return json.NewEncoder(out).Encode(g)
+		}
+		fmt.Fprintf(out, "Revoked device %s from %s (remaining devices: %d)\n", devID, g.ID, len(g.Devices))
 		return nil
 
 	case "rm":
@@ -448,6 +492,14 @@ func AccessCLI(args []string, configPath string, out io.Writer) error {
 
 func printGrantInvite(out io.Writer, heading string, g GrantView) {
 	fmt.Fprintf(out, "%s: %s (status: %s)\n", heading, g.ID, g.Status)
+	if g.InviteURL != "" {
+		fmt.Fprintf(out, "Invite: %s\n", g.InviteURL)
+		if g.InviteCode != "" {
+			fmt.Fprintf(out, "Code:   %s (one-time use)\n", g.InviteCode)
+		}
+		fmt.Fprintf(out, "CLI:    srv join '%s'\n", g.InviteURL)
+		return
+	}
 	if g.WebURL != "" {
 		fmt.Fprintf(out, "Web: %s\n", g.WebURL)
 	}

@@ -7,22 +7,81 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
 	"time"
 
 	"srv.local/launcher/internal/config"
 )
 
-// ParseJoinLink extracts base URL, token, and default alias from an srv join/invite link.
-func ParseJoinLink(raw string) (baseURL, token, defaultAlias string, err error) {
+// JoinTarget represents a parsed invite/join link (either a legacy ?key= token
+// or a one-time /join/<CODE> or srv://join?host=...&code=<CODE> invite).
+type JoinTarget struct {
+	BaseURL      string
+	Token        string
+	InviteCode   string
+	DefaultAlias string
+}
+
+// ParseJoinTarget parses https://host/join/CODE, srv://join?host=...&code=CODE,
+// or legacy https://host/?key=TOKEN links.
+func ParseJoinTarget(raw string) (JoinTarget, error) {
 	raw = strings.TrimSpace(raw)
 	raw = strings.Trim(raw, `"'`)
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return "", "", "", errors.New("expected link like https://host/?key=<token> or https://host/#join=<token>")
+	if err != nil {
+		return JoinTarget{}, errors.New("expected link like https://host/join/<CODE>, srv://join?host=...&code=<CODE>, or https://host/?key=<token>")
+	}
+	if strings.EqualFold(u.Scheme, "srv") {
+		q := u.Query()
+		host := strings.TrimSpace(q.Get("host"))
+		code := strings.TrimSpace(q.Get("code"))
+		tok := strings.TrimSpace(q.Get("key"))
+		if host == "" {
+			return JoinTarget{}, errors.New("srv://join link is missing host=")
+		}
+		scheme := "https"
+		if strings.HasPrefix(host, "http://") {
+			scheme = "http"
+			host = strings.TrimPrefix(host, "http://")
+		} else if strings.HasPrefix(host, "https://") {
+			host = strings.TrimPrefix(host, "https://")
+		}
+		host = strings.TrimRight(host, "/")
+		if code == "" && tok == "" {
+			return JoinTarget{}, errors.New("srv://join link is missing code=")
+		}
+		return JoinTarget{
+			BaseURL:      scheme + "://" + host,
+			Token:        tok,
+			InviteCode:   code,
+			DefaultAlias: DeriveAlias(host),
+		}, nil
+	}
+	if u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return JoinTarget{}, errors.New("expected link like https://host/join/<CODE> or https://host/?key=<token>")
+	}
+	baseURL := u.Scheme + "://" + u.Host
+	defaultAlias := DeriveAlias(u.Hostname())
+	// Check /join/<CODE> one-time invite path first.
+	trimmedPath := strings.Trim(u.Path, "/")
+	if rest, ok := strings.CutPrefix(trimmedPath, "join/"); ok && rest != "" && !strings.Contains(rest, "/") {
+		return JoinTarget{
+			BaseURL:      baseURL,
+			InviteCode:   strings.TrimSpace(rest),
+			DefaultAlias: defaultAlias,
+		}, nil
 	}
 	q := u.Query()
-	token = strings.TrimSpace(q.Get("key"))
+	if code := strings.TrimSpace(q.Get("code")); code != "" && trimmedPath == "join" {
+		return JoinTarget{
+			BaseURL:      baseURL,
+			InviteCode:   code,
+			DefaultAlias: defaultAlias,
+		}, nil
+	}
+	token := strings.TrimSpace(q.Get("key"))
 	if token == "" {
 		token = strings.TrimSpace(q.Get("token"))
 	}
@@ -35,11 +94,25 @@ func ParseJoinLink(raw string) (baseURL, token, defaultAlias string, err error) 
 		}
 	}
 	if token == "" || !config.Valid(token) {
+		return JoinTarget{}, errors.New("link is missing a valid invite code (/join/<CODE>) or token (?key=)")
+	}
+	return JoinTarget{
+		BaseURL:      baseURL,
+		Token:        token,
+		DefaultAlias: defaultAlias,
+	}, nil
+}
+
+// ParseJoinLink extracts base URL, token, and default alias from a legacy srv join/invite link.
+func ParseJoinLink(raw string) (baseURL, token, defaultAlias string, err error) {
+	t, err := ParseJoinTarget(raw)
+	if err != nil {
+		return "", "", "", err
+	}
+	if t.Token == "" {
 		return "", "", "", errors.New("link is missing a valid token (?key= or #join=)")
 	}
-	baseURL = u.Scheme + "://" + u.Host
-	defaultAlias = DeriveAlias(u.Hostname())
-	return baseURL, token, defaultAlias, nil
+	return t.BaseURL, t.Token, t.DefaultAlias, nil
 }
 
 // DeriveAlias converts a hostname or IP into a valid server alias.
@@ -100,12 +173,14 @@ func Join(args []string, configPath string, out io.Writer) error {
 	if link == "" {
 		return errors.New("usage: srv join <link> [--alias name]")
 	}
-	baseURL, token, defaultAlias, err := ParseJoinLink(link)
+	target, err := ParseJoinTarget(link)
 	if err != nil {
 		return err
 	}
+	baseURL := target.BaseURL
+	token := target.Token
 	if alias == "" {
-		alias = defaultAlias
+		alias = target.DefaultAlias
 	}
 	if !config.Alias.MatchString(alias) {
 		return fmt.Errorf("invalid alias %q", alias)
@@ -114,9 +189,27 @@ func Join(args []string, configPath string, out io.Writer) error {
 		configPath = config.DefaultPath()
 	}
 
-	client := For(config.Server{Host: alias, URL: baseURL, Token: token})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+
+	if target.InviteCode != "" && token == "" {
+		devName, _ := os.Hostname()
+		if devName != "" {
+			devName = devName + " · " + runtime.GOOS
+		} else {
+			devName = "SRV CLI · " + runtime.GOOS
+		}
+		claimed, cerr := ClaimInvite(ctx, baseURL, target.InviteCode, devName)
+		if cerr != nil {
+			return fmt.Errorf("claim invite on %s: %w", baseURL, cerr)
+		}
+		if claimed.Token == "" {
+			return errors.New("server returned empty device token")
+		}
+		token = claimed.Token
+	}
+
+	client := For(config.Server{Host: alias, URL: baseURL, Token: token})
 	cat, err := client.Catalog(ctx)
 	if err != nil {
 		return fmt.Errorf("connection check for %s: %w", baseURL, err)

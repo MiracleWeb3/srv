@@ -2128,55 +2128,25 @@ pub(crate) fn is_yt_auth_or_bot_error(stderr: &str) -> bool {
 }
 
 fn detect_installed_cookie_browsers() -> Vec<&'static str> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    let Some(home) = home else {
-        return vec!["firefox", "chrome"];
-    };
-    let mut found = Vec::new();
-    let mut push_if = |name: &'static str, paths: &[PathBuf]| {
-        if paths.iter().any(|p| p.exists()) && !found.contains(&name) {
-            found.push(name);
-        }
-    };
-
+    // Delegate browser cookie lookup to yt-dlp by browser name only — never inspect
+    // user browser profile directories directly from SRV Desktop.
     #[cfg(target_os = "macos")]
     {
-        let app_sup = home.join("Library/Application Support");
-        push_if("firefox", &[app_sup.join("Firefox/Profiles")]);
-        push_if("chrome", &[app_sup.join("Google/Chrome")]);
-        push_if("brave", &[app_sup.join("BraveSoftware/Brave-Browser")]);
-        push_if("edge", &[app_sup.join("Microsoft Edge")]);
-        push_if("safari", &[home.join("Library/Cookies")]);
+        vec!["safari", "chrome", "firefox", "brave", "edge"]
     }
     #[cfg(target_os = "linux")]
     {
-        // Prefer Firefox first on Linux (plain SQLite, never blocks on GNOME keyring unlock dialog).
-        let cfg = home.join(".config");
-        push_if(
-            "firefox",
-            &[
-                home.join(".mozilla/firefox"),
-                home.join("snap/firefox/common/.mozilla/firefox"),
-            ],
-        );
-        push_if("chrome", &[cfg.join("google-chrome"), cfg.join("chromium")]);
-        push_if("brave", &[cfg.join("BraveSoftware/Brave-Browser")]);
-        push_if("edge", &[cfg.join("microsoft-edge")]);
+        // Prefer Firefox first on Linux (avoids GNOME keyring unlock prompts on Chromium).
+        vec!["firefox", "chrome", "brave", "edge"]
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(roam) = std::env::var_os("APPDATA").map(PathBuf::from) {
-            push_if("firefox", &[roam.join("Mozilla/Firefox/Profiles")]);
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            push_if("chrome", &[local.join("Google/Chrome/User Data")]);
-            push_if("edge", &[local.join("Microsoft/Edge/User Data")]);
-            push_if("brave", &[local.join("BraveSoftware/Brave-Browser/User Data")]);
-        }
+        vec!["firefox", "edge", "chrome", "brave"]
     }
-    found
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        vec!["firefox", "chrome"]
+    }
 }
 
 fn last_working_cookie_browser() -> &'static Mutex<Option<&'static str>> {

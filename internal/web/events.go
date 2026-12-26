@@ -80,10 +80,14 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 		retire = nil
 	}
 	var grantRetire <-chan struct{}
-	if !private && s.grants != nil && v.role == "team" && v.policy != nil && v.id != "" {
-		grantRetire = s.grants.RetireChan(v.id)
-		gr, ok := s.grants.Get(v.id)
-		if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) {
+	var deviceRetire <-chan struct{}
+	if !private && s.grants != nil && v.isGrant() {
+		grantRetire = s.grants.RetireChan(v.grantID)
+		if v.deviceID != "" {
+			deviceRetire = s.grants.RetireDeviceChan(v.grantID, v.deviceID)
+		}
+		gr, ok := s.grants.Get(v.grantID)
+		if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) || (v.deviceID != "" && !s.grants.HasDevice(v.grantID, v.deviceID)) {
 			http.Error(w, "Please sign in again", http.StatusUnauthorized)
 			return
 		}
@@ -144,7 +148,7 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 			lastSessions = rawSessions
 		}
 
-		if v.role == "owner" {
+		if v.isRootAdmin() {
 			grants := s.listGrantViewsWithSessions(ctx, sessions)
 			rawGrants, err := json.Marshal(grantsEvent{Type: "grants", Grants: grants})
 			if err != nil {
@@ -187,10 +191,13 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 		case <-grantRetire:
 			closeRetired()
 			return
+		case <-deviceRetire:
+			closeRetired()
+			return
 		case <-updates:
-			if !private && s.grants != nil && v.role == "team" && v.policy != nil && v.id != "" {
-				gr, ok := s.grants.Get(v.id)
-				if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) {
+			if !private && s.grants != nil && v.isGrant() {
+				gr, ok := s.grants.Get(v.grantID)
+				if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) || (v.deviceID != "" && !s.grants.HasDevice(v.grantID, v.deviceID)) {
 					closeRetired()
 					return
 				}
@@ -199,9 +206,9 @@ func (s *server) eventsWS(w http.ResponseWriter, r *http.Request, private bool, 
 				return
 			}
 		case <-pollTicker.C:
-			if !private && s.grants != nil && v.role == "team" && v.policy != nil && v.id != "" {
-				gr, ok := s.grants.Get(v.id)
-				if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) {
+			if !private && s.grants != nil && v.isGrant() {
+				gr, ok := s.grants.Get(v.grantID)
+				if !ok || !gr.Active(time.Now()) || (v.channel == "desktop" && !gr.AllowDesktop) || (v.channel == "web" && !gr.AllowWeb) || (v.deviceID != "" && !s.grants.HasDevice(v.grantID, v.deviceID)) {
 					closeRetired()
 					return
 				}

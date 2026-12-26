@@ -403,30 +403,58 @@ fn main() {
             .expect("failed to start tokio runtime"),
     );
 
-    Application::new()
-        .with_assets(icons::EmbeddedAssets)
-        .run(move |cx: &mut App| {
-            theme::refresh_os_accessibility();
-            theme::init_platform_fonts(&cx.text_system().all_font_names());
-            let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
-            let rt_clone = rt.clone();
-            let main_win = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: Some(window_titlebar_options("SRV")),
-                        window_background: theme::preferred_window_background(),
-                        app_id: Some("srv-desktop".into()),
-                        focus: true,
-                        show: true,
-                        ..Default::default()
-                    },
-                    move |window, cx| cx.new(|cx| Workspace::new(rt_clone, window, cx)),
-                )
-                .expect("failed to open SRV window");
-            register_native_menus(main_win, cx);
-            window_icon::apply();
-            cx.activate(true);
-            trim_process_memory();
+    let initial_invite_url = std::env::args()
+        .skip(1)
+        .find(|a| {
+            let low = a.to_ascii_lowercase();
+            low.starts_with("srv://") || low.starts_with("https://") || low.starts_with("http://")
         });
+    let (url_tx, mut url_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if let Some(u) = initial_invite_url {
+        let _ = url_tx.send(u);
+    }
+
+    let app = Application::new().with_assets(icons::EmbeddedAssets);
+    let url_tx_open = url_tx.clone();
+    app.on_open_urls(move |urls| {
+        for u in urls {
+            let _ = url_tx_open.send(u);
+        }
+    });
+    app.run(move |cx: &mut App| {
+        theme::refresh_os_accessibility();
+        theme::init_platform_fonts(&cx.text_system().all_font_names());
+        let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
+        let rt_clone = rt.clone();
+        let main_win = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(window_titlebar_options("SRV")),
+                    window_background: theme::preferred_window_background(),
+                    app_id: Some("srv-desktop".into()),
+                    focus: true,
+                    show: true,
+                    ..Default::default()
+                },
+                move |window, cx| cx.new(|cx| Workspace::new(rt_clone, window, cx)),
+            )
+            .expect("failed to open SRV window");
+        register_native_menus(main_win, cx);
+        window_icon::apply();
+        cx.activate(true);
+        trim_process_memory();
+
+        let win_url = main_win;
+        cx.spawn(async move |cx| {
+            while let Some(url) = url_rx.recv().await {
+                let _ = cx.update(|cx| {
+                    let _ = win_url.update(cx, |ws, window, cx| {
+                        ws.handle_deep_link_url(url, window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    });
 }
