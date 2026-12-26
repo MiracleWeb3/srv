@@ -192,7 +192,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -204,10 +204,6 @@ jobs:
         if: matrix.os == 'windows-latest'
         with:
           targets: x86_64-pc-windows-msvc
-      - uses: dtolnay/rust-toolchain@stable
-        if: matrix.os == 'macos-latest'
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: srv-core
@@ -272,32 +268,6 @@ jobs:
             Start-Sleep -Seconds 3
           }
           if (-not $ok) { throw "gh release upload failed after retries" }
-      - name: Test & build Pure-Rust srv macOS binaries (arm64 + amd64)
-        if: matrix.os == 'macos-latest'
-        run: |
-          mkdir -p dist
-          cargo test --release --manifest-path srv-core/Cargo.toml
-          cargo build --release --manifest-path srv-core/Cargo.toml --bin srv --target aarch64-apple-darwin
-          cp srv-core/target/aarch64-apple-darwin/release/srv dist/srv-darwin-arm64
-          cargo build --release --manifest-path srv-core/Cargo.toml --bin srv --target x86_64-apple-darwin
-          cp srv-core/target/x86_64-apple-darwin/release/srv dist/srv-darwin-amd64
-          chmod +x dist/srv-darwin-arm64 dist/srv-darwin-amd64
-          (cd dist && shasum -a 256 srv-darwin-arm64 > srv-darwin-arm64.sha256 && shasum -a 256 srv-darwin-amd64 > srv-darwin-amd64.sha256)
-      - name: Upload macOS CLI/server binaries & checksums
-        if: matrix.os == 'macos-latest'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare-release.outputs.release_tag }}
-        run: |
-          ok=0
-          for attempt in 1 2 3; do
-            if gh release upload "$TAG" \
-              dist/srv-darwin-arm64 dist/srv-darwin-arm64.sha256 \
-              dist/srv-darwin-amd64 dist/srv-darwin-amd64.sha256 \
-              --clobber; then ok=1; break; fi
-            sleep 3
-          done
-          [ "$ok" = "1" ]
 
   release-desktop:
     needs: prepare-release

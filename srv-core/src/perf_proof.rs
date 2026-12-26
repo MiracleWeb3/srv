@@ -425,7 +425,8 @@ fn prove_and_falsify_100x_srv_core_suite() {
     let _ = reader.poll(&tr_path).unwrap();
 
     // T1a: Incremental 1-turn append (Seeks straight to EOF offset, parses ONLY appended line!)
-    let s1 = Instant::now();
+    // Append outside the timer so T1 measures reader.poll() apples-to-apples against T0.
+    let mut delta_total_ns = 0u128;
     for i in 0..tr_iters * 5 {
         {
             let mut f = OpenOptions::new().append(true).open(&tr_path).unwrap();
@@ -437,10 +438,12 @@ fn prove_and_falsify_100x_srv_core_suite() {
             )
             .unwrap();
         }
+        let s1 = Instant::now();
         let sum = reader.poll(&tr_path).unwrap();
+        delta_total_ns += s1.elapsed().as_nanos();
         black_box(sum.last_step_index);
     }
-    let tr_delta_t1 = s1.elapsed().as_nanos() as f64 / (tr_iters * 5) as f64;
+    let tr_delta_t1 = delta_total_ns as f64 / (tr_iters * 5) as f64;
     record_proven_100x(
         &mut failures,
         "5a. Transcript incremental append",
