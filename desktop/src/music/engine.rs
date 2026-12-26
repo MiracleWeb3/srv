@@ -4,8 +4,6 @@
 //! - Feeds real-time 8-band spectrum telemetry into lock-free `SharedAudioMeter`
 //! - Persists queue, volume, auto-duck, repeat, shuffle & visualizer mode in `~/.config/srv/music.json`
 
-use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -15,13 +13,14 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tokio_mpsc;
 
-use super::dsp::{extract_waveform_and_duration, SpectrumTapSource};
+use super::decoder::SymphoniaAudioSource;
+use super::dsp::{extract_waveform_and_duration_with_hint, SpectrumTapSource};
 use super::resolver::{self, ResolveOutcome};
 use super::stream::{self, LiveStreamReader};
 use super::{
     builtin_radio_presets, set_auto_duck_enabled, set_cookies_browser, CookiesBrowser, DeckLayout,
-    DeckTab, LiveAudioTelemetry, PlaybackState, RepeatMode, SharedAudioMeter, Track,
-    TrackSourceKind, VizMode,
+    DeckTab, LiveAudioTelemetry, PlaybackState, RepeatMode, SearchProvider, SharedAudioMeter,
+    Track, TrackSourceKind, VizMode,
 };
 
 fn default_true() -> bool {
@@ -42,6 +41,8 @@ struct PersistedMusicState {
     #[serde(default)]
     deck_layout: DeckLayout,
     #[serde(default)]
+    search_provider: SearchProvider,
+    #[serde(default)]
     liked: Vec<Track>,
     queue: Vec<Track>,
     current_index: Option<usize>,
@@ -58,6 +59,7 @@ impl Default for PersistedMusicState {
             cookies_browser: CookiesBrowser::Auto,
             autoplay: true,
             deck_layout: DeckLayout::Split,
+            search_provider: SearchProvider::All,
             liked: Vec::new(),
             queue: builtin_radio_presets(),
             current_index: None,
@@ -130,10 +132,12 @@ pub struct MusicPlayer {
     pub autoplay: bool,
     pub deck_layout: DeckLayout,
     pub deck_tab: DeckTab,
+    pub search_provider: SearchProvider,
     pub cookies_browser: CookiesBrowser,
     pub preloaded_track_id: Option<String>,
 
     pub search_loading: bool,
+    pub last_search_query: String,
     pub search_results: Vec<Track>,
     pub search_error: Option<String>,
 
@@ -172,9 +176,11 @@ impl MusicPlayer {
             autoplay: persisted.autoplay,
             deck_layout: persisted.deck_layout,
             deck_tab: DeckTab::Queue,
+            search_provider: persisted.search_provider,
             cookies_browser: persisted.cookies_browser,
             preloaded_track_id: None,
             search_loading: false,
+            last_search_query: String::new(),
             search_results: Vec::new(),
             search_error: None,
             active_cancel: Arc::new(AtomicBool::new(false)),
@@ -238,6 +244,21 @@ impl MusicPlayer {
 
     pub fn set_deck_tab(&mut self, tab: DeckTab) {
         self.deck_tab = tab;
+    }
+
+    pub fn set_search_provider(&mut self, provider: SearchProvider) {
+        if self.search_provider == provider {
+            return;
+        }
+        self.search_provider = provider;
+        self.persist();
+        if !self.last_search_query.is_empty()
+            && !self.last_search_query.starts_with("http://")
+            && !self.last_search_query.starts_with("https://")
+        {
+            let q = self.last_search_query.clone();
+            self.submit_input(q);
+        }
     }
 
     pub fn toggle_deck_layout(&mut self) {
@@ -348,9 +369,15 @@ impl MusicPlayer {
             }
             if let Ok(resolved) = resolver::ensure_playable_stream(&next_track).await {
                 if let Some(url) = resolved.stream_url.as_deref() {
-                    if stream::download_track_to_cache(&resolved.id, url, cancel.clone())
-                        .await
-                        .is_ok()
+                    if stream::download_track_to_cache_with_headers(
+                        &resolved.id,
+                        url,
+                        &resolved.http_headers,
+                        cancel.clone(),
+                        |_| {},
+                    )
+                    .await
+                    .is_ok()
                     {
                         let _ = tx.send(MusicUpdate::TrackPreloaded {
                             track_id: resolved.id,
@@ -383,12 +410,14 @@ impl MusicPlayer {
         if q.is_empty() {
             return;
         }
+        self.last_search_query = q.clone();
         self.search_loading = true;
         self.search_error = None;
-        self.status_msg = Some("Resolving…".into());
+        self.status_msg = Some(format!("Searching {}…", self.search_provider.label()));
+        let provider = self.search_provider;
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
-            let outcome = resolver::resolve_input(&q)
+            let outcome = resolver::resolve_input_with_provider(&q, provider)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(MusicUpdate::InputResolved { outcome });
@@ -591,7 +620,20 @@ impl MusicPlayer {
         let ui_tx = self.ui_tx.clone();
         let rt = self.rt.clone();
         rt.spawn(async move {
-            let resolved = match resolver::ensure_playable_stream(&track).await {
+            let ui_tx_status = ui_tx.clone();
+            let cancel_status = cancel.clone();
+            let tid_status = track.id.clone();
+            let resolved = match resolver::ensure_playable_stream_with_status(&track, move |msg| {
+                if !cancel_status.load(Ordering::Relaxed) {
+                    let _ = ui_tx_status.send(MusicUpdate::StateChanged {
+                        playback: PlaybackState::Loading,
+                        status: Some(msg),
+                        track_id: Some(tid_status.clone()),
+                    });
+                }
+            })
+            .await
+            {
                 Ok(t) => t,
                 Err(e) => {
                     if !cancel.load(Ordering::Relaxed) {
@@ -623,8 +665,9 @@ impl MusicPlayer {
                 let wf_path = path.clone();
                 let wf_tx = ui_tx.clone();
                 let wf_tid = tid.clone();
+                let wf_dur = resolved.duration_secs;
                 std::thread::spawn(move || {
-                    if let Some((wf, dur)) = extract_waveform_and_duration(&wf_path, 48) {
+                    if let Some((wf, dur)) = extract_waveform_and_duration_with_hint(&wf_path, 48, wf_dur) {
                         let _ = wf_tx.send(MusicUpdate::TrackMetadataUpdated {
                             track_id: wf_tid,
                             duration_secs: dur,
@@ -658,8 +701,27 @@ impl MusicPlayer {
                 return;
             }
 
-            // Finite remote track: stream to disk LRU cache (fast HTTP/2, enables 0ms seek & waveform).
-            match stream::download_track_to_cache(&resolved.id, &url, cancel.clone()).await {
+            // Finite remote track: download direct HTTP audio or parallel HLS segments into LRU cache.
+            let ui_tx_dl = ui_tx.clone();
+            let cancel_dl = cancel.clone();
+            let tid_dl = resolved.id.clone();
+            match stream::download_track_to_cache_with_headers(
+                &resolved.id,
+                &url,
+                &resolved.http_headers,
+                cancel.clone(),
+                move |msg| {
+                    if !cancel_dl.load(Ordering::Relaxed) {
+                        let _ = ui_tx_dl.send(MusicUpdate::StateChanged {
+                            playback: PlaybackState::Loading,
+                            status: Some(msg),
+                            track_id: Some(tid_dl.clone()),
+                        });
+                    }
+                },
+            )
+            .await
+            {
                 Ok(cached_path) => {
                     if cancel.load(Ordering::Relaxed) {
                         return;
@@ -668,8 +730,11 @@ impl MusicPlayer {
                     let wf_path = cached_path.clone();
                     let wf_tx = ui_tx.clone();
                     let wf_tid = tid.clone();
+                    let wf_dur = resolved.duration_secs;
                     std::thread::spawn(move || {
-                        if let Some((wf, dur)) = extract_waveform_and_duration(&wf_path, 48) {
+                        if let Some((wf, dur)) =
+                            extract_waveform_and_duration_with_hint(&wf_path, 48, wf_dur)
+                        {
                             let _ = wf_tx.send(MusicUpdate::TrackMetadataUpdated {
                                 track_id: wf_tid,
                                 duration_secs: dur,
@@ -801,6 +866,7 @@ impl MusicPlayer {
             cookies_browser: self.cookies_browser,
             autoplay: self.autoplay,
             deck_layout: self.deck_layout,
+            search_provider: self.search_provider,
             liked: self.liked.clone(),
             queue: self.queue.clone(),
             current_index: self.current_index,
@@ -840,7 +906,20 @@ fn spawn_audio_thread(
             // glitches) while releasing cleanly on Stop or when playback finishes.
             let mut active_output: Option<(rodio::OutputStream, rodio::OutputStreamHandle)> = None;
             let mut active_sink: Option<rodio::Sink> = None;
+            #[cfg(target_os = "linux")]
+            let mut active_pipe: Option<LinuxPipeOutput> = None;
             let mut active_track_id: Option<String> = None;
+
+            let stop_active = |active_sink: &mut Option<rodio::Sink>,
+                               #[cfg(target_os = "linux")] active_pipe: &mut Option<LinuxPipeOutput>| {
+                if let Some(s) = active_sink.take() {
+                    s.stop();
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(p) = active_pipe.take() {
+                    p.stop();
+                }
+            };
 
             let ensure_sink = |output: &mut Option<(rodio::OutputStream, rodio::OutputStreamHandle)>|
              -> Result<rodio::Sink, String> {
@@ -862,19 +941,33 @@ fn spawn_audio_thread(
             loop {
                 // Sleep completely (0.0% CPU) when stopped or paused; poll every 160ms only while playing
                 // to detect end-of-track cleanly.
-                let cmd = if active_sink
+                let sink_playing = active_sink
                     .as_ref()
-                    .is_some_and(|s| !s.is_paused() && !s.empty())
-                {
+                    .is_some_and(|s| !s.is_paused() && !s.empty());
+                #[cfg(target_os = "linux")]
+                let pipe_playing = active_pipe.as_ref().is_some_and(|p| p.is_running());
+                #[cfg(not(target_os = "linux"))]
+                let pipe_playing = false;
+
+                let cmd = if sink_playing || pipe_playing {
                     match cmd_rx.recv_timeout(Duration::from_millis(160)) {
                         Ok(c) => Some(c),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if active_sink.as_ref().is_some_and(|s| s.empty()) {
+                            let sink_done = active_sink.as_ref().is_some_and(|s| s.empty());
+                            #[cfg(target_os = "linux")]
+                            let pipe_done = active_pipe.as_ref().is_some_and(|p| p.is_finished());
+                            #[cfg(not(target_os = "linux"))]
+                            let pipe_done = false;
+                            if sink_done || pipe_done {
                                 meter.clear_spectrum();
                                 if let Some(tid) = active_track_id.take() {
                                     let _ = ui_tx.send(MusicUpdate::TrackFinished { track_id: tid });
                                 }
                                 active_sink = None;
+                                #[cfg(target_os = "linux")]
+                                {
+                                    active_pipe = None;
+                                }
                             }
                             None
                         }
@@ -893,9 +986,11 @@ fn spawn_audio_thread(
 
                 match cmd {
                     EngineCmd::Stop => {
-                        if let Some(s) = active_sink.take() {
-                            s.stop();
-                        }
+                        stop_active(
+                            &mut active_sink,
+                            #[cfg(target_os = "linux")]
+                            &mut active_pipe,
+                        );
                         active_output = None;
                         active_track_id = None;
                         meter.clear_spectrum();
@@ -904,36 +999,46 @@ fn spawn_audio_thread(
                         if let Some(s) = &active_sink {
                             s.pause();
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(p) = &active_pipe {
+                            p.set_paused(true);
+                        }
                         meter.clear_spectrum();
                     }
                     EngineCmd::Resume => {
                         if let Some(s) = &active_sink {
                             s.play();
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(p) = &active_pipe {
+                            p.set_paused(false);
+                        }
                     }
                     EngineCmd::Seek(pos) => {
                         if let Some(s) = &active_sink {
                             let _ = s.try_seek(pos);
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(p) = &active_pipe {
+                            p.request_seek(pos);
+                        }
                     }
                     EngineCmd::PlayFile { track_id, path } => {
-                        if let Some(s) = active_sink.take() {
-                            s.stop();
-                        }
-                        let opened = File::open(&path)
-                            .map_err(|e| format!("open audio: {e}"))
-                            .and_then(|f| {
-                                rodio::Decoder::new(BufReader::new(f))
-                                    .map_err(|e| format!("decode audio: {e}"))
-                            });
+                        stop_active(
+                            &mut active_sink,
+                            #[cfg(target_os = "linux")]
+                            &mut active_pipe,
+                        );
+                        let opened = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            SymphoniaAudioSource::from_file(&path)
+                        })) {
+                            Ok(res) => res,
+                            Err(_) => Err("audio decoder recovered from malformed container".into()),
+                        };
                         match opened {
                             Ok(dec) => match ensure_sink(&mut active_output) {
                                 Ok(sink) => {
-                                    use rodio::Source;
-                                    let tap = SpectrumTapSource::new(
-                                        dec.convert_samples::<f32>(),
-                                        meter.clone(),
-                                    );
+                                    let tap = SpectrumTapSource::new(dec, meter.clone());
                                     sink.append(tap);
                                     sink.play();
                                     active_sink = Some(sink);
@@ -945,6 +1050,19 @@ fn spawn_audio_thread(
                                     });
                                 }
                                 Err(e) => {
+                                    #[cfg(target_os = "linux")]
+                                    if let Ok(pipe_out) = LinuxPipeOutput::spawn(
+                                        SpectrumTapSource::new(dec, meter.clone()),
+                                    ) {
+                                        active_pipe = Some(pipe_out);
+                                        active_track_id = Some(track_id.clone());
+                                        let _ = ui_tx.send(MusicUpdate::StateChanged {
+                                            playback: PlaybackState::Playing,
+                                            status: None,
+                                            track_id: Some(track_id),
+                                        });
+                                        continue;
+                                    }
                                     let _ = ui_tx.send(MusicUpdate::StateChanged {
                                         playback: PlaybackState::Error,
                                         status: Some(e),
@@ -953,6 +1071,10 @@ fn spawn_audio_thread(
                                 }
                             },
                             Err(e) => {
+                                // Evict corrupt cached file so the next attempt re-downloads cleanly.
+                                if path.starts_with(stream::music_cache_dir()) {
+                                    let _ = std::fs::remove_file(&path);
+                                }
                                 let _ = ui_tx.send(MusicUpdate::StateChanged {
                                     playback: PlaybackState::Error,
                                     status: Some(e),
@@ -966,25 +1088,23 @@ fn spawn_audio_thread(
                         url,
                         cancel,
                     } => {
-                        if let Some(s) = active_sink.take() {
-                            s.stop();
-                        }
-                        let reader = LiveStreamReader::spawn(&rt, url.clone(), cancel);
+                        stop_active(
+                            &mut active_sink,
+                            #[cfg(target_os = "linux")]
+                            &mut active_pipe,
+                        );
                         let ext = stream::guess_audio_ext(&url, None);
-                        let dec_res = match ext {
-                            "mp3" => rodio::Decoder::new_mp3(reader),
-                            "aac" => rodio::Decoder::new_aac(reader),
-                            "ogg" => rodio::Decoder::new_vorbis(reader),
-                            _ => rodio::Decoder::new(reader),
+                        let dec_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let reader = LiveStreamReader::spawn(&rt, url.clone(), cancel);
+                            SymphoniaAudioSource::from_live_stream(reader, Some(ext))
+                        })) {
+                            Ok(res) => res,
+                            Err(_) => Err("live stream decoder recovered from error".into()),
                         };
                         match dec_res {
                             Ok(dec) => match ensure_sink(&mut active_output) {
                                 Ok(sink) => {
-                                    use rodio::Source;
-                                    let tap = SpectrumTapSource::new(
-                                        dec.convert_samples::<f32>(),
-                                        meter.clone(),
-                                    );
+                                    let tap = SpectrumTapSource::new(dec, meter.clone());
                                     sink.append(tap);
                                     sink.play();
                                     active_sink = Some(sink);
@@ -996,6 +1116,19 @@ fn spawn_audio_thread(
                                     });
                                 }
                                 Err(e) => {
+                                    #[cfg(target_os = "linux")]
+                                    if let Ok(pipe_out) = LinuxPipeOutput::spawn(
+                                        SpectrumTapSource::new(dec, meter.clone()),
+                                    ) {
+                                        active_pipe = Some(pipe_out);
+                                        active_track_id = Some(track_id.clone());
+                                        let _ = ui_tx.send(MusicUpdate::StateChanged {
+                                            playback: PlaybackState::Playing,
+                                            status: None,
+                                            track_id: Some(track_id),
+                                        });
+                                        continue;
+                                    }
                                     let _ = ui_tx.send(MusicUpdate::StateChanged {
                                         playback: PlaybackState::Error,
                                         status: Some(e),
@@ -1015,4 +1148,170 @@ fn spawn_audio_thread(
                 }
             }
         });
+}
+
+/// Linux PipeWire (`pw-cat`) / PulseAudio (`pacat`) raw `f32le` streaming fallback when ALSA
+/// (`cpal`/`rodio::OutputStream::try_default`) has no default ALSA plugin or is locked by another app.
+#[cfg(target_os = "linux")]
+struct LinuxPipeOutput {
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    finished_flag: Arc<AtomicBool>,
+    seek_ms: Arc<std::sync::atomic::AtomicI64>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxPipeOutput {
+    fn spawn<S>(mut source: SpectrumTapSource<S>) -> Result<Self, String>
+    where
+        S: rodio::Source<Item = f32> + Send + 'static,
+    {
+        use rodio::Source;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let sr = source.sample_rate().max(8_000);
+        let ch = source.channels().max(1);
+        let sr_s = sr.to_string();
+        let ch_s = ch.to_string();
+
+        let xdg_rt = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let has_pipewire = std::env::var_os("PIPEWIRE_RUNTIME_DIR").is_some()
+            || xdg_rt
+                .as_ref()
+                .is_some_and(|d| d.join("pipewire-0").exists());
+        let has_pulse = std::env::var_os("PULSE_SERVER").is_some()
+            || xdg_rt
+                .as_ref()
+                .is_some_and(|d| d.join("pulse").join("native").exists());
+
+        let mut candidates: Vec<(&str, Vec<&str>)> = Vec::new();
+        if has_pipewire {
+            candidates.push((
+                "pw-cat",
+                vec![
+                    "--playback",
+                    "--raw",
+                    "--format=f32",
+                    "--rate",
+                    &sr_s,
+                    "--channels",
+                    &ch_s,
+                    "-",
+                ],
+            ));
+        }
+        if has_pulse {
+            candidates.push((
+                "pacat",
+                vec![
+                    "--playback",
+                    "--raw",
+                    "--format=float32le",
+                    "--rate",
+                    &sr_s,
+                    "--channels",
+                    &ch_s,
+                ],
+            ));
+        }
+        if candidates.is_empty() {
+            return Err("no PipeWire or PulseAudio socket".into());
+        }
+
+        let mut child = None;
+        for (bin, args) in &candidates {
+            if let Ok(c) = Command::new(bin)
+                .args(args)
+                .env("LC_NUMERIC", "C")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                child = Some(c);
+                break;
+            }
+        }
+        let mut child = child.ok_or_else(|| "pw-cat/pacat unavailable".to_string())?;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            return Err("pipe stdin unavailable".into());
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let finished_flag = Arc::new(AtomicBool::new(false));
+        let seek_ms = Arc::new(std::sync::atomic::AtomicI64::new(-1));
+
+        let stop_c = stop_flag.clone();
+        let pause_c = paused_flag.clone();
+        let fin_c = finished_flag.clone();
+        let seek_c = seek_ms.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("srv-music-pipe".into())
+            .spawn(move || {
+                let chunk_samples = (ch as usize) * 512;
+                let mut byte_buf = Vec::<u8>::with_capacity(chunk_samples * 4);
+                loop {
+                    if stop_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let req_seek = seek_c.swap(-1, Ordering::AcqRel);
+                    if req_seek >= 0 {
+                        let _ = source.try_seek(Duration::from_millis(req_seek as u64));
+                    }
+                    if pause_c.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(30));
+                        continue;
+                    }
+                    byte_buf.clear();
+                    for _ in 0..chunk_samples {
+                        let Some(sample) = source.next() else {
+                            break;
+                        };
+                        byte_buf.extend_from_slice(&sample.to_le_bytes());
+                    }
+                    if byte_buf.is_empty() {
+                        break;
+                    }
+                    if stdin.write_all(&byte_buf).is_err() {
+                        break;
+                    }
+                }
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                fin_c.store(true, Ordering::Release);
+            });
+
+        Ok(Self {
+            stop_flag,
+            paused_flag,
+            finished_flag,
+            seek_ms,
+        })
+    }
+
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused_flag.store(paused, Ordering::Release);
+    }
+
+    fn request_seek(&self, pos: Duration) {
+        self.seek_ms
+            .store(pos.as_millis().min(i64::MAX as u128) as i64, Ordering::Release);
+    }
+
+    fn is_running(&self) -> bool {
+        !self.finished_flag.load(Ordering::Acquire) && !self.paused_flag.load(Ordering::Acquire)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished_flag.load(Ordering::Acquire)
+    }
 }

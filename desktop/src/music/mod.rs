@@ -1,3 +1,4 @@
+pub mod decoder;
 pub mod dsp;
 pub mod engine;
 #[cfg(test)]
@@ -16,6 +17,9 @@ pub enum TrackSourceKind {
     YouTube,
     Spotify,
     SoundCloud,
+    Deezer,
+    Audius,
+    AppleMusic,
     Radio,
     DirectUrl,
     LocalFile,
@@ -28,6 +32,9 @@ impl TrackSourceKind {
             Self::YouTube => "YT",
             Self::Spotify => "SP",
             Self::SoundCloud => "SC",
+            Self::Deezer => "DZ",
+            Self::Audius => "AUD",
+            Self::AppleMusic => "AM",
             Self::Radio => "FM",
             Self::DirectUrl => "URL",
             Self::LocalFile => "FILE",
@@ -40,9 +47,70 @@ impl TrackSourceKind {
             Self::YouTube => 0xFF4D4D,
             Self::Spotify => 0x1ED760,
             Self::SoundCloud => 0xFF6B2B,
+            Self::Deezer => 0xA855F7,
+            Self::Audius => 0xCC0FE0,
+            Self::AppleMusic => 0xFA2D48,
             Self::Radio => 0x56A8FF,
-            Self::DirectUrl => 0xA78BFA,
+            Self::DirectUrl => 0x38BDF8,
             Self::LocalFile => 0xF0B45A,
+        }
+    }
+}
+
+/// Active multi-source search provider in the Music Deck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchProvider {
+    /// Parallel fan-out across SoundCloud + YT Music + Deezer + Audius simultaneously (~350ms).
+    #[default]
+    All,
+    SoundCloud,
+    YouTubeMusic,
+    Deezer,
+    Audius,
+    AppleMusic,
+}
+
+impl SearchProvider {
+    pub const ALL: &'static [SearchProvider] = &[
+        Self::All,
+        Self::SoundCloud,
+        Self::YouTubeMusic,
+        Self::Deezer,
+        Self::Audius,
+        Self::AppleMusic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::SoundCloud => "SC",
+            Self::YouTubeMusic => "YTM",
+            Self::Deezer => "Deezer",
+            Self::Audius => "Audius",
+            Self::AppleMusic => "Apple",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::All => "ALL MUSIC",
+            Self::SoundCloud => "SOUNDCLOUD",
+            Self::YouTubeMusic => "YTM SONGS",
+            Self::Deezer => "DEEZER",
+            Self::Audius => "AUDIUS",
+            Self::AppleMusic => "APPLE MUSIC",
+        }
+    }
+
+    pub fn accent_hex(self) -> u32 {
+        match self {
+            Self::All => 0x34D399,
+            Self::SoundCloud => 0xFF6B2B,
+            Self::YouTubeMusic => 0xF08A4B,
+            Self::Deezer => 0xA855F7,
+            Self::Audius => 0xCC0FE0,
+            Self::AppleMusic => 0xFA2D48,
         }
     }
 }
@@ -230,6 +298,12 @@ pub struct Track {
     /// Pre-computed 48-bar normalized waveform peaks (0..=255) once cached.
     #[serde(default)]
     pub waveform: Vec<u8>,
+    /// Optional official 30s preview fallback URL (Deezer / Apple Music) when full stream is blocked.
+    #[serde(default)]
+    pub preview_url: Option<String>,
+    /// Transient HTTP headers required by the resolved `stream_url` (e.g. browser User-Agent / Referer).
+    #[serde(default, skip_serializing)]
+    pub http_headers: Vec<(String, String)>,
 }
 
 impl Track {
@@ -262,6 +336,7 @@ pub struct LiveAudioTelemetry {
     /// 8 logarithmic frequency band levels in `0.0..=1.0`.
     pub bands: [f32; 8],
     /// Overall RMS loudness in `0.0..=1.0`.
+    #[allow(dead_code)]
     pub rms: f32,
     /// Low-frequency bass beat pulse in `0.0..=1.0`.
     #[allow(dead_code)]
@@ -421,6 +496,8 @@ pub fn builtin_radio_presets() -> Vec<Track> {
             cover_url: None,
             accent_rgb: Some(0x34D399),
             waveform: Vec::new(),
+            preview_url: None,
+            http_headers: Vec::new(),
         },
         Track {
             id: "radio:somafm-defcon".into(),
@@ -434,6 +511,8 @@ pub fn builtin_radio_presets() -> Vec<Track> {
             cover_url: None,
             accent_rgb: Some(0xF0B45A),
             waveform: Vec::new(),
+            preview_url: None,
+            http_headers: Vec::new(),
         },
         Track {
             id: "radio:nightride-synthwave".into(),
@@ -447,6 +526,8 @@ pub fn builtin_radio_presets() -> Vec<Track> {
             cover_url: None,
             accent_rgb: Some(0xEC4899),
             waveform: Vec::new(),
+            preview_url: None,
+            http_headers: Vec::new(),
         },
         Track {
             id: "radio:somafm-dronezone".into(),
@@ -460,6 +541,8 @@ pub fn builtin_radio_presets() -> Vec<Track> {
             cover_url: None,
             accent_rgb: Some(0x60A5FA),
             waveform: Vec::new(),
+            preview_url: None,
+            http_headers: Vec::new(),
         },
     ]
 }

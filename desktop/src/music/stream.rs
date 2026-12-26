@@ -26,16 +26,18 @@ pub const PROBE_PREFIX_BYTES: usize = 64 * 1024;
 pub const LIVE_RING_CAP: usize = 256 * 1024;
 const LIVE_RING_MASK: usize = LIVE_RING_CAP - 1;
 
-/// Single shared HTTP/2 pooled client reused across music downloads, Spotify oEmbed, and radio.
+pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Single shared HTTP/2 pooled client reused across music downloads, Spotify oEmbed, SoundCloud, Deezer, and radio.
 pub fn shared_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .user_agent("SRV-Desktop-Music/1.0 (Rust)")
+            .user_agent(BROWSER_USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
             .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(6)
+            .pool_max_idle_per_host(10)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -198,48 +200,150 @@ pub fn find_cached_track(origin_key: &str) -> Option<PathBuf> {
     None
 }
 
-/// Downloads a finite remote audio URL into the LRU disk cache atomically via HTTP/2 streaming.
-/// Supports instant cancellation when the user skips to another track mid-download.
+/// Downloads a finite remote audio URL (direct HTTP audio OR HLS `.m3u8` fMP4/MP3 playlist)
+/// into the 512 MiB LRU disk cache atomically over HTTP/2 with per-chunk stall timeouts.
+#[allow(dead_code)]
 pub async fn download_track_to_cache(
     origin_key: &str,
     stream_url: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<PathBuf> {
+    download_track_to_cache_with_headers(origin_key, stream_url, &[], cancel, |_| {}).await
+}
+
+/// Same as `download_track_to_cache`, preserving custom `http_headers` (`User-Agent`, `Referer`)
+/// and emitting granular progress strings (`"Downloading 42%…"`, `"Fetching segments 12/41…"`).
+pub async fn download_track_to_cache_with_headers<F>(
+    origin_key: &str,
+    stream_url: &str,
+    headers: &[(String, String)],
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(String),
+{
     if let Some(existing) = find_cached_track(origin_key) {
         return Ok(existing);
     }
     let dir = music_cache_dir();
     fs::create_dir_all(&dir).context("create music cache dir")?;
 
-    let resp = shared_http_client()
-        .get(stream_url)
-        .send()
+    let mut req = shared_http_client().get(stream_url);
+    for (k, v) in headers {
+        if !k.is_empty() && !v.is_empty() {
+            req = req.header(k.as_str(), v.as_str());
+        }
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(15), req.send())
         .await
+        .map_err(|_| anyhow!("Audio stream connect timed out (15s)"))?
         .context("request audio stream")?;
     if !resp.status().is_success() {
-        return Err(anyhow!("audio stream HTTP {}", resp.status()));
+        return Err(anyhow!("Audio stream HTTP {}", resp.status()));
     }
+
     let ct = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let ext = guess_audio_ext(stream_url, ct.as_deref());
+    let total_len = resp.content_length();
+    let final_url = resp.url().to_string();
+
+    let looks_hls_meta = ct
+        .as_deref()
+        .is_some_and(|c| {
+            let l = c.to_ascii_lowercase();
+            l.contains("mpegurl") || l.contains("x-mpegurl")
+        })
+        || final_url.to_ascii_lowercase().contains(".m3u8")
+        || final_url.contains("/playlist/m3u8");
+
+    if looks_hls_meta {
+        let playlist_text = tokio::time::timeout(Duration::from_secs(15), resp.text())
+            .await
+            .map_err(|_| anyhow!("HLS playlist read timed out"))?
+            .context("read HLS playlist")?;
+        return download_hls_playlist_to_cache(
+            origin_key,
+            &final_url,
+            &playlist_text,
+            headers,
+            cancel,
+            on_progress,
+        )
+        .await;
+    }
+
+    let mut body = resp.bytes_stream();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(15), body.next())
+        .await
+        .map_err(|_| anyhow!("Audio stream stalled before first byte (15s)"))?;
+    let Some(first_res) = first_chunk else {
+        return Err(anyhow!("Audio stream returned empty payload"));
+    };
+    let first_bytes = first_res.context("read initial audio chunk")?;
+
+    // Sniff `#EXTM3U` even when CDNs serve HLS playlists as `text/plain` or `application/octet-stream`.
+    if first_bytes.starts_with(b"#EXTM3U") {
+        let mut raw = first_bytes.to_vec();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(12), body.next())
+            .await
+            .map_err(|_| anyhow!("HLS playlist stalled"))?
+        {
+            raw.extend_from_slice(&chunk.context("read HLS playlist chunk")?);
+            if raw.len() > 2 * 1024 * 1024 {
+                return Err(anyhow!("HLS playlist unexpectedly large"));
+            }
+        }
+        let playlist_text = String::from_utf8_lossy(&raw).into_owned();
+        return download_hls_playlist_to_cache(
+            origin_key,
+            &final_url,
+            &playlist_text,
+            headers,
+            cancel,
+            on_progress,
+        )
+        .await;
+    }
+
+    // Reject accidental HTML error pages early instead of saving bogus `.m4a` files.
+    if first_bytes.starts_with(b"<!DOCTYPE")
+        || first_bytes.starts_with(b"<html")
+        || first_bytes.starts_with(b"<HTML")
+    {
+        return Err(anyhow!("Audio endpoint returned HTML instead of audio"));
+    }
+
+    let ext = sniff_audio_ext_from_bytes(&first_bytes)
+        .unwrap_or_else(|| guess_audio_ext(&final_url, ct.as_deref()));
     let hash = cache_key_for_url(origin_key);
     let final_path = dir.join(format!("{hash}.{ext}"));
     let part_path = dir.join(format!("{hash}.{ext}.part"));
 
-    let mut file = io::BufWriter::with_capacity(64 * 1024, fs::File::create(&part_path).context("create cache part file")?);
-    let mut body = resp.bytes_stream();
-    let mut written: u64 = 0;
+    let mut file = io::BufWriter::with_capacity(
+        64 * 1024,
+        fs::File::create(&part_path).context("create cache part file")?,
+    );
+    file.write_all(&first_bytes).context("write initial chunk")?;
+    let mut written: u64 = first_bytes.len() as u64;
+    let mut last_pct: u32 = 0;
     const MAX_TRACK_BYTES: u64 = 80 * 1024 * 1024;
 
-    while let Some(chunk) = body.next().await {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             drop(file);
             let _ = fs::remove_file(&part_path);
             return Err(anyhow!("cancelled"));
         }
+        let next_item = tokio::time::timeout(Duration::from_secs(15), body.next())
+            .await
+            .map_err(|_| anyhow!("Audio stream stalled mid-download (15s)"))?;
+        let Some(chunk) = next_item else {
+            break;
+        };
         let bytes = chunk.context("read audio chunk")?;
         written += bytes.len() as u64;
         if written > MAX_TRACK_BYTES {
@@ -248,6 +352,13 @@ pub async fn download_track_to_cache(
             return Err(anyhow!("track exceeds 80 MiB cache limit"));
         }
         file.write_all(&bytes).context("write cache chunk")?;
+        if let Some(total) = total_len.filter(|&t| t > 0) {
+            let pct = ((written * 100) / total).min(99) as u32;
+            if pct >= last_pct + 12 {
+                last_pct = pct;
+                on_progress(format!("Buffering {pct}%…"));
+            }
+        }
     }
     file.flush()?;
     drop(file);
@@ -257,6 +368,208 @@ pub async fn download_track_to_cache(
         return Err(anyhow!("audio stream returned empty payload"));
     }
     fs::rename(&part_path, &final_path).context("commit cached audio")?;
+    evict_lru_cache(&dir, MAX_CACHE_BYTES);
+    Ok(final_path)
+}
+
+fn sniff_audio_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return Some("m4a");
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        return Some("flac");
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return Some("ogg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some("wav");
+    }
+    if bytes.len() >= 3 && (&bytes[0..3] == b"ID3" || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0))
+    {
+        return Some("mp3");
+    }
+    None
+}
+
+/// Parses an HLS VOD `.m3u8` playlist (including `#EXT-X-MAP:URI="..."` fMP4 init segment)
+/// and downloads all segments 8× concurrently over HTTP/2 into a single seekable cached file.
+pub async fn download_hls_playlist_to_cache<F>(
+    origin_key: &str,
+    playlist_url: &str,
+    playlist_text: &str,
+    headers: &[(String, String)],
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(String),
+{
+    let base_url = url::Url::parse(playlist_url).ok();
+    let resolve_seg = |raw: &str| -> String {
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw.to_string()
+        } else if let Some(ref b) = base_url {
+            b.join(raw).map(|u| u.to_string()).unwrap_or_else(|_| raw.to_string())
+        } else {
+            raw.to_string()
+        }
+    };
+
+    // Handle master playlist (#EXT-X-STREAM-INF) by following the first variant playlist once.
+    if playlist_text.contains("#EXT-X-STREAM-INF") {
+        if let Some(variant) = playlist_text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let v_url = resolve_seg(variant);
+            let mut req = shared_http_client().get(&v_url);
+            for (k, v) in headers {
+                if !k.is_empty() && !v.is_empty() {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+            }
+            let sub_text = tokio::time::timeout(Duration::from_secs(12), req.send())
+                .await
+                .map_err(|_| anyhow!("HLS variant timed out"))?
+                .context("fetch HLS variant")?
+                .error_for_status()
+                .context("HLS variant HTTP error")?
+                .text()
+                .await
+                .context("read HLS variant")?;
+            return Box::pin(download_hls_playlist_to_cache(
+                origin_key,
+                &v_url,
+                &sub_text,
+                headers,
+                cancel,
+                on_progress,
+            ))
+            .await;
+        }
+    }
+
+    if playlist_text.contains("#EXT-X-KEY") && !playlist_text.contains("METHOD=NONE") {
+        return Err(anyhow!("Encrypted DRM HLS stream is not supported"));
+    }
+
+    let mut init_url: Option<String> = None;
+    let mut seg_urls: Vec<String> = Vec::new();
+    for raw_line in playlist_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            if let Some(idx) = rest.find("URI=\"") {
+                let tail = &rest[idx + 5..];
+                if let Some(end) = tail.find('"') {
+                    init_url = Some(resolve_seg(&tail[..end]));
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        seg_urls.push(resolve_seg(line));
+    }
+
+    if seg_urls.is_empty() {
+        return Err(anyhow!("HLS playlist contained no audio segments"));
+    }
+
+    let mut all_urls = Vec::with_capacity(seg_urls.len() + usize::from(init_url.is_some()));
+    if let Some(init) = init_url {
+        all_urls.push(init);
+    }
+    all_urls.extend(seg_urls);
+
+    let total_parts = all_urls.len();
+    on_progress(format!("Streaming 0/{total_parts}…"));
+
+    let headers_arc = Arc::new(headers.to_vec());
+    let cancel_arc = cancel.clone();
+    let results: Vec<Result<(usize, Vec<u8>)>> = futures_util::stream::iter(
+        all_urls.into_iter().enumerate(),
+    )
+    .map(|(idx, seg_url)| {
+        let hdrs = headers_arc.clone();
+        let cancel_c = cancel_arc.clone();
+        async move {
+            if cancel_c.load(Ordering::Relaxed) {
+                return Err(anyhow!("cancelled"));
+            }
+            for attempt in 0..2 {
+                let mut req = shared_http_client().get(&seg_url);
+                for (k, v) in hdrs.iter() {
+                    if !k.is_empty() && !v.is_empty() {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                }
+                let res = tokio::time::timeout(Duration::from_secs(12), async {
+                    let resp = req.send().await?.error_for_status()?;
+                    resp.bytes().await
+                })
+                .await;
+                match res {
+                    Ok(Ok(bytes)) if !bytes.is_empty() => return Ok((idx, bytes.to_vec())),
+                    _ if attempt == 0 && !cancel_c.load(Ordering::Relaxed) => {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    Ok(Err(e)) => return Err(anyhow!("HLS segment {idx} failed: {e}")),
+                    Ok(Ok(_)) => return Err(anyhow!("HLS segment {idx} empty")),
+                    Err(_) => return Err(anyhow!("HLS segment {idx} timed out")),
+                }
+            }
+            Err(anyhow!("HLS segment {idx} failed"))
+        }
+    })
+    .buffer_unordered(8)
+    .collect()
+    .await;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("cancelled"));
+    }
+
+    let mut ordered: Vec<Option<Vec<u8>>> = vec![None; total_parts];
+    let mut total_bytes: u64 = 0;
+    const MAX_TRACK_BYTES: u64 = 80 * 1024 * 1024;
+    for res in results {
+        let (idx, data) = res?;
+        total_bytes += data.len() as u64;
+        if total_bytes > MAX_TRACK_BYTES {
+            return Err(anyhow!("HLS track exceeds 80 MiB cache limit"));
+        }
+        ordered[idx] = Some(data);
+    }
+
+    let first_chunk = ordered
+        .first()
+        .and_then(|o| o.as_deref())
+        .ok_or_else(|| anyhow!("missing initial HLS segment"))?;
+    let ext = sniff_audio_ext_from_bytes(first_chunk).unwrap_or("m4a");
+    let dir = music_cache_dir();
+    fs::create_dir_all(&dir).context("create music cache dir")?;
+    let hash = cache_key_for_url(origin_key);
+    let final_path = dir.join(format!("{hash}.{ext}"));
+    let part_path = dir.join(format!("{hash}.{ext}.part"));
+
+    let mut file = io::BufWriter::with_capacity(
+        128 * 1024,
+        fs::File::create(&part_path).context("create HLS cache file")?,
+    );
+    for seg in ordered.into_iter().flatten() {
+        file.write_all(&seg).context("write HLS segment")?;
+    }
+    file.flush()?;
+    drop(file);
+
+    on_progress("Starting audio…".into());
+    fs::rename(&part_path, &final_path).context("commit HLS audio")?;
     evict_lru_cache(&dir, MAX_CACHE_BYTES);
     Ok(final_path)
 }

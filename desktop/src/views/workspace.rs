@@ -1977,7 +1977,7 @@ impl Workspace {
         let ws_music_change = cx.entity().downgrade();
         let ws_music_esc = cx.entity().downgrade();
         let music_search_input = cx.new(|cx| {
-            TextInput::new("Search YT Music or paste URL…", cx)
+            TextInput::new("Search All / SC / YTM / Deezer or paste URL…", cx)
                 .on_change(move |_, _, cx| {
                     let _ = ws_music_change.update(cx, |_, cx| cx.notify());
                 })
@@ -12867,6 +12867,10 @@ impl Workspace {
             }
             MusicAction::SetDeckTab(tab) => {
                 self.music_player.set_deck_tab(tab);
+                self.sync_music_thumbnails(cx);
+            }
+            MusicAction::SetSearchProvider(provider) => {
+                self.music_player.set_search_provider(provider);
                 self.sync_music_thumbnails(cx);
             }
             MusicAction::ToggleDeckLayout => {

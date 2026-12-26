@@ -5465,11 +5465,11 @@ dependencies = [
 
 [[package]]
 name = "srv-arcade"
-version = "0.9.31"
+version = "0.9.32"
 
 [[package]]
 name = "srv-desktop"
-version = "0.9.31"
+version = "0.9.32"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5491,6 +5491,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "srv-arcade",
+ "symphonia",
  "tokio",
  "tokio-tungstenite",
  "url",

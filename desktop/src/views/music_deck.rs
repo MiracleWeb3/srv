@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use crate::icons;
 use crate::music::engine::MusicPlayer;
-use crate::music::resolver::classify_input_badge;
+use crate::music::resolver::classify_input_badge_for_provider;
 use crate::music::{
     builtin_radio_presets, format_timecode, DeckLayout, DeckTab, LiveAudioTelemetry, PlaybackState,
-    Track, VizMode,
+    SearchProvider, Track, VizMode,
 };
 use crate::theme;
 use crate::views::text_input::TextInput;
@@ -47,6 +47,7 @@ pub enum MusicAction {
     ToggleLikeCurrent,
     ToggleLikeTrack(Track),
     SetDeckTab(DeckTab),
+    SetSearchProvider(SearchProvider),
     ToggleDeckLayout,
     CycleCookiesBrowser,
     SubmitQuery(String),
@@ -348,9 +349,13 @@ pub fn render_music_deck_overlay(
     } else if let Some(t) = cur {
         t.artist.clone()
     } else {
-        "Search YouTube Music or paste a URL".into()
+        "Search SoundCloud, YT Music, Deezer, Audius or paste URL".into()
     };
-    let source_badge = cur.map(|t| t.source.short_badge()).unwrap_or("YTM");
+    let loading_label = player
+        .status_msg
+        .clone()
+        .unwrap_or_else(|| "Buffering…".into());
+    let source_badge = cur.map(|t| t.source.short_badge()).unwrap_or("ALL");
 
     let time_left = if is_live {
         "LIVE".to_string()
@@ -460,6 +465,7 @@ pub fn render_music_deck_overlay(
                                     .gap(theme::s(6.0))
                                     .child(
                                         div()
+                                            .id("md-track-sub")
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
@@ -468,6 +474,9 @@ pub fn render_music_deck_overlay(
                                                 theme::danger()
                                             } else {
                                                 theme::ink_secondary()
+                                            })
+                                            .when(player.playback == PlaybackState::Error, |el| {
+                                                el.tooltip(tooltip::tip(sub_str.clone(), None))
                                             })
                                             .child(SharedString::from(sub_str)),
                                     )
@@ -503,7 +512,15 @@ pub fn render_music_deck_overlay(
                                     .text_size(theme::st(10.0))
                                     .text_color(theme::ink_muted())
                                     .child(SharedString::from(time_left))
-                                    .when(is_loading, |el| el.child("Buffering…"))
+                                    .when(is_loading, |el| {
+                                        el.child(
+                                            div()
+                                                .max_w(theme::s(160.0))
+                                                .truncate()
+                                                .text_color(accent)
+                                                .child(SharedString::from(loading_label.clone())),
+                                        )
+                                    })
                                     .child(SharedString::from(time_right)),
                             ),
                     ),
@@ -696,7 +713,15 @@ pub fn render_music_deck_overlay(
                             .text_size(theme::st(10.0))
                             .text_color(theme::ink_muted())
                             .child(SharedString::from(time_left))
-                            .when(is_loading, |el| el.child("Buffering…"))
+                            .when(is_loading, |el| {
+                                el.child(
+                                    div()
+                                        .max_w(theme::s(200.0))
+                                        .truncate()
+                                        .text_color(accent)
+                                        .child(SharedString::from(loading_label)),
+                                )
+                            })
                             .child(SharedString::from(time_right)),
                     ),
             )
@@ -930,7 +955,8 @@ fn render_browser_panel(
     thumb_cache: &HashMap<String, Arc<RenderImage>>,
     on_action: impl Fn(MusicAction, &mut Window, &mut App) + 'static + Clone,
 ) -> AnyElement {
-    let (src_badge, btn_lbl, badge_hex) = classify_input_badge(query_text);
+    let (src_badge, btn_lbl, badge_hex) =
+        classify_input_badge_for_provider(query_text, player.search_provider);
     let badge_col = track_accent_ink(badge_hex);
     let input_for_go = search_input.clone();
 
@@ -943,6 +969,53 @@ fn render_browser_panel(
     let act_cookies = on_action.clone();
 
     let tab_bar = render_tab_bar(player, on_action.clone());
+
+    let provider_strip = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(theme::s(4.0))
+        .children(SearchProvider::ALL.iter().map(|&prov| {
+            let active = player.search_provider == prov;
+            let p_col = track_accent_ink(prov.accent_hex());
+            let act_p = on_action.clone();
+            div()
+                .id(SharedString::from(format!("md-prov-{prov:?}")))
+                .px(theme::s(7.0))
+                .py(theme::s(2.0))
+                .rounded(theme::s(5.0))
+                .bg(if active {
+                    rgba_with_alpha(p_col, 0.18)
+                } else {
+                    theme::bg_canvas()
+                })
+                .border_1()
+                .border_color(if active {
+                    rgba_with_alpha(p_col, 0.45)
+                } else {
+                    theme::border_subtle()
+                })
+                .hover(|s| s.border_color(rgba_with_alpha(p_col, 0.55)))
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .font_family(theme::mono_font_family())
+                .text_size(theme::st(9.5))
+                .font_weight(if active {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    p_col
+                } else {
+                    theme::ink_muted()
+                })
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    cx.stop_propagation();
+                    act_p(MusicAction::SetSearchProvider(prov), w, cx);
+                })
+                .child(prov.label())
+        }));
 
     let search_bar = div()
         .w_full()
@@ -1046,8 +1119,9 @@ fn render_browser_panel(
                     ),
             )
             .child(search_bar)
+            .child(provider_strip)
         } else {
-            base.child(search_bar).child(tab_bar)
+            base.child(search_bar).child(provider_strip).child(tab_bar)
         }
     };
 
@@ -1076,7 +1150,7 @@ fn render_browser_panel(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .child("Search: YT Music · URL: YT / Spotify / SC"),
+                .child("All · SC · YTM · Deezer · Audius · Spotify URL"),
         )
         .child(
             div()
@@ -1197,9 +1271,9 @@ fn render_tab_bar(
         (
             DeckTab::Search,
             if player.search_results.is_empty() {
-                "YT Music".into()
+                "Search".into()
             } else {
-                format!("YT Music ({})", player.search_results.len())
+                format!("Results ({})", player.search_results.len())
             },
         ),
         (DeckTab::Queue, format!("Queue ({})", player.queue.len())),
@@ -1288,13 +1362,13 @@ fn render_active_tab_list(
                             .text_size(theme::st(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::ink_primary())
-                            .child("Search YouTube Music Songs (or paste any URL)"),
+                            .child("Search SoundCloud, YT Music, Deezer, Audius & Apple"),
                     )
                     .child(
                         div()
                             .text_size(theme::st(11.0))
                             .text_color(theme::ink_muted())
-                            .child("Free-text search returns official YT Music songs only (~300ms, 1:1 album covers). Regular YouTube videos play by pasted URL."),
+                            .child("All mode queries 4 platforms in parallel (~350ms, zero yt-dlp) with automatic SoundCloud playback failover. Paste Spotify / Deezer / SC / YT / Radio URLs anytime."),
                     )
                     .child(
                         div()
@@ -1736,10 +1810,31 @@ fn render_track_row(
                     div()
                         .w_full()
                         .min_w_0()
-                        .truncate()
-                        .text_size(theme::st(10.5))
-                        .text_color(theme::ink_muted())
-                        .child(SharedString::from(tr.artist.clone())),
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(5.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(theme::s(4.0))
+                                .py(px(0.5))
+                                .rounded(theme::s(3.5))
+                                .bg(rgba_with_alpha(tr_accent, 0.16))
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(8.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(tr_accent)
+                                .child(tr.source.short_badge()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::st(10.5))
+                                .text_color(theme::ink_muted())
+                                .child(SharedString::from(tr.artist.clone())),
+                        ),
                 ),
         )
         .child(

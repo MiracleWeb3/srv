@@ -1,6 +1,6 @@
 [package]
 name = "srv-desktop"
-version = "0.9.31"
+version = "0.9.32"
 edition = "2021"
 description = "Native GPUI desktop workspace for SRV"
 
@@ -26,6 +26,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 sha2 = "0.10"
 hex = "0.4"
 rodio = { version = "0.20.1", default-features = false, features = ["symphonia-all"] }
+symphonia = { version = "0.5.4", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "vorbis", "wav", "pcm", "adpcm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

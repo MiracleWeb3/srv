@@ -331,24 +331,31 @@ fn try_extract_pcm_wav_waveform(path: &Path, bars: usize) -> Option<(Vec<u8>, Op
 
 /// Fast O(bars) waveform peak & duration extractor:
 /// - Tier 1 (PCM WAV): raw RIFF seek-sampled probe (>500x faster than full decode)
-/// - Tier 2 (Seekable M4A/FLAC/Vorbis/MP3): O(bars) `rodio::Decoder::try_seek` probe
+/// - Tier 2 (Seekable M4A/fMP4/FLAC/Vorbis/MP3): O(bars) `SymphoniaAudioSource::try_seek` probe
 /// - Tier 3 (Unseekable fallback): linear peak scan capped at 20 min.
+#[allow(dead_code)]
 pub fn extract_waveform_and_duration(path: &Path, bars: usize) -> Option<(Vec<u8>, Option<u32>)> {
-    use std::fs::File;
-    use std::io::BufReader;
+    extract_waveform_and_duration_with_hint(path, bars, None)
+}
 
+pub fn extract_waveform_and_duration_with_hint(
+    path: &Path,
+    bars: usize,
+    hint_dur_secs: Option<u32>,
+) -> Option<(Vec<u8>, Option<u32>)> {
     let bars = bars.clamp(8, 128);
     if let Some(fast_wav) = try_extract_pcm_wav_waveform(path, bars) {
         return Some(fast_wav);
     }
 
-    let file = File::open(path).ok()?;
-    let mut dec = rodio::Decoder::new(BufReader::new(file)).ok()?;
+    let mut dec = super::decoder::SymphoniaAudioSource::from_file(path).ok()?;
     let ch = dec.channels().max(1) as usize;
     let sr = dec.sample_rate().max(8_000) as usize;
-    let known_dur = dec.total_duration();
+    let known_dur = dec
+        .total_duration()
+        .or_else(|| hint_dur_secs.filter(|&d| d >= 2).map(|d| Duration::from_secs(d as u64)));
 
-    // O(bars) seek-sampled fast path whenever container reports duration >= 2s and supports try_seek.
+    // O(bars) seek-sampled fast path whenever container or metadata reports duration >= 2s.
     if let Some(dur) = known_dur {
         let total_ms = dur.as_millis() as u64;
         if total_ms >= 2_000 {
@@ -365,7 +372,7 @@ pub fn extract_waveform_and_duration(path: &Path, bars: usize) -> Option<(Vec<u8
                 let mut read = 0usize;
                 while read < probe_samples {
                     let Some(s) = dec.next() else { break };
-                    let a = (s as f32 / i16::MAX as f32).abs();
+                    let a = s.abs();
                     if a > peak {
                         peak = a;
                     }
@@ -377,38 +384,39 @@ pub fn extract_waveform_and_duration(path: &Path, bars: usize) -> Option<(Vec<u8
                 return Some((normalize_waveform_bars(&raw), Some(dur.as_secs() as u32)));
             }
             // Seek failed mid-way: reopen cleanly for linear fallback.
-            let file2 = File::open(path).ok()?;
-            dec = rodio::Decoder::new(BufReader::new(file2)).ok()?;
+            dec = super::decoder::SymphoniaAudioSource::from_file(path).ok()?;
         }
     }
 
-    extract_waveform_linear_from_decoder(dec, ch, sr, known_dur.map(|d| d.as_secs() as u32), bars)
+    extract_waveform_linear_from_f32_source(
+        dec,
+        ch,
+        sr,
+        known_dur.map(|d| d.as_secs() as u32),
+        bars,
+    )
 }
 
 /// Linear full-decode fallback (also exported for baseline comparison in 100x proof tests).
 #[allow(dead_code)]
 pub fn extract_waveform_linear_naive(path: &Path, bars: usize) -> Option<(Vec<u8>, Option<u32>)> {
-    use std::fs::File;
-    use std::io::BufReader;
-
     let bars = bars.clamp(8, 128);
-    let file = File::open(path).ok()?;
-    let dec = rodio::Decoder::new(BufReader::new(file)).ok()?;
+    let dec = super::decoder::SymphoniaAudioSource::from_file(path).ok()?;
     let ch = dec.channels().max(1) as usize;
     let sr = dec.sample_rate().max(8_000) as usize;
     let known_dur = dec.total_duration().map(|d| d.as_secs() as u32);
-    extract_waveform_linear_from_decoder(dec, ch, sr, known_dur, bars)
+    extract_waveform_linear_from_f32_source(dec, ch, sr, known_dur, bars)
 }
 
-fn extract_waveform_linear_from_decoder<R>(
-    dec: rodio::Decoder<R>,
+fn extract_waveform_linear_from_f32_source<S>(
+    dec: S,
     ch: usize,
     sr: usize,
     known_dur: Option<u32>,
     bars: usize,
 ) -> Option<(Vec<u8>, Option<u32>)>
 where
-    R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+    S: Iterator<Item = f32>,
 {
     let bucket_samples = (sr * ch / 4).max(1);
     let mut buckets: Vec<f32> = Vec::with_capacity(1024);
@@ -417,7 +425,7 @@ where
     let mut total_samples = 0u64;
     let max_samples = (sr as u64) * (ch as u64) * 1200;
 
-    for s in dec.convert_samples::<f32>() {
+    for s in dec {
         let a = s.abs();
         if a > cur_peak {
             cur_peak = a;
