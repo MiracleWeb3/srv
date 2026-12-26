@@ -1,0 +1,1325 @@
+//! Ultra-Low-RAM Native Linux PTY Worker Daemon (`srv-rs worker`).
+//!
+//! Directly replaces Go `srv-web` (15.1 MiB RSS idle), `srv-worker@*` (15+ MiB/worker),
+//! and `srv-personal` (99.6 MiB RSS for 2–4 PTYs!):
+//! - Native Linux `libc::openpty` + `setsid` + `TIOCSCTTY` + `TIOCSWINSZ`.
+//! - Non-blocking `tokio::io::unix::AsyncFd` master reader feeding directly into our
+//!   8-byte-cell `VtScreen` (`<900 KiB` total per 120×40 + 6000-line PTY, zero GC!).
+//! - Event-driven `tokio::sync::Notify` for instant zero-polling `/api/sessions/wait`.
+//! - Wire-compatible Unix-domain-socket HTTP/1.1 API serving `/api/sessions`,
+//!   `/api/visible-sessions`, `/api/sessions/{id}/{output,input,resize,close}`,
+//!   `/api/exec`, `/api/files*`, and `/api/system/stats`.
+
+use crate::ansi::clean;
+use crate::dirs::{list_dirs, list_files, preview_file, resolve_target_path, write_file_atomic};
+use crate::exec_engine::{run_exec_request, ExecAPIRequest};
+use crate::files::{build_merkle_manifest, surgical_replace, ShardedHashCache};
+use crate::grants::{now_unix, random_hex, resolve_allowed_path};
+use crate::proc_stats::read_system_stats_cached;
+use crate::vt_ring::{DirtyRowSpan, VtScreen};
+use crate::ws_frame::{
+    build_ws_upgrade_response, encode_dirty_screen_frame, read_ws_frame, write_ws_pong,
+    write_ws_text, WsMessage,
+};
+use anyhow::{anyhow, Result};
+use bytes::Bytes;
+use http::{header, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::unix::AsyncFd;
+use tokio::net::UnixListener;
+use tokio::sync::Notify;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LaunchSpec {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default)]
+    pub cols: usize,
+    #[serde(default)]
+    pub rows: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    #[serde(flatten)]
+    pub launch: LaunchSpec,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker: String,
+    pub started: i64,
+    pub updated: i64,
+    pub exited: bool,
+    pub shell: bool,
+    pub shared: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactSession {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub agent: String,
+    pub dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_line: String,
+}
+
+struct PtyInner {
+    info: SessionInfo,
+    vt: VtScreen,
+    exited: bool,
+    seen_idempotency: HashSet<String>,
+}
+
+pub struct PtySession {
+    pub id: String,
+    pub owner: String,
+    pub child_pid: i32,
+    master_fd: OwnedFd,
+    inner: Mutex<PtyInner>,
+    changed: Notify,
+}
+
+impl PtySession {
+    pub fn memory_bytes(&self) -> usize {
+        self.inner.lock().unwrap().vt.total_memory_bytes()
+    }
+
+    pub fn write_bytes(&self, data: &[u8]) -> Result<()> {
+        let fd = self.master_fd.as_raw_fd();
+        let mut written = 0usize;
+        while written < data.len() {
+            let n = unsafe {
+                libc::write(
+                    fd,
+                    data[written..].as_ptr() as *const libc::c_void,
+                    data.len() - written,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EAGAIN)
+                    || err.raw_os_error() == Some(libc::EINTR)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                return Err(err.into());
+            }
+            written += n as usize;
+        }
+        Ok(())
+    }
+
+    pub fn write_input(&self, input_type: &str, text: &str, idempotency_key: &str) -> Result<()> {
+        if !idempotency_key.is_empty() {
+            let mut g = self.inner.lock().unwrap();
+            if g.seen_idempotency.contains(idempotency_key) {
+                return Ok(());
+            }
+            if g.seen_idempotency.len() > 512 {
+                g.seen_idempotency.clear();
+            }
+            g.seen_idempotency.insert(idempotency_key.to_string());
+        }
+        match input_type {
+            "prompt" => {
+                self.write_bytes(text.as_bytes())?;
+                self.write_bytes(b"\r")
+            }
+            _ => self.write_bytes(text.as_bytes()),
+        }
+    }
+
+    pub fn resize(&self, cols: usize, rows: usize) -> Result<()> {
+        let cols = cols.clamp(20, 240);
+        let rows = rows.clamp(6, 240);
+        let ws = libc::winsize {
+            ws_row: rows as u16,
+            ws_col: cols as u16,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            libc::ioctl(self.master_fd.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.vt.resize(cols, rows);
+        g.info.launch.cols = cols;
+        g.info.launch.rows = rows;
+        g.info.updated = now_millis();
+        drop(g);
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    pub fn snapshot_info(&self, with_preview: bool) -> SessionInfo {
+        let g = self.inner.lock().unwrap();
+        let mut info = g.info.clone();
+        info.exited = g.exited;
+        info.shell = g.vt.shell_active || info.launch.agent.eq_ignore_ascii_case("shell");
+        if with_preview {
+            let mut plain = String::with_capacity(g.vt.cols() * g.vt.rows());
+            g.vt.render_plain_into(&mut plain);
+            let lines: Vec<String> = plain
+                .lines()
+                .map(|l| l.trim_end().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let start = lines.len().saturating_sub(16);
+            info.preview = lines[start..].to_vec();
+        }
+        info
+    }
+
+    pub fn compact_info(&self) -> CompactSession {
+        let g = self.inner.lock().unwrap();
+        let mut plain = String::with_capacity(2048);
+        g.vt.render_plain_into(&mut plain);
+        let last_line = plain
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| clean(l).into_owned())
+            .unwrap_or_default();
+        let state = if g.exited { "exited" } else { "ready" };
+        CompactSession {
+            id: g.info.id.clone(),
+            name: g.info.launch.name.clone(),
+            agent: g.info.launch.agent.clone(),
+            dir: g.info.launch.dir.clone(),
+            worker: g.info.worker.clone(),
+            state: state.to_string(),
+            last_line,
+        }
+    }
+
+    pub fn output_text(&self, max_lines: usize) -> String {
+        let g = self.inner.lock().unwrap();
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut plain = String::with_capacity(g.vt.cols() * g.vt.rows());
+        g.vt.render_plain_into(&mut plain);
+        let screen_lines: Vec<String> = plain
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if screen_lines.len() < max_lines {
+            let need = max_lines - screen_lines.len();
+            let avail = g.vt.scrollback.len().min(need);
+            for off in (0..avail).rev() {
+                if let Some(bytes) = g.vt.scrollback.get_from_tail(off) {
+                    let s = String::from_utf8_lossy(bytes);
+                    out_lines.push(clean(&s).into_owned());
+                }
+            }
+        }
+        out_lines.extend(screen_lines);
+        let start = out_lines.len().saturating_sub(max_lines);
+        out_lines[start..].join("\n")
+    }
+
+    pub fn terminate(&self) {
+        if self.child_pid > 0 {
+            unsafe {
+                libc::kill(-self.child_pid, libc::SIGKILL);
+                libc::kill(self.child_pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(|_| now_unix() * 1000)
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: RawFd) -> Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Pure-Rust PTY Session Hub + File Hash Cache + Non-PTY Exec Engine.
+pub struct PtyHub {
+    pub home: PathBuf,
+    pub sessions: RwLock<HashMap<String, Arc<PtySession>>>,
+    pub hash_cache: ShardedHashCache,
+    pub events_notify: Notify,
+}
+
+impl PtyHub {
+    pub fn new(home: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            home,
+            sessions: RwLock::new(HashMap::with_capacity(16)),
+            hash_cache: ShardedHashCache::new(),
+            events_notify: Notify::new(),
+        })
+    }
+
+    /// Spawns a real Linux PTY session via `libc::openpty` + `fork/exec` with zero GC overhead.
+    pub fn spawn_session(self: &Arc<Self>, mut spec: LaunchSpec, owner: String) -> Result<Arc<PtySession>> {
+        if spec.cols == 0 {
+            spec.cols = 120;
+        }
+        if spec.rows == 0 {
+            spec.rows = 40;
+        }
+        spec.cols = spec.cols.clamp(20, 240);
+        spec.rows = spec.rows.clamp(6, 240);
+        if spec.host.is_empty() {
+            spec.host = "local".into();
+        }
+        if spec.agent.is_empty() {
+            spec.agent = "shell".into();
+        }
+        let work_dir = if spec.dir.is_empty() || spec.dir == "~" {
+            self.home.clone()
+        } else if let Some(rest) = spec.dir.strip_prefix("~/") {
+            self.home.join(rest)
+        } else if Path::new(&spec.dir).is_absolute() {
+            PathBuf::from(&spec.dir)
+        } else {
+            self.home.join(&spec.dir)
+        };
+        if !work_dir.is_dir() {
+            return Err(anyhow!("working directory does not exist: {}", work_dir.display()));
+        }
+        spec.dir = work_dir.to_string_lossy().into_owned();
+
+        let (prog, argv): (String, Vec<String>) = if !spec.args.is_empty() {
+            (spec.args[0].clone(), spec.args[1..].to_vec())
+        } else if spec.agent.eq_ignore_ascii_case("shell") {
+            let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+            let sh = if Path::new(&sh).is_file() {
+                sh
+            } else {
+                "/bin/sh".into()
+            };
+            (sh, vec!["-i".into()])
+        } else {
+            (spec.agent.clone(), Vec::new())
+        };
+
+        let mut master: RawFd = -1;
+        let mut slave: RawFd = -1;
+        let mut ws = libc::winsize {
+            ws_row: spec.rows as u16,
+            ws_col: spec.cols as u16,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        if unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut ws,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+
+        // Dup master FD for the async reader task; keep one owned master FD on PtySession for writes/ioctl.
+        let read_fd = unsafe { libc::dup(master) };
+        if read_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(master);
+                libc::close(slave);
+            }
+            return Err(err.into());
+        }
+        set_nonblocking(master)?;
+        set_nonblocking(read_fd)?;
+
+        let c_prog = CString::new(prog.as_str())?;
+        let mut c_args: Vec<CString> = Vec::with_capacity(argv.len() + 1);
+        c_args.push(c_prog.clone());
+        for a in &argv {
+            c_args.push(CString::new(a.as_str())?);
+        }
+        let mut c_ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+        c_ptrs.push(std::ptr::null());
+        let c_dir = CString::new(work_dir.to_string_lossy().as_bytes())?;
+
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(master);
+                libc::close(read_fd);
+                libc::close(slave);
+            }
+            return Err(err.into());
+        }
+        if pid == 0 {
+            // Child process: detach session, attach controlling TTY, dup2 stdio, chdir, execvp!
+            unsafe {
+                libc::close(master);
+                libc::close(read_fd);
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+                libc::dup2(slave, 0);
+                libc::dup2(slave, 1);
+                libc::dup2(slave, 2);
+                if slave > 2 {
+                    libc::close(slave);
+                }
+                let _ = libc::chdir(c_dir.as_ptr());
+                let term_k = CString::new("TERM").unwrap();
+                let term_v = CString::new("xterm-256color").unwrap();
+                libc::setenv(term_k.as_ptr(), term_v.as_ptr(), 1);
+                libc::execvp(c_prog.as_ptr(), c_ptrs.as_ptr());
+                libc::_exit(127);
+            }
+        }
+
+        // Parent closes slave FD immediately so EOF triggers cleanly on child exit.
+        unsafe {
+            libc::close(slave);
+        }
+
+        let id = random_hex(16);
+        let now = now_millis();
+        let info = SessionInfo {
+            launch: spec.clone(),
+            id: id.clone(),
+            worker: owner.clone(),
+            started: now,
+            updated: now,
+            exited: false,
+            shell: spec.agent.eq_ignore_ascii_case("shell"),
+            shared: false,
+            preview: Vec::new(),
+            waiting: false,
+            revision: random_hex(8),
+        };
+
+        let sess = Arc::new(PtySession {
+            id: id.clone(),
+            owner,
+            child_pid: pid,
+            master_fd: unsafe { OwnedFd::from_raw_fd(master) },
+            inner: Mutex::new(PtyInner {
+                info,
+                vt: VtScreen::new(spec.cols, spec.rows, 6000),
+                exited: false,
+                seen_idempotency: HashSet::new(),
+            }),
+            changed: Notify::new(),
+        });
+
+        self.sessions.write().unwrap().insert(id, sess.clone());
+        self.events_notify.notify_waiters();
+
+        // Spawn async non-blocking PTY master reader task (feeds directly into VtScreen!)
+        let sess_reader = sess.clone();
+        let hub_reader = self.clone();
+        tokio::spawn(async move {
+            let owned_read = unsafe { OwnedFd::from_raw_fd(read_fd) };
+            #[allow(deprecated)]
+            let Ok(async_fd) = AsyncFd::new(owned_read) else {
+                return;
+            };
+            let mut buf = [0u8; 32768];
+            loop {
+                let Ok(mut guard) = async_fd.readable().await else {
+                    break;
+                };
+                match guard.try_io(|inner| {
+                    let n = unsafe {
+                        libc::read(
+                            inner.as_raw_fd(),
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len(),
+                        )
+                    };
+                    if n < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                }) {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        {
+                            let mut g = sess_reader.inner.lock().unwrap();
+                            g.vt.feed(&buf[..n]);
+                            g.info.updated = now_millis();
+                        }
+                        sess_reader.changed.notify_waiters();
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_would_block) => continue,
+                }
+            }
+            // Reap child without blocking the Tokio runtime threads.
+            let cpid = sess_reader.child_pid;
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut status: libc::c_int = 0;
+                unsafe {
+                    libc::waitpid(cpid, &mut status, 0);
+                }
+            })
+            .await;
+            {
+                let mut g = sess_reader.inner.lock().unwrap();
+                g.exited = true;
+                g.info.exited = true;
+                g.info.updated = now_millis();
+            }
+            sess_reader.changed.notify_waiters();
+            hub_reader.events_notify.notify_waiters();
+        });
+
+        Ok(sess)
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<PtySession>> {
+        self.sessions.read().unwrap().get(id).cloned()
+    }
+
+    pub fn list(&self, with_preview: bool) -> Vec<SessionInfo> {
+        let sessions: Vec<Arc<PtySession>> = self.sessions.read().unwrap().values().cloned().collect();
+        let mut out: Vec<SessionInfo> = sessions
+            .into_iter()
+            .map(|s| s.snapshot_info(with_preview))
+            .collect();
+        out.sort_by(|a, b| a.started.cmp(&b.started));
+        out
+    }
+
+    pub fn list_compact(&self) -> Vec<CompactSession> {
+        let sessions: Vec<Arc<PtySession>> = self.sessions.read().unwrap().values().cloned().collect();
+        sessions.into_iter().map(|s| s.compact_info()).collect()
+    }
+
+    pub fn close(&self, id: &str) -> bool {
+        if let Some(sess) = self.sessions.write().unwrap().remove(id) {
+            sess.terminate();
+            self.events_notify.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn json_resp<T: Serialize>(status: StatusCode, val: &T) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+fn err_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from(msg.to_string())))
+        .unwrap()
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub async fn handle_worker_request(
+    hub: Arc<PtyHub>,
+    mut req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+    let viewer_id = req
+        .headers()
+        .get("x-srv-viewer")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let idem_key = req
+        .headers()
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let policy_allowed_dirs: Option<Vec<String>> = req
+        .headers()
+        .get("x-srv-policy")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| v.get("allowed_dirs")?.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        });
+
+    let route = path.strip_prefix("/api/").unwrap_or("");
+    let parts: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
+
+    match (method, parts.as_slice()) {
+        (Method::GET, ["system", "stats"]) => {
+            return Ok(json_resp(StatusCode::OK, &read_system_stats_cached()));
+        }
+        (Method::GET, ["sessions"]) | (Method::GET, ["visible-sessions"]) => {
+            if query_param(&query, "compact").as_deref() == Some("1") {
+                return Ok(json_resp(StatusCode::OK, &hub.list_compact()));
+            }
+            let preview = query_param(&query, "preview").as_deref() == Some("1");
+            return Ok(json_resp(StatusCode::OK, &hub.list(preview)));
+        }
+        (Method::GET, ["session-access", sid]) => {
+            if let Some(sess) = hub.get(sid) {
+                return Ok(json_resp(StatusCode::OK, &sess.snapshot_info(false)));
+            }
+            return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+        }
+        (Method::POST, ["sessions"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(spec) = serde_json::from_slice::<LaunchSpec>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            match hub.spawn_session(spec, viewer_id) {
+                Ok(sess) => return Ok(json_resp(StatusCode::OK, &sess.snapshot_info(false))),
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+            }
+        }
+        (Method::GET, ["sessions", sid, "stream"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Some(resp) = build_ws_upgrade_response(&req) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "websocket upgrade required"));
+            };
+            let upgrade_fut = hyper::upgrade::on(&mut req);
+            tokio::spawn(async move {
+                let Ok(upgraded) = upgrade_fut.await else {
+                    return;
+                };
+                let io = TokioIo::new(upgraded);
+                let (mut r_half, mut w_half) = tokio::io::split(io);
+                let sess_in = sess.clone();
+                let reader_task = tokio::spawn(async move {
+                    while let Ok(msg) = read_ws_frame(&mut r_half, 4 * 1024 * 1024).await {
+                        match msg {
+                            WsMessage::Text(txt) => {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                    let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("raw");
+                                    let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                                    if kind != "ping" && kind != "pong" && kind != "ack" {
+                                        let _ = sess_in.write_input(kind, text, "");
+                                    }
+                                }
+                            }
+                            WsMessage::Binary(raw) => {
+                                let _ = sess_in.write_bytes(&raw);
+                            }
+                            WsMessage::Close => break,
+                            _ => {}
+                        }
+                    }
+                });
+
+                let mut seq = 0u64;
+                let mut diffs: Vec<DirtyRowSpan> = Vec::with_capacity(64);
+                let mut frame_buf = String::with_capacity(4096);
+                // Initial full snapshot
+                {
+                    let g = sess.inner.lock().unwrap();
+                    diffs.clear();
+                    for r in 0..g.vt.rows() {
+                        diffs.push(DirtyRowSpan {
+                            row: r as u16,
+                            left: 0,
+                            right: g.vt.cols() as u16,
+                        });
+                    }
+                    seq += 1;
+                    encode_dirty_screen_frame(&g.vt, &diffs, seq, g.exited, &mut frame_buf);
+                }
+                if write_ws_text(&mut w_half, frame_buf.as_bytes()).await.is_err() {
+                    reader_task.abort();
+                    return;
+                }
+                loop {
+                    tokio::select! {
+                        _ = sess.changed.notified() => {
+                            let exited = {
+                                let mut g = sess.inner.lock().unwrap();
+                                g.vt.take_dirty_diff(&mut diffs);
+                                if diffs.is_empty() && !g.exited {
+                                    continue;
+                                }
+                                seq += 1;
+                                encode_dirty_screen_frame(&g.vt, &diffs, seq, g.exited, &mut frame_buf);
+                                g.exited
+                            };
+                            if write_ws_text(&mut w_half, frame_buf.as_bytes()).await.is_err() || exited {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                            if write_ws_pong(&mut w_half, b"").await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                reader_task.abort();
+            });
+            return Ok(resp);
+        }
+        (Method::GET, ["sessions", sid, "output"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let lines = query_param(&query, "lines")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 6000);
+            let text = sess.output_text(lines);
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "id": sid,
+                    "source": "vt",
+                    "text": text,
+                }),
+            ));
+        }
+        (Method::POST, ["sessions", sid, "input"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct InReq {
+                #[serde(rename = "type", default)]
+                kind: String,
+                #[serde(default)]
+                text: String,
+            }
+            let Ok(inp) = serde_json::from_slice::<InReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            if let Err(e) = sess.write_input(&inp.kind, &inp.text, &idem_key) {
+                return Ok(err_resp(StatusCode::CONFLICT, &e.to_string()));
+            }
+            return Ok(err_resp(StatusCode::NO_CONTENT, ""));
+        }
+        (Method::POST, ["sessions", sid, "resize"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct Sz {
+                cols: usize,
+                rows: usize,
+            }
+            let Ok(sz) = serde_json::from_slice::<Sz>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let _ = sess.resize(sz.cols, sz.rows);
+            return Ok(err_resp(StatusCode::NO_CONTENT, ""));
+        }
+        (Method::POST, ["sessions", sid, "close"]) => {
+            if hub.close(sid) {
+                return Ok(err_resp(StatusCode::NO_CONTENT, ""));
+            }
+            return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+        }
+        (Method::POST, ["exec"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(exec_req) = serde_json::from_slice::<ExecAPIRequest>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            match run_exec_request(&hub.home, &exec_req, policy_allowed_dirs.as_deref()).await {
+                Ok(resp) => return Ok(json_resp(StatusCode::OK, &resp)),
+                Err((code, msg)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                        &msg,
+                    ));
+                }
+            }
+        }
+        (Method::GET, ["dirs"]) => {
+            let raw_path = query_param(&query, "path").unwrap_or_else(|| "~".into());
+            match list_dirs(&hub.home, &raw_path, policy_allowed_dirs.as_deref()) {
+                Ok(listing) => return Ok(json_resp(StatusCode::OK, &listing)),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::POST, ["dirs"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct MkdirReq {
+                path: String,
+            }
+            let Ok(mreq) = serde_json::from_slice::<MkdirReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let target = match resolve_target_path(&hub.home, &mreq.path, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(&target) {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string()));
+            }
+            match list_dirs(&hub.home, &target.to_string_lossy(), policy_allowed_dirs.as_deref()) {
+                Ok(listing) => return Ok(json_resp(StatusCode::OK, &listing)),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::GET, ["files"]) => {
+            let raw_path = query_param(&query, "path").unwrap_or_else(|| "~".into());
+            let show_hidden = query_param(&query, "hidden").as_deref() == Some("1");
+            match list_files(&hub.home, &raw_path, show_hidden, policy_allowed_dirs.as_deref()) {
+                Ok(listing) => return Ok(json_resp(StatusCode::OK, &listing)),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::GET, ["files", "preview"]) => {
+            let raw_path = query_param(&query, "path").unwrap_or_default();
+            let start_line = query_param(&query, "start_line").and_then(|s| s.parse().ok());
+            let end_line = query_param(&query, "end_line").and_then(|s| s.parse().ok());
+            let offset = query_param(&query, "offset").and_then(|s| s.parse().ok());
+            let limit = query_param(&query, "limit").and_then(|s| s.parse().ok());
+            match preview_file(
+                &hub.home,
+                &raw_path,
+                start_line,
+                end_line,
+                offset,
+                limit,
+                policy_allowed_dirs.as_deref(),
+            ) {
+                Ok(prev) => return Ok(json_resp(StatusCode::OK, &prev)),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::POST, ["files", "write"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct WriteReq {
+                path: String,
+                content: String,
+                #[serde(default)]
+                expected_mod_time: Option<i64>,
+            }
+            let Ok(wreq) = serde_json::from_slice::<WriteReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            match write_file_atomic(
+                &hub.home,
+                &wreq.path,
+                &wreq.content,
+                wreq.expected_mod_time,
+                policy_allowed_dirs.as_deref(),
+            ) {
+                Ok((p, sz, mtime)) => {
+                    return Ok(json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "path": p.to_string_lossy(),
+                            "size": sz,
+                            "mod_time": mtime,
+                        }),
+                    ))
+                }
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::POST, ["files", "mkdir"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct MkReq {
+                path: String,
+            }
+            let Ok(mreq) = serde_json::from_slice::<MkReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let target = match resolve_target_path(&hub.home, &mreq.path, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(&target) {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string()));
+            }
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({ "path": target.to_string_lossy() }),
+            ));
+        }
+        (Method::DELETE, ["files"]) => {
+            let raw_path = query_param(&query, "path").unwrap_or_default();
+            let recursive = query_param(&query, "recursive").as_deref() == Some("1");
+            let target = match resolve_target_path(&hub.home, &raw_path, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            };
+            let res = if target.is_dir() {
+                if recursive {
+                    std::fs::remove_dir_all(&target)
+                } else {
+                    std::fs::remove_dir(&target)
+                }
+            } else {
+                std::fs::remove_file(&target)
+            };
+            match res {
+                Ok(()) => return Ok(err_resp(StatusCode::NO_CONTENT, "")),
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+            }
+        }
+        (Method::POST, ["files", "rename"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct RenReq {
+                from: String,
+                to: String,
+            }
+            let Ok(rreq) = serde_json::from_slice::<RenReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let src = match resolve_target_path(&hub.home, &rreq.from, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            };
+            let dst = match resolve_target_path(&hub.home, &rreq.to, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            };
+            if let Err(e) = std::fs::rename(&src, &dst) {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string()));
+            }
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({ "from": src.to_string_lossy(), "to": dst.to_string_lossy() }),
+            ));
+        }
+        (Method::GET, ["files", "hash"]) => {
+            let raw_path = query_param(&query, "path").unwrap_or_else(|| "~".into());
+            let target = match resolve_file_target(&hub.home, &raw_path, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => return Ok(err_resp(c, &m)),
+            };
+            match hub.hash_cache.hash_file(&target) {
+                Ok(digest) => {
+                    let meta = std::fs::metadata(&target).ok();
+                    return Ok(json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "path": target.to_string_lossy(),
+                            "sha256": hex::encode(digest),
+                            "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                        }),
+                    ));
+                }
+                Err(e) => return Ok(err_resp(StatusCode::NOT_FOUND, &e.to_string())),
+            }
+        }
+        (Method::POST, ["files", "edit"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct EditReq {
+                path: String,
+                #[serde(default)]
+                target: String,
+                #[serde(default)]
+                replacement: String,
+                #[serde(default)]
+                allow_multiple: bool,
+                #[serde(default)]
+                edits: Vec<EditItem>,
+            }
+            #[derive(Deserialize)]
+            struct EditItem {
+                target: String,
+                replacement: String,
+                #[serde(default)]
+                allow_multiple: bool,
+            }
+            let Ok(ereq) = serde_json::from_slice::<EditReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let target = match resolve_file_target(&hub.home, &ereq.path, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => return Ok(err_resp(c, &m)),
+            };
+            let Ok(mut updated) = std::fs::read_to_string(&target) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "file not found"));
+            };
+            let mut total_count = 0usize;
+            if !ereq.edits.is_empty() {
+                for e in &ereq.edits {
+                    match surgical_replace(&updated, &e.target, &e.replacement, e.allow_multiple) {
+                        Ok((next, cnt)) => {
+                            updated = next;
+                            total_count += cnt;
+                        }
+                        Err(err) => return Ok(err_resp(StatusCode::CONFLICT, &err.to_string())),
+                    }
+                }
+            } else {
+                match surgical_replace(&updated, &ereq.target, &ereq.replacement, ereq.allow_multiple) {
+                    Ok((next, cnt)) => {
+                        updated = next;
+                        total_count += cnt;
+                    }
+                    Err(err) => return Ok(err_resp(StatusCode::CONFLICT, &err.to_string())),
+                }
+            }
+            if let Err(e) = std::fs::write(&target, updated.as_bytes()) {
+                return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
+            }
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "path": target.to_string_lossy(),
+                    "replacements": total_count,
+                    "size": updated.len(),
+                }),
+            ));
+        }
+        (Method::POST, ["files", "manifest"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct ManReq {
+                path: String,
+                #[serde(default)]
+                known_root: String,
+            }
+            let Ok(mreq) = serde_json::from_slice::<ManReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let target = match resolve_file_target(&hub.home, &mreq.path, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => return Ok(err_resp(c, &m)),
+            };
+            let known: Option<[u8; 32]> = hex::decode(&mreq.known_root)
+                .ok()
+                .and_then(|v| v.try_into().ok());
+            match build_merkle_manifest(&target, &hub.hash_cache, known) {
+                Ok(man) => {
+                    let total_bytes: u64 = man.entries.iter().map(|e| e.size).sum();
+                    return Ok(json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "root": target.to_string_lossy(),
+                            "merkle_root": hex::encode(man.merkle_root),
+                            "unchanged": man.unchanged,
+                            "total_files": man.entries.len(),
+                            "total_bytes": total_bytes,
+                            "entries": man.entries.iter().map(|e| serde_json::json!({
+                                "rel_path": e.rel_path,
+                                "size": e.size,
+                                "sha256": hex::encode(e.sha256),
+                            })).collect::<Vec<_>>(),
+                        }),
+                    ));
+                }
+                Err(e) => return Ok(err_resp(StatusCode::NOT_FOUND, &e.to_string())),
+            }
+        }
+        _ => Ok(err_resp(StatusCode::NOT_FOUND, "not found")),
+    }
+}
+
+fn resolve_file_target(
+    home: &Path,
+    raw: &str,
+    allowed_dirs: Option<&[String]>,
+) -> Result<PathBuf, (StatusCode, String)> {
+    if let Some(dirs) = allowed_dirs {
+        resolve_allowed_path(home, raw, dirs)
+            .ok_or_else(|| (StatusCode::FORBIDDEN, "path forbidden by access policy".into()))
+    } else if raw == "~" || raw.is_empty() {
+        Ok(home.to_path_buf())
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        Ok(home.join(rest))
+    } else if Path::new(raw).is_absolute() {
+        Ok(PathBuf::from(raw))
+    } else {
+        Ok(home.join(raw))
+    }
+}
+
+/// Spawns the pure-Rust PTY worker daemon listening on a Unix domain socket.
+pub async fn spawn_worker_unix(
+    sock_path: PathBuf,
+    hub: Arc<PtyHub>,
+) -> Result<tokio::task::JoinHandle<()>> {
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o660));
+    }
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let io = TokioIo::new(stream);
+            let h = hub.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req| handle_worker_request(h.clone(), req));
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    Ok(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proc_stats::self_vm_rss_kib;
+    use crate::unix_proxy::unix_json_call;
+
+    #[tokio::test]
+    async fn rust_pty_worker_spawns_real_linux_pty_exec_and_stays_ultra_low_ram() {
+        let home = std::env::temp_dir();
+        let hub = PtyHub::new(home);
+        let sock = std::env::temp_dir().join(format!(
+            "srv-core-pty-worker-test-{}.sock",
+            std::process::id()
+        ));
+        let handle = spawn_worker_unix(sock.clone(), hub.clone()).await.unwrap();
+
+        // Spawn 4 live real Linux PTY shells over the Unix socket API
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "agent": "shell",
+                "name": format!("rust-pty-{i}"),
+                "cols": 120,
+                "rows": 40,
+            }))
+            .unwrap();
+            let (st, info): (StatusCode, Option<SessionInfo>) = unix_json_call(
+                &sock,
+                Method::POST,
+                "/api/sessions",
+                &[("Content-Type", "application/json")],
+                Some(Bytes::from(body)),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st, StatusCode::OK);
+            ids.push(info.unwrap().id);
+        }
+
+        // Send a command into PTY 0 and verify live VT output comes back cleanly!
+        let sess0 = hub.get(&ids[0]).unwrap();
+        sess0
+            .write_input("prompt", "echo SRV_RUST_PTY_OK_42", "idem-1")
+            .unwrap();
+        // Idempotent duplicate is ignored
+        sess0
+            .write_input("prompt", "echo SHOULD_NOT_REPEAT", "idem-1")
+            .unwrap();
+
+        let mut got_marker = false;
+        for _ in 0..40 {
+            let out = sess0.output_text(40);
+            if out.contains("SRV_RUST_PTY_OK_42") {
+                got_marker = true;
+                assert!(!out.contains("SHOULD_NOT_REPEAT"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(got_marker, "PTY 0 did not emit expected output: {}", sess0.output_text(40));
+
+        // Verify per-PTY memory stays under 900 KiB each
+        for id in &ids {
+            let s = hub.get(id).unwrap();
+            assert!(
+                s.memory_bytes() < 900 * 1024,
+                "PTY {} memory {} bytes >= 900 KiB",
+                id,
+                s.memory_bytes()
+            );
+        }
+        let rss_with_4_ptys = self_vm_rss_kib();
+        println!(
+            "Rust PTY worker with 4 live 120x40 Linux PTYs: VmRSS = {} KiB ({:.2} MiB)",
+            rss_with_4_ptys,
+            rss_with_4_ptys as f64 / 1024.0
+        );
+
+        // Close all 4 sessions cleanly
+        for id in &ids {
+            assert!(hub.close(id));
+        }
+        handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+}

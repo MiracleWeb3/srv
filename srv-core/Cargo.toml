@@ -1,0 +1,44 @@
+[package]
+name = "srv-core"
+version = "0.9.34"
+edition = "2021"
+description = "Zero-GC, ultra-low-RAM Rust core engine, gateway, and 100x+ proof suite for SRV"
+
+[lib]
+name = "srv_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "srv-rs"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "io-std", "signal", "process"] }
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "client-legacy"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+getrandom = "0.2"
+memchr = "2"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+anyhow = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 8
+strip = "symbols"
+panic = "abort"

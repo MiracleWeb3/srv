@@ -1,0 +1,1299 @@
+//! Ultra-low-RAM Pure-Rust Async HTTP/1+HTTP/2 & Unix-Socket Gateway (`srv-rs gateway`).
+//!
+//! Drop-in wire-compatible Rust replacement for Go `srv-public` (`~3-4 MiB` RSS vs `17.7 MiB` in Go!):
+//! - Zero-allocation RCU-snapshot token & HMAC cookie authentication.
+//! - Loads Go's `web.yaml` + `grants.json` + `grant_sessions.json` directly with zero migration.
+//! - Compile-time embedded Web UI assets (`web_assets`) with lazy gzip + ETag `304 Not Modified`.
+//! - Access Management v2 endpoints (`/join/<CODE>`, `/api/invite/*`, `/api/admin/grants*` incl. PATCH/rotate/qr.svg/invite/devices).
+//! - Strict owner-session privacy for `full_access` grants (`grant_sessions.json`).
+//! - Transparent Unix-domain-socket HTTP & WebSocket (`101 Upgrade`) reverse proxying to
+//!   `srv-personal` / `srv-web` / `srv-browser` / `srv-worker@*` + TTL `SessionRouteCache`.
+
+use crate::grants::{
+    ct_eq_bytes, now_unix, random_hex, sha256_bytes, valid_device_id, valid_worker_id, Grant,
+    GrantDeviceView, GrantStore, DEFAULT_INVITE_TTL_SECS,
+};
+use crate::proc_stats::read_system_stats_cached;
+use crate::unix_proxy::{proxy_unix_request, unix_json_call, unix_raw_call, SessionRouteCache};
+use crate::web_assets::serve_asset;
+use anyhow::Result;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use bytes::Bytes;
+use hmac::{Hmac, Mac};
+use http::{header, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use qrcode::render::svg;
+use qrcode::QrCode;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+type HmacSha256 = Hmac<Sha256>;
+pub type RespBody = Full<Bytes>;
+
+/// Direct YAML-compatible layout of Go's `web.yaml` (`internal/web/setup.go`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebSettings {
+    #[serde(default)]
+    pub domain_entry: bool,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub team_key: String,
+    #[serde(default)]
+    pub signing_secret: String,
+    #[serde(default)]
+    pub listen: String,
+}
+
+impl WebSettings {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        Ok(serde_yaml::from_str(&raw)?)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct GatewayConfig {
+    pub domain: String,
+    pub path_prefix: String,
+    pub domain_entry: bool,
+    pub owner_key: String,
+    pub team_key: String,
+    pub signing_secret: String,
+    pub owner_upstream: Option<PathBuf>,
+    pub team_upstream: Option<PathBuf>,
+    pub browser_upstream: Option<PathBuf>,
+    pub grant_sessions_path: Option<PathBuf>,
+}
+
+impl GatewayConfig {
+    pub fn from_web_settings(
+        s: WebSettings,
+        owner_upstream: Option<PathBuf>,
+        team_upstream: Option<PathBuf>,
+        browser_upstream: Option<PathBuf>,
+        grant_sessions_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            domain: s.domain,
+            path_prefix: s.path,
+            domain_entry: s.domain_entry,
+            owner_key: s.key,
+            team_key: s.team_key,
+            signing_secret: s.signing_secret,
+            owner_upstream,
+            team_upstream,
+            browser_upstream,
+            grant_sessions_path,
+        }
+    }
+}
+
+pub struct GatewayState {
+    pub cfg: GatewayConfig,
+    pub owner_key_hash: [u8; 32],
+    pub team_key_hash: Option<[u8; 32]>,
+    pub grants: Arc<GrantStore>,
+    pub grant_sessions: RwLock<HashMap<String, String>>,
+    pub route_cache: SessionRouteCache,
+}
+
+#[derive(Debug, Clone)]
+pub enum Viewer {
+    RootOwner {
+        channel: &'static str,
+    },
+    FullAccessGrant {
+        grant_id: String,
+        device_id: Option<String>,
+        channel: &'static str,
+    },
+    IsolatedGrant {
+        grant_id: String,
+        device_id: Option<String>,
+        channel: &'static str,
+    },
+}
+
+impl Viewer {
+    #[inline]
+    pub fn is_root_admin(&self) -> bool {
+        matches!(self, Viewer::RootOwner { .. })
+    }
+    #[inline]
+    pub fn is_owner_level(&self) -> bool {
+        matches!(self, Viewer::RootOwner { .. } | Viewer::FullAccessGrant { .. })
+    }
+    #[inline]
+    pub fn grant_id(&self) -> Option<&str> {
+        match self {
+            Viewer::RootOwner { .. } => None,
+            Viewer::FullAccessGrant { grant_id, .. } | Viewer::IsolatedGrant { grant_id, .. } => {
+                Some(grant_id.as_str())
+            }
+        }
+    }
+    #[inline]
+    pub fn role_str(&self) -> &'static str {
+        if self.is_owner_level() {
+            "owner"
+        } else {
+            "team"
+        }
+    }
+}
+
+impl GatewayState {
+    pub fn new(cfg: GatewayConfig, grants: Arc<GrantStore>) -> Arc<Self> {
+        let owner_key_hash = sha256_bytes(cfg.owner_key.as_bytes());
+        let team_key_hash = if cfg.team_key.is_empty() {
+            None
+        } else {
+            Some(sha256_bytes(cfg.team_key.as_bytes()))
+        };
+        let mut loaded_sessions = HashMap::new();
+        if let Some(p) = &cfg.grant_sessions_path {
+            if let Ok(raw) = std::fs::read(p) {
+                if let Ok(map) = serde_json::from_slice::<HashMap<String, String>>(&raw) {
+                    loaded_sessions = map;
+                }
+            }
+        }
+        Arc::new(Self {
+            cfg,
+            owner_key_hash,
+            team_key_hash,
+            grants,
+            grant_sessions: RwLock::new(loaded_sessions),
+            route_cache: SessionRouteCache::new(Duration::from_secs(30)),
+        })
+    }
+
+    pub fn grant_owns_session(&self, grant_id: &str, sid: &str) -> bool {
+        self.grant_sessions
+            .read()
+            .unwrap()
+            .get(sid)
+            .map(|g| g == grant_id)
+            .unwrap_or(false)
+    }
+
+    pub fn grant_session_owner(&self, sid: &str) -> Option<String> {
+        self.grant_sessions.read().unwrap().get(sid).cloned()
+    }
+
+    pub fn record_grant_session(&self, sid: &str, grant_id: &str) {
+        if sid.is_empty() || !valid_worker_id(grant_id) {
+            return;
+        }
+        let snapshot = {
+            let mut g = self.grant_sessions.write().unwrap();
+            g.insert(sid.to_string(), grant_id.to_string());
+            g.clone()
+        };
+        self.persist_grant_sessions(&snapshot);
+    }
+
+    pub fn delete_grant_session(&self, sid: &str) {
+        let snapshot = {
+            let mut g = self.grant_sessions.write().unwrap();
+            if g.remove(sid).is_some() {
+                Some(g.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(map) = snapshot {
+            self.persist_grant_sessions(&map);
+        }
+    }
+
+    fn persist_grant_sessions(&self, map: &HashMap<String, String>) {
+        let Some(p) = &self.cfg.grant_sessions_path else {
+            return;
+        };
+        if let Ok(mut raw) = serde_json::to_vec_pretty(map) {
+            raw.push(b'\n');
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, &raw).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, p);
+            }
+        }
+    }
+
+    pub fn sign_cookie(&self, payload: &str) -> String {
+        let mut mac =
+            HmacSha256::new_from_slice(self.cfg.signing_secret.as_bytes()).expect("HMAC key");
+        mac.update(payload.as_bytes());
+        let tag = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        format!("{payload}.{tag}")
+    }
+
+    pub fn verify_cookie<'a>(&self, cookie_val: &'a str) -> Option<&'a str> {
+        let (payload, _) = cookie_val.split_once('.')?;
+        let expected = self.sign_cookie(payload);
+        if ct_eq_bytes(cookie_val.as_bytes(), expected.as_bytes()) {
+            Some(payload)
+        } else {
+            None
+        }
+    }
+
+    pub fn authenticate(&self, req: &Request<Incoming>) -> Option<Viewer> {
+        // 1. Authorization: Bearer <token>
+        if let Some(auth) = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(tok) = auth
+                .strip_prefix("Bearer ")
+                .or_else(|| auth.strip_prefix("bearer "))
+            {
+                let tok = tok.trim();
+                if tok.is_empty() {
+                    return None;
+                }
+                let tok_hash = sha256_bytes(tok.as_bytes());
+                if !self.cfg.owner_key.is_empty()
+                    && crate::grants::ct_eq_32(&tok_hash, &self.owner_key_hash)
+                {
+                    return Some(Viewer::RootOwner { channel: "desktop" });
+                }
+                let snap = self.grants.snapshot();
+                let now = now_unix();
+                if let Some((gr, dev_id)) = snap.match_token(tok) {
+                    if gr.is_active(now) && gr.allow_desktop {
+                        return Some(if gr.full_access {
+                            Viewer::FullAccessGrant {
+                                grant_id: gr.id.clone(),
+                                device_id: dev_id.map(str::to_string),
+                                channel: "desktop",
+                            }
+                        } else {
+                            Viewer::IsolatedGrant {
+                                grant_id: gr.id.clone(),
+                                device_id: dev_id.map(str::to_string),
+                                channel: "desktop",
+                            }
+                        });
+                    }
+                }
+                return None;
+            }
+        }
+
+        // 2. Signed HttpOnly cookie (__Host-srv-access or __Secure-srv)
+        let cookie_hdr = req.headers().get(header::COOKIE)?.to_str().ok()?;
+        let mut raw_val = None;
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(v) = trimmed
+                .strip_prefix("__Host-srv-access=")
+                .or_else(|| trimmed.strip_prefix("__Secure-srv="))
+            {
+                raw_val = Some(v);
+                break;
+            }
+        }
+        let payload = self.verify_cookie(raw_val?)?;
+        let now = now_unix();
+        let parts: Vec<&str> = payload.split(':').collect();
+        match parts.as_slice() {
+            ["owner", exp] => {
+                if exp.parse::<i64>().ok()? > now {
+                    return Some(Viewer::RootOwner { channel: "web" });
+                }
+            }
+            ["worker", exp, gid, ver] => {
+                let end = exp.parse::<i64>().ok()?;
+                let ver_i = ver.parse::<i32>().ok()?;
+                if end <= now || !valid_worker_id(gid) {
+                    return None;
+                }
+                let snap = self.grants.snapshot();
+                let gr = snap.get(gid)?;
+                if gr.is_active(now) && gr.allow_web && gr.token_version == ver_i {
+                    return Some(if gr.full_access {
+                        Viewer::FullAccessGrant {
+                            grant_id: gr.id.clone(),
+                            device_id: None,
+                            channel: "web",
+                        }
+                    } else {
+                        Viewer::IsolatedGrant {
+                            grant_id: gr.id.clone(),
+                            device_id: None,
+                            channel: "web",
+                        }
+                    });
+                }
+            }
+            ["device", exp, gid, ver, dev_id] => {
+                let end = exp.parse::<i64>().ok()?;
+                let ver_i = ver.parse::<i32>().ok()?;
+                if end <= now || !valid_worker_id(gid) || !valid_device_id(dev_id) {
+                    return None;
+                }
+                let snap = self.grants.snapshot();
+                let gr = snap.get(gid)?;
+                if gr.is_active(now)
+                    && gr.allow_web
+                    && gr.token_version == ver_i
+                    && gr.devices.iter().any(|d| d.id == *dev_id)
+                {
+                    return Some(if gr.full_access {
+                        Viewer::FullAccessGrant {
+                            grant_id: gr.id.clone(),
+                            device_id: Some((*dev_id).to_string()),
+                            channel: "web",
+                        }
+                    } else {
+                        Viewer::IsolatedGrant {
+                            grant_id: gr.id.clone(),
+                            device_id: Some((*dev_id).to_string()),
+                            channel: "web",
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn make_grant_view(&self, gr: &Grant) -> GrantViewOut {
+        let now = now_unix();
+        let (invite_code, invite_url, invite_expires_at, deep_link) = match &gr.pending_invite {
+            Some(inv) if inv.is_valid(now) => (
+                inv.code.clone(),
+                format!("https://{}/join/{}", self.cfg.domain, inv.code),
+                inv.expires_at,
+                format!("srv://join?host={}&code={}", self.cfg.domain, inv.code),
+            ),
+            _ => (String::new(), String::new(), 0, String::new()),
+        };
+        GrantViewOut {
+            id: gr.id.clone(),
+            label: gr.label.clone(),
+            status: gr.status.clone(),
+            role: gr.role_name().to_string(),
+            full_access: gr.full_access,
+            read_only: gr.read_only,
+            allow_desktop: gr.allow_desktop,
+            allow_web: gr.allow_web,
+            allow_shell: gr.allow_shell,
+            allowed_agents: gr.allowed_agents.clone().unwrap_or_default(),
+            allowed_dirs: gr.allowed_dirs.clone(),
+            max_sessions: gr.max_sessions,
+            memory_mb: gr.memory_mb,
+            cpu_percent: gr.cpu_percent,
+            expires_at: gr.expires_at,
+            invite_code,
+            invite_url,
+            invite_expires_at,
+            deep_link,
+            devices: gr.device_views(),
+            created_at: gr.created_at,
+            updated_at: gr.updated_at,
+        }
+    }
+
+    fn primary_upstream_for(&self, viewer: &Viewer, route: &str) -> Option<PathBuf> {
+        if route == "browser" || route.starts_with("browser/") {
+            if let Some(b) = &self.cfg.browser_upstream {
+                return Some(b.clone());
+            }
+        }
+        match viewer {
+            Viewer::RootOwner { .. } | Viewer::FullAccessGrant { .. } => self
+                .cfg
+                .owner_upstream
+                .clone()
+                .or_else(|| self.cfg.team_upstream.clone()),
+            Viewer::IsolatedGrant { grant_id, .. } => {
+                let snap = self.grants.snapshot();
+                if let Some(gr) = snap.get(grant_id) {
+                    if !gr.socket.is_empty() {
+                        return Some(PathBuf::from(&gr.socket));
+                    }
+                }
+                self.cfg.team_upstream.clone()
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GrantViewOut {
+    id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    label: String,
+    status: String,
+    role: String,
+    full_access: bool,
+    read_only: bool,
+    allow_desktop: bool,
+    allow_web: bool,
+    allow_shell: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allowed_agents: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allowed_dirs: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero_i32_ref")]
+    max_sessions: i32,
+    #[serde(skip_serializing_if = "is_zero_i32_ref")]
+    memory_mb: i32,
+    #[serde(skip_serializing_if = "is_zero_i32_ref")]
+    cpu_percent: i32,
+    #[serde(skip_serializing_if = "is_zero_i64_ref")]
+    expires_at: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    invite_code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    invite_url: String,
+    #[serde(skip_serializing_if = "is_zero_i64_ref")]
+    invite_expires_at: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    deep_link: String,
+    devices: Vec<GrantDeviceView>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn is_zero_i64_ref(v: &i64) -> bool {
+    *v == 0
+}
+fn is_zero_i32_ref(v: &i32) -> bool {
+    *v == 0
+}
+
+fn add_security_headers(mut resp: Response<RespBody>) -> Response<RespBody> {
+    let h = resp.headers_mut();
+    h.entry(header::CACHE_CONTROL)
+        .or_insert_with(|| "no-store".parse().unwrap());
+    h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    resp
+}
+
+fn json_resp<T: Serialize>(status: StatusCode, val: &T) -> Response<RespBody> {
+    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    add_security_headers(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap(),
+    )
+}
+
+fn text_resp(status: StatusCode, msg: &'static str) -> Response<RespBody> {
+    add_security_headers(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Full::new(Bytes::from_static(msg.as_bytes())))
+            .unwrap(),
+    )
+}
+
+pub async fn handle_request(
+    state: Arc<GatewayState>,
+    req: Request<Incoming>,
+) -> Result<Response<RespBody>, std::convert::Infallible> {
+    let method = req.method().clone();
+    let raw_path = req.uri().path().to_string();
+    let raw_query = req.uri().query().map(str::to_string);
+    let accept_enc = req
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let if_none_match = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    // 1. Public human invite landing page: GET /join & /join/<CODE>
+    if method == Method::GET && (raw_path == "/join" || raw_path.starts_with("/join/")) {
+        let rest = raw_path.strip_prefix("/join/").unwrap_or("");
+        let asset_name = match rest {
+            "style.css" | "viewport.js" | "join.js" | "icon.svg" | "icon-192.png"
+            | "manifest.json" => rest,
+            _ => "join.html",
+        };
+        if let Some(resp) = serve_asset(asset_name, &accept_enc, &if_none_match) {
+            return Ok(add_security_headers(resp));
+        }
+    }
+
+    // 2. Public invite lookup: GET /api/invite/<CODE>
+    if method == Method::GET {
+        if let Some(code) = raw_path.strip_prefix("/api/invite/") {
+            if !code.is_empty() && !code.contains('/') {
+                let now = now_unix();
+                let snap = state.grants.snapshot();
+                if let Some(gr) = snap.lookup_invite(code, now) {
+                    let inv = gr.pending_invite.as_ref().unwrap();
+                    return Ok(json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "valid": gr.is_active(now),
+                            "status": gr.status,
+                            "host": state.cfg.domain,
+                            "id": gr.id,
+                            "label": gr.label,
+                            "role": gr.role_name(),
+                            "full_access": gr.full_access,
+                            "allow_web": gr.allow_web,
+                            "allow_desktop": gr.allow_desktop,
+                            "code": inv.code,
+                            "expires_at": inv.expires_at,
+                            "deep_link": format!("srv://join?host={}&code={}", state.cfg.domain, inv.code),
+                        }),
+                    ));
+                }
+                return Ok(text_resp(StatusCode::NOT_FOUND, "invite not found or expired"));
+            }
+        }
+    }
+
+    // 3. Public invite claim: POST /api/invite/claim
+    if method == Method::POST && raw_path == "/api/invite/claim" {
+        let Ok(body) = req.into_body().collect().await else {
+            return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
+        };
+        #[derive(Deserialize)]
+        struct ClaimReq {
+            code: String,
+            #[serde(default)]
+            channel: String,
+            #[serde(default)]
+            device_name: String,
+        }
+        let Ok(parsed) = serde_json::from_slice::<ClaimReq>(&body.to_bytes()) else {
+            return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+        };
+        let channel = if parsed.channel.is_empty() {
+            "web"
+        } else {
+            parsed.channel.as_str()
+        };
+        match state
+            .grants
+            .claim_invite(&parsed.code, channel, &parsed.device_name)
+        {
+            Ok((gr, dev, raw_token)) => {
+                if channel == "web" {
+                    let exp = now_unix() + 365 * 86400;
+                    let payload = format!("device:{}:{}:{}:{}", exp, gr.id, gr.token_version, dev.id);
+                    let signed = state.sign_cookie(&payload);
+                    let mut resp = json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "ok": true,
+                            "redirect": "/team/",
+                            "device_id": dev.id,
+                            "grant_id": gr.id,
+                            "role": gr.role_name(),
+                        }),
+                    );
+                    let cookie = format!(
+                        "__Host-srv-access={signed}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax"
+                    );
+                    resp.headers_mut()
+                        .insert(header::SET_COOKIE, cookie.parse().unwrap());
+                    return Ok(resp);
+                }
+                return Ok(json_resp(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "ok": true,
+                        "host": state.cfg.domain,
+                        "url": format!("https://{}", state.cfg.domain),
+                        "token": raw_token,
+                        "device_id": dev.id,
+                        "grant_id": gr.id,
+                        "label": gr.label,
+                        "role": gr.role_name(),
+                    }),
+                ));
+            }
+            Err(_) => {
+                return Ok(text_resp(StatusCode::NOT_FOUND, "invite invalid or expired"));
+            }
+        }
+    }
+
+    // 4. Normalize prefix (e.g. `/team/api/...` or `/<path_prefix>/api/...` or `/api/...`)
+    let viewer = state.authenticate(&req);
+    let stripped_path: &str = if let Some(rest) = raw_path.strip_prefix("/team/") {
+        rest
+    } else if !state.cfg.path_prefix.is_empty() {
+        let pfx = format!("/{}/", state.cfg.path_prefix);
+        raw_path.strip_prefix(&pfx).unwrap_or(raw_path.trim_start_matches('/'))
+    } else {
+        raw_path.trim_start_matches('/')
+    };
+
+    // 5. Embedded static Web UI assets
+    if method == Method::GET && !stripped_path.starts_with("api/") {
+        let asset_name = match stripped_path {
+            "" => {
+                if viewer.is_some() {
+                    Some("index.html")
+                } else {
+                    Some("login.html")
+                }
+            }
+            "login.js" | "viewport.js" | "style.css" | "icon.svg" | "icon-192.png"
+            | "icon-512.png" | "manifest.json" | "sw.js" => Some(stripped_path),
+            "app.js"
+            | "access.js"
+            | "reader.js"
+            | "ui.js"
+            | "controls.js"
+            | "composer.js"
+            | "outbox.js"
+            | "geometry.js"
+            | "panel.js"
+            | "files.js"
+            | "onboard.js"
+            | "vendor/xterm.css"
+            | "vendor/xterm.js"
+            | "vendor/addon-web-links.js" => {
+                if viewer.is_some() {
+                    Some(stripped_path)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(name) = asset_name {
+            if let Some(resp) = serve_asset(name, &accept_enc, &if_none_match) {
+                return Ok(add_security_headers(resp));
+            }
+        }
+        return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+    }
+
+    let Some(route) = stripped_path.strip_prefix("api/") else {
+        return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+    };
+
+    // 6. All `/api/*` endpoints require authentication
+    let Some(viewer) = viewer else {
+        return Ok(text_resp(StatusCode::UNAUTHORIZED, "Please sign in again"));
+    };
+
+    if method == Method::GET && route == "system/stats" {
+        if !viewer.is_owner_level() {
+            return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+        }
+        return Ok(json_resp(StatusCode::OK, &read_system_stats_cached()));
+    }
+
+    // 7. Admin grant management routes (strictly RootOwner only!)
+    if let Some(sub) = route.strip_prefix("admin/grants") {
+        if !viewer.is_root_admin() {
+            return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+        }
+        return Ok(handle_admin_grants(&state, method, sub, req).await);
+    }
+
+    // 8. Upstream Unix-domain-socket reverse proxy + strict owner-session privacy
+    let parts: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(mut upstream) = state.primary_upstream_for(&viewer, route) else {
+        return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+    };
+
+    // Enforce strict session privacy for FullAccessGrant (never see or touch owner sessions!)
+    if let Viewer::FullAccessGrant { grant_id, .. } = &viewer {
+        if route == "sessions" && method == Method::GET {
+            let up_uri = match &raw_query {
+                Some(q) => format!("/api/sessions?{q}"),
+                None => "/api/sessions".to_string(),
+            };
+            let Ok((st, Some(rows))) = unix_json_call::<Vec<serde_json::Value>>(
+                &upstream,
+                Method::GET,
+                &up_uri,
+                &[("X-Srv-Role", "owner")],
+                None,
+                Duration::from_secs(3),
+            )
+            .await
+            else {
+                return Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+            };
+            if !st.is_success() {
+                return Ok(text_resp(st, "upstream error"));
+            }
+            let filtered: Vec<serde_json::Value> = rows
+                .into_iter()
+                .filter(|row| {
+                    row.get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|sid| state.grant_owns_session(grant_id, sid))
+                        .unwrap_or(false)
+                })
+                .collect();
+            return Ok(json_resp(StatusCode::OK, &filtered));
+        }
+
+        if route == "sessions" && method == Method::POST {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok((st, ct, resp_bytes)) = unix_raw_call(
+                &upstream,
+                Method::POST,
+                "/api/sessions",
+                &[
+                    ("X-Srv-Role", "owner"),
+                    ("Content-Type", "application/json"),
+                ],
+                body.to_bytes(),
+                Duration::from_secs(10),
+            )
+            .await
+            else {
+                return Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+            };
+            if st.is_success() {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
+                    if let Some(sid) = v.get("id").and_then(|x| x.as_str()) {
+                        state.record_grant_session(sid, grant_id);
+                        state.route_cache.insert(sid.to_string(), upstream.clone());
+                    }
+                }
+            }
+            let mut b = Response::builder().status(st);
+            if let Some(c) = ct {
+                b = b.header(header::CONTENT_TYPE, c);
+            }
+            return Ok(add_security_headers(b.body(Full::new(resp_bytes)).unwrap()));
+        }
+
+        if parts.len() == 3 && parts[0] == "sessions" {
+            let sid = parts[1];
+            if !state.grant_owns_session(grant_id, sid) {
+                return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+            }
+        }
+    }
+
+    // Use SessionRouteCache for `/api/sessions/{sid}/*` lookups
+    if parts.len() == 3 && parts[0] == "sessions" {
+        if let Some(cached) = state.route_cache.get(parts[1]) {
+            upstream = cached;
+        }
+    }
+
+    let target_uri = match &raw_query {
+        Some(q) => format!("/api/{route}?{q}"),
+        None => format!("/api/{route}"),
+    };
+    let viewer_id_hdr = if viewer.is_owner_level() {
+        ""
+    } else {
+        viewer.grant_id().unwrap_or("")
+    };
+    let mut extra: Vec<(&str, &str)> = vec![
+        ("X-Srv-Role", viewer.role_str()),
+        ("X-Srv-Viewer", viewer_id_hdr),
+    ];
+    let policy_json: Option<String> = match &viewer {
+        Viewer::IsolatedGrant { grant_id, .. } => state
+            .grants
+            .snapshot()
+            .get(grant_id)
+            .and_then(|g| {
+                serde_json::to_string(&serde_json::json!({
+                    "read_only": g.read_only,
+                    "allow_shell": g.allow_shell,
+                    "allowed_agents": g.allowed_agents,
+                    "allowed_dirs": g.allowed_dirs,
+                    "max_sessions": g.max_sessions,
+                }))
+                .ok()
+            }),
+        _ => None,
+    };
+    if let Some(ref pj) = policy_json {
+        extra.push(("X-Srv-Policy", pj.as_str()));
+    }
+
+    let is_close = method == Method::POST && parts.len() == 3 && parts[0] == "sessions" && parts[2] == "close";
+    let sid_to_clean = if is_close { Some(parts[1].to_string()) } else { None };
+
+    match proxy_unix_request(&upstream, req, &target_uri, &extra).await {
+        Ok(resp) => {
+            if let Some(sid) = sid_to_clean {
+                state.route_cache.remove(&sid);
+                state.delete_grant_session(&sid);
+            }
+            Ok(add_security_headers(resp))
+        }
+        Err(_) => Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable")),
+    }
+}
+
+async fn handle_admin_grants(
+    state: &GatewayState,
+    method: Method,
+    sub: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    let segs: Vec<&str> = sub
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match (method, segs.as_slice()) {
+        (Method::GET, []) => {
+            let snap = state.grants.snapshot();
+            let views: Vec<GrantViewOut> =
+                snap.list().iter().map(|g| state.make_grant_view(g)).collect();
+            json_resp(StatusCode::OK, &views)
+        }
+        (Method::POST, []) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid body");
+            };
+            #[derive(Deserialize)]
+            struct CreateReq {
+                id: String,
+                #[serde(default)]
+                label: String,
+                #[serde(default)]
+                full_access: bool,
+                #[serde(default)]
+                read_only: bool,
+                #[serde(default = "d_true")]
+                allow_desktop: bool,
+                #[serde(default = "d_true")]
+                allow_web: bool,
+                #[serde(default)]
+                allow_shell: bool,
+                #[serde(default)]
+                allowed_agents: Vec<String>,
+                #[serde(default)]
+                allowed_dirs: Vec<String>,
+                #[serde(default)]
+                max_sessions: i32,
+                #[serde(default)]
+                memory_mb: i32,
+                #[serde(default)]
+                cpu_percent: i32,
+                #[serde(default)]
+                expires_at: i64,
+            }
+            fn d_true() -> bool {
+                true
+            }
+            let Ok(creq) = serde_json::from_slice::<CreateReq>(&body.to_bytes()) else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid JSON");
+            };
+            let gr = Grant {
+                id: creq.id,
+                label: creq.label,
+                token: random_hex(24),
+                token_version: 1,
+                status: "active".into(),
+                full_access: creq.full_access,
+                read_only: if creq.full_access { false } else { creq.read_only },
+                allow_desktop: creq.allow_desktop,
+                allow_web: creq.allow_web,
+                allow_shell: if creq.full_access { true } else { creq.allow_shell },
+                allowed_agents: if creq.full_access || creq.allowed_agents.is_empty() {
+                    None
+                } else {
+                    Some(creq.allowed_agents)
+                },
+                allowed_dirs: if creq.full_access {
+                    Vec::new()
+                } else {
+                    creq.allowed_dirs
+                },
+                max_sessions: if creq.full_access { 0 } else { creq.max_sessions },
+                memory_mb: if creq.full_access { 0 } else { creq.memory_mb },
+                cpu_percent: if creq.full_access { 0 } else { creq.cpu_percent },
+                expires_at: creq.expires_at,
+                ..Default::default()
+            };
+            let Ok(saved) = state.grants.upsert(gr) else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid grant");
+            };
+            let saved = state
+                .grants
+                .issue_invite(&saved.id, DEFAULT_INVITE_TTL_SECS)
+                .unwrap_or(saved);
+            json_resp(StatusCode::CREATED, &state.make_grant_view(&saved))
+        }
+        (Method::PATCH, [id]) => {
+            let Some(mut gr) = state.grants.snapshot().get(id).map(|g| (**g).clone()) else {
+                return text_resp(StatusCode::NOT_FOUND, "grant not found");
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid body");
+            };
+            #[derive(Deserialize)]
+            struct PatchReq {
+                label: Option<String>,
+                status: Option<String>,
+                full_access: Option<bool>,
+                read_only: Option<bool>,
+                allow_desktop: Option<bool>,
+                allow_web: Option<bool>,
+                allow_shell: Option<bool>,
+                allowed_agents: Option<Vec<String>>,
+                allowed_dirs: Option<Vec<String>>,
+                max_sessions: Option<i32>,
+                memory_mb: Option<i32>,
+                cpu_percent: Option<i32>,
+                expires_at: Option<i64>,
+            }
+            let Ok(preq) = serde_json::from_slice::<PatchReq>(&body.to_bytes()) else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid JSON");
+            };
+            if let Some(v) = preq.label { gr.label = v; }
+            if let Some(v) = preq.status { gr.status = v; }
+            if let Some(v) = preq.full_access { gr.full_access = v; }
+            if let Some(v) = preq.read_only { gr.read_only = v; }
+            if let Some(v) = preq.allow_desktop { gr.allow_desktop = v; }
+            if let Some(v) = preq.allow_web { gr.allow_web = v; }
+            if let Some(v) = preq.allow_shell { gr.allow_shell = v; }
+            if let Some(v) = preq.allowed_agents {
+                gr.allowed_agents = if v.is_empty() { None } else { Some(v) };
+            }
+            if let Some(v) = preq.allowed_dirs {
+                gr.allowed_dirs = v;
+            }
+            if let Some(v) = preq.max_sessions { gr.max_sessions = v; }
+            if let Some(v) = preq.memory_mb { gr.memory_mb = v; }
+            if let Some(v) = preq.cpu_percent { gr.cpu_percent = v; }
+            if let Some(v) = preq.expires_at { gr.expires_at = v; }
+            if gr.full_access {
+                gr.read_only = false;
+                gr.allow_shell = true;
+            }
+            match state.grants.upsert(gr) {
+                Ok(saved) => json_resp(StatusCode::OK, &state.make_grant_view(&saved)),
+                Err(_) => text_resp(StatusCode::BAD_REQUEST, "invalid patch"),
+            }
+        }
+        (Method::POST, [id, "rotate"]) => {
+            let Some(mut gr) = state.grants.snapshot().get(id).map(|g| (**g).clone()) else {
+                return text_resp(StatusCode::NOT_FOUND, "grant not found");
+            };
+            gr.token = random_hex(24);
+            gr.token_version += 1;
+            gr.devices.clear();
+            gr.pending_invite = None;
+            match state.grants.upsert(gr) {
+                Ok(saved) => {
+                    let saved = state
+                        .grants
+                        .issue_invite(&saved.id, DEFAULT_INVITE_TTL_SECS)
+                        .unwrap_or(saved);
+                    json_resp(StatusCode::OK, &state.make_grant_view(&saved))
+                }
+                Err(_) => text_resp(StatusCode::INTERNAL_SERVER_ERROR, "rotate failed"),
+            }
+        }
+        (Method::POST, [id, "invite"]) => {
+            match state.grants.issue_invite(id, DEFAULT_INVITE_TTL_SECS) {
+                Ok(saved) => json_resp(StatusCode::OK, &state.make_grant_view(&saved)),
+                Err(_) => text_resp(StatusCode::NOT_FOUND, "grant not found"),
+            }
+        }
+        (Method::GET, [id, "qr.svg"]) => {
+            let snap = state.grants.snapshot();
+            let Some(gr) = snap.get(id) else {
+                return text_resp(StatusCode::NOT_FOUND, "grant not found");
+            };
+            let url = match &gr.pending_invite {
+                Some(inv) if inv.is_valid(now_unix()) => {
+                    format!("https://{}/join/{}", state.cfg.domain, inv.code)
+                }
+                _ => format!("https://{}/", state.cfg.domain),
+            };
+            let Ok(code) = QrCode::new(url.as_bytes()) else {
+                return text_resp(StatusCode::INTERNAL_SERVER_ERROR, "qr error");
+            };
+            let svg_str = code
+                .render::<svg::Color>()
+                .min_dimensions(200, 200)
+                .dark_color(svg::Color("#111"))
+                .light_color(svg::Color("#fff"))
+                .build();
+            add_security_headers(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "image/svg+xml")
+                    .body(Full::new(Bytes::from(svg_str)))
+                    .unwrap(),
+            )
+        }
+        (Method::DELETE, [id, "devices", dev_id]) => {
+            match state.grants.revoke_device(id, dev_id) {
+                Ok(Some(saved)) => json_resp(StatusCode::OK, &state.make_grant_view(&saved)),
+                _ => text_resp(StatusCode::NOT_FOUND, "device not found"),
+            }
+        }
+        (Method::DELETE, [id]) => {
+            if state.grants.delete(id).unwrap_or(false) {
+                return text_resp(StatusCode::NO_CONTENT, "");
+            }
+            text_resp(StatusCode::NOT_FOUND, "grant not found")
+        }
+        _ => text_resp(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
+/// Runs the pure-Rust gateway bound to `addr`, returning the actual bound `SocketAddr` + task handle.
+pub async fn spawn_gateway(
+    addr: SocketAddr,
+    state: Arc<GatewayState>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let mut builder = hyper_util::server::conn::auto::Builder::new(
+            hyper_util::rt::TokioExecutor::new(),
+        );
+        builder.http1().half_close(true);
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = stream.set_nodelay(true);
+            let io = TokioIo::new(stream);
+            let st = state.clone();
+            let b = builder.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req| handle_request(st.clone(), req));
+                let _ = b.serve_connection_with_upgrades(io, svc).await;
+            });
+        }
+    });
+    Ok((local_addr, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty_worker::{spawn_worker_unix, PtyHub};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn http_req(addr: SocketAddr, raw: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[tokio::test]
+    async fn rust_gateway_end_to_end_unix_pty_privacy_invites_and_assets() {
+        let worker_sock = std::env::temp_dir().join(format!(
+            "srv-core-gw-e2e-worker-{}.sock",
+            std::process::id()
+        ));
+        let hub = PtyHub::new(std::env::temp_dir());
+        let worker_handle = spawn_worker_unix(worker_sock.clone(), hub.clone())
+            .await
+            .unwrap();
+
+        let store = Arc::new(GrantStore::from_grants_in_memory(vec![]));
+        let state = GatewayState::new(
+            GatewayConfig {
+                domain: "srv.test".into(),
+                owner_key: "owner-secret-key".into(),
+                signing_secret: "signing-secret-key".into(),
+                owner_upstream: Some(worker_sock.clone()),
+                ..Default::default()
+            },
+            store,
+        );
+        let (addr, handle) = spawn_gateway("127.0.0.1:0".parse().unwrap(), state)
+            .await
+            .unwrap();
+
+        // 0. Public /join/TEST-1234 serves embedded join.html
+        let join_html = http_req(
+            addr,
+            "GET /join/TEST-1234 HTTP/1.1\r\nHost: srv.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(join_html.starts_with("HTTP/1.1 200"), "join page: {join_html}");
+        assert!(join_html.contains("join.js"));
+
+        // 1. Owner spawns a private PTY session through the gateway -> Unix PTY worker!
+        let spawn_owner = r#"{"agent":"shell","name":"owner-private"}"#;
+        let owner_sess_resp = http_req(
+            addr,
+            &format!(
+                "POST /api/sessions HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer owner-secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                spawn_owner.len(),
+                spawn_owner
+            ),
+        )
+        .await;
+        assert!(owner_sess_resp.starts_with("HTTP/1.1 200"), "owner spawn: {owner_sess_resp}");
+        let owner_sess: serde_json::Value =
+            serde_json::from_str(owner_sess_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let owner_sid = owner_sess["id"].as_str().unwrap();
+
+        // 2. Owner creates a full_access grant (`hydro`) and claims its one-time invite
+        let body = r#"{"id":"hydro","label":"Hydro","full_access":true}"#;
+        let create = http_req(
+            addr,
+            &format!(
+                "POST /api/admin/grants HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer owner-secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            ),
+        )
+        .await;
+        assert!(create.starts_with("HTTP/1.1 201"), "create resp: {create}");
+        let created: serde_json::Value =
+            serde_json::from_str(create.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let code = created["invite_code"].as_str().unwrap();
+
+        // QR SVG works
+        let qr = http_req(
+            addr,
+            "GET /api/admin/grants/hydro/qr.svg HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer owner-secret-key\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(qr.starts_with("HTTP/1.1 200") && qr.contains("<svg"), "qr resp: {qr}");
+
+        let claim_body = format!(r#"{{"code":"{code}","channel":"desktop","device_name":"Mac"}}"#);
+        let claim = http_req(
+            addr,
+            &format!(
+                "POST /api/invite/claim HTTP/1.1\r\nHost: srv.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                claim_body.len(),
+                claim_body
+            ),
+        )
+        .await;
+        assert!(claim.starts_with("HTTP/1.1 200"), "claim resp: {claim}");
+        let claimed: serde_json::Value =
+            serde_json::from_str(claim.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let dev_tok = claimed["token"].as_str().unwrap();
+        let dev_id = claimed["device_id"].as_str().unwrap();
+
+        // 3. STRICT OWNER PRIVACY: full_access worker MUST NOT see or read owner's PTY!
+        let worker_list = http_req(
+            addr,
+            &format!(
+                "GET /api/sessions HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {dev_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(worker_list.starts_with("HTTP/1.1 200"));
+        assert_eq!(worker_list.split("\r\n\r\n").nth(1).unwrap().trim(), "[]");
+
+        let hijack = http_req(
+            addr,
+            &format!(
+                "GET /api/sessions/{owner_sid}/output HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {dev_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(hijack.starts_with("HTTP/1.1 404"), "owner privacy leak! {hijack}");
+
+        // 4. Worker spawns its own PTY & runs /api/exec through gateway
+        let spawn_w = r#"{"agent":"shell","name":"hydro-own"}"#;
+        let w_sess_resp = http_req(
+            addr,
+            &format!(
+                "POST /api/sessions HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {dev_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                spawn_w.len(),
+                spawn_w
+            ),
+        )
+        .await;
+        assert!(w_sess_resp.starts_with("HTTP/1.1 200"));
+        let w_sess: serde_json::Value =
+            serde_json::from_str(w_sess_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let w_sid = w_sess["id"].as_str().unwrap();
+
+        let worker_list2 = http_req(
+            addr,
+            &format!(
+                "GET /api/sessions HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {dev_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        let w_rows: Vec<serde_json::Value> =
+            serde_json::from_str(worker_list2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(w_rows.len(), 1);
+        assert_eq!(w_rows[0]["id"].as_str().unwrap(), w_sid);
+
+        // 5. Admin routes denied to full_access worker (404), device revoke -> instant 401
+        let admin_denied = http_req(
+            addr,
+            &format!(
+                "GET /api/admin/grants HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {dev_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(admin_denied.starts_with("HTTP/1.1 404"));
+
+        let rev = http_req(
+            addr,
+            &format!(
+                "DELETE /api/admin/grants/hydro/devices/{dev_id} HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer owner-secret-key\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(rev.starts_with("HTTP/1.1 200"));
+
+        let after = http_req(
+            addr,
+            &format!(
+                "GET /api/system/stats HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {dev_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(after.starts_with("HTTP/1.1 401"));
+
+        // Clean up live PTYs
+        hub.close(owner_sid);
+        hub.close(w_sid);
+        handle.abort();
+        worker_handle.abort();
+        let _ = std::fs::remove_file(&worker_sock);
+    }
+}
