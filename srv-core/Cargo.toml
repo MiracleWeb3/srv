@@ -1,6 +1,6 @@
 [package]
 name = "srv-core"
-version = "0.9.36"
+version = "0.9.37"
 edition = "2021"
 description = "100% Pure-Rust zero-GC engine, gateway, PTY worker, panel, MCP & CLI for SRV"
 

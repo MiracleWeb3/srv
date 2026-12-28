@@ -188,13 +188,13 @@ pub async fn run_edit_cli(args: &[String]) -> Result<()> {
     let node = load_configured_node(&default_config_path(), host.as_deref())?;
     let body = json!({
         "path": pos[0],
-        "edits": [{ "target": pos[1], "replacement": pos[2], "all": replace_all }]
+        "edits": [{ "target": pos[1], "replacement": pos[2], "allow_multiple": replace_all }]
     });
     let res = node_api_call(
         &node.url,
         &node.token,
         Method::POST,
-        "/api/files/edit",
+        &format!("/api/files/edit?path={}", pct_encode(&pos[0])),
         Some(&body),
     )
     .await?;

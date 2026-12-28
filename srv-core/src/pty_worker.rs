@@ -1048,7 +1048,9 @@ pub async fn handle_worker_request(
             };
             #[derive(Deserialize)]
             struct Sz {
+                #[serde(alias = "Cols")]
                 cols: usize,
+                #[serde(alias = "Rows")]
                 rows: usize,
             }
             let Ok(sz) = serde_json::from_slice::<Sz>(&body.to_bytes()) else {
@@ -1056,6 +1058,13 @@ pub async fn handle_worker_request(
             };
             let _ = sess.resize(sz.cols, sz.rows);
             return Ok(err_resp(StatusCode::NO_CONTENT, ""));
+        }
+        (Method::POST, ["sessions", sid, "visibility"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let _ = req.into_body().collect().await;
+            return Ok(json_resp(StatusCode::OK, &sess.snapshot_info(false)));
         }
         (Method::POST, ["sessions", sid, "close"]) => {
             if hub.close(sid) {
@@ -1202,17 +1211,27 @@ pub async fn handle_worker_request(
             }
         }
         (Method::POST, ["files", "mkdir"]) => {
-            let Ok(body) = req.into_body().collect().await else {
-                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
-            };
-            #[derive(Deserialize)]
+            let body_bytes = req
+                .into_body()
+                .collect()
+                .await
+                .map(|b| b.to_bytes())
+                .unwrap_or_default();
+            #[derive(Deserialize, Default)]
             struct MkReq {
+                #[serde(default)]
                 path: String,
             }
-            let Ok(mreq) = serde_json::from_slice::<MkReq>(&body.to_bytes()) else {
-                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
-            };
-            let target = match resolve_target_path(&hub.home, &mreq.path, policy_allowed_dirs.as_deref()) {
+            let raw_p = serde_json::from_slice::<MkReq>(&body_bytes)
+                .ok()
+                .map(|r| r.path)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| query_param(&query, "path"))
+                .unwrap_or_default();
+            if raw_p.trim().is_empty() {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "path is required"));
+            }
+            let target = match resolve_target_path(&hub.home, &raw_p, policy_allowed_dirs.as_deref()) {
                 Ok(p) => p,
                 Err((c, m)) => {
                     return Ok(err_resp(
@@ -1408,6 +1427,7 @@ pub async fn handle_worker_request(
             };
             #[derive(Deserialize)]
             struct EditReq {
+                #[serde(default)]
                 path: String,
                 #[serde(default)]
                 target: String,
@@ -1425,9 +1445,12 @@ pub async fn handle_worker_request(
                 #[serde(default)]
                 allow_multiple: bool,
             }
-            let Ok(ereq) = serde_json::from_slice::<EditReq>(&body.to_bytes()) else {
+            let Ok(mut ereq) = serde_json::from_slice::<EditReq>(&body.to_bytes()) else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
             };
+            if ereq.path.trim().is_empty() {
+                ereq.path = query_param(&query, "path").unwrap_or_default();
+            }
             let target = match resolve_file_target(&hub.home, &ereq.path, policy_allowed_dirs.as_deref()) {
                 Ok(p) => p,
                 Err((c, m)) => return Ok(err_resp(c, &m)),
@@ -1473,8 +1496,9 @@ pub async fn handle_worker_request(
             };
             #[derive(Deserialize)]
             struct ManReq {
+                #[serde(alias = "root")]
                 path: String,
-                #[serde(default)]
+                #[serde(default, alias = "known_digest")]
                 known_root: String,
             }
             let Ok(mreq) = serde_json::from_slice::<ManReq>(&body.to_bytes()) else {
