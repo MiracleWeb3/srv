@@ -1036,13 +1036,54 @@ pub fn render_sidebar(
                                         && vis_c.is_empty()
                                         && tree.error.is_none(),
                                     |el| {
+                                        let act_empty_ref = on_action.clone();
                                         el.child(
                                             div()
-                                                .pl(theme::s(14.0))
+                                                .px(theme::s(14.0))
                                                 .py(theme::s(6.0))
-                                                .text_size(theme::st(11.5))
-                                                .text_color(theme::ink_muted())
-                                                .child("Empty folder · drop files to upload"),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(theme::s(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(theme::st(11.5))
+                                                        .text_color(theme::ink_muted())
+                                                        .child("Empty folder · drop files to upload"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("ft-empty-refresh")
+                                                        .w(theme::s(20.0))
+                                                        .h(theme::s(20.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(theme::s(4.0))
+                                                        .hover(|s| s.bg(theme::bg_elevated()))
+                                                        .active(|s| s.opacity(0.72))
+                                                        .tooltip(tooltip::tip(
+                                                            "Refresh Explorer",
+                                                            None,
+                                                        ))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .on_click(move |_, w, cx| {
+                                                            cx.stop_propagation();
+                                                            act_empty_ref(
+                                                                SidebarAction::RefreshTree,
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        })
+                                                        .child(icons::icon(
+                                                            icons::REFRESH,
+                                                            12.0,
+                                                            theme::ink_muted(),
+                                                        )),
+                                                ),
                                         )
                                     },
                                 )

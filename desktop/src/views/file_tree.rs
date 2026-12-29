@@ -131,32 +131,100 @@ impl FileTreeState {
             || (self.root_path.is_empty() && !self.loading.is_empty())
     }
 
-    pub fn apply_root_listing(&mut self, host: &str, mut listing: FileListing) {
+    pub fn apply_root_listing(&mut self, host: &str, listing: FileListing) {
+        self.apply_root_listing_if_changed(host, listing);
+    }
+
+    /// Applies a root directory listing and returns `true` only if visible tree state
+    /// actually changed (enabling zero-repaint background Explorer sync).
+    pub fn apply_root_listing_if_changed(&mut self, host: &str, mut listing: FileListing) -> bool {
         let root_changed = self.server_host != host || self.root_path != listing.path;
+        let cleared_loading =
+            self.loading.remove(&listing.path) | self.loading.remove("~");
+        sort_vscode_entries(&mut listing.entries);
+        let unchanged = !root_changed
+            && !cleared_loading
+            && self.parent_path == listing.parent
+            && self.error.is_none()
+            && self.children.get(&listing.path) == Some(&listing.entries);
+        if unchanged {
+            return false;
+        }
         self.server_host = host.to_string();
         self.root_path = listing.path.clone();
         self.parent_path = listing.parent.clone();
-        self.loading.remove(&listing.path);
-        self.loading.remove("~");
         self.error = None;
 
-        sort_vscode_entries(&mut listing.entries);
         if root_changed {
             self.children.clear();
             self.expanded.clear();
             self.selected = None;
             self.anim_seq = self.anim_seq.wrapping_add(1);
         }
+        let path_key = listing.path.clone();
         self.children.insert(listing.path, listing.entries);
+        if !root_changed {
+            self.prune_missing_expanded_for_parent(&path_key);
+        }
         self.invalidate_cache();
+        true
     }
 
-    pub fn apply_child_listing(&mut self, mut listing: FileListing) {
-        self.loading.remove(&listing.path);
-        self.error = None;
+    pub fn apply_child_listing(&mut self, listing: FileListing) {
+        self.apply_child_listing_if_changed(listing);
+    }
+
+    /// Applies a subdirectory listing and returns `true` only if state changed.
+    pub fn apply_child_listing_if_changed(&mut self, mut listing: FileListing) -> bool {
+        let cleared_loading = self.loading.remove(&listing.path);
         sort_vscode_entries(&mut listing.entries);
+        let unchanged = !cleared_loading
+            && self.error.is_none()
+            && self.children.get(&listing.path) == Some(&listing.entries);
+        if unchanged {
+            return false;
+        }
+        self.error = None;
+        let path_key = listing.path.clone();
         self.children.insert(listing.path, listing.entries);
+        self.prune_missing_expanded_for_parent(&path_key);
         self.invalidate_cache();
+        true
+    }
+
+    fn prune_missing_expanded_for_parent(&mut self, parent: &str) {
+        let Some(entries) = self.children.get(parent) else {
+            return;
+        };
+        let valid_dirs: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| join_remote_path(parent, &e.name))
+            .collect();
+        let stale: Vec<String> = self
+            .expanded
+            .iter()
+            .filter(|dir| {
+                let direct_parent = dir
+                    .rsplit_once('/')
+                    .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                    .unwrap_or("");
+                direct_parent == parent && !valid_dirs.contains(*dir)
+            })
+            .cloned()
+            .collect();
+        for dir in stale {
+            let prefix = format!("{dir}/");
+            self.expanded.retain(|p| p != &dir && !p.starts_with(&prefix));
+            self.children.retain(|p, _| p != &dir && !p.starts_with(&prefix));
+            if self
+                .selected
+                .as_deref()
+                .is_some_and(|s| s == dir || s.starts_with(&prefix))
+            {
+                self.selected = None;
+            }
+        }
     }
 
     /// Toggles a directory's expanded state. Returns `true` if children should be fetched.
@@ -581,5 +649,94 @@ mod tests {
             .map(|e| e.name.as_str())
             .collect();
         assert_eq!(root_names, vec!["keep.txt"]);
+    }
+
+    #[test]
+    fn apply_root_listing_if_changed_skips_repaint_when_unchanged_and_updates_when_files_appear() {
+        let mut tree = FileTreeState::default();
+        // Initial load of a freshly created empty directory.
+        assert!(tree.apply_root_listing_if_changed(
+            "srv",
+            FileListing {
+                path: "/niggerpenis".into(),
+                parent: "/".into(),
+                entries: vec![],
+            },
+        ));
+        assert!(tree.visible_rows().is_empty());
+        let rev0 = tree.revision;
+        let anim0 = tree.anim_seq;
+
+        // Identical poll returns false and bumps neither revision nor anim_seq.
+        assert!(!tree.apply_root_listing_if_changed(
+            "srv",
+            FileListing {
+                path: "/niggerpenis".into(),
+                parent: "/".into(),
+                entries: vec![],
+            },
+        ));
+        assert_eq!(tree.revision, rev0);
+        assert_eq!(tree.anim_seq, anim0);
+
+        // Agent creates files in the directory -> returns true, populates rows, keeps anim_seq stable.
+        assert!(tree.apply_root_listing_if_changed(
+            "srv",
+            FileListing {
+                path: "/niggerpenis".into(),
+                parent: "/".into(),
+                entries: vec![entry("HANDOFF_PROMPT.md", false), entry("graft", true)],
+            },
+        ));
+        assert_ne!(tree.revision, rev0);
+        assert_eq!(tree.anim_seq, anim0);
+        let names: Vec<String> = tree.visible_rows().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["graft", "HANDOFF_PROMPT.md"]);
+
+        // Subsequent identical poll returns false (zero idle repaints).
+        assert!(!tree.apply_root_listing_if_changed(
+            "srv",
+            FileListing {
+                path: "/niggerpenis".into(),
+                parent: "/".into(),
+                entries: vec![entry("graft", true), entry("HANDOFF_PROMPT.md", false)],
+            },
+        ));
+    }
+
+    #[test]
+    fn apply_child_listing_if_changed_prunes_deleted_expanded_subdirs() {
+        let mut tree = FileTreeState::default();
+        tree.apply_root_listing(
+            "srv",
+            FileListing {
+                path: "/proj".into(),
+                parent: "/".into(),
+                entries: vec![entry("sub", true)],
+            },
+        );
+        tree.toggle_dir("/proj/sub");
+        assert!(tree.apply_child_listing_if_changed(FileListing {
+            path: "/proj/sub".into(),
+            parent: "/proj".into(),
+            entries: vec![entry("a.rs", false)],
+        }));
+        assert!(!tree.apply_child_listing_if_changed(FileListing {
+            path: "/proj/sub".into(),
+            parent: "/proj".into(),
+            entries: vec![entry("a.rs", false)],
+        }));
+
+        // Remote agent deletes `sub` -> root refresh prunes stale expanded state.
+        assert!(tree.apply_root_listing_if_changed(
+            "srv",
+            FileListing {
+                path: "/proj".into(),
+                parent: "/".into(),
+                entries: vec![entry("README.md", false)],
+            },
+        ));
+        assert!(!tree.expanded.contains("/proj/sub"));
+        assert!(!tree.children.contains_key("/proj/sub"));
     }
 }

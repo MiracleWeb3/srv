@@ -1585,6 +1585,9 @@ pub struct Workspace {
     composer_input: Entity<TextInput>,
 
     file_tree: FileTreeState,
+    file_tree_root_seq: u64,
+    file_tree_bg_refresh_in_flight: bool,
+    file_tree_pending_retry: Option<(String, String)>,
     path_editing: bool,
     path_input: Entity<TextInput>,
     file_prompt_modal: FilePromptModal,
@@ -2066,6 +2069,9 @@ impl Workspace {
             composer_open: false,
             composer_input,
             file_tree: FileTreeState::default(),
+            file_tree_root_seq: 0,
+            file_tree_bg_refresh_in_flight: false,
+            file_tree_pending_retry: None,
             path_editing: false,
             path_input,
             file_prompt_modal,
@@ -2967,6 +2973,13 @@ impl Workspace {
                                 .insert(ev_host.clone(), std::time::Instant::now());
                             ws.online_map.insert(ev_host.clone(), true);
                             ws.refresh_access_requests(ev_host.clone(), cx);
+                            if ws.settings.show_files_in_explorer
+                                && (ws.file_tree.server_host == ev_host
+                                    || (ws.file_tree.server_host.is_empty()
+                                        && ws.active_server == ev_host))
+                            {
+                                ws.silent_refresh_file_tree(cx);
+                            }
                         }
                         NodeEvent::Heartbeat => {
                             ws.last_events_rx_by_server
@@ -3140,10 +3153,14 @@ impl Workspace {
                     .await;
                 ticks = ticks.wrapping_add(1);
                 let check_ext_update = ticks % 3 == 0;
+                let refresh_file_tree = ticks % 4 == 0;
                 let alive = this.update(cx, |ws, cx| {
                     let done = ws.session_notifier.poll_completed(std::time::Instant::now());
                     for nev in done {
                         ws.emit_session_notification(&nev, cx);
+                    }
+                    if refresh_file_tree {
+                        ws.poll_file_tree_refresh(cx);
                     }
                     if check_ext_update
                         && !matches!(ws.update_status, UpdateStatus::Applied { .. })
@@ -5689,6 +5706,9 @@ impl Workspace {
             while let Some(path) = ev_rx.recv().await {
                 let alive = this.update(cx, |ws, cx| {
                     ws.open_agent_file_in_code_view(&host, path, None, Some("Live edit"), cx);
+                    if ws.settings.show_files_in_explorer && ws.file_tree.server_host == host {
+                        ws.silent_refresh_file_tree(cx);
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -8479,6 +8499,8 @@ impl Workspace {
         let norm_new = dir.trim_end_matches('/');
         if self.file_tree.server_host != host || norm_cur != norm_new {
             self.open_tree_root(&host, &dir, cx);
+        } else {
+            self.silent_refresh_file_tree(cx);
         }
     }
 
@@ -9543,8 +9565,11 @@ impl Workspace {
         };
         let host = server_host.to_string();
         let req_path = path.to_string();
+        let req_path_clear = req_path.clone();
         let req_path_toast = req_path.clone();
         let hidden = self.file_tree.show_hidden;
+        self.file_tree_root_seq = self.file_tree_root_seq.wrapping_add(1);
+        let seq = self.file_tree_root_seq;
         self.file_tree.loading.insert(req_path.clone());
         self.file_tree.invalidate_cache();
         self.file_tree.error = None;
@@ -9557,9 +9582,14 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
+                    if ws.file_tree_root_seq != seq {
+                        return;
+                    }
+                    ws.file_tree.loading.remove(&req_path_clear);
                     match res {
                         Ok(listing) => {
                             let canonical = listing.path.clone();
+                            ws.file_tree_pending_retry = None;
                             ws.file_tree.apply_root_listing(&host, listing);
                             if record_recent {
                                 ws.record_recent_dir(&host, &canonical);
@@ -9571,6 +9601,10 @@ impl Workspace {
                         Err(e) => {
                             ws.file_tree.loading.clear();
                             ws.file_tree.invalidate_cache();
+                            if e.contains("404") || e.contains("not found") {
+                                ws.file_tree_pending_retry =
+                                    Some((host.clone(), req_path_toast.clone()));
+                            }
                             if !ws.maybe_open_superroot_waiting(&host, &e, cx) {
                                 ws.file_tree.error = Some(e.clone());
                                 if notify_toast {
@@ -9582,6 +9616,102 @@ impl Workspace {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    fn poll_file_tree_refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.sidebar_open
+            || !self.files_expanded
+            || !self.settings.show_files_in_explorer
+            || self.view_mode != ViewMode::Terminal
+        {
+            return;
+        }
+        self.silent_refresh_file_tree(cx);
+    }
+
+    /// Re-fetches the visible Explorer root (and expanded subdirectories) in the background
+    /// without flashing a loading state and without triggering a GPUI repaint when unchanged.
+    fn silent_refresh_file_tree(&mut self, cx: &mut Context<Self>) {
+        if self.file_tree_bg_refresh_in_flight || !self.settings.show_files_in_explorer {
+            return;
+        }
+        let (host, root) = if !self.file_tree.root_path.is_empty() {
+            let h = if !self.file_tree.server_host.is_empty() {
+                self.file_tree.server_host.clone()
+            } else {
+                self.active_server.clone()
+            };
+            (h, self.file_tree.root_path.clone())
+        } else if let Some((ref retry_host, ref retry_dir)) = self.file_tree_pending_retry {
+            if retry_host == &self.active_server || self.active_server.is_empty() {
+                (retry_host.clone(), retry_dir.clone())
+            } else {
+                return;
+            }
+        } else if !self.active_server.is_empty() && self.file_tree.error.is_none() {
+            let h = self.active_server.clone();
+            let dir = self.preferred_dir_for_server(&h);
+            (h, dir)
+        } else {
+            return;
+        };
+        if host.is_empty() || !self.online_map.get(&host).copied().unwrap_or(false) {
+            return;
+        }
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let hidden = self.file_tree.show_hidden;
+        let seq = self.file_tree_root_seq;
+        let expanded_dirs: Vec<String> = self
+            .file_tree
+            .expanded
+            .iter()
+            .take(8)
+            .cloned()
+            .collect();
+        self.file_tree_bg_refresh_in_flight = true;
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let root_res = client.list_files(&root, hidden).await.ok();
+            let mut sub_res = Vec::with_capacity(expanded_dirs.len());
+            if root_res.is_some() {
+                for dir in expanded_dirs {
+                    if let Ok(listing) = client.list_files(&dir, hidden).await {
+                        sub_res.push(listing);
+                    }
+                }
+            }
+            let _ = tx.send((root_res, sub_res));
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await.ok();
+            let _ = this.update(cx, |ws, cx| {
+                ws.file_tree_bg_refresh_in_flight = false;
+                if ws.file_tree_root_seq != seq {
+                    return;
+                }
+                let Some((Some(root_listing), sub_listings)) = res else {
+                    return;
+                };
+                ws.file_tree_pending_retry = None;
+                let mut changed = ws
+                    .file_tree
+                    .apply_root_listing_if_changed(&host, root_listing);
+                for sub in sub_listings {
+                    if ws.file_tree.expanded.contains(&sub.path)
+                        && ws.file_tree.apply_child_listing_if_changed(sub)
+                    {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -9699,9 +9829,14 @@ impl Workspace {
                     SidebarSection::Team => self.team_expanded = !self.team_expanded,
                     SidebarSection::Files => {
                         self.files_expanded = !self.files_expanded;
-                        if self.files_expanded && self.file_tree.root_path.is_empty() {
-                            let host = self.active_server.clone();
-                            self.load_tree_root(&host, "~", cx);
+                        if self.files_expanded {
+                            if self.file_tree.root_path.is_empty() {
+                                let host = self.active_server.clone();
+                                let dir = self.preferred_dir_for_server(&host);
+                                self.load_tree_root(&host, &dir, cx);
+                            } else {
+                                self.silent_refresh_file_tree(cx);
+                            }
                         }
                     }
                 }
@@ -9723,6 +9858,9 @@ impl Workspace {
                 if self.file_tree.toggle_dir(&path) {
                     self.load_tree_dir(&resolved_file_host, &path, cx);
                 } else {
+                    if self.file_tree.expanded.contains(&path) {
+                        self.silent_refresh_file_tree(cx);
+                    }
                     cx.notify();
                 }
             }
@@ -10403,6 +10541,8 @@ impl Workspace {
                 .unwrap_or_default();
             if self.settings.show_files_in_explorer {
                 let next_host = self.active_server.clone();
+                self.file_tree_root_seq = self.file_tree_root_seq.wrapping_add(1);
+                self.file_tree_pending_retry = None;
                 self.file_tree.reset_for_server(&next_host);
                 if !next_host.is_empty() {
                     let dir = self
