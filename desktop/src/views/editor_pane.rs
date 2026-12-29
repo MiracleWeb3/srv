@@ -94,7 +94,7 @@ fn should_bubble_editor_shortcut(
     if match_tab_hotkey(&lower, key_char, ctrl, alt, shift, platform).is_some() {
         return true;
     }
-    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r' | 'm')) {
+    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r')) {
         return true;
     }
     if !ctrl && !alt && !shift && !platform && matches!(lower.as_str(), "f1" | "f11") {
@@ -105,7 +105,7 @@ fn should_bubble_editor_shortcut(
             // Note: Ctrl+Shift+K is intentionally excluded so EditorPane's delete-line stays reachable.
             if matches!(
                 norm,
-                Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm' | '\\' | '=' | '+' | '-' | '_' | '0' | ')')
+                Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm' | 'j' | '\\' | '=' | '+' | '-' | '_' | '0' | ')')
             ) || matches!(lower.as_str(), "\\" | "=" | "+" | "-" | "_" | "0" | ")")
             {
                 return true;

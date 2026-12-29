@@ -171,7 +171,7 @@ pub(crate) fn should_bubble_terminal_shortcut(
     if emulator::match_tab_hotkey(&lower, key_char, ctrl, alt, shift, platform).is_some() {
         return true;
     }
-    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r' | 'm')) {
+    if alt && !ctrl && !platform && !shift && matches!(norm, Some('1'..='9' | 'r')) {
         return true;
     }
     if !ctrl && !alt && !shift && !platform && matches!(lower.as_str(), "f1" | "f3" | "f11") {
@@ -180,7 +180,7 @@ pub(crate) fn should_bubble_terminal_shortcut(
     if (ctrl || platform)
         && shift
         && !alt
-        && matches!(norm, Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm' | 'g'))
+        && matches!(norm, Some('p' | 'o' | 'b' | 'd' | 'w' | 'n' | 'm' | 'g' | 'j'))
     {
         return true;
     }
@@ -1620,13 +1620,24 @@ mod tests {
             ("n", "N"),
             ("m", "M"),
             ("g", "G"),
+            ("j", "J"),
             ("щ", "Щ"), // RU Ctrl+Shift+O
             ("з", "З"), // RU Ctrl+Shift+P
             ("п", "П"), // RU Ctrl+Shift+G
+            ("о", "О"), // RU Ctrl+Shift+J
         ] {
             assert!(
                 should_bubble_terminal_shortcut(k, Some(ch), true, false, true, false),
                 "expected Ctrl+Shift+{ch} to bubble to Workspace"
+            );
+        }
+
+        // Alt+M (EN, RU ь/Ь, macOS Option+M µ) MUST stay in the terminal (\x1bm) so
+        // Antigravity CLI "Send immediately" and Claude Code mode toggles work natively.
+        for (k, ch) in [("m", "m"), ("ь", "ь"), ("Ь", "Ь"), ("µ", "µ")] {
+            assert!(
+                !should_bubble_terminal_shortcut(k, Some(ch), false, true, false, false),
+                "Alt+{k} must pass through to remote PTY"
             );
         }
 
@@ -1641,10 +1652,6 @@ mod tests {
         assert!(should_bubble_terminal_shortcut("1", Some("1"), false, true, false, false));
         assert!(should_bubble_terminal_shortcut("9", Some("9"), false, true, false, false));
         assert!(should_bubble_terminal_shortcut("r", Some("r"), false, true, false, false));
-        assert!(should_bubble_terminal_shortcut("m", Some("m"), false, true, false, false));
-        assert!(should_bubble_terminal_shortcut("ь", Some("ь"), false, true, false, false));
-        assert!(should_bubble_terminal_shortcut("Ь", Some("Ь"), false, true, false, false));
-        assert!(should_bubble_terminal_shortcut("µ", Some("µ"), false, true, false, false));
         assert!(should_bubble_terminal_shortcut("f1", None, false, false, false, false));
         assert!(should_bubble_terminal_shortcut("f3", None, false, false, false, false));
         assert!(should_bubble_terminal_shortcut("f11", None, false, false, false, false));

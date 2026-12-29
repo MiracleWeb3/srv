@@ -135,7 +135,7 @@ pub fn render_titlebar_music_capsule(
             .active(|s| s.opacity(0.76))
             .tooltip(tooltip::tip(
                 "Music Player (YouTube Music · Spotify · SoundCloud · Radio)",
-                Some("Alt+M"),
+                Some("Ctrl+Shift+J"),
             ))
             .cursor_pointer()
             .flex()
@@ -229,7 +229,7 @@ pub fn render_titlebar_music_capsule(
         .gap(theme::s(6.0))
         .tooltip(tooltip::tip(
             format!("{title} [{badge}] · Click to toggle Music Deck"),
-            Some("Alt+M"),
+            Some("Ctrl+Shift+J"),
         ))
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
             cx.stop_propagation();

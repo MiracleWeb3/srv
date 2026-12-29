@@ -13044,7 +13044,7 @@ impl Workspace {
             PaletteItem {
                 title: "Music Player Deck".into(),
                 subtitle: "Pure-Rust audio · YouTube, Spotify, SoundCloud, Radio & Local".into(),
-                badge: "Alt+M".into(),
+                badge: "Ctrl+Shift+J".into(),
                 action: PaletteAction::ToggleMusic,
             },
             PaletteItem {
@@ -13873,14 +13873,13 @@ impl Workspace {
             }
         }
         let modal_open = self.has_blocking_overlay(window);
-        // Capture Alt+M (EN, RU ь/Ь, macOS Option+M µ) before focused panes/inputs so the Music Deck
-        // toggles reliably from Terminal, Editor, Sidebar, Arcade, or its own search field.
-        if mods.alt
-            && !mods.control
-            && !mods.platform
-            && !mods.shift
+        // Capture Ctrl/Cmd+Shift+J (EN + RU О) before focused panes/inputs so the Music Deck
+        // toggles reliably everywhere without hijacking terminal Alt+M (Send immediately / mode toggle).
+        if (mods.control || mods.platform)
+            && mods.shift
+            && !mods.alt
             && crate::terminal::emulator::normalize_hotkey(&ks.key, ks.key_char.as_deref())
-                == Some('m')
+                == Some('j')
             && (!modal_open || (self.music_deck_open && !self.confirm_modal_in_window(window)))
         {
             cx.stop_propagation();
@@ -20478,6 +20477,7 @@ impl Workspace {
                                             ("Pop Out / Dock Files", "Ctrl+Shift+O"),
                                             ("Remote Browser Window", "Ctrl+Shift+U"),
                                             ("Prompt Composer", "Ctrl+Shift+M"),
+                                            ("Music Player Deck", "Ctrl+Shift+J"),
                                             ("Settings & Themes", "Ctrl+,"),
                                             ("Keyboard Shortcuts", "Ctrl+Shift+?"),
                                         ],
@@ -26922,6 +26922,7 @@ fn match_workbench_hotkey(
             Some('p') => return Some(WorkbenchHotkey::TogglePalette),
             Some('g') => return Some(WorkbenchHotkey::ToggleMissionControl),
             Some('m') => return Some(WorkbenchHotkey::ToggleComposer),
+            Some('j') => return Some(WorkbenchHotkey::ToggleMusic),
             Some('b') => return Some(WorkbenchHotkey::ToggleSidebar),
             Some('d') => return Some(WorkbenchHotkey::ToggleSplit),
             Some('w') => return Some(WorkbenchHotkey::CloseTab),
@@ -26954,9 +26955,6 @@ fn match_workbench_hotkey(
     }
     if alt && !ctrl && !platform && !shift && norm == Some('r') {
         return Some(WorkbenchHotkey::RenameSession);
-    }
-    if alt && !ctrl && !platform && !shift && norm == Some('m') {
-        return Some(WorkbenchHotkey::ToggleMusic);
     }
     None
 }
@@ -27357,21 +27355,25 @@ mod tests {
             Some(WorkbenchHotkey::ToggleComposer)
         );
         assert_eq!(
-            match_workbench_hotkey("m", Some("m"), false, true, false, false),
+            match_workbench_hotkey("j", Some("J"), true, false, true, false),
             Some(WorkbenchHotkey::ToggleMusic)
         );
         assert_eq!(
-            match_workbench_hotkey("ь", Some("ь"), false, true, false, false),
+            match_workbench_hotkey("о", Some("О"), true, false, true, false),
             Some(WorkbenchHotkey::ToggleMusic)
         );
         assert_eq!(
-            match_workbench_hotkey("Ь", Some("Ь"), false, true, false, false),
+            match_workbench_hotkey("j", Some("J"), false, false, true, true),
             Some(WorkbenchHotkey::ToggleMusic)
         );
-        assert_eq!(
-            match_workbench_hotkey("µ", Some("µ"), false, true, false, false),
-            Some(WorkbenchHotkey::ToggleMusic)
-        );
+        // Alt+M (EN, RU ь/Ь, macOS Option+M µ) must NEVER be stolen from terminal TUIs.
+        for (k, ch) in [("m", "m"), ("ь", "ь"), ("Ь", "Ь"), ("µ", "µ")] {
+            assert_eq!(
+                match_workbench_hotkey(k, Some(ch), false, true, false, false),
+                None,
+                "Alt+{k} must not match a workbench hotkey"
+            );
+        }
         assert_eq!(
             match_workbench_hotkey("b", None, true, false, true, false),
             Some(WorkbenchHotkey::ToggleSidebar)
