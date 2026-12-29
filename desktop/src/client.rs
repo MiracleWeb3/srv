@@ -443,6 +443,7 @@ pub struct CreateGrantReq {
     pub allow_desktop: bool,
     pub allow_web: bool,
     pub allow_shell: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_agents: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub isolated_agents: Vec<String>,

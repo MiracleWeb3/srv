@@ -516,6 +516,7 @@ impl GatewayState {
             allow_web: gr.allow_web,
             allow_shell: gr.allow_shell,
             allowed_agents: gr.allowed_agents.clone().unwrap_or_default(),
+            isolated_agents: gr.isolated_agents.clone(),
             allowed_dirs: gr.allowed_dirs.clone(),
             max_sessions: gr.max_sessions,
             memory_mb: gr.memory_mb,
@@ -571,6 +572,8 @@ struct GrantViewOut {
     allow_shell: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     allowed_agents: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    isolated_agents: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     allowed_dirs: Vec<String>,
     #[serde(skip_serializing_if = "is_zero_i32_ref")]
@@ -1223,6 +1226,7 @@ pub async fn handle_request(
             };
             #[derive(Deserialize)]
             struct PathsReq {
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 paths: Vec<String>,
             }
             let Ok(pr) = serde_json::from_slice::<PathsReq>(&body.to_bytes()) else {
@@ -1656,6 +1660,31 @@ async fn handle_admin_access_requests(
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_true<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+fn deserialize_double_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
 async fn handle_admin_grants(
     state: &GatewayState,
     method: Method,
@@ -1682,29 +1711,31 @@ async fn handle_admin_grants(
             #[derive(Deserialize)]
             struct CreateReq {
                 id: String,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 label: String,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 full_access: bool,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 read_only: bool,
-                #[serde(default = "d_true")]
+                #[serde(default = "d_true", deserialize_with = "deserialize_null_true")]
                 allow_desktop: bool,
-                #[serde(default = "d_true")]
+                #[serde(default = "d_true", deserialize_with = "deserialize_null_true")]
                 allow_web: bool,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 allow_shell: bool,
                 #[serde(default)]
-                allowed_agents: Vec<String>,
-                #[serde(default)]
+                allowed_agents: Option<Vec<String>>,
+                #[serde(default, deserialize_with = "deserialize_null_default")]
+                isolated_agents: Vec<String>,
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 allowed_dirs: Vec<String>,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 max_sessions: i32,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 memory_mb: i32,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 cpu_percent: i32,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_default")]
                 expires_at: i64,
             }
             fn d_true() -> bool {
@@ -1712,6 +1743,11 @@ async fn handle_admin_grants(
             }
             let Ok(creq) = serde_json::from_slice::<CreateReq>(&body.to_bytes()) else {
                 return text_resp(StatusCode::BAD_REQUEST, "invalid JSON");
+            };
+            let allowed_agents = if creq.full_access {
+                None
+            } else {
+                creq.allowed_agents.filter(|v| !v.is_empty())
             };
             let gr = Grant {
                 id: creq.id,
@@ -1724,10 +1760,11 @@ async fn handle_admin_grants(
                 allow_desktop: creq.allow_desktop,
                 allow_web: creq.allow_web,
                 allow_shell: if creq.full_access { true } else { creq.allow_shell },
-                allowed_agents: if creq.full_access || creq.allowed_agents.is_empty() {
-                    None
+                allowed_agents,
+                isolated_agents: if creq.full_access {
+                    Vec::new()
                 } else {
-                    Some(creq.allowed_agents)
+                    creq.isolated_agents
                 },
                 allowed_dirs: if creq.full_access {
                     Vec::new()
@@ -1766,8 +1803,12 @@ async fn handle_admin_grants(
                 allow_desktop: Option<bool>,
                 allow_web: Option<bool>,
                 allow_shell: Option<bool>,
-                allowed_agents: Option<Vec<String>>,
-                allowed_dirs: Option<Vec<String>>,
+                #[serde(default, deserialize_with = "deserialize_double_option")]
+                allowed_agents: Option<Option<Vec<String>>>,
+                #[serde(default, deserialize_with = "deserialize_double_option")]
+                isolated_agents: Option<Option<Vec<String>>>,
+                #[serde(default, deserialize_with = "deserialize_double_option")]
+                allowed_dirs: Option<Option<Vec<String>>>,
                 max_sessions: Option<i32>,
                 memory_mb: Option<i32>,
                 cpu_percent: Option<i32>,
@@ -1783,11 +1824,14 @@ async fn handle_admin_grants(
             if let Some(v) = preq.allow_desktop { gr.allow_desktop = v; }
             if let Some(v) = preq.allow_web { gr.allow_web = v; }
             if let Some(v) = preq.allow_shell { gr.allow_shell = v; }
-            if let Some(v) = preq.allowed_agents {
-                gr.allowed_agents = if v.is_empty() { None } else { Some(v) };
+            if let Some(opt_agents) = preq.allowed_agents {
+                gr.allowed_agents = opt_agents.filter(|v| !v.is_empty());
             }
-            if let Some(v) = preq.allowed_dirs {
-                gr.allowed_dirs = v;
+            if let Some(opt_iso) = preq.isolated_agents {
+                gr.isolated_agents = opt_iso.unwrap_or_default();
+            }
+            if let Some(opt_dirs) = preq.allowed_dirs {
+                gr.allowed_dirs = opt_dirs.unwrap_or_default();
             }
             if let Some(v) = preq.max_sessions { gr.max_sessions = v; }
             if let Some(v) = preq.memory_mb { gr.memory_mb = v; }
@@ -1796,6 +1840,12 @@ async fn handle_admin_grants(
             if gr.full_access {
                 gr.read_only = false;
                 gr.allow_shell = true;
+                gr.allowed_agents = None;
+                gr.isolated_agents.clear();
+                gr.allowed_dirs.clear();
+                gr.max_sessions = 0;
+                gr.memory_mb = 0;
+                gr.cpu_percent = 0;
             }
             match state.grants.upsert(gr) {
                 Ok(saved) => {
@@ -2027,8 +2077,9 @@ mod tests {
             serde_json::from_str(owner_sess_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let owner_sid = owner_sess["id"].as_str().unwrap();
 
-        // 2. Owner creates a full_access grant (`hydro`) and claims its one-time invite
-        let body = r#"{"id":"hydro","label":"Hydro","full_access":true}"#;
+        // 2. Owner creates a full_access grant (`hydro`) using exact Desktop/Web payload
+        //    (including `"allowed_agents": null` and empty arrays) and claims its one-time invite.
+        let body = r#"{"id":"hydro","label":"hydrotool","full_access":true,"read_only":false,"allow_desktop":true,"allow_web":true,"allow_shell":true,"allowed_agents":null,"isolated_agents":[],"allowed_dirs":[],"max_sessions":0,"memory_mb":0,"cpu_percent":0,"expires_at":0}"#;
         let create = http_req(
             addr,
             &format!(
@@ -2042,6 +2093,39 @@ mod tests {
         let created: serde_json::Value =
             serde_json::from_str(create.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let code = created["invite_code"].as_str().unwrap();
+
+        // Also verify PATCH can restrict allowed_agents and then clear back to All Agents via `null`
+        let dev_body = r#"{"id":"devnull","label":"Dev","full_access":false,"read_only":false,"allow_desktop":true,"allow_web":true,"allow_shell":true,"allowed_agents":["claude"],"isolated_agents":["codex"],"allowed_dirs":["/tmp"],"max_sessions":2,"memory_mb":2048,"cpu_percent":100}"#;
+        let dev_create = http_req(
+            addr,
+            &format!(
+                "POST /api/admin/grants HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer owner-secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                dev_body.len(),
+                dev_body
+            ),
+        )
+        .await;
+        assert!(dev_create.starts_with("HTTP/1.1 201"), "dev create resp: {dev_create}");
+        let dev_created: serde_json::Value =
+            serde_json::from_str(dev_create.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(dev_created["allowed_agents"], serde_json::json!(["claude"]));
+        assert_eq!(dev_created["isolated_agents"], serde_json::json!(["codex"]));
+
+        let patch_clear = r#"{"allowed_agents":null,"isolated_agents":null}"#;
+        let dev_patch = http_req(
+            addr,
+            &format!(
+                "PATCH /api/admin/grants/devnull HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer owner-secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                patch_clear.len(),
+                patch_clear
+            ),
+        )
+        .await;
+        assert!(dev_patch.starts_with("HTTP/1.1 200"), "dev patch resp: {dev_patch}");
+        let dev_patched: serde_json::Value =
+            serde_json::from_str(dev_patch.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(dev_patched.get("allowed_agents").is_none(), "expected allowed_agents cleared: {dev_patched}");
+        assert!(dev_patched.get("isolated_agents").is_none(), "expected isolated_agents cleared: {dev_patched}");
 
         // QR SVG works
         let qr = http_req(

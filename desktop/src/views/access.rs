@@ -2001,6 +2001,8 @@ pub fn render_access_modal(
                                 .child(field_label("Access Role"))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
                                         .gap(theme::s(8.0))
                                         .children(
@@ -2032,6 +2034,7 @@ pub fn render_access_modal(
                                                         "access-role-card-{key}"
                                                     )))
                                                     .flex_1()
+                                                    .min_w_0()
                                                     .p(theme::s(9.0))
                                                     .rounded(theme::s(8.0))
                                                     .bg(if active {
