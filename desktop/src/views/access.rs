@@ -1123,12 +1123,17 @@ fn render_worker_card(
                             .gap(theme::s(8.0))
                             .child(
                                 div()
+                                    .flex_1()
                                     .flex()
                                     .items_center()
                                     .gap(theme::s(8.0))
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family(theme::mono_font_family())
                                             .text_size(theme::st(11.5))
                                             .text_color(theme::ink_primary())
@@ -1136,18 +1141,20 @@ fn render_worker_card(
                                     )
                                     .child(chip(mode_label.into(), mode_color)),
                             )
-                            .child(danger_btn_id(
-                                format!("grant-{gid}-pg-{pi}-revoke"),
-                                "Revoke",
-                                Some("Revoke this Super Root folder override"),
-                                move |w, cx| {
-                                    cb_rev(
-                                        AccessAction::RevokeGrantPath(gid.clone(), p.clone()),
-                                        w,
-                                        cx,
-                                    );
-                                },
-                            ))
+                            .child(
+                                div().flex_shrink_0().child(danger_btn_id(
+                                    format!("grant-{gid}-pg-{pi}-revoke"),
+                                    "Revoke",
+                                    Some("Revoke this Super Root folder override"),
+                                    move |w, cx| {
+                                        cb_rev(
+                                            AccessAction::RevokeGrantPath(gid.clone(), p.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
                     })),
             )
         })
@@ -1204,12 +1211,16 @@ fn render_worker_card(
                             .gap(theme::s(8.0))
                             .child(
                                 div()
+                                    .flex_1()
                                     .flex()
                                     .items_center()
                                     .gap(theme::s(8.0))
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(theme::st(11.5))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme::ink_primary())
@@ -1217,6 +1228,8 @@ fn render_worker_card(
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .font_family(theme::mono_font_family())
                                             .text_size(theme::st(10.5))
                                             .text_color(theme::ink_muted())
@@ -1226,18 +1239,20 @@ fn render_worker_card(
                                             ))),
                                     ),
                             )
-                            .child(danger_btn_id(
-                                format!("grant-{gid}-dev-{did}-revoke"),
-                                "Revoke",
-                                Some("Sign out this device without affecting others"),
-                                move |w, cx| {
-                                    cb_rev(
-                                        AccessAction::RevokeDevice(gid.clone(), did.clone()),
-                                        w,
-                                        cx,
-                                    );
-                                },
-                            ))
+                            .child(
+                                div().flex_shrink_0().child(danger_btn_id(
+                                    format!("grant-{gid}-dev-{did}-revoke"),
+                                    "Revoke",
+                                    Some("Sign out this device without affecting others"),
+                                    move |w, cx| {
+                                        cb_rev(
+                                            AccessAction::RevokeDevice(gid.clone(), did.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
                     })),
             )
         })
@@ -1278,11 +1293,15 @@ fn render_worker_card(
                             .justify_between()
                             .child(
                                 div()
+                                    .flex_1()
                                     .flex()
                                     .items_center()
                                     .gap(theme::s(8.0))
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .w(theme::s(6.0))
                                             .h(theme::s(6.0))
                                             .rounded(theme::s(3.0))
@@ -1296,12 +1315,16 @@ fn render_worker_card(
                                     )
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_size(theme::st(12.0))
                                             .text_color(theme::ink_primary())
                                             .child(SharedString::from(sess.display_title())),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family(theme::mono_font_family())
                                             .text_size(theme::st(10.5))
                                             .text_color(theme::ink_muted())
@@ -1314,6 +1337,7 @@ fn render_worker_card(
                             .child(
                                 div()
                                     .id(SharedString::from(format!("grant-sess-acts-{}", sess.id)))
+                                    .flex_shrink_0()
                                     .flex()
                                     .gap(theme::s(5.0))
                                     .child(card_btn_id(
@@ -1387,8 +1411,26 @@ fn format_relative_age(now_ts: i64, ts: i64) -> String {
     }
 }
 
-/// Renders clean human Invite modal with 1-time invite link, 8-char code, QR code,
-/// and 1-click "New Invite" regeneration (no raw curl|sh or irm|iex clutter).
+fn format_invite_ttl(now_ts: i64, expires_at: i64) -> Option<String> {
+    if expires_at <= 0 {
+        return None;
+    }
+    let diff = expires_at - now_ts;
+    if diff <= 0 {
+        return Some("Expired".into());
+    }
+    if diff < 3600 {
+        Some(format!("Expires in {}m", (diff / 60).max(1)))
+    } else if diff < 86400 {
+        Some(format!("Expires in {}h", (diff / 3600).max(1)))
+    } else {
+        Some(format!("Expires in {}d", (diff / 86400).max(1)))
+    }
+}
+
+/// Renders clean human Invite modal with scaled rounded QR card, inline copy rows for the
+/// 1-time invite link, prominent scannable 8-char pairing code, unclipped CLI command,
+/// and dedicated modal footer with "New Invite" regeneration & "Done".
 pub fn render_invite_qr_modal(
     grant: &GrantView,
     copied_key: Option<&str>,
@@ -1398,6 +1440,7 @@ pub fn render_invite_qr_modal(
 ) -> AnyElement {
     let close_bg = on_close.clone();
     let close_btn = on_close.clone();
+    let close_done = on_close;
     let grant_id_issue = grant.id.clone();
 
     let has_one_time = !grant.invite_url.is_empty() && !grant.invite_code.is_empty();
@@ -1415,18 +1458,132 @@ pub fn render_invite_qr_modal(
     } else {
         "Developer"
     };
-
-    let mut rows: Vec<(&'static str, String)> = Vec::new();
-    if has_one_time {
-        rows.push(("One-Time Invite Link", grant.invite_url.clone()));
-        rows.push(("Invite Code", grant.invite_code.clone()));
-        rows.push(("SRV CLI", format!("srv join '{}'", grant.invite_url)));
+    let role_color = if grant.full_access || grant.read_only {
+        theme::waiting()
     } else {
-        rows.push(("Direct Web URL", grant.web_url.clone()));
-        if !grant.join_cmd.is_empty() {
-            rows.push(("SRV CLI", grant.join_cmd.clone()));
+        theme::accent_link()
+    };
+
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let ttl_text = if has_one_time {
+        format_invite_ttl(now_ts, grant.invite_expires_at)
+    } else {
+        None
+    };
+
+    let display_label = (!grant.label.trim().is_empty() && grant.label.trim() != grant.id.trim())
+        .then(|| grant.label.trim().to_string());
+
+    let cli_cmd = if has_one_time {
+        format!("srv join '{}'", grant.invite_url)
+    } else {
+        grant.join_cmd.clone()
+    };
+
+    let render_copy_btn = |id: String,
+                           label_for_tip: &'static str,
+                           btn_text: &'static str,
+                           primary: bool,
+                           is_copied: bool,
+                           height: f32,
+                           val: String,
+                           cb: std::rc::Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)>| {
+        let lbl = label_for_tip.to_string();
+        div()
+            .id(SharedString::from(id))
+            .w(theme::s(98.0))
+            .h(theme::s(height))
+            .px(theme::s(10.0))
+            .rounded(theme::s(7.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(theme::s(5.0))
+            .bg(if is_copied {
+                theme::ready_tint()
+            } else if primary {
+                theme::btn_primary_bg()
+            } else {
+                theme::bg_elevated()
+            })
+            .border_1()
+            .border_color(if is_copied {
+                theme::ready()
+            } else if primary {
+                theme::btn_primary_bg()
+            } else {
+                theme::border_strong()
+            })
+            .hover(move |s| {
+                if is_copied {
+                    s.bg(theme::ready_tint())
+                } else if primary {
+                    s.bg(theme::btn_primary_hover())
+                } else {
+                    s.bg(theme::bg_input_hover()).text_color(theme::ink_bright())
+                }
+            })
+            .tab_index(0)
+            .focus(|s| s.shadow(ui::focus_ring_shadow()))
+            .active(|s| s.opacity(0.78))
+            .tooltip(tooltip::tip(format!("Copy {label_for_tip}"), None))
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_size(theme::st(11.5))
+            .font_weight(if primary {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
+            .text_color(if is_copied {
+                theme::ready()
+            } else if primary {
+                theme::btn_primary_fg()
+            } else {
+                theme::ink_primary()
+            })
+            .on_click(move |_, w, cx| {
+                cx.stop_propagation();
+                cb(lbl.clone(), val.clone(), w, cx);
+            })
+            .child(icons::icon(
+                if is_copied { icons::CHECK } else { icons::COPY },
+                12.0,
+                if is_copied {
+                    theme::ready()
+                } else if primary {
+                    theme::btn_primary_fg()
+                } else {
+                    theme::ink_primary()
+                },
+            ))
+            .child(if is_copied { "Copied" } else { btn_text })
+    };
+
+    let on_copy_rc: std::rc::Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)> =
+        std::rc::Rc::new(on_copy);
+
+    let link_label = if has_one_time {
+        "One-Time Invite Link"
+    } else {
+        "Direct Web URL"
+    };
+    let link_copied = copied_key == Some(link_label);
+    let code_copied = copied_key == Some("Invite Code");
+    let cli_copied = copied_key == Some("SRV CLI");
+
+    let footer_note = if has_one_time {
+        match &ttl_text {
+            Some(ttl) => format!("One-time link · burns after first sign-in · {ttl}"),
+            None => "One-time link · burns after first sign-in".to_string(),
         }
-    }
+    } else {
+        "Previous invite already used · connected devices stay signed in".to_string()
+    };
 
     div()
         .id("qr-backdrop")
@@ -1442,8 +1599,8 @@ pub fn render_invite_qr_modal(
         })
         .child(ui::maybe_animate(
             div()
-                .w(theme::s(740.0))
-                .max_w(gpui::relative(0.92))
+                .w(theme::s(780.0))
+                .max_w(gpui::relative(0.94))
                 .bg(theme::bg_canvas())
                 .border_1()
                 .border_color(theme::border_widget())
@@ -1453,37 +1610,55 @@ pub fn render_invite_qr_modal(
                 .flex_col()
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // Header: Identity + Role pill + Close
                 .child(
                     div()
-                        .h(theme::s(40.0))
-                        .px(theme::s(16.0))
+                        .h(theme::s(44.0))
+                        .px(theme::s(18.0))
                         .bg(theme::bg_rail())
                         .border_b_1()
                         .border_color(theme::border_subtle())
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(theme::s(12.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(theme::s(8.0))
-                                .min_w_0()
                                 .overflow_hidden()
                                 .child(icons::icon(icons::PERSON, 15.0, theme::accent_link()))
                                 .child(
                                     div()
                                         .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_size(theme::st(13.0))
+                                        .text_size(theme::st(13.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::ink_bright())
                                         .child(SharedString::from(format!("Invite — {}", grant.id))),
+                                )
+                                .when_some(display_label, |row, lbl| {
+                                    row.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(theme::st(12.0))
+                                            .text_color(theme::ink_muted())
+                                            .child(SharedString::from(lbl)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(chip(role_badge.into(), role_color)),
                                 ),
                         )
                         .child(
                             div()
                                 .id("qr-close-btn")
+                                .flex_shrink_0()
                                 .w(theme::s(26.0))
                                 .h(theme::s(26.0))
                                 .rounded(theme::s(6.0))
@@ -1507,7 +1682,7 @@ pub fn render_invite_qr_modal(
                     let status_lbl = grant.status.clone();
                     el.child(
                         div()
-                            .px(theme::s(16.0))
+                            .px(theme::s(18.0))
                             .py(theme::s(8.0))
                             .bg(theme::waiting_tint())
                             .border_b_1()
@@ -1520,28 +1695,45 @@ pub fn render_invite_qr_modal(
                             ))),
                     )
                 })
+                // Body: Framed QR stage + Credentials stack
                 .child(
                     div()
-                        .p(theme::s(18.0))
+                        .p(theme::s(20.0))
+                        .w_full()
+                        .min_w_0()
                         .flex()
-                        .gap(theme::s(18.0))
-                        .items_start()
+                        .gap(theme::s(20.0))
+                        .items_center()
                         .overflow_hidden()
+                        // Left: Machined QR Card
                         .child(
                             div()
                                 .flex_shrink_0()
+                                .px(theme::s(13.0))
+                                .py(theme::s(14.0))
+                                .rounded(theme::s(12.0))
+                                .bg(theme::bg_surface())
+                                .border_1()
+                                .border_color(theme::border_subtle())
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .gap(theme::s(6.0))
+                                .justify_center()
+                                .gap(theme::s(9.0))
                                 .child(qr_el)
                                 .child(
                                     div()
-                                        .text_size(theme::st(10.5))
+                                        .whitespace_nowrap()
+                                        .text_size(theme::st(11.0))
                                         .text_color(theme::ink_muted())
-                                        .child("Scan with phone camera"),
+                                        .child(if has_one_time {
+                                            "Scan with phone"
+                                        } else {
+                                            "Direct web URL"
+                                        }),
                                 ),
                         )
+                        // Right: Share Credentials Stack
                         .child(
                             div()
                                 .flex_1()
@@ -1549,223 +1741,494 @@ pub fn render_invite_qr_modal(
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(theme::s(11.0))
+                                .justify_between()
+                                .gap(theme::s(14.0))
+                                // Used-invite notice when no active one-time invite exists
+                                .when(!has_one_time, |col| {
+                                    col.child(
+                                        div()
+                                            .px(theme::s(12.0))
+                                            .py(theme::s(9.0))
+                                            .rounded(theme::s(8.0))
+                                            .bg(theme::bg_surface())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(3.0))
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(12.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::ink_bright())
+                                                    .child("Previous one-time invite was used or expired"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(11.0))
+                                                    .text_color(theme::ink_muted())
+                                                    .child("Click New Invite below to generate a fresh link without signing out existing devices."),
+                                            ),
+                                    )
+                                })
+                                // 1. Primary Invite Link (or Direct Web URL)
+                                .when(!primary_url.trim().is_empty(), |col| {
+                                    let url_for_box = primary_url.clone();
+                                    let url_for_tip = primary_url.clone();
+                                    let url_for_btn = primary_url.clone();
+                                    let cb_box = on_copy_rc.clone();
+                                    let lbl_box = link_label.to_string();
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(5.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(theme::s(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::st(11.5))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme::ink_secondary())
+                                                            .child(link_label),
+                                                    )
+                                                    .when(has_one_time, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .px(theme::s(6.0))
+                                                                .py(theme::s(1.0))
+                                                                .rounded(theme::s(4.0))
+                                                                .bg(theme::accent_tint())
+                                                                .text_size(theme::st(10.0))
+                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                .text_color(theme::accent_link())
+                                                                .child("Recommended"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(theme::s(8.0))
+                                                    .child(
+                                                        div()
+                                                            .id("qr-copy-box-0")
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .h(theme::s(34.0))
+                                                            .px(theme::s(10.0))
+                                                            .rounded(theme::s(7.0))
+                                                            .bg(theme::bg_rail())
+                                                            .border_1()
+                                                            .border_color(if link_copied {
+                                                                theme::ready()
+                                                            } else {
+                                                                theme::border_strong()
+                                                            })
+                                                            .hover(|s| {
+                                                                s.bg(theme::bg_elevated())
+                                                                    .border_color(theme::accent())
+                                                            })
+                                                            .tab_index(0)
+                                                            .focus(|s| {
+                                                                s.shadow(ui::focus_ring_shadow())
+                                                            })
+                                                            .active(|s| s.opacity(0.8))
+                                                            .tooltip(tooltip::tip(
+                                                                format!("Click to copy:\n{url_for_tip}"),
+                                                                None,
+                                                            ))
+                                                            .cursor_pointer()
+                                                            .overflow_hidden()
+                                                            .flex()
+                                                            .items_center()
+                                                            .on_click(move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb_box(
+                                                                    lbl_box.clone(),
+                                                                    url_for_box.clone(),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .font_family(
+                                                                        theme::mono_font_family(),
+                                                                    )
+                                                                    .text_size(theme::st(11.5))
+                                                                    .text_color(
+                                                                        theme::ink_primary(),
+                                                                    )
+                                                                    .child(SharedString::from(
+                                                                        primary_url.clone(),
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(render_copy_btn(
+                                                        "qr-copy-btn-0".into(),
+                                                        link_label,
+                                                        if has_one_time { "Copy Link" } else { "Copy" },
+                                                        has_one_time,
+                                                        link_copied,
+                                                        34.0,
+                                                        url_for_btn,
+                                                        on_copy_rc.clone(),
+                                                    )),
+                                            ),
+                                    )
+                                })
+                                // 2. Prominent Scannable Invite Code Card
+                                .when(has_one_time, |col| {
+                                    let code_for_box = grant.invite_code.clone();
+                                    let code_for_btn = grant.invite_code.clone();
+                                    let cb_box = on_copy_rc.clone();
+                                    let code_meta = match &ttl_text {
+                                        Some(ttl) => format!("Single-use · {ttl}"),
+                                        None => "Single-use pairing code".to_string(),
+                                    };
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(5.0))
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(11.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::ink_secondary())
+                                                    .child("Invite Code"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(theme::s(8.0))
+                                                    .child(
+                                                        div()
+                                                            .id("qr-copy-box-1")
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .h(theme::s(38.0))
+                                                            .px(theme::s(12.0))
+                                                            .rounded(theme::s(7.0))
+                                                            .bg(theme::bg_surface())
+                                                            .border_1()
+                                                            .border_color(if code_copied {
+                                                                theme::ready()
+                                                            } else {
+                                                                theme::border_strong()
+                                                            })
+                                                            .hover(|s| {
+                                                                s.bg(theme::bg_elevated())
+                                                                    .border_color(theme::accent())
+                                                            })
+                                                            .tab_index(0)
+                                                            .focus(|s| {
+                                                                s.shadow(ui::focus_ring_shadow())
+                                                            })
+                                                            .active(|s| s.opacity(0.84))
+                                                            .tooltip(tooltip::tip(
+                                                                "Click to copy pairing code",
+                                                                None,
+                                                            ))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(theme::s(10.0))
+                                                            .overflow_hidden()
+                                                            .on_click(move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb_box(
+                                                                    "Invite Code".into(),
+                                                                    code_for_box.clone(),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .whitespace_nowrap()
+                                                                    .font_family(
+                                                                        theme::mono_font_family(),
+                                                                    )
+                                                                    .text_size(theme::st(15.5))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(theme::ink_bright())
+                                                                    .child(SharedString::from(
+                                                                        grant.invite_code.clone(),
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(theme::st(11.0))
+                                                                    .text_color(theme::ink_muted())
+                                                                    .child(SharedString::from(
+                                                                        code_meta,
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(render_copy_btn(
+                                                        "qr-copy-btn-1".into(),
+                                                        "Invite Code",
+                                                        "Copy",
+                                                        false,
+                                                        code_copied,
+                                                        38.0,
+                                                        code_for_btn,
+                                                        on_copy_rc.clone(),
+                                                    )),
+                                            ),
+                                    )
+                                })
+                                // 3. SRV CLI Command Row (full width, clean truncation, zero edge clipping)
+                                .when(!cli_cmd.trim().is_empty(), |col| {
+                                    let cli_for_box = cli_cmd.clone();
+                                    let cli_for_tip = cli_cmd.clone();
+                                    let cli_for_btn = cli_cmd.clone();
+                                    let cb_box = on_copy_rc.clone();
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(5.0))
+                                            .child(
+                                                div()
+                                                    .text_size(theme::st(11.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::ink_secondary())
+                                                    .child("SRV CLI"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(theme::s(8.0))
+                                                    .child(
+                                                        div()
+                                                            .id("qr-copy-box-2")
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .h(theme::s(32.0))
+                                                            .px(theme::s(10.0))
+                                                            .rounded(theme::s(7.0))
+                                                            .bg(theme::bg_rail())
+                                                            .border_1()
+                                                            .border_color(if cli_copied {
+                                                                theme::ready()
+                                                            } else {
+                                                                theme::border_strong()
+                                                            })
+                                                            .hover(|s| {
+                                                                s.bg(theme::bg_elevated())
+                                                                    .border_color(theme::accent())
+                                                            })
+                                                            .tab_index(0)
+                                                            .focus(|s| {
+                                                                s.shadow(ui::focus_ring_shadow())
+                                                            })
+                                                            .active(|s| s.opacity(0.8))
+                                                            .tooltip(tooltip::tip(
+                                                                format!("Click to copy:\n{cli_for_tip}"),
+                                                                None,
+                                                            ))
+                                                            .cursor_pointer()
+                                                            .overflow_hidden()
+                                                            .flex()
+                                                            .items_center()
+                                                            .on_click(move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb_box(
+                                                                    "SRV CLI".into(),
+                                                                    cli_for_box.clone(),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .font_family(
+                                                                        theme::mono_font_family(),
+                                                                    )
+                                                                    .text_size(theme::st(10.5))
+                                                                    .text_color(
+                                                                        theme::ink_secondary(),
+                                                                    )
+                                                                    .child(SharedString::from(
+                                                                        cli_cmd.clone(),
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(render_copy_btn(
+                                                        "qr-copy-btn-2".into(),
+                                                        "SRV CLI",
+                                                        "Copy",
+                                                        false,
+                                                        cli_copied,
+                                                        32.0,
+                                                        cli_for_btn,
+                                                        on_copy_rc.clone(),
+                                                    )),
+                                            ),
+                                    )
+                                }),
+                        ),
+                )
+                // Dedicated Footer: Security hint on left + New Invite & Done on right
+                .child(
+                    div()
+                        .px(theme::s(18.0))
+                        .py(theme::s(11.0))
+                        .bg(theme::bg_rail())
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(6.0))
+                                .overflow_hidden()
+                                .child(icons::icon(icons::SHIELD, 12.5, theme::ink_muted()))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(theme::st(11.0))
+                                        .text_color(theme::ink_muted())
+                                        .child(SharedString::from(footer_note)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(8.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "qr-new-invite-{}",
+                                            grant.id
+                                        )))
+                                        .h(theme::s(28.0))
+                                        .px(theme::s(11.0))
+                                        .rounded(theme::s(6.0))
+                                        .bg(if !has_one_time {
+                                            theme::btn_primary_bg()
+                                        } else {
+                                            theme::bg_input()
+                                        })
+                                        .border_1()
+                                        .border_color(if !has_one_time {
+                                            theme::btn_primary_bg()
+                                        } else {
+                                            theme::border_strong()
+                                        })
+                                        .hover(move |s| {
+                                            if !has_one_time {
+                                                s.bg(theme::btn_primary_hover())
+                                            } else {
+                                                s.bg(theme::bg_input_hover())
+                                                    .text_color(theme::ink_bright())
+                                            }
+                                        })
+                                        .tab_index(0)
+                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                        .active(|s| s.opacity(0.78))
+                                        .tooltip(tooltip::tip(
+                                            "Generate a fresh one-time invite link without signing out existing devices",
+                                            None,
+                                        ))
+                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap(theme::s(8.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(theme::s(6.0))
-                                                .child(chip(
-                                                    role_badge.into(),
-                                                    if grant.full_access {
-                                                        theme::waiting()
-                                                    } else {
-                                                        theme::accent_link()
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_size(theme::st(11.0))
-                                                        .text_color(theme::ink_muted())
-                                                        .child(if has_one_time {
-                                                            "One-time link · burns after first sign-in"
-                                                        } else {
-                                                            "Previous one-time invite already used"
-                                                        }),
-                                                ),
-                                        )
-                                        .child(card_btn_id(
-                                            format!("qr-new-invite-{}", grant.id),
-                                            "New Invite",
-                                            !has_one_time,
-                                            Some("Generate a fresh one-time invite link without signing out existing devices"),
-                                            move |w, cx| {
-                                                on_issue_invite(grant_id_issue.clone(), w, cx);
+                                        .gap(theme::s(5.0))
+                                        .whitespace_nowrap()
+                                        .text_size(theme::st(11.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if !has_one_time {
+                                            theme::btn_primary_fg()
+                                        } else {
+                                            theme::ink_primary()
+                                        })
+                                        .on_click(move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            on_issue_invite(grant_id_issue.clone(), w, cx);
+                                        })
+                                        .child(icons::icon(
+                                            icons::REFRESH,
+                                            12.0,
+                                            if !has_one_time {
+                                                theme::btn_primary_fg()
+                                            } else {
+                                                theme::ink_primary()
                                             },
-                                        )),
+                                        ))
+                                        .child("New Invite"),
                                 )
-                                .children(rows.into_iter().enumerate().map(|(ridx, (label, val))| {
-                                    let is_primary_cmd = ridx == 0;
-                                    let is_copied = copied_key == Some(label);
-                                    let cb_btn = on_copy.clone();
-                                    let cb_box = on_copy.clone();
-                                    let lbl_btn = label.to_string();
-                                    let lbl_box = label.to_string();
-                                    let v_btn = val.clone();
-                                    let v_box = val.clone();
+                                .child(
                                     div()
-                                        .min_w_0()
+                                        .id("qr-done-btn")
+                                        .h(theme::s(28.0))
+                                        .px(theme::s(12.0))
+                                        .rounded(theme::s(6.0))
+                                        .bg(theme::bg_canvas())
+                                        .border_1()
+                                        .border_color(theme::border_strong())
+                                        .hover(|s| {
+                                            s.bg(theme::bg_elevated())
+                                                .text_color(theme::ink_bright())
+                                        })
+                                        .tab_index(0)
+                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
                                         .flex()
-                                        .flex_col()
-                                        .gap(theme::s(4.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(theme::s(8.0))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(theme::s(6.0))
-                                                        .child(
-                                                            div()
-                                                                .text_size(theme::st(11.0))
-                                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                                .text_color(theme::ink_secondary())
-                                                                .child(label),
-                                                        )
-                                                        .when(is_primary_cmd, |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .px(theme::s(5.0))
-                                                                    .py(px(0.5))
-                                                                    .rounded(theme::s(4.0))
-                                                                    .bg(theme::accent_tint())
-                                                                    .text_size(theme::st(10.0))
-                                                                    .text_color(theme::accent_link())
-                                                                    .child("Recommended"),
-                                                            )
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "qr-copy-btn-{ridx}"
-                                                        )))
-                                                        .px(theme::s(10.0))
-                                                        .py(theme::s(3.0))
-                                                        .rounded(theme::s(6.0))
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(theme::s(4.0))
-                                                        .bg(if is_copied {
-                                                            theme::ready_tint()
-                                                        } else if is_primary_cmd {
-                                                            theme::btn_primary_bg()
-                                                        } else {
-                                                            theme::bg_elevated()
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if is_copied {
-                                                            theme::ready()
-                                                        } else if is_primary_cmd {
-                                                            theme::btn_primary_bg()
-                                                        } else {
-                                                            theme::border_strong()
-                                                        })
-                                                        .hover(move |s| {
-                                                            if is_copied {
-                                                                s.bg(theme::ready_tint())
-                                                            } else if is_primary_cmd {
-                                                                s.bg(theme::btn_primary_hover())
-                                                            } else {
-                                                                s.bg(theme::bg_input_hover())
-                                                                    .text_color(theme::ink_bright())
-                                                            }
-                                                        })
-                                                        .tab_index(0)
-                                                        .focus(|s| s.shadow(ui::focus_ring_shadow()))
-                                                        .active(|s| s.opacity(0.78))
-                                                        .tooltip(tooltip::tip(
-                                                            format!("Copy {label}"),
-                                                            None,
-                                                        ))
-                                                        .cursor_pointer()
-                                                        .text_size(theme::st(11.0))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(if is_copied {
-                                                            theme::ready()
-                                                        } else if is_primary_cmd {
-                                                            theme::btn_primary_fg()
-                                                        } else {
-                                                            theme::ink_primary()
-                                                        })
-                                                        .on_click(move |_, w, cx| {
-                                                            cx.stop_propagation();
-                                                            cb_btn(
-                                                                lbl_btn.clone(),
-                                                                v_btn.clone(),
-                                                                w,
-                                                                cx,
-                                                            );
-                                                        })
-                                                        .child(icons::icon(
-                                                            if is_copied {
-                                                                icons::CHECK
-                                                            } else {
-                                                                icons::COPY
-                                                            },
-                                                            11.5,
-                                                            if is_copied {
-                                                                theme::ready()
-                                                            } else if is_primary_cmd {
-                                                                theme::btn_primary_fg()
-                                                            } else {
-                                                                theme::ink_primary()
-                                                            },
-                                                        ))
-                                                        .child(if is_copied {
-                                                            "Copied"
-                                                        } else {
-                                                            "Copy"
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "qr-copy-box-{ridx}"
-                                                )))
-                                                .w_full()
-                                                .min_w_0()
-                                                .px(theme::s(9.0))
-                                                .py(theme::s(6.0))
-                                                .rounded(theme::s(6.0))
-                                                .bg(theme::bg_rail())
-                                                .border_1()
-                                                .border_color(if is_copied {
-                                                    theme::ready()
-                                                } else {
-                                                    theme::border_strong()
-                                                })
-                                                .hover(|s| {
-                                                    s.bg(theme::bg_elevated())
-                                                        .border_color(theme::accent())
-                                                })
-                                                .tab_index(0)
-                                                .focus(|s| s.shadow(ui::focus_ring_shadow()))
-                                                .active(|s| s.opacity(0.8))
-                                                .tooltip(tooltip::tip(
-                                                    "Click to copy command (scroll horizontally for full line)",
-                                                    None,
-                                                ))
-                                                .cursor_pointer()
-                                                .overflow_x_scroll()
-                                                .whitespace_nowrap()
-                                                .font_family(theme::mono_font_family())
-                                                .text_size(theme::st(10.5))
-                                                .text_color(theme::ink_primary())
-                                                .on_click(move |_, w, cx| {
-                                                    cx.stop_propagation();
-                                                    cb_box(
-                                                        lbl_box.clone(),
-                                                        v_box.clone(),
-                                                        w,
-                                                        cx,
-                                                    );
-                                                })
-                                                .child(SharedString::from(val)),
-                                        )
-                                })),
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .text_size(theme::st(11.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::ink_primary())
+                                        .on_click(move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            close_done(w, cx);
+                                        })
+                                        .child("Done"),
+                                ),
                         ),
                 ),
             "qr-modal-enter",
@@ -1775,24 +2238,45 @@ pub fn render_invite_qr_modal(
         .into_any_element()
 }
 
-pub fn qr_layout_metrics(module_count: usize) -> (f32, f32, f32) {
-    let cell_px = (188.0 / (module_count.max(1) as f32)).floor().clamp(3.0, 6.0);
+pub fn qr_layout_metrics_scaled(module_count: usize, ui_scale: f32) -> (f32, f32, f32) {
+    let scale = if ui_scale.is_finite() {
+        ui_scale.clamp(theme::MIN_UI_SCALE, theme::MAX_UI_SCALE)
+    } else {
+        theme::DEFAULT_UI_SCALE
+    };
+    let target_matrix = 148.0 * scale;
+    let min_cell = if scale >= 0.95 { 3.0 } else { (3.0 * scale).max(2.0) };
+    let max_cell = (6.0 * scale).max(min_cell);
+    let raw_cell = target_matrix / (module_count.max(1) as f32);
+    // Exact integer cell sizes at >= 1.0x scale and crisp 0.5px steps at compact UI scales.
+    let cell_px = if scale >= 0.95 {
+        raw_cell.floor().clamp(min_cell, max_cell)
+    } else {
+        ((raw_cell * 2.0).floor() / 2.0).clamp(min_cell, max_cell)
+    };
     // ISO/IEC 18004 requires a 4-module white quiet zone around the QR matrix.
     let quiet_px = cell_px * 4.0;
-    let total_px = (module_count as f32) * cell_px + quiet_px * 2.0;
+    let total_px = ((module_count as f32) * cell_px + quiet_px * 2.0).round();
     (cell_px, quiet_px, total_px)
 }
 
+#[allow(dead_code)]
+pub fn qr_layout_metrics(module_count: usize) -> (f32, f32, f32) {
+    qr_layout_metrics_scaled(module_count, 1.0)
+}
+
 fn build_native_qr_element(data: &str) -> AnyElement {
+    let scale = theme::ui_scale();
+    let fallback_sz = theme::s(164.0);
     if data.trim().is_empty() {
         return div()
-            .w(px(200.0))
-            .h(px(200.0))
+            .w(fallback_sz)
+            .h(fallback_sz)
             .flex_shrink_0()
             .bg(theme::bg_rail())
             .border_1()
             .border_color(theme::border_subtle())
-            .rounded(px(8.0))
+            .rounded(theme::s(8.0))
             .flex()
             .items_center()
             .justify_center()
@@ -1803,13 +2287,13 @@ fn build_native_qr_element(data: &str) -> AnyElement {
     }
     let Ok(code) = QrCode::new(data.as_bytes()) else {
         return div()
-            .w(px(200.0))
-            .h(px(200.0))
+            .w(fallback_sz)
+            .h(fallback_sz)
             .flex_shrink_0()
             .bg(theme::bg_rail())
             .border_1()
             .border_color(theme::border_subtle())
-            .rounded(px(8.0))
+            .rounded(theme::s(8.0))
             .flex()
             .items_center()
             .justify_center()
@@ -1824,24 +2308,35 @@ fn build_native_qr_element(data: &str) -> AnyElement {
         .into_iter()
         .map(|c| c == QrColor::Dark)
         .collect();
-    let (cell_px, quiet_px, total_px) = qr_layout_metrics(width);
+    let (cell_px, quiet_px, total_px) = qr_layout_metrics_scaled(width, scale);
+    // Keep corner radius strictly inside half of the ISO quiet zone so finder squares stay untouched.
+    let corner_r = (quiet_px * 0.5).clamp(4.0, 9.0);
+    let matrix_px = (width as f32) * cell_px;
 
     div()
         .w(px(total_px))
         .h(px(total_px))
         .flex_shrink_0()
-        .rounded(px(8.0))
-        .overflow_hidden()
+        .rounded(px(corner_r))
         .bg(gpui::rgb(0xFFFFFF))
+        .when(theme::is_light_theme(), |el| {
+            el.border_1().border_color(gpui::rgba(0x00000018))
+        })
         .child(
+            // Paint ONLY dark QR modules inside the rounded white parent so GPUI's G2 squircle
+            // corners are preserved cleanly instead of overwritten by an unrounded canvas quad.
             canvas(
                 move |_, _, _| (),
                 move |bounds, _, window, _cx| {
-                    window.paint_quad(fill(bounds, gpui::rgb(0xFFFFFF)));
-                    let ox = bounds.origin.x + px(quiet_px);
-                    let oy = bounds.origin.y + px(quiet_px);
+                    let pad_x = ((f32::from(bounds.size.width) - matrix_px) * 0.5).max(quiet_px);
+                    let pad_y = ((f32::from(bounds.size.height) - matrix_px) * 0.5).max(quiet_px);
+                    let ox = f32::from(bounds.origin.x) + pad_x;
+                    let oy = f32::from(bounds.origin.y) + pad_y;
                     let dark = gpui::rgb(0x000000);
                     for y in 0..width {
+                        let y0 = (oy + (y as f32) * cell_px).round();
+                        let y1 = (oy + ((y + 1) as f32) * cell_px).round();
+                        let row_h = (y1 - y0).max(1.0);
                         let mut x = 0;
                         while x < width {
                             if !dark_cells[y * width + x] {
@@ -1852,9 +2347,11 @@ fn build_native_qr_element(data: &str) -> AnyElement {
                             while x < width && dark_cells[y * width + x] {
                                 x += 1;
                             }
+                            let x0 = (ox + (start as f32) * cell_px).round();
+                            let x1 = (ox + (x as f32) * cell_px).round();
                             let rect = Bounds::new(
-                                point(ox + px(start as f32 * cell_px), oy + px(y as f32 * cell_px)),
-                                size(px((x - start) as f32 * cell_px), px(cell_px)),
+                                point(px(x0), px(y0)),
+                                size(px((x1 - x0).max(1.0)), px(row_h)),
                             );
                             window.paint_quad(fill(rect, dark));
                         }
@@ -1921,11 +2418,13 @@ pub fn render_access_modal(
         .child(ui::maybe_animate(
             div()
                 .w(theme::s(640.0))
+                .max_w(gpui::relative(0.94))
                 .max_h(theme::s(660.0))
                 .bg(theme::bg_canvas())
                 .border_1()
                 .border_color(theme::border_widget())
                 .rounded(theme::s(12.0))
+                .shadow(crate::views::ui::elevation_modal())
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -2089,11 +2588,14 @@ pub fn render_access_modal(
                         // ID + Label
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .gap(theme::s(10.0))
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap(theme::s(4.0))
@@ -2140,6 +2642,7 @@ pub fn render_access_modal(
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap(theme::s(4.0))
@@ -2310,11 +2813,14 @@ pub fn render_access_modal(
                                     .when(!state.full_access, |p| {
                                         p.child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
                                                 .flex()
                                                 .gap(theme::s(10.0))
                                                 .child(
                                                     div()
                                                         .flex_1()
+                                                        .min_w_0()
                                                         .flex()
                                                         .flex_col()
                                                         .gap(theme::s(4.0))
@@ -2324,6 +2830,7 @@ pub fn render_access_modal(
                                                 .child(
                                                     div()
                                                         .flex_1()
+                                                        .min_w_0()
                                                         .flex()
                                                         .flex_col()
                                                         .gap(theme::s(4.0))
@@ -2333,6 +2840,7 @@ pub fn render_access_modal(
                                                 .child(
                                                     div()
                                                         .flex_1()
+                                                        .min_w_0()
                                                         .flex()
                                                         .flex_col()
                                                         .gap(theme::s(4.0))
@@ -2886,6 +3394,34 @@ mod tests {
         let (cell, quiet, total) = qr_layout_metrics(code.width());
         assert!(cell >= 3.0 && cell == cell.floor());
         assert_eq!(quiet, cell * 4.0);
-        assert_eq!(total, code.width() as f32 * cell + quiet * 2.0);
+        assert_eq!(total, (code.width() as f32 * cell + quiet * 2.0).round());
+    }
+
+    #[test]
+    fn qr_metrics_scale_proportionally_without_crushing_invite_modal() {
+        let code = QrCode::new(b"https://srv.95.133.236.222.sslip.io/join/KN8C-NH6R").unwrap();
+        let w = code.width();
+        let (_, q70, tot70) = qr_layout_metrics_scaled(w, 0.70);
+        let (_, q100, tot100) = qr_layout_metrics_scaled(w, 1.0);
+        let (_, q140, tot140) = qr_layout_metrics_scaled(w, 1.40);
+        assert!(tot70 < tot100 && tot100 < tot140, "QR must scale with ui_scale: {tot70} < {tot100} < {tot140}");
+        // Modal width at scale 0.70 is 780 * 0.70 = 546px; QR must stay <= 26% of modal width so
+        // credentials & actions always have >= 65% of the dialog width.
+        let modal_w_70 = 780.0 * 0.70;
+        assert!(tot70 / modal_w_70 <= 0.26, "QR too large at 0.70x: {tot70}/{modal_w_70}");
+        // Rounded corner radius must remain strictly inside half of the 4-module quiet zone.
+        for q in [q70, q100, q140] {
+            let corner_r = (q * 0.5).clamp(4.0, 9.0);
+            assert!(corner_r <= q, "corner radius {corner_r} must stay inside quiet zone {q}");
+        }
+    }
+
+    #[test]
+    fn format_invite_ttl_handles_ranges() {
+        assert_eq!(format_invite_ttl(1000, 0), None);
+        assert_eq!(format_invite_ttl(1000, 900), Some("Expired".into()));
+        assert_eq!(format_invite_ttl(1000, 1000 + 1800), Some("Expires in 30m".into()));
+        assert_eq!(format_invite_ttl(1000, 1000 + 5 * 3600), Some("Expires in 5h".into()));
+        assert_eq!(format_invite_ttl(1000, 1000 + 48 * 3600), Some("Expires in 2d".into()));
     }
 }

@@ -211,6 +211,216 @@ pub async fn download_track_to_cache(
     download_track_to_cache_with_headers(origin_key, stream_url, &[], cancel, |_| {}).await
 }
 
+/// YouTube `googlevideo.com` CDN enforces bounded HTTP byte-range requests (plain GETs and
+/// ranges > 1 MiB return HTTP 403 Forbidden on 2025/2026 DASH / VISIONOS / IOS streams).
+pub(crate) fn is_googlevideo_ranged_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("googlevideo.com/videoplayback")
+        && !lower.contains(".m3u8")
+        && !lower.contains("/playlist/m3u8")
+}
+
+pub(crate) fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_part) = header_val.trim().rsplit_once('/')?;
+    total_part.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+pub(crate) fn parse_clen_from_url(url: &str) -> Option<u64> {
+    let query = url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("clen=") {
+            if let Ok(n) = val.parse::<u64>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn evict_music_cache() {
+    let dir = music_cache_dir();
+    evict_lru_cache(&dir, MAX_CACHE_BYTES);
+}
+
+/// Downloads a remote audio track via sequential bounded HTTP `Range` chunks (512 KiB per
+/// request, automatically stepping down to 256 KiB if a CDN rejects a larger range with 403).
+/// Reuses the pooled HTTP/2 client so YouTube `googlevideo.com` streams without hitting 403.
+async fn download_ranged_chunks_to_cache<F>(
+    origin_key: &str,
+    stream_url: &str,
+    headers: &[(String, String)],
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(String),
+{
+    const INITIAL_CHUNK_BYTES: u64 = 512 * 1024;
+    const FALLBACK_CHUNK_BYTES: u64 = 256 * 1024;
+    const MAX_TRACK_BYTES: u64 = 80 * 1024 * 1024;
+
+    let dir = music_cache_dir();
+    fs::create_dir_all(&dir).context("create music cache dir")?;
+
+    let mut chunk_size = INITIAL_CHUNK_BYTES;
+    let url_clen = parse_clen_from_url(stream_url);
+
+    let send_range = |start: u64, end: u64| {
+        let mut req = shared_http_client()
+            .get(stream_url)
+            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
+        for (k, v) in headers {
+            if !k.is_empty() && !v.is_empty() && !k.eq_ignore_ascii_case("range") {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        req
+    };
+
+    let first_end = url_clen
+        .map(|c| c.saturating_sub(1).min(chunk_size - 1))
+        .unwrap_or(chunk_size - 1);
+    let mut first_resp = tokio::time::timeout(Duration::from_secs(15), send_range(0, first_end).send())
+        .await
+        .map_err(|_| anyhow!("Audio stream connect timed out (15s)"))?
+        .context("request initial audio range")?;
+
+    if first_resp.status() == reqwest::StatusCode::FORBIDDEN && chunk_size > FALLBACK_CHUNK_BYTES {
+        chunk_size = FALLBACK_CHUNK_BYTES;
+        let retry_end = url_clen
+            .map(|c| c.saturating_sub(1).min(chunk_size - 1))
+            .unwrap_or(chunk_size - 1);
+        first_resp = tokio::time::timeout(Duration::from_secs(15), send_range(0, retry_end).send())
+            .await
+            .map_err(|_| anyhow!("Audio stream connect timed out (15s)"))?
+            .context("retry initial audio range")?;
+    }
+
+    if !first_resp.status().is_success() {
+        return Err(anyhow!("Audio stream HTTP {}", first_resp.status()));
+    }
+
+    let first_status = first_resp.status();
+    let ct = first_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_range_total = first_resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total);
+    let final_url = first_resp.url().to_string();
+
+    let first_bytes = tokio::time::timeout(Duration::from_secs(20), first_resp.bytes())
+        .await
+        .map_err(|_| anyhow!("Audio stream stalled on initial chunk"))?
+        .context("read initial range bytes")?;
+
+    if first_bytes.is_empty() {
+        return Err(anyhow!("Audio stream returned empty payload"));
+    }
+    if first_bytes.starts_with(b"<!DOCTYPE")
+        || first_bytes.starts_with(b"<html")
+        || first_bytes.starts_with(b"<HTML")
+    {
+        return Err(anyhow!("Audio endpoint returned HTML instead of audio"));
+    }
+
+    let total_len = content_range_total.or(url_clen);
+    let ext = sniff_audio_ext_from_bytes(&first_bytes)
+        .unwrap_or_else(|| guess_audio_ext(&final_url, ct.as_deref()));
+    let hash = cache_key_for_url(origin_key);
+    let final_path = dir.join(format!("{hash}.{ext}"));
+    let part_path = dir.join(format!("{hash}.{ext}.part"));
+
+    let mut file = io::BufWriter::with_capacity(
+        64 * 1024,
+        fs::File::create(&part_path).context("create cache part file")?,
+    );
+    file.write_all(&first_bytes).context("write initial range")?;
+    let mut offset: u64 = first_bytes.len() as u64;
+    let mut last_pct: u32 = 0;
+
+    // Only continue fetching subsequent ranges when server served 206 Partial Content and more bytes remain.
+    if first_status == reqwest::StatusCode::PARTIAL_CONTENT {
+        while total_len.map_or(true, |tot| offset < tot) {
+            if cancel.load(Ordering::Relaxed) {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err(anyhow!("cancelled"));
+            }
+            if offset >= MAX_TRACK_BYTES {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err(anyhow!("track exceeds 80 MiB cache limit"));
+            }
+            let end = match total_len {
+                Some(tot) => (offset + chunk_size - 1).min(tot.saturating_sub(1)),
+                None => offset + chunk_size - 1,
+            };
+            let mut resp = tokio::time::timeout(Duration::from_secs(15), send_range(offset, end).send())
+                .await
+                .map_err(|_| anyhow!("Audio chunk request timed out (15s)"))?
+                .context("request audio chunk")?;
+
+            if resp.status() == reqwest::StatusCode::FORBIDDEN && chunk_size > FALLBACK_CHUNK_BYTES {
+                chunk_size = FALLBACK_CHUNK_BYTES;
+                let retry_end = match total_len {
+                    Some(tot) => (offset + chunk_size - 1).min(tot.saturating_sub(1)),
+                    None => offset + chunk_size - 1,
+                };
+                resp = tokio::time::timeout(Duration::from_secs(15), send_range(offset, retry_end).send())
+                    .await
+                    .map_err(|_| anyhow!("Audio chunk retry timed out (15s)"))?
+                    .context("retry audio chunk")?;
+            }
+
+            if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                break;
+            }
+            if !resp.status().is_success() {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err(anyhow!("Audio stream HTTP {}", resp.status()));
+            }
+            let bytes = tokio::time::timeout(Duration::from_secs(20), resp.bytes())
+                .await
+                .map_err(|_| anyhow!("Audio chunk body stalled"))?
+                .context("read audio chunk bytes")?;
+            if bytes.is_empty() {
+                break;
+            }
+            file.write_all(&bytes).context("write ranged cache chunk")?;
+            offset += bytes.len() as u64;
+
+            if let Some(total) = total_len.filter(|&t| t > 0) {
+                let pct = ((offset * 100) / total).min(99) as u32;
+                if pct >= last_pct + 12 {
+                    last_pct = pct;
+                    on_progress(format!("Buffering {pct}%…"));
+                }
+            }
+            if (bytes.len() as u64) < (end - (offset - bytes.len() as u64) + 1) && total_len.is_none() {
+                break;
+            }
+        }
+    }
+
+    file.flush()?;
+    drop(file);
+    if offset < 1024 {
+        let _ = fs::remove_file(&part_path);
+        return Err(anyhow!("audio stream returned empty payload"));
+    }
+    fs::rename(&part_path, &final_path).context("commit cached audio")?;
+    evict_lru_cache(&dir, MAX_CACHE_BYTES);
+    Ok(final_path)
+}
+
 /// Same as `download_track_to_cache`, preserving custom `http_headers` (`User-Agent`, `Referer`)
 /// and emitting granular progress strings (`"Downloading 42%…"`, `"Fetching segments 12/41…"`).
 pub async fn download_track_to_cache_with_headers<F>(
@@ -226,6 +436,19 @@ where
     if let Some(existing) = find_cached_track(origin_key) {
         return Ok(existing);
     }
+
+    // YouTube googlevideo URLs reject plain GETs with HTTP 403; use sequential 512 KiB ranges directly.
+    if is_googlevideo_ranged_url(stream_url) {
+        return download_ranged_chunks_to_cache(
+            origin_key,
+            stream_url,
+            headers,
+            cancel,
+            on_progress,
+        )
+        .await;
+    }
+
     let dir = music_cache_dir();
     fs::create_dir_all(&dir).context("create music cache dir")?;
 
@@ -239,6 +462,17 @@ where
         .await
         .map_err(|_| anyhow!("Audio stream connect timed out (15s)"))?
         .context("request audio stream")?;
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        // Fallback for CDNs that forbid unranged GETs while allowing bounded 206 byte ranges.
+        return download_ranged_chunks_to_cache(
+            origin_key,
+            stream_url,
+            headers,
+            cancel,
+            on_progress,
+        )
+        .await;
+    }
     if !resp.status().is_success() {
         return Err(anyhow!("Audio stream HTTP {}", resp.status()));
     }
@@ -372,7 +606,7 @@ where
     Ok(final_path)
 }
 
-fn sniff_audio_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff_audio_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         return Some("m4a");
     }
@@ -978,6 +1212,26 @@ mod tests {
         assert_eq!(guess_audio_ext("https://example.com/a", Some("audio/mp4")), "m4a");
         assert_eq!(guess_audio_ext("https://example.com/song.flac?token=1", None), "flac");
         assert_eq!(guess_audio_ext("https://example.com/clip.ogg", None), "ogg");
+    }
+
+    #[test]
+    fn googlevideo_range_helpers_parse_correctly() {
+        assert!(is_googlevideo_ranged_url(
+            "https://rr6---sn-ajab55-5c.googlevideo.com/videoplayback?expire=1798598802&clen=3444754&c=VISIONOS"
+        ));
+        assert!(!is_googlevideo_ranged_url(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/playlist/m3u8/index.m3u8"
+        ));
+        assert!(!is_googlevideo_ranged_url("https://cf-media.sndcdn.com/track.mp3"));
+        assert_eq!(
+            parse_content_range_total("bytes 0-524287/3444754"),
+            Some(3444754)
+        );
+        assert_eq!(parse_content_range_total("bytes 0-100/*"), None);
+        assert_eq!(
+            parse_clen_from_url("https://rr6.googlevideo.com/videoplayback?gir=yes&clen=3444754&dur=212.7"),
+            Some(3444754)
+        );
     }
 
     #[test]

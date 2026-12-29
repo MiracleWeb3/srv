@@ -367,9 +367,21 @@ impl MusicPlayer {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            if let Ok(resolved) = resolver::ensure_playable_stream(&next_track).await {
+            let cached_ok = if matches!(
+                next_track.source,
+                TrackSourceKind::YouTubeMusic | TrackSourceKind::YouTube
+            ) {
+                resolver::download_ytdlp_to_cache(
+                    &next_track.origin_url,
+                    &next_track.id,
+                    cancel.clone(),
+                    |_| {},
+                )
+                .await
+                .is_ok()
+            } else if let Ok(resolved) = resolver::ensure_playable_stream(&next_track).await {
                 if let Some(url) = resolved.stream_url.as_deref() {
-                    if stream::download_track_to_cache_with_headers(
+                    stream::download_track_to_cache_with_headers(
                         &resolved.id,
                         url,
                         &resolved.http_headers,
@@ -378,12 +390,16 @@ impl MusicPlayer {
                     )
                     .await
                     .is_ok()
-                    {
-                        let _ = tx.send(MusicUpdate::TrackPreloaded {
-                            track_id: resolved.id,
-                        });
-                    }
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if cached_ok && !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(MusicUpdate::TrackPreloaded {
+                    track_id: next_track.id,
+                });
             }
         });
     }
@@ -620,17 +636,116 @@ impl MusicPlayer {
         let ui_tx = self.ui_tx.clone();
         let rt = self.rt.clone();
         rt.spawn(async move {
-            let ui_tx_status = ui_tx.clone();
-            let cancel_status = cancel.clone();
-            let tid_status = track.id.clone();
-            let resolved = match resolver::ensure_playable_stream_with_status(&track, move |msg| {
-                if !cancel_status.load(Ordering::Relaxed) {
-                    let _ = ui_tx_status.send(MusicUpdate::StateChanged {
+            let emit_status = |msg: String| {
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = ui_tx.send(MusicUpdate::StateChanged {
                         playback: PlaybackState::Loading,
                         status: Some(msg),
-                        track_id: Some(tid_status.clone()),
+                        track_id: Some(track.id.clone()),
                     });
                 }
+            };
+
+            let dispatch_cached_file = |cached_path: PathBuf, duration_hint: Option<u32>| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let tid = track.id.clone();
+                let wf_path = cached_path.clone();
+                let wf_tx = ui_tx.clone();
+                let wf_tid = tid.clone();
+                std::thread::spawn(move || {
+                    if let Some((wf, dur)) =
+                        extract_waveform_and_duration_with_hint(&wf_path, 64, duration_hint)
+                    {
+                        let _ = wf_tx.send(MusicUpdate::TrackMetadataUpdated {
+                            track_id: wf_tid,
+                            duration_secs: dur,
+                            waveform: wf,
+                            cover_url: None,
+                        });
+                    }
+                });
+                let _ = cmd_tx.send(EngineCmd::PlayFile {
+                    track_id: tid,
+                    path: cached_path,
+                });
+            };
+
+            // Fast path 0: local file
+            if track.source == TrackSourceKind::LocalFile {
+                dispatch_cached_file(PathBuf::from(&track.origin_url), track.duration_secs);
+                return;
+            }
+
+            // Fast path 1: already cached on disk (0ms network)
+            if !track.is_live {
+                if let Some(cached) = stream::find_cached_track(&track.id) {
+                    dispatch_cached_file(cached, track.duration_secs);
+                    return;
+                }
+            }
+
+            // Fast path 2: YouTube / YouTube Music -> single-step yt-dlp download directly to LRU
+            // cache (avoids googlevideo HTTP 403 on separate reqwest fetch & remuxes DASH M4A cleanly).
+            // Automatic fallback to SoundCloud exact mirror / Deezer preview if YouTube blocks.
+            if !track.is_live
+                && matches!(
+                    track.source,
+                    TrackSourceKind::YouTubeMusic | TrackSourceKind::YouTube
+                )
+            {
+                let yt_err = match resolver::download_ytdlp_to_cache(
+                    &track.origin_url,
+                    &track.id,
+                    cancel.clone(),
+                    |msg| emit_status(msg),
+                )
+                .await
+                {
+                    Ok(cached_path) => {
+                        dispatch_cached_file(cached_path, track.duration_secs);
+                        return;
+                    }
+                    Err(e) => e,
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok(mirror) =
+                    resolver::resolve_fallback_mirror_with_status(&track, |msg| emit_status(msg))
+                        .await
+                {
+                    if let Some(murl) = mirror.stream_url.as_deref() {
+                        if let Ok(cached_path) = stream::download_track_to_cache_with_headers(
+                            &track.id,
+                            murl,
+                            &mirror.http_headers,
+                            cancel.clone(),
+                            |msg| emit_status(msg),
+                        )
+                        .await
+                        {
+                            dispatch_cached_file(
+                                cached_path,
+                                mirror.duration_secs.or(track.duration_secs),
+                            );
+                            return;
+                        }
+                    }
+                }
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = ui_tx.send(MusicUpdate::StateChanged {
+                        playback: PlaybackState::Error,
+                        status: Some(format!("Playback unavailable ({yt_err})")),
+                        track_id: Some(track.id),
+                    });
+                }
+                return;
+            }
+
+            let resolved = match resolver::ensure_playable_stream_with_status(&track, |msg| {
+                emit_status(msg);
             })
             .await
             {
@@ -659,30 +774,6 @@ impl MusicPlayer {
                 });
             }
 
-            if resolved.source == TrackSourceKind::LocalFile {
-                let path = PathBuf::from(&resolved.origin_url);
-                let tid = resolved.id.clone();
-                let wf_path = path.clone();
-                let wf_tx = ui_tx.clone();
-                let wf_tid = tid.clone();
-                let wf_dur = resolved.duration_secs;
-                std::thread::spawn(move || {
-                    if let Some((wf, dur)) = extract_waveform_and_duration_with_hint(&wf_path, 64, wf_dur) {
-                        let _ = wf_tx.send(MusicUpdate::TrackMetadataUpdated {
-                            track_id: wf_tid,
-                            duration_secs: dur,
-                            waveform: wf,
-                            cover_url: None,
-                        });
-                    }
-                });
-                let _ = cmd_tx.send(EngineCmd::PlayFile {
-                    track_id: tid,
-                    path,
-                });
-                return;
-            }
-
             let Some(url) = resolved.stream_url.clone() else {
                 let _ = ui_tx.send(MusicUpdate::StateChanged {
                     playback: PlaybackState::Error,
@@ -701,58 +792,60 @@ impl MusicPlayer {
                 return;
             }
 
-            // Finite remote track: download direct HTTP audio or parallel HLS segments into LRU cache.
-            let ui_tx_dl = ui_tx.clone();
-            let cancel_dl = cancel.clone();
-            let tid_dl = resolved.id.clone();
+            // Finite remote track: download direct HTTP audio, ranged googlevideo chunks, or HLS segments.
             match stream::download_track_to_cache_with_headers(
                 &resolved.id,
                 &url,
                 &resolved.http_headers,
                 cancel.clone(),
-                move |msg| {
-                    if !cancel_dl.load(Ordering::Relaxed) {
-                        let _ = ui_tx_dl.send(MusicUpdate::StateChanged {
-                            playback: PlaybackState::Loading,
-                            status: Some(msg),
-                            track_id: Some(tid_dl.clone()),
-                        });
-                    }
-                },
+                |msg| emit_status(msg),
             )
             .await
             {
                 Ok(cached_path) => {
+                    dispatch_cached_file(cached_path, resolved.duration_secs);
+                }
+                Err(dl_err) => {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    let tid = resolved.id.clone();
-                    let wf_path = cached_path.clone();
-                    let wf_tx = ui_tx.clone();
-                    let wf_tid = tid.clone();
-                    let wf_dur = resolved.duration_secs;
-                    std::thread::spawn(move || {
-                        if let Some((wf, dur)) =
-                            extract_waveform_and_duration_with_hint(&wf_path, 64, wf_dur)
+                    // Closed-loop stream failure recovery (e.g. CDN 403 / expired link): try mirror.
+                    if matches!(
+                        resolved.source,
+                        TrackSourceKind::Spotify
+                            | TrackSourceKind::Deezer
+                            | TrackSourceKind::AppleMusic
+                    ) {
+                        if let Ok(mirror) = resolver::resolve_fallback_mirror_with_status(
+                            &resolved,
+                            |msg| emit_status(msg),
+                        )
+                        .await
                         {
-                            let _ = wf_tx.send(MusicUpdate::TrackMetadataUpdated {
-                                track_id: wf_tid,
-                                duration_secs: dur,
-                                waveform: wf,
-                                cover_url: None,
-                            });
+                            if let Some(murl) = mirror.stream_url.as_deref() {
+                                if let Ok(cached_path) =
+                                    stream::download_track_to_cache_with_headers(
+                                        &resolved.id,
+                                        murl,
+                                        &mirror.http_headers,
+                                        cancel.clone(),
+                                        |msg| emit_status(msg),
+                                    )
+                                    .await
+                                {
+                                    dispatch_cached_file(
+                                        cached_path,
+                                        mirror.duration_secs.or(resolved.duration_secs),
+                                    );
+                                    return;
+                                }
+                            }
                         }
-                    });
-                    let _ = cmd_tx.send(EngineCmd::PlayFile {
-                        track_id: tid,
-                        path: cached_path,
-                    });
-                }
-                Err(e) => {
+                    }
                     if !cancel.load(Ordering::Relaxed) {
                         let _ = ui_tx.send(MusicUpdate::StateChanged {
                             playback: PlaybackState::Error,
-                            status: Some(e.to_string()),
+                            status: Some(dl_err.to_string()),
                             track_id: Some(resolved.id),
                         });
                     }

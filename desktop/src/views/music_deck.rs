@@ -344,8 +344,12 @@ pub fn render_music_deck_overlay(
     let title_str = cur
         .map(|t| t.title.clone())
         .unwrap_or_else(|| "SRV Studio Deck".into());
-    let sub_str = if let Some(msg) = &player.status_msg {
-        msg.clone()
+    let is_error = player.playback == PlaybackState::Error;
+    let sub_str = if is_error {
+        player
+            .status_msg
+            .clone()
+            .unwrap_or_else(|| "Playback failed".into())
     } else if let Some(t) = cur {
         t.artist.clone()
     } else {
@@ -517,7 +521,7 @@ pub fn render_music_deck_overlay(
                                             div()
                                                 .max_w(theme::s(160.0))
                                                 .truncate()
-                                                .text_color(accent)
+                                                .text_color(theme::ink_secondary())
                                                 .child(SharedString::from(loading_label.clone())),
                                         )
                                     })
@@ -718,7 +722,7 @@ pub fn render_music_deck_overlay(
                                     div()
                                         .max_w(theme::s(200.0))
                                         .truncate()
-                                        .text_color(accent)
+                                        .text_color(theme::ink_secondary())
                                         .child(SharedString::from(loading_label)),
                                 )
                             })

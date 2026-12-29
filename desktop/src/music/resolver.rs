@@ -16,7 +16,8 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -390,7 +391,7 @@ where
     // 5. YouTube Music / YouTube Video:
     //    Try fast yt-dlp first; if YouTube blocks (bot-check / 403 / timeout / missing yt-dlp),
     //    automatically fail over to pure-Rust SoundCloud exact full-track match (~250ms)!
-    on_status("Extracting YouTube audio…".into());
+    on_status("Loading YouTube audio…".into());
     match extract_ytdlp_stream(&track.origin_url).await {
         Ok(yt_res) => {
             let mut out = track.clone();
@@ -404,40 +405,404 @@ where
             }
             Ok(out)
         }
-        Err(yt_err) => {
-            on_status("YT blocked → SoundCloud mirror…".into());
-            if let Ok(sc_match) =
-                find_best_soundcloud_full_match(&track.title, &track.artist, track.duration_secs)
-                    .await
-            {
+        Err(yt_err) => resolve_fallback_mirror_with_status(track, on_status)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "YouTube blocked ({yt_err}) & no SoundCloud mirror found — click 'YT: Auto' to pick browser cookies or search SC"
+                )
+            }),
+    }
+}
+
+/// Cross-source fallback resolver (pure-Rust SoundCloud exact full-track match -> Deezer 30s preview).
+/// Called when YouTube extraction or CDN streaming fails so playback recovers automatically.
+pub async fn resolve_fallback_mirror_with_status<F>(
+    track: &Track,
+    mut on_status: F,
+) -> Result<Track>
+where
+    F: FnMut(String),
+{
+    on_status("Switching to SoundCloud mirror…".into());
+    if let Ok(sc_match) =
+        find_best_soundcloud_full_match(&track.title, &track.artist, track.duration_secs).await
+    {
+        let mut out = track.clone();
+        out.stream_url = sc_match.stream_url;
+        out.http_headers = browser_headers("https://soundcloud.com/");
+        if out.duration_secs.is_none() {
+            out.duration_secs = sc_match.duration_secs;
+        }
+        if out.cover_url.is_none() {
+            out.cover_url = sc_match.cover_url;
+        }
+        return Ok(out);
+    }
+    if let Ok(dz_hits) =
+        search_deezer_tracks(&clean_search_query(&track.artist, &track.title), 1).await
+    {
+        if let Some(dz) = dz_hits.into_iter().next() {
+            if let Some(prev) = dz.preview_url {
+                on_status("Playing 30s Deezer preview…".into());
                 let mut out = track.clone();
-                out.stream_url = sc_match.stream_url;
-                out.http_headers = browser_headers("https://soundcloud.com/");
-                if out.duration_secs.is_none() {
-                    out.duration_secs = sc_match.duration_secs;
-                }
-                if out.cover_url.is_none() {
-                    out.cover_url = sc_match.cover_url;
-                }
+                out.stream_url = Some(prev);
+                out.http_headers.clear();
+                out.duration_secs = Some(30);
                 return Ok(out);
             }
-            // Secondary failover: Deezer 30s preview so user gets immediate feedback rather than dead air
-            if let Ok(dz_hits) = search_deezer_tracks(&clean_search_query(&track.artist, &track.title), 1).await {
-                if let Some(dz) = dz_hits.into_iter().next() {
-                    if let Some(prev) = dz.preview_url {
-                        on_status("YT blocked → Deezer 30s preview…".into());
-                        let mut out = track.clone();
-                        out.stream_url = Some(prev);
-                        out.duration_secs = Some(30);
-                        return Ok(out);
-                    }
-                }
-            }
-            Err(anyhow!(
-                "YouTube blocked ({yt_err}) & no SoundCloud mirror found — click 'YT: Auto' to pick browser cookies or search SC"
-            ))
         }
     }
+    Err(anyhow!(
+        "No playable mirror found for \"{}\"",
+        track.title
+    ))
+}
+
+/// Downloads a YouTube / YouTube Music URL directly into the local music LRU cache via `yt-dlp`
+/// in a single process (avoids 2-step `--dump-json` + separate HTTP connection, remuxes DASH M4A
+/// into clean seekable `isom` M4A, and sidesteps googlevideo IP/TLS/range 403 rejections).
+pub async fn download_ytdlp_to_cache<F>(
+    origin_url: &str,
+    origin_key: &str,
+    cancel: Arc<AtomicBool>,
+    mut on_status: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(String),
+{
+    if let Some(existing) = stream::find_cached_track(origin_key) {
+        return Ok(existing);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("cancelled"));
+    }
+
+    on_status("Loading YouTube audio…".into());
+    let mut ytdlp = ensure_ytdlp_binary().await?;
+    let dir = stream::music_cache_dir();
+    std::fs::create_dir_all(&dir).context("create music cache dir")?;
+
+    let hash = stream::cache_key_for_url(origin_key);
+    let prefix = format!("{hash}.ytpart.");
+    let out_tpl = dir.join(format!("{prefix}%(ext)s"));
+    let out_tpl_str = out_tpl.to_string_lossy().to_string();
+
+    let mode = cookies_browser_mode();
+    if let Some(browser) = mode.ytdlp_arg() {
+        match run_ytdlp_download_attempt(
+            &ytdlp,
+            origin_url,
+            &dir,
+            &prefix,
+            &hash,
+            &out_tpl_str,
+            Some(browser),
+            22,
+            &cancel,
+            &mut on_status,
+        )
+        .await
+        {
+            Ok(path) => return Ok(path),
+            Err((brief, full)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(anyhow!("cancelled"));
+                }
+                let low = full.to_ascii_lowercase();
+                if low.contains("could not find") || low.contains("cookie") {
+                    if let Ok(path) = run_ytdlp_download_attempt(
+                        &ytdlp,
+                        origin_url,
+                        &dir,
+                        &prefix,
+                        &hash,
+                        &out_tpl_str,
+                        None,
+                        20,
+                        &cancel,
+                        &mut on_status,
+                    )
+                    .await
+                    {
+                        return Ok(path);
+                    }
+                }
+                return Err(anyhow!("{brief}"));
+            }
+        }
+    }
+
+    let (first_brief, first_full) = match run_ytdlp_download_attempt(
+        &ytdlp,
+        origin_url,
+        &dir,
+        &prefix,
+        &hash,
+        &out_tpl_str,
+        None,
+        22,
+        &cancel,
+        &mut on_status,
+    )
+    .await
+    {
+        Ok(path) => return Ok(path),
+        Err(e) => e,
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("cancelled"));
+    }
+
+    // If a previously cached local yt-dlp binary is outdated (>24h) and YouTube returned 403/nsig/format error,
+    // refresh yt-dlp once per session and retry cleanly before failing over to SoundCloud.
+    let low_err = first_full.to_ascii_lowercase();
+    if low_err.contains("403")
+        || low_err.contains("format is not available")
+        || low_err.contains("nsig")
+        || low_err.contains("signature")
+    {
+        if let Some(fresh_bin) = maybe_refresh_managed_ytdlp(&ytdlp).await {
+            ytdlp = fresh_bin;
+            on_status("Updating YouTube extractor…".into());
+            if let Ok(path) = run_ytdlp_download_attempt(
+                &ytdlp,
+                origin_url,
+                &dir,
+                &prefix,
+                &hash,
+                &out_tpl_str,
+                None,
+                22,
+                &cancel,
+                &mut on_status,
+            )
+            .await
+            {
+                return Ok(path);
+            }
+        }
+    }
+
+    if mode == CookiesBrowser::Auto && is_yt_auth_or_bot_error(&first_full) {
+        let best_browser = last_working_cookie_browser()
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .or_else(|| detect_installed_cookie_browsers().into_iter().next());
+        if let Some(browser) = best_browser {
+            on_status("Retrying with browser session…".into());
+            if let Ok(path) = run_ytdlp_download_attempt(
+                &ytdlp,
+                origin_url,
+                &dir,
+                &prefix,
+                &hash,
+                &out_tpl_str,
+                Some(browser),
+                18,
+                &cancel,
+                &mut on_status,
+            )
+            .await
+            {
+                if let Ok(mut g) = last_working_cookie_browser().lock() {
+                    *g = Some(browser);
+                }
+                return Ok(path);
+            }
+        }
+    }
+
+    Err(anyhow!("{first_brief}"))
+}
+
+fn cleanup_yt_parts(cache_dir: &Path, pfx: &str) {
+    if let Ok(rd) = std::fs::read_dir(cache_dir) {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                if name.starts_with(pfx) {
+                    let _ = std::fs::remove_file(ent.path());
+                }
+            }
+        }
+    }
+}
+
+fn current_yt_part_bytes(cache_dir: &Path, pfx: &str) -> u64 {
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            if s.starts_with(pfx) {
+                e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len())
+            } else {
+                None
+            }
+        })
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ytdlp_download_attempt<F>(
+    bin: &Path,
+    origin_url: &str,
+    cache_dir: &Path,
+    pfx: &str,
+    hash: &str,
+    out_tpl: &str,
+    cookie_browser: Option<&str>,
+    stall_timeout_secs: u64,
+    cancel: &Arc<AtomicBool>,
+    on_status: &mut F,
+) -> std::result::Result<PathBuf, (String, String)>
+where
+    F: FnMut(String),
+{
+    cleanup_yt_parts(cache_dir, pfx);
+    let mut args: Vec<String> = Vec::with_capacity(14);
+    if let Some(b) = cookie_browser {
+        args.push("--cookies-from-browser".into());
+        args.push(b.to_string());
+    }
+    args.extend([
+        "--no-warnings".into(),
+        "--no-playlist".into(),
+        "--no-part".into(),
+        "--force-overwrites".into(),
+        "-f".into(),
+        SYMPHONIA_FORMAT.into(),
+        "-o".into(),
+        out_tpl.to_string(),
+        origin_url.to_string(),
+    ]);
+
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (format!("spawn yt-dlp: {e}"), String::new()))?;
+
+    let started = tokio::time::Instant::now();
+    let hard_deadline = started + Duration::from_secs(180);
+    let mut last_activity = started;
+    let mut last_bytes: u64 = 0;
+    let mut last_reported_bytes: u64 = 0;
+    let mut tick_count: u32 = 0;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill().await;
+            cleanup_yt_parts(cache_dir, pfx);
+            return Err(("cancelled".into(), String::new()));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut err_buf = Vec::new();
+                if let Some(mut se) = child.stderr.take() {
+                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut se, &mut err_buf).await;
+                }
+                if !status.success() {
+                    cleanup_yt_parts(cache_dir, pfx);
+                    let full = String::from_utf8_lossy(&err_buf).into_owned();
+                    let brief = full
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("YouTube download failed")
+                        .to_string();
+                    return Err((brief, full));
+                }
+                break;
+            }
+            Ok(None) => {
+                let now = tokio::time::Instant::now();
+                tick_count = tick_count.wrapping_add(1);
+                if tick_count % 3 == 0 {
+                    let cur = current_yt_part_bytes(cache_dir, pfx);
+                    if cur > last_bytes {
+                        last_bytes = cur;
+                        last_activity = now;
+                        if cur >= last_reported_bytes + 512 * 1024 {
+                            last_reported_bytes = cur;
+                            let mb = cur as f64 / (1024.0 * 1024.0);
+                            on_status(format!("Buffering {mb:.1} MB…"));
+                        }
+                    }
+                }
+                if now >= hard_deadline
+                    || now.duration_since(last_activity)
+                        >= Duration::from_secs(stall_timeout_secs)
+                {
+                    let _ = child.kill().await;
+                    cleanup_yt_parts(cache_dir, pfx);
+                    return Err((
+                        format!("YouTube download stalled ({stall_timeout_secs}s)"),
+                        String::new(),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => {
+                cleanup_yt_parts(cache_dir, pfx);
+                return Err((format!("wait yt-dlp: {e}"), String::new()));
+            }
+        }
+    }
+
+    let found = std::fs::read_dir(cache_dir)
+        .ok()
+        .and_then(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(pfx))
+                        && p.metadata().is_ok_and(|m| m.is_file() && m.len() > 2048)
+                })
+        })
+        .ok_or_else(|| ("YouTube download produced no audio file".into(), String::new()))?;
+
+    let mut head = [0u8; 16];
+    let head_len = std::fs::File::open(&found)
+        .ok()
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head).ok())
+        .unwrap_or(0);
+    let ext = stream::sniff_audio_ext_from_bytes(&head[..head_len])
+        .or_else(|| {
+            found
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(|e| match e.to_ascii_lowercase().as_str() {
+                    "m4a" | "mp4" => Some("m4a"),
+                    "mp3" => Some("mp3"),
+                    "ogg" | "oga" => Some("ogg"),
+                    "flac" => Some("flac"),
+                    "wav" => Some("wav"),
+                    "aac" => Some("aac"),
+                    _ => None,
+                })
+        })
+        .unwrap_or("m4a");
+    let final_path = cache_dir.join(format!("{hash}.{ext}"));
+    std::fs::rename(&found, &final_path)
+        .map_err(|e| (format!("commit cached audio: {e}"), String::new()))?;
+    stream::evict_music_cache();
+    Ok(final_path)
 }
 
 fn browser_headers(referer: &str) -> Vec<(String, String)> {
@@ -1677,7 +2042,7 @@ fn walk_ytm_responsive_items(
                         let thumbs = it
                             .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
                             .and_then(|t| t.as_array());
-                        let cover_url = pick_best_thumb(thumbs, 320);
+                        let cover_url = pick_best_thumb(thumbs, 544);
                         let id = format!("ytm:{video_id}");
                         if !out.iter().any(|t| t.id == id) {
                             out.push(Track {
@@ -1818,7 +2183,7 @@ fn walk_ytm_autoplay_items(
                             .map(join_runs_text)
                             .and_then(|s| parse_duration_text(&s));
                         let thumbs = it.pointer("/thumbnail/thumbnails").and_then(|t| t.as_array());
-                        let cover_url = pick_best_thumb(thumbs, 320);
+                        let cover_url = pick_best_thumb(thumbs, 544);
                         let id = format!("ytm:{vid}");
                         if !title.is_empty() && !out.iter().any(|t| t.id == id) {
                             out.push(Track {
@@ -2042,22 +2407,18 @@ fn ytdlp_entry_to_track(
     })
 }
 
-pub async fn ensure_ytdlp_binary() -> Result<PathBuf> {
+fn managed_ytdlp_path() -> PathBuf {
     let bin_name = if cfg!(target_os = "windows") {
         "yt-dlp.exe"
     } else {
         "yt-dlp"
     };
-    let local_bin = crate::config::default_config_dir()
+    crate::config::default_config_dir()
         .join("bin")
-        .join(bin_name);
-    if local_bin.is_file() {
-        return Ok(local_bin);
-    }
-    if let Some(found) = find_in_path(bin_name) {
-        return Ok(found);
-    }
+        .join(bin_name)
+}
 
+async fn download_managed_ytdlp_binary(local_bin: &Path) -> Result<PathBuf> {
     let asset = if cfg!(target_os = "windows") {
         "yt-dlp.exe"
     } else if cfg!(target_os = "macos") {
@@ -2088,8 +2449,42 @@ pub async fn ensure_ytdlp_binary() -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
     }
-    std::fs::rename(&tmp, &local_bin).context("install yt-dlp binary")?;
-    Ok(local_bin)
+    std::fs::rename(&tmp, local_bin).context("install yt-dlp binary")?;
+    Ok(local_bin.to_path_buf())
+}
+
+async fn maybe_refresh_managed_ytdlp(current_bin: &Path) -> Option<PathBuf> {
+    static REFRESHED: OnceLock<AtomicBool> = OnceLock::new();
+    let flag = REFRESHED.get_or_init(|| AtomicBool::new(false));
+    let local_bin = managed_ytdlp_path();
+    let is_stale_managed = current_bin == local_bin
+        && local_bin
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|age| age > Duration::from_secs(24 * 3600));
+    let should_install_fresh = is_stale_managed || current_bin != local_bin;
+    if !should_install_fresh || flag.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    download_managed_ytdlp_binary(&local_bin).await.ok()
+}
+
+pub async fn ensure_ytdlp_binary() -> Result<PathBuf> {
+    let bin_name = if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    let local_bin = managed_ytdlp_path();
+    if local_bin.is_file() {
+        return Ok(local_bin);
+    }
+    if let Some(found) = find_in_path(bin_name) {
+        return Ok(found);
+    }
+    download_managed_ytdlp_binary(&local_bin).await
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {
@@ -2377,7 +2772,7 @@ mod tests {
         assert_eq!(parsed[0].source, TrackSourceKind::YouTubeMusic);
         assert_eq!(
             parsed[0].cover_url.as_deref(),
-            Some("https://lh3.googleusercontent.com/xyz=w320-h320-l90-rj")
+            Some("https://lh3.googleusercontent.com/xyz=w544-h544-l90-rj")
         );
 
         let sample_next = serde_json::json!({
